@@ -14,6 +14,7 @@ from typing import Iterable, Mapping
 DEFAULT_TEST_ROOT = Path("tests")
 DEFAULT_TIMINGS_PATH = Path("scripts/ci_unit_test_timings.json")
 DEFAULT_PLANNING_WEIGHTS_PATH = Path("scripts/ci_unit_shard_weights.json")
+SELECTED_FILES_ENV = "CI_UNIT_TEST_SELECTED_FILES"
 
 #: How much slower than its own recorded duration a file may run before the
 #: per-file watchdog treats it as stalled rather than merely unlucky. A single
@@ -30,6 +31,23 @@ def discover_unit_test_files(root: Path = DEFAULT_TEST_ROOT) -> list[Path]:
         for path in root.rglob("test_*.py")
         if "tests/e2e/" not in path.as_posix()
     )
+
+
+def resolve_selected_unit_test_files(raw: str, discovered: Iterable[Path]) -> list[Path]:
+    """Validate and resolve an explicit JSON list of unit-test files against discovered files."""
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"must be valid JSON list: {exc}") from exc
+    if not isinstance(parsed, list) or not parsed or any(not isinstance(item, str) for item in parsed):
+        raise ValueError("must be a non-empty JSON list of file paths")
+    if len(set(parsed)) != len(parsed):
+        raise ValueError("contains duplicate test file paths")
+    discovered_map = {path.as_posix(): path for path in discovered}
+    unknown = [item for item in parsed if item not in discovered_map]
+    if unknown:
+        raise ValueError(f"contains unknown or non-unit test file(s): {unknown[:5]!r}")
+    return sorted(discovered_map[item] for item in parsed)
 
 
 def structural_weight(path: Path) -> int:
@@ -154,6 +172,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     files = discover_unit_test_files()
+    raw_selected = os.environ.get(SELECTED_FILES_ENV, "").strip()
+    selection_label = ""
+    if raw_selected:
+        try:
+            files = resolve_selected_unit_test_files(raw_selected, files)
+        except ValueError as exc:
+            print(f"Invalid {SELECTED_FILES_ENV}: {exc}", file=sys.stderr)
+            return 2
+        selection_label = " [TIA selected]"
     timings = load_timings()
     # Scheduling weights are not timeout evidence. Keep watchdog budgets on
     # scripts/ci_unit_test_timings.json even when planning weights are newer.
@@ -166,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     shards = plan_shards(files, shard_total, planning)
     selected = sorted(shards[shard_index][1])
     print(
-        f"Planned {len(files)} unit test file(s) across {shard_total} shard(s); "
+        f"Planned {len(files)} unit test file(s){selection_label} across {shard_total} shard(s); "
         f"shard {shard_index} has {len(selected)} file(s), "
         f"estimated weight {shards[shard_index][0]:.0f}s "
         f"({len(planning)} planning weights).",

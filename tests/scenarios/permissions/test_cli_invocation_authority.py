@@ -419,11 +419,13 @@ def test_permissions_026_health_admits_only_a_context_with_a_recognized_role(pre
     from vibe.authorization import instance_owner_context
 
     def configure():
-        _pair_instance()
-        return V2Config.load()
+        cfg = V2Config.default()
+        cfg.save()
+        return cfg
 
     require_health_authority(instance_owner_context())
     store = prepare_moved_device('empty-file', configure=configure).mobile_store()
+    _pair_instance()
     for context in (
         AuthorizationContext(),
         AuthorizationContext(instance_role='admin'),

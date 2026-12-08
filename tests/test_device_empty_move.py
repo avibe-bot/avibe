@@ -74,8 +74,10 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
     elif layout == 'health':
         private_before = ((directory / 'mobile.sqlite3').stat().st_ino, (directory / 'mobile.sqlite3').read_bytes())
     if layout == 'alarm':
-        system_schedule_service.create_operation(session_id='source', instance_id='instance', operation_id='alarm-one',
-            kind='alarm', title='One', time_zone='UTC', fire_at=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())
+        from tests.fixtures.registry_positions import parent_writer_context
+        with parent_writer_context(monkeypatch, tmp_path):
+            system_schedule_service.create_operation(session_id='source', instance_id='instance', operation_id='alarm-one',
+                kind='alarm', title='One', time_zone='UTC', fire_at=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())
     if layout not in ('health', 'lost-health'):
         V2Config.default().save()
     with closing(sqlite3.connect(registry)) as db:
@@ -258,18 +260,20 @@ def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained, t
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
 
     # Seed a committed rc1-style empty_move cut at phase='main' (or 'sealed').
-    alembic_cfg = migrations.alembic_config(registry)
-    binding = RegistryBinding(registry)
-    alembic_cfg.attributes['empty_move_binding'] = binding
-    engine = create_sqlite_engine(registry)
-    try:
-        with engine.begin() as conn:
-            if not conn.connection.driver_connection.in_transaction:
-                conn.exec_driver_sql('BEGIN IMMEDIATE')
-            device_empty_move.seal_empty(conn, alembic_cfg, '20261201_0107', '20261201_0106')
-            conn.exec_driver_sql("UPDATE alembic_version SET version_num='20261201_0107'")
-    finally:
-        engine.dispose()
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path, through_cut=True):
+        alembic_cfg = migrations.alembic_config(registry)
+        binding = RegistryBinding(registry)
+        alembic_cfg.attributes['empty_move_binding'] = binding
+        engine = create_sqlite_engine(registry)
+        try:
+            with engine.begin() as conn:
+                if not conn.connection.driver_connection.in_transaction:
+                    conn.exec_driver_sql('BEGIN IMMEDIATE')
+                device_empty_move.seal_empty(conn, alembic_cfg, '20261201_0107', '20261201_0106')
+                conn.exec_driver_sql("UPDATE alembic_version SET version_num='20261201_0107'")
+        finally:
+            engine.dispose()
     sealed_args = alembic_cfg.attributes['empty_move_record']
     if edge == 'interrupted-sealed':
         class Interrupted(BaseException):
@@ -661,10 +665,12 @@ def test_guarded_move_retains_baseline_without_exclusive_rename(tmp_path, monkey
     if populated:
         from storage.agent_session_rows import create_agent_session_row
         from storage.db import get_cached_sqlite_engine
-        with get_cached_sqlite_engine().begin() as conn:
-            session = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_backend='fixture', workdir=str(tmp_path))
-        system_schedule_service.create_operation(session_id=session, instance_id='instance', operation_id='retained-alarm',
-            kind='alarm', title='One', time_zone='UTC', fire_at=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())
+        from tests.fixtures.registry_positions import parent_writer_context
+        with parent_writer_context(monkeypatch, tmp_path):
+            with get_cached_sqlite_engine().begin() as conn:
+                session = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_backend='fixture', workdir=str(tmp_path))
+            system_schedule_service.create_operation(session_id=session, instance_id='instance', operation_id='retained-alarm',
+                kind='alarm', title='One', time_zone='UTC', fire_at=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())
     def unsupported(*_):
         raise mobile_store_file.UnsupportedPublication('no exclusive publication')
     monkeypatch.setattr(mobile_store_file, 'rename_exclusive', unsupported)
@@ -720,7 +726,13 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     if protected:
-        migrations.run_migrations(selected, move_empty=True)
+        from tests.fixtures.registry_positions import ordinary_parent_open, sqlite_file_snapshot
+        private_before = sqlite_file_snapshot(private)
+        # released_home already migrated and validated the tagged DB at its parent.
+        # Renaming only the main file can leave that reader's empty sidecars at selected.
+        with ordinary_parent_open(selected, unchanged=(selected, physical)):
+            migrations.run_migrations(selected, move_empty=True)
+        assert sqlite_file_snapshot(private) == private_before  # not opened, even for inspection
         assert private.read_bytes() == contents
         with closing(sqlite3.connect(selected.as_uri() + '?mode=ro', uri=True)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
@@ -800,7 +812,10 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
         # The installed reader never opens a released private file to decide
         # whether an unassociated installation has Health data.
         expected_health = (True, True) if layout == 'protected-blocker' else (None, True)
-        assert (instance_address._health_connected(), instance_address._health_held()) == expected_health
+        from tests.fixtures.registry_positions import ordinary_parent_open
+        for probe, expected in zip((instance_address._health_connected, instance_address._health_held), expected_health):
+            with ordinary_parent_open(registry):
+                assert probe() == expected
     restarts = []
     monkeypatch.setattr(restart_supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
@@ -979,10 +994,14 @@ def test_lazy_ensure_on_existing_parent_stays_until_service_moves_empty_home(tmp
     monkeypatch.setenv('AVIBE_HOME', str(home))
     registry = paths.get_sqlite_state_path()
     migrations.run_migrations(registry, revision='20261201_0106')
-    ensure_sqlite_state()
+    from tests.fixtures.registry_positions import ordinary_parent_open
+    with ordinary_parent_open(registry, unchanged=(registry,), first_open=True):
+        ensure_sqlite_state()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    ensure_sqlite_state()
-    migrations.run_migrations(registry)  # an explicit path alone does not opt in
+    with ordinary_parent_open(registry, unchanged=(registry,)):
+        ensure_sqlite_state()
+    with ordinary_parent_open(registry, unchanged=(registry,)):
+        migrations.run_migrations(registry)  # an explicit path alone does not opt in
     with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
         assert read_compatibility_epoch(db) == 3

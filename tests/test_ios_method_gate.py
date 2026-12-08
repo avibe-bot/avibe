@@ -803,7 +803,7 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     opt_triggers = opt.get(True) or opt.get('on')
     assert set(opt_triggers) == {'workflow_dispatch'}
     opt_inputs = opt_triggers['workflow_dispatch']['inputs']
-    assert set(opt_inputs) == {'source_sha', 'only_fixture_test'}
+    assert set(opt_inputs) == {'source_sha', 'only_fixture_test', 'release_exclusion_proof'}
     assert opt_inputs['source_sha']['required'] is True
     assert opt_inputs['only_fixture_test']['required'] is False
     assert opt_inputs['only_fixture_test']['default'] == ''
@@ -811,7 +811,7 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     assert opt['permissions'] == {'contents': 'read'}
     assert opt['concurrency']['cancel-in-progress'] is False
     opt_jobs = opt['jobs']
-    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test'}
+    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test', 'release-exclusion-proof'}
     for name in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict'):
         assert opt_jobs[name]['env']['IOS_GATE_MODE'] == 'optional-pr', name
         assert opt_jobs[name]['env']['WORKFLOW_PATH'] == '.github/workflows/ios-optional-pr.yml', name
@@ -2548,7 +2548,7 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
 
     # 2. Verify Mac job graph mutual exclusion between empty (shards) and named (fixture) modes.
     mac_jobs = {name for name, cfg in jobs.items() if cfg.get('runs-on') == 'xcode-27'}
-    assert mac_jobs == {'gate-build', 'gate-shard', 'fixture-test'}
+    assert mac_jobs == {'gate-build', 'gate-shard', 'fixture-test', 'release-exclusion-proof'}
     assert 'strategy' not in jobs['fixture-test']
     assert jobs['gate-shard']['strategy']['matrix'] == {'shard': [0, 1, 2, 3]}
 

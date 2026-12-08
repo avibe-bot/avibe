@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timedelta, timezone
+import hashlib
+from itertools import combinations
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -37,6 +40,11 @@ FAILURES = {
 PREFIX = b"[rehearsal] "
 RECEIPT = PREFIX + b"synthetic_input=received"
 EXPECTED_FAILURE = PREFIX + b"synthetic_case=expected_failure"
+WORKBENCH_LANDINGS = {"workbench", "workbench_member"}
+PAGE_FIELDS = ("bar_kinds", "nav_kinds", "composer_exists", "keyboard_up", "listener_failure", "open_timeout", "web_error")
+BAR_KINDS = ("back", "switch-bot", "actions", "attach", "voice", "send", "main-bot", "new", "inbox", "workbench",
+             "projects", "capabilities", "apps", "settings", "account")
+NAV_KINDS = ("inbox", "workbench", "capabilities", "apps")
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
     + rb") result=(passed|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
@@ -45,8 +53,10 @@ LINE = re.compile(
     rb"after_failure|test_issue)"
     rb"(?: issue_phase=(none|row_lookup|tap|landing_probe) issue_type=(assertion|thrown|system|timeout|other|none)"
     rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
-    rb"(?: landing=(workbench|sign_in_page|welcome_or_list|consent_page|other|unread)"
-    rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue))?)?"
+    rb"(?: landing=(workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
+    rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
+    rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
+    rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -57,6 +67,7 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
+STEP_LINE_LIMIT = 576  # The closed maximum with 15 bar and 4 nav tokens is 519 bytes including LF.
 MAX_LOG = 32 * 1024 * 1024
 STAGE_KEYS = ("store_same", "route_open", "doc", "auth_nav_seen", "cookie_present")
 UNKNOWN_STAGE = ("unknown",) * len(STAGE_KEYS)
@@ -73,6 +84,36 @@ STAGE_LOG_LINE = re.compile(
 )
 STAGE_LOG_LIMIT = 64 * 1024
 STAGE_SOURCE_TOKENS = (b"RehearsalStageProbe", b"Review stage: seq=")
+SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
+SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
+# The shell emits this fixed sequence after cleanup. No path or diagnostic text
+# from cleanup is ever appended to the scanned report.
+CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_delete", "github_env",
+                  "evidence_remove", "evidence_remains")
+VOICE_OUTPUT_ERROR = PREFIX + b"voice_delivery=github_output"
+PUBLIC_REPORT_LIMIT = 16 * 1024  # Must match the shell's bounded read, including its overflow sentinel.
+
+
+class LogTooLarge(ValueError):
+    pass
+
+
+def open_log(path: Path) -> BinaryIO:
+    # Neither follow a replacement symlink nor block on opening a non-file.
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    stream = open(path, "rb", opener=opener)
+    try:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError
+        if info.st_size > MAX_LOG:
+            raise LogTooLarge
+    except (OSError, LogTooLarge):
+        stream.close()
+        raise
+    return stream
 
 
 def allowed_origin(value: str) -> bool:
@@ -80,23 +121,25 @@ def allowed_origin(value: str) -> bool:
     return value in ("https://demo-app.avibe.bot", "https://demo-app.avibe.bot/")
 
 
-def private_lines(stream: BinaryIO) -> Iterator[bytes]:
+def private_lines(stream: BinaryIO, limit: int = LINE_LIMIT, *, records_only: bool = True) -> Iterator[bytes]:
     """Read LF-delimited private records; do not treat control bytes as separators."""
     total = 0
-    while raw := stream.readline(LINE_LIMIT + 1):
+    while raw := stream.readline(limit + 1):
         total += len(raw)
-        candidate = raw.startswith(PREFIX)
-        if len(raw) > LINE_LIMIT and not raw.endswith(b"\n"):
+        candidate = not records_only or raw.startswith(PREFIX)
+        if len(raw) > limit:
             # Drain overlong physical lines without considering any continuation a candidate.
             while raw and not raw.endswith(b"\n") and total <= MAX_LOG:
-                raw = stream.readline(LINE_LIMIT + 1)
+                raw = stream.readline(limit + 1)
                 total += len(raw)
+            if total > MAX_LOG:
+                raise LogTooLarge
             if candidate:
                 yield b""
+        elif total > MAX_LOG:
+            raise LogTooLarge
         elif candidate:
             yield raw.removesuffix(b"\n") if raw.endswith(b"\n") else b""
-        if total > MAX_LOG:
-            raise ValueError
 
 
 def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tapped: str, consent: str, reads: str,
@@ -111,7 +154,7 @@ def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tap
     if tapped == "true" and consent == "not_shown":
         return False
     if result == "passed":
-        return (landing == "workbench" and not (account or observation)
+        return (landing in WORKBENCH_LANDINGS and not (account or observation)
                 and (tapped, consent) in {("true", "passed"), ("false", "not_shown")})
     if consent == "passed" or (landing == "consent_page" and consent != "not_passed"):
         return False
@@ -119,7 +162,7 @@ def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tap
         return not (landing or account or observation) and (tapped, consent) == ("false", "not_shown")
     if phase == "tap" and tapped == "true":
         return False  # A failed instance-row tap is observed, never followed by a consent tap.
-    if landing == "workbench":
+    if landing in WORKBENCH_LANDINGS:
         return not account and observation == "valid" and (
             detail == "test_issue" or (detail, tapped, consent) == ("wrong_landing", "false", "not_passed")
         )
@@ -130,20 +173,37 @@ def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tap
     )
 
 
-def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str]]:
-    records = []
+def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
+    if value == "none":
+        return True
+    kinds = value.split(",")
+    return kinds == [kind for kind in allowed if kind in kinds]
+
+
+def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], int]:
+    # XCTest chatter is outside the reserved protocol. Only prefixed lines are records.
+    records = {}
+    withheld = 0
+    # `last_index` advances only on an accepted row; a withheld row cannot set the failure latch.
+    last_index = -1
     failed = False
-    for raw in private_lines(stream):
+    for raw in private_lines(stream, STEP_LINE_LIMIT):
         match = LINE.fullmatch(raw)
-        if match is None or len(records) >= len(STEPS):
-            break
-        step, result, ms, detail, phase, kind, tapped, consent, reads, landing, account, observation = (
+        if match is None:
+            withheld = min(99, withheld + 1)
+            continue
+        step, result, ms, detail, phase, kind, tapped, consent, reads, landing, account, observation, *page = (
             (field or b"").decode("ascii") for field in match.groups()
         )
-        if step != STEPS[len(records)]:
-            break
+        index = STEPS.index(step)
+        if len(page) != len(PAGE_FIELDS) or index <= last_index:
+            withheld = min(99, withheld + 1)
+            continue
         if failed:
             valid = (result, detail) == ("skipped", "after_failure")
+        elif (result, detail) == ("skipped", "after_failure"):
+            # A withheld/missing earlier step may be the failure that caused this skip.
+            valid = index > len(records)
         elif result == "passed":
             valid = detail == "ok"
         elif result == "failed":
@@ -153,66 +213,82 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str]]:
         if step == "open_instance" and result != "skipped":
             valid = valid and valid_open_fields(result, detail, phase, kind, tapped, consent, reads,
                                                 landing, account, observation)
+            if page[0]:
+                valid = (valid and result == "failed" and ordered_kinds(page[0], BAR_KINDS)
+                         and ordered_kinds(page[1], NAV_KINDS))
         else:
             valid = valid and not (phase or landing)  # The regex nests all other fields under these two.
         if not valid:
-            break
-        failed |= result == "failed"
+            withheld = min(99, withheld + 1)
+            continue
+        failed |= result == "failed" or detail == "after_failure"
+        last_index = index
         suffix = "".join(
             f" {key}={value}" for key, value in (
                 ("issue_phase", phase), ("issue_type", kind), ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
+                *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
             ) if value
         )
-        records.append((result, int(ms), detail, suffix))
+        records[step] = (result, int(ms), detail, suffix)
+    return records, withheld
+
+
+def parse_voice(raw: bytes) -> tuple[str, int, int, str, int, str] | None:
+    match = VOICE_LINE.fullmatch(raw)
+    if match is None:
+        return None
+    result, http_raw, chars_raw, words, ms_raw, detail = (field.decode("ascii") for field in match.groups())
+    http, chars, ms = int(http_raw), int(chars_raw), int(ms_raw)
+    success = 200 <= http < 300
+    if result == "passed":
+        valid = detail == "ok" and success and words == "true" and chars >= 13
+    elif result == "skipped":
+        valid = detail == "consent_not_granted" and (success or http == 403) and words == "false" and chars == 0
+    elif words != "false":
+        valid = False
+    elif detail == "words_mismatch":
+        valid = success and chars > 0
     else:
-        return records
-    # A duplicate or unexpected candidate following a complete passing report invalidates it.
-    if len(records) == len(STEPS) and not failed:
-        records.pop()
-    return records
+        valid = chars == 0 and (
+            (detail in {"network", "timeout", "audio_failed", "missing_password", "internal"} and http == 0)
+            or (detail == "empty_transcript" and (success or http == 422))
+            or (detail in {"asr_unavailable", "instance_not_listed"} and success)
+            or (detail == "rate_limited" and http == 429)
+            or (detail == "interaction_required" and http in {200, 302, 303, 307, 308, 403})
+            or (detail in {"signin_failed", "oidc", "http_error"} and http >= 100)
+            or detail == "protocol"
+        )
+    return (result, http, chars, words, ms, detail) if valid else None
 
 
-def read_voice(log: Path) -> tuple[str, int, int, str, int, str]:
-    def failure(detail):
-        return "failed", 0, 0, "false", 0, detail
+MISSING_VOICE = ("failed", 0, 0, "false", 0, "missing_evidence")
 
+
+def read_voice(log: Path) -> tuple[tuple[str, int, int, str, int, str], int, bool]:
+    voice = None
+    withheld = 0
+    output_failed = False
     try:
-        with log.open("rb") as stream:
-            raw = stream.read(LINE_LIMIT + 1)
-        match = VOICE_LINE.fullmatch(raw[:-1]) if raw.endswith(b"\n") else None
-        if not match:
-            return failure("missing_evidence")
-        result, http, chars, words, ms, detail = (field.decode("ascii") for field in match.groups())
-        http, chars, ms = int(http), int(chars), int(ms)
-        success = 200 <= http < 300
-        if result == "passed":
-            valid = detail == "ok" and success and words == "true" and chars >= 13
-        elif result == "skipped":
-            valid = detail == "consent_not_granted" and (success or http == 403) and words == "false" and chars == 0
-        elif words != "false":
-            valid = False
-        elif detail == "words_mismatch":
-            valid = success and chars > 0
-        else:
-            valid = chars == 0 and (
-                (detail in {"network", "timeout", "audio_failed", "missing_password", "internal"} and http == 0)
-                or (detail == "empty_transcript" and (success or http == 422))
-                or (detail in {"asr_unavailable", "instance_not_listed"} and success)
-                or (detail == "rate_limited" and http == 429)
-                or (detail == "interaction_required" and http in {200, 302, 303, 307, 308, 403})
-                or (detail in {"signin_failed", "oidc", "http_error"} and http >= 100)
-                or detail == "protocol"
-            )
-        if not valid:
-            return failure("missing_evidence")
-        return result, http, chars, words, ms, detail
-    except OSError:
-        return failure("missing_evidence")
+        with open_log(log) as stream:
+            for raw in private_lines(stream, records_only=False):
+                if raw == VOICE_OUTPUT_ERROR and voice is not None and not output_failed:
+                    output_failed = True
+                    continue
+                parsed = parse_voice(raw) if voice is None else None
+                if parsed is None:
+                    withheld = min(99, withheld + 1)
+                else:
+                    voice = parsed
+    except FileNotFoundError:
+        pass  # Voice is independent of the UI evidence.
+    except (OSError, LogTooLarge):
+        return ("failed", 0, 0, "false", 0, "unreadable_evidence"), 0, False
+    return voice or MISSING_VOICE, withheld, output_failed
 
 
 def stage_window_end(log: Path) -> int | None:
-    with log.open("rb") as stream:
+    with open_log(log) as stream:
         text = stream.read(MAX_LOG + 1)
     if len(text) > MAX_LOG:
         return None
@@ -275,7 +351,7 @@ def collect_stage(directory: Path, simulator: str, started: str) -> tuple[str, .
         ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=True,
             env={key: os.environ[key] for key in ("PATH", "DEVELOPER_DIR") if key in os.environ})
         return parse_stage_log(result.stdout, start_s, end_ms)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, LogTooLarge, subprocess.SubprocessError):
         return UNKNOWN_STAGE
 
 
@@ -302,67 +378,56 @@ def source_excludes_stage_probe(app_source: Path) -> bool:
     return seen == set(STAGE_SOURCE_TOKENS)
 
 
-def render_report(directory: Path, preflight: str, voice_status: str, status: str, password_scan: str,
-                  *, use_private: bool = True, stage: tuple[str, ...] = UNKNOWN_STAGE) -> tuple[bytes, int]:
-    # If sign-in never ran, no credential-aware step scanned the report. Do not
-    # publish even a well-formed voice line from that path: use fixed rows instead.
-    inspect_private = use_private and voice_status == "success" and password_scan == "false"
-    if inspect_private:
-        voice, http, chars, words, ms, detail = read_voice(directory / "voice.log")
-    else:
-        voice, http, chars, words, ms, detail = ("failed", 0, 0, "false", 0, "missing_evidence")
+def render_report(directory: Path, preflight: str, status: str) -> bytes:
+    # Called only by the scanner. Voice can produce evidence even if its
+    # consent gate prevented XCTest from running.
+    records = {}
+    stage = UNKNOWN_STAGE
+    withheld = 0
+    ui_ran = status != "voice_gate"
+    if ui_ran:
+        with open_log(directory / "raw-rehearsal.log") as stream:
+            records, withheld = read_steps(stream)
+        if "open_instance" in records and records["open_instance"][0] != "skipped":
+            stage = collect_stage(directory, os.environ.get("SIMULATOR_ID", ""),
+                                  os.environ.get("REHEARSAL_STARTED_S", ""))
+    voice_data, voice_withheld, voice_output_failed = read_voice(directory / "voice.log")
+    withheld = min(99, withheld + voice_withheld)
+    voice, http, chars, words, ms, detail = voice_data
     preflight_result = "clean" if preflight == "success" else "not_clean"
     rows = [f"[rehearsal] password_preflight_result={preflight_result}\n",
             f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
-    records = []
-    diagnostic = "missing_evidence"
-    if inspect_private:
-        try:
-            with (directory / "raw-rehearsal.log").open("rb") as stream:
-                records = read_steps(stream)
-        except (OSError, ValueError):
-            pass
-        if status != "passed":
-            diagnostic = "test_error"
-            if len(records) == len(STEPS) and all(record[0] != "failed" for record in records):
-                records.pop()  # A runner failure after the last line must not yield a green run.
+    if voice_output_failed:
+        rows.append(VOICE_OUTPUT_ERROR.decode("ascii") + "\n")
+    if not ui_ran:
+        rows.append("[rehearsal] ui_not_run=voice_gate\n")
+    if status == "timeout":
+        rows.append("[rehearsal] xctest=timeout\n")
     ui_failure = "none"
-    ui_blocked = voice_status != "success"
-    if password_scan != "false" and not ui_blocked:
-        diagnostic = "password_scan_blocked"
-    for index, step in enumerate(STEPS):
-        observation = ""
-        if ui_blocked or ui_failure != "none":
-            result, ms, detail = "skipped", 0, "after_failure"
-        elif index < len(records):
-            result, ms, detail, observation = records[index]
-        else:
-            result, ms, detail = "failed", 0, diagnostic
-        if result == "failed":
+    for step in STEPS:
+        result, ms, detail, observation = (records.get(step, ("failed", 0, "missing_evidence", "")) if ui_ran
+                                           else ("skipped", 0, "after_failure", ""))
+        if result == "failed" and ui_failure == "none":
             ui_failure = step
-        if inspect_private and step == "open_instance" and index < len(records) and result != "skipped":
-            observation += "".join(f" {key}={value}" for key, value in zip(STAGE_KEYS, stage, strict=True))
+        if step == "open_instance" and step in records and result != "skipped":
+            # Both tuples come from the fixed five-field stage grammar, on Python 3.9 too.
+            observation += "".join(f" {key}={value}" for key, value in zip(STAGE_KEYS, stage))
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
+    if withheld:
+        rows.append(f"[rehearsal] lines_withheld={withheld}\n")
     failed_step = VOICE_STEP if voice == "failed" else ui_failure
     if failed_step == "none" and preflight != "success":
         failed_step = "preflight_not_clean"
+    if failed_step == "none" and voice_output_failed:
+        failed_step = VOICE_STEP
+    if failed_step == "none" and status != "passed":
+        failed_step = "test_error" if ui_ran else "voice_gate"
+    if failed_step == "none" and withheld:
+        failed_step = "lines_withheld"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
-    return "".join(rows).encode("ascii"), int(failed_step != "none")
-
-
-def publish_report(directory: Path, preflight: str, voice_status: str, password_scan: str) -> int:
-    if password_scan == "false":
-        try:
-            candidate = (directory / "public-report.log").read_bytes()
-            sys.stdout.buffer.write(candidate)
-            return int(not candidate.endswith(b"[rehearsal] overall=passed failed_step=none\n"))
-        except OSError:
-            password_scan = "unknown"
-    candidate, status = render_report(directory, preflight, voice_status, "failed", password_scan, use_private=False)
-    sys.stdout.buffer.write(candidate)
-    return status
+    return "".join(rows).encode("ascii")
 
 
 def transformed_passwords(password: str) -> tuple[bytes, ...]:
@@ -380,6 +445,22 @@ def output_scan(candidate: bytes, password: str) -> str:
     if not password or not candidate or len(candidate) > MAX_LOG:
         return "unknown"
     return "true" if any(value in candidate for value in transformed_passwords(password)) else "false"
+
+
+def scan_publication(candidate: bytes, password: str) -> str:
+    if not password or not 0 < len(candidate) < PUBLIC_REPORT_LIMIT:
+        return "unknown"
+    spellings = transformed_passwords(password)
+    if any(value in SIMULATOR_CLEARED for value in spellings):
+        return "true"
+    # Cleanup runs after the scanner. Certify every possible successful-scan
+    # publication, including the separators between its fixed lines and report.
+    for size in range(len(CLEANUP_TOKENS) + 1):
+        for tokens in combinations(CLEANUP_TOKENS, size):
+            cleanup = PREFIX + b"cleanup=" + (",".join(tokens) or "ok").encode("ascii") + b"\n"
+            if any(value in SCAN_CLEAN_LINE + cleanup + candidate for value in spellings):
+                return "true"
+    return "false"
 
 
 def preflight(directory: Path, marker: str, status: str, expected: str, candidate: bytes) -> str:
@@ -481,8 +562,6 @@ def main(args: list[str]) -> int:
             return int(not isinstance(value, str) or not allowed_origin(value))
         except (KeyError, OSError, TypeError, ValueError):
             return 1
-    if len(args) == 5 and args[0] == "report":
-        return publish_report(Path(args[1]), *args[2:])
     if args == ["synthetic-password"]:
         print('Aa9!/"\\?>' + secrets.token_urlsafe(27))
         return 0
@@ -509,18 +588,30 @@ def main(args: list[str]) -> int:
     if len(args) == 3 and args[0] == "scan-password":
         password = os.environ.pop("TEST_RUNNER_REHEARSAL_PASSWORD", "")
         directory = Path(args[1])
-        result = "unknown"
+        result, reason = "unknown", "scanner_crashed"
+        attestation = ""
         try:
-            stage = collect_stage(directory, os.environ.get("SIMULATOR_ID", ""), os.environ.get("REHEARSAL_STARTED_S", ""))
-            candidate, _ = render_report(directory, os.environ.get("PREFLIGHT", ""), "success", args[2], "false", stage=stage)
-            result = output_scan(candidate + b"[rehearsal] password_in_public_output=false\npassword_scan=false\n",
-                                 password)
-            if result == "false":
-                with (directory / "public-report.log").open("xb") as output:
-                    output.write(candidate)
-        except (OSError, ValueError):
-            result = "unknown"
-        print(result, flush=True)
+            if password and args[2] in {"passed", "failed", "timeout", "voice_gate"}:
+                try:
+                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2])
+                except FileNotFoundError:
+                    reason = "raw_log_missing"
+                except (OSError, LogTooLarge):
+                    reason = "raw_log_unreadable"
+                else:
+                    result = scan_publication(candidate, password)
+                    if result == "false":
+                        with (directory / "public-report.log").open("xb") as output:
+                            if output.write(candidate) != len(candidate):
+                                raise OSError
+                        attestation = hashlib.sha256(candidate).hexdigest()
+            else:
+                reason = "other"
+        except Exception:
+            # No traceback or exception message may reach this credentialed command's output.
+            result, reason = "unknown", "scanner_crashed"
+        print(f"false {attestation}" if result == "false" else f"unknown {reason}" if result == "unknown" else result,
+              flush=True)
         return int(result != "false")
     return 1
 

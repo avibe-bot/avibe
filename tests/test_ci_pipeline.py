@@ -2093,7 +2093,10 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     assert len(cmd_lines) == 1
     tokens = shlex.split(cmd_lines[0])
     script_index = tokens.index("scripts/ci_migration_release_guard_lanes.py")
-    lanes = guard_lanes._parse_args(tokens[script_index + 1 :])
+    guard_args = tokens[script_index + 1 :]
+    args = guard_lanes._parse_args(guard_args)
+    assert not args.list  # The real CI command must execute, not merely list, its targets.
+    lanes = args.lanes
     assert len(lanes) == 4
     expected_targets = {
         "tests/test_migration_release_guard.py",
@@ -2103,6 +2106,8 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
         "tests/test_device_legacy_cut.py",
         "tests/test_device_legacy_notice.py",
         "tests/test_device_legacy_attachment.py",
+        "tests/release_vault_measurement.py::test_released_v3211_compact_vault_pages",
+        "tests/release_vault_measurement.py::test_service_prepared_current_inline_vault_pages",
         "tests/test_device_sealed_health_adopt.py",
         "tests/test_device_sealed_health_upgrade.py",
         "tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]",
@@ -2112,6 +2117,9 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     flattened = [target for lane in lanes for target in lane]
     assert len(flattened) == len(expected_targets)
     assert set(flattened) == expected_targets
+    listed = subprocess.run([sys.executable, str(ROOT / tokens[script_index]), "--list", *guard_args],
+                            capture_output=True, text=True, check=True)
+    assert listed.stdout.splitlines() == [f"[lane {i}] {target}" for i, lane in enumerate(lanes) for target in lane]
 
     # Passing concurrent lanes succeed and emit distinct per-lane JUnit XML files when AVIBE_CI_JUNIT_DIR is set.
     junit_dir = tmp_path / "junit"

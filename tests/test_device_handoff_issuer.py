@@ -192,7 +192,8 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch,
             "SELECT id,callback_session FROM requests WHERE operation='health.connect'"
         ).fetchall()
         assert session_id == 'original'
-    with get_cached_sqlite_engine().begin() as reg:
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path), get_cached_sqlite_engine().begin() as reg:
         reg.execute(agent_sessions.insert().values(id=session_id, agent_backend='fixture', agent_variant='fixture',
                     session_anchor='fixture', native_session_id=session_id, status='active', metadata_json='{}', created_at='2026-01-01', updated_at='2026-01-01'))
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
@@ -451,7 +452,6 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
     import main as service
     from types import SimpleNamespace
     from storage.db import dispose_cached_sqlite_engines
-    from storage.device_migration_target import device_boundary
     from storage.importer import reset_ensured_sqlite_state
     from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 
@@ -460,7 +460,7 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
     private = mobile_store_path()
     copy_released_empty_file(tagged_device_seed, private, tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
-    revision = device_boundary(migrations._script_directory(migrations.alembic_config(main))).revision
+    revision = installed_head()
     try:
         with service._shipping_preparation() as prepare:
             prepare(SimpleNamespace(platform='avibe'))

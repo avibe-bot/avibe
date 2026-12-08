@@ -77,6 +77,8 @@ jobs:
       sensitive: ${{ steps.scope.outputs.sensitive }}
       unit_shards: ${{ steps.scope.outputs.unit_shards }}
       unit_total: ${{ steps.scope.outputs.unit_total }}
+      unit_tia_mode: ${{ steps.scope.outputs.unit_tia_mode }}
+      unit_tia_files: ${{ steps.scope.outputs.unit_tia_files }}
       dispatch_jobs: ${{ steps.scope.outputs.dispatch_jobs }}
       unit_python: ${{ steps.scope.outputs.unit_python }}
       mode: ${{ steps.scope.outputs.mode }}
@@ -744,6 +746,8 @@ jobs:
       - name: Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}
         env:
           CI_UNIT_SHARD_WEIGHTS: "true"
+          CI_UNIT_TEST_SELECTED_FILES: ${{ needs.changes.outputs.unit_tia_files }}
+          CI_TEST_METRICS_MODULES: ${{ github.event_name == 'push' && '1' || '' }}
         run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 4
 
       # Read by scenario-evidence, which proves each covered scenario row's
@@ -999,6 +1003,7 @@ jobs:
           # default shallow checkout fetches no tags, which would leave it with no
           # shipped graph to compare against.
           fetch-depth: 0
+          persist-credentials: false
 
       # Editable installs require the force-included directory; this job only needs the
       # migration chain to import.
@@ -1045,16 +1050,15 @@ jobs:
                    tests/test_github_read_retry.py \
             --lane tests/test_device_sealed_health_upgrade.py \
                    tests/test_device_legacy_attachment.py \
+                   tests/release_vault_measurement.py::test_released_v3211_compact_vault_pages \
+                   tests/release_vault_measurement.py::test_service_prepared_current_inline_vault_pages \
                    tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available \
                    tests/test_device_sealed_health_adopt.py \
                    'tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]' \
                    'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]'
 
-      - name: Exercise the immediately previous published SQLite reader and writer
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python scripts/sqlite_predecessor_contract.py --repo "$GITHUB_REPOSITORY"
-
+      # The separate, credential-free rehearsal owns the bounded live-wheel proof.
+      # This job still checks historical source/tag migrations and owns their JUnit evidence.
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
       - name: Upload junit reports

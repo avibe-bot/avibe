@@ -33,6 +33,7 @@ def released_paired_reset_base(pairing_host, monkeypatch, tagged_device_seed):
     import shutil
     from config import paths
     from storage import mobile_store
+    from tests.fixtures.registry_positions import parent_writer_context
 
     root, calls = pairing_host
     seed = tagged_device_seed('empty-file')
@@ -40,7 +41,8 @@ def released_paired_reset_base(pairing_host, monkeypatch, tagged_device_seed):
     shutil.copytree(seed, root, dirs_exist_ok=True)
     path = mobile_store.mobile_store_path()
     assert path.resolve().is_relative_to(root.resolve()) and not path.samefile(seed / 'state/mobile/mobile.sqlite3')
-    return _finish_paired_reset(root, calls, monkeypatch)
+    with parent_writer_context(monkeypatch, root):
+        return _finish_paired_reset(root, calls, monkeypatch)
 
 
 @pytest.fixture
@@ -342,6 +344,10 @@ def test_finished_unlink_discharges_deferred_local_address_cutoff(released_paire
     cfg, workspace, _ = released_paired_reset_base
     private = mobile_store.mobile_store_path()
     assert private.is_file()
+    from tests.fixtures.registry_positions import parent_missing_application_schema, prepare_uninspected_main
+    reg = paths.get_sqlite_state_path()
+    if parent_missing_application_schema(reg):
+        prepare_uninspected_main(cfg, reg)
     cutoff = '2026-12-05T09:00:00+00:00'
     assert device_health_address.defer_if_unpaired(cutoff)
     with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg:
@@ -421,6 +427,16 @@ def test_worker_finishes_authorized_reset_including_private_health_store(release
     with gate.admitted('reset'), config_file_lock():
         record = reset._seal(cfg)
     if retry_before_move:
+        from config import paths
+        from tests.fixtures.registry_positions import parent_missing_application_schema, prepare_uninspected_main
+        reg = paths.get_sqlite_state_path()
+        if parent_missing_application_schema(reg):
+            # A sealed reset is not authority for the worker to upgrade ordinary storage.
+            assert remote._drive_pending_pairing() == (True, 60)
+            assert reset._read()['phase'] == 'retire' and reset._read()['operation'] == record['operation']
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+                intact(conn)
+            prepare_uninspected_main(cfg, reg)
         from storage import device_detach
         def deny_rename(*args):
             raise PermissionError('fixture: detach denied')

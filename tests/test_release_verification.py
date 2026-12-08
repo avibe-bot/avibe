@@ -404,6 +404,8 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
             assert gate["with"]["release-tag"] == expected_tags[(path.name, job_name)]
             checkout, = [step for step in steps if step.get("with", {}).get("path") == "release-automation"]
             assert f"{action_path}/action.yml" in checkout["with"]["sparse-checkout"].splitlines()
+            assert all(s["with"]["persist-credentials"] is False for s in steps
+                       if s.get("uses", "").startswith("actions/checkout@"))
             dependencies = _step(job, "Install build and test dependencies")
             uv = _step(job, "Install pinned uv")
             assert "pip install -e . build pytest" in dependencies["run"]
@@ -417,38 +419,75 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
     assert builders == set(expected_tags)
 
 
+@pytest.mark.parametrize('activate,observe', [('true', 'false'), ('false', 'false'), ('false', 'true')])
 @pytest.mark.parametrize("status", [0, 42])
-def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status):
+def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status, activate, observe):
     action = yaml.safe_load(
         (ROOT / ".github/actions/sqlite-predecessor-contract/action.yml").read_text(encoding="utf-8")
     )
-    assert action["inputs"]["release-tag"]["required"] is True
+    assert action["inputs"]["release-tag"]["required"] is False
+    assert action["inputs"]["activate"]["default"] == "true"
     assert action["runs"]["using"] == "composite"
     step, = action["runs"]["steps"]
     assert step["shell"] == "bash" and not step.get("continue-on-error")
-    # Preserve the existing historical-tag exception in one shared location.
-    assert step["if"] == "hashFiles('scripts/sqlite_predecessor_contract.py') != ''"
-    assert step["env"] == {"GH_TOKEN": "${{ github.token }}", "RELEASE_TAG": "${{ inputs.release-tag }}"}
+    assert not step.get('if'), 'Missing proof prerequisites must fail, not skip'
+    assert action['inputs']['observe-no-shm']['default'] == 'false'
+    assert step['env'] == {'RELEASE_TAG': '${{ inputs.release-tag }}', 'ACTIVATE': '${{ inputs.activate }}',
+                           'OBSERVE_NO_SHM': '${{ inputs.observe-no-shm }}'}
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / "sqlite_predecessor_contract.py").write_text(
-        "import json, pathlib, sys\n"
-        "pathlib.Path('arguments.json').write_text(json.dumps(sys.argv[1:]))\n"
-        f"raise SystemExit({status})\n"
+    planted = dict.fromkeys(("GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+                            "ACTIONS_ID_TOKEN_REQUEST_URL", "OIDC_TOKEN", "UNRELATED_SECRET"), "planted-negative-control")
+    (scripts / "run_sqlite_predecessor_contract.sh").write_text(
+        "set -eu\n" + "\n".join(f'test -z "${{{key}+present}}"' for key in planted) + "\n"
+        'if [[ "$1" == --check-env ]]; then exit 0; fi\n'
+        'printf "%s\\n" "$@" > arguments.txt\n'
+        f"exit {status}\n"
     )
-    binaries = tmp_path / "bin"
-    binaries.mkdir()
-    (binaries / "python").symlink_to(sys.executable)
     result = subprocess.run(
         ["bash", "-c", step["run"] + "\ntouch packaging-reached"], cwd=tmp_path,
-        env={"PATH": f"{binaries}:{os.defpath}", "GITHUB_REPOSITORY": "fixture/repo",
-             "RELEASE_TAG": "gh-v3.2.5rc22", "GH_TOKEN": "fixture"}, capture_output=True, text=True,
+        env={"PATH": os.defpath, "GITHUB_REPOSITORY": "fixture/repo", "RUNNER_TEMP": str(tmp_path),
+             'RELEASE_TAG': 'gh-v3.2.13rc1', 'ACTIVATE': activate, 'OBSERVE_NO_SHM': observe, **planted}, capture_output=True, text=True,
     )
     assert result.returncode == status, result.stdout + result.stderr
-    assert json.loads((tmp_path / "arguments.json").read_text()) == [
-        "--repo", "fixture/repo", "--release-tag", "gh-v3.2.5rc22", "--activate",
-    ]
+    args = ["--repo", "fixture/repo", "--release-tag", "gh-v3.2.13rc1"]
+    if activate == 'true':
+        args.append('--activate')
+    if observe == 'true':
+        args.append('--observe-no-shm')
+    assert (tmp_path / 'arguments.txt').read_text().splitlines() == args
     assert (tmp_path / "packaging-reached").exists() == (status == 0)
+    (scripts / "run_sqlite_predecessor_contract.sh").unlink()
+    missing = subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path,
+                             env={"PATH": os.defpath, "GITHUB_REPOSITORY": "fixture/repo", "RUNNER_TEMP": str(tmp_path),
+                                  'RELEASE_TAG': 'gh-v3.2.13rc1', 'ACTIVATE': activate, 'OBSERVE_NO_SHM': observe}, capture_output=True)
+    assert missing.returncode != 0
+
+
+def test_predecessor_rehearsal_has_no_publish_authority():
+    path = ROOT / '.github/workflows/sqlite-predecessor-rehearsal.yml'
+    text = path.read_text(encoding='utf-8')
+    workflow = yaml.safe_load(text)
+    job, = workflow['jobs'].values()
+    assert set(workflow[True]) == {'pull_request', 'workflow_dispatch'}
+    assert {'storage/alembic/versions/**', 'storage/migrations.py', 'storage/alembic/env.py'} <= set(
+        workflow[True]['pull_request']['paths'])
+    assert workflow['permissions'] == {'contents': 'read'}
+    assert 'concurrency' in workflow and job.get('timeout-minutes')
+    assert 'permissions' not in job and 'environment' not in job and 'secrets.' not in text
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in job['if']
+    checkout = job['steps'][0]
+    assert checkout['uses'] == _step(_job('publish.yml', 'build'), 'Checkout')['uses'].split()[0]
+    assert checkout['with'] == {'ref': '${{ github.event.pull_request.head.sha || github.sha }}', 'persist-credentials': False}
+    gate, artifact = job['steps'][-2:]
+    assert gate['with']['observe-no-shm'] == 'true'
+    assert not gate.get('continue-on-error')
+    assert artifact['if'] == '${{ !cancelled() }}' and artifact['continue-on-error'] is True
+    assert artifact['with']['path'] == '${{ runner.temp }}/sqlite-proof-no-shm.json'
+    assert gate['uses'] == './.github/actions/sqlite-predecessor-contract' and gate['with']['activate'] == 'false'
+    assert gate['with']['release-tag'] == '${{ inputs.release-tag }}'
+    assert workflow[True]['workflow_dispatch']['inputs']['release-tag']['required'] is False
+    assert not re.search(r'\b(?:git push|gh release|python -m build|--activate)\b', text)
 
 
 def _job(workflow_name: str, job_name: str) -> dict:

@@ -26,6 +26,23 @@ from tests.test_transcript_store_contract import SESSION, _SQLite, _session, _st
 from tests.test_vault_audit_snapshots import _member, _secret_snapshot
 
 
+@pytest.mark.parametrize(('stored_epoch', 'compact', 'tool_projection'), [
+    (2, False, True),
+    (3, True, True),
+    (4, False, False),
+])
+def test_default_writer_gates_preserve_rc9_behavior_by_stored_epoch(stored_epoch, compact, tool_projection):
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+            conn.exec_driver_sql("INSERT INTO state_meta VALUES ('compatibility_epoch', ?)", (str(stored_epoch),))
+            assert compatibility.permits_compact_writes(conn) is compact
+            assert compatibility.permits_tool_trace_suppression(conn) is tool_projection
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture
 def db(tmp_path, monkeypatch, historical_parent_writer):
     path = historical_parent_writer(tmp_path / "writers.sqlite")

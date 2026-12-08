@@ -1070,14 +1070,24 @@ body {
   margin: 0;
 }
 
-/* Page-family glow utilities. Apply on the scrolling main container. */
-.page-glow-console {
+/* Page-family glow utilities. On desktop (md+), applied on the document-scrolling
+   <main> with fixed attachment; on phones (< md), AppShell paints the glow on its
+   non-scrolling viewport shell instead of the overflow-y-auto <main> and drops
+   fixed attachment, so iOS WebKit never repaints a stretched copy into <main>'s
+   scrolled-contents layer clipped to the padded content bounds. */
+@utility page-glow-console {
   background: var(--gradient-console);
   background-attachment: fixed;
+  @media (width < 48rem) {
+    background-attachment: scroll;
+  }
 }
-.page-glow-settings {
+@utility page-glow-settings {
   background: var(--gradient-settings);
   background-attachment: fixed;
+  @media (width < 48rem) {
+    background-attachment: scroll;
+  }
 }
 .page-glow-wizard-welcome {
   background: var(--gradient-wizard-welcome);
@@ -1098,6 +1108,15 @@ body {
 .page-glow-wizard-summary {
   background: var(--gradient-wizard-summary);
   background-attachment: fixed;
+}
+@media (width < 48rem) {
+  .page-glow-wizard-welcome,
+  .page-glow-wizard-backends,
+  .page-glow-wizard-platforms,
+  .page-glow-wizard-slack,
+  .page-glow-wizard-summary {
+    background-attachment: scroll;
+  }
 }
 
 body {
@@ -1985,6 +2004,19 @@ pre,
 }
 .bot-strip-scroller.bot-strip-fade {
   mask-image: linear-gradient(to right, transparent, #000 12px, #000 calc(100% - 28px), transparent);
+}
+/* Mobile capability pill strip: soft edge fade while tabs overflow horizontally. */
+.capability-tabs-fade-right {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.capability-tabs-fade-left {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px);
+  mask-image: linear-gradient(to right, transparent, #000 28px);
+}
+.capability-tabs-fade-both {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
 }
 
 /* Loading without a spinner (ui/design: system/skeleton/*). A list that knows

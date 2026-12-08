@@ -69,7 +69,7 @@ def test_schedule_staging_borrows_the_verified_baseline(tmp_path, monkeypatch, s
 
 @pytest.mark.parametrize('seal_home',['full','slice'],indirect=True)
 @pytest.mark.parametrize('scenario',['mixed','wrong-alias','empty'])
-def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monkeypatch,seal_home,scenario):
+def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monkeypatch,seal_home,scenario,original_cut_graph):
     from storage import device_legacy_cut as cut, device_legacy_notice as notice
     args = ['--'+scenario] if scenario!='wrong-alias' else []
     released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*args)

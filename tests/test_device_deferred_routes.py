@@ -16,7 +16,7 @@ from core import device_channel_release
 from storage import device_cutover as cut
 from tests.fixtures.device_test_helpers import reap_child, register_owned_process
 from tests.test_device_legacy_cut import released_home
-from tests.test_instance_address import LOCAL, NEW, OLD, address, binding, run  # noqa: F401
+from tests.test_instance_address import LOCAL, NEW, OLD, binding, predecessor_address, run  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import binding_admission, binding_reset, device_cutover_handoff as handoff, remote_access, runtime, ui_server
 
@@ -71,7 +71,7 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
         released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty')
     else:
         released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', phase)
-    request.getfixturevalue('address')  # after the released producer selects this test's home
+    request.getfixturevalue('predecessor_address')  # after the released producer selects this test's home
     cfg = V2Config.load()
     cfg.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
     cfg.save()
@@ -83,8 +83,15 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     monkeypatch.setattr(binding_unbind, 'send_original', lambda *a, **kw: 'unbound')
     registry = paths.get_sqlite_state_path()
     private = registry.parent / 'mobile'
+    from tests.fixtures.registry_positions import ordinary_parent_open, parent_missing_application_schema, prepare_uninspected_main
     expected = {'pair': (True, True), 'pending-connect': (None, True), 'no-file': (False, False)}[phase]
-    assert (instance_address._health_connected(), instance_address._health_held()) == expected
+    pending = parent_missing_application_schema(registry)
+    for probe, value in zip((instance_address._health_connected, instance_address._health_held), expected):
+        with ordinary_parent_open(registry):
+            assert probe() == value
+    if phase == 'no-file' and pending:
+        prepare_uninspected_main(cfg, registry)
+        expected = (None, True)  # no mounted private source; the service cannot report known absence
     assert device_channel_release.SHIPS_V1
     if phase != 'no-file':
         root = Path(main.__file__).resolve().parent
@@ -103,7 +110,7 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     with monkeypatch.context() as serving:
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
-            if phase == 'no-file':
+            if phase == 'no-file' and not pending:
                 assert cut.verified_predecessor(db)
             else:
                 row = db.execute('SELECT value_json FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()

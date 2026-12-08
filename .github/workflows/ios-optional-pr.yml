@@ -23,6 +23,10 @@ on:
         required: false
         default: ""
         type: string
+      release_exclusion_proof:
+        description: "Build only: verify DEBUG rehearsal hooks are absent from the unsigned Release App (no credentials)"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -51,7 +55,82 @@ env:
     }
 
 jobs:
+  release-exclusion-proof:
+    if: ${{ inputs.release_exclusion_proof }}
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Verify build-only dispatch
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          FIXTURE_TEST: ${{ inputs.only_fixture_test }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/* ]] || exit 1
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" == "$GITHUB_SHA" && -z "$FIXTURE_TEST" ]] || exit 1
+          [[ "${RUNNER_DEBUG:-0}" != 1 ]] || exit 1
+        shell: bash
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          show-progress: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          package-manager-cache: false
+
+      - name: Prove unsigned simulator App excludes DEBUG-only hooks
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          unset GITHUB_OUTPUT GITHUB_ENV GITHUB_STEP_SUMMARY GITHUB_PATH GITHUB_STATE
+          umask 077
+          debug=false release=false bundle=false private=
+          finish() {
+            local status=$?
+            if [[ -n "$private" ]]; then /bin/rm -rf -- "$private" >/dev/null 2>&1 || status=1; fi
+            printf '[proof] debug_probe_present=%s release_probe_absent=%s release_bundle_scanned=%s\n' \
+              "$debug" "$release" "$bundle"
+            exit "$((status != 0))"
+          }
+          trap finish EXIT
+          trap 'exit 1' INT TERM HUP
+          private="$(/usr/bin/mktemp -d "$RUNNER_TEMP/rehearsal-proof.XXXXXXXX" 2>/dev/null)"
+          (
+            [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 1
+            [[ "$(xcodebuild -version | sed -n '1p')" == "Xcode 27.2" ]] || exit 1
+            [[ "$(xcrun --sdk iphonesimulator --show-sdk-version)" == "27.2" ]] || exit 1
+            /usr/bin/python3 -I ios/scripts/review_rehearsal.py prove-stage-source ios/Avibe
+            python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+            (cd ui && npm ci && npm run build:mobile)
+            python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp \
+              --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+            ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
+          ) > "$private/prepare.log" 2>&1
+          build() {
+            xcodebuild -project ios/Avibe.xcodeproj -scheme Avibe -configuration "$1" \
+              -destination 'generic/platform=iOS Simulator' -derivedDataPath "$private/build" \
+              ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build \
+              > "$private/build.log" 2>&1
+          }
+          build Debug
+          /bin/bash ios/scripts/verify_rehearsal_app_hooks.sh debug \
+            "$private/build/Build/Products/Debug-iphonesimulator/Avibe.app" "$private/strings"
+          debug=true
+          build Release
+          code=0
+          /bin/bash ios/scripts/verify_rehearsal_app_hooks.sh release \
+            "$private/build/Build/Products/Release-iphonesimulator/Avibe.app" "$private/strings" || code=$?
+          if [[ "$code" == 0 || "$code" == 1 ]]; then bundle=true; fi
+          if [[ "$code" == 0 ]]; then release=true; fi
+          [[ "$debug" == true && "$release" == true && "$bundle" == true ]]
+
   prepare:
+    if: ${{ !inputs.release_exclusion_proof }}
     name: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 5

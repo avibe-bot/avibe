@@ -3,28 +3,16 @@ import io
 import json
 import os
 import signal
-import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 
 import pytest
 
 from config import paths
 from tests.fake_pid_helpers import fake_pid
 from vibe import restart_supervisor, runtime
-
-
-@contextmanager
-def child(argv, cwd):
-    proc = subprocess.Popen([sys.executable, *argv], cwd=cwd)
-    try:
-        yield proc
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=5)
+from tests.fixtures.ready_child import READY_SLEEP, SLEEPER_ARGS, ready_child
 
 
 @pytest.fixture
@@ -88,7 +76,7 @@ def test_interrupted_publication_keeps_the_visible_record_verifiable(home, monke
 @pytest.mark.parametrize("legacy", [True, False])
 def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
     path = paths.get_runtime_pid_path() if role == "service" else paths.get_runtime_ui_pid_path()
-    with child(["-c", "import time; time.sleep(60)"], home) as foreign:
+    with ready_child(SLEEPER_ARGS, home) as foreign:
         if legacy:
             path.write_text(str(foreign.pid), encoding="utf-8")
         else:
@@ -96,17 +84,61 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
             with monkeypatch.context() as m:
                 m.setattr(runtime, "process_start_token", lambda pid: "previous boot:previous start")
                 runtime._write_runtime_pid(path, foreign.pid)
+        reads = []
         if role == "ui":
+            if legacy:
+                # Observe the decision's actual input, not a second read after the stop.
+                real_cmdline = runtime.psutil.Process.cmdline
+
+                def observe(process):
+                    if process.pid != foreign.pid:
+                        return real_cmdline(process)
+                    try:
+                        args = real_cmdline(process)
+                    except (runtime.psutil.Error, OSError) as exc:
+                        reads.append(type(exc).__name__)
+                        raise
+                    reads.append("readable-mismatch" if args and args[1:] == SLEEPER_ARGS
+                                 else "unexpected-argv" if args else "empty")
+                    return args
+
+                monkeypatch.setattr(runtime.psutil.Process, "cmdline", observe)
             restart_supervisor._stop_ui_for_restart(frozenset())
         else:
             # Selection saw the former owner; its observation is not signal authority.
             monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: foreign.pid)
             restart_supervisor._stop_service_for_restart(frozenset())
-        assert foreign.poll() is None
+        diagnostic = f"recorded pid={foreign.pid}, stop cmdline={reads or 'not read'}"
+        assert foreign.poll() is None, diagnostic
         if role == "service" and legacy and sys.platform == "linux":
             assert path.read_text() == str(foreign.pid)  # Unconfirmed live service, not a known dead generation.
         else:
-            assert not path.exists()
+            assert not path.exists(), diagnostic
+        if legacy and role == "ui":
+            assert reads == ["readable-mismatch"], diagnostic
+
+
+@pytest.mark.parametrize("unreadable", ["empty", "denied"])
+def test_legacy_ui_stop_keeps_unverifiable_live_record(home, monkeypatch, unreadable):
+    path = paths.get_runtime_ui_pid_path()
+    with ready_child(SLEEPER_ARGS, home) as foreign:
+        path.write_text(str(foreign.pid), encoding="utf-8")
+        real_cmdline = runtime.psutil.Process.cmdline
+        reads = []
+
+        def cannot_verify(process):
+            if process.pid != foreign.pid:
+                return real_cmdline(process)
+            reads.append(process.pid)
+            if unreadable == "empty":
+                return []
+            raise runtime.psutil.AccessDenied(process.pid)
+
+        monkeypatch.setattr(runtime.psutil.Process, "cmdline", cannot_verify)
+        stopped, *_ = restart_supervisor._stop_ui_for_restart(frozenset())
+        assert not stopped and reads == [foreign.pid]
+        assert foreign.poll() is None
+        assert path.read_text() == str(foreign.pid)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="models Linux procfs and pidfd signals")
@@ -241,9 +273,9 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
     for marker in ("vibe/runtime.py", "core/controller.py"):
         (home / marker).parent.mkdir(exist_ok=True)
         (home / marker).touch()
-    (home / "main.py").write_text("import time; time.sleep(60)", encoding="utf-8")
+    (home / "main.py").write_text(READY_SLEEP, encoding="utf-8")
     path = paths.get_runtime_pid_path()
-    with child([str(home / "main.py")], home) as service:
+    with ready_child([str(home / "main.py")], home) as service:
         if record_kind == "legacy":
             path.write_text(str(service.pid), encoding="utf-8")
         elif record_kind == "stale":
@@ -271,12 +303,12 @@ def test_legacy_ui_stop_recognizes_released_entry(home, docker):
     (home / "vibe").mkdir()
     (home / "vibe/__init__.py").touch()
     (home / "vibe/ui_server.py").write_text(
-        "import time\ndef run_ui_server(host, port): time.sleep(60)\n", encoding="utf-8"
+        f"def run_ui_server(host, port):\n    {READY_SLEEP}\n", encoding="utf-8"
     )
     argv = ["-c", "\nfrom vibe.ui_server import run_ui_server\nrun_ui_server('0.0.0.0', 5123)\n"] if docker else (
         runtime.ui_server_argv(sys.executable, "127.0.0.1", 5123)[1:]
     )
-    with child(argv, home) as ui:
+    with ready_child(argv, home) as ui:
         path = paths.get_runtime_ui_pid_path()
         path.write_text(str(ui.pid), encoding="utf-8")
         assert runtime.stop_ui(stop_remote_access=False)
@@ -286,7 +318,7 @@ def test_legacy_ui_stop_recognizes_released_entry(home, docker):
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows terminates via a single process handle")
 def test_pid_reuse_after_term_does_not_escalate(home, monkeypatch):
-    with child(["-c", "import time; time.sleep(60)"], home) as proc:
+    with ready_child(SLEEPER_ARGS, home) as proc:
         path = paths.get_runtime_ui_pid_path()
         runtime._write_runtime_pid(path, proc.pid)
         signals = []
