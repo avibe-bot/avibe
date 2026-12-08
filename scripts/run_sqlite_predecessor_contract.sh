@@ -164,14 +164,14 @@ rm -- "$bootstrap.img"
 rmdir "$bootstrap"
 run_phase exercise "$final" --proof-result /proof/verified.json
 if (( activate )); then
-    # Only the parent applies the three validated literals. All fixture and
+    # Only the parent applies the verified predecessor literal. All fixture and
     # proof processes ran with only /proof writable; no checkout write from jail.
     env -i PATH=/usr/bin:/bin "$python" -B - "$final/verified.json" <<'PY'
 import json, pathlib, sys
 from scripts.sqlite_predecessor_contract import BuildCapabilities, activate_build
 facts = BuildCapabilities(**json.loads(pathlib.Path(sys.argv[1]).read_text()))
 if (type(facts.predecessor_epoch) is not int or facts.predecessor_epoch < 4
-        or facts.compact_writer_epoch is not None or facts.pre_cut_no_copy_epoch != 3):
+        or type(facts.pre_cut_no_copy_epoch) is not int or facts.pre_cut_no_copy_epoch != 3):
     raise SystemExit('Incomplete constrained SQLite release evidence; nothing activated')
 activate_build(facts)
 print(json.dumps({'activated': True, 'verified_capabilities': facts._asdict()}))

@@ -190,24 +190,22 @@ def test_probe_environment_has_no_caller_credentials_routing_or_real_home(tmp_pa
         assert Path(env[key]).is_dir()
 
 
-def test_activation_fills_literals_independently_or_changes_none(tmp_path, monkeypatch):
-    names = ('VERIFIED_PREDECESSOR_EPOCH', 'VERIFIED_COMPACT_WRITER_EPOCH', 'VERIFIED_PRE_CUT_NO_COPY_EPOCH')
+@pytest.mark.parametrize('epoch', [4, None])
+def test_activation_stamps_only_predecessor_and_leaves_writer_literal_unchanged(tmp_path, monkeypatch, epoch):
+    name = 'VERIFIED_PREDECESSOR_EPOCH'
+    line = f'{name}: int | None = None\n'
+    unchanged = 'VERIFIED_COMPACT_WRITER_EPOCH: int | None = 3\nother = 7\n'
     path = tmp_path / 'storage' / 'compatibility.py'
     path.parent.mkdir()
-    lines = [f'{name}: int | None = 3\n' for name in names]
-    path.write_text(''.join(lines) + 'other = 7\n')
+    path.write_text(line + unchanged)
     monkeypatch.setattr(contract, 'ROOT', tmp_path)
-    for proofs in ((4, None, 3), (None, 3, None), (None, None, 3), (None, None, None)):
-        contract.activate_build(contract.BuildCapabilities(*proofs))
-        loaded = runpy.run_path(str(path))
-        assert tuple(loaded[name] for name in names) == proofs and loaded['other'] == 7
-    for index, line in enumerate(lines):
-        for copies in (0, 2):
-            malformed = ''.join(lines[:index] + [line] * copies + lines[index + 1:])
-            path.write_text(malformed)
-            with pytest.raises(RuntimeError, match=f'Missing/ambiguous.*{names[index]}'):
-                contract.activate_build(contract.BuildCapabilities(None, None))
-            assert path.read_text() == malformed
+    contract.activate_build(contract.BuildCapabilities(epoch, 3))
+    assert path.read_text() == f'{name}: int | None = {epoch!r}\n' + unchanged
+    for malformed in (unchanged, line + line + unchanged):
+        path.write_text(malformed)
+        with pytest.raises(RuntimeError, match=f'Missing/ambiguous.*{name}'):
+            contract.activate_build(contract.BuildCapabilities(epoch, 3))
+        assert path.read_text() == malformed
 
 
 def test_projection_contract_ignores_presentation_copy_but_not_identity_or_outcome():
@@ -241,24 +239,22 @@ def test_refusal_control_cannot_activate_a_build():
         contract.main(['--require-refusal', '--activate'])
 
 
-@pytest.mark.parametrize('failure', ['head', 'pre-cut', 'compact-claim', 'unprovisioned'])
+@pytest.mark.parametrize('failure', ['head', 'pre-cut', 'unprovisioned'])
 def test_release_cannot_stamp_with_missing_proof(tmp_path, monkeypatch, failure):
-    from storage import compatibility
-
     path = tmp_path / 'storage/compatibility.py'
     path.parent.mkdir()
     original = 'VERIFIED_PREDECESSOR_EPOCH: int | None = None\n'
     path.write_text(original)
     monkeypatch.setattr(contract, 'ROOT', tmp_path)
-    monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', 3 if failure == 'compact-claim' else None)
     monkeypatch.setattr(contract, '_capacity_volume', lambda: tmp_path)
+
     def exercise(*args):
         if failure == 'unprovisioned':
             raise RuntimeError('Missing dedicated SQLite release-proof volume')
-        return contract.BuildCapabilities(None if failure == 'head' else 4, None, None if failure == 'pre-cut' else 3), 'v3.2.12'
+        return contract.BuildCapabilities(None if failure == 'head' else 4, None if failure == 'pre-cut' else 3), 'v3.2.12'
+
     monkeypatch.setattr(contract, '_exercise_from_seed', exercise)
-    reason = {'head': 'Missing exact stable', 'pre-cut': 'Missing independent pre-cut',
-              'compact-claim': 'enables compact writes', 'unprovisioned': 'Missing dedicated'}
+    reason = {'head': 'Missing exact stable', 'pre-cut': 'Missing independent pre-cut', 'unprovisioned': 'Missing dedicated'}
     with pytest.raises(RuntimeError, match=reason[failure]):
         contract.main(['--release-tag', 'v3.2.13', '--capacity-phase', 'exercise', '--proof-result', str(tmp_path / 'verified.json')])
     assert not (tmp_path / 'verified.json').exists()
@@ -530,7 +526,6 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
         with graph, monkeypatch.context() as env:
             for key, value in contract._probe_env(root).items():
                 env.setenv(key, value)
-            env.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', 3 if historical else None)
             if fallback and not supported and action == 'open-read-only':
                 env.setattr(compatibility, 'supported_reader_epochs', lambda: frozenset({1, 2, 3}))
             try:
@@ -616,7 +611,7 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
         with pytest.raises((AssertionError, RuntimeError), match=errors[loss]):
             contract.verify_predecessor(predecessor, tmp_path, **args)
     else:
-        assert contract.verify_predecessor(predecessor, tmp_path, **args) == (4, None, None)
+        assert contract.verify_predecessor(predecessor, tmp_path, **args) == (4, None)
         assert used.index((writer, 'epoch3-seed')) < used.index((candidate, 'prepare-head')) < used.index((candidate, 'write-head'))
         assert used.index((candidate, 'write-head')) < used.index((predecessor, 'exercise')) < used.index((candidate, 'verify'))
 
@@ -723,7 +718,7 @@ def test_source_fixture_proves_unsupported_reader_refusal_is_not_a_capability_pa
         with pytest.raises(RuntimeError, match='cannot admit crossed candidate epoch'):
             contract.verify_predecessor(predecessor, tmp_path, **args)
     else:
-        assert contract.verify_predecessor(predecessor, tmp_path, **args) == (None, None, None)
+        assert contract.verify_predecessor(predecessor, tmp_path, **args) == (None, None)
 
 
 def test_source_preparation_must_reach_head_before_any_candidate_write(tmp_path, monkeypatch):

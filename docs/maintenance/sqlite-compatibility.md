@@ -232,7 +232,7 @@ Rolling back to a pre-protocol binary requires the bridge-time backup with all
 writers stopped; restoring it discards later writes. **Once that backup expires,
 rollback to a pre-bridge binary is unsupported.**
 
-### The released predecessor and three independent build literals
+### The released predecessor and the release build stamp
 
 The `sqlite-predecessor-contract` action runs before release packaging, not on
 start or update. It seeds a paired home with compact history using the
@@ -284,15 +284,16 @@ refusal check on the final volume.
 - `VERIFIED_PREDECESSOR_EPOCH` applies only to a compatible, tested published
   predecessor and the migration snapshot policy. Skipping a snapshot still
   requires an additive same-epoch path and complete import receipts.
-- `VERIFIED_COMPACT_WRITER_EPOCH` stays `None` for this cut contract. It grants
-  compact application writes, not migration policy. History written by
-  `v3.2.11` does not qualify the candidate as an epoch-3 writer. Existing
-  references remain readable; unqualified writers use inline data and retain
-  physical traces.
-- `VERIFIED_PRE_CUT_NO_COPY_EPOCH` preserves the independently exercised
-  pre-cut policy: the released `v3.2.9` additive upgrade through 0106 and the
-  exact 0088→0089 clone-first, low-space and rollback controls. It grants no
-  compact writer or crossed fallback capability.
+- **Known-by-design:** The guard does not change the compact writer policy
+  shipped since rc1. With the existing literal of `3`, stored epoch 2 permits
+  eligible tool projection only; epoch 3 permits compact application writes
+  and eligible tool projection; epoch 4 permits neither. The #4510 lead owns
+  re-keying those rules in a later product PR. The released `v3.2.11` seed
+  exercises reading compact history; it does not certify a new compact writer.
+- The released `v3.2.9` additive upgrade through 0106 and the exact 0088→0089
+  clone-first, low-space and rollback checks are required evidence. They do not
+  stamp a runtime capability or grant crossed fallback credit. The only build
+  literal this guard fills is `VERIFIED_PREDECESSOR_EPOCH`.
 
 Missing evidence blocks packaging, never startup. Source/tag fixtures and
 mechanism controls cannot substitute for released wheel evidence. There is no

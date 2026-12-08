@@ -3,7 +3,7 @@
 
 Ordinary CI labels the published binary it tested. The 3.2.13 release promise
 requires stable v3.2.12, the real service and a same-home write round trip.
-Only then may publishing activate proven build literals. Isolated -I probe
+Only then may publishing stamp the verified predecessor epoch. Isolated -I probe
 children import the selected wheel, not this checkout's product modules.
 """
 from __future__ import annotations
@@ -649,7 +649,6 @@ def _column_values(conn: sqlite3.Connection, table: str) -> dict[tuple, tuple]:
 
 class BuildCapabilities(NamedTuple):
     predecessor_epoch: int | None
-    compact_writer_epoch: int | None
     pre_cut_no_copy_epoch: int | None = None
 
 
@@ -874,6 +873,8 @@ def _cut_probe(action: str, interpreter: Path, identity: dict, home: Path) -> di
 
 def _seed_cut(candidate: Path, history_python: Path, home: Path) -> dict:
     profile = run_probe(candidate, 'contract-profile', home)
+    # Only the released seed writer's compact setting is evidence.
+    profile.pop('compact', None)
     if not Path(profile['storage']).is_relative_to(candidate.parent.parent) or not profile['cut']:
         raise RuntimeError(f'Candidate proof did not import the installed cut-bearing wheel: {profile}')
     history = run_probe(history_python, 'contract-profile', home)
@@ -1034,11 +1035,11 @@ def verify_predecessor(python: Path, home: Path, *, expected_version: str, requi
             raise RuntimeError('The cut proof needs both an installed candidate and a released compact-history writer')
         seed = seed if seed is not None else _seed_cut(candidate, history_python, home)
         epoch = _verify_cut_release(python, candidate, home, identity, strict=strict, seed=seed)
-        return BuildCapabilities(epoch, None)
+        return BuildCapabilities(epoch)
     predecessor_epoch = _verify_migration(python, home, identity["supported_epochs"])
     if require_refusal and predecessor_epoch is not None:
         raise RuntimeError('The negative floor control unexpectedly admitted the candidate')
-    proofs = BuildCapabilities(predecessor_epoch, None)
+    proofs = BuildCapabilities(predecessor_epoch)
     print(json.dumps({"verified_capabilities": proofs._asdict()}), flush=True)
     return proofs
 
@@ -1123,20 +1124,16 @@ def _verify_future_schema(python: Path, home: Path, supported_epochs: list[int],
 
 
 def activate_build(proofs: BuildCapabilities) -> None:
-    approved = {'predecessor_epoch': proofs.predecessor_epoch, 'compact_writer_epoch': proofs.compact_writer_epoch,
-                'pre_cut_no_copy_epoch': proofs.pre_cut_no_copy_epoch}
-    if any(epoch is not None and (type(epoch) is not int or epoch < 1) for epoch in approved.values()):
-        raise RuntimeError('Invalid SQLite capability literal')
-    path = ROOT / "storage" / "compatibility.py"
-    source = path.read_text(encoding="utf-8")
-    for name, epoch in (("VERIFIED_PREDECESSOR_EPOCH", proofs.predecessor_epoch),
-                        ('VERIFIED_COMPACT_WRITER_EPOCH', proofs.compact_writer_epoch),
-                        ('VERIFIED_PRE_CUT_NO_COPY_EPOCH', proofs.pre_cut_no_copy_epoch)):
-        prefix = f"{name}: int | None = "
-        source, count = re.subn(rf"(?m)^{re.escape(prefix)}(?:None|[1-9][0-9]*)$", prefix + repr(epoch), source)
-        if count != 1 or len(re.findall(rf"(?m)^{name}\b", source)) != 1:
-            raise RuntimeError(f"Missing/ambiguous build capability literal: {name}")
-    path.write_text(source, encoding="utf-8")
+    name, epoch = 'VERIFIED_PREDECESSOR_EPOCH', proofs.predecessor_epoch
+    if epoch is not None and (type(epoch) is not int or epoch < 1):
+        raise RuntimeError('Invalid SQLite predecessor epoch')
+    path = ROOT / 'storage' / 'compatibility.py'
+    source = path.read_text(encoding='utf-8')
+    prefix = f'{name}: int | None = '
+    source, count = re.subn(rf'(?m)^{re.escape(prefix)}(?:None|[1-9][0-9]*)$', prefix + repr(epoch), source)
+    if count != 1 or len(re.findall(rf'(?m)^{name}\b', source)) != 1:
+        raise RuntimeError(f'Missing/ambiguous build capability literal: {name}')
+    path.write_text(source, encoding='utf-8')
 
 
 class PublishedWheelIdentity(TypedDict):
@@ -1427,7 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default="avibe-bot/avibe")
     parser.add_argument("--release-tag", help="Target being published (excluded from predecessor selection)")
-    parser.add_argument('--activate', action='store_true', help='Fill independently proven release build capability literals')
+    parser.add_argument('--activate', action='store_true', help='Stamp the proven predecessor epoch in the release build')
     parser.add_argument("--require-refusal", action="store_true", help="Negative floor control: require unsupported-reader refusal, never activate")
     parser.add_argument('--probe', choices=('identity', 'prepare-head', 'post-cut-openers', 'seed', 'seed-head',
                                             'open', 'open-read-only',
@@ -1479,16 +1476,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('Run the two-volume proof via scripts/run_sqlite_predecessor_contract.sh')
     proofs, predecessor = _exercise_from_seed(args.repo, args.release_tag, work)
     strict = _requires_3212(args.release_tag)
-    from storage.compatibility import VERIFIED_COMPACT_WRITER_EPOCH, VERIFIED_PRE_CUT_NO_COPY_EPOCH, VERIFIED_PREDECESSOR_EPOCH
+    from storage.compatibility import VERIFIED_PREDECESSOR_EPOCH
 
     if strict and proofs.predecessor_epoch != 4:
         raise RuntimeError('Missing exact stable v3.2.12 crossed read/write proof')
     # Publishing reruns the tests, not the decision to drop a reviewed source claim.
     if VERIFIED_PREDECESSOR_EPOCH is not None and VERIFIED_PREDECESSOR_EPOCH != proofs.predecessor_epoch:
         raise RuntimeError('This source enables head no-copy without a passing published-predecessor contract')
-    if VERIFIED_COMPACT_WRITER_EPOCH is not None and VERIFIED_COMPACT_WRITER_EPOCH != proofs.compact_writer_epoch:
-        raise RuntimeError('This source enables compact writes without a passing epoch-3 writer contract')
-    if proofs.pre_cut_no_copy_epoch != VERIFIED_PRE_CUT_NO_COPY_EPOCH or proofs.pre_cut_no_copy_epoch != 3:
+    # Pre-cut no-copy remains a required observation, never a source stamp.
+    if type(proofs.pre_cut_no_copy_epoch) is not int or proofs.pre_cut_no_copy_epoch != 3:
         raise RuntimeError('Missing independent pre-cut no-copy and clone/space proof')
     if proofs.predecessor_epoch is None and (args.release_tag or predecessor != COMPACT_HISTORY_TAG):
         raise RuntimeError('Missing crossed published-predecessor proof')

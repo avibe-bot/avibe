@@ -26,6 +26,23 @@ from tests.test_transcript_store_contract import SESSION, _SQLite, _session, _st
 from tests.test_vault_audit_snapshots import _member, _secret_snapshot
 
 
+@pytest.mark.parametrize(('stored_epoch', 'compact', 'tool_projection'), [
+    (2, False, True),
+    (3, True, True),
+    (4, False, False),
+])
+def test_default_writer_gates_preserve_rc9_behavior_by_stored_epoch(stored_epoch, compact, tool_projection):
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+            conn.exec_driver_sql("INSERT INTO state_meta VALUES ('compatibility_epoch', ?)", (str(stored_epoch),))
+            assert compatibility.permits_compact_writes(conn) is compact
+            assert compatibility.permits_tool_trace_suppression(conn) is tool_projection
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture
 def db(tmp_path, monkeypatch, historical_parent_writer):
     path = historical_parent_writer(tmp_path / "writers.sqlite")
@@ -103,9 +120,7 @@ def test_shared_gate_requires_both_proof_and_boundary(db, audit_store, monkeypat
     # Give the migration proof the opposite answer. It cannot authorize or
     # disable any of these writes, including when a later head is refused.
     monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", None if proof == 3 else 3)
-    monkeypatch.setattr(compatibility, 'VERIFIED_PRE_CUT_NO_COPY_EPOCH', None if proof == 3 else 3)
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", proof)
-    assert compatibility.epoch3_parent_proven() is (proof != 3)
     with audit_store.begin() as conn:
         conn.execute(state_meta.update().where(state_meta.c.key == 'compatibility_epoch').values(value_json=str(epoch)))
         # This unit varies the writer gate, not the contents of a captured policy.
@@ -113,7 +128,7 @@ def test_shared_gate_requires_both_proof_and_boundary(db, audit_store, monkeypat
         body = json.loads(conn.execute(select(vault_audit.c.delivery)).scalar_one())
         assert ('ref' in body['_resource_access_snapshot']) is compact
     with db.begin() as conn:
-        conn.execute(state_meta.update().where(state_meta.c.key == 'compatibility_epoch').values(value_json=str(epoch)))
+        conn.execute(state_meta.update().where(state_meta.c.key == "compatibility_epoch").values(value_json=str(epoch)))
         assert compatibility.permits_compact_writes(conn) is compact
         observation = catalog()
         skill_observability.record(conn, observation, enabled=lambda: True, now=NOW)

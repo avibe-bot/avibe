@@ -300,10 +300,6 @@ def test_exact_boundary_clones_before_reserve_or_copies_or_omits(predecessor, mo
         history = conn.execute("SELECT * FROM agent_events").fetchall()
     capacity(monkeypatch, 10**12 if kind == "copy" else 1)
     monkeypatch.setattr(backups, "_clone_file", shutil.copyfile if kind == "clone" else unsupported)
-    from storage import compatibility
-
-    # The historical backup path is still eligible with verbose application writes.
-    monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', None)
     decision = migrations.preflight_for_write(path)
     assert decision.clone_first_backup and decision.imports_complete and not decision.skip_snapshot
     result = migrations.run_migrations(path)
@@ -357,9 +353,7 @@ def test_real_clone_errors_never_authorize_omission(predecessor, monkeypatch, er
 def test_unproved_paths_keep_reserve_before_any_clone(predecessor, monkeypatch, tmp_path, invalid):
     if invalid == "proof":
         from storage import compatibility
-        monkeypatch.setattr(compatibility, 'VERIFIED_PRE_CUT_NO_COPY_EPOCH', None)
-        # Compact writing alone cannot grant clone-first or low-space omission.
-        monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', 3)
+        monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', None)
     elif invalid == "old-target":
         # An actual older database must not gain the exception for its batch.
         predecessor = tmp_path / "older.sqlite"
