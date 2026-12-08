@@ -126,6 +126,7 @@ const SettingsModelsPage = lazy(() =>
 );
 import { ModelHubCapabilityGate } from './components/settings/models/ModelHubCapabilityGate';
 import { MODEL_HUB_SETTINGS_PATH } from './components/settings/models/modelHubRoutes';
+import { SETTINGS_LANDING_PATH } from './lib/adminNavigation';
 import { settingsOverlayOriginFromState, SETUP_VISIT_SETTINGS_PATHS } from './lib/settingsOverlay';
 import { isSetupComplete } from './lib/setupState';
 import { isNativeShell, onNativePushOpened } from './lib/native';
@@ -958,6 +959,20 @@ const PwaRouteMemory = () => {
   return null;
 };
 
+const InstanceManageGate = ({ children }: { children: React.ReactNode }) => {
+  const { capabilities, provisional } = useInstanceAuthorization();
+  if (provisional) return null;
+  if (!capabilities.can_manage_instance) return <Navigate to={SETTINGS_LANDING_PATH} replace />;
+  return <>{children}</>;
+};
+
+const InstanceOwnerGate = ({ children }: { children: React.ReactNode }) => {
+  const { capabilities, provisional } = useInstanceAuthorization();
+  if (provisional) return null;
+  if (!capabilities.is_instance_owner) return <Navigate to={SETTINGS_LANDING_PATH} replace />;
+  return <>{children}</>;
+};
+
 const settingsRoute = () => (
   <Route path="/settings" element={<SettingsLayout />}>
     <Route index element={null} />
@@ -969,7 +984,10 @@ const settingsRoute = () => (
     <Route path="notifications" element={<SettingsNotificationsPage />} />
     <Route path="shortcuts" element={<SettingsShortcutsPage />} />
     <Route path="microphone" element={<SettingsMicrophonePage />} />
-    <Route path="computer-use" element={<SettingsComputerUsePage />} />
+    <Route
+      path="computer-use"
+      element={<InstanceManageGate><SettingsComputerUsePage /></InstanceManageGate>}
+    />
     <Route path="service" element={<SettingsServicePage />} />
     <Route path="platforms" element={<SettingsPlatformsPage />} />
     <Route path="platforms/groups" element={<ChannelList isPage />} />
@@ -1000,9 +1018,18 @@ const settingsRoute = () => (
     <Route path="diagnostics" element={<SettingsDiagnosticsPage />} />
     <Route path="diagnostics/logs" element={<SettingsLogsPage />} />
     <Route path="access" element={<PermissionsPage />} />
-    <Route path="experimental" element={<SettingsExperimentalPage />} />
-    <Route path="experimental/source-filter" element={<SettingsSourceFilterPage />} />
-    <Route path="experimental/voicebox" element={<SettingsVoiceboxPage />} />
+    <Route
+      path="experimental"
+      element={<InstanceOwnerGate><SettingsExperimentalPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/source-filter"
+      element={<InstanceOwnerGate><SettingsSourceFilterPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/voicebox"
+      element={<InstanceOwnerGate><SettingsVoiceboxPage /></InstanceOwnerGate>}
+    />
   </Route>
 );
 
