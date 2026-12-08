@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import errno
 import getpass
+import io
 import json
 import logging
 import math
@@ -26,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import dedent
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -225,11 +228,57 @@ _POST_SEPARATOR_COMMAND_SPECS: dict[tuple[str, str], tuple[str, int]] = {
 }
 
 
+class _ParserCapture(NamedTuple):
+    stdout: io.StringIO
+    stderr: io.StringIO
+    stderr_encoding: str
+    terminal_columns: int | None
+
+
+_PARSER_CAPTURE: ContextVar[_ParserCapture | None] = ContextVar("avibe_cli_parser_capture", default=None)
+
+
+@contextlib.contextmanager
+def _capture_parser_io(
+    *,
+    stderr_encoding: str = "utf-8",
+    terminal_columns: int | None = None,
+):
+    """Capture argparse help/usage/error output for one request without touching process stdio."""
+    capture = _ParserCapture(
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        stderr_encoding=stderr_encoding,
+        terminal_columns=terminal_columns,
+    )
+    token = _PARSER_CAPTURE.set(capture)
+    try:
+        yield capture.stdout, capture.stderr
+    finally:
+        _PARSER_CAPTURE.reset(token)
+
+
 class VibeArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         self.error_help_command = kwargs.pop("error_help_command", None)
         self.error_hint = kwargs.pop("error_hint", None)
         super().__init__(*args, **kwargs)
+
+    def _get_formatter(self):
+        capture = _PARSER_CAPTURE.get()
+        if capture is not None and capture.terminal_columns is not None:
+            width = capture.terminal_columns - 2 if capture.terminal_columns > 2 else capture.terminal_columns
+            return self.formatter_class(prog=self.prog, width=width)
+        return super()._get_formatter()
+
+    def _print_message(self, message, file=None):
+        capture = _PARSER_CAPTURE.get()
+        if capture is not None:
+            if message:
+                target = capture.stdout if file is sys.stdout else capture.stderr
+                target.write(message)
+            return
+        super()._print_message(message, file=file)
 
     def parse_args(self, args=None, namespace=None):
         parsed_args = list(sys.argv[1:] if args is None else args)
@@ -276,7 +325,9 @@ class VibeArgumentParser(argparse.ArgumentParser):
             payload["hint"] = self.error_hint
         if self.error_help_command:
             payload["help_command"] = self.error_help_command
-        self.exit(2, _json_text(payload, stream=sys.stderr) + "\n")
+        capture = _PARSER_CAPTURE.get()
+        stream = SimpleNamespace(encoding=capture.stderr_encoding) if capture is not None else sys.stderr
+        self.exit(2, _json_text(payload, stream=stream) + "\n")
 
 
 class TaskCliError(ValueError):
@@ -1153,6 +1204,22 @@ def _paginated_fields(page_result, *, command: list[str], include_next_command: 
     return fields
 
 
+def _definition_list_payload(
+    page_result,
+    *,
+    payload_for_item,
+    command: list[str],
+    scope: "SessionListScope",
+) -> dict:
+    item_payloads = [payload_for_item(item) for item in page_result.items]
+    return _cli_payload(
+        "run_definitions",
+        **scope.payload(),
+        definitions=item_payloads,
+        **_paginated_fields(page_result, command=command),
+    )
+
+
 def _print_definition_list_payload(
     page_result,
     *,
@@ -1160,12 +1227,16 @@ def _print_definition_list_payload(
     command: list[str],
     scope: "SessionListScope",
 ) -> None:
-    item_payloads = [payload_for_item(item) for item in page_result.items]
-    _print_cli_payload(
-        "run_definitions",
-        **scope.payload(),
-        definitions=item_payloads,
-        **_paginated_fields(page_result, command=command),
+    print(
+        _json_text(
+            _definition_list_payload(
+                page_result,
+                payload_for_item=payload_for_item,
+                command=command,
+                scope=scope,
+            ),
+            stream=sys.stdout,
+        )
     )
 
 
@@ -3724,7 +3795,12 @@ def _add_session_scope_args(parser, *, items: str) -> None:
     )
 
 
-def _resolve_session_list_scope(args, *, help_command: str) -> SessionListScope:
+def _resolve_session_list_scope(
+    args,
+    *,
+    help_command: str,
+    caller_env: Optional[Mapping[str, str]] = None,
+) -> SessionListScope:
     if getattr(args, "global_scope", False):
         return SessionListScope()
     explicit = getattr(args, "session_id", None)
@@ -3738,7 +3814,7 @@ def _resolve_session_list_scope(args, *, help_command: str) -> SessionListScope:
                 help_command=help_command,
             )
         return SessionListScope(session_id=session_id)
-    session_id = _default_session_id_from_caller(caller_context_from_env())
+    session_id = _default_session_id_from_caller(caller_context_from_env(caller_env))
     if not session_id:
         raise TaskCliError(
             "This list defaults to the caller Session, and no Avibe Agent caller Session is set.",
@@ -4306,6 +4382,53 @@ def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
     return texts
 
 
+def _who_read_result(
+    args,
+    *,
+    caller_env: Optional[Mapping[str, str]] = None,
+    engine: Any = None,
+) -> tuple[bool, Any]:
+    """Return ``(is_json_payload, data)`` for a read-only ``vibe who`` invocation."""
+    from core.services.who import Roster, WhoNotFound
+    from vibe.who_output import render
+
+    caller_context = caller_context_from_env(caller_env)
+    caller = _default_session_id_from_caller(caller_context)
+    target = args.session_id
+    now = datetime.now(timezone.utc)
+    if target and args.all:
+        raise ValueError("--all cannot be used with --session-id.")
+    owned_engine = engine is None
+    if owned_engine:
+        engine = _open_session_engine(read_only=True)
+    try:
+        with engine.connect() as conn:
+            # sqlite3 does not begin a read transaction for a bare SELECT.
+            # Pin one snapshot before even the Bot lookup, through ranking and
+            # row assembly. Releasing the transaction before returning to a pool
+            # prevents holding an idle read snapshot open.
+            conn.exec_driver_sql("BEGIN")
+            try:
+                payload = Roster(conn, caller, now).snapshot(
+                    session_id=target,
+                    handle=args.bot,
+                    all_rows=args.all,
+                )
+            finally:
+                try:
+                    conn.exec_driver_sql("ROLLBACK")
+                except Exception:
+                    pass
+    except WhoNotFound as exc:
+        raise TaskCliError(str(exc), code="not_found") from exc
+    finally:
+        if owned_engine:
+            engine.dispose()
+    if args.json:
+        return True, _cli_payload("who", **payload)
+    return False, render(payload)
+
+
 def cmd_who(args) -> int:
     from core.services.who import Roster, WhoNotFound, set_line
     from vibe.who_output import render
@@ -4313,34 +4436,37 @@ def cmd_who(args) -> int:
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
+        if not setting:
+            is_json, data = _who_read_result(args)
+            if is_json:
+                print(_json_text(data, stream=sys.stdout))
+            else:
+                print(data)
+            return 0
         caller_context = caller_context_from_env()
         caller = _default_session_id_from_caller(caller_context)
         target = args.session_id
         now = datetime.now(timezone.utc)
-        if setting:
-            if target or args.bot or args.all:
-                raise ValueError('vibe who set writes only the caller Session\'s own line.')
-            if not caller:
-                raise TaskCliError(
-                    'vibe who set requires an Avibe Agent caller Session.',
-                    code='missing_caller_session',
-                    hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
-                    help_command='vibe who set --help',
-                )
-            target = caller
-        elif target and args.all:
-            raise ValueError('--all cannot be used with --session-id.')
-        engine = _open_session_engine(read_only=not setting)
+        if target or args.bot or args.all:
+            raise ValueError('vibe who set writes only the caller Session\'s own line.')
+        if not caller:
+            raise TaskCliError(
+                'vibe who set requires an Avibe Agent caller Session.',
+                code='missing_caller_session',
+                hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
+                help_command='vibe who set --help',
+            )
+        target = caller
+        engine = _open_session_engine(read_only=False)
         try:
-            if setting:
-                with engine.begin() as conn:
-                    set_line(conn, target, None if args.clear else args.line or '', now)
+            with engine.begin() as conn:
+                set_line(conn, target, None if args.clear else args.line or '', now)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
                 # row assembly. Closing the connection releases it before rendering.
                 conn.exec_driver_sql("BEGIN")
-                payload = Roster(conn, None if setting else caller, now).snapshot(
+                payload = Roster(conn, None, now).snapshot(
                     session_id=target, handle=args.bot, all_rows=args.all)
         finally:
             engine.dispose()
@@ -4995,14 +5121,15 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
         raise
 
 
-def cmd_task_list(
+def _task_list_payload(
     *,
     scope: SessionListScope,
     include_finished: bool = False,
     query: Optional[str] = None,
     page_request: PageRequest = PageRequest(),
-):
-    with _definition_read_store() as store:
+    reader: SQLiteBackgroundTaskStore | None = None,
+) -> dict:
+    with _definition_read_store(reader) as store:
         page_result = store.list_scheduled_tasks_page(
             query=query,
             session_id=scope.session_id,
@@ -5014,11 +5141,31 @@ def cmd_task_list(
     if include_finished:
         command.append("--include-finished")
     _add_optional_arg(command, "--q", query)
-    _print_definition_list_payload(
+    return _definition_list_payload(
         page_result,
         payload_for_item=lambda task: _task_projection_payload(task, brief=True),
         command=command,
         scope=scope,
+    )
+
+
+def cmd_task_list(
+    *,
+    scope: SessionListScope,
+    include_finished: bool = False,
+    query: Optional[str] = None,
+    page_request: PageRequest = PageRequest(),
+):
+    print(
+        _json_text(
+            _task_list_payload(
+                scope=scope,
+                include_finished=include_finished,
+                query=query,
+                page_request=page_request,
+            ),
+            stream=sys.stdout,
+        )
     )
     return 0
 
@@ -8137,48 +8284,62 @@ def cmd_model_requests_export(args):
         return _model_request_error(exc, help_command=help_command)
 
 
+def _runs_list_payload(
+    args,
+    *,
+    caller_env: Optional[Mapping[str, str]] = None,
+    request_store: Any = None,
+) -> dict:
+    scope = _resolve_session_list_scope(
+        args,
+        help_command="vibe runs list --help",
+        caller_env=caller_env,
+    )
+    page_request = _page_request_from_args(args, help_command="vibe runs list --help")
+    created_after = _parse_cli_time_filter(
+        getattr(args, "created_after", None),
+        field_name="--created-after",
+        help_command="vibe runs list --help",
+    )
+    created_before = _parse_cli_time_filter(
+        getattr(args, "created_before", None),
+        field_name="--created-before",
+        help_command="vibe runs list --help",
+    )
+    store = request_store if request_store is not None else _task_request_store(read_only=True)
+    result = store.list_runs_page(
+        status=getattr(args, "status", None),
+        run_type=getattr(args, "type", None),
+        agent_name=getattr(args, "agent", None),
+        agent_backend=getattr(args, "backend", None),
+        session_id=scope.session_id,
+        definition_id=getattr(args, "definition_id", None),
+        created_after=created_after,
+        created_before=created_before,
+        query=getattr(args, "query", None),
+        page_request=page_request,
+        newest_first=True,
+    )
+    command = ["vibe", "runs", "list", *scope.command_args()]
+    _add_optional_arg(command, "--status", getattr(args, "status", None))
+    _add_optional_arg(command, "--type", getattr(args, "type", None))
+    _add_optional_arg(command, "--agent", getattr(args, "agent", None))
+    _add_optional_arg(command, "--backend", getattr(args, "backend", None))
+    _add_optional_arg(command, "--definition-id", getattr(args, "definition_id", None))
+    _add_optional_arg(command, "--created-after", created_after)
+    _add_optional_arg(command, "--created-before", created_before)
+    _add_optional_arg(command, "--q", getattr(args, "query", None))
+    return _cli_payload(
+        "agent_runs",
+        **scope.payload(),
+        runs=[_run_payload(run, brief=True) for run in result.items],
+        **_paginated_fields(result, command=command),
+    )
+
+
 def cmd_runs_list(args):
     try:
-        scope = _resolve_session_list_scope(args, help_command="vibe runs list --help")
-        page_request = _page_request_from_args(args, help_command="vibe runs list --help")
-        created_after = _parse_cli_time_filter(
-            getattr(args, "created_after", None),
-            field_name="--created-after",
-            help_command="vibe runs list --help",
-        )
-        created_before = _parse_cli_time_filter(
-            getattr(args, "created_before", None),
-            field_name="--created-before",
-            help_command="vibe runs list --help",
-        )
-        result = _task_request_store(read_only=True).list_runs_page(
-            status=getattr(args, "status", None),
-            run_type=getattr(args, "type", None),
-            agent_name=getattr(args, "agent", None),
-            agent_backend=getattr(args, "backend", None),
-            session_id=scope.session_id,
-            definition_id=getattr(args, "definition_id", None),
-            created_after=created_after,
-            created_before=created_before,
-            query=getattr(args, "query", None),
-            page_request=page_request,
-            newest_first=True,
-        )
-        command = ["vibe", "runs", "list", *scope.command_args()]
-        _add_optional_arg(command, "--status", getattr(args, "status", None))
-        _add_optional_arg(command, "--type", getattr(args, "type", None))
-        _add_optional_arg(command, "--agent", getattr(args, "agent", None))
-        _add_optional_arg(command, "--backend", getattr(args, "backend", None))
-        _add_optional_arg(command, "--definition-id", getattr(args, "definition_id", None))
-        _add_optional_arg(command, "--created-after", created_after)
-        _add_optional_arg(command, "--created-before", created_before)
-        _add_optional_arg(command, "--q", getattr(args, "query", None))
-        payload = {
-            **scope.payload(),
-            "runs": [_run_payload(run, brief=True) for run in result.items],
-            **_paginated_fields(result, command=command),
-        }
-        _print_cli_payload("agent_runs", **payload)
+        print(_json_text(_runs_list_payload(args), stream=sys.stdout))
         return 0
     except Exception as exc:
         _print_task_error(exc, help_command="vibe runs list --help")
@@ -9017,26 +9178,33 @@ def _open_session_engine(*, read_only: bool = False):
     return create_sqlite_engine(paths.get_sqlite_state_path(), read_only=read_only)
 
 
-def cmd_session_list(args):
-    try:
-        platform = getattr(args, "type", None)
-        if platform:
-            _validate_session_type(platform)
-        mine_session_id = None
-        if getattr(args, "mine", False):
-            mine_session_id = _default_session_id_from_caller(caller_context_from_env())
-            if not mine_session_id:
-                raise TaskCliError(
-                    "--mine needs the caller Session from an Avibe Agent shell.",
-                    code="missing_caller_session",
-                    hint="Run it from an Avibe Agent shell, or omit --mine to list all visible Sessions.",
-                    help_command="vibe session list --help",
-                )
-        project_name = getattr(args, "project", None)
-        page_request = _page_request_from_args(args, help_command="vibe session list --help")
-        from core.services import sessions as sessions_service
+def _session_list_payload(
+    args,
+    *,
+    caller_env: Optional[Mapping[str, str]] = None,
+    engine: Any = None,
+) -> dict:
+    platform = getattr(args, "type", None)
+    if platform:
+        _validate_session_type(platform)
+    mine_session_id = None
+    if getattr(args, "mine", False):
+        mine_session_id = _default_session_id_from_caller(caller_context_from_env(caller_env))
+        if not mine_session_id:
+            raise TaskCliError(
+                "--mine needs the caller Session from an Avibe Agent shell.",
+                code="missing_caller_session",
+                hint="Run it from an Avibe Agent shell, or omit --mine to list all visible Sessions.",
+                help_command="vibe session list --help",
+            )
+    project_name = getattr(args, "project", None)
+    page_request = _page_request_from_args(args, help_command="vibe session list --help")
+    from core.services import sessions as sessions_service
 
+    owned_engine = engine is None
+    if owned_engine:
         engine = _open_session_engine(read_only=True)
+    try:
         with engine.connect() as conn:
             project_id = None
             if project_name is not None:
@@ -9057,16 +9225,24 @@ def cmd_session_list(args):
                 page=page_request.page,
                 limit=page_request.limit,
             )
-        command = ["vibe", "session", "list"]
-        _add_optional_arg(command, "--type", platform)
-        if getattr(args, "mine", False):
-            command.append("--mine")
-        _add_optional_arg(command, "--project", project_name)
-        _print_cli_payload(
-            "agent_sessions",
-            sessions=[_session_row(row, brief=True) for row in result.items],
-            **_paginated_fields(result, command=command),
-        )
+    finally:
+        if owned_engine:
+            engine.dispose()
+    command = ["vibe", "session", "list"]
+    _add_optional_arg(command, "--type", platform)
+    if getattr(args, "mine", False):
+        command.append("--mine")
+    _add_optional_arg(command, "--project", project_name)
+    return _cli_payload(
+        "agent_sessions",
+        sessions=[_session_row(row, brief=True) for row in result.items],
+        **_paginated_fields(result, command=command),
+    )
+
+
+def cmd_session_list(args):
+    try:
+        print(_json_text(_session_list_payload(args), stream=sys.stdout))
         return 0
     except Exception as exc:
         _print_task_error(exc, help_command="vibe session list --help")
@@ -13156,14 +13332,15 @@ def _watch_add(args, invocation: _ServiceInvocation):
     return confirm_startup
 
 
-def cmd_watch_list(
+def _watch_list_payload(
     *,
     scope: SessionListScope,
     include_finished: bool = False,
     query: Optional[str] = None,
     page_request: PageRequest = PageRequest(),
-):
-    with _definition_read_store() as store:
+    reader: SQLiteBackgroundTaskStore | None = None,
+) -> dict:
+    with _definition_read_store(reader) as store:
         page_result = store.list_watches_page(
             query=query,
             session_id=scope.session_id,
@@ -13175,11 +13352,31 @@ def cmd_watch_list(
     if include_finished:
         command.append("--include-finished")
     _add_optional_arg(command, "--q", query)
-    _print_definition_list_payload(
+    return _definition_list_payload(
         page_result,
         payload_for_item=lambda watch: _watch_projection_payload(watch, brief=True),
         command=command,
         scope=scope,
+    )
+
+
+def cmd_watch_list(
+    *,
+    scope: SessionListScope,
+    include_finished: bool = False,
+    query: Optional[str] = None,
+    page_request: PageRequest = PageRequest(),
+):
+    print(
+        _json_text(
+            _watch_list_payload(
+                scope=scope,
+                include_finished=include_finished,
+                query=query,
+                page_request=page_request,
+            ),
+            stream=sys.stdout,
+        )
     )
     return 0
 

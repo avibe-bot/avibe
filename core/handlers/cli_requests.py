@@ -10,11 +10,14 @@ import asyncio
 import functools
 import logging
 import math
+import os
 import threading
 from argparse import Namespace
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
+from core.caller_context import CALLER_CONTEXT_ENV_NAMES
 from core.control_requests import OPERATIONS, ControlRequest, failure, result
 
 logger = logging.getLogger(__name__)
@@ -207,7 +210,31 @@ class WarmCliStores:
         self._controller = controller
         self._lock = threading.Lock()
         self._reader: Any = None
+        self._runs_reader: Any = None
+        self._ensured_db_identity: tuple[Any, ...] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _ensure_sqlite_once(self) -> None:
+        from config import paths
+        from vibe import cli
+
+        db_path = paths.get_sqlite_state_path()
+        try:
+            st = db_path.stat()
+            identity: tuple[Any, ...] | None = (db_path, st.st_dev, st.st_ino)
+        except OSError:
+            identity = None
+        if identity is not None and self._ensured_db_identity == identity:
+            return
+        with self._lock:
+            if identity is not None and self._ensured_db_identity == identity:
+                return
+            cli._ensure_cli_sqlite_state()
+            try:
+                st = db_path.stat()
+                self._ensured_db_identity = (db_path, st.st_dev, st.st_ino)
+            except OSError:
+                self._ensured_db_identity = None
 
     @property
     def task_store(self):
@@ -235,19 +262,53 @@ class WarmCliStores:
 
     @property
     def definition_reader(self):
+        from config import paths
         from vibe import cli
 
+        db_path = paths.get_sqlite_state_path()
         with self._lock:
+            if self._reader is not None and getattr(self._reader, "db_path", None) != db_path:
+                old = self._reader
+                self._reader = None
+                try:
+                    old.close()
+                except Exception:
+                    pass
             if self._reader is None:
                 self._reader = cli._definition_reader()
             return self._reader
 
     @property
+    def runs_reader(self):
+        from config import paths
+        from core.scheduled_tasks import TaskExecutionStore
+        from storage.background import SQLiteBackgroundTaskStore
+
+        db_path = paths.get_sqlite_state_path()
+        service = getattr(self._controller, "scheduled_task_service", None)
+        candidate = getattr(service, "request_store", None) if service is not None else None
+        if isinstance(candidate, TaskExecutionStore):
+            sqlite_backend = candidate.sqlite_backend
+            if sqlite_backend is None or getattr(sqlite_backend, "db_path", None) == db_path:
+                return candidate
+        self._ensure_sqlite_once()
+        with self._lock:
+            if self._runs_reader is not None and getattr(self._runs_reader, "db_path", None) != db_path:
+                old = self._runs_reader
+                self._runs_reader = None
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            if self._runs_reader is None:
+                self._runs_reader = SQLiteBackgroundTaskStore(db_path=db_path, read_only=True)
+            return self._runs_reader
+
+    @property
     def session_engine(self):
         from storage.db import get_cached_sqlite_engine
-        from vibe import cli
 
-        cli._ensure_cli_sqlite_state()
+        self._ensure_sqlite_once()
         return get_cached_sqlite_engine()
 
     @property
@@ -279,8 +340,12 @@ class WarmCliStores:
     def close(self) -> None:
         with self._lock:
             reader, self._reader = self._reader, None
+            runs_reader, self._runs_reader = self._runs_reader, None
+            self._ensured_db_identity = None
         if reader is not None:
             reader.close()
+        if runs_reader is not None:
+            runs_reader.close()
 
 
 _STORES_LOCK = threading.Lock()
@@ -497,3 +562,289 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
         raise
     except Exception as exc:
         return result(await asyncio.to_thread(cli._task_error_payload, exc, help_command="vibe agent run --help"))
+
+
+FAST_CLI_VERSION = 1
+FAST_CLI_MAX_ARGV = 128
+FAST_CLI_ALLOWED_PATHS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("who",),
+        ("watch", "list"),
+        ("task", "list"),
+        ("runs", "list"),
+        ("session", "list"),
+    }
+)
+_FAST_CLI_PAYLOAD_FIELDS = frozenset(
+    {
+        "version",
+        "argv",
+        "caller_env",
+        "avibe_home",
+        "stdout_encoding",
+        "stderr_encoding",
+        "terminal_columns",
+    }
+)
+_FAST_CLI_TWO_TOKEN_COMMANDS = frozenset(
+    {
+        ("watch", "list"),
+        ("task", "list"),
+        ("runs", "list"),
+        ("session", "list"),
+    }
+)
+_FAST_CLI_PARSER_LOCK = threading.Lock()
+_FAST_CLI_PARSER: Any = None
+
+
+def _fast_cli_parser():
+    global _FAST_CLI_PARSER
+    parser = _FAST_CLI_PARSER
+    if parser is not None:
+        return parser
+    with _FAST_CLI_PARSER_LOCK:
+        if _FAST_CLI_PARSER is None:
+            from vibe import cli
+
+            _FAST_CLI_PARSER = cli.build_parser()
+        return _FAST_CLI_PARSER
+
+
+def is_allowed_fast_cli_argv(argv: list[str]) -> bool:
+    """Strict pre-parse allowlist for warm read-only CLI dispatch."""
+    if not argv:
+        return False
+    if argv in (["--help"], ["-h"]):
+        return True
+    first = argv[0]
+    if first == "who":
+        expect_value = False
+        for token in argv[1:]:
+            if expect_value:
+                expect_value = False
+                continue
+            if token in {"--bot", "--session-id"}:
+                expect_value = True
+                continue
+            if token.startswith(("--bot=", "--session-id=")):
+                continue
+            if token in {"--", "set"}:
+                return False
+        return True
+    return len(argv) >= 2 and (first, argv[1]) in _FAST_CLI_TWO_TOKEN_COMMANDS
+
+
+def _validate_fast_cli_payload(payload: object) -> tuple[list[str], dict[str, str], str, str, str, int | None]:
+    if not isinstance(payload, dict):
+        raise ValueError("Payload must be a JSON object")
+    if payload.keys() - _FAST_CLI_PAYLOAD_FIELDS:
+        raise ValueError("Unknown fields in fast CLI request")
+    if type(payload.get("version")) is not int or payload["version"] != FAST_CLI_VERSION:
+        raise ValueError("Unsupported fast CLI protocol version")
+    argv = payload.get("argv")
+    if (
+        not isinstance(argv, list)
+        or not (1 <= len(argv) <= FAST_CLI_MAX_ARGV)
+        or any(not isinstance(item, str) for item in argv)
+    ):
+        raise ValueError("Invalid argv")
+    caller_env = payload.get("caller_env")
+    if (
+        not isinstance(caller_env, dict)
+        or any(key not in CALLER_CONTEXT_ENV_NAMES or not isinstance(value, str) for key, value in caller_env.items())
+    ):
+        raise ValueError("Invalid caller_env")
+    avibe_home = payload.get("avibe_home")
+    if not isinstance(avibe_home, str) or not avibe_home.strip():
+        raise ValueError("Missing avibe_home")
+    stdout_encoding = payload.get("stdout_encoding", "utf-8")
+    stderr_encoding = payload.get("stderr_encoding", "utf-8")
+    if (
+        not isinstance(stdout_encoding, str)
+        or not (1 <= len(stdout_encoding) <= 64)
+        or not isinstance(stderr_encoding, str)
+        or not (1 <= len(stderr_encoding) <= 64)
+    ):
+        raise ValueError("Invalid stream encoding")
+    terminal_columns = payload.get("terminal_columns")
+    if terminal_columns is not None and (
+        type(terminal_columns) is not int or not (1 <= terminal_columns <= 10000)
+    ):
+        raise ValueError("Invalid terminal_columns")
+    return argv, caller_env, avibe_home, stdout_encoding, stderr_encoding, terminal_columns
+
+
+async def handle_fast_cli_dispatch(
+    controller: Any,
+    payload: object,
+    *,
+    run_sync: Callable[[Callable[[], Any]], Awaitable[Any]] = asyncio.to_thread,
+    server_home: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run one strictly allowlisted read-only CLI command inside the warm daemon."""
+    from config import paths
+
+    try:
+        argv, caller_env, avibe_home, stdout_encoding, stderr_encoding, terminal_columns = (
+            _validate_fast_cli_payload(payload)
+        )
+    except ValueError as exc:
+        return 400, {"ok": False, "code": "invalid_request", "error": str(exc)}
+
+    if not is_allowed_fast_cli_argv(argv):
+        return 400, {
+            "ok": False,
+            "code": "command_not_allowed",
+            "error": "Command is not allowlisted for fast CLI dispatch",
+        }
+
+    resolved_server_home = (
+        server_home
+        if server_home is not None
+        else os.path.realpath(os.path.expanduser(os.fspath(paths.get_vibe_remote_dir())))
+    )
+    client_home = os.path.realpath(os.path.expanduser(avibe_home))
+    if client_home != resolved_server_home:
+        return 409, {
+            "ok": False,
+            "code": "home_mismatch",
+            "fallback": True,
+            "error": "Caller AVIBE_HOME does not match running Avibe service",
+        }
+
+    def execute() -> tuple[int, dict[str, Any]]:
+        from storage.migrations import ServiceUpdatePending
+        from vibe import cli
+        from vibe.authorization import invocation_authority
+
+        out_stream = SimpleNamespace(encoding=stdout_encoding)
+        err_stream = SimpleNamespace(encoding=stderr_encoding)
+
+        def ok_text(text: str) -> tuple[int, dict[str, Any]]:
+            return 200, {"version": FAST_CLI_VERSION, "exit_code": 0, "stdout": text, "stderr": ""}
+
+        def ok_json(data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            return ok_text(cli._json_text(data, stream=out_stream) + "\n")
+
+        def err_response(exc: Exception, *, help_command: str | None = None) -> tuple[int, dict[str, Any]]:
+            err_text = cli._json_text(cli._task_error_payload(exc, help_command=help_command), stream=err_stream) + "\n"
+            return 200, {"version": FAST_CLI_VERSION, "exit_code": 1, "stdout": "", "stderr": err_text}
+
+        parser = _fast_cli_parser()
+        with cli._capture_parser_io(
+            stderr_encoding=stderr_encoding,
+            terminal_columns=terminal_columns,
+        ) as (out_buf, err_buf):
+            try:
+                args = parser.parse_args(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+                return 200, {
+                    "version": FAST_CLI_VERSION,
+                    "exit_code": code,
+                    "stdout": out_buf.getvalue(),
+                    "stderr": err_buf.getvalue(),
+                }
+
+        path, subcommand_missing = cli._dispatch_path(parser, args)
+        if (
+            path not in FAST_CLI_ALLOWED_PATHS
+            or (subcommand_missing and path != ("who",))
+            or (path == ("who",) and getattr(args, "who_command", None) is not None)
+        ):
+            return 400, {
+                "ok": False,
+                "code": "command_not_allowed",
+                "error": "Command is not allowlisted for fast CLI dispatch",
+            }
+
+        authority = cli._cli_invocation_authority(caller_env)
+        with invocation_authority(authority):
+            try:
+                cli._require_command_path_admission(path)
+            except cli.TaskCliError as exc:
+                return err_response(exc)
+
+            stores = _warm_stores(controller)
+            try:
+                if path == ("who",):
+                    try:
+                        is_json, data = cli._who_read_result(
+                            args,
+                            caller_env=caller_env,
+                            engine=stores.session_engine,
+                        )
+                    except Exception as exc:
+                        return err_response(exc, help_command="vibe who --help")
+                    return ok_json(data) if is_json else ok_text(f"{data}\n")
+
+                if path == ("watch", "list"):
+                    try:
+                        page_request = cli._page_request_from_args(args, help_command="vibe watch list --help")
+                        scope = cli._resolve_session_list_scope(
+                            args,
+                            help_command="vibe watch list --help",
+                            caller_env=caller_env,
+                        )
+                    except cli.TaskCliError as exc:
+                        return err_response(exc, help_command="vibe watch list --help")
+                    data = cli._watch_list_payload(
+                        scope=scope,
+                        include_finished=getattr(args, "include_finished", False),
+                        query=getattr(args, "query", None),
+                        page_request=page_request,
+                        reader=stores.definition_reader,
+                    )
+                    return ok_json(data)
+
+                if path == ("task", "list"):
+                    try:
+                        page_request = cli._page_request_from_args(args, help_command="vibe task list --help")
+                        scope = cli._resolve_session_list_scope(
+                            args,
+                            help_command="vibe task list --help",
+                            caller_env=caller_env,
+                        )
+                    except cli.TaskCliError as exc:
+                        return err_response(exc, help_command="vibe task list --help")
+                    data = cli._task_list_payload(
+                        scope=scope,
+                        include_finished=getattr(args, "include_finished", False),
+                        query=getattr(args, "query", None),
+                        page_request=page_request,
+                        reader=stores.definition_reader,
+                    )
+                    return ok_json(data)
+
+                if path == ("runs", "list"):
+                    try:
+                        data = cli._runs_list_payload(
+                            args,
+                            caller_env=caller_env,
+                            request_store=stores.runs_reader,
+                        )
+                    except Exception as exc:
+                        return err_response(exc, help_command="vibe runs list --help")
+                    return ok_json(data)
+
+                if path == ("session", "list"):
+                    try:
+                        data = cli._session_list_payload(
+                            args,
+                            caller_env=caller_env,
+                            engine=stores.session_engine,
+                        )
+                    except Exception as exc:
+                        return err_response(exc, help_command="vibe session list --help")
+                    return ok_json(data)
+            except ServiceUpdatePending as exc:
+                return err_response(exc)
+
+        return 400, {
+            "ok": False,
+            "code": "command_not_allowed",
+            "error": "Command is not allowlisted for fast CLI dispatch",
+        }
+
+    return await run_sync(execute)
