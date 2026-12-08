@@ -100,6 +100,7 @@ from modules.agents.catalog import display_name_for_backend
 from vibe.i18n import t as i18n_t
 
 if TYPE_CHECKING:
+    from config import V2Config
     from modules.im import MessageContext
 
 logger = logging.getLogger(__name__)
@@ -2168,10 +2169,14 @@ class SessionTurnManager:
                 )
             return None
 
+        # Shared Bot starts (including recovery and queue promotion) recheck
+        # browser authority at the native-dispatch fence, not under this
+        # synchronous admission writer. The watermark lookup can block.
         denied_remote = [
             (delivery, reason)
             for delivery in deliveries
-            if (reason := cls._remote_delivery_execution_denial(conn, delivery)) is not None
+            if delivery_store.web_bot_conversation_identity(delivery) is None
+            and (reason := cls._remote_delivery_execution_denial(conn, delivery)) is not None
         ]
         if denied_remote:
             for delivery, reason in denied_remote:
@@ -2258,9 +2263,26 @@ class SessionTurnManager:
             settle_agent_runs_for_turn_in_connection(conn, report_ids, ok=False, error=reason)
 
     @staticmethod
+    def _read_web_bot_revision(delivery: dict[str, Any]) -> tuple[V2Config | None, str]:
+        """Read the shared Bot watermark on a worker, before taking any SQLite writer slot."""
+        from core.services.settings import load_config
+        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+        from vibe import remote_access
+
+        try:
+            config = load_config()
+            authority = delivery_store.delivery_payload(delivery)["metadata"][RESOURCE_USER_CONTEXT_METADATA_KEY]
+            return config, remote_access.session_authorization_revision_state(config, authority)
+        except Exception:
+            logger.warning("Shared Bot revision could not be read", exc_info=True)
+            return None, "unavailable"
+
+    @staticmethod
     def _remote_delivery_execution_denial(
         conn: Connection,
         delivery: dict[str, Any],
+        *,
+        web_bot_revision: tuple[V2Config | None, str] | None = None,
     ) -> str | None:
         """Recheck deferred remote chat authority immediately before execution."""
 
@@ -2281,7 +2303,6 @@ class SessionTurnManager:
         identity = delivery_store.web_bot_conversation_identity(delivery)
         bot_conversation = identity is not None
         if bot_conversation:
-            from core.services.settings import load_config
             from storage import remote_access_authorization_service
             from storage.agent_session_rows import visible_bot_session_agent_id
             from vibe import remote_access
@@ -2289,7 +2310,12 @@ class SessionTurnManager:
             if visible_bot_session_agent_id(conn, delivery["session_id"]) is None:
                 return "remote_chat_access_forbidden"
             try:
-                config = load_config()
+                config, revision = (
+                    web_bot_revision if web_bot_revision is not None
+                    else SessionTurnManager._read_web_bot_revision(delivery)
+                )
+                if config is None:
+                    return "remote_chat_access_forbidden"
                 cloud = config.remote_access.vibe_cloud
                 now = int(time.time())
                 reference = identity.get("authorization_ref")
@@ -2315,9 +2341,6 @@ class SessionTurnManager:
                     )
                 claims = (record or {}).get("claims") or {}
                 revision_key = "vibe_instance_authorization_revision"
-                revision = remote_access.session_authorization_revision_state(config, {
-                    revision_key: context.authorization_revision,
-                })
                 current = (
                     bool(record) and record["authorization_state"] == "current"
                     and claims.get("vibe_instance_role") == context.instance_role
@@ -2977,6 +3000,7 @@ class SessionTurnManager:
         # The steering claim has committed. Other viewers must see the same
         # read-only pending row while the native write is in flight.
         self._publish_queue_update(str(deliveries[0]["session_id"]))
+        denied_ids: set[str] = set()
         try:
             from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
 
@@ -3008,11 +3032,23 @@ class SessionTurnManager:
                 input_metadata=metadata,
                 files=files,
             )
+            # Run the authorization read immediately before any native write.
+            shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
+            if shared_bot_inputs:
+                def denied_bot_steers() -> set[str]:
+                    with self._sqlite_engine().connect() as conn:
+                        return {
+                            str(row["id"]) for row in shared_bot_inputs
+                            if self._remote_delivery_execution_denial(conn, row) is not None
+                        }
+
+                denied_ids = await self._run_off_loop(denied_bot_steers)
         except asyncio.CancelledError:
             await self._finish_steer(
                 delivery_id,
                 steer_result(SteerOutcome.REFUSED, reason="preparation_cancelled"),
                 context=context,
+                expected_attempt_id=attempt_id,
             )
             raise
         except Exception as exc:
@@ -3023,17 +3059,7 @@ class SessionTurnManager:
                 error_type=type(exc).__name__,
             )
         else:
-            # Every immediate, pending and promoted steer reaches this last
-            # check before writing to the native turn. In a mixed batch a
-            # refusal retires only the denied inputs, not anyone else's work.
-            shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
-            denied_ids: set[str] = set()
-            if shared_bot_inputs:
-                with self._sqlite_engine().connect() as conn:
-                    denied_ids = {
-                        str(row["id"]) for row in shared_bot_inputs
-                        if self._remote_delivery_execution_denial(conn, row) is not None
-                    }
+            # In a mixed batch a refusal retires only the denied inputs.
             if denied_ids:
                 return await self._finish_steer(
                     delivery_id, steer_result(SteerOutcome.REFUSED, reason="remote_chat_access_forbidden"),
@@ -4618,10 +4644,8 @@ class SessionTurnManager:
         # The runtime-work lane's re-entry reads its owner off the loop: on a
         # slow state disk this read held the loop for 3 s (#2706). That Turn
         # was already ``starting`` with no live projection when the lane found
-        # it, so the yield exposes nothing new. The other callers keep reading
-        # on the loop: most start a Turn they have just committed, in the same
-        # synchronous step, and a yield there would let other loop sections
-        # see it ``starting`` without a projection.
+        # it, so the yield exposes nothing new. A shared Bot's final check may
+        # yield below as well; it rechecks the launch fence after the worker.
         read = partial(self._read_start_owner, turn_id, expected_start_attempt_id)
         owner = await self._run_off_loop(read) if read_owner_off_loop else read()
         if owner is None:
@@ -4646,9 +4670,7 @@ class SessionTurnManager:
             return False
         attempt_id = str(turn["start_attempt_id"])
         # The row stays ``starting`` until native acceptance, so the live
-        # projection is the launch fence for concurrent resume callers. It is
-        # read on the loop, after any off-loop read, and nothing below yields
-        # before ``_run`` projects this Turn.
+        # projection is the launch fence for concurrent resume callers.
         projected = self.in_flight.get(str(turn["session_id"]))
         if projected is not None and not projected.task.done():
             return projected.logical_turn_id == turn_id
@@ -4675,87 +4697,88 @@ class SessionTurnManager:
         )
         lifecycle_snapshot = self.snapshot_session_lifecycle(lifecycle_anchor)
 
-        archived_before_dispatch = False
-        run_terminal_before_dispatch = False
-        invalid_delivery_ids: set[str] = set()
-        remote_authorization_denials: dict[str, str] = {}
-        with self._sqlite_engine().begin() as conn:
-            reserve_write_lock(conn)
-            latest = delivery_store.get_turn(conn, turn_id)
-            session_status = conn.execute(
-                select(agent_sessions.c.status).where(
-                    agent_sessions.c.id == str(turn["session_id"])
-                )
-            ).scalar_one_or_none()
-            fresh_deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
-            fresh_delivery = fresh_deliveries[0] if fresh_deliveries else None
+        resolved_backend = self._context_backend(resolved)
+        shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
+
+        def validate_start():
+            # Wait for the file-backed watermark before reserving SQLite's
+            # writer. Once reserved, re-read the current Turn and local authority.
+            revisions = {str(row["id"]): self._read_web_bot_revision(row) for row in shared_bot_inputs}
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                latest = delivery_store.get_turn(conn, turn_id)
+                session_status = conn.execute(
+                    select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
+                ).scalar_one_or_none()
+                fresh_deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                if (
+                    latest is None
+                    or latest["state"] != "starting"
+                    or latest.get("start_attempt_id") != attempt_id
+                    or not fresh_deliveries
+                    or latest.get("initial_delivery_id") != fresh_deliveries[0].get("id")
+                    or any(row["state"] != "claimed" for row in fresh_deliveries)
+                ):
+                    return None
+                invalid = {
+                    str(row["id"])
+                    for row in fresh_deliveries
+                    if not self._has_resolvable_delivery_input(conn, row)
+                }
+                # Both the final routing context and the bound Turn must still
+                # support the hidden Vibey retry input.
+                if str(latest["backend"]) != "vibey" or resolved_backend != "vibey":
+                    invalid.update(
+                        str(row["id"]) for row in fresh_deliveries
+                        if delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(row))
+                    )
+                denials = {
+                    str(row["id"]): reason
+                    for row in fresh_deliveries
+                    if (reason := self._remote_delivery_execution_denial(
+                        conn, row, web_bot_revision=revisions.get(str(row["id"]), (None, "unavailable")),
+                    )) is not None
+                }
+                run_ids = {
+                    run_id for row in fresh_deliveries
+                    for run_id in delivery_store.agent_run_ids_for_delivery(conn, row)
+                }
+                run_terminal = False
+                if session_status == "active" and run_ids:
+                    run_terminal = any(
+                        bool(row.cancel_requested) or normalize_run_status(row.status) not in {"queued", "running"}
+                        for row in conn.execute(
+                            select(agent_runs.c.status, agent_runs.c.cancel_requested).where(agent_runs.c.id.in_(run_ids))
+                        )
+                    )
+                return latest, fresh_deliveries, session_status != "active", run_terminal, invalid, denials
+
+        session_id = str(turn["session_id"])
+        checked = await self._run_off_loop(validate_start) if shared_bot_inputs else validate_start()
+        if checked is None:
+            return False
+        if shared_bot_inputs:
+            # A competing launch, reset or backend drain can win while the
+            # worker runs. Recheck loop-owned fences before any native dispatch.
+            projected = self.in_flight.get(session_id)
+            if projected is not None and not projected.task.done():
+                return projected.logical_turn_id == turn_id
             if (
-                latest is None
-                or latest["state"] != "starting"
-                or latest.get("start_attempt_id") != attempt_id
-                or (
-                    expected_start_attempt_id is not None
-                    and str(latest.get("start_attempt_id") or "")
-                    != expected_start_attempt_id
-                )
-                or fresh_delivery is None
-                or latest.get("initial_delivery_id") != fresh_delivery.get("id")
-                or any(row["state"] != "claimed" for row in fresh_deliveries)
+                session_id in self._resetting_conversations
+                or self._defer_for_pending_terminal(session_id)
+                or not self.session_lifecycle_snapshot_matches(lifecycle_anchor, lifecycle_snapshot)
             ):
                 return False
-            turn = latest
-            deliveries = fresh_deliveries
-            delivery = fresh_delivery
-            archived_before_dispatch = session_status != "active"
-            invalid_delivery_ids = {
-                str(row["id"])
-                for row in deliveries
-                if not self._has_resolvable_delivery_input(conn, row)
-            }
-            # The final routing context is rebuilt after claim. Both that route
-            # and the bound Turn must still support the hidden control input.
-            if str(turn["backend"]) != "vibey" or self._context_backend(resolved) != "vibey":
-                invalid_delivery_ids.update(
-                    str(row["id"]) for row in deliveries
-                    if delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(row))
-                )
-            remote_authorization_denials = {
-                str(row["id"]): reason
-                for row in deliveries
-                if (
-                    reason := self._remote_delivery_execution_denial(conn, row)
-                )
-                is not None
-            }
-            run_ids = list(
-                dict.fromkeys(
-                    run_id
-                    for row in deliveries
-                    for run_id in delivery_store.agent_run_ids_for_delivery(conn, row)
-                )
-            )
-            if not archived_before_dispatch and run_ids:
-                run_rows = {
-                    str(row["id"]): row
-                    for row in conn.execute(
-                        select(
-                            agent_runs.c.id,
-                            agent_runs.c.status,
-                            agent_runs.c.cancel_requested,
-                            agent_runs.c.metadata_json,
-                        ).where(agent_runs.c.id.in_(run_ids))
-                    ).mappings()
-                }
-                for run_id in run_ids:
-                    run_row = run_rows.get(run_id)
-                    if run_row is None:
-                        continue
-                    run_status = normalize_run_status(run_row["status"])
-                    if bool(run_row["cancel_requested"]) or run_status not in {
-                        "queued",
-                        "running",
-                    }:
-                        run_terminal_before_dispatch = True
+            if backend in self._draining_backends:
+                self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+                return False
+            # A durable pre-write Stop may win without creating a live projection.
+            with self._sqlite_engine().connect() as conn:
+                current = delivery_store.get_turn(conn, turn_id)
+            if current is None or current["state"] != "starting" or current["version"] != checked[0]["version"]:
+                return False
+        turn, deliveries, archived_before_dispatch, run_terminal_before_dispatch, invalid_delivery_ids, remote_authorization_denials = checked
+        delivery = deliveries[0]
         if archived_before_dispatch:
             self._terminalize_durable_turn(
                 turn_id,

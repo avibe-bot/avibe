@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -368,6 +369,66 @@ def test_revision_drift_retires_claimed_bot_steer_without_native_write(installed
     with engine.connect() as conn:
         assert message_deliveries.get_delivery(conn, steering_id)["state"] == "retired"
         assert message_deliveries.active_turn(conn, session_id)["id"] == turn_id
+
+
+def test_bot_revision_write_does_not_block_another_session_delivery(installed_state, monkeypatch):
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from modules.im import MessageContext
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    member = signed_client(installed_state, "member")
+    assert call(member, "POST", "/api/sessions/ses_visible/messages", json={"text": "shared"}).status_code == 202
+    delivery_id = dispatch.await_args.args[0]["user_message_id"]
+
+    def context(session_id):
+        return MessageContext(
+            user_id="user", channel_id=session_id, platform="avibe",
+            platform_specific={
+                "workbench_session_id": session_id,
+                "agent_session_id": session_id,
+                "agent_session_target": {"id": session_id, "agent_backend": "vibey"},
+            },
+        )
+
+    manager = SessionTurnManager(build_context=context)
+    native_start = AsyncMock()
+    monkeypatch.setattr(manager, "_run", native_start)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        revision_entered = asyncio.Event()
+        writer_released = threading.Event()
+        writer_waits: list[bool] = []
+
+        def read_revision(*_args, **_kwargs):
+            loop.call_soon_threadsafe(revision_entered.set)
+            # Do not hang the test if a regression invokes SQLite/watermark work on the loop.
+            assert threading.get_ident() != loop_thread
+            writer_waits.append(writer_released.wait(timeout=5))
+            return "mismatch"
+
+        monkeypatch.setattr(remote_access, "session_authorization_revision_state", read_revision)
+        shared = asyncio.create_task(manager.deliver(DeliveryRequest(
+            session_id="ses_visible", priority="p1", content="shared", delivery_id=delivery_id,
+        )))
+        try:
+            await asyncio.wait_for(revision_entered.wait(), timeout=3)
+            await asyncio.wait_for(manager.deliver(DeliveryRequest(
+                session_id="ses_main", priority="p3", content="unrelated local delivery",
+            )), timeout=3)
+            native_start.assert_awaited_once()
+            assert native_start.await_args.args[0] == "ses_main"
+            assert not shared.done()
+        finally:
+            writer_released.set()
+            await asyncio.wait_for(shared, timeout=3)
+        # The blocked lookup completed as a denial; nothing reached the Bot backend.
+        assert writer_waits == [True]
+        native_start.assert_awaited_once()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("event", ["message.new", "message.updated"])
