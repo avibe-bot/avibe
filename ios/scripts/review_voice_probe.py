@@ -68,10 +68,28 @@ def opener(jar=None):
     return build_opener(*handlers)
 
 
+class BrowserCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        if cookie.name.lower().startswith("__host-") and (
+            not cookie.secure or request.type not in self.secure_protocols or cookie.domain_specified
+            or not cookie.path_specified or cookie.path != "/"
+        ):
+            return False
+        return super().set_ok(cookie, request)
+
+
 def cookie_jar():
-    return http.cookiejar.CookieJar(http.cookiejar.DefaultCookiePolicy(
+    return http.cookiejar.CookieJar(BrowserCookiePolicy(
         strict_ns_domain=http.cookiejar.DefaultCookiePolicy.DomainStrictNonDomain,
     ))
+
+
+def cookie_values(jar, request, name):
+    """Use what CookieJar would actually send to this URL, not what it happens to store."""
+    jar.add_cookie_header(request)
+    fields = request.get_header("Cookie", "").split(";")
+    values = [field.strip().partition("=") for field in fields]
+    return [value for key, sep, value in values if key == name and sep]
 
 
 def origin(parts):
@@ -112,7 +130,7 @@ class Browser:
         self.clients = {site: opener(jar) for site, jar in self.jars.items()}
         self.provider = opener()
 
-    def request(self, url, *, body=None, headers=None, timeout=10) -> Response:
+    def request(self, url, *, body=None, headers=None, timeout=10, csrf=None) -> Response:
         dest = origin(urlsplit(url))
         client = self.clients.get(dest)
         if client is None:
@@ -126,6 +144,12 @@ class Browser:
             data = json.dumps(body, separators=(",", ":")).encode()
             request_headers["Content-Type"] = "application/json"
         request = Request(url, data=data, headers=request_headers)
+        if csrf is not None:
+            # Validate again on the exact outgoing request, including expiry after synthesis.
+            # add_cookie_header supplies the header the opener will actually send.
+            if cookie_values(self.jars[dest], request, "vibe_csrf_token") != [csrf]:
+                raise ProbeFailure("protocol")
+            request.add_unredirected_header("X-Vibe-CSRF-Token", csrf)
         try:
             try:
                 # cookiejar can warn with a traceback about malformed server cookies.
@@ -187,9 +211,19 @@ def signin(browser: Browser, password: str) -> None:
     tokens = {name: required_string(granted, name, response.status) for name in ("access_token", "refresh_token")}
     expect(browser.request(f"{account}/auth/callback", body=tokens, headers={"Origin": account}), stage="callback")
     response = expect(browser.request(f"{account}/api/mobile/session"), stage="session")
-    identity = response.json().get("account")
+    session = response.json()
+    identity = session.get("account")
     if not isinstance(identity, dict) or required_string(identity, "email", response.status).casefold() != EMAIL:
         raise ProbeFailure("signin_failed", response.status)
+    # Start OIDC only for a currently advertised instance. The control-plane
+    # denies revoked members and can retire their old OIDC grant on that page.
+    instances = session.get("instances")
+    if not isinstance(instances, list):
+        raise ProbeFailure("protocol", response.status)
+    instance = browser.sites.instance
+    host = urlsplit(instance).netloc
+    if sum(isinstance(row, dict) and row.get("host") == host and row.get("url") == instance for row in instances) != 1:
+        raise ProbeFailure("instance_not_listed", response.status)
 
 
 class NextRedirect(HTMLParser):
@@ -254,18 +288,17 @@ def connect_instance(browser: Browser) -> None:
         raise ProbeFailure("oidc", response.status)
     response = browser.request(callback)
     redirect_target(response, callback, instance, "/")
-    if not any(c.name == "__Host-vibe_remote_session" and c.value and not c.is_expired()
-               for c in browser.jars[instance]):
+    cookies = cookie_values(browser.jars[instance], Request(f"{instance}/api/asr/status"), "__Host-vibe_remote_session")
+    if len(cookies) != 1 or not cookies[0]:
         raise ProbeFailure("oidc", response.status)
 
 
-def csrf_token(browser: Browser) -> str:
+def csrf_token(browser: Browser, target: str) -> str:
     instance = browser.sites.instance
     response = expect(browser.request(f"{instance}/api/csrf-token"), stage="csrf")
     token = required_string(response.json(), "csrf_token", response.status)
     if (not re.fullmatch(r"[!-~]{1,4096}", token)
-            or not any(c.name == "vibe_csrf_token" and c.value == token and not c.is_expired()
-                       for c in browser.jars[instance])):
+            or cookie_values(browser.jars[instance], Request(target, method="POST"), "vibe_csrf_token") != [token]):
         raise ProbeFailure("protocol", response.status)
     return token
 
@@ -301,17 +334,19 @@ def run_probe(sites, password, make_audio) -> tuple[Outcome, str | None]:
         status = expect(browser.request(f"{sites.instance}/api/asr/status"), stage="status")
         data = status.json()
         if data.get("consent") != "granted":
-            consent = "not_granted" if "consent" in data and data["consent"] in (None, "declined") else "unknown"
+            # null also means lookup failed. Never arm a recording control on that evidence.
+            consent = "declined" if data.get("consent") == "declined" else "unknown"
             return Outcome("skipped", "consent_not_granted", status.status), consent
         consent = "granted"
         if data.get("available") is not True:
             return Outcome("failed", "asr_unavailable", status.status), consent
-        token = csrf_token(browser)
+        target = f"{sites.instance}/api/asr/transcribe"
+        token = csrf_token(browser, target)
         response = browser.request(
-            f"{sites.instance}/api/asr/transcribe", timeout=165,
+            target, timeout=165, csrf=token,
             body={"data": base64.b64encode(make_audio()).decode("ascii"), "name": "voice.wav",
                   "mime": "audio/wav", "dictation_id": str(uuid.uuid4())},
-            headers={"Origin": sites.instance, "X-Vibe-CSRF-Token": token},
+            headers={"Origin": sites.instance},
         )
         # A server-side recheck protects this write if the grant was revoked after GET status.
         if response.status == 403 and response.json().get("error") == "voice_consent_required":

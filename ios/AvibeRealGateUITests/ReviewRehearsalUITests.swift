@@ -127,7 +127,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             let env = ProcessInfo.processInfo.environment
             let consentState = env["REHEARSAL_VOICE_CONSENT_STATE"]
             if consentState == "granted" { return (.skipped, .consentGranted) }
-            guard env["REHEARSAL_VOICE_CONSENT_PROBE"] == "true", consentState == "not_granted" else {
+            guard env["REHEARSAL_VOICE_CONSENT_PROBE"] == "true", consentState == "declined" else {
                 return (.skipped, .consentStateUnproven)
             }
             guard let box = composer(in: web), isEmpty(box), hittable(box) else { return (.skipped, .unavailable) }
@@ -138,7 +138,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             // instance with the existing session; this is not a sign-out or a consent answer.
             app.terminate()
             app.activate()
-            return waitForWorkbench(app, allowInstanceConsent: false) ? (.passed, .ok) : (.failed, .wrongLanding)
+            return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
         }
         step(.accountAndData) {
             let avatar = web.buttons.matching(NSPredicate(
@@ -235,11 +235,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return matches.count == 1 ? matches[0] : nil
     }
 
-    private func waitForWorkbench(_ app: XCUIApplication, allowInstanceConsent: Bool = true) -> Bool {
-        let web = app.webViews.firstMatch
+    private func waitForWorkbench(_ app: XCUIApplication) -> Bool {
         var stableSince: TimeInterval?
         var signInSince: TimeInterval?
-        var consentTapped = false
         var terminal = false
         var workbench = false
         _ = awaitCondition(60) {
@@ -248,12 +246,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             if screen == .error || shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
                 terminal = true
             } else if screen == .consent {
-                if allowInstanceConsent && !consentTapped && consentNames(host: Self.host, in: web) {
-                    let proceed = web.buttons["Continue"].firstMatch
-                    if hittable(proceed) { proceed.tap(); consentTapped = true }
-                }
-                stableSince = nil
-                signInSince = nil
+                // The separate HTTP login proved this path needed no interaction. If that
+                // changes, stop rather than create or refresh an OIDC grant from the UI.
+                terminal = true
             } else {
                 let awaiting = shows("runtime-open-awaiting-user", in: app)
                 signInSince = awaiting || screen == .signIn ? signInSince ?? now : nil

@@ -42,7 +42,8 @@ VOICE_LINE = re.compile(
     rb"\[rehearsal\] step=voice_transcribe result=(passed|failed|skipped) "
     rb"http=(0|[1-5][0-9]{2}) chars=(0|[1-9][0-9]{0,2}) words_match=(true|false) ms=(0|[1-9][0-9]{0,5}) "
     rb"detail=(ok|consent_not_granted|asr_unavailable|missing_password|signin_failed|interaction_required|"
-    rb"oidc|rate_limited|http_error|network|protocol|timeout|audio_failed|empty_transcript|words_mismatch|internal)"
+    rb"oidc|instance_not_listed|rate_limited|http_error|network|protocol|timeout|audio_failed|empty_transcript|"
+    rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
 MAX_LOG = 32 * 1024 * 1024
@@ -131,7 +132,7 @@ def read_voice(log: Path, preflight: str, status: str) -> tuple[str, int, int, s
             valid = chars == 0 and (
                 (detail in {"network", "timeout", "audio_failed", "missing_password", "internal"} and http == 0)
                 or (detail == "empty_transcript" and (success or http == 422))
-                or (detail == "asr_unavailable" and success)
+                or (detail in {"asr_unavailable", "instance_not_listed"} and success)
                 or (detail == "rate_limited" and http == 429)
                 or (detail == "interaction_required" and http in {200, 302, 303, 307, 308, 403})
                 or (detail in {"signin_failed", "oidc", "http_error"} and http >= 100)

@@ -116,7 +116,13 @@ class Mock:
             if path == "/api/mobile/session":
                 if mode == "mfa":
                     return send(403, {"error": "two_factor_required", "private": POISON})
-                return send(body={"account": {"email": POISON if mode == "other_account" else probe.EMAIL}})
+                rows = [{"host": urlsplit(instance).netloc, "url": instance}]
+                if mode == "unlisted":
+                    rows = [{"host": urlsplit(instance).netloc, "url": f"{provider}/untrusted"}]
+                if mode == "duplicate_instance":
+                    rows *= 2
+                return send(body={"account": {"email": POISON if mode == "other_account" else probe.EMAIL},
+                                  "instances": rows})
             assert args.get("state") == [STATE]
             if path == "/oauth/authorize":
                 return send(307, Location=f"/oauth/consent?{url.query}")
@@ -156,7 +162,12 @@ class Mock:
                 assert "handshake=fixture" in cookies and args == {"state": [STATE], "code": [CODE]}
                 if mode == "no_cookie":
                     return send(302, Location="/")
-                return send(302, Location="/", Set_Cookie=f"__Host-vibe_remote_session={INSTANCE_COOKIE}; Path=/")
+                attributes = {
+                    "cookie_no_secure": "Path=/", "cookie_no_path": "Secure",
+                    "cookie_domain": "Secure; Path=/; Domain=127.0.0.1",
+                    "cookie_wrong_path": "Secure; Path=/auth",
+                }.get(mode, "Secure; Path=/")
+                return send(302, Location="/", Set_Cookie=f"__Host-vibe_remote_session={INSTANCE_COOKIE}; {attributes}")
             assert INSTANCE_COOKIE in cookies
             if (method, path) == ("GET", "/api/asr/status"):
                 if mode == "status_error":
@@ -165,17 +176,22 @@ class Mock:
                     return send(307, Location=f"{account}/login")
                 if mode == "duplicate_consent":
                     return send(body=b'{"consent":null,"available":true,"consent":"granted"}')
-                payload = {"consent": {"null": None, "declined": "declined", "poison_consent": POISON}.get(mode, "granted"),
-                           "available": 1 if mode == "asr_unavailable" else True}
+                values = {"null": None, "status_fallback": None, "declined": "declined", "poison_consent": POISON}
+                payload = {"consent": values.get(mode, "granted"),
+                           "available": 1 if mode == "asr_unavailable" else mode != "status_fallback"}
                 if mode == "missing_consent":
                     del payload["consent"]
+                if mode == "duplicate_csrf_cookie":
+                    return send(body=payload, Set_Cookie=f"vibe_csrf_token={CSRF}; Path=/api/asr")
                 return send(body=payload)
             if (method, path) == ("GET", "/api/csrf-token"):
                 if mode == "bad_csrf":
                     return send(body={"csrf_token": POISON}, Set_Cookie=f"vibe_csrf_token={CSRF}; Path=/")
                 if mode == "missing_csrf_cookie":
                     return send(body={"csrf_token": CSRF})
-                return send(body={"csrf_token": CSRF}, Set_Cookie=f"vibe_csrf_token={CSRF}; Path=/")
+                path = "/api/csrf-token" if mode == "csrf_wrong_path" else "/"
+                actual = "other-csrf" if mode == "csrf_wrong_value" else CSRF
+                return send(body={"csrf_token": CSRF}, Set_Cookie=f"vibe_csrf_token={actual}; Path={path}")
             if (method, path) == ("POST", "/api/asr/transcribe"):
                 assert args == {} and req.headers["Origin"] == instance
                 assert req.headers["X-Vibe-CSRF-Token"] == CSRF and f"vibe_csrf_token={CSRF}" in cookies
@@ -212,12 +228,39 @@ def only_loopback(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", loopback)
 
 
+@pytest.fixture
+def mock_secure_loopback(monkeypatch):
+    # Only the loopback HTTP fixture stands in for HTTPS. Production's exact
+    # origin allowlist and the real cookie policy's insecure-origin refusal are unchanged.
+    original = probe.BrowserCookiePolicy.__init__
+
+    def init(policy, **kwargs):
+        original(policy, secure_protocols=("https", "wss", "http"), **kwargs)
+
+    monkeypatch.setattr(probe.BrowserCookiePolicy, "__init__", init)
+
+
+def test_host_cookie_rejected_on_insecure_origin():
+    jar = probe.cookie_jar()
+    request = probe.Request("http://127.0.0.1/auth/callback")
+    response = probe.http.client.HTTPMessage()
+    response["Set-Cookie"] = f"__Host-vibe_remote_session={INSTANCE_COOKIE}; Secure; Path=/"
+
+    class Headers:
+        def info(self):
+            return response
+
+    jar.extract_cookies(Headers(), request)
+    assert not list(jar)
+
+
 @pytest.mark.parametrize(("mode", "result", "detail", "http", "consent", "posts"), [
     ("normal", "passed", "ok", 200, "granted", 1),
     ("streamed", "passed", "ok", 200, "granted", 1),
     ("long", "passed", "ok", 200, "granted", 1),
-    ("null", "skipped", "consent_not_granted", 200, "not_granted", 0),
-    ("declined", "skipped", "consent_not_granted", 200, "not_granted", 0),
+    ("null", "skipped", "consent_not_granted", 200, "unknown", 0),
+    ("status_fallback", "skipped", "consent_not_granted", 200, "unknown", 0),
+    ("declined", "skipped", "consent_not_granted", 200, "declined", 0),
     ("missing_consent", "skipped", "consent_not_granted", 200, "unknown", 0),
     ("poison_consent", "skipped", "consent_not_granted", 200, "unknown", 0),
     ("duplicate_consent", "failed", "protocol", 200, None, 0),
@@ -228,6 +271,8 @@ def only_loopback(monkeypatch):
     ("password_redirect", "failed", "signin_failed", 307, None, 0),
     ("rate_limited", "failed", "rate_limited", 429, None, 0),
     ("other_account", "failed", "signin_failed", 200, None, 0),
+    ("unlisted", "failed", "instance_not_listed", 200, None, 0),
+    ("duplicate_instance", "failed", "instance_not_listed", 200, None, 0),
     ("mfa", "failed", "interaction_required", 403, None, 0),
     ("interactive_consent", "failed", "interaction_required", 200, None, 0),
     ("consent_changed", "failed", "interaction_required", 307, None, 0),
@@ -236,10 +281,17 @@ def only_loopback(monkeypatch):
     ("foreign_provider", "failed", "protocol", 200, None, 0),
     ("bad_anon", "failed", "protocol", 200, None, 0),
     ("no_cookie", "failed", "oidc", 302, None, 0),
+    ("cookie_no_secure", "failed", "oidc", 302, None, 0),
+    ("cookie_no_path", "failed", "oidc", 302, None, 0),
+    ("cookie_domain", "failed", "oidc", 302, None, 0),
+    ("cookie_wrong_path", "failed", "oidc", 302, None, 0),
     ("status_error", "failed", "http_error", 503, None, 0),
     ("status_redirect", "failed", "http_error", 307, None, 0),
     ("bad_csrf", "failed", "protocol", 200, "granted", 0),
     ("missing_csrf_cookie", "failed", "protocol", 200, "granted", 0),
+    ("csrf_wrong_path", "failed", "protocol", 200, "granted", 0),
+    ("csrf_wrong_value", "failed", "protocol", 200, "granted", 0),
+    ("duplicate_csrf_cookie", "failed", "protocol", 200, "granted", 0),
     ("audio_failed", "failed", "audio_failed", 0, "granted", 0),
     ("disconnected", "failed", "network", 0, "granted", 1),
     ("asr_redirect", "failed", "http_error", 307, "granted", 1),
@@ -250,6 +302,7 @@ def only_loopback(monkeypatch):
     ("bad_text", "failed", "protocol", 200, "granted", 1),
     ("oversize", "failed", "protocol", 200, "granted", 1),
 ])
+@pytest.mark.usefixtures("mock_secure_loopback")
 def test_http_probe(mode, result, detail, http, consent, posts, capsys):
     fixture = Mock(mode)
     with fixture.serve() as sites:
@@ -260,6 +313,8 @@ def test_http_probe(mode, result, detail, http, consent, posts, capsys):
     assert fixture.audio_calls == posts + (mode == "audio_failed")
     if state != "granted":
         assert ("instance", "GET", "/api/csrf-token") not in fixture.calls
+    if detail == "instance_not_listed":
+        assert not any(role == "instance" or path.startswith("/oauth/") for role, _, path in fixture.calls)
     assert all(ident.version == 4 for ident in fixture.ids)
     chars = {"normal": 17, "streamed": 17, "long": 999, "partial": 16, "poison_text": len(POISON)}.get(mode, 0)
     match = "true" if result == "passed" else "false"
@@ -268,6 +323,32 @@ def test_http_probe(mode, result, detail, http, consent, posts, capsys):
     assert capsys.readouterr() == ("", "")
 
 
+@pytest.mark.usefixtures("mock_secure_loopback")
+def test_csrf_cookie_disappearing_during_synthesis_blocks_post(monkeypatch):
+    fixture = Mock("normal")
+    original = probe.cookie_jar
+    jars = []
+
+    def capture_jar():
+        jar = original()
+        jars.append(jar)
+        return jar
+
+    def synthesize():
+        jar = jars[-1]
+        csrf, = [cookie for cookie in jar if cookie.name == "vibe_csrf_token"]
+        jar.clear(csrf.domain, csrf.path, csrf.name)
+        return fixture.audio()
+
+    monkeypatch.setattr(probe, "cookie_jar", capture_jar)
+    with fixture.serve() as sites:
+        outcome, state = probe.run_probe(sites, PASSWORD, synthesize)
+    assert fixture.errors == [] and fixture.audio_calls == 1
+    assert (outcome.result, outcome.detail, state) == ("failed", "protocol", "granted")
+    assert not fixture.ids
+
+
+@pytest.mark.usefixtures("mock_secure_loopback")
 def test_each_run_uses_a_new_dictation_id():
     fixture = Mock("two_runs")
     with fixture.serve() as sites:
@@ -278,11 +359,13 @@ def test_each_run_uses_a_new_dictation_id():
 
 
 @pytest.mark.parametrize(("mode", "exit_code", "state", "detail"), [
-    ("normal", 0, "granted", "ok"), ("null", 0, "not_granted", "consent_not_granted"),
+    ("normal", 0, "granted", "ok"), ("null", 0, "unknown", "consent_not_granted"),
+    ("declined", 0, "declined", "consent_not_granted"),
     ("missing_consent", 0, "unknown", "consent_not_granted"), ("mfa", 1, None, "interaction_required"),
     ("disconnected", 0, "granted", "network"), ("timeout", 1, None, "timeout"),
     ("internal", 1, None, "internal"),
 ])
+@pytest.mark.usefixtures("mock_secure_loopback")
 def test_entrypoint_emits_only_closed_line_and_state(mode, exit_code, state, detail, tmp_path, monkeypatch, capsys):
     fixture = Mock(mode)
     output = tmp_path / "outputs"

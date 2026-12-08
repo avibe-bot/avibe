@@ -14,7 +14,7 @@ on:
         default: "https://demo-app.avibe.bot"
         type: string
       voice_consent_probe:
-        description: "Check the consent prompt only if this run confirms no prior grant"
+        description: "Check the consent prompt only if this run reads an explicit decline"
         default: false
         required: false
         type: boolean
