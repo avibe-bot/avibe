@@ -35,7 +35,7 @@ function Get-ReleaseAsset([string] $Url, [string] $Expected, [string] $Sha, [str
                 if ([int]$response.StatusCode -ne 200) { throw "release_http_$([int]$response.StatusCode)" }
                 # Cover headers and the entire streamed transfer with the same deadline.
                 $output = [IO.File]::Open($To, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-                try { $response.Content.CopyToAsync($output, $budget.Token).GetAwaiter().GetResult() }
+                try { $null = $response.Content.CopyToAsync($output, $budget.Token).GetAwaiter().GetResult() }
                 finally { $output.Dispose() }
                 break
             } finally { $response.Dispose() }
@@ -117,7 +117,7 @@ try {
     if ($groups.Count -ne 1 -or $groups[0].SID.Value -ne 'S-1-5-32-545') { throw 'fixture_account_not_users_only' }
     foreach ($name in 'user.ps1', 'cdp.mjs', 'Native.cs') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $root }
     @{ sid = $user.SID.Value; previous = $previous; target = $target; runtime = $runtime; target_shell_sha256 = $targetShellSha;
-       target_asset_sha256 = $report.releases.target.sha256; node = (Get-Command node.exe).Source; mode = $report.mode } |
+       node = (Get-Command node.exe).Source; mode = $report.mode } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'input.json') -Encoding utf8
     Set-WorkerAccess $root 'ReadAndExecute'
     Set-WorkerAccess $work 'Modify'
