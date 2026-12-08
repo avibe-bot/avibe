@@ -1,11 +1,142 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { liveUpdateTarget } from './target.mjs';
+import {
+  STABLE_CHECK_CONTROL,
+  buildCheckClickExpression,
+  buildPanelExpression,
+  buildUpdateClickExpression,
+  parseCliArgs,
+  parsePanelVersion,
+  runPanelSession,
+} from './cdp.mjs';
 
 const stableTag = 'v3.2.12';
 const stableUrl = 'https://github.com/avibe-bot/avibe/releases/download/v3.2.12/Avibe_3.2.12_x86_64-pc-windows-msvc.exe';
 const rcTag = 'gh-v3.2.12rc9';
 const rcUrl = 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.12rc9/Avibe_3.2.12-rc.9_x86_64-pc-windows-msvc.exe';
+
+function createFakeDom(initial = {}) {
+  const state = {
+    href: 'http://tauri.localhost/account/index.html?view=updates',
+    visibilityState: 'visible',
+    busy: false,
+    backEnabled: true,
+    panelCount: 1,
+    currentText: '3.2.11',
+    offerText: null,
+    status: 'current',
+    checkedAt: '2026-12-08T04:00:00Z',
+    prereleases: 'false',
+    autoUpdate: 'false',
+    checkButtons: [{ visible: true, disabled: false }],
+    updateButtons: [{ visible: true, disabled: false, text: 'Update' }],
+    panelAlert: false,
+    bridgeAlert: false,
+    onCheckClick: null,
+    onUpdateClick: null,
+    ...initial,
+  };
+  let checkClicks = 0;
+  let updateClicks = 0;
+
+  const rectOf = (visible) => ({ getClientRects: () => (visible ? [{}] : []) });
+
+  const makePanel = () => {
+    const panelAlerts = state.panelAlert ? [{ __inPanel: true }] : [];
+    const currentValue = { textContent: state.currentText };
+    const spans = [{ textContent: 'Current version', nextElementSibling: currentValue }];
+    const checkEls = state.checkButtons.map((b) => ({
+      ...rectOf(b.visible !== false),
+      disabled: !!b.disabled,
+      click: () => {
+        checkClicks += 1;
+        state.onCheckClick?.(state);
+      },
+    }));
+    const updateEls = state.updateButtons.map((b) => ({
+      ...rectOf(b.visible !== false),
+      disabled: !!b.disabled,
+      textContent: b.text ?? 'Update',
+      click: () => {
+        updateClicks += 1;
+        state.onUpdateClick?.(state);
+      },
+    }));
+    return {
+      ...rectOf(true),
+      __alerts: panelAlerts,
+      contains: (node) => panelAlerts.includes(node),
+      getAttribute: (name) => (name === 'data-update-status' ? state.status : null),
+      querySelector: (selector) => {
+        if (selector === 'time[datetime]') {
+          return state.checkedAt === null ? null : { getAttribute: (n) => (n === 'datetime' ? state.checkedAt : null) };
+        }
+        if (selector === '[role="switch"][aria-label="Get pre-release updates"]') {
+          return state.prereleases === undefined ? null : { getAttribute: () => state.prereleases };
+        }
+        if (selector === '[role="switch"][aria-label="Update automatically"]') {
+          return state.autoUpdate === undefined ? null : { getAttribute: () => state.autoUpdate };
+        }
+        if (selector === 'a[href*="/releases/"] span') {
+          return state.offerText === null ? null : { textContent: state.offerText };
+        }
+        return null;
+      },
+      querySelectorAll: (selector) => {
+        if (selector === 'span') return spans;
+        if (selector === 'button[aria-label="Check for updates"]') return checkEls;
+        if (selector === 'button') return updateEls;
+        return [];
+      },
+    };
+  };
+
+  // Run serialized expressions outside this module's lexical scope.
+  const evaluate = async (expression) => {
+    const panels = Array.from({ length: state.panelCount }, makePanel);
+    const bridgeAlerts = state.bridgeAlert ? [{ __bridge: true }] : [];
+    const main = state.busy
+      ? null
+      : {
+          querySelector: (selector) => (selector === '[data-account-login]' ? rectOf(true) : null),
+          querySelectorAll: (selector) => (selector === '[role="alert"]' ? [...panels.flatMap((p) => p.__alerts), ...bridgeAlerts] : []),
+        };
+    const fakeDocument = {
+      visibilityState: state.visibilityState,
+      querySelector: (selector) => (selector === 'main[aria-busy="false"]' ? main : null),
+      querySelectorAll: (selector) => {
+        if (selector === 'header button') {
+          return [{ ...rectOf(true), disabled: !state.backEnabled, textContent: 'Back to Workbench' }];
+        }
+        if (selector === '[data-update-panel]:not([data-update-subjects])') return panels;
+        return [];
+      },
+    };
+    const fn = new Function('location', 'document', `return (${expression});`);
+    return fn({ href: state.href }, fakeDocument);
+  };
+
+  return {
+    state,
+    evaluate,
+    get checkClicks() { return checkClicks; },
+    get updateClicks() { return updateClicks; },
+  };
+}
+
+function createClock(startMs) {
+  let currentMs = startMs;
+  const sleeps = [];
+  return {
+    now: () => currentMs,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      currentMs += ms;
+    },
+    sleeps,
+  };
+}
 
 test('stable stays on Stable and selects explicit check, never prerelease opt-in', () => {
   assert.deepEqual(liveUpdateTarget(stableTag, stableUrl), {
@@ -33,5 +164,337 @@ test('binds the installer URL to the literal host, repository, tag, and filename
     for (const invalid of [other, undefined, `${url}?x=1`, `${url}#x`, `${url}\n`, url.replace('/avibe-bot/avibe/', '/other/avibe/'), url.replace('github.com', 'github.com.example.org'), url.replace('github.com/', 'github.com:443/'), url.replace('https:', 'http:'), url.replace('.exe', '.exe.zip')]) {
       assert.throws(() => liveUpdateTarget(tag, invalid), { message: 'invalid_release_asset_input' });
     }
+  }
+});
+
+test('CDP version parser aligns with strict Stable vX.Y.Z and shipped RC PE/Runtime forms', () => {
+  assert.equal(parsePanelVersion('3.2.12'), '3.2.12');
+  assert.equal(parsePanelVersion('v3.2.12'), '3.2.12');
+  assert.equal(parsePanelVersion('4.0.0'), '4.0.0');
+  assert.equal(parsePanelVersion('v10.20.30'), '10.20.30');
+  assert.equal(parsePanelVersion('3.2.12-rc.9'), '3.2.12rc9');
+  assert.equal(parsePanelVersion('v3.2.12-rc.9'), '3.2.12rc9');
+  assert.equal(parsePanelVersion('3.2.12rc9'), '3.2.12rc9');
+  for (const invalid of [null, undefined, '', 'V3.2.12', '3.02.12', '3.2.012', '3.2.12-rc.0', '3.2.12-rc.09', '3.2.12-beta.1', '3.2.12+meta', '3.2.12rc9-extra', '4.0.0-rc.1', 'gh-v3.2.12rc9']) {
+    assert.equal(parsePanelVersion(invalid), null, `expected null for ${String(invalid)}`);
+  }
+});
+
+test('CDP CLI args require explicit channel on install and match target format to channel', () => {
+  assert.deepEqual(
+    parseCliArgs(['--port', '9222', '--action', 'install', '--channel', 'stable', '--current-version', '3.2.11', '--target-version', '4.0.0', '--seconds', '100', '--previous-check=1000']),
+    { port: 9222, action: 'install', channel: 'stable', current: '3.2.11', offer: '4.0.0', seconds: 100, previousCheck: 1000 },
+  );
+  assert.deepEqual(
+    parseCliArgs(['--port', '9222', '--action', 'install', '--channel', 'rc', '--current-version', '3.2.11', '--target-version', '3.2.12rc9', '--seconds', '100', '--previous-check=1000']),
+    { port: 9222, action: 'install', channel: 'rc', current: '3.2.11', offer: '3.2.12rc9', seconds: 100, previousCheck: 1000 },
+  );
+  // Missing channel, mismatched channel/target, or non-canonical versions fail closed.
+  assert.throws(() => parseCliArgs(['--port', '9222', '--action', 'install', '--current-version', '3.2.11', '--target-version', '3.2.12', '--seconds', '100']), { message: 'cdp_invalid_action' });
+  assert.throws(() => parseCliArgs(['--port', '9222', '--action', 'install', '--channel', 'stable', '--current-version', '3.2.11', '--target-version', '3.2.12rc9', '--seconds', '100']), { message: 'cdp_invalid_action' });
+  assert.throws(() => parseCliArgs(['--port', '9222', '--action', 'install', '--channel', 'rc', '--current-version', '3.2.11', '--target-version', '3.2.12', '--seconds', '100']), { message: 'cdp_invalid_action' });
+  assert.throws(() => parseCliArgs(['--port', '9222', '--action', 'install', '--channel', 'stable', '--current-version', '3.2.11', '--target-version', '3.2.12', '--seconds', '100', '--previous-check=-1']), { message: 'cdp_invalid_bounds' });
+});
+
+test('serialized DOM expressions run outside lexical scope and enforce strict guards', async () => {
+  const dom = createFakeDom({
+    status: 'available',
+    offerText: '3.2.12-beta.1',
+    panelAlert: true,
+    bridgeAlert: false,
+  });
+  const panel = await dom.evaluate(buildPanelExpression('updates'));
+  assert.equal(panel.current, '3.2.11');
+  assert.equal(panel.offered, null);
+  assert.equal(panel.offered_present, true);
+  assert.equal(panel.bridge_error, false);
+
+  // Ambiguous Check controls refuse to click.
+  const ambiguous = createFakeDom({ checkButtons: [{ visible: true, disabled: false }, { visible: true, disabled: false }] });
+  const ambiguousClick = await ambiguous.evaluate(buildCheckClickExpression('3.2.11'));
+  assert.equal(ambiguousClick.ok, false);
+  assert.equal(ambiguousClick.reason, 'stable_check_not_actionable');
+  assert.equal(ambiguous.checkClicks, 0);
+
+  // Strict boolean flags on Update click: null is not false.
+  const nullFlag = createFakeDom({
+    status: 'available',
+    offerText: '3.2.12',
+    checkedAt: '2026-12-08T04:00:05Z',
+    prereleases: null,
+  });
+  const nullClicked = await nullFlag.evaluate(buildUpdateClickExpression({
+    current: '3.2.11',
+    offer: '3.2.12',
+    expectedPrereleases: false,
+    checkedAt: '2026-12-08T04:00:05Z',
+    checkedAtMs: Date.parse('2026-12-08T04:00:05Z'),
+  }));
+  assert.equal(nullClicked, false);
+  assert.equal(nullFlag.updateClicks, 0);
+});
+
+test('Stable install clicks Check once, binds freshness to pre-click receipt, and updates on exact stable offer', async () => {
+  const t0 = Date.parse('2026-12-08T04:00:00Z');
+  const t1 = Date.parse('2026-12-08T04:00:02Z');
+  const t2 = Date.parse('2026-12-08T04:00:04Z');
+  const clock = createClock(t1 + 200);
+  let pollsAfterClick = 0;
+
+  const dom = createFakeDom({
+    status: 'current',
+    checkedAt: '2026-12-08T04:00:02Z',
+    prereleases: 'false',
+    autoUpdate: 'false',
+    onCheckClick: (s) => {
+      // First post-click poll still sees stale T1; next poll gets fresh T2 with exact 3.2.12.
+      s.status = 'checking';
+      s.checkButtons = [{ visible: true, disabled: true }];
+    },
+  });
+
+  const evaluate = async (expression) => {
+    if (dom.checkClicks === 1 && !expression.includes("textContent.trim() === 'Update'")) {
+      pollsAfterClick += 1;
+      if (pollsAfterClick === 1) {
+        dom.state.status = 'available';
+        dom.state.offerText = '3.2.12';
+        dom.state.checkedAt = '2026-12-08T04:00:02Z'; // Still T1: must be rejected as stale!
+        dom.state.checkButtons = [{ visible: true, disabled: false }];
+      } else if (pollsAfterClick === 2) {
+        dom.state.checkedAt = '2026-12-08T04:00:04Z'; // Fresh T2 > T1
+      }
+    }
+    return dom.evaluate(expression);
+  };
+
+  const result = await runPanelSession(
+    { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 30, previousCheck: t0 },
+    { evaluate, now: clock.now, sleep: clock.sleep },
+  );
+
+  assert.equal(dom.checkClicks, 1);
+  assert.equal(dom.updateClicks, 1);
+  assert.equal(pollsAfterClick, 2);
+  assert.equal(clock.sleeps[0], 900); // Waited remaining separation from T1 before clicking Check.
+  assert.equal(result.ok, true);
+  assert.equal(result.channel, 'stable');
+  assert.equal(result.check_action, 'stable_explicit_check');
+  assert.equal(result.check_clicked, true);
+  assert.equal(result.check_via, STABLE_CHECK_CONTROL);
+  assert.equal(result.prerelease_opt_in, false);
+  assert.equal(result.prereleases, false);
+  assert.equal(result.auto_update, false);
+  assert.equal(result.check_baseline_ms, t1);
+  assert.equal(result.checked_at_ms, t2);
+  assert.equal(result.offered, '3.2.12');
+  assert.equal(result.update_clicked, true);
+});
+
+test('RC install skips Check click and requires prerelease opt-in plus exact RC offer', async () => {
+  const t0 = Date.parse('2026-12-08T04:00:00Z');
+  const t1 = Date.parse('2026-12-08T04:00:03Z');
+  const clock = createClock(t0 + 1500);
+  let polls = 0;
+
+  const dom = createFakeDom({
+    status: 'current',
+    checkedAt: '2026-12-08T04:00:00Z',
+    prereleases: 'false',
+    autoUpdate: 'false',
+  });
+
+  const evaluate = async (expression) => {
+    if (!expression.includes("textContent.trim() === 'Update'")) {
+      polls += 1;
+      if (polls === 2) {
+        dom.state.prereleases = 'true';
+        dom.state.status = 'available';
+        dom.state.offerText = '3.2.12-rc.9';
+        dom.state.checkedAt = '2026-12-08T04:00:03Z';
+      }
+    }
+    return dom.evaluate(expression);
+  };
+
+  const result = await runPanelSession(
+    { action: 'install', channel: 'rc', current: '3.2.11', offer: '3.2.12rc9', seconds: 30, previousCheck: t0 },
+    { evaluate, now: clock.now, sleep: clock.sleep },
+  );
+
+  assert.equal(dom.checkClicks, 0);
+  assert.equal(dom.updateClicks, 1);
+  assert.equal(result.channel, 'rc');
+  assert.equal(result.check_action, 'prerelease_opt_in');
+  assert.equal(result.prerelease_opt_in, true);
+  assert.equal(result.prereleases, true);
+  assert.equal(result.auto_update, false);
+  assert.equal(result.offered, '3.2.12rc9');
+  assert.equal(result.checked_at_ms, t1);
+  assert.equal(result.update_clicked, true);
+});
+
+test('Stable fails closed with closed reasons and zero Update clicks when Check is not actionable', async () => {
+  const t0 = Date.parse('2026-12-08T04:00:00Z');
+  for (const [label, overrides] of [
+    ['disabled Check button', { checkButtons: [{ visible: true, disabled: true }] }],
+    ['wrong trusted view', { href: 'http://tauri.localhost/account/index.html?view=account' }],
+  ]) {
+    const dom = createFakeDom(overrides);
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 5, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => {
+        assert.equal(err.message, 'stable_check_not_actionable', label);
+        assert.equal(err.cdpState.checkClicked, false, label);
+        return true;
+      },
+    );
+    assert.equal(dom.checkClicks, 0, label);
+    assert.equal(dom.updateClicks, 0, label);
+  }
+});
+
+test('Stable distinguishes stale receipt, channel/auto mismatch, check failure, offer absent, wrong offer, and commitment drift', async () => {
+  const t0 = Date.parse('2026-12-08T04:00:00Z');
+
+  // 1. Check dispatched, but receipt stays stale (checked_at_ms unchanged).
+  {
+    const dom = createFakeDom({ checkedAt: '2026-12-08T04:00:00Z' });
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 2, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => err.message === 'update_fresh_check_receipt_unproven' && err.cdpState.checkClicked === true,
+    );
+    assert.equal(dom.checkClicks, 1);
+    assert.equal(dom.updateClicks, 0);
+  }
+
+  // 2. Channel mismatch (prereleases flipped true after Check).
+  {
+    const dom = createFakeDom({
+      checkedAt: '2026-12-08T04:00:00Z',
+      onCheckClick: (s) => {
+        s.prereleases = 'true';
+        s.status = 'available';
+        s.offerText = '3.2.12';
+        s.checkedAt = '2026-12-08T04:00:05Z';
+      },
+    });
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 5, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => err.message === 'update_stable_channel_not_observed' && err.cdpState.checkClicked === true,
+    );
+    assert.equal(dom.updateClicks, 0);
+  }
+
+  // 3. Auto-update enabled before Check.
+  {
+    const dom = createFakeDom({ autoUpdate: 'true' });
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 5, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => err.message === 'update_auto_setting_changed' && err.cdpState.checkClicked === false,
+    );
+    assert.equal(dom.checkClicks, 0);
+    assert.equal(dom.updateClicks, 0);
+  }
+
+  // 4. Check failed (panel alert inside [data-update-panel] must report update_check_failed, not bridge error).
+  {
+    const dom = createFakeDom({
+      checkedAt: '2026-12-08T04:00:00Z',
+      onCheckClick: (s) => {
+        s.status = 'check-failed';
+        s.panelAlert = true;
+        s.checkedAt = '2026-12-08T04:00:05Z';
+      },
+    });
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 5, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => err.message === 'update_check_failed' && err.cdpState.checkClicked === true,
+    );
+    assert.equal(dom.updateClicks, 0);
+  }
+
+  // 5. Offer absent (fresh check reports current / up to date).
+  {
+    const dom = createFakeDom({
+      checkedAt: '2026-12-08T04:00:00Z',
+      onCheckClick: (s) => {
+        s.status = 'current';
+        s.offerText = null;
+        s.checkedAt = '2026-12-08T04:00:05Z';
+      },
+    });
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 5, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => err.message === 'update_offer_absent' && err.cdpState.checkClicked === true,
+    );
+    assert.equal(dom.updateClicks, 0);
+  }
+
+  // 6. Wrong offer (RC or suffixed version offered when expecting Stable 3.2.12).
+  for (const wrongOffer of ['3.2.12-rc.9', '3.2.12-beta.1', '3.2.13']) {
+    const dom = createFakeDom({
+      checkedAt: '2026-12-08T04:00:00Z',
+      onCheckClick: (s) => {
+        s.status = 'available';
+        s.offerText = wrongOffer;
+        s.checkedAt = '2026-12-08T04:00:05Z';
+      },
+    });
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 5, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => err.message === 'update_wrong_offer' && err.cdpState.checkClicked === true,
+    );
+    assert.equal(dom.updateClicks, 0, wrongOffer);
+  }
+
+  // 7. Update button disabled at commitment.
+  {
+    const dom = createFakeDom({
+      checkedAt: '2026-12-08T04:00:00Z',
+      updateButtons: [{ visible: true, disabled: true, text: 'Update' }],
+      onCheckClick: (s) => {
+        s.status = 'available';
+        s.offerText = '3.2.12';
+        s.checkedAt = '2026-12-08T04:00:05Z';
+      },
+    });
+    const clock = createClock(t0 + 2000);
+    await assert.rejects(
+      () => runPanelSession(
+        { action: 'install', channel: 'stable', current: '3.2.11', offer: '3.2.12', seconds: 5, previousCheck: t0 },
+        { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep },
+      ),
+      (err) => err.message === 'update_button_or_exact_offer_changed' && err.cdpState.checkClicked === true,
+    );
+    assert.equal(dom.updateClicks, 0);
   }
 });

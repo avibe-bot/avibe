@@ -101,12 +101,15 @@ function Get-PanelWindow($Desktop) {
     }
     return $window
 }
-function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] $PreviousCheck = 0) {
+function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] $PreviousCheck = 0, [string] $Channel = '') {
     $argv = @((Join-Path $Root 'cdp.mjs'), '--port', "$port", '--action', $Action, '--current-version', $Version, '--seconds', "$Seconds")
-    if ($Action -eq 'install') { $argv += @('--target-version', $data.runtime, "--previous-check=$PreviousCheck") }
+    if ($Action -eq 'install') { $argv += @('--channel', $Channel, '--target-version', $data.runtime, "--previous-check=$PreviousCheck") }
     $r = Run-Child $data.node $argv ($Seconds + 12)
     $receipt = $r.text | ConvertFrom-Json -AsHashtable
     $report.observations[$report.phase + '_' + $Action] = $receipt
+    if ($Action -eq 'install' -and $Channel -ceq 'stable' -and $receipt.check_clicked -eq $true) {
+        $report.observations.explicit_check_dispatched = 'Trusted Desktop panel > Check for updates'
+    }
     Save-Journey
     if ($r.exit -ne 0 -or !$receipt.ok) { throw $receipt.reason }
     if ($Action -ne 'account' -and $receipt.current -cne $Version) { throw 'panel_version_mismatch' }
@@ -227,22 +230,48 @@ try {
     $before = Open-Panel $old '3.2.11' '3.2.11'
     Enter-Phase 'live_offer_and_click'
     if ($before.prereleases -ne $false -or $before.auto_update -ne $false) { throw 'update_fresh_preferences_unproven' }
+    $baselineCheck = if ($null -ne $before.checked_at_ms) { [long]$before.checked_at_ms } else { 0L }
     if ($data.mode -ceq 'stable' -and $data.check_action -ceq 'stable_explicit_check') {
-        Enter-Phase 'stable_explicit_check'
-        throw 'stable_explicit_check_not_implemented'
-    }
-    if ($data.mode -cne 'rc' -or $data.check_action -cne 'prerelease_opt_in') { throw 'invalid_update_check_path' }
-    # The shipped native channel menu persists Test and immediately checks
-    # interactively. Allow second-resolution check receipts to differ.
-    Start-Sleep -Milliseconds 1100
-    $old.Refresh()
-    if (!$old.HasExited -and [LiveUpdateWindow]::OptIntoPrereleases($old.MainWindowHandle, $old.Id)) {
-        $report.observations.prerelease_opt_in_dispatched = 'File > Get Pre-release Updates'
+        $report.observations.prerelease_opt_in = $false
         Save-Journey
-    } else { throw 'native_prerelease_menu_unavailable' }
-    $receipt = Read-Panel 'install' '3.2.11' 100 ([long]$before.checked_at_ms)
-    if (!$receipt.update_clicked -or !$receipt.prereleases -or $receipt.auto_update -or $receipt.offered -cne $data.runtime -or
-        !$receipt.checked_at -or $receipt.checked_at_ms -le $before.checked_at_ms) { throw 'exact_offer_click_unproven' }
+        # Keep the shipped Stable defaults (prereleases off, auto-update off)
+        # and allow second-resolution check receipts to differ before clicking.
+        Start-Sleep -Milliseconds 1100
+        $old.Refresh()
+        if ($old.HasExited) { throw 'desktop_exited_before_explicit_check' }
+        $receipt = Read-Panel 'install' '3.2.11' 100 $baselineCheck 'stable'
+        if ($receipt.check_clicked -ne $true -or $receipt.check_via -cne 'Trusted Desktop panel > Check for updates' -or
+            $null -eq $receipt.check_baseline_ms -or [long]$receipt.check_baseline_ms -lt $baselineCheck) {
+            throw 'stable_explicit_check_unproven'
+        }
+        $effectiveBaseline = [long]$receipt.check_baseline_ms
+        if ($receipt.channel -cne 'stable' -or $receipt.check_action -cne 'stable_explicit_check' -or
+            $receipt.prerelease_opt_in -ne $false -or $receipt.prereleases -ne $false -or $receipt.auto_update -ne $false -or
+            $receipt.update_clicked -ne $true -or $receipt.offered -cne $data.runtime -or
+            !$receipt.checked_at -or $null -eq $receipt.checked_at_ms -or [long]$receipt.checked_at_ms -le $effectiveBaseline) {
+            throw 'exact_offer_click_unproven'
+        }
+        $report.observations.offer_path = 'explicit check (Trusted Desktop panel > Check for updates), prerelease opt-in off'
+        Save-Journey
+    } elseif ($data.mode -ceq 'rc' -and $data.check_action -ceq 'prerelease_opt_in') {
+        # The shipped native channel menu persists Test and immediately checks
+        # interactively. Allow second-resolution check receipts to differ.
+        Start-Sleep -Milliseconds 1100
+        $old.Refresh()
+        if (!$old.HasExited -and [LiveUpdateWindow]::OptIntoPrereleases($old.MainWindowHandle, $old.Id)) {
+            $report.observations.prerelease_opt_in_dispatched = 'File > Get Pre-release Updates'
+            Save-Journey
+        } else { throw 'native_prerelease_menu_unavailable' }
+        $receipt = Read-Panel 'install' '3.2.11' 100 $baselineCheck 'rc'
+        if ($receipt.channel -cne 'rc' -or $receipt.check_action -cne 'prerelease_opt_in' -or
+            $receipt.prerelease_opt_in -ne $true -or $receipt.update_clicked -ne $true -or
+            $receipt.prereleases -ne $true -or $receipt.auto_update -ne $false -or $receipt.offered -cne $data.runtime -or
+            !$receipt.checked_at -or $null -eq $receipt.checked_at_ms -or [long]$receipt.checked_at_ms -le $baselineCheck) {
+            throw 'exact_offer_click_unproven'
+        }
+        $report.observations.offer_path = 'prerelease opt-in (File > Get Pre-release Updates)'
+        Save-Journey
+    } else { throw 'invalid_update_check_path' }
     Enter-Phase 'native_handoff'
     $deadline = (Get-Date).AddMinutes(5)
     $new = $null
@@ -322,8 +351,12 @@ try {
     $report.reason = if ($message -cmatch '^[a-z][a-z0-9_]{2,79}$') { $message } else { $_.Exception.GetType().Name }
     $report.error_line = $_.InvocationInfo.ScriptLineNumber
     if ($report.phase -eq 'native_handoff') { try { $null = Observe-Handoff } catch { } }
-    if ($report.phase -in 'gui_preflight', 'stable_explicit_check', 'target_gui', 'ordinary_user' -or
-        $report.reason -in 'update_target_not_discoverable', 'update_offer_changed_before_click', 'update_check_failed', 'target_installed_but_handoff_evidence_missing' -or
+    if ($report.phase -in 'gui_preflight', 'target_gui', 'ordinary_user' -or
+        $report.reason -in 'update_offer_absent', 'update_wrong_offer', 'update_button_or_exact_offer_changed',
+            'update_check_failed', 'update_held_by_cutover', 'stable_check_not_actionable',
+            'stable_explicit_check_unproven', 'update_fresh_check_receipt_unproven',
+            'update_stable_channel_not_observed', 'update_test_channel_not_observed',
+            'update_auto_setting_changed', 'target_installed_but_handoff_evidence_missing' -or
         ($report.phase -eq 'live_offer_and_click' -and $report.reason -ne 'exact_offer_click_unproven')) {
         $report.verdict = 'NOT RUN'
     } else { $report.verdict = 'FAIL' }

@@ -7,7 +7,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:GIT
 $evidence = Join-Path $env:RUNNER_TEMP 'windows-live-update-evidence'
 $root = Join-Path $env:RUNNER_TEMP ('windows-live-update-' + [guid]::NewGuid().ToString('N'))
 $work = Join-Path $root 'worker'
-$report = [ordered]@{ mode = $null; verdict = 'NOT RUN'; phase = 'inputs'; reason = $null; releases = @{}; cleanup = $true }
+$report = [ordered]@{ mode = $null; verdict = 'NOT RUN'; phase = 'inputs'; reason = $null; offer_path = $null; releases = @{}; cleanup = $true }
 $user = $null; $worker = $null; $password = $null
 function Save-Report {
     $report | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $evidence 'controller.json') -Encoding utf8
@@ -149,6 +149,9 @@ try {
     $result = Get-Content -LiteralPath (Join-Path $work 'journey.json') -Raw | ConvertFrom-Json
     $report.verdict = $result.verdict
     $report.reason = $result.reason
+    if ($result.PSObject.Properties['observations'] -and $result.observations -and $result.observations.PSObject.Properties['offer_path']) {
+        $report.offer_path = $result.observations.offer_path
+    }
     if (($worker.ExitCode -eq 0) -ne ($report.verdict -eq 'PASS')) { throw 'worker_verdict_exit_mismatch' }
 } catch {
     if ($report.verdict -eq 'PASS') { $report.verdict = 'FAIL' }
@@ -186,9 +189,6 @@ try {
     if (!$report.cleanup -and $report.verdict -eq 'PASS') { $report.verdict = 'FAIL'; $report.reason = 'fixture_cleanup_failed' }
     Save-Report
 }
-if ($report.reason -ceq 'stable_explicit_check_not_implemented' -and $report.verdict -ceq 'NOT RUN') {
-    Write-Output 'NOT RUN: stable explicit check not implemented'
-} else {
-    Write-Output ("{0}: {1} [{2}] {3}" -f $report.mode, $report.verdict, $report.phase, $report.reason)
-}
+$detail = if ($report.reason) { $report.reason } else { $report.offer_path }
+Write-Output ("{0}: {1} [{2}] {3}" -f $report.mode, $report.verdict, $report.phase, $detail)
 if ($report.verdict -ne 'PASS') { exit 1 }
