@@ -505,7 +505,7 @@ def test_cancelled_expiry_does_not_delete(tmp_path):
 
 @pytest.mark.parametrize("same_target", [False, True], ids=['crosses-cut', 'same-target'])
 @pytest.mark.parametrize("fresh_service", [False, True])
-def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, tmp_path, fresh_service, same_target):
+def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, tmp_path, fresh_service, same_target, request):
     from types import SimpleNamespace
 
     import main as service_main
@@ -514,8 +514,8 @@ def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, 
     from vibe import runtime
 
     if same_target:
-        # Both preparation paths use the ordinary pre-cut graph. Keep the
-        # positive exact-target case independent of the service-only edge.
+        # Keep the same historical graph and model through both import and service readiness.
+        request.getfixturevalue('historical_parent_graph')
         from core import device_channel_release
         monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
 

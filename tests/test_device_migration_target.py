@@ -9,10 +9,20 @@ from storage import migrations
 from storage.device_migration_target import device_boundary
 
 
-@pytest.fixture
-def original_cut_graph(monkeypatch, tmp_path):
-    from tests.fixtures.registry_positions import install_parent_writer
-    install_parent_writer(monkeypatch, tmp_path, through_cut=True)
+@pytest.mark.parametrize('registry_shape', ['table'], indirect=True)
+def test_original_cut_context_restores_installed_revision_and_epoch(tmp_path, monkeypatch, registry_shape):
+    from storage import importer
+    from tests.fixtures.registry_positions import parent_writer_context
+
+    graph = ScriptDirectory.from_config(migrations.alembic_config())
+    head = graph.get_current_head()
+    expected = (head, migrations.declared_compatibility_epoch(graph, {head}))
+    with parent_writer_context(monkeypatch, tmp_path, through_cut=True):
+        assert head != '20261201_0107'
+        assert (importer._installed_schema_revision(), importer._installed_schema_epoch()) == ('20261201_0107', 4)
+    # A same-epoch successor must still recompute the cached epoch on the restored graph.
+    assert importer._installed_schema_epoch.cache_info().currsize == 0
+    assert (importer._installed_schema_revision(), importer._installed_schema_epoch()) == expected
 
 
 @pytest.mark.parametrize('registry_shape', ['installed', 'table'], indirect=True)
@@ -39,7 +49,7 @@ def _check_bare_candidate(tmp_path, requested, existing, registry_shape):
     from contextlib import nullcontext
     from tests.fixtures.registry_positions import ordinary_parent_open
     target = cut.revision if requested == 'explicit-cut' else requested
-    with ordinary_parent_open(db, shape=registry_shape) if existing else nullcontext():
+    with ordinary_parent_open(db, shape=registry_shape, unchanged=(db,)) if existing else nullcontext():
         migrations.run_migrations(db, revision=target)
     with closing(sqlite3.connect(db)) as conn:
         stamp = cut.down_revision if existing else cut.revision if requested == 'explicit-cut' else graph.get_current_head()
@@ -54,7 +64,7 @@ def _check_bare_candidate(tmp_path, requested, existing, registry_shape):
             assert json.loads(receipt[0])['phase'] == 'uninspected'
         assert bool(conn.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'device_sealed_*'").fetchone()) is not existing
         before = list(conn.iterdump())
-    with ordinary_parent_open(db, shape=registry_shape) if existing else nullcontext():
+    with ordinary_parent_open(db, shape=registry_shape, unchanged=(db,)) if existing else nullcontext():
         decision = migrations.run_migrations(db, revision=target)
         assert decision.backup_revisions is None
     assert not (db.parent / 'mobile').exists()
