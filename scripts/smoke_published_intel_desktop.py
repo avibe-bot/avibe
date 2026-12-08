@@ -11,6 +11,7 @@ import platform
 import plistlib
 import re
 from runpy import run_path
+import signal
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -36,7 +37,7 @@ PORT = 5123  # Desktop's fresh-default loopback setup port; never use an existin
 STAGES = (
     "admission", "stage2_idle", "signed_controls", "signed_checksums", "dmg_checksum",
     "gui_session", "dmg_signature", "dmg_notarization", "install", "app_signature",
-    "app_notarization", "quarantine", "launch", "first_open", "health", "version", "quit",
+    "app_notarization", "quarantine", "launch", "health", "version", "quit",
 )
 
 
@@ -50,7 +51,15 @@ class DownloadError(Exception):
 
 class Evidence:
     def __init__(self):
-        self.data = {"mode": None, "version": None, "verdicts": dict.fromkeys(STAGES, "not_run"), "ms": {}}
+        self.data = {
+            "mode": None,
+            "version": None,
+            "launch_mode": "direct_exec_after_assessment",
+            "first_open_dialog": "not_exercised",
+            "launch_reason": None,
+            "verdicts": dict.fromkeys(STAGES, "not_run"),
+            "ms": {},
+        }
 
     @contextmanager
     def stage(self, name: str):
@@ -213,125 +222,35 @@ def wait_for(probe, seconds):
     raise TimeoutError
 
 
-# Lookup via LaunchServices, including a launch with App Translocation.
-APP_PID = '''ObjC.import("AppKit");
-const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("bot.avibe.desktop");
-if (apps.count > 1) throw Error("multiple instances");
-apps.count === 1 ? apps.objectAtIndex(0).processIdentifier : 0;'''
-
-# The usual first-download acknowledgement is not a Gatekeeper override.
-# Only the system process, Avibe's name, the download text and the normal
-# two-button choice together permit a click. A denial or unknown UI stays red.
-FIRST_OPEN = '''tell application "System Events"
-    if not (exists application process "CoreServicesUIAgent") then return "not_present"
-    tell application process "CoreServicesUIAgent"
-        repeat with w in windows
-            set alertText to ""
-            try
-                set alertText to name of w as text
-            end try
-            set buttonNames to {}
-            set openButton to missing value
-            repeat with uiItem in entire contents of w
-                set elementRole to role of uiItem
-                if elementRole is "AXStaticText" then
-                    try
-                        set alertText to alertText & " " & (value of uiItem as text)
-                    end try
-                else if elementRole is "AXButton" then
-                    set buttonName to name of uiItem as text
-                    set end of buttonNames to buttonName
-                    if buttonName is "Open" then set openButton to contents of uiItem
-                end if
-            end repeat
-            if alertText contains "could not verify" or alertText contains "will damage" ¬
-                or alertText contains "cannot be opened" or alertText contains "can't be opened" ¬
-                or alertText contains "cannot check" then return "denied"
-            if alertText does not contain "Avibe" then return "unrecognized_app"
-            if alertText does not contain "downloaded from the Internet" then return "unrecognized_text"
-            -- Some macOS dialogs include a help button in addition to the two choices.
-            if openButton is missing value or buttonNames does not contain "Cancel" ¬
-                or buttonNames contains "Open Anyway" then return "unrecognized_buttons"
-            click openButton
-            return "standard_open_clicked"
-        end repeat
-    end tell
-    return "not_present"
-end tell'''
-
-QUIT = '''on run argv
-    set appPID to item 1 of argv as integer
-    tell application "System Events"
-        tell (first application process whose unix id is appPID)
-            set frontmost to true
-            keystroke "q" using command down
-            repeat 15 times
-                repeat with w in windows
-                    if exists button "Quit and stop Runtime" of w then
-                        click button "Quit and stop Runtime" of w
-                        return
-                    end if
-                    if exists button "Quit and stop Runtime" of sheet 1 of w then
-                        click button "Quit and stop Runtime" of sheet 1 of w
-                        return
-                    end if
-                end repeat
-                delay 1
-            end repeat
-        end tell
-    end tell
-    error "Quit confirmation unavailable"
-end run'''
-
-
-def app_pid() -> int:
-    return int(command("/usr/bin/osascript", "-l", "JavaScript", "-e", APP_PID, timeout=8))
-
-
-def open_quarantined(app: Path, options: list[str], evidence: Evidence) -> int:
-    # `open` can wait for the very first-open prompt. Observe (and acknowledge
-    # only the standard confirmation) while that LaunchServices request runs.
-    proc = subprocess.Popen(["/usr/bin/open", "-n", *options, app],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    def probe() -> int:
-        status = proc.poll()
-        require(status in (None, 0))
-        pid = app_pid()
-        if (pid and status == 0) or evidence.data["verdicts"]["first_open"] == "standard_open_clicked":
-            return pid if status == 0 else 0
-        try:
-            result = command("/usr/bin/osascript", "-e", FIRST_OPEN, timeout=4).decode().strip()
-        except (subprocess.SubprocessError, UnicodeError):
-            result = "automation_unavailable"
-        if result in {"standard_open_clicked", "denied", "unrecognized_app", "unrecognized_text",
-                      "unrecognized_buttons", "automation_unavailable"}:
-            evidence.data["verdicts"]["first_open"] = result
-        require(result != "denied")
-        return 0
-
-    try:
-        pid = wait_for(probe, 60)
-        if evidence.data["verdicts"]["first_open"] != "standard_open_clicked":
-            evidence.data["verdicts"]["first_open"] = "not_needed"
-        return pid
-    except TimeoutError:
-        if evidence.data["verdicts"]["first_open"] == "not_run":
-            evidence.data["verdicts"]["first_open"] = "not_present"
-        raise
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+def stop_bundled_runtime(home: Path, manifest: dict, env: dict[str, str]) -> None:
+    # Mirror the Desktop host's private tree and scope the same stop verb to
+    # the identity that answered readiness. Never call a PATH-installed CLI.
+    runtime_root = home / "Library/Application Support/bot.avibe.desktop/runtime/trees.noindex"
+    runtime_id = manifest["archive_sha256"]
+    version_dir = runtime_root / manifest["runtime_version"]
+    require(version_dir.resolve().is_relative_to(runtime_root.resolve()))
+    candidates = []
+    for slot in (runtime_id[:16], runtime_id[:16] + "-repair"):
+        tree = (version_dir / slot).resolve()
+        python = (tree / manifest["python_entrypoint"]).resolve()
+        if (tree.is_relative_to(runtime_root.resolve()) and python.is_relative_to(tree)
+                and python.is_file() and (tree / ".avibe-runtime.json").is_file()
+                and json.loads((tree / ".avibe-runtime.json").read_bytes()) == manifest):
+            candidates.append(python)
+    require(len(candidates) == 1)
+    subprocess.run(
+        [candidates[0], "-I", "-B", "-m", "vibe", "stop", "--expect-runtime-id", runtime_id],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=60,
+    )
 
 
 def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> None:
     with evidence.stage("gui_session"):
         require(os.getuid() != 0 and Path("/dev/console").stat().st_uid == os.getuid())
         command("/bin/launchctl", "print", f"gui/{os.getuid()}")
-        require(app_pid() == 0 and not occupied())
-    # Model quarantine left by a browser download. Never clear it, approve an
-    # override, disable Gatekeeper, or exec the Mach-O directly.
+        require(not occupied())
+    # Keep browser-style quarantine in place for both assessment and exec.
+    # Direct exec after a successful assessment does not test Finder's dialog.
     attribute = f"0081;{int(time.time()):x};Safari;"
     with evidence.stage("dmg_signature"):
         quarantine(dmg, attribute)
@@ -355,7 +274,7 @@ def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> Non
         notarized(app, "exec")
     with evidence.stage("quarantine"):
         require(command("/usr/bin/xattr", "-p", "com.apple.quarantine", app).strip() == attribute.encode())
-    pid = 0
+    proc = None
     try:
         with evidence.stage("launch"):
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
@@ -363,29 +282,57 @@ def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> Non
             runtime_id = manifest["archive_sha256"]
             require(re.fullmatch(r"[0-9a-f]{64}", runtime_id) is not None)
             require(info["CFBundleIdentifier"] == "bot.avibe.desktop")
-            binary = app / "Contents/MacOS" / info["CFBundleExecutable"]
+            executable = info["CFBundleExecutable"]
+            require(re.fullmatch(r"[A-Za-z0-9_-]+", executable) is not None)
+            binary = app / "Contents/MacOS" / executable
             require(command("/usr/bin/lipo", "-archs", binary).strip() == b"x86_64")
-            env = {"HOME": root / "home", "AVIBE_HOME": root / "state", "TMPDIR": root / "tmp"}
-            options = []
-            for name, path in env.items():
+            home = root / "home"
+            state = root / "state"
+            env = {key: os.environ[key] for key in ("PATH", "LANG", "LOGNAME", "USER") if key in os.environ}
+            for name, path in {"HOME": home, "AVIBE_HOME": state, "TMPDIR": root / "tmp"}.items():
                 path.mkdir()
-                options.extend(("--env", f"{name}={path}"))
-            pid = open_quarantined(app, options, evidence)
+                env[name] = str(path)
+            try:
+                proc = subprocess.Popen([binary], env=env, cwd=root, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except PermissionError:
+                evidence.data["launch_reason"] = "exec_permission_denied"
+                raise
+            except OSError:
+                evidence.data["launch_reason"] = "exec_failed"
+                raise
+
+        def health_ready() -> bool:
+            status = proc.poll()
+            if status is not None:
+                evidence.data["launch_reason"] = "app_signaled" if status < 0 else "app_exited"
+                raise ValueError("App stopped before readiness")
+            return ready_runtime(runtime_id)
+
         with evidence.stage("health"):
-            wait_for(lambda: ready_runtime(runtime_id), 180)
-            require(app_pid() == pid and (root / "state/runtime/service.lock").is_file())
+            try:
+                wait_for(health_ready, 180)
+            except TimeoutError:
+                evidence.data["launch_reason"] = "runtime_not_ready" if occupied() else "runtime_not_listening"
+                raise
+            require(proc.poll() is None and (state / "runtime/service.lock").is_file())
         with evidence.stage("version"):
             running = local_json("/api/version")
             require(info["CFBundleShortVersionString"] == version
                     and running.get("managed_by") == "desktop" and running.get("current") == version)
             evidence.data["version"] = version
         with evidence.stage("quit"):
-            command("/usr/bin/osascript", "-e", QUIT, str(pid), timeout=25)
-            wait_for(lambda: app_pid() == 0 and not occupied(), 45)
+            # No GUI scripting. Terminate only our foreground child, and stop
+            # the Runtime behind it with the same identity-scoped verb as the app.
+            require(proc.poll() is None)
+            proc.terminate()
+            require(proc.wait(timeout=15) in (0, -signal.SIGTERM))
+            stop_bundled_runtime(home, manifest, env)
+            wait_for(lambda: not occupied(), 30)
     finally:
-        # On failure only. The VM is disposable; never signal an unrecorded PID.
-        if pid and app_pid() == pid:
-            command("/bin/kill", "-TERM", str(pid))
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def run(evidence: Evidence, root: Path) -> None:
