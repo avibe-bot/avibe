@@ -226,22 +226,35 @@ FIRST_OPEN = '''tell application "System Events"
     if not (exists application process "CoreServicesUIAgent") then return "not_present"
     tell application process "CoreServicesUIAgent"
         repeat with w in windows
-            if (name of every button of w) contains "Open" and (name of every button of w) contains "Cancel" ¬
-                and (count buttons of w) is 2 then
-                set foundApp to false
-                set foundDownload to false
-                repeat with t in static texts of w
-                    set s to value of t as text
-                    if s contains "Avibe" then set foundApp to true
-                    if s contains "downloaded from the Internet" then set foundDownload to true
-                end repeat
-                if foundApp and foundDownload then
-                    click button "Open" of w
-                    return "confirmed"
+            set alertText to ""
+            try
+                set alertText to name of w as text
+            end try
+            set buttonNames to {}
+            set openButton to missing value
+            repeat with uiItem in entire contents of w
+                set elementRole to role of uiItem
+                if elementRole is "AXStaticText" then
+                    try
+                        set alertText to alertText & " " & (value of uiItem as text)
+                    end try
+                else if elementRole is "AXButton" then
+                    set buttonName to name of uiItem as text
+                    set end of buttonNames to buttonName
+                    if buttonName is "Open" then set openButton to contents of uiItem
                 end if
-            end if
+            end repeat
+            if alertText contains "could not verify" or alertText contains "will damage" ¬
+                or alertText contains "cannot be opened" or alertText contains "can't be opened" ¬
+                or alertText contains "cannot check" then return "denied"
+            if alertText does not contain "Avibe" then return "unrecognized_app"
+            if alertText does not contain "downloaded from the Internet" then return "unrecognized_text"
+            -- Some macOS dialogs include a help button in addition to the two choices.
+            if openButton is missing value or buttonNames does not contain "Cancel" ¬
+                or buttonNames contains "Open Anyway" then return "unrecognized_buttons"
+            click openButton
+            return "standard_open_clicked"
         end repeat
-        if (count windows) > 0 then return "unrecognized"
     end tell
     return "not_present"
 end tell'''
@@ -285,21 +298,27 @@ def open_quarantined(app: Path, options: list[str], evidence: Evidence) -> int:
         status = proc.poll()
         require(status in (None, 0))
         pid = app_pid()
-        if (pid and status == 0) or evidence.data["verdicts"]["first_open"] == "confirmed":
+        if (pid and status == 0) or evidence.data["verdicts"]["first_open"] == "standard_open_clicked":
             return pid if status == 0 else 0
         try:
             result = command("/usr/bin/osascript", "-e", FIRST_OPEN, timeout=4).decode().strip()
         except (subprocess.SubprocessError, UnicodeError):
             result = "automation_unavailable"
-        if result in {"confirmed", "unrecognized", "automation_unavailable"}:
+        if result in {"standard_open_clicked", "denied", "unrecognized_app", "unrecognized_text",
+                      "unrecognized_buttons", "automation_unavailable"}:
             evidence.data["verdicts"]["first_open"] = result
+        require(result != "denied")
         return 0
 
     try:
         pid = wait_for(probe, 60)
-        if evidence.data["verdicts"]["first_open"] == "not_run":
+        if evidence.data["verdicts"]["first_open"] != "standard_open_clicked":
             evidence.data["verdicts"]["first_open"] = "not_needed"
         return pid
+    except TimeoutError:
+        if evidence.data["verdicts"]["first_open"] == "not_run":
+            evidence.data["verdicts"]["first_open"] = "not_present"
+        raise
     finally:
         if proc.poll() is None:
             proc.kill()
