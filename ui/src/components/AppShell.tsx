@@ -13,6 +13,8 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
 import { APP_TAB_PARAM, isStandaloneAppRoutePath, isStandaloneAppTab } from '../apps/appLaunch';
+import type { AppId } from '../apps/registry';
+import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
@@ -238,6 +240,10 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
+  const isWindowAppAllowed = useCallback(
+    (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
+    [capabilities],
+  );
   // Where the sidebar's Settings control points: the section this device was
   // left on, or General when there is none to resume. Subscribed, because the
   // rail that moves it can be in another tab of the same origin.
@@ -549,7 +555,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     <DesktopClientPresentation />
     <VaultHandoffReturn />
     <SettingsFocusHandoffContext.Provider value={settingsFocusHandoffRef}>
-    <WindowManagerProvider standalone={standaloneAppTab} onWindowForeground={leaveSettingsForWindow}>
+    <WindowManagerProvider standalone={standaloneAppTab} onWindowForeground={leaveSettingsForWindow} isAppAllowed={isWindowAppAllowed}>
     <StandaloneAppTabContext.Provider value={standaloneAppTab}>
     {!standaloneAppTab && <DesktopCompose />}
     <DockProvider enabled={canUseDock}>
