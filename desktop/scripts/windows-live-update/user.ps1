@@ -1,0 +1,367 @@
+param([Parameter(Mandatory)][string] $Root)
+# Ordinary-user worker. Only safe structured observations leave this profile.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$data = Get-Content -LiteralPath (Join-Path $Root 'input.json') -Raw | ConvertFrom-Json -AsHashtable
+$work = Join-Path $Root 'worker'
+$report = [ordered]@{ mode = $data.mode; verdict = 'NOT RUN'; phase = 'ordinary_user'; reason = $null;
+    observations = [ordered]@{}; handoff = [ordered]@{ request = $false; installer_exit = $null; sharing_violation = $false;
+        helper_error = $null; restore_error = $null; dialog = $null; snapshots = @() } }
+$helper = $null; $installer = $null; $requestDir = $null; $oldPid = $null
+$processes = [Collections.Generic.List[Diagnostics.Process]]::new()
+function Save-Journey {
+    $next = Join-Path $work 'journey.next'
+    $report | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $next -Encoding utf8
+    [IO.File]::Move($next, (Join-Path $work 'journey.json'), $true)
+}
+function Enter-Phase([string] $Phase) { $report.phase = $Phase; Save-Journey }
+function Run-Child([string] $File, [string[]] $Arguments, [int] $Seconds) {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $File; $psi.WorkingDirectory = $work; $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    foreach ($arg in $Arguments) { $psi.ArgumentList.Add($arg) }
+    $child = [Diagnostics.Process]::Start($psi)
+    $null = $child.SafeHandle
+    try {
+        $stdout = $child.StandardOutput.ReadToEndAsync(); $stderr = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(1000 * $Seconds)) { throw 'child_deadline_exhausted' }
+        return @{ exit = $child.ExitCode; text = $stdout.GetAwaiter().GetResult() }
+    } finally {
+        if (!$child.HasExited) { $child.Kill(); $null = $child.WaitForExit(5000) }
+        $child.Dispose()
+    }
+}
+function Pinned-Process($Row) {
+    $p = $null
+    try {
+        $p = [Diagnostics.Process]::GetProcessById([int]$Row.ProcessId)
+        $null = $p.SafeHandle
+        $birth = $p.StartTime.ToUniversalTime(); $birth = $birth.AddTicks(-($birth.Ticks % 10))
+        if ($p.HasExited -or $birth -ne $Row.CreationDate.ToUniversalTime() -or $p.Path -ne $Row.ExecutablePath) { $p.Dispose(); return }
+        $processes.Add($p)
+        return $p
+    } catch { if ($p) { $p.Dispose() }; return }
+}
+function Start-Desktop {
+    $p = Start-Process -FilePath $shell -WorkingDirectory $install -PassThru
+    $null = $p.SafeHandle
+    $processes.Add($p)
+    return $p
+}
+function Loopback-Origin([string] $DesktopVersion) {
+    $manifest = Get-Content -LiteralPath (Join-Path $install 'runtime\runtime-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($manifest.archive_sha256 -notmatch '^[a-f0-9]{64}$' -or $manifest.runtime_version -notmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:rc[1-9][0-9]{0,3})?$' -or
+        $manifest.python_entrypoint -ne 'python/python.exe') { throw 'installed_runtime_manifest_unexpected' }
+    $slot = Join-Path $runtimeRoot (Join-Path $manifest.runtime_version $manifest.archive_sha256.Substring(0, 16))
+    $python = Join-Path $slot $manifest.python_entrypoint
+    if (!(Test-Path -LiteralPath $python -PathType Leaf)) { throw 'bundled_python_missing' }
+    $r = Run-Child $python @('-I', '-B', '-m', 'vibe', 'desktop', 'endpoint', '--json') 45
+    if ($r.exit -ne 0) { throw 'bundled_endpoint_command_failed' }
+    $descriptor = $r.text | ConvertFrom-Json -AsHashtable
+    $uri = [uri]$descriptor.origin
+    if ($uri.Scheme -ne 'http' -or $uri.Host -ne '127.0.0.1' -or $uri.UserInfo -or $uri.PathAndQuery -ne '/' -or $uri.Fragment) {
+        throw 'runtime_origin_not_loopback'
+    }
+    return $uri.GetLeftPart([UriPartial]::Authority)
+}
+function Wait-Runtime($Desktop, [string] $Version, [string] $InstalledVersion) {
+    $origin = Loopback-Origin $InstalledVersion
+    $deadline = (Get-Date).AddSeconds(150)
+    do {
+        $Desktop.Refresh()
+        if ($Desktop.HasExited) { throw 'desktop_exited_before_runtime_ready' }
+        try {
+            $health = Invoke-RestMethod -Uri "$origin/health" -TimeoutSec 4 -MaximumRedirection 0
+            $info = Invoke-RestMethod -Uri "$origin/api/version" -TimeoutSec 4 -MaximumRedirection 0
+            if ($health.status -eq 'ok' -and $info.current -ceq $Version -and $info.managed_by -eq 'desktop') {
+                $report.observations[$report.phase] = @{ pid = $Desktop.Id; file_version = $InstalledVersion; runtime_version = $Version;
+                    health = 'ok'; managed_by = 'desktop' }
+                Save-Journey
+                return $origin
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    throw 'bundled_runtime_health_or_version_unproven'
+}
+function Get-PanelWindow($Desktop) {
+    $deadline = (Get-Date).AddSeconds(25)
+    do {
+        $Desktop.Refresh()
+        if ($Desktop.HasExited) { throw 'native_window_not_visible' }
+        $window = $Desktop.MainWindowHandle
+        $visible = [LiveUpdateWindow]::HasVisibleWindow($window, $Desktop.Id)
+        $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+        if ($visible -and $listeners.Count) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if (!$visible) { throw 'native_window_not_visible' }
+    if (!$listeners.Count -or @($listeners | Where-Object { $_.LocalAddress -notin '127.0.0.1', '::1' }).Count) {
+        throw 'cdp_listener_not_loopback'
+    }
+    return $window
+}
+function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] $PreviousCheck = 0, [string] $Channel = '') {
+    $argv = @((Join-Path $Root 'cdp.mjs'), '--port', "$port", '--action', $Action, '--current-version', $Version, '--seconds', "$Seconds")
+    if ($Action -eq 'install') { $argv += @('--channel', $Channel, '--target-version', $data.runtime, "--previous-check=$PreviousCheck") }
+    $r = Run-Child $data.node $argv ($Seconds + 12)
+    $receipt = $r.text | ConvertFrom-Json -AsHashtable
+    $report.observations[$report.phase + '_' + $Action] = $receipt
+    if ($Action -eq 'install' -and $Channel -ceq 'stable' -and $receipt.check_clicked -eq $true) {
+        $report.observations.explicit_check_dispatched = 'Trusted Desktop panel > Check for updates'
+    }
+    Save-Journey
+    if ($r.exit -ne 0 -or !$receipt.ok) { throw $receipt.reason }
+    if ($Action -ne 'account' -and $receipt.current -cne $Version) { throw 'panel_version_mismatch' }
+    return $receipt
+}
+function Open-Panel($Desktop, [string] $Version, [string] $ProductVersion) {
+    # 3.2.11's File updater command opens a popover when Workbench owns IPC;
+    # from the native Account view it instead opens the guarded Desktop panel.
+    $window = Get-PanelWindow $Desktop
+    if (![LiveUpdateWindow]::OpenAccount($window, $Desktop.Id)) { throw 'native_account_menu_unavailable' }
+    $null = Read-Panel 'account' $Version 25
+    if (![LiveUpdateWindow]::OpenUpdates($window, $Desktop.Id, $ProductVersion)) { throw 'native_update_menu_unavailable' }
+    return (Read-Panel 'verify' $Version 25)
+}
+function Error-Category([string] $Path) {
+    try {
+        $text = Get-Content -LiteralPath $Path -TotalCount 20 -ErrorAction Stop | Out-String
+        if ($text -match '(?i)file (?:is )?in use|being used by another process|sharing violation|WinError\s*32|0x80070020') { return 'sharing_violation' }
+        if ($text -match '(?i)error opening file for writing') { return 'error_opening_file_for_writing' }
+        if ($text -match '(?i)Installer failed') { return 'installer_failed' }
+        if ($text -match '(?i)Installed version mismatch') { return 'installed_version_mismatch' }
+        if ($text -match '(?i)Installer product mismatch|Installer version mismatch') { return 'installer_identity_mismatch' }
+        if ($text -match '(?i)access (?:is )?denied') { return 'access_denied' }
+        if ($text -match '(?i)requires_host') { return 'requires_host' }
+        return 'other_error_present'
+    } catch { return }
+}
+function Observe-Handoff {
+    # Bind a staging directory to the exact old PID, path and expected version.
+    # Compare command lines privately; never record them, raw files or dialogs.
+    if (!$requestDir) {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'avibe-update-*' -ErrorAction SilentlyContinue)) {
+            try {
+                $r = Get-Content -LiteralPath (Join-Path $dir.FullName 'request.json') -Raw | ConvertFrom-Json -AsHashtable
+                if ($r.pid -ne $oldPid -or $r.version -cne $data.target -or ($r.executable -replace '^\\\\\?\\', '') -ne $shell) { continue }
+                $script:requestDir = $dir.FullName
+                $report.handoff.request = $true
+                break
+            } catch { }
+        }
+    }
+    $rows = @(Get-CimInstance Win32_Process -Filter "Name='avibe-desktop.exe' OR Name='powershell.exe' OR Name='update.exe' OR Name='cua-driver.exe' OR Name='python.exe'" -OperationTimeoutSec 5)
+    $snapshot = @(); $newDesktop = $null
+    foreach ($row in $rows) {
+        $role = $null
+        if ($row.ExecutablePath -eq $shell) { $role = 'avibe-desktop.exe' }
+        elseif ($row.ExecutablePath -eq (Join-Path $install 'computer-use\cua-driver.exe')) { $role = 'cua-driver.exe' }
+        elseif ($row.ExecutablePath -and $row.Name -eq 'python.exe' -and $row.ExecutablePath.StartsWith($runtimeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $role = 'bundled-python.exe' }
+        elseif ($requestDir -and $row.Name -eq 'powershell.exe' -and $row.CommandLine -and $row.CommandLine.Contains((Join-Path $requestDir 'install.ps1'), [StringComparison]::OrdinalIgnoreCase)) {
+            $role = 'updater-powershell.exe'
+            if (!$helper) { $script:helper = Pinned-Process $row; if ($helper) { $report.handoff.helper_pid = $helper.Id } }
+        } elseif ($requestDir -and $row.ExecutablePath -eq (Join-Path $requestDir 'update.exe')) {
+            $role = 'update.exe'
+            if (!$installer) { $script:installer = Pinned-Process $row; if ($installer) { $report.handoff.installer_pid = $installer.Id } }
+        }
+        if ($role) {
+            $snapshot += @{ pid = [int]$row.ProcessId; parent = [int]$row.ParentProcessId; image = $role }
+            if ($role -eq 'update.exe' -or $role -eq 'updater-powershell.exe') {
+                $dialog = [LiveUpdateWindow]::DialogEvidence([int]$row.ProcessId)
+                if ($dialog) { $report.handoff.dialog = $dialog }
+            }
+            if ($role -eq 'avibe-desktop.exe' -and $row.ProcessId -ne $oldPid -and $row.ParentProcessId -eq $report.handoff['helper_pid']) {
+                $newDesktop = $row
+            }
+        }
+    }
+    if ($requestDir) {
+        foreach ($pair in @(@('helper_error', 'error.txt'), @('restore_error', 'restore-error.txt'))) {
+            $category = Error-Category (Join-Path $requestDir $pair[1])
+            if ($category) { $report.handoff[$pair[0]] = $category }
+        }
+    }
+    if ($installer -and $installer.HasExited) { $report.handoff.installer_exit = $installer.ExitCode }
+    if ('sharing_violation' -in @($report.handoff.helper_error, $report.handoff.restore_error, $report.handoff.dialog)) { $report.handoff.sharing_violation = $true }
+    $last = ConvertTo-Json -InputObject @($snapshot | Sort-Object pid) -Compress
+    if (!$report.handoff.snapshots.Count -or $last -ne $report.handoff.snapshots[-1].key) {
+        $report.handoff.snapshots = @($report.handoff.snapshots | Select-Object -Last 39) + @(@{ at = [DateTime]::UtcNow.ToString('o'); processes = $snapshot; key = $last })
+        Save-Journey
+    }
+    return $newDesktop
+}
+
+try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($identity.User.Value -ne $data.sid -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'ordinary_user_token_required' }
+    $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile'); $env:HOME = $env:USERPROFILE
+    $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData'); $env:APPDATA = [Environment]::GetFolderPath('ApplicationData')
+    if (!$env:USERPROFILE -or !$env:LOCALAPPDATA -or !$env:APPDATA) { throw 'fresh_user_profile_unavailable' }
+    $env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'; $env:TMP = $env:TEMP
+    New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+    Add-Type -Path (Join-Path $Root 'Native.cs')
+    $report.observations.ordinary_user = $true
+    Enter-Phase 'install_previous'
+    $setup = Run-Child $data.previous @('/S') 240
+    $report.observations.previous_installer_exit = $setup.exit
+    if ($setup.exit -ne 0) { throw 'previous_installer_nonzero' }
+    $links = @(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Recurse -File -Filter 'Avibe.lnk')
+    if ($links.Count -ne 1) { throw 'default_start_menu_shortcut_not_unique' }
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($links[0].FullName)
+    $shell = [IO.Path]::GetFullPath($shortcut.TargetPath)
+    if (!$shell.StartsWith($env:LOCALAPPDATA + '\', [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($shell) -ne 'avibe-desktop.exe') { throw 'default_per_user_install_unproven' }
+    if (([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne '3.2.11') { throw 'installed_previous_version_mismatch' }
+    $install = Split-Path -Parent $shell
+    $runtimeRoot = Join-Path $env:LOCALAPPDATA 'bot.avibe.desktop\runtime'
+    $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    try { $probe.Start(); $port = $probe.LocalEndpoint.Port } finally { $probe.Stop() }
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
+    Enter-Phase 'previous_runtime'
+    $old = Start-Desktop; $oldPid = $old.Id
+    $origin = Wait-Runtime $old '3.2.11' '3.2.11'
+    Enter-Phase 'gui_preflight'
+    # Complete only first-run setup in the disposable Runtime, through its
+    # product HTTP API. No sign-in, provider, update API or mock feed.
+    $csrf = Invoke-RestMethod -Uri "$origin/api/csrf-token" -Headers @{ Origin = $origin } -SessionVariable session -TimeoutSec 10 -MaximumRedirection 0
+    $null = Invoke-RestMethod -Uri "$origin/api/config" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin; 'X-Vibe-CSRF-Token' = $csrf.csrf_token } `
+        -WebSession $session -Body (@{ setup_completed = $true; runtime = @{ default_cwd = $work } } | ConvertTo-Json) -TimeoutSec 30 -MaximumRedirection 0
+    $before = Open-Panel $old '3.2.11' '3.2.11'
+    Enter-Phase 'live_offer_and_click'
+    if ($before.prereleases -ne $false -or $before.auto_update -ne $false) { throw 'update_fresh_preferences_unproven' }
+    $baselineCheck = if ($null -ne $before.checked_at_ms) { [long]$before.checked_at_ms } else { 0L }
+    if ($data.mode -ceq 'stable' -and $data.check_action -ceq 'stable_explicit_check') {
+        $report.observations.prerelease_opt_in = $false
+        Save-Journey
+        # Keep the shipped Stable defaults (prereleases off, auto-update off)
+        # and allow second-resolution check receipts to differ before clicking.
+        Start-Sleep -Milliseconds 1100
+        $old.Refresh()
+        if ($old.HasExited) { throw 'desktop_exited_before_explicit_check' }
+        $receipt = Read-Panel 'install' '3.2.11' 100 $baselineCheck 'stable'
+        if ($receipt.check_clicked -ne $true -or $receipt.check_via -cne 'Trusted Desktop panel > Check for updates' -or
+            $null -eq $receipt.check_baseline_ms -or [long]$receipt.check_baseline_ms -lt $baselineCheck) {
+            throw 'stable_explicit_check_unproven'
+        }
+        $effectiveBaseline = [long]$receipt.check_baseline_ms
+        if ($receipt.channel -cne 'stable' -or $receipt.check_action -cne 'stable_explicit_check' -or
+            $receipt.prerelease_opt_in -ne $false -or $receipt.prereleases -ne $false -or $receipt.auto_update -ne $false -or
+            $receipt.update_clicked -ne $true -or $receipt.offered -cne $data.runtime -or
+            !$receipt.checked_at -or $null -eq $receipt.checked_at_ms -or [long]$receipt.checked_at_ms -le $effectiveBaseline) {
+            throw 'exact_offer_click_unproven'
+        }
+        $report.observations.offer_path = 'explicit check (Trusted Desktop panel > Check for updates), prerelease opt-in off'
+        Save-Journey
+    } elseif ($data.mode -ceq 'rc' -and $data.check_action -ceq 'prerelease_opt_in') {
+        # The shipped native channel menu persists Test and immediately checks
+        # interactively. Allow second-resolution check receipts to differ.
+        Start-Sleep -Milliseconds 1100
+        $old.Refresh()
+        if (!$old.HasExited -and [LiveUpdateWindow]::OptIntoPrereleases($old.MainWindowHandle, $old.Id)) {
+            $report.observations.prerelease_opt_in_dispatched = 'File > Get Pre-release Updates'
+            Save-Journey
+        } else { throw 'native_prerelease_menu_unavailable' }
+        $receipt = Read-Panel 'install' '3.2.11' 100 $baselineCheck 'rc'
+        if ($receipt.channel -cne 'rc' -or $receipt.check_action -cne 'prerelease_opt_in' -or
+            $receipt.prerelease_opt_in -ne $true -or $receipt.update_clicked -ne $true -or
+            $receipt.prereleases -ne $true -or $receipt.auto_update -ne $false -or $receipt.offered -cne $data.runtime -or
+            !$receipt.checked_at -or $null -eq $receipt.checked_at_ms -or [long]$receipt.checked_at_ms -le $baselineCheck) {
+            throw 'exact_offer_click_unproven'
+        }
+        $report.observations.offer_path = 'prerelease opt-in (File > Get Pre-release Updates)'
+        Save-Journey
+    } else { throw 'invalid_update_check_path' }
+    Enter-Phase 'native_handoff'
+    $deadline = (Get-Date).AddMinutes(5)
+    $new = $null
+    do {
+        $candidate = Observe-Handoff
+        if ($report.handoff.helper_error -or $report.handoff.restore_error -or $report.handoff.dialog -or
+            ($null -ne $report.handoff.installer_exit -and $report.handoff.installer_exit -ne 0)) { throw 'native_installer_or_rollback_failed' }
+        if ($candidate -and $old.HasExited -and $report.handoff.installer_exit -eq 0 -and
+            ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -ceq $data.target) {
+            $new = Pinned-Process $candidate
+            if ($new) { break }
+        }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    if (!$new) {
+        if (([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -ceq $data.target) { throw 'target_installed_but_handoff_evidence_missing' }
+        throw 'native_update_target_not_running'
+    }
+    $actual = (Get-FileHash -LiteralPath $shell -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -cne $data.target_shell_sha256) { throw 'installed_target_signed_shell_bytes_mismatch' }
+    $report.handoff.old_pid = $old.Id; $report.handoff.new_pid = $new.Id
+    $report.handoff.target_shell_sha256 = $actual
+    Enter-Phase 'target_runtime'
+    $origin = Wait-Runtime $new $data.runtime $data.target
+    Enter-Phase 'target_gui'
+    $null = Open-Panel $new $data.runtime $data.target
+    Enter-Phase 'deliberate_quit'
+    $new.Refresh()
+    if (![LiveUpdateWindow]::Quit($new.MainWindowHandle, $new.Id)) { throw 'native_quit_menu_unavailable' }
+    $stop = $false; $deadline = (Get-Date).AddSeconds(45)
+    while (!$new.WaitForExit(250) -and (Get-Date) -lt $deadline) {
+        if (!$stop) { $stop = [LiveUpdateWindow]::StopRuntime($new.Id) }
+    }
+    if (!$stop -or !$new.HasExited -or $new.ExitCode -ne 0) { throw 'native_quit_and_stop_unproven' }
+    $deadline = (Get-Date).AddSeconds(30); $down = $false
+    do {
+        try { $null = Invoke-RestMethod -Uri "$origin/health" -TimeoutSec 2 -MaximumRedirection 0 }
+        catch { $down = $true; break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if (!$down) { throw 'runtime_still_answering_after_stop' }
+    $report.observations.deliberate_quit = @{ pid = $new.Id; exit = $new.ExitCode; stop_runtime = $true; health_disconnected = $true }
+    Enter-Phase 'relaunch_runtime'
+    $again = Start-Desktop
+    if ($again.Id -in @($old.Id, $new.Id) -or ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne $data.target) { throw 'deliberate_relaunch_identity_unproven' }
+    $origin = Wait-Runtime $again $data.runtime $data.target
+    # A deliberate relaunch must reopen the native main window, not navigate
+    # to Account/Updates a second time. This check does not use CDP.
+    Enter-Phase 'relaunch_window'
+    $deadline = (Get-Date).AddSeconds(25)
+    do {
+        $again.Refresh()
+        $windows = @([LiveUpdateWindow]::TopLevelWindows($again.Id))
+        $main = @($windows | Where-Object { $_.desktop_main })
+        $reason = if ($again.HasExited) { 'relaunch_desktop_exited' }
+            elseif ($main.Count -eq 0) { 'relaunch_main_window_missing' }
+            elseif ($main.Count -gt 1) { 'relaunch_main_window_ambiguous' }
+            elseif ($main[0].minimized) { 'relaunch_main_window_minimized' }
+            elseif (!$main[0].visible -or $main[0].cloaked -eq $true) { 'relaunch_main_window_hidden' }
+            elseif ($main[0].on_screen -eq $false) { 'relaunch_main_window_off_screen' }
+            elseif ($null -eq $main[0].on_screen -or $null -eq $main[0].cloaked) { 'relaunch_main_window_state_unavailable' }
+            else { $null }
+        # Neither a screen nor a window capture has a verified personal-text
+        # mask. Persist only the PID-scoped window list; never capture pixels.
+        $report.observations.relaunch_window = @{
+            pid = $again.Id; ok = ($null -eq $reason); reason = $reason
+            windows = $windows; screenshot = 'omitted_no_verified_personal_text_mask'
+        }
+        Save-Journey
+        if (!$reason -or $again.HasExited) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if ($reason) { throw $reason }
+    $report.verdict = 'PASS'; $report.phase = 'complete'
+} catch {
+    $message = $_.Exception.Message
+    $report.reason = if ($message -cmatch '^[a-z][a-z0-9_]{2,79}$') { $message } else { $_.Exception.GetType().Name }
+    $report.error_line = $_.InvocationInfo.ScriptLineNumber
+    if ($report.phase -eq 'native_handoff') { try { $null = Observe-Handoff } catch { } }
+    if ($report.phase -in 'gui_preflight', 'target_gui', 'ordinary_user' -or
+        $report.reason -in 'update_offer_absent', 'update_wrong_offer', 'update_button_or_exact_offer_changed',
+            'update_check_failed', 'update_held_by_cutover', 'stable_check_not_actionable',
+            'stable_explicit_check_unproven', 'update_fresh_check_receipt_unproven',
+            'update_stable_channel_not_observed', 'update_test_channel_not_observed',
+            'update_auto_setting_changed', 'target_installed_but_handoff_evidence_missing' -or
+        ($report.phase -eq 'live_offer_and_click' -and $report.reason -ne 'exact_offer_click_unproven')) {
+        $report.verdict = 'NOT RUN'
+    } else { $report.verdict = 'FAIL' }
+} finally {
+    foreach ($p in $processes) { $p.Dispose() }
+    Save-Journey
+}
+if ($report.verdict -ne 'PASS') { exit 1 }
