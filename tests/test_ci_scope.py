@@ -2779,6 +2779,7 @@ def test_cross_domain_file_reads_have_no_routing_drift():
         "tests/test_ci_docs_only.py",
         "tests/test_ci_pipeline.py",
         "tests/test_ci_manifest_guard.py",
+        "tests/test_ci_python_tia.py",
         "tests/test_incus_regression.py",
     }
     missing_py_contracts: dict[str, set[str]] = {}
