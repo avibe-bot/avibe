@@ -14,7 +14,8 @@ import { ToastContext } from './ToastContext';
 import { BotProfileDialogHost } from '../components/workbench/bots/BotProfileDialog';
 import type { Bot } from '../lib/bots';
 import { voiceVocabulary } from '../lib/voiceVocabulary';
-import { DENIED_INSTANCE_CAPABILITIES } from '../lib/sessionInfo';
+import { DENIED_INSTANCE_CAPABILITIES, type InstanceCapabilities } from '../lib/sessionInfo';
+import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
 import type { WorkbenchEventConnectionState } from '../lib/workbenchEventConnection';
 
 vi.mock('react-i18next', () => ({
@@ -300,12 +301,179 @@ describe('publishing the Bot list to the Inbox', () => {
     expect(ids()).toEqual(['ses_cso', 'ses_main']);
   });
 
-  it('publishes a known, empty list for a reader who is not the Owner', async () => {
+  it('publishes a known, empty list for a reader who cannot read the instance', async () => {
     const { api, published } = mountRoster(false);
     await flush();
     expect(published.at(-1)).toMatchObject({ known: true });
     expect(published.at(-1)?.sessionIds.size).toBe(0);
     expect(api.listBots).not.toHaveBeenCalled();
+  });
+
+  describe('split readable roster vs owner-only management by capability', () => {
+    const SLIM_MAIN: Bot = {
+      handle: 'main', display_name: '', avatar: { kind: 'mascot' }, role: '',
+      agent_name: '', session_id: 'ses_main', builtin: true, hide_details: true, agent_status: 'idle',
+    };
+    const SLIM_CSO: Bot = {
+      handle: 'cso', display_name: 'Security Lead', avatar: null, role: '',
+      agent_name: '', session_id: 'ses_cso', builtin: false, hide_details: true, agent_status: 'running',
+    };
+
+    function mountWithCapabilities(capabilities: InstanceCapabilities) {
+      const { api, stream } = fakeApi();
+      if (!capabilities.is_instance_owner) {
+        api.listBots.mockResolvedValue({ bots: [SLIM_MAIN, SLIM_CSO], limit: null as unknown as { count: number; max: number } });
+      }
+      apiRef.current = api;
+      const published: BotRoster[] = [];
+      const latestRef: { current: ReturnType<typeof useBots> | null } = { current: null };
+      const Probe = () => {
+        const state = useBots();
+        useEffect(() => { latestRef.current = state; });
+        return null;
+      };
+      const view = render(
+        <MemoryRouter>
+          <ToastContext.Provider value={{ showToast: () => undefined }}>
+            <BotRosterContext.Provider
+              value={{ roster: published.at(-1) ?? { sessionIds: new Set(), known: false }, publish: (roster) => published.push(roster) }}
+            >
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: true, instanceKind: 'personal', instanceRole: null, capabilities }}
+              >
+                <BotsProvider>
+                  <Probe />
+                  <BotProfileDialogHost />
+                </BotsProvider>
+              </InstanceAuthorizationContext.Provider>
+            </BotRosterContext.Provider>
+          </ToastContext.Provider>
+        </MemoryRouter>,
+      );
+      return { api, stream, published, latestRef, view };
+    }
+
+    it('reads only: loads slim roster with inline agent_status (no extra getSession calls), keeps live events authoritative, publishes BotRoster, and keeps management inert', async () => {
+      const { api, stream, published, latestRef } = mountWithCapabilities(capabilitiesFor('viewer'));
+      await flush();
+
+      expect(api.listBots).toHaveBeenCalledTimes(1);
+      expect(api.getSession).not.toHaveBeenCalled();
+      expect(latestRef.current?.enabled).toBe(true);
+      expect(latestRef.current?.canManage).toBe(false);
+      expect(latestRef.current?.bots.map((b) => b.handle)).toEqual(['main', 'cso']);
+      expect(latestRef.current?.statusBySession).toEqual({ ses_main: 'idle', ses_cso: 'running' });
+      expect(latestRef.current?.mainBot?.session_id).toBe('ses_main');
+      expect(latestRef.current?.limit).toBeNull();
+      expect(latestRef.current?.atLimit).toBe(false);
+      expect(latestRef.current?.botForSession('ses_cso')?.handle).toBe('cso');
+      expect(latestRef.current?.botForHandle('cso')?.session_id).toBe('ses_cso');
+      expect(latestRef.current?.botForAgent('cso')).toBeUndefined();
+      expect(published.at(-1)?.known).toBe(true);
+      expect([...(published.at(-1)?.sessionIds ?? [])].sort()).toEqual(['ses_cso', 'ses_main']);
+      expect(voiceVocabulary()).toEqual([]);
+
+      // Live session.status event overrides the initial roster status and survives a later bots.changed refetch.
+      act(() => stream.handlers?.onSessionStatus?.({ session_id: 'ses_cso', agent_status: 'idle' }));
+      expect(latestRef.current?.statusBySession.ses_cso).toBe('idle');
+      act(() => stream.handlers?.onBotsChanged?.({ handle: 'cso' }));
+      await flush();
+      expect(latestRef.current?.statusBySession.ses_cso).toBe('idle');
+      expect(api.getSession).not.toHaveBeenCalled();
+
+      // Management actions are inert and never hit owner-only routes.
+      let hideResult = true;
+      await act(async () => {
+        latestRef.current?.openProfile({ kind: 'create' });
+        hideResult = await latestRef.current!.setHideDetails('cso', false);
+        await latestRef.current?.afterWrite();
+      });
+      expect(hideResult).toBe(false);
+      expect(latestRef.current?.profileRequest).toBeNull();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(api.updateBot).not.toHaveBeenCalled();
+      expect(api.listVibeAgents).not.toHaveBeenCalled();
+    });
+
+    it('reads and chats: loads slim roster and voice vocabulary while keeping management inert', async () => {
+      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
+      await flush();
+
+      expect(latestRef.current?.enabled).toBe(true);
+      expect(latestRef.current?.canManage).toBe(false);
+      expect(latestRef.current?.bots.map((b) => b.handle)).toEqual(['main', 'cso']);
+      expect(latestRef.current?.limit).toBeNull();
+      expect(voiceVocabulary()).toEqual(['bots.mainDefaultName', 'Security Lead']);
+
+      let hideResult = true;
+      await act(async () => {
+        latestRef.current?.openProfile({ kind: 'edit', handle: 'cso' });
+        hideResult = await latestRef.current!.setHideDetails('cso', false);
+      });
+      expect(hideResult).toBe(false);
+      expect(latestRef.current?.profileRequest).toBeNull();
+      expect(api.updateBot).not.toHaveBeenCalled();
+      expect(api.listVibeAgents).not.toHaveBeenCalled();
+    });
+
+    it('owner: enables both readable roster and management state', async () => {
+      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('owner'));
+      await flush();
+
+      expect(latestRef.current?.enabled).toBe(true);
+      expect(latestRef.current?.canManage).toBe(true);
+      expect(latestRef.current?.limit).toEqual({ count: 1, max: 5 });
+      expect(latestRef.current?.botForAgent('cso')?.handle).toBe('cso');
+      expect(voiceVocabulary()).toEqual(['bots.mainDefaultName', 'Security Lead']);
+
+      act(() => latestRef.current?.openProfile({ kind: 'edit', handle: 'cso' }));
+      expect(latestRef.current?.profileRequest).toEqual({ kind: 'edit', handle: 'cso' });
+      expect(api.listBots).toHaveBeenCalledTimes(1);
+    });
+
+    it('degrades cleanly on 403 for a non-owner (older backend): keeps enabled false and publishes known empty BotRoster', async () => {
+      const { api, published, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
+      api.listBots.mockRejectedValueOnce(new ApiError('Forbidden', 403, 'forbidden'));
+      await flush();
+
+      expect(latestRef.current?.enabled).toBe(false);
+      expect(latestRef.current?.listed).toBe(false);
+      expect(latestRef.current?.bots).toEqual([]);
+      expect(published.at(-1)).toMatchObject({ known: true });
+      expect(published.at(-1)?.sessionIds.size).toBe(0);
+    });
+
+    it('preserves reconnect status reconciliation when an overlapping bots.changed refresh supersedes it', async () => {
+      const { api, stream, latestRef } = mountWithCapabilities(capabilitiesFor('owner'));
+      api.getSession.mockResolvedValue({ agent_status: 'running' });
+      await flush();
+      expect(latestRef.current?.statusBySession.ses_cso).toBe('running');
+
+      let resolveReconnect!: (value: { bots: Bot[]; limit: { count: number; max: number } | null }) => void;
+      let resolveChanged!: (value: { bots: Bot[]; limit: { count: number; max: number } | null }) => void;
+      api.listBots
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveReconnect = resolve; }))
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveChanged = resolve; }));
+      api.getSession.mockClear();
+      api.getSession.mockResolvedValue({ agent_status: 'idle' });
+
+      // Reconnect starts a status-reconciling list read; bots.changed supersedes it before it settles.
+      act(() => {
+        stream.handlers?.onConnected?.();
+        stream.handlers?.onBotsChanged?.();
+      });
+
+      await act(async () => {
+        resolveReconnect({ bots: [MAIN, CSO], limit: { count: 1, max: 5 } });
+        resolveChanged({ bots: [MAIN, { ...CSO, display_name: 'CSO Renamed' }], limit: { count: 1, max: 5 } });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(api.getSession).toHaveBeenCalledWith('ses_cso', { cache: false, handleError: false });
+      expect(latestRef.current?.statusBySession.ses_cso).toBe('idle');
+    });
   });
 });
 

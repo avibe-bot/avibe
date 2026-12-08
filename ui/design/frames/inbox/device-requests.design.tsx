@@ -2,6 +2,7 @@
 import type { PendingDeviceRequest } from '@/context/ApiContext';
 import { InboxPage } from '@/components/workbench/InboxPage';
 import { VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS } from '@/lib/vaultPendingRequests';
+import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { frames } from '../../frame';
 import { inboxRow, IOS_APP_CAPABILITIES, IPHONE_17_PRO } from '../../shell/fixtures';
@@ -86,6 +87,83 @@ const inboxFixtures = vaultFixtures(
   },
 );
 
+const narrowEnDeviceRequests: PendingDeviceRequest[] = [
+  {
+    id: 'dreq_qa_reminder',
+    operation: 'reminder.create',
+    kind: 'reminder',
+    title: 'QA Standup Reminder',
+    fire_at: '2026-12-07T00:47:00Z',
+    time_zone: 'Asia/Shanghai',
+    device_id: 'dev_other_iphone',
+    device_name: 'iPhone',
+    state: 'waiting_for_device',
+    created_at: '2026-12-07T00:28:00Z',
+    expires_at: '2099-12-07T04:40:00Z',
+    session: {
+      id: 'ses_qa_standup',
+      title: 'QA Standup Sync',
+      label: 'QA Standup Sync',
+      platform: 'avibe',
+      scope_kind: 'session',
+      is_workbench: true,
+    },
+  },
+  {
+    id: 'dreq_qa_alarm',
+    operation: 'alarm.create',
+    kind: 'alarm',
+    title: 'QA Morning Alarm',
+    fire_at: '2026-12-07T00:17:00Z',
+    time_zone: 'Asia/Shanghai',
+    device_id: 'dev_other_iphone',
+    device_name: 'iPhone',
+    state: 'waiting_for_device',
+    created_at: '2026-12-07T00:10:00Z',
+    expires_at: '2099-12-07T04:35:00Z',
+    session: {
+      id: 'ses_qa_standup',
+      title: 'QA Standup Sync',
+      label: 'QA Standup Sync',
+      platform: 'avibe',
+      scope_kind: 'session',
+      is_workbench: true,
+    },
+  },
+];
+
+const narrowEnFixtures = vaultFixtures(
+  {
+    ...agentsApi,
+    ...vaultApi({
+      grants: [],
+      requests: [
+        {
+          ...provisionRequest,
+          id: 'vrq_qa_key',
+          secret_name: 'QA_SYNTHETIC_API_KEY',
+          session: { id: 'ses_qa_api', title: 'QA Vault Setup', label: 'QA Vault Setup', platform: 'avibe', scope_kind: 'session', is_workbench: true },
+        },
+      ],
+    }),
+    '/api/devices/requests/pending': {
+      requests: narrowEnDeviceRequests,
+      current_device_id: null,
+    },
+    '/api/config': { ...settingsConfig, language: undefined },
+    '/api/session': { remote: true, authenticated: true, email: 'cyh@example.com' },
+  },
+  {
+    ...teamFixtures,
+    inboxSessions: [],
+    unreadBySession: {},
+    copy: copyFor(en),
+    storage: {
+      [VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS.inbox]: JSON.stringify({ state: 'open' }),
+    },
+  },
+);
+
 const designFrames = frames([
   {
     name: 'mobile',
@@ -97,6 +175,21 @@ const designFrames = frames([
     fixtures: inboxFixtures,
     render: () => (
       <PhoneScreen tabBar={<ShippedTabBar inboxBadge={5} />}>
+        <InboxPage onOpenSearch={() => {}} />
+      </PhoneScreen>
+    ),
+  },
+  {
+    name: 'mobile-390-en',
+    title: 'Inbox · 390px narrow phone (pending requests + toolbar + empty state)',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light', 'dark'],
+    route: '/inbox',
+    fixtures: narrowEnFixtures,
+    render: () => (
+      <PhoneScreen tabBar={<ShippedTabBar inboxBadge={3} />}>
         <InboxPage onOpenSearch={() => {}} />
       </PhoneScreen>
     ),

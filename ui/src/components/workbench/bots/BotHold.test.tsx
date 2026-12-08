@@ -1,11 +1,15 @@
 /* @vitest-environment jsdom */
 
+import { useEffect } from 'react';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
+import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import type { Bot } from '../../../lib/bots';
+import type { InstanceCapabilities } from '../../../lib/sessionInfo';
+import { capabilitiesFor } from '../../../lib/testing/instanceRoleCapabilities';
 import { BotHoldProvider } from './BotHold';
 import { holdOwnsTouch, useBotHold } from './BotHoldContext';
 import { MOUSE_HOLD_GESTURE } from '../../voice/useHoldToTalk';
@@ -16,6 +20,7 @@ import { MOUSE_HOLD_GESTURE } from '../../voice/useHoldToTalk';
 const hold = vi.hoisted(() => ({
   phase: 'idle' as string,
   discard: vi.fn(),
+  sendLocked: vi.fn(),
   options: null as null | {
     context?: () => unknown;
     gesture?: ((pointerType: string) => unknown) | unknown;
@@ -33,7 +38,7 @@ vi.mock('../../voice/useHoldToTalk', async (importOriginal) => ({
       onPointerDown: () => {}, onPointerMove: () => {}, onPointerUp: () => {}, onPointerCancel: () => {},
       onLostPointerCapture: () => {}, onClick: () => {}, onContextMenu: () => {},
     },
-    sendInterrupted: () => {}, retry: () => {}, discard: hold.discard, dismiss: () => {},
+    sendInterrupted: () => {}, sendLocked: hold.sendLocked, retry: () => {}, discard: hold.discard, dismiss: () => {},
   }),
 }));
 vi.mock('../../../context/ApiContext', async (importOriginal) => ({
@@ -50,8 +55,9 @@ const bot = (handle: string): Bot => ({
 const pm = bot('pm');
 const cso = bot('cso');
 
-const state = (bots: Bot[]): BotsState => ({
+const state = (bots: Bot[], canManage = true): BotsState => ({
   enabled: true,
+  canManage,
   bots,
   loaded: true,
   listed: true,
@@ -78,13 +84,17 @@ function Avatar({ of }: { of: Bot }) {
   return <button type="button" onPointerDown={(event) => handlers?.onPointerDown(event, () => {})}>{of.handle}</button>;
 }
 
-const view = (bots: Bot[]) => (
+const view = (bots: Bot[], capabilities: InstanceCapabilities = capabilitiesFor('owner')) => (
   <MemoryRouter>
-    <BotsContext.Provider value={state(bots)}>
-      <BotHoldProvider>
-        <Avatar of={pm} />
-      </BotHoldProvider>
-    </BotsContext.Provider>
+    <InstanceAuthorizationContext.Provider
+      value={{ remote: false, instanceKind: null, instanceRole: null, capabilities }}
+    >
+      <BotsContext.Provider value={state(bots, capabilities.is_instance_owner)}>
+        <BotHoldProvider>
+          <Avatar of={pm} />
+        </BotHoldProvider>
+      </BotsContext.Provider>
+    </InstanceAuthorizationContext.Provider>
   </MemoryRouter>
 );
 
@@ -107,7 +117,9 @@ describe('the hold every Bot avatar shares', () => {
   afterEach(() => {
     cleanup();
     hold.phase = 'idle';
+    hold.options = null;
     hold.discard.mockReset();
+    hold.sendLocked.mockReset();
     hold.listSessionMessages.mockReset();
   });
 
@@ -145,5 +157,56 @@ describe('the hold every Bot avatar shares', () => {
     const gesture = hold.options?.gesture as (pointerType: string) => unknown;
     expect(gesture('mouse')).toEqual(MOUSE_HOLD_GESTURE);
     expect(gesture('touch')).toEqual({});
+  });
+
+  it('renders a clickable Send avatar above the z-40 shield while a strip take is locked', () => {
+    const { getByText, getByRole, rerender } = render(view([pm, cso]));
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
+    hold.phase = 'locked';
+    rerender(view([pm, cso]));
+    const sendBtn = getByRole('button', { name: 'voice.send' });
+    expect(sendBtn.className).toContain('z-50');
+    fireEvent.click(sendBtn);
+    expect(hold.sendLocked).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables hold-to-talk (and skips useHoldToTalk) for reads-only readers while enabling it for chatters and owner', () => {
+    const viewViewer = render(view([pm, cso], capabilitiesFor('viewer')));
+    expect(hold.options).toBeNull();
+    viewViewer.unmount();
+
+    const viewMember = render(view([pm, cso], capabilitiesFor('member')));
+    expect(hold.options?.holdSurface).toBe('bot_avatar');
+    viewMember.unmount();
+  });
+
+  it('keeps children mounted without remounting when an asynchronous non-owner roster enables Bot holds', () => {
+    let mounts = 0;
+    const ShellChild = () => {
+      useEffect(() => { mounts += 1; }, []);
+      return <Avatar of={pm} />;
+    };
+    const memberCaps = capabilitiesFor('member');
+    const tree = (enabled: boolean) => (
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: memberCaps }}
+        >
+          <BotsContext.Provider value={{ ...state(enabled ? [pm, cso] : [], false), enabled }}>
+            <BotHoldProvider>
+              <ShellChild />
+            </BotHoldProvider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>
+    );
+
+    const rendered = render(tree(false));
+    expect(mounts).toBe(1);
+    expect(hold.options).toBeNull();
+
+    rendered.rerender(tree(true));
+    expect(mounts).toBe(1);
+    expect(hold.options?.holdSurface).toBe('bot_avatar');
   });
 });

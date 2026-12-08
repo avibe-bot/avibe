@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { conversationDetails, parseBot } from './bots';
+import { conversationDetails, liveBotAgentNames, parseBot } from './bots';
 
 // What a Bot's conversation shows besides what the Bot says (docs/plans/bots.md D5):
 // "Hide details" (per Bot, on by default) and the Settings switch "Show Agent
@@ -25,5 +25,35 @@ describe('parseBot', () => {
     expect(parseBot(payload)?.hide_details).toBe(true);
     expect(parseBot({ ...payload, hide_details: true })?.hide_details).toBe(true);
     expect(parseBot({ ...payload, hide_details: false })?.hide_details).toBe(false);
+  });
+
+  it('parses the smaller non-owner roster row without fabricating agent_name or leaking management defaults', () => {
+    const parsed = parseBot({
+      handle: 'cso',
+      display_name: 'Security Lead',
+      avatar: { kind: 'emoji', emoji: '🛡️', hue: 200 },
+      session_id: 'ses_cso',
+      builtin: false,
+      agent_status: 'running',
+    });
+    expect(parsed).toEqual({
+      handle: 'cso',
+      display_name: 'Security Lead',
+      avatar: { kind: 'emoji', emoji: '🛡️', hue: 200 },
+      role: '',
+      agent_name: '',
+      session_id: 'ses_cso',
+      builtin: false,
+      hide_details: true,
+      agent_status: 'running',
+    });
+  });
+});
+
+describe('liveBotAgentNames', () => {
+  it('returns null when management is off or roster rows omit agent_name so pickers fall back to agent.bot', () => {
+    expect(liveBotAgentNames({ bots: [{ agent_name: 'cso' }], listed: true, canManage: false })).toBeNull();
+    expect(liveBotAgentNames({ bots: [{ agent_name: '' }], listed: true, canManage: true })).toBeNull();
+    expect(liveBotAgentNames({ bots: [{ agent_name: 'cso' }], listed: true, canManage: true })).toEqual(new Set(['cso']));
   });
 });

@@ -70,7 +70,7 @@ const remoteOwner: InstanceAuthorizationValue = {
 const remoteEditor: InstanceAuthorizationValue = {
   remote: true,
   instanceKind: null,
-  instanceRole: 'editor',
+  instanceRole: 'member',
   capabilities: {
     ...OWNER_INSTANCE_CAPABILITIES,
     can_manage_instance: false,

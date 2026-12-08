@@ -230,7 +230,7 @@ def test_run_detail_category_uses_current_bot_registry_not_scope(isolated_state)
         store.close()
 
 
-def test_member_cannot_turn_owner_bot_session_into_a_session_category(isolated_state):
+def test_member_sees_the_same_inbox_bot_category(isolated_state):
     from core.bots import BotService, hidden_bot_session_ids
     from storage import messages_service
     from storage.db import create_sqlite_engine
@@ -261,8 +261,9 @@ def test_member_cannot_turn_owner_bot_session_into_a_session_category(isolated_s
         )["sessions"]
 
     assert {row["category"] for row in owner_rows} == {"bot", "session"}
-    assert [row["session_id"] for row in member_rows] == [ordinary_id]
-    assert member_rows[0]["category"] == "session"
+    assert {row["session_id"]: row["category"] for row in member_rows} == {
+        ordinary_id: "session", bot.session_id: "bot",
+    }
     engine.dispose()
 
 

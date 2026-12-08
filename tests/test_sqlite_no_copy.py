@@ -79,6 +79,7 @@ def _rollback_artifacts(path):
     return {key: value for key, value in _snapshot(path).items() if key != "database.sql"}
 
 
+@pytest.mark.parametrize('registry_shape', ['installed', 'table', 'column'], indirect=True)
 def test_no_copy_executes_pending_ddl_without_backup_validation_or_import(ready_db, tmp_path, monkeypatch):
     with closing(sqlite3.connect(ready_db)) as conn:
         previous = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]

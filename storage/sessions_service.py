@@ -119,7 +119,7 @@ def require_reservation_access(
     from storage.workbench_sessions_service import ProjectAccessDeniedError
     from vibe.authorization import require_instance_role
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     if not context.can_manage_instance:
         project_id = project_access_service.project_id_from_scope_id(scope_id)
         if project_id is None or not project_access_service.can_chat_project(

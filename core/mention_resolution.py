@@ -31,7 +31,7 @@ from sqlalchemy import Connection, select
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import V2Config
 from core.avibe_cloud import workbench_url
-from core.bots import bot_display_name, bot_handle_for_session_id, list_bots_in
+from core.bots import bot_display_name, bot_handle_for_session_id, list_visible_bots_in
 from core.vibe_agents import normalize_agent_name
 from storage.agent_session_rows import is_bot_session, session_openable_in_chat
 from storage.db import create_sqlite_engine
@@ -399,9 +399,9 @@ def resolve_mentions_in_conn(
     # Load active Bots once if any Bot mention or Bot Session id is present.
     need_bots = bool(unique_bots) or any(bot_handle_for_session_id(sid) is not None for sid in unique_sessions)
     bots_by_handle: dict[str, Any] = {}
-    if need_bots and (ctx is None or ctx.is_instance_owner):
+    if need_bots and (ctx is None or ctx.can_read_instance):
         try:
-            for bot in list_bots_in(conn):
+            for bot in list_visible_bots_in(conn):
                 bots_by_handle[bot.handle] = bot
         except Exception:
             logger.debug("mention_resolution: failed to load bots", exc_info=True)
@@ -421,7 +421,6 @@ def resolve_mentions_in_conn(
         from storage import project_access_service
 
         can_manage = ctx is None or _has_runtime_management_access(ctx)
-        is_owner = ctx is None or ctx.is_instance_owner
         project_read_cache: dict[str, bool] = {}
 
         for offset in range(0, len(unique_sessions), _SQL_IN_CHUNK_SIZE):
@@ -447,9 +446,10 @@ def resolve_mentions_in_conn(
                 ):
                     continue
                 bot_handle = bot_handle_for_session_id(sid)
-                if not is_owner and (bot_handle is not None or is_bot_session(conn, sid)):
-                    continue
-                if not can_manage and ctx is not None:
+                if bot_handle is not None and is_bot_session(conn, sid):
+                    if ctx is not None and not ctx.is_instance_owner or bot_handle not in bots_by_handle:
+                        continue
+                elif not can_manage and ctx is not None:
                     project_id = project_access_service.project_id_from_scope_id(row["scope_id"])
                     if project_id is None:
                         continue

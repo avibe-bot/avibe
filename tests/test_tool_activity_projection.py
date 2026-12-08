@@ -282,6 +282,7 @@ async def test_retained_window_and_query_plans_bound_canonical_reads(engine, ses
 
 @pytest.mark.parametrize("proof", [1, 2, 3])
 @pytest.mark.parametrize("platform,background,enabled", [("avibe", False, True), ("avibe", True, True), ("avibe", False, False), ("telegram", False, True)])
+@pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_real_adapter_links_compatibility_writes_and_publishes_canonical_steps(engine, session, tmp_path, published, monkeypatch, platform, background, enabled, proof):
     """The producer marks its own rows, preserves IM/old-reader writes and Web gates.
@@ -323,7 +324,7 @@ async def test_real_adapter_links_compatibility_writes_and_publishes_canonical_s
         assert not live
 
 
-@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
+@pytest.mark.usefixtures('historical_parent_writer', 'historical_compact_writer')
 async def test_queued_tool_events_keep_their_response_when_the_producer_reuses_ids(engine, session, tmp_path, published, monkeypatch):
     """The producer can commit a retry while the event consumer is still showing its predecessor.
 

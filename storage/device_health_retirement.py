@@ -17,7 +17,7 @@ from sqlalchemy.exc import StatementError
 
 from config.v2_config import config_file_lock
 from core import device_channel_release
-from core.mobile_health_contract import MobileError
+from core.mobile_health_contract import MobileError, PairedSourceLocked
 from storage import device_channel_registry as links, device_health_source as sources, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, existing_mobile_store_path, open_mobile_reader
@@ -111,9 +111,12 @@ def paired(reg, opener):
     if opener is None:
         return None
     from storage.device_cutover import CutoverNotReady, SealedSource
+    from storage.device_cutover_admission import CutoverBusy, sqlite_contention
     try:
         source = opener(reg)
-    except CutoverNotReady:
+    except CutoverNotReady as exc:
+        if isinstance(exc, CutoverBusy) and sqlite_contention(exc.__cause__):
+            raise PairedSourceLocked() from None
         raise MobileError('private_storage_unavailable',503) from None
     if not isinstance(source, SealedSource):
         raise MobileError('private_storage_unavailable',503)

@@ -228,7 +228,7 @@ it('degrades to each surface default when storage is corrupt or throws', () => {
 
 it.each([
   ['an approval', request('vrq_use', 'access'), 'vaults.requests.review', 'approve:vrq_use'],
-  ['a value to provide', request('vrq_new', 'provision'), 'vaults.request.provide', 'provide:vrq_new'],
+  ['a value to provide', request('vrq_new', 'provision'), 'vaults.requests.provideAction', 'provide:vrq_new'],
 ])('keeps %s open after its request leaves the list', (_label, pending, button, dialog) => {
   const { rerender } = render(section('vaults', [pending]));
   fireEvent.click(screen.getByRole('button', { name: button }));
@@ -398,4 +398,28 @@ it('renders pending device alarm and reminder rows alongside vault rows and invo
     if (prevNative === undefined) delete (window as unknown as { avibeNative?: unknown }).avibeNative;
     else (window as unknown as { avibeNative?: unknown }).avibeNative = prevNative;
   }
+});
+
+it('marks temporary provision requests with the duration chip on Inbox and Vaults without changing ordinary rows', () => {
+  const tempReq: VaultRequest = {
+    ...request('vrq_temp', 'provision'),
+    secret_name: 'STAGING_TOKEN',
+    temporary: true,
+    temporary_minutes: 30,
+  };
+  const ordinaryReq: VaultRequest = {
+    ...request('vrq_plain', 'provision'),
+    secret_name: 'PLAIN_TOKEN',
+  };
+
+  const vaults = render(section('vaults', [tempReq, ordinaryReq]));
+  expect(screen.getAllByText('vaults.requests.provision')).toHaveLength(2);
+  expect(screen.getAllByText('vaults.requests.tempDuration')).toHaveLength(1);
+  expect(screen.queryByText('vaults.protected')).toBeNull();
+  vaults.unmount();
+
+  render(section('inbox', [tempReq, ordinaryReq]));
+  fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.expand' }));
+  expect(screen.getAllByText('vaults.requests.provision')).toHaveLength(2);
+  expect(screen.getAllByText('vaults.requests.tempDuration')).toHaveLength(1);
 });

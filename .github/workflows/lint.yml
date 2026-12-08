@@ -203,6 +203,7 @@ jobs:
           tests/test_ci_scope.py tests/test_ci_manifest_guard.py tests/test_ci_native_pr_tests.py
           tests/test_ci_rc_candidate_full.py tests/test_ci_release_backstop.py tests/test_ci_docs_only.py
           tests/test_ci_scenario_evidence.py tests/test_ios_method_gate.py tests/test_ios_candidate_proof.py
+          tests/test_ios_workflow_shell_syntax.py
           tests/test_testflight_source_gate.py tests/test_workflow_call_permissions.py
           tests/test_workflow_runner_isolation.py tests/test_repository_guidance.py tests/test_ci_pipeline.py
           -k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'

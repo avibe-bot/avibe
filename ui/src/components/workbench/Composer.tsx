@@ -1789,6 +1789,32 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       textareaRef.current?.focus();
     }
   }, [useMentions]);
+  const pendingEditFocusRef = useRef(false);
+  /** Spoken words into the end of the draft, to edit before sending. Reads the live draft: a
+   *  kept take lands after an asynchronous claim, and edits made meanwhile stay. Caret lands at
+   *  the end, scrolled to the bottom, keyboard up. */
+  const appendToDraft = (words: string) => {
+    const current = valueRef.current;
+    const next = current.trim() ? `${current.replace(/\s+$/, '')} ${words}` : words;
+    valueRef.current = next;
+    setHasText(true);
+    if (useMentions) {
+      mentionRef.current?.setText(next);
+      mentionRef.current?.focus();
+    } else {
+      setValue(next);
+      seedFocusRef.current = true;
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus({ preventScroll: true });
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+        ta.scrollTop = ta.scrollHeight;
+      });
+    }
+    draftEditedRef.current = true;
+    onDraftChange?.(next);
+  };
   const canHoldNow = (pointerType: string) => (
     holdOpen && !pendingRef.current && (pointerType === 'mouse' || !editorFocused())
   );
@@ -1848,6 +1874,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     },
     gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
     bounds: () => boxRef.current?.getBoundingClientRect() ?? null,
+    arcAnchor: () => boxRef.current?.getBoundingClientRect() ?? null,
+    onEditStart: () => {
+      pendingEditFocusRef.current = true;
+      focusInput();
+    },
+    onEdit: (words: string) => {
+      appendToDraft(words);
+    },
     // The iOS App may recognise a hold on the input itself: the box's buttons are not a hold.
     surface: () => boxRef.current?.querySelector<HTMLElement>('textarea, [contenteditable="true"]') ?? null,
     onSystemInterrupt: 'interrupt',
@@ -1863,7 +1897,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // The touch styles that keep the system's long press (callout, selection, scroll) off a box a
   // hold may start on, kept through the press it took; never on a box with text or focus, which
   // the system owns.
-  const holdTouchable = holdOpen && !inputFocused && hold.phase !== 'interrupted';
+  const holdTouchable = holdOpen && !inputFocused && hold.phase !== 'interrupted' && hold.phase !== 'locked' && hold.phase !== 'editing';
   // A touch press the hold took, decided at its pointerdown (which comes before its touchstart),
   // so the touch stays suppressed however soon the hold's own state lands.
   const touchHeldRef = useRef(false);
@@ -1872,29 +1906,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     holdRefocusRef.current = false;
     if (!unmountedRef.current && !disabledRef.current && !editorFocused()) focusInput();
   }, [editorFocused, focusInput, hold.phase]);
+  // iOS raises the keyboard only inside a user-activation event: retry focus on touchend / click.
+  useEffect(() => {
+    const retry = () => {
+      if (!pendingEditFocusRef.current) return;
+      pendingEditFocusRef.current = false;
+      focusInput();
+    };
+    window.addEventListener('touchend', retry, true);
+    window.addEventListener('click', retry, true);
+    return () => {
+      window.removeEventListener('touchend', retry, true);
+      window.removeEventListener('click', retry, true);
+    };
+  }, [focusInput]);
   // Where a hold would record, the placeholder says so; while busy the caller's line still wins.
   const holdHint = holdOpen && hold.phase !== 'interrupted' && (!coarsePointer || !inputFocused);
   const idlePlaceholder = holdHint
     ? holdPlaceholder ?? (placeholder === undefined ? t('voice.composer.placeholder') : placeholder)
     : placeholder ?? t('chat.compose.placeholder');
   const holdTarget: VoiceTarget = voiceTarget ?? { name: '', title: t('voice.composer.toHere') };
-  /** Spoken words into the end of the draft, to edit before sending. Reads the live draft: a
-   *  kept take lands after an asynchronous claim, and edits made meanwhile stay. */
-  const appendToDraft = (words: string) => {
-    const current = valueRef.current;
-    const next = current.trim() ? `${current.replace(/\s+$/, '')} ${words}` : words;
-    valueRef.current = next;
-    setHasText(true);
-    if (useMentions) {
-      mentionRef.current?.setText(next);
-      mentionRef.current?.focus();
-    } else {
-      setValue(next);
-      seedFocusRef.current = true;
-    }
-    draftEditedRef.current = true;
-    onDraftChange?.(next);
-  };
   const putHeardInDraft = () => {
     const heard = hold.text.trim();
     if (!heard) return;
@@ -2586,20 +2617,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <>
             {/* Sending while a turn runs is allowed — the backend enqueues it
                 (202) instead of refusing (Enter does this too). Surface a visible
-                affordance for it, but only when there's something to send: a cyan
+                affordance for it, but only when there's something to send (or when
+                Stop is unavailable, so the action slot keeps a Send control): a cyan
                 "queue" button left of Stop. Paper-plane + a small clock badge
                 reads as "send, but later / into the queue". */}
-            {!voiceCaptureActive && canSubmitNow && (
+            {!voiceCaptureActive && (canSubmitNow || !onStop) && (
               <Button
                 key="queue-send"
                 type="button"
-                variant="accent"
+                variant={onStop ? 'accent' : 'default'}
                 size="icon"
                 onClick={submit}
+                disabled={!canSubmitNow}
                 aria-label={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
                 title={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
                 // It comes with text to send, beside Stop, the way Stop came.
-                className="motion-morph-in size-9 shrink-0"
+                className={clsx('size-9 shrink-0', onStop ? 'motion-morph-in' : tradedControl)}
               >
                 <span className="relative inline-flex">
                   <Send className="size-4" />
@@ -2612,20 +2645,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </span>
               </Button>
             )}
-            <Button
-              key="stop"
-              type="button"
-              variant="destructive-soft"
-              size="icon"
-              onClick={onStop}
-              disabled={!stopArmed}
-              aria-label={t('chat.compose.stop')}
-              className={clsx('size-9 shrink-0', tradedControl)}
-            >
-              <Square className="size-4" />
-            </Button>
+            {onStop && (
+              <Button
+                key="stop"
+                type="button"
+                variant="destructive-soft"
+                size="icon"
+                onClick={onStop}
+                disabled={!stopArmed}
+                aria-label={t('chat.compose.stop')}
+                className={clsx('size-9 shrink-0', tradedControl)}
+              >
+                <Square className="size-4" />
+              </Button>
+            )}
           </>
-        ) : !voiceCaptureActive ? (
+        ) : !voiceCaptureActive && hold.phase !== 'locked' && hold.phase !== 'interrupted' ? (
           <Button
             key="send"
             type="button"
@@ -2642,9 +2677,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     </>
   );
 
-  // While the microphone is open and while the take settles, the box stays above the card's halo,
-  // which reaches down over it.
-  const holdRaised = hold.phase === 'listening' || hold.phase === 'recording' || hold.phase === 'armed' || hold.phase === 'settling';
+  // While the microphone is open, locked, interrupted, or settling, the box stays above the shield
+  // and halo so the live recorder bar and its Send button remain bright and interactive.
+  const holdRaised = (
+    hold.phase === 'listening'
+    || hold.phase === 'recording'
+    || hold.phase === 'armed'
+    || hold.phase === 'locked'
+    || hold.phase === 'interrupted'
+    || hold.phase === 'settling'
+  );
+  const holdLiveScale = hold.phase === 'listening' || hold.phase === 'recording' || hold.phase === 'armed' || hold.phase === 'locked';
   const holdLayer = mediaEnabled && (
     <ComposerHoldCard
       hold={hold}
@@ -2656,7 +2699,28 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     />
   );
   const holdSurface = mediaEnabled && (
-    <ComposerHoldSurface phase={hold.phase} pointer={holdPointer} progress={hold.progress} point={holdPoint} />
+    <ComposerHoldSurface
+      phase={hold.phase}
+      pointer={holdPointer}
+      progress={hold.progress}
+      point={holdPoint}
+      over={hold.over}
+      seconds={hold.seconds}
+      level={hold.level}
+      canSend={Boolean(hold.text.trim())}
+      onSendLocked={hold.sendLocked ?? hold.sendInterrupted}
+    />
+  );
+  // VoiceOver / Switch Control action: starts a take directly in the locked state (all tap buttons).
+  const holdHandsFreeControl = mediaEnabled && holdOpen && hold.phase === 'idle' && (
+    <button
+      type="button"
+      onClick={() => void hold.startLocked?.()}
+      aria-label={t('voice.recordHandsFree')}
+      className="sr-only focus:not-sr-only focus:absolute focus:-top-9 focus:left-2 focus:z-50 focus:rounded-full focus:border focus:border-edge focus:bg-popover focus:px-3 focus:py-1 focus:text-xs focus:font-semibold focus:text-foreground focus:shadow-elevation-2"
+    >
+      {t('voice.recordHandsFree')}
+    </button>
   );
   // The box a hold is pressed on, measured for leave-to-cancel; raised above the card's halo while held.
   // The box is its own stacking context (`isolate`): below a transcript that scrolls, WebKit (the
@@ -2719,6 +2783,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           ? `${t('chat.compose.voicePreview')}: ${realtimeAnnouncement}`
           : ''}
       </div>
+      {holdHandsFreeControl}
       {stacked ? (
         /* Two-row box: the input across the top, then the action row — Attach
            (or, mid-voice, Discard) on the left; the caller's actions, Voice and
@@ -2727,8 +2792,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {...boxHoldProps}
           data-working={busyControls || undefined}
           className={cn(
-            'composer-edge relative isolate flex w-full flex-col gap-1 rounded-2xl border p-2 shadow-composer focus-within:shadow-composer-focus data-working:shadow-composer-focus',
+            'composer-edge relative isolate flex w-full flex-col gap-1 rounded-2xl border p-2 shadow-composer transition-transform focus-within:shadow-composer-focus data-working:shadow-composer-focus',
             holdRaised && 'z-50',
+            holdLiveScale && 'scale-[1.015]',
           )}
         >
           {holdSurface}
@@ -2750,9 +2816,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {...boxHoldProps}
           data-working={busyControls || undefined}
           className={cn(
-            'composer-edge relative isolate flex w-full items-end gap-1.5 rounded-2xl border py-2 pr-2 shadow-composer focus-within:shadow-composer-focus data-working:shadow-composer-focus',
+            'composer-edge relative isolate flex w-full items-end gap-1.5 rounded-2xl border py-2 pr-2 shadow-composer transition-transform focus-within:shadow-composer-focus data-working:shadow-composer-focus',
             mediaEnabled ? 'pl-1.5' : 'pl-3.5',
             holdRaised && 'z-50',
+            holdLiveScale && 'scale-[1.015]',
           )}
         >
           {holdSurface}

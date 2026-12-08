@@ -33,7 +33,7 @@ def test_clear_removes_phone_but_never_signs_out_unmutes_or_unsubscribes_other_c
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
     cfg = request.getfixturevalue('install')
     pair_health_install(cfg, monkeypatch)
-    mock_device_access(monkeypatch, {'owner': ('owner', 'owner'), 'clearer': ('editor', 'email'),
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner'), 'clearer': ('member', 'email'),
                                      'quiet': ('viewer', 'email'), 'loud': ('viewer', 'email')})
     assert paths.get_state_dir().resolve().is_relative_to(tmp_path.resolve())
 
@@ -108,7 +108,7 @@ def test_clear_removes_phone_but_never_signs_out_unmutes_or_unsubscribes_other_c
             assert db.scalar(select(links.links.c.device_id).where(links.links.c.epoch == epoch)) == phone_id
             device_functions.preference(db, viewer[0], viewer[1], phone_id, schedule_capable=1, schedule_on=0)
         assert_delivery_and_sessions()
-        clearer = client(login(cfg, 'clearer', 'editor'))
+        clearer = client(login(cfg, 'clearer', 'member'))
     manifest, = paths.get_mobile_sqlite_path().parent.glob('baseline-*/manifest')
     manifest.write_bytes(b'invalid manifest')
     with serve('unusable'):

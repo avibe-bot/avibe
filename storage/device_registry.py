@@ -17,6 +17,7 @@ from storage.models import remote_device_sessions as sessions
 from storage import device_activity, device_functions, device_health_registry
 from storage import device_push_registry as device_push
 from storage.models import remote_device_push_links as links, state_meta
+from vibe.authorization import normalize_instance_role
 from vibe.device_metadata import device_key
 
 
@@ -517,7 +518,10 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
                 "id": row["device_id"],
                 "kind": row["kind"],
                 "display_name": row["display_name"],
-                "account": {"subject": row["subject"], "email": row["email"], "login_role": row["login_role"]},
+                "account": {
+                    "subject": row["subject"], "email": row["email"],
+                    "login_role": normalize_instance_role(row["login_role"]),
+                },
                 "app_version": row["app_version"],
                 "system_version": row["system_version"],
                 "signed_in_at": row["signed_in_at"],

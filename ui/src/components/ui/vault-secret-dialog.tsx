@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { VaultRequest, VaultRequestSpec, VaultSecret } from '@/context/ApiContext';
+import { isTemporaryVaultRequest, temporaryVaultRequestMinutes } from '@/lib/vaultTemporary';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
 import { ConfirmDialog } from './confirm-dialog';
 import { VaultSecretForm } from './vault-secret-form';
@@ -57,21 +58,33 @@ export const VaultSecretDialog: React.FC<{
   const [denyConfirmationOpen, setDenyConfirmationOpen] = useState(false);
   const card = (request?.card ?? null) as { default_protection?: unknown; spec?: VaultRequestSpec } | null;
   const cardSpec = (card?.spec ?? null) as VaultRequestSpec | null;
-  // The form starts on the spec's tier before `defaultProtection`, and the card derives its default
-  // from that same spec, so a handoff's Protected must replace the tier in both.
-  const requestSpec = useMemo(
-    () => (cardSpec && startProtected ? { ...cardSpec, protection: 'protected' as const } : cardSpec),
-    [cardSpec, startProtected],
-  );
-  const defaultProtection = startProtected
-    ? 'protected'
-    : card?.default_protection === 'standard' || card?.default_protection === 'protected'
-      ? card.default_protection
-      : undefined;
   const fixedName = name ?? request?.secret_name ?? undefined;
   const isProvide = Boolean(fixedName);
   const isEdit = Boolean(editSecret);
-  const title = isEdit ? t('vaults.edit.title') : isProvide ? t('vaults.request.title') : t('vaults.dialog.title');
+  const isTemporary = isProvide && !isEdit && isTemporaryVaultRequest(request);
+  const temporaryMinutes = isTemporary ? temporaryVaultRequestMinutes(request) : null;
+  // The form starts on the spec's tier before `defaultProtection`, and the card derives its default
+  // from that same spec, so a handoff's Protected must replace the tier in both. Temporary requests
+  // are always Standard tier and static kind regardless of handoff or spec overrides.
+  const requestSpec = useMemo(() => {
+    if (!cardSpec) return null;
+    if (isTemporary) return { ...cardSpec, kind: 'static' as const, protection: 'standard' as const };
+    return startProtected ? { ...cardSpec, protection: 'protected' as const } : cardSpec;
+  }, [cardSpec, isTemporary, startProtected]);
+  const defaultProtection = isTemporary
+    ? 'standard'
+    : startProtected
+      ? 'protected'
+      : card?.default_protection === 'standard' || card?.default_protection === 'protected'
+        ? card.default_protection
+        : undefined;
+  const title = isEdit
+    ? t('vaults.edit.title')
+    : isTemporary
+      ? t('vaults.request.tempTitle')
+      : isProvide
+        ? t('vaults.request.title')
+        : t('vaults.dialog.title');
   const subtitle = isEdit ? t('vaults.edit.subtitle') : isProvide ? t('vaults.request.help') : t('vaults.dialog.subtitle');
   const HeaderIcon = isEdit ? Pencil : KeyRound;
   const canDeny = Boolean(onDeny && request);
@@ -107,6 +120,7 @@ export const VaultSecretDialog: React.FC<{
               provisionRequestId={request?.id ?? null}
               requestSpec={requestSpec}
               defaultProtection={defaultProtection}
+              temporaryMinutes={temporaryMinutes}
               onCancel={onCancel ?? (() => onOpenChange(false))}
               cancelLabel={cancelLabel}
               onDeny={canDeny ? () => setDenyConfirmationOpen(true) : undefined}

@@ -232,11 +232,17 @@ and head/lifecycle/thread changes still reach the Agent. The Agent must fetch li
 state and apply the repository's exact-head review, complete CI, and thread gates.
 A summary's "Completed" row or a `Reviewed commit` line alone is not a clean pass.
 
-One caveat on CI: a requested workflow that never matches — renamed, misspelled,
-or never triggered on this branch — cannot establish success. Verify each
-`--workflow` name against actual runs. Coalescing still reports failures from
-other matching workflows and actionable PR activity; it never treats missing CI
-as green.
+Both Actions waiters accept an exact workflow name or `--workflow id:<workflow-id>`.
+Names resolve against the repository's Actions workflow list, not the run's
+title (GitHub may return the PR title as the run's `name`). To find the ID, use
+`gh workflow list --all --limit 1000 --repo OWNER/REPO --json id,name,path`. An ambiguous
+name remains unmatched until you select the intended ID or IDs. For each
+resolved workflow, the waiter matches the exact head and optional branch,
+keeps distinct run IDs, and uses the latest attempt observed for each run.
+The original selector still keys the cursor and labels the result.
+
+A workflow with no matching run cannot establish success. Coalescing still
+reports failures from other matching workflows and actionable PR activity.
 
 A predicate never seen to fire has not been tested. Verify it the way the delivery
 loop below is armed — seed the baseline, produce one event, confirm exit `0` — not by

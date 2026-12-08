@@ -36,7 +36,7 @@ def run(action: str, home: Path, *, expect) -> None:
     owner = AuthorizationContext(instance_role="owner")
     member = acl.ResourceUserContext(
         subject="reader", organization_id="org", organization_member_id="member",
-        organization_role="member", instance_role="editor", is_remote=False,
+        organization_role="member", instance_role="member", is_remote=False,
         instance_access_source="organization_group",
     )
     message = AssistantMessage((TextBlock("cache contract"),), Origin("contract", "anthropic", "contract"), "stop")
@@ -88,9 +88,11 @@ def run(action: str, home: Path, *, expect) -> None:
                         organization_id="org", owner_user_id="other", access_level="public", group_ids=[],
                         policy_revision=1, last_applied_control_plane_revision=1)
                     public = vault._build_audit_access_snapshot(conn, ["EPOCH3_CONTRACT"])
-                    private = deepcopy(public)
-                    private["resources"][0]["policy"]["access_level"] = "private"
-                    for snapshot in (public, public, private):
+                    # A non-remote Member uses the filtered audit reader in both builds.
+                    # A missing policy remains unreadable even with Member's normal ACL bypass.
+                    missing_policy = deepcopy(public)
+                    missing_policy["resources"][0]["policy"] = None
+                    for snapshot in (public, public, missing_policy):
                         vault.audit(conn, "proxied", secret_name="EPOCH3_CONTRACT", access_snapshot=snapshot,
                                     requester={"source": "predecessor-contract"}, delivery={"status": 200})
                     audits = [list(row) for row in conn.execute(select(vault_audit.c.id, vault_audit.c.delivery).where(

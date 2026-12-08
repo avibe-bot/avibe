@@ -119,16 +119,16 @@ def test_no_packaged_skill_directs_an_agent_to_a_removed_command():
 
 
 def test_device_commands_keep_the_floors_of_the_commands_they_replace():
-    """Editor as `vibe schedule` had, none for Health and requests as `vibe mobile` had: no stricter floor.
+    """Member for schedule/device commands, none for Health and requests: no stricter floor.
 
     A leaf missing from the floor table is admitted as Owner only, which would
-    turn away the Editor Sessions that could use `vibe schedule`.
+    turn away Member Sessions that use `vibe device`.
     """
     paths = [path for path, _parser in _leaves(cli.build_parser()) if path[:1] == ("device",)]
     assert ("device", "list") in paths and ("device", "health", "read") in paths
     floors = {path: cli._CLI_COMMAND_FLOORS.get(path, "missing") for path in paths}
     # `request` follows either kind; the service admits it by the request's own kind.
-    assert floors == {path: None if path[1] in ("health", "request") else "editor" for path in paths}
+    assert floors == {path: None if path[1] in ("health", "request") else "member" for path in paths}
 
 
 def _leaves(parser, path=()):

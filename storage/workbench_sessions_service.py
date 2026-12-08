@@ -33,6 +33,9 @@ from vibe.authorization import (
 )
 from storage.agent_session_rows import (
     ASSIGNABLE_SESSION_VISIBILITIES,
+    BOT_SESSION_METADATA_VALUE,
+    MAIN_SESSION_METADATA_KEY,
+    MAIN_SESSION_METADATA_VALUE,
     BACKEND_HANDOFF_METADATA_KEY,
     TERMINAL_SWITCH_BACKEND,
     insert_superseded_native_snapshot,
@@ -218,7 +221,7 @@ def _has_runtime_management_access(context: AuthorizationContext) -> bool:
 
 
 def _include_local_details(context: AuthorizationContext) -> bool:
-    return context.has_role("editor")
+    return context.has_role("member")
 
 
 def list_sessions(
@@ -368,6 +371,7 @@ def get_session(
     session_id: str,
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
+    bot_conversation: bool = False,
 ) -> dict[str, Any]:
     context = require_instance_role(authorization_context, "viewer")
     row = conn.execute(
@@ -375,16 +379,17 @@ def get_session(
     ).mappings().first()
     if row is None:
         raise LookupError(f"Session not found: {session_id}")
-    if not context.is_instance_owner and is_bot_session(conn, session_id):
-        # Bots are the Owner's (``bots.md`` D1): no other member reaches a Bot's Session.
+    bot = is_bot_session(conn, session_id)
+    if bot and not context.is_instance_owner and not bot_conversation:
         raise LookupError(f"Session not found: {session_id}")
-    if not _has_runtime_management_access(context):
-        project_id = project_access_service.project_id_from_scope_id(row["scope_id"])
-        if project_id is None or not project_access_service.can_read_project(
-            conn, context, project_id
+    if (bot and bot_conversation) or not _has_runtime_management_access(context):
+        if not project_access_service.role_allows(
+            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
+            "viewer",
         ):
             raise LookupError(f"Session not found: {session_id}")
-    return _session_payloads(conn, [row], include_local_details=_include_local_details(context))[0]
+    include_details = _include_local_details(context) and (context.is_instance_owner or not bot)
+    return _session_payloads(conn, [row], include_local_details=include_details)[0]
 
 
 def get_active_session(
@@ -425,11 +430,10 @@ def require_session_chat_access(
     cannot chat in the Project should not learn the session exists.
     """
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     payload = get_active_session(conn, session_id, authorization_context=context)
     if not _has_runtime_management_access(context):
-        role = project_access_service.get_effective_session_role(conn, context, session_id)
-        if not project_access_service.role_allows(role, "editor"):
+        if not project_access_service.can_chat_session(conn, context, session_id):
             raise LookupError(f"Session not found: {session_id}")
     return payload
 
@@ -461,16 +465,13 @@ def require_session_turn_authority(
     ``VibeAgentAccessError`` for the Agent, so callers keep their own vocabulary.
     """
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     payload = require_session_chat_access(conn, session_id, authorization_context=context)
 
     from core.vibe_agents import ensure_agent_selection_access
 
     ensure_agent_selection_access(
-        conn,
-        agent_name=payload.get("agent_name"),
-        agent_id=payload.get("agent_id"),
-        user_context=context,
+        conn, agent_name=payload.get("agent_name"), agent_id=payload.get("agent_id"), user_context=context,
     )
     return payload
 
@@ -611,8 +612,11 @@ def list_sessions_page(
         agent_sessions.c.status == "active",
         visibility_filter,
     )
-    # A Bot's Session is the Owner's, and a removed Bot's stays hidden until the Bot is set again (bots.md D1).
-    hidden = hidden_bot_session_ids(conn, owner=context.is_instance_owner)
+    # Keep the CLI's existing owner roster: the Web conversation grant is not
+    # authority to discover Bots through ordinary Sessions browsing.
+    hidden = (
+        hidden_bot_session_ids(conn, can_read=True) if context.is_instance_owner else bot_session_ids(conn)
+    )
     if hidden:
         query = query.where(agent_sessions.c.id.not_in(sorted(hidden)))
     if not _has_runtime_management_access(context):
@@ -684,7 +688,7 @@ def create_session(
     Codex fill it on their first turn.
     """
 
-    authorization = require_instance_role(authorization_context, "editor")
+    authorization = require_instance_role(authorization_context, "member")
     if not _has_runtime_management_access(authorization):
         project_id = project_access_service.project_id_from_scope_id(scope_id)
         if project_id is None or not project_access_service.can_chat_project(
@@ -775,7 +779,7 @@ def create_session(
             model = None
             reasoning_effort = None
     if not agent_name and not agent_id:
-        if agent_backend and not resource_context.has_role("editor"):
+        if agent_backend and not resource_context.has_role("member"):
             raise VibeAgentAccessError("Agent access is not permitted.")
         if not agent_backend and not resource_context.is_instance_owner:
             # Resolve the effective global default *for this caller*. An empty
@@ -860,9 +864,6 @@ def create_session(
 
 
 MAIN_SESSION_ID = "ses_main"
-MAIN_SESSION_METADATA_KEY = "kind"
-MAIN_SESSION_METADATA_VALUE = "main"
-BOT_SESSION_METADATA_VALUE = "bot"
 #: The released main Session's workdir, before the main Bot moved it to its Bot directory (``bots.md`` D9).
 LEGACY_MAIN_SESSION_WORKDIR_PARTS = ("main", "owner")
 #: What a caller may change on a Bot's Session, ``ses_main`` included. Its title follows the Bot's display name
@@ -973,7 +974,7 @@ def ensure_bot_session(
     """Resolve a Bot's permanent Session, creating it on first use (``bots.md`` D1, D2).
 
     The Session is ``ses_<handle>``: no scope, the Bot's Agent, its directory as the workdir. Only the instance Owner
-    reaches it. The caller prepares ``workdir`` before this reserves the writer lock.
+    initializes or repairs it. The caller prepares ``workdir`` before this reserves the writer lock.
     """
 
     context = require_instance_role(authorization_context, "owner")
@@ -1140,7 +1141,7 @@ def ensure_desktop_mini_session(
     to it.
     """
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     owner_key = desktop_mini_owner_key(context)
     if owner_key is None:
         raise ProjectAccessDeniedError
@@ -1285,7 +1286,7 @@ def update_session(
     is_bot_session_row = is_bot_session(conn, session_id)
     authorization = require_instance_role(
         authorization_context,
-        "owner" if is_bot_session_row else "editor",
+        "owner" if is_bot_session_row else "member",
     )
     requested_fields = {
         name
@@ -1406,7 +1407,7 @@ def update_session(
                 derived_backend = True
 
     if (
-        not resource_context.has_role("editor")
+        not resource_context.has_role("member")
         and agent_backend is not _UNSET
         and bool(str(agent_backend or "").strip())
         and selected_agent is None
@@ -2295,9 +2296,9 @@ def archive_session(
     """
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID or is_reserved_bot_session(conn, session_id):
         raise ReservedSessionError(str(session_id))
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     if not context.is_instance_owner and is_bot_session(conn, session_id):
-        # Bots are the Owner's (``bots.md`` D1), a deleted Agent's Bot Session too: refused before any write.
+        # Archiving a Bot's retained conversation remains owner-only.
         raise LookupError(f"Session not found: {session_id}")
     existing = conn.execute(
         select(agent_sessions.c.id).where(agent_sessions.c.id == session_id)

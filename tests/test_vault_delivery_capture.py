@@ -70,7 +70,7 @@ def _grant(conn, refs, purpose):
 def _reader():
     return ras.ResourceUserContext(
         subject="reader", organization_id="org", organization_member_id="member",
-        organization_role="member", instance_role="editor", is_remote=False,
+        organization_role="member", instance_role="viewer", is_remote=False,
         instance_access_source="organization_group",
     )
 

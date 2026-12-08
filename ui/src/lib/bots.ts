@@ -24,6 +24,9 @@ export type Bot = {
   builtin: boolean;
   /** "Hide details" in the Bot's conversation (`conversationDetails`); on unless turned off. */
   hide_details: boolean;
+  /** Optional initial Session `agent_status` included on non-owner roster rows; live events
+   *  remain authoritative after load. */
+  agent_status?: 'idle' | 'running' | 'failed';
 };
 
 /** The places for custom Bots, as `GET /api/bots` sends them beside the list
@@ -81,11 +84,18 @@ export function eligibleForBot(agent: {
 }
 
 /** The Agents of the Bots as the live list knows them, or `null` until the server
- *  has returned one (a failed read is not "no Bots", and anyone but the Owner has no
- *  list): Agent rows are a snapshot, and a Bot added or removed since they were read
- *  moves its Agent at once. */
-export function liveBotAgentNames(live: { bots: readonly Pick<Bot, 'agent_name'>[]; listed: boolean }): Set<string> | null {
-  return live.listed ? new Set(live.bots.map((bot) => bot.agent_name)) : null;
+ *  has returned the Owner's full list (a failed read is not "no Bots", and a
+ *  non-Owner's readable roster omits `agent_name`): Agent rows are a snapshot,
+ *  and a Bot added or removed since they were read moves its Agent at once. */
+export function liveBotAgentNames(live: {
+  bots: readonly Pick<Bot, 'agent_name'>[];
+  listed: boolean;
+  canManage?: boolean;
+}): Set<string> | null {
+  if (!live.listed || live.canManage === false) return null;
+  const names = live.bots.map((bot) => bot.agent_name).filter(Boolean);
+  if (live.bots.length > 0 && names.length === 0) return null;
+  return new Set(names);
 }
 
 /** Whether a picker offers an Agent (docs/plans/bots.md D1): enabled, not archived,
@@ -193,16 +203,20 @@ export function parseBot(value: unknown): Bot | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as Record<string, unknown>;
   if (typeof raw.handle !== 'string' || !raw.handle) return null;
+  const status = raw.agent_status === 'idle' || raw.agent_status === 'running' || raw.agent_status === 'failed'
+    ? raw.agent_status
+    : undefined;
   return {
     handle: raw.handle,
     display_name: typeof raw.display_name === 'string' ? raw.display_name : '',
     avatar: parseBotAvatar(raw.avatar),
     role: typeof raw.role === 'string' ? raw.role : '',
-    agent_name: typeof raw.agent_name === 'string' ? raw.agent_name : raw.handle,
+    agent_name: typeof raw.agent_name === 'string' ? raw.agent_name : '',
     session_id: typeof raw.session_id === 'string' ? raw.session_id : `${BOT_SESSION_ID_PREFIX}${raw.handle}`,
     builtin: raw.builtin === true,
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
+    ...(status ? { agent_status: status } : {}),
   };
 }
 

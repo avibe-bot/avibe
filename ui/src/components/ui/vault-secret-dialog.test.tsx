@@ -20,8 +20,11 @@ vi.mock('./dialog', () => ({
 }));
 
 vi.mock('./vault-secret-form', () => ({
-  VaultSecretForm: ({ onDeny }: { onDeny?: () => void }) => (
-    <button type="button" onClick={onDeny}>deny-in-form</button>
+  VaultSecretForm: ({ onDeny, temporaryMinutes, defaultProtection }: { onDeny?: () => void; temporaryMinutes?: number | null; defaultProtection?: string }) => (
+    <div>
+      <span data-testid="form-props">{`${temporaryMinutes ?? 'none'}:${defaultProtection ?? 'default'}`}</span>
+      <button type="button" onClick={onDeny}>deny-in-form</button>
+    </div>
   ),
 }));
 
@@ -88,5 +91,28 @@ describe('VaultSecretDialog provision denial', () => {
 
     await waitFor(() => expect(onDeny).toHaveBeenCalledTimes(1));
     expect(screen.getByRole('button', { name: 'Deny' })).toBeTruthy();
+  });
+
+  it('uses the temporary title and forces Standard tier when answering a temporary request', () => {
+    const tempRequest = {
+      ...request,
+      id: 'vrq_temp',
+      secret_name: 'STAGING_TOKEN',
+      temporary: true,
+      temporary_minutes: 20,
+    } as VaultRequest;
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultSecretDialog
+          open
+          onOpenChange={vi.fn()}
+          request={tempRequest}
+          startProtected
+          onCreated={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByRole('heading', { name: en.vaults.request.tempTitle })).toBeTruthy();
+    expect(screen.getByTestId('form-props').textContent).toBe('20:standard');
   });
 });

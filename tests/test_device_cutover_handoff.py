@@ -17,7 +17,7 @@ from config import paths
 from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import prior_install, runtime_overlay, settle_launch_files
 from tests.fixtures.device_test_helpers import (
@@ -37,11 +37,9 @@ def shipping_candidate(monkeypatch):
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
 
 
-def _seed_predecessor(monkeypatch, released_device_data):
+def _seed_predecessor(tmp_path, released_device_data):
     cfg = V2Config.default()
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(paths.get_sqlite_state_path(), test_root=tmp_path)
     released_device_data()
     return cfg
 
@@ -100,10 +98,10 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
     assert not (db_path.parent / 'mobile').exists()
 
 
-def test_exit_between_status_and_birth_allows_same_start(monkeypatch, released_device_data):
+def test_exit_between_status_and_birth_allows_same_start(tmp_path, monkeypatch, released_device_data):
     import main as service
 
-    cfg = _seed_predecessor(monkeypatch, released_device_data)
+    cfg = _seed_predecessor(tmp_path, released_device_data)
     # The script-shaped argument gets past the cheap argv filter. EOF is the
     # gate: the child cannot exit until _observe has read its live status.
     with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()', 'main.py'],
@@ -139,7 +137,7 @@ def test_command_doubt_at_start(monkeypatch, released_device_data, outcome, tmp_
     caplog.set_level('INFO', logger=handoff.__name__)
     quiet = outcome == 'structural-quiet'
     structural = outcome.startswith('structural')
-    cfg = _seed_predecessor(monkeypatch, (lambda: None) if quiet else released_device_data)
+    cfg = _seed_predecessor(tmp_path, (lambda: None) if quiet else released_device_data)
     private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
     before = None if quiet else private.read_bytes()
     psutil = handoff.processes.psutil
@@ -265,7 +263,7 @@ def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypa
     import main as service
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
-    cfg = _seed_predecessor(monkeypatch, released_device_data)
+    cfg = _seed_predecessor(tmp_path, released_device_data)
     private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
     before = private.read_bytes()
     pkg = runtime_overlay(tmp_path / 'released')
@@ -390,7 +388,7 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
     pkg = released_publishers(tree)
     home = tmp_path / 'instance'
     monkeypatch.setenv('AVIBE_HOME', str(home))
-    cfg = _seed_predecessor(monkeypatch, released_device_data)
+    cfg = _seed_predecessor(tmp_path, released_device_data)
     private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
     before = private.read_bytes()
     repo = Path(__file__).resolve().parents[1]

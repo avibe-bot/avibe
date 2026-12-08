@@ -13,7 +13,7 @@ import type { Bot } from '@/lib/bots';
 import { ToastProvider } from '@/context/ToastProvider';
 import i18n from '@/i18n';
 import { OWNER_INSTANCE_CAPABILITIES, type InstanceCapabilities } from '@/lib/sessionInfo';
-import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
+import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '@/lib/testing/instanceRoleCapabilities';
 import { MANAGE_COMMIT_ACTIONS } from './manage';
 import { ApiCallError, modelsApi } from './modelsApi';
 import { QUOTA_PENDING_REREADS, QUOTA_PENDING_REREAD_MS, SettingsModelsPage as SettingsModelsRoute } from './SettingsModelsPage';
@@ -3217,7 +3217,7 @@ describe('SettingsModelsPage reset cards', () => {
   });
 
   it('MH-QUOTA-089: only a reader the server lets spend cards is offered 「使用」; everyone else keeps the list and the refresh', async () => {
-    for (const capabilities of [capabilitiesFor('member'), capabilitiesFor('editor'), { ...OWNER_INSTANCE_CAPABILITIES, can_use_model_hub_reset_cards: false }]) {
+    for (const capabilities of [capabilitiesFor('member'), USE_WITHOUT_MANAGE_CAPABILITIES, { ...OWNER_INSTANCE_CAPABILITIES, can_use_model_hub_reset_cards: false }]) {
       await openWith(quotaWith(), capabilities);
       const cards = within(account()).getByRole('region', { name: /^Limit resets$|^重置卡$/ });
       expect(within(cards).getAllByRole('listitem')).toHaveLength(2);

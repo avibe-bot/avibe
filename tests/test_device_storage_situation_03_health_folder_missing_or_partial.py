@@ -27,10 +27,9 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
 import main as service_main
 from storage import device_cutover as cut
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_fresh_paired import started_pair
 from tests.fixtures.device_moved_home import copy_released_empty_file
@@ -152,9 +151,7 @@ def _prepare_pre_cut_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, insta
     monkeypatch.setenv('AVIBE_HOME', str(instance))
     reg = paths.get_sqlite_state_path()
     assert reg.resolve().is_relative_to(tmp_path.resolve())
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=V2Config.default().platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
     return reg
@@ -193,7 +190,7 @@ def _prepare_partial_file_true_home(
             runtime.release_service_instance_lock()
 
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
         receipt = cut._phase(db)
         assert receipt['phase'] == stop_at_phase
         assert receipt['file'] is True

@@ -6,7 +6,7 @@
 // mouse and a finger get, what a spoken message is sent with, and what the composer shows.
 
 import { createInstance } from 'i18next';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -53,6 +53,10 @@ const hookMock = vi.hoisted(() => ({
   },
   discard: vi.fn(),
   sendInterrupted: vi.fn(),
+  sendLocked: vi.fn(),
+  cancelLocked: vi.fn(),
+  undoCancel: vi.fn(),
+  startLocked: vi.fn(),
   retry: vi.fn(),
   dismiss: vi.fn(),
 }));
@@ -62,17 +66,28 @@ vi.mock('../voice/useHoldToTalk', async (importOriginal) => ({
     hookMock.options = options;
     return {
       phase: 'idle' as Phase,
+      over: 'home',
+      settleFor: null,
       interruptReason: null,
       text: '',
       stash: '',
+      editText: '',
+      setEditText: vi.fn(),
       seconds: 0,
       progress: 0,
       outcome: null,
+      canUndoCancel: false,
+      geo: null,
+      pointer: 'mouse',
       available: true,
       holdable: true,
       canRetry: false,
       bind: { ...hookMock.bind, style: undefined },
       sendInterrupted: hookMock.sendInterrupted,
+      sendLocked: hookMock.sendLocked,
+      cancelLocked: hookMock.cancelLocked,
+      undoCancel: hookMock.undoCancel,
+      startLocked: hookMock.startLocked,
       retry: hookMock.retry,
       discard: hookMock.discard,
       dismiss: hookMock.dismiss,
@@ -118,7 +133,7 @@ const asrAvailable = async () => {
 beforeEach(() => {
   hookMock.options = null;
   hookMock.state = {};
-  for (const fn of [...Object.values(hookMock.bind), hookMock.discard, hookMock.sendInterrupted, hookMock.retry, hookMock.dismiss]) fn.mockClear();
+  for (const fn of [...Object.values(hookMock.bind), hookMock.discard, hookMock.sendInterrupted, hookMock.sendLocked, hookMock.cancelLocked, hookMock.undoCancel, hookMock.startLocked, hookMock.retry, hookMock.dismiss]) fn.mockClear();
   apiFetch.mockReset().mockImplementation(async (path: string) => {
     if (path === '/api/asr/status') return new Response(JSON.stringify({ available: true }), { status: 200 });
     return new Response('{}', { status: 200 });
@@ -370,26 +385,29 @@ describe('typed send haptics', () => {
 });
 
 describe('what the composer shows', () => {
-  it('shows the take above the composer and the box as the button being held', async () => {
-    hookMock.state = { phase: 'recording', text: 'Fix the token refresh, ', stash: 'then run the regression', seconds: 6 };
+  it('shows the take above the arc, the three targets, and the box as a live recorder bar', async () => {
+    hookMock.state = { phase: 'recording', over: 'home', text: 'Fix the token refresh, ', stash: 'then run the regression', seconds: 6 };
     renderComposer({ voiceTarget: { name: 'Chief Security Officer', avatar: null } });
     expect(await screen.findByText('To Chief Security Officer')).toBeTruthy();
     expect(screen.getByText('Fix the token refresh,')).toBeTruthy();
-    expect(screen.getAllByText(en.voice.composer.releaseToSend).length).toBeGreaterThan(0);
+    expect(screen.getByText(en.voice.lock)).toBeTruthy();
+    expect(screen.getByText(en.voice.cancel)).toBeTruthy();
+    expect(screen.getByText(en.voice.edit)).toBeTruthy();
+    expect(screen.getByText(en.voice.hintHomeMouse)).toBeTruthy();
   });
 
-  it('puts an interrupted take in the draft to edit, and lets the take go', async () => {
+  it('puts an interrupted take in the draft to edit via the Edit arc button, and lets the take go', async () => {
     const onDraftChange = vi.fn();
     hookMock.state = { phase: 'interrupted', interruptReason: 'dropped', text: 'Fix the token refresh first' };
     renderComposer({ onDraftChange, voiceTarget: { name: 'Fix the cache', title: 'To “Fix the cache”' } });
     await waitFor(() => expect(apiFetch).toHaveBeenCalledWith('/api/asr/status'));
-    fireEvent.click(screen.getByRole('button', { name: en.voice.composer.editFirst }));
+    fireEvent.click(screen.getByRole('button', { name: en.voice.edit }));
     expect(textarea().value).toBe('Fix the token refresh first');
     expect(onDraftChange).toHaveBeenLastCalledWith('Fix the token refresh first');
     expect(hookMock.discard).toHaveBeenCalledTimes(1);
   });
 
-  it('offers retry only when the recording can be transcribed again', async () => {
+  it('offers retry only when the recording can be transcribed again, and sends from the composer bar', async () => {
     hookMock.state = { phase: 'interrupted', interruptReason: 'failed', text: 'Hello', canRetry: false };
     const { rerender } = renderComposer();
     expect(screen.queryByRole('button', { name: en.voice.retry })).toBeNull();
@@ -397,8 +415,50 @@ describe('what the composer shows', () => {
     rerender(view());
     fireEvent.click(screen.getByRole('button', { name: en.voice.retry }));
     expect(hookMock.retry).toHaveBeenCalledTimes(1);
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: en.voice.send }));
-    expect(hookMock.sendInterrupted).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: en.voice.send }));
+    expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows locked tap buttons, Send in the bar, and undo toast after cancelling a locked take', async () => {
+    hookMock.state = { phase: 'locked', text: 'Keep talking hands-free', seconds: 8 };
+    const { rerender } = renderComposer();
+    expect(screen.getByText(en.voice.hintLocked)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.voice.cancel }));
+    expect(hookMock.cancelLocked).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: en.voice.send }));
+    expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
+
+    hookMock.state = { phase: 'idle', outcome: 'cancelled', canUndoCancel: true };
+    rerender(view());
+    expect(screen.getByText(en.voice.cancelledShort)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.voice.undo }));
+    expect(hookMock.undoCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Edit enabled while locked even when no live preview text has arrived yet', () => {
+    const editLocked = vi.fn();
+    hookMock.state = { phase: 'locked', text: '', stash: '', seconds: 5, editLocked };
+    renderComposer();
+    const editBtn = screen.getByRole('button', { name: en.voice.edit }) as HTMLButtonElement;
+    expect(editBtn.disabled).toBe(false);
+    fireEvent.click(editBtn);
+    expect(editLocked).toHaveBeenCalledTimes(1);
+  });
+
+  it('exposes a VoiceOver hands-free action that starts directly in locked mode', async () => {
+    renderComposer();
+    await asrAvailable();
+    fireEvent.click(screen.getByRole('button', { name: en.voice.recordHandsFree }));
+    expect(hookMock.startLocked).toHaveBeenCalledTimes(1);
+  });
+
+  it('lands tidied text from onEdit into the draft', async () => {
+    const onDraftChange = vi.fn();
+    renderComposer({ onDraftChange });
+    await asrAvailable();
+    act(() => hookMock.options?.onEdit?.('Tidied message ready to edit'));
+    expect(textarea().value).toBe('Tidied message ready to edit');
+    expect(onDraftChange).toHaveBeenLastCalledWith('Tidied message ready to edit');
   });
 
   it('turns the mic button off during a hold, so a tap dictation cannot start over it', async () => {

@@ -1188,7 +1188,7 @@ def save_config(
         raise ValueError("Config payload must be an object")
     from vibe.authorization import require_instance_role
 
-    context = require_instance_role(user_context, "editor")
+    context = require_instance_role(user_context, "member")
     payload = {key: value for key, value in payload.items() if key != "memory"}
     if not context.can_manage_instance:
         payload = editor_config_write_payload(payload)
@@ -1904,9 +1904,9 @@ def list_show_pages(*, user_context: Any = None) -> dict:
     try:
         result = store.list_page(page_request=None, user_context=user_context)
         pages = [show_page_payload(page, config=config) for page in result.items]
-        # §3.2: management and sharing control follow the Instance Editor role
+        # §3.2: management and sharing control follow the Instance Member role
         # alone — show_page no longer has a Resource ACL row to consult.
-        can_manage = context.has_role("editor")
+        can_manage = context.has_role("member")
         for payload in pages:
             payload["can_manage"] = can_manage
             payload["can_publish_public"] = can_manage
@@ -2042,8 +2042,8 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
         reconciliation = store.reconcile_resource_policy(page.session_id)
         can_use = context.has_role("viewer")
-        can_manage = context.has_role("editor")
-        can_publish_public = context.has_role("editor")
+        can_manage = context.has_role("member")
+        can_publish_public = context.has_role("member")
         if not (can_use or can_manage):
             raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
     finally:
@@ -2082,7 +2082,7 @@ def require_show_access_settings_control(
         page = store.get(session_id)
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
-        if not context.has_role("editor"):
+        if not context.has_role("member"):
             raise ShowPageError(
                 "Show Page access is not permitted.",
                 code="resource_access_forbidden",
@@ -17276,7 +17276,7 @@ async def upload_skill_zip(
         if project_id:
             skills_service.require_project_editor_access(context, project_id)
         else:
-            require_instance_role(context, "editor")
+            require_instance_role(context, "member")
     except skills_service.SkillsError as exc:
         return {"ok": False, "error": {"code": exc.code, "message": exc.message}}
 

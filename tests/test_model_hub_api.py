@@ -901,10 +901,7 @@ def test_every_model_hub_endpoint_returns_its_contract_response(
     if endpoint == "POST /api/models/runtime/stop":
         for backend in ("claude", "codex", "opencode"):
             service.store.config.agents[backend].mode = "direct"
-    admitted = access not in {"organization-editor", "organization-viewer"} or (
-        access == "organization-editor"
-        and endpoint == "GET /api/models/agents/<backend>/models"
-    )
+    admitted = access != "organization-viewer"
 
     if route_contract["path"].endswith("/reset-cards/use"):
         # A signed-in Owner, or a caller the instance treats as its Owner by where the

@@ -380,9 +380,9 @@ def _filter_skill_listing(
         return result
     context = resolve_resource_access_context(user_context)
     project_editor = _project_role_allows_editor(context, project_id)
-    instance_editor = context.has_role("editor")
-    if (project_editor and instance_editor) or (project_editor and scope == "project") or (
-        instance_editor and scope == "global"
+    instance_member = context.has_role("member")
+    if (project_editor and instance_member) or (project_editor and scope == "project") or (
+        instance_member and scope == "global"
     ):
         return result
 
@@ -413,7 +413,7 @@ def _filter_skill_listing(
     for skill_index, skill in enumerate(raw_skills):
         skill_scope = _skill_scope(skill, scope)
         if (project_editor and skill_scope == "project") or (
-            instance_editor and skill_scope == "global"
+            instance_member and skill_scope == "global"
         ):
             filtered_skills.append(skill)
             continue
@@ -481,7 +481,7 @@ def _project_role_allows_editor(user_context: Any, project_id: Optional[str]) ->
     if context.is_instance_owner:
         return True
     if not project_id:
-        return context.has_role("editor")
+        return context.has_role("member")
 
     from storage import project_access_service
     from storage.db import get_cached_sqlite_engine
@@ -533,7 +533,7 @@ def _require_skill_management_access(
     from storage.db import get_cached_sqlite_engine
 
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return
     engine = get_cached_sqlite_engine()
     with engine.connect() as connection:
@@ -559,7 +559,7 @@ def _require_skill_management_access(
 
 def _require_skill_create_access(user_context: Any) -> None:
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return
     raise SkillAccessError()
 
@@ -574,10 +574,10 @@ def _require_skill_use_access(
 
     if (
         not context.can_use_resource("skill")
-        and not context.has_role("editor")
+        and not context.has_role("member")
     ):
         raise SkillAccessError()
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return
     if not project_dir:
         if scope in {"all", "global"}:
@@ -874,7 +874,7 @@ async def add_skill(
         require_project_editor_access(context, project_id)
     if not (
         context.is_instance_owner
-        or context.has_role("editor")
+        or context.has_role("member")
     ):
         _require_skill_create_access(context)
         target_names = [skill] if skill else []
@@ -989,7 +989,7 @@ async def remove_skill(
         require_project_editor_access(context, project_id)
     if not (
         context.is_instance_owner
-        or context.has_role("editor")
+        or context.has_role("member")
     ):
         _require_skill_create_access(context)
         resource_ids, agent_ids = await _installed_skill_targets(
@@ -1119,7 +1119,7 @@ async def update(
         require_project_editor_access(context, project_id)
     if not (
         context.is_instance_owner
-        or context.has_role("editor")
+        or context.has_role("member")
     ):
         _require_skill_create_access(context)
         resource_ids, _installed_agent_ids = await _installed_skill_targets(

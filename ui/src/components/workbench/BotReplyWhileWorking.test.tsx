@@ -129,6 +129,7 @@ const makeMessage = (overrides: Partial<WorkbenchMessage> = {}): WorkbenchMessag
 function wrap(ui: React.ReactNode, bot = makeBot()) {
   const botsState: BotsState = {
     enabled: true,
+    canManage: true,
     bots: [bot],
     loaded: true,
     listed: true,

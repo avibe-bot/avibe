@@ -88,24 +88,28 @@ def test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup(tmp_pa
     """MH-RETRY-OVERLOAD-002: no early downstream bytes, bounded RAM, disconnect cleanup."""
     async def run():
         service, _clock, models = configured_service(tmp_path)
-        prefix_sent, release, upstream_closed = (asyncio.Event() for _ in range(3))
+        rolled_to_disk, release, upstream_closed = (asyncio.Event() for _ in range(3))
+        loop = asyncio.get_running_loop()
         body = output("before-terminal-" + "x" * 300_000)
         files = []
-        create = turn_gateway.tempfile.SpooledTemporaryFile
 
-        def track_file(*args, **kwargs):
-            payload = create(*args, **kwargs)
-            files.append(payload)
-            return payload
+        class TrackedSpool(turn_gateway.tempfile.SpooledTemporaryFile):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                files.append(self)
 
-        monkeypatch.setattr(turn_gateway.tempfile, "SpooledTemporaryFile", track_file)
+            def rollover(self):
+                super().rollover()
+                # The gateway writes on a worker thread; signal only after the real spill.
+                loop.call_soon_threadsafe(rolled_to_disk.set)
+
+        monkeypatch.setattr(turn_gateway.tempfile, "SpooledTemporaryFile", TrackedSpool)
 
         async def respond(request):
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
             try:
                 await response.write(body)
-                prefix_sent.set()
                 await release.wait()
                 await response.write(ending())
                 await response.write_eof()
@@ -117,7 +121,7 @@ def test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup(tmp_pa
             async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
                 task = asyncio.create_task(client.post(url, headers=headers, json={"model": "shared-model", "stream": True}))
                 try:
-                    await asyncio.wait_for(prefix_sent.wait(), 2)
+                    await asyncio.wait_for(rolled_to_disk.wait(), 2)
                     assert not (await asyncio.wait({task}, timeout=0.05))[0], "headers committed before terminal"
                     if cancel:
                         task.cancel()
