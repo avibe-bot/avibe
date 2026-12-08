@@ -1668,8 +1668,10 @@ def create_app(
         try:
             from config.v2_compat import to_app_config
             from config.v2_config import V2Config
+            from vibe.system_secrets import runtime_config
 
-            result = await controller.reconcile_platforms(to_app_config(V2Config.load()))
+            config = await asyncio.to_thread(lambda: to_app_config(runtime_config(V2Config.load())))
+            result = await controller.reconcile_platforms(config)
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:
             logger.exception("internal platform reconcile failed")

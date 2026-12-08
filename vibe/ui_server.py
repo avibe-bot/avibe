@@ -1763,7 +1763,8 @@ def _platform_runtime_signature(config: V2Config) -> dict[str, tuple[Any, ...]]:
         descriptor = get_platform_descriptor(platform)
         platform_config = descriptor.get_config(config)
         signatures[platform] = (
-            tuple(getattr(platform_config, field, None) for field in descriptor.runtime_reconcile_field_names())
+            tuple((getattr(platform_config, field, None), getattr(platform_config, field + "_generation", None))
+                  for field in descriptor.runtime_reconcile_field_names())
             if platform_config is not None
             else ()
         )
@@ -11855,7 +11856,7 @@ async def lark_auth_test():
     result = await api.lark_auth_test_async(
         payload.get("app_id", ""),
         payload.get("app_secret", ""),
-        payload.get("domain", "feishu"),
+        payload.get("domain", ""),
         proxy_url=payload.get("proxy_url"),
     )
     return jsonify(result)
@@ -11870,7 +11871,7 @@ def lark_chats():
         api.lark_list_chats(
             payload.get("app_id", ""),
             payload.get("app_secret", ""),
-            payload.get("domain", "feishu"),
+            payload.get("domain", ""),
             force=payload.get("force", False) or request.args.get("force") == "1",
             include_not_returned=bool(payload.get("include_not_returned", False)),
         )
@@ -11884,7 +11885,7 @@ def lark_temp_ws_start():
     payload = request.json or {}
     return jsonify(
         api.lark_temp_ws_start(
-            payload.get("app_id", ""), payload.get("app_secret", ""), payload.get("domain", "feishu")
+            payload.get("app_id", ""), payload.get("app_secret", ""), payload.get("domain", "")
         )
     )
 
@@ -11917,7 +11918,8 @@ def _load_wechat_local_tokens() -> list[str]:
     except Exception:
         logger.warning("Failed to load WeChat local token list for QR login", exc_info=True)
         return []
-    token = getattr(getattr(config, "wechat", None), "bot_token", "")
+    from vibe.system_secrets import consumer_value
+    token = consumer_value(config, "sys.im.wechat.default.bot_token")
     if isinstance(token, str) and token.strip():
         return [token.strip()]
     return []
@@ -11935,40 +11937,14 @@ def _persist_wechat_qr_credentials(result: dict) -> None:
     if not isinstance(token, str) or not token.strip():
         return
 
-    from config.v2_config import config_file_lock
     from vibe import api as vibe_api
 
-    new_bot_token = token.strip()
-    new_base_url = None
+    # save_config owns both the lock-fresh section merge and the enabled-list
+    # operation. In particular do not hold config.lock during custody IPC.
+    wechat = {"bot_token": token.strip()}
     if isinstance(result.get("base_url"), str) and result["base_url"].strip():
-        new_base_url = result["base_url"].strip()
-
-    # Patch-write shape (#1458 stage ③): the whole compute-and-save runs
-    # under the config transaction — the wechat fields and the
-    # enabled-list mutation are derived from the lock-fresh snapshot, so
-    # a concurrent wechat/platform save between an earlier read and this
-    # write can no longer be overwritten by stale section values.
-    with config_file_lock():
-        try:
-            base = vibe_api.load_config()
-        except FileNotFoundError:
-            # Fresh install: seed the same default the settings loader
-            # uses, exactly like the previous default_factory path.
-            from core.services import settings as settings_service
-
-            base = settings_service.default_config()
-        wechat = {"bot_token": new_bot_token}
-        if new_base_url:
-            wechat["base_url"] = new_base_url
-        elif not base.wechat.base_url:
-            wechat["base_url"] = "https://ilinkai.weixin.qq.com"
-
-        vibe_api.save_config(
-            {
-                "wechat": wechat,
-                "__avibe_list_ops": {"platforms.enabled": {"add": ["wechat"]}},
-            }
-        )
+        wechat["base_url"] = result["base_url"].strip()
+    vibe_api.save_config({"wechat": wechat, "__avibe_list_ops": {"platforms.enabled": {"add": ["wechat"]}}})
 
 
 WECHAT_QR_LOGIN_BASE_URL = "https://ilinkai.weixin.qq.com"
@@ -11981,7 +11957,7 @@ async def wechat_qr_login_start():
 
     result = await auth.start_login(
         base_url=WECHAT_QR_LOGIN_BASE_URL,
-        local_token_list=_load_wechat_local_tokens(),
+        local_token_list=await asyncio.to_thread(_load_wechat_local_tokens),
     )
     if result.get("ok") is False:
         return jsonify(result), 500
