@@ -42,6 +42,15 @@ def _measure(tree, home, *, compact):
     # Check the captured policy, not merely the presence of an inline object or integer ref.
     db = home / 'state/vibe.sqlite'
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        # Both writers must account for the entire checkpointed registry, not
+        # just vault_audit. Absolute page counts need not match across schemas.
+        page_size = conn.execute('PRAGMA page_size').fetchone()[0]
+        pages = conn.execute('PRAGMA page_count').fetchone()[0]
+        free_pages = conn.execute('PRAGMA freelist_count').fetchone()[0]
+        assert result['after']['logical_bytes'] == pages * page_size
+        assert result['after']['used_page_bytes'] == (pages - free_pages) * page_size
+        assert result['growth_bytes'] == pages * page_size - result['before']['logical_bytes']
+        assert result['used_page_growth_bytes'] == (pages - free_pages) * page_size - result['before']['used_page_bytes']
         secret_id, = conn.execute("SELECT id FROM vault_secrets WHERE name='MEASUREMENT'").fetchone()
         rows = conn.execute("SELECT delivery FROM vault_audit WHERE event='proxied'").fetchall()
         assert len(rows) == 3
@@ -66,7 +75,7 @@ def test_released_v3211_compact_vault_pages(tmp_path):
     _position(home / 'state/vibe.sqlite', '20261201_0106', 3)
 
 
-def test_service_prepared_current_inline_vault_pages(tmp_path):
+def test_service_prepared_current_compact_vault_pages(tmp_path):
     home = tmp_path / 'current'
     db = home / 'state/vibe.sqlite'
     home.mkdir()
@@ -74,6 +83,7 @@ def test_service_prepared_current_inline_vault_pages(tmp_path):
     script = migrations._script_directory(migrations.alembic_config(db))
     head = script.get_current_head()
     epoch = migrations.declared_compatibility_epoch(script, {head})
+    assert epoch == 4
     _position(db, head, epoch)
-    _measure(ROOT, home, compact=False)
+    _measure(ROOT, home, compact=True)
     _position(db, head, epoch)
