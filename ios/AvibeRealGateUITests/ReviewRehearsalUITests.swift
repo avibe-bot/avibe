@@ -158,6 +158,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let host = "demo-app.avibe.bot"
     private static let done = "Done"
     private static let launchLanguage = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+    // Low-priority failure fingerprint budget: short per-read cap, cumulative cross-round cap,
+    // and reserve kept on the shared 12s post-failure deadline for Account observation / re-reads.
+    private static let fingerprintReadCap: TimeInterval = 2
+    private static let fingerprintTotalCap: TimeInterval = 3
+    private static let fingerprintAccountReserve: TimeInterval = 6
     // `MobileNavLink` renders badge before label (`<span badge>1</span><span>Inbox</span>`),
     // while some AX flattenings place the count after `Inbox`. Match both closed shapes only.
     private static let inboxTabLabelPredicate = NSPredicate(
@@ -315,8 +320,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     // OAuth consent was observed without tapping Continue, yet Workbench
                     // later stabilized on its own: fail closed without reading Account or
                     // tapping anything further, while truthfully reporting stable Workbench.
+                    let fpDeadline = ProcessInfo.processInfo.systemUptime + Self.fingerprintReadCap
                     let fpRead = runDiagnosticObservation(fallback: Optional<LandingFingerprint>.none) { flag in
-                        readLandingFingerprint(in: app, web: web, issueFlag: flag)
+                        readLandingFingerprint(in: app, web: web, deadline: fpDeadline, issueFlag: flag)
                     }
                     openObservation = OpenInstanceObservation(
                         issuePhase: .none,
@@ -368,11 +374,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 fingerprint = multi.fingerprint
             } else {
                 var readState = PostIssueReadState()
+                var fingerprintBudget = Self.fingerprintReadCap
                 let single = observePostFailureOnce(
                     in: app,
                     web: web,
                     allowWorkbench: hadIssue,
                     deadline: ProcessInfo.processInfo.systemUptime + 12,
+                    fingerprintBudgetRemaining: &fingerprintBudget,
                     deferCancelWhileUnread: false,
                     state: &readState
                 )
@@ -826,22 +834,32 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     /// Existence-only diagnostic fingerprint read in its own non-strict `XCTExpectFailure` scope.
-    /// Any AX issue inside this read returns `nil` so the whole group is omitted rather than
-    /// misreporting `false`/`none` or corrupting an already confirmed `landing`/`account_signed_in`.
+    /// Bounded by a monotonic deadline checked before and after every synchronous AX query (noting
+    /// an in-flight synchronous AX call cannot be preempted, only preventing any subsequent call).
+    /// Any deadline expiry or AX issue returns `nil` so the whole group is omitted rather than
+    /// misreporting `false`/`none`, emitting a partial snapshot, or corrupting `landing`/`account`.
     private func readLandingFingerprint(
         in app: XCUIApplication,
         web: XCUIElement,
+        deadline: TimeInterval,
         issueFlag: IssueFlag
     ) -> LandingFingerprint? {
-        let keyboardUp = app.keyboards.firstMatch.exists
-        guard !issueFlag.raised else { return nil }
-        let listenerFailure = shows("listener-recovery-failure", in: app)
-        guard !issueFlag.raised else { return nil }
-        let openTimeout = shows("runtime-open-timeout-notice", in: app)
-        guard !issueFlag.raised else { return nil }
+        func active() -> Bool {
+            !issueFlag.raised && ProcessInfo.processInfo.systemUptime < deadline
+        }
 
-        guard web.exists else {
-            return issueFlag.raised ? nil : LandingFingerprint(
+        guard active() else { return nil }
+        let keyboardUp = app.keyboards.firstMatch.exists
+        guard active() else { return nil }
+        let listenerFailure = shows("listener-recovery-failure", in: app)
+        guard active() else { return nil }
+        let openTimeout = shows("runtime-open-timeout-notice", in: app)
+        guard active() else { return nil }
+
+        let webExists = web.exists
+        guard active() else { return nil }
+        guard webExists else {
+            return LandingFingerprint(
                 barKinds: [],
                 navKinds: [],
                 composerExists: false,
@@ -851,17 +869,17 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 webError: false
             )
         }
-        guard !issueFlag.raised else { return nil }
 
         let barCount = web.buttons.count
-        guard !issueFlag.raised else { return nil }
+        guard active() else { return nil }
         var barKinds: [KnownBarKind] = []
         if barCount > 0 {
             for (kind, predicate) in knownBarControls {
+                guard active() else { return nil }
                 if web.buttons.matching(predicate).firstMatch.exists {
                     barKinds.append(kind)
                 }
-                guard !issueFlag.raised else { return nil }
+                guard active() else { return nil }
             }
         }
 
@@ -873,18 +891,23 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         ]
         var navKinds: [NavKind] = []
         for (kind, predicate) in navPredicates {
-            let exists = web.links.matching(predicate).firstMatch.exists
-                || web.buttons.matching(predicate).firstMatch.exists
-            guard !issueFlag.raised else { return nil }
+            guard active() else { return nil }
+            var exists = web.links.matching(predicate).firstMatch.exists
+            guard active() else { return nil }
+            if !exists {
+                exists = web.buttons.matching(predicate).firstMatch.exists
+                guard active() else { return nil }
+            }
             if exists {
                 navKinds.append(kind)
             }
         }
 
-        let composerExists = workbenchComposer(in: web) != nil
-        guard !issueFlag.raised else { return nil }
+        guard active() else { return nil }
+        let composerExists = workbenchComposer(in: web, shouldContinue: active) != nil
+        guard active() else { return nil }
         let webError = hasWebOpenError(in: web)
-        guard !issueFlag.raised else { return nil }
+        guard active() else { return nil }
 
         return LandingFingerprint(
             barKinds: Array(barKinds.prefix(15)),
@@ -948,6 +971,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         web: XCUIElement,
         allowWorkbench: Bool,
         deadline: TimeInterval,
+        fingerprintBudgetRemaining: inout TimeInterval,
         deferCancelWhileUnread: Bool,
         state: inout PostIssueReadState,
         lockedLanding: OpenLanding? = nil,
@@ -966,11 +990,17 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             landing = landingRead.value
             landingHadIssue = landingRead.hadIssue
-            // Freeze the failure fingerprint on the original landing before any Account navigation.
-            if !landingHadIssue, ProcessInfo.processInfo.systemUptime < deadline {
+            // Freeze the failure fingerprint on the original landing before any Account navigation,
+            // bounded by the short per-read cap, cumulative cross-round cap, and Account reserve.
+            let fpStart = ProcessInfo.processInfo.systemUptime
+            let sharedCap = landing.isWorkbench ? deadline : (deadline - Self.fingerprintAccountReserve)
+            let fpDeadline = min(fpStart + min(Self.fingerprintReadCap, fingerprintBudgetRemaining), sharedCap)
+            if !landingHadIssue, fpDeadline > fpStart {
                 let fpRead = runDiagnosticObservation(fallback: Optional<LandingFingerprint>.none) { flag in
-                    readLandingFingerprint(in: app, web: web, issueFlag: flag)
+                    readLandingFingerprint(in: app, web: web, deadline: fpDeadline, issueFlag: flag)
                 }
+                let elapsed = max(0, ProcessInfo.processInfo.systemUptime - fpStart)
+                fingerprintBudgetRemaining = max(0, fingerprintBudgetRemaining - elapsed)
                 fingerprint = fpRead.hadIssue ? nil : fpRead.value
             } else {
                 fingerprint = nil
@@ -1009,6 +1039,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let pollInterval: TimeInterval = 2
         let deadline = ProcessInfo.processInfo.systemUptime + 12
         var state = PostIssueReadState()
+        var fingerprintBudgetRemaining = Self.fingerprintTotalCap
         var lockedLanding: OpenLanding?
         var lockedFingerprint: LandingFingerprint?
         var reads = 0
@@ -1024,6 +1055,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 web: web,
                 allowWorkbench: true,
                 deadline: deadline,
+                fingerprintBudgetRemaining: &fingerprintBudgetRemaining,
                 deferCancelWhileUnread: hasAnotherRound,
                 state: &state,
                 lockedLanding: lockedLanding,
@@ -1301,7 +1333,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return candidates.count == 1 ? candidates[0] : nil
     }
 
-    private func chatComposer(in web: XCUIElement) -> XCUIElement? {
+    private func chatComposer(in web: XCUIElement, shouldContinue: () -> Bool = { true }) -> XCUIElement? {
         let exact = [
             "Type a message…",
             "Type to queue while the agent works…",
@@ -1312,17 +1344,18 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                         "Message ", "Message ", " is on it", " is on it"),
             NSPredicate(format: "label IN %@ OR placeholderValue IN %@", exact, exact),
         ])
-        return matchingComposer(hint, in: web)
+        return matchingComposer(hint, in: web, shouldContinue: shouldContinue)
     }
 
-    private func workbenchComposer(in web: XCUIElement) -> XCUIElement? {
-        if let chat = chatComposer(in: web) { return chat }
+    private func workbenchComposer(in web: XCUIElement, shouldContinue: () -> Bool = { true }) -> XCUIElement? {
+        if let chat = chatComposer(in: web, shouldContinue: shouldContinue) { return chat }
+        guard shouldContinue() else { return nil }
         let home = [
             "Tell the agent what you want…",
             "Tell the agent what you want, or hold to talk",
         ]
         let hint = NSPredicate(format: "label IN %@ OR placeholderValue IN %@", home, home)
-        return matchingComposer(hint, in: web)
+        return matchingComposer(hint, in: web, shouldContinue: shouldContinue)
     }
 
     private func newSessionComposer(in web: XCUIElement) -> XCUIElement? {
@@ -1331,9 +1364,18 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return matchingComposer(hint, in: web)
     }
 
-    private func matchingComposer(_ predicate: NSPredicate, in web: XCUIElement) -> XCUIElement? {
-        [web.textViews.matching(predicate).firstMatch, web.textFields.matching(predicate).firstMatch]
-            .first { $0.exists }
+    private func matchingComposer(
+        _ predicate: NSPredicate,
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> XCUIElement? {
+        for candidate in [web.textViews.matching(predicate).firstMatch, web.textFields.matching(predicate).firstMatch] {
+            guard shouldContinue() else { return nil }
+            if candidate.exists {
+                return shouldContinue() ? candidate : nil
+            }
+        }
+        return nil
     }
 
     private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval) -> Bool {
