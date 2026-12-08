@@ -264,12 +264,15 @@ class VibeArgumentParser(argparse.ArgumentParser):
         self.error_hint = kwargs.pop("error_hint", None)
         super().__init__(*args, **kwargs)
 
-    def _get_formatter(self):
+    def _get_formatter(self, *args, **kwargs):
         capture = _PARSER_CAPTURE.get()
         if capture is not None and capture.terminal_columns is not None:
             width = capture.terminal_columns - 2 if capture.terminal_columns > 2 else capture.terminal_columns
-            return self.formatter_class(prog=self.prog, width=width)
-        return super()._get_formatter()
+            formatter = self.formatter_class(prog=self.prog, width=width)
+            if hasattr(formatter, "_set_color"):
+                formatter._set_color(False)
+            return formatter
+        return super()._get_formatter(*args, **kwargs)
 
     def _print_message(self, message, file=None):
         capture = _PARSER_CAPTURE.get()

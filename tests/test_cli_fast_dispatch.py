@@ -699,3 +699,17 @@ def test_fast_dispatch_subprocess_end_to_end(live_fast_daemon):
     assert fast_timed.stdout == direct.stdout
     # Generous upper bound for CI runners while confirming cold subprocess stays fast.
     assert fast_ms < 500.0, f"fast CLI subprocess took {fast_ms:.1f} ms"
+
+
+def test_vibe_argument_parser_get_formatter_accepts_python315_file_kwarg():
+    """Python 3.15 argparse.ArgumentParser.print_help passes file= to _get_formatter."""
+    parser = cli.VibeArgumentParser(prog="vibe")
+    with cli._capture_parser_io(terminal_columns=90):
+        captured = parser._get_formatter(file=sys.stdout)
+        assert captured._width == 88
+
+    # Outside capture, passing file= only succeeds when stdlib accepts it (Python 3.15+),
+    # and calling with zero args must always work across all Python versions.
+    plain = parser._get_formatter()
+    assert plain._prog == "vibe"
+

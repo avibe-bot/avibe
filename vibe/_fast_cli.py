@@ -120,6 +120,13 @@ def _verified_socket_path(socket_path: str) -> str | None:
     return socket_path
 
 
+def _stdout_is_tty() -> bool:
+    try:
+        return bool(sys.stdout.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _terminal_columns() -> int:
     raw = os.environ.get("COLUMNS")
     if raw:
@@ -252,6 +259,8 @@ def _try_fast_dispatch(argv: list[str]) -> int | None:
     if _fast_path_disabled():
         return None
     if not _is_fast_path_argv(argv):
+        return None
+    if ("--help" in argv or "-h" in argv) and _stdout_is_tty():
         return None
 
     avibe_home = _resolve_avibe_home()
