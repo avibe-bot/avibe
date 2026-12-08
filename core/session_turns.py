@@ -2282,6 +2282,7 @@ class SessionTurnManager:
         bot_conversation = identity is not None
         if bot_conversation:
             from core.services.settings import load_config
+            from storage import remote_access_authorization_service
             from storage.agent_session_rows import visible_bot_session_agent_id
             from vibe import remote_access
 
@@ -2289,13 +2290,44 @@ class SessionTurnManager:
                 return "remote_chat_access_forbidden"
             try:
                 config = load_config()
-                current = (
-                    config.remote_access.vibe_cloud.enabled
+                cloud = config.remote_access.vibe_cloud
+                now = int(time.time())
+                reference = identity.get("authorization_ref")
+                instance_id = cloud.instance_id
+                if not (
+                    cloud.enabled and instance_id and context.subject
                     and identity.get("sub") == context.subject
-                    and remote_access.session_authorization_is_current(config, {
-                        "vibe_instance_authorization_revision": context.authorization_revision,
-                    })
-                    and not remote_access._browser_session_is_revoked(identity, now=int(time.time()))
+                    and identity.get("browser_session_id")
+                    and identity.get("_device_binding") == remote_access.device_binding(config)
+                    and remote_access.session_identity_is_current(identity, now=now)
+                ):
+                    return "remote_chat_access_forbidden"
+                if reference:
+                    record = remote_access_authorization_service.load_reference_record(
+                        reference=reference, instance_id=instance_id, subject=context.subject,
+                        now=now, connection=conn,
+                    )
+                else:
+                    # Legacy signed browser cookies can resolve through the scoped row.
+                    record = remote_access_authorization_service.load_scoped_in_transaction(
+                        conn, instance_id=instance_id, subject=context.subject,
+                        scope_kind="instance", scope_ref=instance_id,
+                    )
+                claims = (record or {}).get("claims") or {}
+                revision_key = "vibe_instance_authorization_revision"
+                revision = remote_access.session_authorization_revision_state(config, {
+                    revision_key: context.authorization_revision,
+                })
+                current = (
+                    bool(record) and record["authorization_state"] == "current"
+                    and claims.get("vibe_instance_role") == context.instance_role
+                    and claims.get(revision_key) == context.authorization_revision
+                    and (revision == "current" or (
+                        revision == "not_configured"
+                        and cloud.instance_kind != "organization"
+                        and context.instance_kind != "organization"
+                        and context.authorization_revision is None
+                    ))
                 )
             except Exception:
                 logger.warning("Shared Bot delivery authority could not be rechecked", exc_info=True)

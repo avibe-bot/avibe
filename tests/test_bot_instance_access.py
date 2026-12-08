@@ -254,7 +254,7 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
     assert [row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]] == [owner_id]
 
 
-@pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed"])
+@pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed", "record_revoked", "downgraded", "expired"])
 def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypatch, reason):
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries
@@ -271,10 +271,61 @@ def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypa
             service.remove_bot("visible")
     elif reason == "revoked":
         monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
+    elif reason == "expired":
+        snapshot = json.loads(delivery["snapshot_json"])
+        metadata = json.loads(snapshot["metadata_json"])
+        metadata["resource_user_context"][message_deliveries.WEB_BOT_CONVERSATION]["exp"] = 1
+        delivery["snapshot_json"] = json.dumps({**snapshot, "metadata_json": json.dumps(metadata)})
+    elif reason in {"record_revoked", "downgraded"}:
+        from storage.models import remote_access_authorizations
+
+        table = remote_access_authorizations
+        with create_sqlite_engine().begin() as conn:
+            values = (
+                {"authorization_state": "revoked"} if reason == "record_revoked"
+                else {"claims_json": json.dumps({"vibe_instance_role": "viewer"})}
+            )
+            assert conn.execute(update(table).where(table.c.subject == "member").values(**values)).rowcount == 1
     else:
         monkeypatch.setattr(remote_access, "session_authorization_revision_state", lambda *_args, **_kwargs: "mismatch")
     with create_sqlite_engine().connect() as conn:
         assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) == "remote_chat_access_forbidden"
+
+
+@pytest.mark.parametrize("not_written", [True, False])
+def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_state, monkeypatch, not_written):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+
+    session_id = "ses_visible"
+    route = f"/api/sessions/{session_id}/messages"
+    with create_sqlite_engine().begin() as conn:
+        notice, _turn, inputs = seed_failed_notice(conn, session_id=session_id, backend="vibey", not_written=not_written)
+        before = message_deliveries.get_delivery(conn, inputs[0]["id"])
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    member = signed_client(installed_state, "member")
+    payload = {"retry_for": notice["id"]}
+    response = call(member, "POST", route, json=payload)
+    if not_written:
+        assert response.status_code == 409
+        assert inputs[0]["id"] not in json.dumps(response.get_json())
+        dispatch.assert_not_awaited()
+        with create_sqlite_engine().connect() as conn:
+            assert message_deliveries.get_delivery(conn, inputs[0]["id"]) == before
+        return
+    assert response.status_code == 202
+    delivery_id = dispatch.await_args.args[0]["user_message_id"]
+    assert call(member, "POST", route, json=payload).status_code == 202
+    assert dispatch.await_args.args[0]["user_message_id"] == delivery_id
+    with create_sqlite_engine().connect() as conn:
+        delivery = message_deliveries.get_delivery(conn, delivery_id)
+        assert message_deliveries.delivery_payload(delivery)["author"] == "harness"
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) is None
+        # Metadata alone cannot confer this grant on a Harness Delivery.
+        without_binding = {**delivery, "delivery_history_json": "{}"}
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, without_binding) is not None
 
 
 def test_revision_drift_retires_claimed_bot_steer_without_native_write(installed_state, monkeypatch):

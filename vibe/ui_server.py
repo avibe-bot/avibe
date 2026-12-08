@@ -17157,8 +17157,8 @@ async def sessions_messages_create(session_id: str):
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
                 return None
+            authorization = getattr(g, "authorization_context", None)
             if continue_agent is None:
-                authorization = getattr(g, "authorization_context", None)
                 current_session = workbench_sessions_service.get_session(
                     conn, session_id, authorization_context=authorization, bot_conversation=True,
                 )
@@ -17208,7 +17208,10 @@ async def sessions_messages_create(session_id: str):
                 identity = getattr(g, "remote_session_identity", None) or {}
                 remote_authority[message_deliveries.WEB_BOT_CONVERSATION] = {
                     key: identity[key]
-                    for key in ("sub", "browser_session_id", "_device_binding", "auth_time", "claims_issued_at", "iat")
+                    for key in (
+                        "sub", "browser_session_id", "authorization_ref", "_device_binding",
+                        "exp", "auth_time", "claims_issued_at", "iat",
+                    )
                     if key in identity
                 }
             from vibe.input_source import resolve_source
@@ -17262,11 +17265,17 @@ async def sessions_messages_create(session_id: str):
             if retry_for:
                 from core.backend_failure_retry import reserve_retry
 
+                allow_retained_input = None
+                if authorization is not None and not authorization.is_instance_owner and envelope.to_bot:
+                    def allow_retained_input(row):
+                        return _queue_item_for_context(conn, session_id, row, authorization)
+
                 row = reserve_retry(
                     conn,
                     session_id=session_id,
                     notice_id=retry_for,
                     envelope=envelope,
+                    allow_retained_input=allow_retained_input,
                 )
             else:
                 row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
