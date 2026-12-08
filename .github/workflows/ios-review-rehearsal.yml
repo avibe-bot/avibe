@@ -1,0 +1,491 @@
+name: ios-review-rehearsal
+run-name: ios-review-rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Exact 40-character lowercase commit SHA (must be an ancestor of origin/master)"
+        required: true
+        type: string
+      instance_url:
+        description: "Approved demo origin"
+        required: true
+        default: "https://demo-app.avibe.bot"
+        type: string
+      credential_run:
+        description: "Use the approved demo credential (off runs only synthetic checks)"
+        default: false
+        required: false
+        type: boolean
+      voice_consent_probe:
+        description: "Check the consent prompt only if this run reads an explicit decline"
+        default: false
+        required: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-review-rehearsal
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  rehearsal:
+    if: ${{ github.ref == 'refs/heads/master' }}
+    runs-on: xcode-27
+    environment: ios-review-rehearsal
+    timeout-minutes: 60
+    steps:
+      - name: Verify dispatch before checkout
+        id: dispatch
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/master" ]
+          [ "${RUNNER_DEBUG:-0}" != 1 ]
+          # Raw inputs are not step env: the runner logs those before the shell runs.
+          /usr/bin/python3 -I - <<'PY'
+          import json
+          import os
+          import re
+
+          try:
+              with open(os.environ['GITHUB_EVENT_PATH'], 'rb') as stream:
+                  sha = json.load(stream)['inputs']['source_sha']
+              if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise ValueError
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='ascii') as stream:
+                  stream.write(f'source_sha={sha}\n')
+          except (KeyError, OSError, TypeError, ValueError):
+              raise SystemExit('Invalid dispatch SHA') from None
+          PY
+          echo "PRIVATE_DIR=$RUNNER_TEMP/review-rehearsal" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.dispatch.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checkout, approved origin, and pinned toolchain
+        env:
+          SOURCE_SHA: ${{ steps.dispatch.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/master
+          mkdir "$PRIVATE_DIR"
+          # Use trusted workflow-revision scripts, not scripts from the selected source.
+          git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
+          git show "$GITHUB_SHA:ios/scripts/xctest_stall_retry.py" > "$PRIVATE_DIR/xctest_stall_retry.py"
+          git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
+          /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
+          # The tested credential driver and fixture must match the reviewed workflow revision.
+          git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift \
+            ios/AvibeSheetFixture/SheetFixtureApp.swift
+          [ -f ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ]
+          [ -d "$DEVELOPER_DIR" ]
+          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]
+          [ "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2" ]
+
+      - name: Create one fresh pinned iOS 27.2 simulator
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Prefer the same model as first-open rounds. Create a dedicated private device;
+          # never erase or reuse another run's simulator.
+          device_type="$(xcrun simctl list devicetypes --json | /usr/bin/python3 -I -c '
+          import json, sys
+          types = {row["name"]: row["identifier"] for row in json.load(sys.stdin)["devicetypes"]}
+          print(types.get("iPhone 18 Pro Max") or types["iPhone 18 Pro"])
+          ')"
+          simulator_id="$(xcrun simctl create "Review rehearsal" "$device_type" com.apple.CoreSimulator.SimRuntime.iOS-27-2)"
+          [[ "$simulator_id" =~ ^[A-Fa-f0-9-]{36}$ ]]
+          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+          xcrun simctl boot "$simulator_id" >/dev/null 2>&1
+
+      - name: Prepare published iroh App artifact
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          package-manager-cache: false
+
+      - name: Build bundled mobile UI
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:mobile
+
+      - name: Generate license notices and verify mobile bundle
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+          ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
+
+      - name: Build the Debug App and AvibeRealGateUITests
+        id: debug-build
+        run: |
+          set -euo pipefail
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$PRIVATE_DIR/RealGateDerivedData" \
+            -parallel-testing-enabled NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build-for-testing
+          ios/scripts/verify_iroh_app_product.sh \
+            ios/Avibe/IrohLib \
+            "$PRIVATE_DIR/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
+            "$PRIVATE_DIR/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" \
+            YES
+          # Positive control for the Release check below: the Debug App carries every hook.
+          debug_app="$PRIVATE_DIR/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app"
+          carries=true
+          for hook in "${DEBUG_ONLY_HOOKS[@]}"; do
+            grep -r -a -F -l "$hook" "$debug_app" >/dev/null || carries=false
+          done
+          echo "[release-proof] debug build carries the hooks=$carries"
+          if [ "$carries" != true ]; then
+            echo "::error::The Debug App does not contain every DEBUG-only hook; the Release check below would prove nothing"
+            exit 1
+          fi
+
+      - name: Build the Release App (unsigned) and prove it excludes the hooks
+        run: |
+          set -euo pipefail
+          # The retired cookie experiment is gone from every tracked file, tests and docs included.
+          # Each string is spelled in two pieces here, so this file does not carry it either.
+          RETIRED=("_flush""CookiesToDiskWithCompletionHandler" "AvibeCookie""FlushBeforeSignedIn"
+            "AvibeSession""Probe" "Cookie"" flush:" "Session"" probe:")
+          retired_found=0
+          for retired in "${RETIRED[@]}"; do
+            code=0
+            git grep -a -q -F -e "$retired" -- . || code=$?
+            if [ "$code" = 0 ]; then
+              retired_found=1
+            elif [ "$code" != 1 ]; then
+              echo "::error::The tree could not be searched for the retired experiment"
+              exit 1
+            fi
+          done
+          if [ "$retired_found" = 1 ]; then
+            echo "[release-proof] tree excludes the retired experiment=false"
+            echo "::error::A tracked file still carries the retired cookie experiment"
+            exit 1
+          fi
+          echo "[release-proof] tree excludes the retired experiment=true"
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme Avibe \
+            -configuration Release \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$PRIVATE_DIR/ReleaseDerivedData" \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build > "$PRIVATE_DIR/release-build.log" 2>&1 || {
+              tail -n 40 "$PRIVATE_DIR/release-build.log"
+              echo "::error::The unsigned Release simulator build failed"
+              exit 1
+            }
+          app="$PRIVATE_DIR/ReleaseDerivedData/Build/Products/Release-iphonesimulator/Avibe.app"
+          [ -f "$app/Avibe" ]
+          # Each search on its own, by exit status: 0 found, 1 not found, anything else is an error
+          # (an unreadable file must not read as "not found").
+          strings -a "$app/Avibe" > "$PRIVATE_DIR/release-strings.txt"
+          # Every search for every hook must say "not found" (1); a 0 is a hook, anything else an error.
+          found=0
+          unreadable=0
+          for hook in "${DEBUG_ONLY_HOOKS[@]}"; do
+            binary=0
+            grep -F -q "$hook" "$PRIVATE_DIR/release-strings.txt" || binary=$?
+            bundle=0
+            grep -r -a -F -l "$hook" "$app" > /dev/null || bundle=$?
+            for code in "$binary" "$bundle"; do
+              if [ "$code" = 0 ]; then
+                found=1
+              elif [ "$code" != 1 ]; then
+                unreadable=1
+              fi
+            done
+          done
+          rm -f "$PRIVATE_DIR/release-strings.txt"
+          if [ "$found" = 1 ]; then
+            echo "[release-proof] release build excludes the hooks=false"
+            echo "::error::The Release App contains a DEBUG-only hook or the probes' log text"
+            exit 1
+          elif [ "$unreadable" = 1 ]; then
+            echo "::error::The Release App could not be searched for the hooks"
+            exit 1
+          else
+            echo "[release-proof] release build excludes the hooks=true"
+          fi
+
+      - name: Build the local secure-input fixture and wait for boot
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/Avibe.xcodeproj -scheme AvibeSheetFixture \
+            -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$PRIVATE_DIR/FixtureDerivedData" \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" build
+          /usr/bin/python3 -I "$PRIVATE_DIR/report.py" configure-test-run "$PRIVATE_DIR/RealGateDerivedData/Build/Products"
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b >/dev/null 2>&1
+          xcrun simctl install "$SIMULATOR_ID" \
+            "$PRIVATE_DIR/FixtureDerivedData/Build/Products/Debug-iphonesimulator/AvibeSheetFixture.app" >/dev/null 2>&1
+
+      - name: Find an installed standard-library Zstandard decoder
+        id: decoder
+        if: ${{ success() && runner.debug != '1' }}
+        run: |
+          set -euo pipefail
+          # Use only an interpreter already on the runner. Do not install a package.
+          for candidate in python3 python3.14 python3.15 /opt/homebrew/bin/python3.14 /opt/homebrew/bin/python3.15; do
+            python="$(command -v "$candidate")" || continue
+            if [[ "$python" == /* ]] && "$python" -I "$PRIVATE_DIR/report.py" decoder >/dev/null 2>&1; then
+              printf 'SCAN_PYTHON=%s\n' "$python" >> "$GITHUB_ENV"
+              echo '[rehearsal] zstd_decoder=available'
+              exit 0
+            fi
+          done
+          echo '[rehearsal] zstd_decoder=missing'
+          echo '[rehearsal] password_in_results=unknown'
+          exit 1
+
+      - name: Check secure typing with a synthetic password
+        id: password-preflight
+        timeout-minutes: 10
+        env:
+          CREDENTIAL_RUN: ${{ inputs.credential_run }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          verdict=incomplete
+          child=
+          cleanup() {
+            local rc=$?
+            if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; fi
+            if ! rm -rf -- "$PRIVATE_DIR/Preflight.xcresult" "$PRIVATE_DIR/preflight.log" "$PRIVATE_DIR/preflight-activities.json" >/dev/null 2>&1; then
+              verdict=incomplete
+              rc=1
+            fi
+            printf '[rehearsal] password_preflight=%s\n' "$verdict"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 1' INT TERM HUP
+          check_case() {
+            local expected="$1" failure_mode="$2" status=failed found
+            local marker
+            marker="$("$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" synthetic-password 2>/dev/null)" || return 1
+            TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER="$marker" TEST_RUNNER_REHEARSAL_PREFLIGHT_EXPECT_FAILURE="$failure_mode" \
+              /usr/bin/xcodebuild \
+              -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+              -parallel-testing-enabled NO -collect-test-diagnostics never \
+              -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testPasswordPreflight \
+              -resultBundlePath "$PRIVATE_DIR/Preflight.xcresult" \
+              test-without-building > "$PRIVATE_DIR/preflight.log" 2>&1 &
+            child=$!
+            if wait "$child"; then status=passed; fi
+            child=
+            /usr/bin/xcrun xcresulttool get test-results activities \
+              --path "$PRIVATE_DIR/Preflight.xcresult" \
+              --test-id 'ReviewRehearsalUITests/testPasswordPreflight()' \
+              > "$PRIVATE_DIR/preflight-activities.json" 2>/dev/null || return 1
+            found="$(REHEARSAL_SYNTHETIC_PASSWORD="$marker" "$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" \
+              preflight "$PRIVATE_DIR" "$status" "$expected" 2>/dev/null)" || {
+              if [[ "$found" == marker_found ]]; then verdict=marker_found; fi
+              return 1
+            }
+            [[ "$found" == clean ]] || return 1
+            if [[ "$CREDENTIAL_RUN" != true && "$expected" == failed ]]; then
+              if REHEARSAL_SYNTHETIC_PASSWORD="$marker" "$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" \
+                positive-control "$PRIVATE_DIR/Preflight.xcresult" >/dev/null 2>&1; then
+                echo '[rehearsal] synthetic_positive_control=detected'
+              else
+                echo '[rehearsal] synthetic_positive_control=not_detected'
+                return 1
+              fi
+            fi
+            rm -rf -- "$PRIVATE_DIR/Preflight.xcresult" "$PRIVATE_DIR/preflight.log" "$PRIVATE_DIR/preflight-activities.json" >/dev/null 2>&1
+          }
+          check_case passed 0
+          if [[ "$CREDENTIAL_RUN" != true ]]; then check_case failed 1; fi
+          verdict=clean
+
+      - name: Check instance voice transcription
+        id: voice-transcribe
+        if: ${{ inputs.credential_run && success() && steps.password-preflight.outcome == 'success' && runner.debug != '1' }}
+        timeout-minutes: 4
+        env:
+          REHEARSAL_VOICE_PASSWORD: ${{ secrets.APP_REVIEW_DEMO_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          # No raw HTTP diagnostics or process output goes to the job log.
+          /usr/bin/python3 -I "$PRIVATE_DIR/voice.py" > "$PRIVATE_DIR/voice.log" 2>/dev/null
+
+      - name: Sign in and rehearse the review path
+        id: signin
+        if: ${{ inputs.credential_run && success() && steps.password-preflight.outcome == 'success' && steps.voice-transcribe.outcome == 'success' && runner.debug != '1' }}
+        timeout-minutes: 12
+        env:
+          TEST_RUNNER_REHEARSAL_PASSWORD: ${{ secrets.APP_REVIEW_DEMO_PASSWORD }}
+          TEST_RUNNER_REHEARSAL_VOICE_CONSENT_PROBE: ${{ inputs.voice_consent_probe }}
+          TEST_RUNNER_REHEARSAL_VOICE_CONSENT_STATE: ${{ steps.voice-transcribe.outputs.consent_state }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          status=failed
+          scan=unknown
+          child=
+          interrupted=0
+          wait_for_exit() {
+            local pid="$1" deadline=$((SECONDS + $2))
+            while kill -0 "$pid" 2>/dev/null; do
+              (( SECONDS < deadline )) || return 1
+              sleep 0.1
+            done
+          }
+          stop_child() {
+            local pid="$1"
+            kill -TERM "$pid" 2>/dev/null || true
+            if ! wait_for_exit "$pid" 10; then
+              kill -KILL "$pid" 2>/dev/null || true
+              wait_for_exit "$pid" 2 || return 1
+            fi
+            wait "$pid" || true  # Reap without replacing the closed verdict with a tool exit code.
+          }
+          simctl_bounded() {
+            local pid
+            /usr/bin/xcrun simctl "$@" >/dev/null 2>&1 &
+            pid=$!
+            if ! wait_for_exit "$pid" 8; then
+              kill -KILL "$pid" 2>/dev/null || true
+              if wait_for_exit "$pid" 2; then wait "$pid" || true; fi
+              return 1
+            fi
+            wait "$pid"
+          }
+          evidence_remains() {
+            local path
+            for path in "$@"; do
+              if [[ -e "$path" || -L "$path" ]]; then return 0; fi
+            done
+            return 1
+          }
+          cleanup() {
+            # A second cancellation must not interrupt cleanup or turn the job green.
+            trap 'interrupted=1' INT TERM HUP
+            unset TEST_RUNNER_REHEARSAL_PASSWORD
+            if [[ -n "$child" ]] && ! stop_child "$child"; then
+              scan=unknown
+              status=failed
+            fi
+            # Stop writers before unlinking evidence. The final always() sweep
+            # still covers an uncatchable kill or runner interruption.
+            simctl_bounded terminate "$SIMULATOR_ID" bot.avibe.ios || true
+            simctl_bounded uninstall "$SIMULATOR_ID" bot.avibe.ios || true
+            simctl_bounded shutdown "$SIMULATOR_ID" || true
+            if simctl_bounded delete "$SIMULATOR_ID"; then
+              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || status=failed
+            else
+              status=failed
+            fi
+            local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/password-verdict")
+            if (( interrupted )) || [[ "$scan" != false ]]; then
+              evidence+=("$PRIVATE_DIR/safe-rehearsal.log")
+            fi
+            rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || scan=unknown
+            if evidence_remains "${evidence[@]}"; then
+              # Bytes written after the first sweep were not covered by the scan.
+              scan=unknown
+              rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || true
+              if evidence_remains "${evidence[@]}"; then status=failed; fi
+            fi
+            if (( interrupted )); then scan=unknown; status=failed; fi
+            if [[ "$scan" != false ]]; then
+              rm -f -- "$PRIVATE_DIR/safe-rehearsal.log" >/dev/null 2>&1 || scan=unknown
+            fi
+            printf '[rehearsal] password_in_results=%s\n' "$scan"
+            printf 'password_scan=%s\ntest_status=%s\n' "$scan" "$status" >> "$GITHUB_OUTPUT" || exit 1
+            [[ "$scan" == false && "$status" == passed ]] || exit 1
+          }
+          trap 'cleanup 2>/dev/null' EXIT
+          trap 'interrupted=1; scan=unknown; status=failed; exit 1' INT TERM HUP
+          # Only the prebuilt XCTest invocation and the private in-memory scanner receive the password.
+          /usr/bin/xcodebuild \
+            -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -parallel-testing-enabled NO -collect-test-diagnostics never \
+            -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testReviewerPath \
+            -resultBundlePath "$PRIVATE_DIR/Rehearsal.xcresult" \
+            test-without-building > "$PRIVATE_DIR/raw-rehearsal.log" 2>&1 &
+          child=$!
+          if wait "$child"; then status=passed; fi
+          child=
+          # Wait via a tracked child so Bash can trap signals while scanning. The
+          # scanner writes only a closed verdict and (on false) reconstructed records.
+          "$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" \
+            > "$PRIVATE_DIR/password-verdict" 2>/dev/null &
+          child=$!
+          scan_exit=0
+          wait "$child" || scan_exit=$?
+          child=
+          unset TEST_RUNNER_REHEARSAL_PASSWORD
+          value=
+          IFS= read -r value < "$PRIVATE_DIR/password-verdict" || true
+          case "$scan_exit:$value" in
+            0:false) scan=false ;;
+            1:true) scan=true ;;
+          esac
+
+      - name: Report the rehearsal (closed alphabet)
+        if: ${{ inputs.credential_run && always() && !cancelled() && steps.password-preflight.outcome != 'skipped' }}
+        timeout-minutes: 1
+        env:
+          PREFLIGHT: ${{ steps.password-preflight.outcome }}
+          VOICE_STATUS: ${{ steps.voice-transcribe.outcome }}
+          TEST_STATUS: ${{ steps.signin.outputs.test_status }}
+          PASSWORD_SCAN: ${{ steps.signin.outputs.password_scan }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I "$PRIVATE_DIR/report.py" report \
+            "$PRIVATE_DIR" "$PREFLIGHT" "$VOICE_STATUS" "$TEST_STATUS" "$PASSWORD_SCAN"
+
+      - name: Remove the signed-in App, simulator, and private evidence
+        if: ${{ always() }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          # Remove the private logs, result bundles, and DerivedData even if simctl fails.
+          if [ -n "${PRIVATE_DIR:-}" ]; then rm -rf -- "$PRIVATE_DIR"; fi
+          if [ -n "${SIMULATOR_ID:-}" ]; then
+            xcrun simctl terminate "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
+            xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
+            xcrun simctl shutdown "$SIMULATOR_ID" >/dev/null 2>&1 || true
+            xcrun simctl delete "$SIMULATOR_ID" >/dev/null 2>&1
+          fi
