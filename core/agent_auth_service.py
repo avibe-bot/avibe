@@ -2460,10 +2460,13 @@ class AgentAuthService:
             logger.warning("Failed to clear OpenCode provider option apiKey after OAuth for %s: %s", provider, err)
 
     def _load_backend_runtime_config(self, backend: str):
+        from config.credential_fields import FIELDS
         from config.v2_compat import to_app_config
         from config.v2_config import V2Config
+        from vibe.system_secrets import runtime_config
 
-        return getattr(to_app_config(V2Config.load()), backend, None)
+        fields = (item for item in FIELDS if item.group == f"agent.{backend}")
+        return getattr(to_app_config(runtime_config(V2Config.load(), fields=fields)), backend, None)
 
     def reconcile_native_auth_snapshot(self, snapshot: dict[str, dict[str, Any]]) -> None:
         """Mirror committed auth fields without invoking any runtime or native writer.
@@ -2724,7 +2727,7 @@ class AgentAuthService:
         """
         if is_builtin_backend(backend):
             return
-        runtime_config = self._load_backend_runtime_config(backend)
+        runtime_config = await _native_auth_thread(self._load_backend_runtime_config, backend)
         if runtime_config is None:
             await self._stop_disabled_backend(backend, unregister=True)
             return
@@ -2769,7 +2772,7 @@ class AgentAuthService:
             refresh_runtime_config = getattr(agent_service, "refresh_runtime_config", None)
             runtime_config = None
             if callable(refresh_runtime_config):
-                runtime_config = self._load_backend_runtime_config(backend)
+                runtime_config = await _native_auth_thread(self._load_backend_runtime_config, backend)
                 if runtime_config is None:
                     await self._stop_disabled_backend(backend, unregister=True)
                     return
@@ -2793,7 +2796,7 @@ class AgentAuthService:
             refresh_config = getattr(agent, "refresh_runtime_config", None)
             if callable(refresh_config):
                 if runtime_config is None:
-                    runtime_config = self._load_backend_runtime_config(backend)
+                    runtime_config = await _native_auth_thread(self._load_backend_runtime_config, backend)
                 if runtime_config is None:
                     return
                 await refresh_config(runtime_config)
@@ -3369,41 +3372,35 @@ class AgentAuthService:
         from core.vibe_agents import recommended_agent_model
 
         model = require_agent_model(model or recommended_agent_model(backend), backend)
-        binary = (
-            await _native_auth_thread(self._get_cli_binary, backend)
-            if backend == "antigravity"
-            else self._get_cli_binary(backend)
-        )
         probe_cwd = self._resolve_backend_probe_cwd(
             backend,
             prepare=backend != "codex",
         )
         if backend == "antigravity":
-            antigravity_cfg = self._resolve_backend_config("antigravity")
-            if antigravity_cfg is None:
-                def _load_saved_antigravity_config() -> tuple[Any | None, str | None]:
-                    try:
-                        from config.v2_config import V2Config, config_recovery_refusal
+            def _probe_input():
+                from config.v2_config import V2Config, config_recovery_refusal
+                from vibe.system_secrets import antigravity_probe_config
 
-                        loaded = V2Config.load(persist_migrations=False)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug(
-                            "Failed to load persisted antigravity config for Settings test",
-                            exc_info=True,
-                        )
-                        return None, str(exc) or "Antigravity configuration could not be read."
-                    refusal = config_recovery_refusal(loaded, "agents", "agents.antigravity")
-                    if refusal is not None:
-                        return None, refusal
-                    return loaded.agents.antigravity, None
+                # Keep the executable, credential and endpoint from one snapshot.
+                config = getattr(self.controller, "config", None)
+                cfg = getattr(config, "antigravity", None)
+                if cfg is None:
+                    if getattr(getattr(config, "agents", None), "antigravity", None) is None:
+                        config = V2Config.load(persist_migrations=False)
+                    if isinstance(config, V2Config):
+                        refusal = config_recovery_refusal(config, "agents", "agents.antigravity")
+                        if refusal:
+                            raise ValueError(refusal)
+                        cfg = antigravity_probe_config(config)
+                    else:
+                        cfg = config.agents.antigravity
+                cli = getattr(cfg, "cli_path", None) or getattr(cfg, "binary", None) or "agy"
+                return resolve_antigravity_cli_path(cli), cfg
 
-                antigravity_cfg, config_error = await _native_auth_thread(_load_saved_antigravity_config)
-                if config_error is not None or antigravity_cfg is None:
-                    return {
-                        "ok": False,
-                        "error": "config_unavailable",
-                        "detail": config_error or "Saved Antigravity configuration is unavailable.",
-                    }
+            try:
+                binary, antigravity_cfg = await _native_auth_thread(_probe_input)
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": "config_unavailable", "detail": str(exc)}
             return await run_antigravity_connection_probe(
                 binary=binary,
                 cwd=probe_cwd,
@@ -3415,6 +3412,7 @@ class AgentAuthService:
                 ),
                 pick_excerpt=_pick_probe_response_excerpt,
             )
+        binary = self._get_cli_binary(backend)
         auth_mode = None
         if backend == "claude":
             backend_cfg = self._resolve_backend_config("claude")

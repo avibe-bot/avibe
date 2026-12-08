@@ -263,6 +263,110 @@ def test_live_im_and_backend_write_only_verified_envelopes(custody):
         runtime.save(store.config_path)
 
 
+def test_enabled_discord_rejects_explicit_clear_of_stored_token(custody):
+    store, _ = custody
+    api.save_config({"platforms": {"enabled": ["discord"], "primary": "discord"}, "discord": {"bot_token": "discord-fixture"}})
+    original = V2Config.load(store.config_path).discord
+    path = store.path(DISCORD, original.bot_token_generation)
+    envelope = path.read_bytes()
+    api.save_config({"discord": {"bot_token": "", "has_bot_token": True}})
+    assert V2Config.load(store.config_path).discord.bot_token_generation == original.bot_token_generation
+    before = store.config_path.read_bytes()
+    with pytest.raises(ValueError, match=r"discord\.bot_token.*must be provided"):
+        api.save_config({"discord": {"bot_token": ""}})
+    assert store.config_path.read_bytes() == before and path.read_bytes() == envelope
+    api.save_config({"platforms": {"enabled": [], "primary": "avibe"}, "discord": {"bot_token": ""}})
+    assert not path.exists() and not V2Config.load(store.config_path).discord.bot_token_ref
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["renew", "cutover-service", "cutover-agent"])
+async def test_backend_refresh_opens_only_its_credential_off_loop(custody, monkeypatch, route):
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from core.agent_auth_service import AgentAuthService
+    from vibe.system_secrets import SystemSecretStore
+
+    store, calls = custody
+    store.put_and_commit({CLAUDE: "claude-refresh-fixture", DISCORD: "discord-refresh-fixture"})
+    agent = SimpleNamespace(renew_runtime=AsyncMock(), refresh_runtime_config=AsyncMock())
+    agents = SimpleNamespace(agents={"claude": agent})
+    if route == "cutover-service":
+        agents.refresh_runtime_config = AsyncMock(return_value=True)
+    service = AgentAuthService(SimpleNamespace(config=SimpleNamespace(), agent_service=agents))
+    loop_thread = threading.get_ident()
+    resolve = SystemSecretStore.resolve
+
+    def worker_resolve(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, "custody read on the controller loop"
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(SystemSecretStore, "resolve", worker_resolve)
+    if route == "renew":
+        await service.renew_backend_runtime("claude")
+        refreshed = agent.renew_runtime.await_args.args[0]
+    else:
+        await service._apply_backend_runtime_refresh("claude")
+        refreshed = (agents.refresh_runtime_config if route == "cutover-service" else agent.refresh_runtime_config).await_args.args[-1]
+    assert refreshed.api_key == "claude-refresh-fixture" and calls == [[CLAUDE]]
+
+
+@pytest.mark.asyncio
+async def test_antigravity_status_probes_sealed_key_without_changing_stored_presence(custody, tmp_path, monkeypatch):
+    import threading
+    from config.v2_config import update_config_fields
+    from core.agent_auth_service import AgentAuthService
+    from tests.helpers.antigravity_harness import FakeAgyAuthFixture
+    from vibe.system_secrets import SystemSecretStore
+
+    store, calls = custody
+    fake = FakeAgyAuthFixture(tmp_path)
+    value = "AIza-fixture-key-9999"
+    key = "sys.agent.antigravity.default.api_key"
+    fake.set_config({"expected_api_key": value})
+    fake.set_state(authenticated=False)
+
+    def select_gemini(cfg):
+        cfg.agents.antigravity.auth_mode = "gemini-api-key"
+        cfg.agents.antigravity.cli_path = str(fake.binary)
+
+    update_config_fields(select_gemini)
+    store.put_and_commit({key: value, DISCORD: "discord-status-fixture"})
+    before = store.config_path.read_bytes()
+    cfg = V2Config.load(store.config_path)
+    monkeypatch.setattr(api, "load_config", lambda: cfg)
+    resolve = SystemSecretStore.resolve
+    loop_thread = threading.get_ident()
+
+    def worker_resolve(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, "custody read on the Web event loop"
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(SystemSecretStore, "resolve", worker_resolve)
+    status = await api.get_antigravity_auth_async()
+    assert status["authenticated"] and status["credentials_present"] and status["has_api_key"]
+    assert fake.rpc_methods() == ["initialize", "authenticate", "session/list"]
+    assert calls == [[key]] and status["api_key_masked"] == cfg.agents.antigravity.api_key_masked
+    assert status["api_key_length"] == len(value)
+    assert value not in json.dumps(status) and not cfg.agents.antigravity.api_key
+
+    # The explicit Settings connection test uses the same snapshot-bound credential.
+    service = AgentAuthService(api._WebControllerStub())
+    checked = await service._test_web_auth_owned("antigravity", model="gemini-4-neon")
+    assert checked["authenticated"] and checked["inference_verified"]
+    assert calls == [[key], [key]] and not cfg.agents.antigravity.api_key
+
+    store.path(key, cfg.agents.antigravity.api_key_generation).unlink()
+    fake.clear_logs()
+    unavailable = await api.get_antigravity_auth_async()
+    assert unavailable["has_api_key"] and unavailable["credentials_present"]
+    assert not unavailable["authenticated"] and unavailable["active_auth_mode"] == "none"
+    assert unavailable["error"] == "credential_unavailable" and unavailable["auth_mode_uncertain"]
+    assert unavailable["api_key_masked"] == status["api_key_masked"]
+    assert not fake.rpc_methods() and store.config_path.read_bytes() == before
+
+
 def test_detached_reader_rotation_unpair_and_missing_current(custody):
     store, _ = custody
     store.put_and_commit({SLACK: "xoxb-before-fixture"})

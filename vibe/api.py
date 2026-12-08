@@ -1045,15 +1045,14 @@ def _runtime_credential_fields_for_platform(platform: str) -> tuple[str, ...]:
     return get_platform_descriptor(platform).credential_fields
 
 
-def _payload_edits_runtime_credential(section: dict, field: str, base_value: object) -> bool:
+def _payload_edits_runtime_credential(section: dict, field: str, base_owner: object) -> bool:
     if field not in section:
         return False
-    value = section.get(field)
-    if value == base_value:
-        return False
+    value = section[field]
     if not value and section.get(f"has_{field}") is True:
         return False
-    return True
+    # A sealed value has empty plaintext. Explicitly clearing it is still an edit.
+    return bool(getattr(base_owner, field + "_ref", None)) or value != getattr(base_owner, field, None)
 
 
 def _platforms_requiring_runtime_credential_validation(
@@ -1075,11 +1074,7 @@ def _platforms_requiring_runtime_credential_validation(
         section = payload.get(descriptor.config_key)
         base_platform_config = descriptor.get_config(base_config) if base_config is not None else None
         if isinstance(section, dict) and any(
-            _payload_edits_runtime_credential(
-                section,
-                field,
-                getattr(base_platform_config, field, None),
-            )
+            _payload_edits_runtime_credential(section, field, base_platform_config)
             for field in required_fields
         ):
             platforms.add(platform)
@@ -15014,7 +15009,9 @@ async def get_antigravity_auth_async() -> dict:
         resolve_antigravity_cli_path,
     )
 
+    from config.credential_fields import has_credential
     from modules.agents.antigravity.auth import _passive_status
+    from vibe.system_secrets import antigravity_probe_config
 
     try:
         config = await asyncio.to_thread(load_config)
@@ -15024,7 +15021,10 @@ async def get_antigravity_auth_async() -> dict:
 
     raw_mode = getattr(cfg, "auth_mode", None)
     auth_mode = raw_mode if raw_mode in ANTIGRAVITY_AUTH_MODES else "oauth-personal"
-    api_key = (getattr(cfg, "api_key", None) or "").strip() if cfg is not None else ""
+    key_ref = getattr(cfg, "api_key_ref", None)
+    has_key = has_credential(cfg, "api_key", "agent.antigravity")
+    api_key = "" if key_ref else (getattr(cfg, "api_key", None) or "").strip()
+    masked_key = getattr(cfg, "api_key_masked", None) if key_ref and has_key else _mask_api_key(api_key)
     base_url = (getattr(cfg, "base_url", None) or "").strip() if cfg is not None else ""
     gcp_project = (getattr(cfg, "gcp_project", None) or "").strip() if cfg is not None else ""
     gcp_location = (getattr(cfg, "gcp_location", None) or "").strip() if cfg is not None else ""
@@ -15036,6 +15036,8 @@ async def get_antigravity_auth_async() -> dict:
     key = (
         configured_cli or default_cli,
         auth_mode,
+        key_ref,
+        getattr(cfg, "api_key_generation", None),
         hashlib.sha256(api_key.encode("utf-8")).hexdigest() if api_key else "",
         base_url,
         gcp_project,
@@ -15047,11 +15049,17 @@ async def get_antigravity_auth_async() -> dict:
 
     async def _probe() -> dict:
         cli_health = await detect_cli_async(configured_cli or default_cli, "antigravity")
+        probe_cfg = cfg
         if cli_health["status"] == "ok":
             binary = cli_health["path"] or await asyncio.to_thread(
                 resolve_antigravity_cli_path, configured_cli or default_cli
             )
-            probe = await probe_antigravity_passive_status(binary, config=cfg, auth_mode=auth_mode)
+            if key_ref and auth_mode == "gemini-api-key":
+                probe_cfg = await asyncio.to_thread(antigravity_probe_config, config)
+            if key_ref and auth_mode == "gemini-api-key" and not probe_cfg.api_key:
+                probe = _passive_status(uncertain=True, error="credential_unavailable")
+            else:
+                probe = await probe_antigravity_passive_status(binary, config=probe_cfg, auth_mode=auth_mode)
         else:
             probe = _passive_status(
                 ok=False,
@@ -15061,7 +15069,7 @@ async def get_antigravity_auth_async() -> dict:
 
         authenticated = bool(probe.get("authenticated"))
         if auth_mode == "gemini-api-key":
-            credentials_present = bool(api_key)
+            credentials_present = has_key
         elif auth_mode == "agent-platform":
             credentials_present = bool(adc["present"]) or authenticated
         else:
@@ -15078,9 +15086,9 @@ async def get_antigravity_auth_async() -> dict:
             "inference_verified": False,
             "cli_installed": bool(cli_health["found"]),
             "cli_version": cli_health.get("version"),
-            "has_api_key": bool(api_key),
-            "api_key_length": len(api_key),
-            "api_key_masked": _mask_api_key(api_key),
+            "has_api_key": has_key,
+            "api_key_length": len(api_key if probe_cfg is cfg else probe_cfg.api_key or ""),
+            "api_key_masked": masked_key,
             "base_url": base_url or None,
             "gcp_project": gcp_project or None,
             "gcp_location": gcp_location or None,

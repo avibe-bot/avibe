@@ -19,7 +19,7 @@ from typing import Any, Iterator, Mapping
 from config import paths
 from config.atomic_io import read_snapshot, write_atomic
 from config.credential_fields import BY_KEY, FIELDS, CredentialField, mask_secret_value, valid_generation
-from config.v2_config import V2Config, config_file_lock, config_recovery_refusal
+from config.v2_config import AntigravityConfig, V2Config, config_file_lock, config_recovery_refusal
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
@@ -369,6 +369,15 @@ def runtime_config(config: V2Config, *, fields=ACTIVE_FIELDS) -> V2Config:
         setattr(owner, item.field + "_ref", None)
         setattr(owner, item.field + "_generation", None)
     return runtime
+
+
+def antigravity_probe_config(config: V2Config) -> AntigravityConfig:
+    """Materialize only the Gemini key, bound to this probe's endpoint and mode."""
+    cfg = config.agents.antigravity
+    if cfg.auth_mode != "gemini-api-key" or not cfg.api_key_ref:
+        return cfg
+    item = BY_KEY["sys.agent.antigravity.default.api_key"]
+    return runtime_config(config, fields=(item,)).agents.antigravity
 
 
 def consumer_value(config: V2Config, key: str) -> str:
