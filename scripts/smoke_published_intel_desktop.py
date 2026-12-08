@@ -36,7 +36,7 @@ PORT = 5123  # Desktop's fresh-default loopback setup port; never use an existin
 STAGES = (
     "admission", "stage2_idle", "signed_controls", "signed_checksums", "dmg_checksum",
     "gui_session", "dmg_signature", "dmg_notarization", "install", "app_signature",
-    "app_notarization", "quarantine", "launch_services", "first_open", "launch", "health", "version", "quit",
+    "app_notarization", "quarantine", "launch", "first_open", "health", "version", "quit",
 )
 
 
@@ -275,11 +275,18 @@ def app_pid() -> int:
     return int(command("/usr/bin/osascript", "-l", "JavaScript", "-e", APP_PID, timeout=8))
 
 
-def wait_for_launch(evidence: Evidence) -> int:
+def open_quarantined(app: Path, options: list[str], evidence: Evidence) -> int:
+    # `open` can wait for the very first-open prompt. Observe (and acknowledge
+    # only the standard confirmation) while that LaunchServices request runs.
+    proc = subprocess.Popen(["/usr/bin/open", "-n", *options, app],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def probe() -> int:
+        status = proc.poll()
+        require(status in (None, 0))
         pid = app_pid()
-        if pid or evidence.data["verdicts"]["first_open"] == "confirmed":
-            return pid
+        if (pid and status == 0) or evidence.data["verdicts"]["first_open"] == "confirmed":
+            return pid if status == 0 else 0
         try:
             result = command("/usr/bin/osascript", "-e", FIRST_OPEN, timeout=4).decode().strip()
         except (subprocess.SubprocessError, UnicodeError):
@@ -288,10 +295,15 @@ def wait_for_launch(evidence: Evidence) -> int:
             evidence.data["verdicts"]["first_open"] = result
         return 0
 
-    pid = wait_for(probe, 45)
-    if evidence.data["verdicts"]["first_open"] == "not_run":
-        evidence.data["verdicts"]["first_open"] = "not_needed"
-    return pid
+    try:
+        pid = wait_for(probe, 60)
+        if evidence.data["verdicts"]["first_open"] == "not_run":
+            evidence.data["verdicts"]["first_open"] = "not_needed"
+        return pid
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> None:
@@ -326,7 +338,7 @@ def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> Non
         require(command("/usr/bin/xattr", "-p", "com.apple.quarantine", app).strip() == attribute.encode())
     pid = 0
     try:
-        with evidence.stage("launch_services"):
+        with evidence.stage("launch"):
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             manifest = json.loads((app / "Contents/Resources/runtime/runtime-manifest.json").read_bytes())
             runtime_id = manifest["archive_sha256"]
@@ -339,9 +351,7 @@ def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> Non
             for name, path in env.items():
                 path.mkdir()
                 options.extend(("--env", f"{name}={path}"))
-            command("/usr/bin/open", "-n", *options, app)
-        with evidence.stage("launch"):
-            pid = wait_for_launch(evidence)
+            pid = open_quarantined(app, options, evidence)
         with evidence.stage("health"):
             wait_for(lambda: ready_runtime(runtime_id), 180)
             require(app_pid() == pid and (root / "state/runtime/service.lock").is_file())
