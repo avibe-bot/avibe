@@ -75,6 +75,7 @@ import pytest
 
 from tests import network_guard, process_reaper
 from tests.fake_pid_helpers import PID_LIMIT
+from tests.fixtures.post_cut_graph import successor  # noqa: F401 -- pytest fixture
 from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
 
 pytest_plugins = ('tests.fixtures.guarded_device_home', 'tests.fixtures.device_moved_home')
@@ -568,7 +569,16 @@ def _sqlite_state_template_factory(tmp_path_factory):
 
 
 @pytest.fixture
-def precut_registry(tmp_path, _sqlite_state_template_factory):
+def registry_shape(request):
+    """Install the selected successor before building a seed or trimming a fault graph."""
+    shape = getattr(request, 'param', 'installed')
+    if shape != 'installed':
+        request.getfixturevalue('successor')(shape)
+    return shape
+
+
+@pytest.fixture
+def precut_registry(tmp_path, _sqlite_state_template_factory, registry_shape):
     """Require the real epoch-3 parent. An optional second path is local to the test."""
     from config import paths
 
@@ -586,7 +596,7 @@ def precut_registry(tmp_path, _sqlite_state_template_factory):
 
 
 @pytest.fixture
-def historical_parent_graph(monkeypatch, tmp_path):
+def historical_parent_graph(monkeypatch, tmp_path, registry_shape):
     """A graph/model pair for source controls of migrations through the parent."""
     from storage import importer
     from storage.db import dispose_cached_sqlite_engines

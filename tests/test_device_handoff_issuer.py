@@ -57,8 +57,13 @@ def _install_worker_hook(monkeypatch, snippet: str) -> None:
     monkeypatch.setattr(handoff.subprocess, 'Popen', hooked)
 
 
-@pytest.mark.parametrize('fresh', [True, False], ids=['absent-registry', 'existing-registry'])
-def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh, tagged_device_seed):
+@pytest.mark.parametrize(('fresh', 'registry_shape'), [
+    pytest.param(True, 'installed', id='absent-registry'),
+    pytest.param(True, 'table', id='absent-registry-table'),
+    pytest.param(True, 'column', id='absent-registry-column'),
+    pytest.param(False, 'installed', id='existing-registry'),
+], indirect=['registry_shape'])
+def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh, registry_shape, request):
     from config.v2_config import V2Config
     from core import device_channel_release
     import main as service
@@ -70,7 +75,7 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
         graph = nullcontext(installed_head())
     else:
         _seed_released_main(tmp_path)
-        copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
+        copy_released_empty_file(request.getfixturevalue('tagged_device_seed'), mobile_store_path(), tmp_path)
         graph = cut_graph(tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     with graph as revision:

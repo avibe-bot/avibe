@@ -189,6 +189,7 @@ def test_first_schedule_claim_requires_originating_session_read_access(isolated_
     assert allowed["request"]["operationId"] == "wake-up"
 
 
+@pytest.mark.parametrize('registry_shape', ['installed', 'table', 'column'], indirect=True)
 def test_create_is_canonical_session_bound_idempotent_and_conflict_safe(isolated_state):
     created = _create()
     retried = _create()
