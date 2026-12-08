@@ -15,7 +15,7 @@ Non-negotiable fail-closed invariants:
   `mode="full"`.
 - A deleted `tests/**/test_*.py` file is eligible only if it has zero reverse
   importers/references in the repository and zero scenario-catalog citations.
-- Zero selected files, > 80 selected files, > 240s estimated weight, or any
+- Zero selected files, > 80 selected files, > 360s estimated weight, or any
   AST parse error ALWAYS fails closed to `mode="full"`.
 
 Stdlib-only: executed inside the `changes` job before third-party dependencies
@@ -27,6 +27,7 @@ import ast
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import statistics
 
@@ -40,7 +41,10 @@ from scripts.ci_unit_test_shards import (
 )
 
 MAX_SELECTED_FILES = 80
-MAX_SELECTED_WEIGHT_SECONDS = 240.0
+# 360s cumulative file weight across 4 parallel prefork lanes is ~90s wall time
+# on 1 runner (well under 2 minutes, with headroom for refreshed post-Wave-1+2
+# weights such as the 34-file iOS contract suite at ~261s cumulative).
+MAX_SELECTED_WEIGHT_SECONDS = 360.0
 DEFAULT_UNMEASURED_SCALE = 0.02
 
 PYTHON_GRAPH_ROOTS = (
@@ -174,6 +178,7 @@ _IOS_ARTIFACT_TOKENS = ("xcstrings", "pbxproj", "InfoPlist")
 _REPO_PY_PATH_RE = re.compile(
     r"(?:core|modules|vibe|storage|config|tests|ios|scripts)/[A-Za-z0-9_./-]+\.py"
 )
+_PY_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]+\.py")
 _REPO_DOTTED_MOD_RE = re.compile(
     r"\b(?:core|modules|vibe|storage|config|tests|ios|scripts)(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b"
 )
@@ -310,10 +315,14 @@ def build_reverse_dependency_graph(
     py_files = _collect_repo_python_files(repo_root)
     all_targets = set(py_files) | set(extra_target_files)
     module_to_file: dict[str, str] = {}
+    basename_to_non_test_files: dict[str, list[str]] = {}
     for rel in sorted(all_targets):
         mod = _module_name_for_path(rel)
         if mod:
             module_to_file[mod] = rel
+        name = PurePosixPath(rel).name
+        if not rel.startswith("tests/") and name not in ("__init__.py", "__main__.py"):
+            basename_to_non_test_files.setdefault(name, []).append(rel)
 
     def _resolve_mod(mod: str) -> list[str]:
         resolved: list[str] = []
@@ -358,6 +367,18 @@ def build_reverse_dependency_graph(
                         for candidate in _REPO_PY_PATH_RE.findall(text):
                             if candidate in all_targets:
                                 deps.add(candidate)
+                    # Also resolve sibling/relative script filenames (e.g.
+                    # Path(__file__).with_name("job_wrapper.py")) and bare
+                    # non-test helper script names executed via subprocess.
+                    rel_dir = PurePosixPath(rel).parent.as_posix()
+                    for token in _PY_TOKEN_RE.findall(text):
+                        if rel_dir and rel_dir != ".":
+                            sibling = posixpath.normpath(f"{rel_dir}/{token}")
+                            if sibling in all_targets:
+                                deps.add(sibling)
+                        base = PurePosixPath(token).name
+                        if base in basename_to_non_test_files:
+                            deps.update(basename_to_non_test_files[base])
                 if "." in text:
                     for dotted in _REPO_DOTTED_MOD_RE.findall(text):
                         deps.update(_resolve_mod(dotted))

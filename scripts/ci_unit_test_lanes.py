@@ -369,6 +369,9 @@ def _run_child_test_file(
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     random.seed()
+    # Prevent an outer TIA selection from leaking into tests that spawn nested
+    # unit-test shard/lane runners against miniature fixture repositories.
+    os.environ.pop("CI_UNIT_TEST_SELECTED_FILES", None)
 
     if child_tmp is not None:
         child_tmp_str = str(child_tmp)
@@ -463,6 +466,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     post_exit_drain = _post_exit_drain_seconds()
     if not _preimport_safe_modules():
         return _run_subprocess_lanes(shard_index, shard_total, effective_lanes)
+    os.environ.pop("CI_UNIT_TEST_SELECTED_FILES", None)
 
     out_buf = sys.stdout.buffer
     err_buf = sys.stderr.buffer

@@ -16,6 +16,7 @@ from scripts.ci_docs_only import full, scope_of
 from scripts.ci_fast_pr import LINUX, verify
 from scripts.ci_python_tia import (
     MAX_SELECTED_FILES,
+    MAX_SELECTED_WEIGHT_SECONDS,
     PRODUCT_TREE_GUARD_TESTS,
     SCENARIO_CITATION_TEST,
     SQLITE_SESSIONS_STORE_TEST,
@@ -350,12 +351,12 @@ def test_zero_selection_syntax_error_count_cap_and_weight_cap_fail_closed(tmp_pa
     assert plan.mode == "full"
     assert "AST dependency graph failed" in plan.reason
 
-    # Weight cap (> 240s) fails closed.
+    # Weight cap (> MAX_SELECTED_WEIGHT_SECONDS) fails closed.
     heavy = _make_mini_repo(tmp_path / "heavy")
     _write(
         heavy,
         "scripts/ci_unit_shard_weights.json",
-        json.dumps({"durations_seconds": {"tests/test_unrelated.py": 250.0}}),
+        json.dumps({"durations_seconds": {"tests/test_unrelated.py": MAX_SELECTED_WEIGHT_SECONDS + 10.0}}),
     )
     plan = select_unit_tests(
         mode="PR",
@@ -411,10 +412,10 @@ def test_real_repo_ios_contract_selection_and_drift_guard() -> None:
         scope=_scope("ios/Avibe/NavigationPolicy.swift"),
         repo_root=ROOT,
     )
-    assert plan.mode == "selected"
+    assert plan.mode == "selected", plan.reason
     assert set(plan.selected_files) == selected
     assert len(plan.selected_files) <= MAX_SELECTED_FILES
-    assert plan.estimated_weight_seconds <= 240.0
+    assert plan.estimated_weight_seconds <= MAX_SELECTED_WEIGHT_SECONDS
 
 
 def test_real_repo_tree_scanning_guard_tests_have_no_drift() -> None:
@@ -656,3 +657,99 @@ def test_reverse_dependency_graph_ignores_scripts_routing_table_string_literals(
     assert "scripts/ci_table.py" not in rev.get("core/leaf_helper.py", set())
     # Real import edges into scripts/ are still tracked.
     assert "tests/test_uses_table.py" in rev.get("scripts/ci_table.py", set())
+
+
+def test_sibling_script_and_bare_filename_references_are_tracked(tmp_path: Path) -> None:
+    """Helpers executed by sibling filename (e.g. job_wrapper.py) connect to their consumers."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "core/tools/__init__.py", "")
+    _write(repo, "core/tools/child_script.py", "print('ok')\n")
+    _write(
+        repo,
+        "core/tools/parent_runner.py",
+        "from pathlib import Path\nSCRIPT = Path(__file__).with_name('child_script.py')\n",
+    )
+    _write(
+        repo,
+        "tests/test_parent_runner.py",
+        "from core.tools.parent_runner import SCRIPT\ndef test_script():\n    assert SCRIPT.name == 'child_script.py'\n",
+    )
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/tools/child_script.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected"
+    assert "tests/test_parent_runner.py" in plan.selected_files
+
+    # Real-repo regression for core/agent_core/tools/job_wrapper.py -> jobs.py -> test_bash.py.
+    real_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/agent_core/tools/job_wrapper.py"),
+        repo_root=ROOT,
+    )
+    assert real_plan.mode == "full" or "tests/agent_core/tools/test_bash.py" in real_plan.selected_files
+
+
+@pytest.mark.parametrize(
+    "mode_env",
+    [{"CI_UNIT_TEST_PREFORK": "1"}, {"CI_UNIT_TEST_NO_PREFORK": "1"}],
+)
+def test_selected_files_env_does_not_leak_into_nested_unit_runners(
+    tmp_path: Path, mode_env: dict[str, str]
+) -> None:
+    """Outer CI_UNIT_TEST_SELECTED_FILES is cleared before pytest so nested runners succeed."""
+    outer = tmp_path / "outer"
+    (outer / "tests").mkdir(parents=True)
+    (outer / "scripts").mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", outer / "scripts/ci_unit_test_shards.py")
+    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", outer / "scripts/ci_pytest_metrics.py")
+    (outer / "tests" / "test_unrelated_outer.py").write_text("def test_fail():\n    assert False\n", encoding="utf-8")
+    (outer / "tests" / "test_nested_runner.py").write_text(
+        "import os, pathlib, shutil, subprocess, sys\n"
+        f"ROOT_LANES = {str(ROOT / 'scripts/ci_unit_test_lanes.py')!r}\n"
+        f"ROOT_SHARDS = {str(ROOT / 'scripts/ci_unit_test_shards.py')!r}\n"
+        f"ROOT_METRICS = {str(ROOT / 'scripts/ci_pytest_metrics.py')!r}\n"
+        "def test_launches_nested_mini_repo(tmp_path):\n"
+        "    assert 'CI_UNIT_TEST_SELECTED_FILES' not in os.environ\n"
+        "    (tmp_path / 'tests').mkdir()\n"
+        "    (tmp_path / 'scripts').mkdir()\n"
+        "    shutil.copyfile(ROOT_SHARDS, tmp_path / 'scripts/ci_unit_test_shards.py')\n"
+        "    shutil.copyfile(ROOT_METRICS, tmp_path / 'scripts/ci_pytest_metrics.py')\n"
+        "    (tmp_path / 'tests/test_inner.py').write_text('def test_inner():\\n    assert True\\n', encoding='utf-8')\n"
+        "    res = subprocess.run(\n"
+        "        [sys.executable, ROOT_LANES, '0', '1', '1'],\n"
+        "        cwd=tmp_path,\n"
+        "        env={**os.environ, 'PYTHON': sys.executable, 'CI_UNIT_TEST_PREFORK': '1', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1', 'PYTEST_ADDOPTS': ''},\n"
+        "        capture_output=True,\n"
+        "        text=True,\n"
+        "        timeout=30,\n"
+        "    )\n"
+        "    assert res.returncode == 0, res.stdout + res.stderr\n"
+        "    assert 'test_inner PASSED' in res.stdout\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHON": sys.executable,
+        "CI_UNIT_TEST_SELECTED_FILES": json.dumps(["tests/test_nested_runner.py"]),
+        "CI_TEST_FILE_TIMEOUT_SECONDS": "25",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+        **mode_env,
+    }
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "4"],
+        cwd=outer,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "test_launches_nested_mini_repo PASSED" in res.stdout
+    assert "test_unrelated_outer.py" not in res.stdout
