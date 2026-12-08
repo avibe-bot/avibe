@@ -28,6 +28,42 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private enum Result: String { case passed, failed, skipped }
     private typealias Outcome = (Result, Detail)
 
+    private enum OpenLanding: String {
+        case workbench
+        case signInPage = "sign_in_page"
+        case welcomeOrList = "welcome_or_list"
+        case other
+    }
+
+    private enum AccountSignedIn: String {
+        case `true`
+        case `false`
+        case unknown
+    }
+
+    private enum OpenIssuePhase: String {
+        case none
+        case rowLookup = "row_lookup"
+        case tap
+        case landingProbe = "landing_probe"
+    }
+
+    private struct OpenInstanceObservation {
+        let issuePhase: OpenIssuePhase
+        let landing: OpenLanding?
+        let accountSignedIn: AccountSignedIn?
+
+        var suffix: String {
+            var parts = " issue_phase=\(issuePhase.rawValue)"
+            guard let landing else { return parts }
+            parts += " landing=\(landing.rawValue)"
+            if landing != .workbench, let accountSignedIn {
+                parts += " account_signed_in=\(accountSignedIn.rawValue)"
+            }
+            return parts
+        }
+    }
+
     private static let demoEmail = "demo@avibe.bot"
     private static let host = "demo-app.avibe.bot"
     private static let done = "Done"
@@ -37,9 +73,21 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let keyboardFocusPredicate = NSPredicate(format: "hasKeyboardFocus == true")
     private var failed = false
     private var issueCount = 0
+    private var diagnosticObservationActive = false
+    private var activeOpenIssuePhase: OpenIssuePhase?
+    private var firstOpenIssuePhase: OpenIssuePhase?
+
+    private final class IssueFlag: @unchecked Sendable {
+        var raised = false
+    }
 
     override func record(_ issue: XCTIssue) {
-        issueCount += 1
+        if !diagnosticObservationActive {
+            issueCount += 1
+            if firstOpenIssuePhase == nil, let phase = activeOpenIssuePhase {
+                firstOpenIssuePhase = phase
+            }
+        }
         super.record(issue)
     }
 
@@ -98,13 +146,62 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             awaitCondition(30) { text("Where shall we begin?", in: web).exists && instanceRow(in: web) != nil }
                 ? (.passed, .ok) : (.failed, .notFound)
         }
-        step(.openInstance) {
-            guard awaitCondition(30, {
+        var openObservation: OpenInstanceObservation?
+        step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
+            let beforeTapIssues = issueCount
+            firstOpenIssuePhase = nil
+            activeOpenIssuePhase = .rowLookup
+            defer { activeOpenIssuePhase = nil }
+
+            var tapInitiated = false
+            _ = awaitCondition(30) {
                 guard let row = instanceRow(in: web, onlineOnly: true), hittable(row) else { return false }
+                guard issueCount == beforeTapIssues else { return false }
+                activeOpenIssuePhase = .tap
+                tapInitiated = true
                 row.tap()
                 return true
-            }) else { return (.failed, .notHittable) }
-            return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
+            }
+            guard tapInitiated else {
+                let hadIssue = issueCount != beforeTapIssues
+                let phase: OpenIssuePhase = hadIssue ? (firstOpenIssuePhase ?? .rowLookup) : .none
+                openObservation = OpenInstanceObservation(issuePhase: phase, landing: nil, accountSignedIn: nil)
+                return hadIssue ? (.failed, .testIssue) : (.failed, .notHittable)
+            }
+
+            var enteredLandingProbe = false
+            let reachedWorkbench: Bool
+            if issueCount == beforeTapIssues {
+                activeOpenIssuePhase = .landingProbe
+                enteredLandingProbe = true
+                reachedWorkbench = waitForWorkbench(app)
+            } else {
+                reachedWorkbench = false
+            }
+            activeOpenIssuePhase = nil
+
+            if reachedWorkbench && issueCount == beforeTapIssues {
+                openObservation = OpenInstanceObservation(issuePhase: .none, landing: .workbench, accountSignedIn: nil)
+                return (.passed, .ok)
+            }
+
+            let hadIssue = issueCount != beforeTapIssues
+            // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
+            // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
+            // cannot overwrite `wrong_landing` with `test_issue` or alter the recorded `issue_phase`.
+            let landing = runDiagnosticObservation(fallback: OpenLanding.other) { _ in
+                classifyFailedOpenLanding(in: app, web: web, allowWorkbench: hadIssue)
+            }
+            let signedIn: AccountSignedIn? = landing == .workbench
+                ? nil
+                : runDiagnosticObservation(fallback: AccountSignedIn.unknown) { flag in
+                    observeAccountSignedIn(in: app, web: web, issueFlag: flag)
+                }
+            let phase: OpenIssuePhase = hadIssue
+                ? (firstOpenIssuePhase ?? (enteredLandingProbe ? .landingProbe : .tap))
+                : .none
+            openObservation = OpenInstanceObservation(issuePhase: phase, landing: landing, accountSignedIn: signedIn)
+            return hadIssue ? (.failed, .testIssue) : (.failed, .wrongLanding)
         }
         step(.openConversation) {
             openNewConversation(in: web)
@@ -186,14 +283,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
     }
 
-    private func step(_ step: Step, _ run: () -> Outcome) {
+    private func step(_ step: Step, suffix: () -> String = { "" }, _ run: () -> Outcome) {
         let start = ProcessInfo.processInfo.systemUptime
         let before = issueCount
         var outcome: Outcome = failed ? (.skipped, .afterFailure) : run()
         if issueCount != before { outcome = (.failed, .testIssue) }
         failed = failed || outcome.0 == .failed
         let ms = min(999_999, Int((ProcessInfo.processInfo.systemUptime - start) * 1_000))
-        print("[rehearsal] step=\(step.rawValue) result=\(outcome.0.rawValue) ms=\(ms) detail=\(outcome.1.rawValue)")
+        print("[rehearsal] step=\(step.rawValue) result=\(outcome.0.rawValue) ms=\(ms) detail=\(outcome.1.rawValue)\(suffix())")
     }
 
     private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
@@ -334,6 +431,204 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private func shows(_ id: String, in app: XCUIApplication) -> Bool {
         app.descendants(matching: .any)[id].firstMatch.exists
+    }
+
+    private func isWebLoginPage(in web: XCUIElement) -> Bool {
+        // avibe.bot web login markers (also used by FirstOpenRoundUITests); never on bundled pages.
+        web.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Back to avibe.bot")
+        ).firstMatch.exists
+            || web.buttons["Sign up with email + password"].firstMatch.exists
+    }
+
+    private func isBundledWelcomeScreen(in web: XCUIElement) -> Bool {
+        // Bundled `WelcomeHero` / `SignInWelcome` (rendered only when signed out).
+        let welcomeText = NSPredicate(
+            format: "label CONTAINS %@ OR label BEGINSWITH %@",
+            "I’m Vibey", "Your AI partner"
+        )
+        return web.staticTexts.matching(welcomeText).firstMatch.exists
+            && web.buttons["Continue with email"].firstMatch.exists
+    }
+
+    private func classifyFailedOpenLanding(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        allowWorkbench: Bool = false
+    ) -> OpenLanding {
+        guard web.exists else { return .other }
+        if allowWorkbench, workbenchComposer(in: web) != nil { return .workbench }
+        // Do not infer `sign_in_page` from `runtime-open-awaiting-user` alone: `AppModel` enters
+        // `.awaitingUser` for any `.authentication` finish (including OIDC consent). Use actual
+        // login markers and `classifyRehearsalScreen`.
+        if isWebLoginPage(in: web) { return .signInPage }
+        if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
+        return classifyRehearsalScreen(in: app) == .signIn ? .signInPage : .other
+    }
+
+    private func hasAuthorizedInstanceList(in web: XCUIElement) -> Bool {
+        guard !isBundledWelcomeScreen(in: web),
+              !text("Bring your work along.", in: web).exists,
+              !text("Couldn’t load instances", in: web).exists else { return false }
+        if instanceRow(in: web) != nil { return true }
+        let currentButton = web.buttons.matching(NSPredicate(
+            format: "label ENDSWITH %@ OR (label BEGINSWITH %@ AND label ENDSWITH %@)",
+            ", current instance. Return to it", "Open ", " again"
+        )).firstMatch
+        return text("You’re in", in: web).exists && currentButton.exists
+    }
+
+    private func hasSignedInAccountSurface(in web: XCUIElement) -> Bool {
+        // Presence checks only: never read account email or tap Sign out / Delete account.
+        text("Signed in as", in: web).exists
+            && web.buttons["Sign out on this device"].firstMatch.exists
+            && web.buttons["Account and data"].firstMatch.exists
+    }
+
+    /// Runs a failure-only read-only AX observation in a narrow non-strict `XCTExpectFailure`
+    /// scope so diagnostic query issues never overwrite an already established `wrong_landing`.
+    private func runDiagnosticObservation<T>(fallback: T, _ body: (IssueFlag) -> T) -> T {
+        let flag = IssueFlag()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { _ in
+            flag.raised = true
+            return true
+        }
+        let continuing = continueAfterFailure
+        let previousDiagnostic = diagnosticObservationActive
+        continueAfterFailure = true
+        diagnosticObservationActive = true
+        defer {
+            diagnosticObservationActive = previousDiagnostic
+            continueAfterFailure = continuing
+        }
+        let result = XCTExpectFailure(
+            "open_instance post-failure landing/account observation is diagnostic only",
+            options: options
+        ) {
+            body(flag)
+        }
+        return flag.raised ? fallback : result
+    }
+
+    /// Scoped lookup for the native `RuntimeOpenAwaitingUserBanner` Cancel button.
+    /// SwiftUI `.accessibilityIdentifier("runtime-open-awaiting-user")` on the banner `HStack`
+    /// propagates to leaf controls (giving the Cancel button that identifier directly), or may
+    /// expose a container with a nested Cancel button. Check exact identifier+label first, then
+    /// exact scoped descendant; fail closed on ambiguity and never fall back to global Cancel.
+    private func awaitingUserCancelButton(in app: XCUIApplication) -> XCUIElement? {
+        let direct = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@",
+            "runtime-open-awaiting-user", "Cancel"
+        ))
+        let directCount = direct.count
+        if directCount > 1 { return nil }
+        if directCount == 1 {
+            let button = direct.firstMatch
+            return hittable(button) ? button : nil
+        }
+
+        let banners = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier == %@", "runtime-open-awaiting-user")
+        )
+        guard banners.count == 1 else { return nil }
+        let nested = banners.firstMatch.buttons.matching(NSPredicate(format: "label == %@", "Cancel"))
+        guard nested.count == 1 else { return nil }
+        let button = nested.firstMatch
+        return hittable(button) ? button : nil
+    }
+
+    /// Bounded read-only Account observation after a non-workbench `open_instance` landing:
+    /// inspects an already-visible bundled surface or uses native `runtime-open-awaiting-user`
+    /// Cancel -> `.onboarding(.instances)` -> bundled Brand `Account`. Anything else is `unknown`.
+    private func observeAccountSignedIn(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        issueFlag: IssueFlag
+    ) -> AccountSignedIn {
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        func remaining(_ cap: TimeInterval) -> TimeInterval {
+            max(0, min(cap, deadline - ProcessInfo.processInfo.systemUptime))
+        }
+        func settled(_ value: AccountSignedIn) -> AccountSignedIn {
+            issueFlag.raised ? .unknown : value
+        }
+
+        if web.exists, !shows("runtime-open-awaiting-user", in: app), !isWebLoginPage(in: web) {
+            if isBundledWelcomeScreen(in: web) { return settled(.false) }
+            if isOnInstancesOrEmptyScreen(in: web) {
+                return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, issueFlag: issueFlag))
+            }
+        }
+
+        guard let cancel = awaitingUserCancelButton(in: app), !issueFlag.raised else { return .unknown }
+        cancel.tap()
+        guard !issueFlag.raised else { return .unknown }
+        var sawWelcome = false
+        var sawInstances = false
+        _ = awaitCondition(remaining(6), abort: { issueFlag.raised }) {
+            guard web.exists, !shows("runtime-open-awaiting-user", in: app) else { return false }
+            if isBundledWelcomeScreen(in: web) {
+                sawWelcome = true
+                return true
+            }
+            if isOnInstancesOrEmptyScreen(in: web) {
+                sawInstances = true
+                return true
+            }
+            return text("Couldn’t load instances", in: web).exists
+        }
+        if sawWelcome { return settled(.false) }
+        guard sawInstances, !issueFlag.raised else { return .unknown }
+        return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, issueFlag: issueFlag))
+    }
+
+    private func observeBundledInstancesAndAccount(
+        in web: XCUIElement,
+        deadline: TimeInterval,
+        issueFlag: IssueFlag
+    ) -> AccountSignedIn {
+        var sawWelcome = false
+        var sawAuthorizedList = false
+        let listBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
+        _ = awaitCondition(listBudget, abort: { issueFlag.raised }) {
+            if isBundledWelcomeScreen(in: web) {
+                sawWelcome = true
+                return true
+            }
+            if hasAuthorizedInstanceList(in: web) {
+                sawAuthorizedList = true
+                return true
+            }
+            return text("Bring your work along.", in: web).exists
+                || text("Couldn’t load instances", in: web).exists
+        }
+        if sawWelcome { return issueFlag.raised ? .unknown : .false }
+        guard sawAuthorizedList, !issueFlag.raised else { return .unknown }
+        let accountButton = web.buttons["Account"].firstMatch
+        let tapBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
+        guard tapBudget > 0, awaitCondition(tapBudget, abort: { issueFlag.raised }, {
+            guard hittable(accountButton) else { return false }
+            accountButton.tap()
+            return true
+        }) else { return .unknown }
+        var sawSignedInAccount = false
+        let accountBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
+        _ = awaitCondition(accountBudget, abort: { issueFlag.raised }) {
+            if isBundledWelcomeScreen(in: web) {
+                sawWelcome = true
+                return true
+            }
+            if hasSignedInAccountSurface(in: web) {
+                sawSignedInAccount = true
+                return true
+            }
+            return false
+        }
+        if issueFlag.raised { return .unknown }
+        if sawWelcome { return .false }
+        return sawSignedInAccount ? .true : .unknown
     }
 
     private func openNewConversation(in web: XCUIElement) -> Outcome {
@@ -487,11 +782,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
     }
 
-    private func awaitCondition(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
+    private func awaitCondition(
+        _ seconds: TimeInterval,
+        abort: () -> Bool = { false },
+        _ condition: () -> Bool
+    ) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + seconds
         let before = issueCount
-        while ProcessInfo.processInfo.systemUptime < deadline && before == issueCount {
-            if condition() { return before == issueCount }
+        while ProcessInfo.processInfo.systemUptime < deadline && before == issueCount && !abort() {
+            if condition() { return before == issueCount && !abort() }
             Thread.sleep(forTimeInterval: 0.4)
         }
         return false
