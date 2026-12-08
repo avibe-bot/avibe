@@ -667,6 +667,9 @@ def _run_child_test_file(
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     random.seed()
+    # Prevent an outer TIA selection from leaking into tests that spawn nested
+    # unit-test shard/lane runners against miniature fixture repositories.
+    os.environ.pop("CI_UNIT_TEST_SELECTED_FILES", None)
 
     if child_tmp is not None:
         child_tmp_str = str(child_tmp)
@@ -758,20 +761,22 @@ def _decode_wait_status(status: int) -> int:
 def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     floor = _file_timeout_floor()
     planned = _order_planned_descending(_plan_shard_files(shard_index, shard_total, floor))
+    effective_lanes = max(1, min(lanes, len(planned)))
     post_exit_drain = _post_exit_drain_seconds()
     if not _preimport_safe_modules():
-        return _run_subprocess_lanes(shard_index, shard_total, lanes)
+        return _run_subprocess_lanes(shard_index, shard_total, effective_lanes)
+    os.environ.pop("CI_UNIT_TEST_SELECTED_FILES", None)
 
     out_buf = sys.stdout.buffer
     err_buf = sys.stderr.buffer
     pending = deque(planned)
-    free_slots: deque[int] = deque(range(lanes))
+    free_slots: deque[int] = deque(range(effective_lanes))
     active: dict[int, _RunningChild] = {}
     selector = selectors.DefaultSelector()
 
-    slot_passed = [0] * lanes
-    slot_empty: list[list[str]] = [[] for _ in range(lanes)]
-    slot_failed: list[list[tuple[str, int]]] = [[] for _ in range(lanes)]
+    slot_passed = [0] * effective_lanes
+    slot_empty: list[list[str]] = [[] for _ in range(effective_lanes)]
+    slot_failed: list[list[tuple[str, int]]] = [[] for _ in range(effective_lanes)]
     selected = 0
     cancelled_signal: int | None = None
 
@@ -1007,15 +1012,15 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
         1 for p in Path("tests").rglob("test_*.py") if "tests/e2e/" not in p.as_posix()
     )
     total_passed = sum(slot_passed)
-    codes = [0] * lanes
-    for slot in range(lanes):
+    codes = [0] * effective_lanes
+    for slot in range(effective_lanes):
         _write_lane_line(out_buf, slot, b"========================================\n")
         _write_lane_line(out_buf, slot, f"Discovered {discovered} unit test file(s).\n".encode())
         ran_in_slot = slot_passed[slot] + len(slot_empty[slot]) + len(slot_failed[slot])
         _write_lane_line(
             out_buf,
             slot,
-            f"Ran {ran_in_slot} unit test file(s), one process each, for shard {shard_index}/{shard_total} lane {slot}/{lanes}.\n".encode(),
+            f"Ran {ran_in_slot} unit test file(s), one process each, for shard {shard_index}/{shard_total} lane {slot}/{effective_lanes}.\n".encode(),
         )
         if slot_empty[slot]:
             _write_lane_line(out_buf, slot, b"No unit tests collected (skipped):\n")
@@ -1031,7 +1036,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
     failed_entries = [
         (slot, path, pid)
-        for slot in range(lanes)
+        for slot in range(effective_lanes)
         for path, pid in slot_failed[slot]
     ]
     if total_passed == 0:
@@ -1044,7 +1049,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
     failed = [slot for slot, code in enumerate(codes) if code != 0]
     print(
-        f"Shard {shard_index}/{shard_total}: {lanes} lane(s) finished with exit codes {codes}.",
+        f"Shard {shard_index}/{shard_total}: {effective_lanes} lane(s) finished with exit codes {codes}.",
         flush=True,
     )
     if failed:
@@ -1057,15 +1062,26 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
 
 def _run_subprocess_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
+    effective_lanes = lanes
+    raw_selected = os.environ.get("CI_UNIT_TEST_SELECTED_FILES", "").strip()
+    if raw_selected and shard_total == 1:
+        import json
+
+        try:
+            parsed = json.loads(raw_selected)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list) and parsed:
+            effective_lanes = max(1, min(lanes, len(parsed)))
     output = sys.stdout.buffer
     output_lock = threading.Lock()
     processes = [
         subprocess.Popen(
-            ["bash", str(LANE_RUNNER), str(shard_index * lanes + lane), str(shard_total * lanes)],
+            ["bash", str(LANE_RUNNER), str(shard_index * effective_lanes + lane), str(shard_total * effective_lanes)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-        for lane in range(lanes)
+        for lane in range(effective_lanes)
     ]
 
     def stop_lanes(signum, _frame) -> None:
@@ -1096,7 +1112,7 @@ def _run_subprocess_lanes(shard_index: int, shard_total: int, lanes: int) -> int
 
     failed = [lane for lane, code in enumerate(codes) if code != 0]
     print(
-        f"Shard {shard_index}/{shard_total}: {lanes} lane(s) finished with exit codes {codes}.",
+        f"Shard {shard_index}/{shard_total}: {effective_lanes} lane(s) finished with exit codes {codes}.",
         flush=True,
     )
     if failed:
