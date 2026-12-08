@@ -7587,7 +7587,7 @@
     },
     "access": {
       "title": "谁可以访问此 Avibe",
-      "description": "当前 Avibe 的查看者与编辑者分配。",
+      "description": "当前 Avibe 的查看者与管理者分配。",
       "protectedOwner": "受保护的所有者身份",
       "ownerBody": "所有者始终保留管理权限。",
       "emptyTitle": "没有其他访问主体",
@@ -7597,7 +7597,7 @@
       "publicAssignmentsBody": "任何人都可以访问此 Avibe。下方的明确分配可能授予更高角色。",
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
-      "dialogBody": "为此 Avibe 分配查看者或编辑者权限。",
+      "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
       "narrowTitle": "确认减少访问权限",
       "narrowBody": "更改主体或降低其角色会移除现有访问权限。请确认此策略更改后再保存。",
       "emailPlaceholder": "name@example.com",
