@@ -245,31 +245,9 @@ def test_prefork_cleans_tmpfs_root_on_sigterm(tmp_path: Path) -> None:
     assert list(fake_shm.iterdir()) == [], f"tmpfs leaked after SIGTERM: {list(fake_shm.iterdir())}"
 
 
-def test_xattr_probe_cleans_up_and_reports_support(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """_supports_user_xattr probes once, returns False on EOPNOTSUPP, and removes its probe file."""
-    calls: list[tuple[Path, str, bytes]] = []
-
-    def fail_eopnotsupp(path, attr, value) -> None:
-        calls.append((Path(path), attr, value))
-        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
-
-    monkeypatch.setattr(os, "setxattr", fail_eopnotsupp, raising=False)
-    assert unit_lanes._supports_user_xattr(tmp_path) is False
-    assert len(calls) == 1
-    assert calls[0][1] == "user.avibe-xattr-probe"
-    assert list(tmp_path.iterdir()) == []
-
-    def succeed(path, attr, value) -> None:
-        calls.append((Path(path), attr, value))
-
-    monkeypatch.setattr(os, "setxattr", succeed, raising=False)
-    assert unit_lanes._supports_user_xattr(tmp_path) is True
-    assert list(tmp_path.iterdir()) == []
-
-
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
-def test_prefork_routes_xattr_required_files_to_default_tmpdir_when_tmpfs_lacks_xattr(tmp_path: Path) -> None:
-    """When tmpfs lacks user.* xattr support, XATTR_REQUIRED_TEST_FILES stay on default disk TMPDIR."""
+def test_prefork_routes_disk_tmp_required_files_to_default_tmpdir(tmp_path: Path) -> None:
+    """DISK_TMP_REQUIRED_TEST_FILES unconditionally stay on default disk TMPDIR while other files use tmpfs."""
     fake_shm = tmp_path / "fake_shm"
     fake_shm.mkdir()
     disk_tmp = tmp_path / "disk_tmp"
@@ -282,7 +260,7 @@ def test_prefork_routes_xattr_required_files_to_default_tmpdir_when_tmpfs_lacks_
         {
             "test_mobile_health.py": (
                 "import json, os, pathlib, tempfile\n"
-                "def test_xattr_stays_on_disk(tmp_path):\n"
+                "def test_disk_pinned_file(tmp_path):\n"
                 "    payload = {\n"
                 "        'tmpdir': str(pathlib.Path(os.environ['TMPDIR']).resolve()),\n"
                 "        'gettempdir': str(pathlib.Path(tempfile.gettempdir()).resolve()),\n"
@@ -303,14 +281,8 @@ def test_prefork_routes_xattr_required_files_to_default_tmpdir_when_tmpfs_lacks_
         },
     )
 
-    runner_code = (
-        f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
-        "from scripts import ci_unit_test_lanes as m; "
-        "m._supports_user_xattr = lambda _dir: False; "
-        "raise SystemExit(m.main(['0', '1', '2']))"
-    )
     result = subprocess.run(
-        [sys.executable, "-c", runner_code],
+        [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "2"],
         cwd=tmp_path,
         env=_prefork_env(
             {
@@ -343,8 +315,8 @@ def test_prefork_routes_xattr_required_files_to_default_tmpdir_when_tmpfs_lacks_
     assert list(fake_shm.iterdir()) == []
 
 
-def test_xattr_required_test_files_matches_tests_using_setxattr() -> None:
-    """Drift guard: every non-e2e test file calling os.setxattr must be in XATTR_REQUIRED_TEST_FILES."""
+def test_disk_tmp_required_test_files_matches_xattr_and_atime_tests() -> None:
+    """Drift guard: every non-e2e test file using os.setxattr or asserting st_atime(_ns) is pinned to disk TMPDIR."""
     tests_root = ROOT / "tests"
     discovered: set[str] = set()
     for path in sorted(tests_root.rglob("*.py")):
@@ -352,26 +324,34 @@ def test_xattr_required_test_files_matches_tests_using_setxattr() -> None:
         if rel.startswith("tests/e2e/"):
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        uses_setxattr = False
+        requires_disk_tmp = False
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module == "os":
                 if any(alias.name == "setxattr" for alias in node.names):
-                    uses_setxattr = True
+                    requires_disk_tmp = True
                     break
             elif isinstance(node, ast.Call):
                 func = node.func
                 if (isinstance(func, ast.Attribute) and func.attr == "setxattr") or (
                     isinstance(func, ast.Name) and func.id == "setxattr"
                 ):
-                    uses_setxattr = True
+                    requires_disk_tmp = True
                     break
-        if uses_setxattr:
+            elif isinstance(node, ast.Assert):
+                if any(
+                    isinstance(sub, ast.Attribute) and sub.attr in ("st_atime", "st_atime_ns")
+                    for sub in ast.walk(node)
+                ):
+                    requires_disk_tmp = True
+                    break
+        if requires_disk_tmp:
             discovered.add(rel)
 
-    assert discovered == set(unit_lanes.XATTR_REQUIRED_TEST_FILES), (
-        "XATTR_REQUIRED_TEST_FILES in scripts/ci_unit_test_lanes.py drifted from tests calling os.setxattr: "
-        f"missing={sorted(discovered - unit_lanes.XATTR_REQUIRED_TEST_FILES)}, "
-        f"stale={sorted(unit_lanes.XATTR_REQUIRED_TEST_FILES - discovered)}"
+    assert discovered == set(unit_lanes.DISK_TMP_REQUIRED_TEST_FILES), (
+        "DISK_TMP_REQUIRED_TEST_FILES in scripts/ci_unit_test_lanes.py drifted from tests using "
+        "os.setxattr or asserting st_atime(_ns): "
+        f"missing={sorted(discovered - unit_lanes.DISK_TMP_REQUIRED_TEST_FILES)}, "
+        f"stale={sorted(unit_lanes.DISK_TMP_REQUIRED_TEST_FILES - discovered)}"
     )
 
 

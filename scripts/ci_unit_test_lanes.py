@@ -18,11 +18,12 @@ single-threaded prefork coordinator that:
   process per test file across up to ``LANES`` concurrent dynamic-queue slots
   (longest-file-first);
 - on Linux, places each forked child's ephemeral ``TMPDIR`` / ``--basetemp`` on
-  RAM-backed ``/dev/shm`` (when writable with at least 2 GiB free and not
-  disabled via ``CI_UNIT_TEST_NO_TMPFS=1``) and removes each child's temp dir
-  immediately on reap so SQLite WAL/``fsync()`` I/O stays off virtual disk while
-  bounding memory use; files requiring ``user.*`` extended attributes stay on
-  the default disk ``TMPDIR`` whenever ``/dev/shm`` does not support them.
+  RAM-backed ``/dev/shm`` (when writable, executable, with at least 2 GiB free,
+  and not disabled via ``CI_UNIT_TEST_NO_TMPFS=1``) and removes each child's
+  temp dir immediately on reap so SQLite WAL/``fsync()`` I/O stays off virtual
+  disk while bounding memory use; files depending on disk filesystem semantics
+  (``user.*`` extended attributes or ext4 ``relatime`` ``st_atime_ns``) stay on
+  the default disk ``TMPDIR``.
 
 Every test file still executes in its own isolated OS process with its own
 ``sys.modules``, per-file ``faulthandler`` watchdog, ``FileMetrics``, JUnit XML
@@ -53,7 +54,10 @@ import time
 LANE_RUNNER = Path(__file__).with_name("ci_unit_tests.sh")
 DEFAULT_TMPFS_DIR = "/dev/shm"
 MIN_TMPFS_FREE_BYTES = 2 * 1024**3
-XATTR_REQUIRED_TEST_FILES = frozenset({"tests/test_mobile_health.py"})
+# Test files that depend on default disk filesystem semantics (user.* xattr
+# support and ext4 relatime st_atime_ns preservation; Linux 6.x /dev/shm tmpfs
+# alters st_atime_ns on reads even when user.* xattrs are supported).
+DISK_TMP_REQUIRED_TEST_FILES = frozenset({"tests/test_mobile_health.py"})
 
 # Verified stub-free third-party packages pre-imported once before os.fork().
 # Repository modules (core, modules, vibe, storage, config, tests) and optional
@@ -255,40 +259,14 @@ def _create_tmpfs_root(prefix: str) -> Path | None:
     return root
 
 
-def _supports_user_xattr(directory: Path) -> bool:
-    """Probe whether ``directory`` supports ``user.*`` extended attributes."""
-    setxattr = getattr(os, "setxattr", None)
-    if setxattr is None:
-        return True
-    probe = directory / f".xattr-probe-{os.getpid()}"
-    try:
-        probe.write_bytes(b"")
-        setxattr(probe, "user.avibe-xattr-probe", b"1")
-        return True
-    except OSError:
-        return False
-    finally:
-        try:
-            probe.unlink()
-        except OSError:
-            pass
-
-
 def _normalize_test_relpath(path: str) -> str:
     return Path(path).as_posix().removeprefix("./")
 
 
-def _use_tmpfs_for_file(
-    path: str,
-    *,
-    tmpfs_root: Path | None,
-    tmpfs_supports_xattr: bool,
-) -> bool:
+def _use_tmpfs_for_file(path: str, *, tmpfs_root: Path | None) -> bool:
     if tmpfs_root is None:
         return False
-    if not tmpfs_supports_xattr and _normalize_test_relpath(path) in XATTR_REQUIRED_TEST_FILES:
-        return False
-    return True
+    return _normalize_test_relpath(path) not in DISK_TMP_REQUIRED_TEST_FILES
 
 
 def _rmtree_best_effort(path: Path) -> None:
@@ -538,13 +516,13 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
     coordinator_pid = os.getpid()
     tmpfs_root: Path | None = None
-    tmpfs_supports_xattr = False
     try:
         tmpfs_root = _create_tmpfs_root("avibe-ci-unit")
         if tmpfs_root is not None:
-            tmpfs_supports_xattr = _supports_user_xattr(tmpfs_root)
-            xattr_note = "supported" if tmpfs_supports_xattr else "unsupported; xattr tests stay on default TMPDIR"
-            print(f"Using tmpfs TMPDIR root {tmpfs_root} (user.* xattr: {xattr_note}).", flush=True)
+            print(
+                f"Using tmpfs TMPDIR root {tmpfs_root} ({len(DISK_TMP_REQUIRED_TEST_FILES)} file(s) pinned to default disk TMPDIR).",
+                flush=True,
+            )
         while (not cancelled_signal and pending) or active:
             while not cancelled_signal and free_slots and pending:
                 slot = free_slots.popleft()
@@ -557,11 +535,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 _write_lane_line(out_buf, slot, start_msg.encode())
 
                 child_tmp: Path | None = None
-                if _use_tmpfs_for_file(
-                    item.path,
-                    tmpfs_root=tmpfs_root,
-                    tmpfs_supports_xattr=tmpfs_supports_xattr,
-                ):
+                if _use_tmpfs_for_file(item.path, tmpfs_root=tmpfs_root):
                     assert tmpfs_root is not None
                     candidate_tmp = tmpfs_root / f"slot-{slot}-{selected}"
                     try:
