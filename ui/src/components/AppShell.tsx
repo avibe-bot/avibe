@@ -563,10 +563,17 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     {canUseAppsSurface && <RouteSurfaceActivityBoundary active={!settingsOpen}><NativeAppLaunchFallback /></RouteSurfaceActivityBoundary>}
     <DesktopWindowChrome enabled={windowChrome} hidden={settingsOpen}>
     {/* Chromeless (single-app tab): the locked full-viewport column applies on DESKTOP too —
-        the app fills the browser area exactly, with nothing to scroll around it. */}
+        the app fills the browser area exactly, with nothing to scroll around it.
+        On phones (< md), the page glow lives on this non-scrolling viewport shell rather
+        than on the overflow-y-auto <main>: iOS WebKit repaints fixed backgrounds on an
+        accelerated overflow scroller into its scrolled-contents layer sized to scrollHeight
+        and cropped to the padded content bounds, creating visible side seams. */}
     <div
       className={clsx(
-        'flex h-[var(--app-shell-h)] flex-col overflow-hidden bg-background text-foreground',
+        'flex h-[var(--app-shell-h)] flex-col overflow-hidden text-foreground',
+        !chromeless && !isWorkbenchHome
+          ? (isSettings ? 'max-md:page-glow-settings md:bg-background' : 'max-md:page-glow-console md:bg-background')
+          : 'bg-background',
         !chromeless && 'md:block md:h-auto md:min-h-screen md:overflow-visible'
       )}
     >
@@ -717,11 +724,12 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           // Harness, Vaults, Inbox, chat), so this is scoped to `/` alone and
           // repaints nothing else. `bg-background` rather than no class at all:
           // the flatness is the decision, and a computed `background-image: none`
-          // is what a test can hold it to.
+          // is what a test can hold it to. Below md the non-scrolling shell
+          // above owns the aurora so `<main>` stays transparent while scrolling.
           !chromeless && (
-            isSettings ? 'page-glow-settings'
+            isSettings ? 'md:page-glow-settings'
               : isWorkbenchHome ? 'bg-background'
-                : 'page-glow-console'
+                : 'md:page-glow-console'
           )
         )}
       >

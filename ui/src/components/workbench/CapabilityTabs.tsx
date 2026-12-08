@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Activity, Bot, KeyRound, WandSparkles } from 'lucide-react';
@@ -19,7 +19,9 @@ const TABS = [
 export const CapabilityTabs: React.FC = () => {
   const { t } = useTranslation();
   const { pathname } = useLocation();
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<HTMLAnchorElement | null>(null);
+  const [fade, setFade] = useState({ left: false, right: false });
   const {
     capabilities,
   } = useInstanceAuthorization();
@@ -31,12 +33,44 @@ export const CapabilityTabs: React.FC = () => {
     return false;
   });
 
+  const updateFade = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
   useEffect(() => {
-    activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [pathname]);
+    activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    updateFade();
+  }, [pathname, tabs.length, updateFade]);
+
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateFade);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [updateFade]);
+
+  const fadeClass = fade.left && fade.right
+    ? 'capability-tabs-fade-both'
+    : fade.right
+      ? 'capability-tabs-fade-right'
+      : fade.left
+        ? 'capability-tabs-fade-left'
+        : undefined;
 
   return (
-    <div className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-0.5 md:hidden">
+    <div
+      ref={scrollerRef}
+      onScroll={updateFade}
+      className={clsx(
+        '-mx-4 flex scroll-px-4 gap-2 overflow-x-auto px-4 pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:hidden',
+        fadeClass,
+      )}
+    >
       {tabs.map(({ to, icon: Icon, key }) => {
         const active = pathname.startsWith(to);
         return (

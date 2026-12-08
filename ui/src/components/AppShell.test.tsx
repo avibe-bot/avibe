@@ -1688,3 +1688,41 @@ it('shows the startup disk-space refusal under Stopped in the Web sidebar and om
     status.startup_refusal = undefined;
   }
 });
+
+it('keeps the mobile page glow on the non-scrolling shell instead of the scrolling main', () => {
+  viewport.isDesktop = false;
+  for (const path of ['/vaults', '/agents', '/inbox', '/projects']) {
+    const view = render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="*" element={<div />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    const main = view.container.querySelector('main#app-shell-scroll')!;
+    const shell = main.parentElement!;
+    expect(shell.className.split(/\s+/)).toContain('max-md:page-glow-console');
+    expect(shell.className.split(/\s+/)).toContain('md:bg-background');
+    expect(main.className.split(/\s+/)).toContain('md:page-glow-console');
+    expect(main.className.split(/\s+/)).not.toContain('page-glow-console');
+    cleanup();
+  }
+
+  const homeView = render(
+    <MemoryRouter initialEntries={['/']}>
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route index element={<div />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  const homeMain = homeView.container.querySelector('main#app-shell-scroll')!;
+  const homeShell = homeMain.parentElement!;
+  expect(homeShell.className.split(/\s+/)).toContain('bg-background');
+  expect(homeShell.className).not.toContain('page-glow-');
+  expect(homeMain.className.split(/\s+/)).toContain('bg-background');
+  expect(homeMain.className).not.toContain('page-glow-');
+});
