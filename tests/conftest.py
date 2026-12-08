@@ -515,13 +515,20 @@ def _restore_template_seeder_bindings(raw_ensure: object, *, wrapper: object | N
 def _sqlite_state_template_factory(tmp_path_factory):
     """Lazily build one empty SQLite database at the current migration head."""
 
-    template_paths: dict[bool, Path] = {}
+    template_paths: dict[tuple, Path] = {}
     build_lock = threading.Lock()
 
     def get_template(*, pre_cut=False) -> Path:
+        from storage import migrations
+
         with build_lock:
-            if pre_cut in template_paths:
-                return template_paths[pre_cut]
+            # Fault graphs and table/column successors can run in one pytest
+            # process. A clone belongs to the graph that built it, not its caller.
+            cfg = migrations.alembic_config()
+            key = (pre_cut, cfg.get_main_option('script_location'),
+                   tuple(migrations._script_directory(cfg).get_heads()))
+            if key in template_paths:
+                return template_paths[key]
 
             from sqlalchemy.exc import SAWarning
 
@@ -542,18 +549,19 @@ def _sqlite_state_template_factory(tmp_path_factory):
                     message=r"Skipped unsupported reflection of expression-based index ix_agent_runs_.*",
                 )
                 if pre_cut:
-                    from storage.migrations import run_migrations
-                    run_migrations(built_path, revision='20261201_0106')
-                raw_ensure(
-                    db_path=built_path,
-                    state_dir=state_dir,
-                    primary_platform="avibe",
-                )
+                    from tests.fixtures.registry_positions import seed_empty_predecessor
+                    seed_empty_predecessor(built_path, test_root=template_root)
+                else:
+                    raw_ensure(
+                        db_path=built_path,
+                        state_dir=state_dir,
+                        primary_platform="avibe",
+                    )
             # The template is copied as one file into each test home. Checkpoint the
             # WAL first so no untracked -wal/-shm sidecars are needed by a clone.
             with closing(sqlite3.connect(built_path)) as connection:
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            template_paths[pre_cut] = built_path
+            template_paths[key] = built_path
             return built_path
 
     return get_template
@@ -575,6 +583,24 @@ def precut_registry(tmp_path, _sqlite_state_template_factory):
 
     seed(paths.get_sqlite_state_path())
     return seed
+
+
+@pytest.fixture
+def historical_schedule_writer(precut_registry, monkeypatch, tmp_path):
+    """Retained API/source contracts run as the parent writer, not as a modern opener."""
+    from storage import importer
+    from storage.db import dispose_cached_sqlite_engines
+    from tests.fixtures.registry_positions import install_parent_writer
+
+    with monkeypatch.context() as released:
+        install_parent_writer(released, tmp_path)
+        try:
+            yield precut_registry
+        finally:
+            dispose_cached_sqlite_engines()
+            importer.reset_ensured_sqlite_state()
+            importer._installed_schema_revision.cache_clear()
+            importer._installed_schema_epoch.cache_clear()
 
 
 @pytest.fixture

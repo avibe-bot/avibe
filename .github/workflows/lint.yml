@@ -729,6 +729,19 @@ jobs:
           CI_UNIT_SHARD_WEIGHTS: "true"
         run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 2
 
+      - name: Check SQLite fixture positions with additive successors
+        if: matrix.shard == 1
+        run: |
+          for shape in table column; do
+            bash scripts/ci_loopback_only.sh python -m pytest -q -p tests.fixtures.successor_lane --successor-shape="$shape" \
+              tests/test_successor_registry_positions.py \
+              tests/test_sqlite_compatibility_epoch.py::test_known_forward_epoch_upgrade_does_not_require_new_columns_before_migration \
+              tests/test_sqlite_no_copy.py::test_no_copy_executes_pending_ddl_without_backup_validation_or_import \
+              'tests/test_device_handoff_issuer.py::test_service_issues_on_real_exclusion_through_alembic_commit_and_pair[absent-registry]' \
+              tests/test_system_schedule_service.py::test_create_is_canonical_session_bound_idempotent_and_conflict_safe \
+              tests/test_sqlite_predecessor_contract.py::test_source_fixture_exercises_probe_and_detects_reader_write_loss
+          done
+
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
       - name: Upload junit reports

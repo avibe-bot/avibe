@@ -26,10 +26,9 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from storage import device_cutover as cut, migrations
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
-from storage.importer import repair_sqlite_state
 from storage.lock import migration_lock_path_for
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_handoff_entry import prior_install
@@ -70,9 +69,7 @@ def _init_precut_home(tmp_path: Path, monkeypatch, released_device_data, *, with
     cfg = V2Config.default()
     cfg.save()
     reg = _assert_home_isolated(tmp_path)
-    with monkeypatch.context() as released:
-        released.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     if with_health:
         released_device_data()
     private = reg.parent / 'mobile' / 'mobile.sqlite3'
