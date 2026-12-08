@@ -1,6 +1,8 @@
 """Controls for the guard; no source fixture certifies a published binary."""
 from __future__ import annotations
 
+from io import BytesIO
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -27,7 +29,7 @@ def test_selects_immediately_previous_publication_including_same_graph_rcs(monke
         _release('model-hub-engine-v8.0.63-1', '2026-11-10T04:24:07Z'),
         _release('git-runtime-v2.55.0-1', '2026-11-10T05:00:00Z'),
     ]
-    monkeypatch.setattr(contract, '_run', lambda *args: json.dumps([releases[:2], releases[2:]]))
+    monkeypatch.setattr(contract, '_release_pages', lambda *_: [releases[:2], releases[2:]])
     assert contract.previous_release('test/repo')['tag_name'] == 'gh-v3.2.5rc20'
     assert contract.previous_release('test/repo', release_tag='gh-v3.2.5rc25')['tag_name'] == 'gh-v3.2.5rc20'
     assert contract.previous_release('test/repo', release_tag='gh-v3.2.5rc20')['tag_name'] == 'gh-v3.2.5rc19'
@@ -40,14 +42,64 @@ def test_exact_predecessor_never_uses_a_preview_or_draft(monkeypatch, target):
     stable = _release('v3.2.12', '2026-12-08T00:00:00Z', prerelease=False)
     releases = [_release('gh-v3.2.12rc8', '2026-12-07T00:00:00Z', prerelease=True),
                 _release('gh-v3.2.13rc2', '2026-12-10T00:00:00Z', prerelease=True)]
-    monkeypatch.setattr(contract, '_run', lambda *args: json.dumps([releases]))
+    monkeypatch.setattr(contract, '_github_releases', lambda *_: (next((r for r in reversed(releases) if r['tag_name'] == 'v3.2.12'), {}), ''))
     for unsuitable in (None, {**stable, 'draft': True}, {**stable, 'prerelease': True}):
         if unsuitable is not None:
             releases.append(unsuitable)
-        with pytest.raises(RuntimeError, match='Required stable predecessor v3.2.12'):
+        with pytest.raises(RuntimeError, match='published stable v3.2.12'):
             contract.previous_release('test/repo', release_tag=target)
     releases.append(stable)
     assert contract.previous_release('test/repo', release_tag=target) == stable
+
+
+@pytest.mark.parametrize('failure', [None, 'transport', 'digest'])
+def test_published_wheel_is_public_and_not_exposed_before_verification(tmp_path, monkeypatch, failure):
+    from scripts import release_asset_download
+
+    name = 'avibe_os-3.2.12-py3-none-any.whl'
+    body = b'fixture wheel bytes'
+    digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+    asset = {'name': name, 'digest': digest}
+    release = _release('v3.2.12', '2026-12-08T00:00:00Z', assets=[asset])
+    monkeypatch.setenv('GH_TOKEN', 'planted-negative-control')
+
+    def download(request, save):
+        assert request.full_url == f'https://github.com/test/repo/releases/download/v3.2.12/{name}'
+        assert request.get_header('Authorization') is None
+        save(BytesIO(body if not failure else b'partial or corrupted'))
+        assert not (tmp_path / name).exists()
+        if failure == 'transport':
+            raise TimeoutError('fixture timeout')
+
+    monkeypatch.setattr(release_asset_download, 'retry_urlopen', download)
+    if failure:
+        with pytest.raises(TimeoutError if failure == 'transport' else RuntimeError):
+            contract._published_wheel('test/repo', release, tmp_path)
+        assert not list(tmp_path.iterdir())
+    else:
+        wheel, verified = contract._published_wheel('test/repo', release, tmp_path)
+        assert wheel.read_bytes() == body and verified == asset
+        assert list(tmp_path.iterdir()) == [wheel]
+
+
+@pytest.mark.parametrize('loss', [False, True])
+def test_phone_enrollment_is_checked_in_the_live_private_store(tmp_path, loss):
+    from contextlib import closing
+    from scripts.sqlite_cut_release_probe import verify_paired_device
+
+    phone = ('phone', 'instance', 'original-digest', None, 'now')
+    path = tmp_path / 'state/mobile/mobile.sqlite3'
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE device_private_devices(id, instance_id, credential_hash, revoked_at, created_at)')
+        if not loss:
+            db.execute('INSERT INTO device_private_devices VALUES(?,?,?,?,?)', phone)
+    source = {'paired_device': 'phone', 'sections': {'private': {'devices': [phone]}}}
+    if loss:
+        with pytest.raises(RuntimeError, match='live private store lost or changed'):
+            verify_paired_device(tmp_path, source)
+    else:
+        verify_paired_device(tmp_path, source)
 
 
 def test_probe_environment_has_no_caller_credentials_routing_or_real_home(tmp_path, monkeypatch):
@@ -111,7 +163,7 @@ def test_refusal_control_cannot_activate_a_build():
         contract.main(['--require-refusal', '--activate'])
 
 
-@pytest.mark.parametrize('failure', ['head', 'pre-cut', 'compact-claim', 'trace-interrupted'])
+@pytest.mark.parametrize('failure', ['head', 'pre-cut', 'compact-claim', 'unprovisioned'])
 def test_release_cannot_stamp_with_missing_proof(tmp_path, monkeypatch, failure):
     from storage import compatibility
 
@@ -121,24 +173,17 @@ def test_release_cannot_stamp_with_missing_proof(tmp_path, monkeypatch, failure)
     path.write_text(original)
     monkeypatch.setattr(contract, 'ROOT', tmp_path)
     monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', 3 if failure == 'compact-claim' else None)
-    wheel = _release('v3.2.12', '2026-12-08T00:00:00Z', prerelease=False, assets=[{'id': 1}])
-    monkeypatch.setattr(contract, 'previous_release', lambda *_args, **_kw: wheel)
-    monkeypatch.setattr(contract, '_stable_release', lambda *_args: wheel)
-    monkeypatch.setattr(contract, '_published_wheel', lambda *_args: (tmp_path / 'wheel', wheel['assets'][0]))
-    monkeypatch.setattr(contract, '_install_wheel', lambda *_args: tmp_path / 'bin/python')
-    monkeypatch.setattr(contract, '_build_candidate', lambda *_args: tmp_path / 'candidate/bin/python')
-    monkeypatch.setattr(contract, '_verify_pre_cut', lambda *_args: None if failure == 'pre-cut' else 3)
-
-    def verify(*_args, **_kw):
-        if failure == 'trace-interrupted':
-            contract._require_copy_free_trace('123 clone(child_stack=NULL, flags=SIGCHLD) = 124\n123 +++ exited with 0 +++\n')
-        return contract.BuildCapabilities(None if failure == 'head' else 4, None)
-
-    monkeypatch.setattr(contract, 'verify_predecessor', verify)
+    monkeypatch.setattr(contract, '_capacity_volume', lambda: tmp_path)
+    def exercise(*args):
+        if failure == 'unprovisioned':
+            raise RuntimeError('Missing dedicated SQLite release-proof volume')
+        return contract.BuildCapabilities(None if failure == 'head' else 4, None, None if failure == 'pre-cut' else 3)
+    monkeypatch.setattr(contract, '_exercise_from_seed', exercise)
     reason = {'head': 'Missing exact stable', 'pre-cut': 'Missing independent pre-cut',
-              'compact-claim': 'enables compact writes', 'trace-interrupted': 'missing or incomplete'}
+              'compact-claim': 'enables compact writes', 'unprovisioned': 'Missing dedicated'}
     with pytest.raises(RuntimeError, match=reason[failure]):
-        contract.main(['--release-tag', 'v3.2.13', '--activate'])
+        contract.main(['--release-tag', 'v3.2.13', '--capacity-phase', 'exercise', '--proof-result', str(tmp_path / 'verified.json')])
+    assert not (tmp_path / 'verified.json').exists()
     assert path.read_text() == original
 
 
@@ -192,102 +237,6 @@ def test_requires_actual_refusal_payload_and_unchanged_bytes(tmp_path, monkeypat
         assert contract._ordinary_command(tmp_path / 'bin/python', tmp_path, required=True)
 
 
-def test_detects_a_transient_backup_even_after_unlink():
-    end = '\n123 +++ exited with 0 +++\n'
-    contract._require_copy_free_trace('123 mkdir("/home/state/backups", 0700) = 0\n'
-                                     '123 openat(AT_FDCWD, "/home/state/backups", O_RDONLY|O_DIRECTORY) = 5' + end)
-    trace = ('123 openat(3</home/state/backups/avibe-sqlite-migration-t>, "vibe.sqlite.tmp", O_CREAT|O_RDWR, 0600) = 4\n'
-             '123 unlinkat(3</home/state/backups/avibe-sqlite-migration-t>, "vibe.sqlite.tmp", 0) = 0')
-    with pytest.raises(contract.DatabaseCopyObserved, match='attempted a database copy'):
-        contract._require_copy_free_trace(trace + end)
-
-
-@pytest.mark.parametrize('path', ['/state/vibe.sqlite.replaced', '/state/vibe.sqlite.restoring', '/tmp/shadow.sqlite3',
-                                  '/state/mobile/.pair-abcdef/main.sqlite3', '/state/mobile/baseline-abcdef/main.sqlite3'])
-def test_detects_renamed_or_split_syscall_copy(path):
-    trace = ('12 clone(child_stack=NULL, flags=SIGCHLD) = 13\n'
-             f'13 openat2(AT_FDCWD, "{path}", {{flags=O_CREAT <unfinished ...>\n'
-             '12 openat(AT_FDCWD, "/safe", O_RDONLY) = 6\n'
-             '13 <... openat2 resumed>|O_RDWR, mode=0600}, 24) = 3\n'
-             f'13 unlink("{path}") = 0\n'
-             '13 +++ exited with 0 +++\n'
-             '12 +++ exited with 0 +++\n')
-    with pytest.raises(contract.DatabaseCopyObserved):
-        contract._require_copy_free_trace(trace, owner=12)
-
-
-@pytest.mark.parametrize('trace', ['', '123 +++ killed by SIGKILL +++',
-    '123 openat(AT_FDCWD, "vibe.sqlite", O_RDONLY <unfinished ...>',
-    '123 clone(child_stack=NULL, flags=SIGCHLD) = 124\n123 +++ exited with 0 +++',
-    '123 openat(AT_FDCWD, "trunc"..., O_RDONLY) = 1\n123 +++ exited with 0 +++'])
-def test_interrupted_observation_is_not_no_copy(trace):
-    with pytest.raises(RuntimeError, match='missing or incomplete|missing or truncated'):
-        contract._require_copy_free_trace(trace)
-
-
-@pytest.mark.parametrize('failure', [None, 'overwrite-main', 'overwrite-private', 'replace-main', 'replace-private',
-                                    'unexplained-file', 'missing-journal-delete', 'extra-private', 'missing-private',
-                                    'mkdir-wrong-pid', 'mkdir-service-pid', 'mkdir-wrong-error',
-                                    'mkdir-after-publication', 'mkdir-outside', 'mkdir-backup', 'mkdir-wrong-target'])
-def test_only_closed_projection_lifecycles_are_admitted(tmp_path, failure):
-    stage = tmp_path / 'state/mobile/.pair-test'
-    final = stage.with_name('baseline-test')
-    role = 'private' if failure in ('overwrite-private', 'replace-private') else 'main'
-    publisher = 123 if failure == 'mkdir-service-pid' else 124
-
-    def pwrite(path, length=16, offset=0):
-        return f'{publisher} pwrite64(3<{path}>, ""..., {length}, {offset}) = {length}\n'
-
-    def create(path, size=16):
-        return f'{publisher} openat(AT_FDCWD, "{path}", O_RDWR|O_CREAT|O_EXCL, 0600) = 3\n' + pwrite(path, size)
-
-    trace = '' if publisher == 123 else '123 clone(child_stack=NULL, flags=SIGCHLD) = 124\n'
-    trace += f'{publisher} mkdir("{stage}", 0700) = 0\n'
-    existing = f'{publisher} mkdirat(AT_FDCWD<{tmp_path}>, "{stage}", 0700) = -1 EEXIST (File exists)\n'
-    if failure == 'mkdir-wrong-pid':
-        trace += existing.replace('124 ', '123 ', 1)
-    elif failure == 'mkdir-wrong-error':
-        trace += existing.replace('EEXIST (File exists)', 'EACCES (Permission denied)')
-    elif failure != 'mkdir-after-publication':
-        trace += existing
-    if failure in ('mkdir-outside', 'mkdir-backup', 'mkdir-wrong-target'):
-        directory, target = {
-            'mkdir-outside': (tmp_path / 'elsewhere', stage.name),
-            'mkdir-backup': (tmp_path / 'state/backups', 'other'),
-            'mkdir-wrong-target': (stage, 'other'),
-        }[failure]
-        trace += f'{publisher} mkdirat(4<{directory}>, "{target}", 0700) = -1 EEXIST (File exists)\n'
-    trace += create(stage / 'main.sqlite3')
-    if failure != 'missing-private':
-        trace += create(stage / 'private.sqlite3')
-    journal = stage / 'main.sqlite3-journal'
-    trace += create(journal)
-    if failure != 'missing-journal-delete':
-        trace += f'{publisher} unlink("{journal}") = 0\n'
-    if failure and failure.startswith('overwrite-'):
-        trace += pwrite(stage / (role + '.sqlite3'))
-    if failure and failure.startswith('replace-'):
-        trace += f'{publisher} unlink("{stage}/{role}.sqlite3") = 0\n'
-        trace += create(stage / (role + '.sqlite3'))
-    if failure == 'unexplained-file':
-        trace += create(stage / 'other')
-    trace += create(stage / 'manifest', 8)
-    trace += f'{publisher} renameat2(AT_FDCWD, "{stage}", AT_FDCWD, "{final}", RENAME_NOREPLACE) = 0\n'
-    if failure == 'mkdir-after-publication':
-        trace += existing
-    if publisher != 123:
-        trace += f'{publisher} +++ exited with 0 +++\n'
-    trace += '123 +++ exited with 0 +++\n'
-    roles = ('main',) if failure == 'extra-private' else ('main', 'private')
-    projection = {'stage': str(stage), 'published': str(final), 'manifest_bytes': 8,
-                  'images': {r: {'bytes': 16} for r in roles}}
-    if failure:
-        with pytest.raises(contract.DatabaseCopyObserved):
-            contract._require_copy_free_trace(trace, owner=123, home=tmp_path, projection=projection)
-    else:
-        contract._require_copy_free_trace(trace, owner=123, home=tmp_path, projection=projection)
-
-
 @pytest.mark.parametrize('role,table', [('main', 'messages'), ('private', 'health_days')])
 @pytest.mark.parametrize('also_has_projection', [False, True])
 def test_planted_full_store_table_is_not_a_projection(tmp_path, role, table, also_has_projection):
@@ -311,48 +260,55 @@ def test_planted_full_store_table_is_not_a_projection(tmp_path, role, table, als
         verify_projection_image(image, role, sections)
 
 
-def test_observer_failure_summary_is_closed(tmp_path):
-    stage = tmp_path / 'state/mobile/.pair-sensitive-token'
-    call = f'mkdirat(AT_FDCWD<{tmp_path}>, "{stage}", 0700) = -1 EACCES (sensitive payload)'
-    output = contract._trace_failure_summary('987654', 'mkdirat', call, owner='123', home=tmp_path, stage=stage)
-    assert json.loads(output) == {
-        'syscall': 'mkdirat', 'operation': 'mkdir', 'pid_role': 'child', 'return_code': '-1 EACCES',
-        'paths': [{'role': 'stage-dir', 'shape': 'state/mobile/<stage>'}],
-    }
-    assert str(tmp_path) not in output and 'sensitive' not in output and '987654' not in output
+@pytest.mark.parametrize(('free', 'allocated', 'passing'), [
+    (256, 400, True), (260, 400, True), (255, 400, False), (261, 400, False), (260, 323, False),
+])
+def test_capacity_window_rejects_missing_floor_or_insufficient_gap(tmp_path, monkeypatch, free, allocated, passing):
+    from scripts import sqlite_proof_capacity as capacity
+
+    mib = 1024 * 1024
+    free, allocated = free * mib, allocated * mib
+    monkeypatch.setattr(capacity, 'allocated_main', lambda *_: allocated)
+    monkeypatch.setattr(capacity.os, 'statvfs', lambda *_: SimpleNamespace(
+        f_bavail=free // 4096, f_bfree=free // 4096, f_blocks=1024 * mib // 4096, f_frsize=4096))
+    args = (tmp_path, tmp_path / 'vibe.sqlite', 256 * mib)
+    if passing:
+        assert capacity.check_window(*args)['main_allocated_bytes'] == allocated
+    else:
+        with pytest.raises(RuntimeError, match='outside the proof window'):
+            capacity.check_window(*args)
 
 
-def test_observer_argv_does_not_qualify_as_a_service(tmp_path, monkeypatch):
-    from vibe.device_cutover_processes import _tokens
-
-    trace = tmp_path / 'trace'
-    pid_path = tmp_path / 'service.pid'
-    python = tmp_path / 'candidate/bin/python'
-    python.parent.mkdir(parents=True)
-    # Exercise only the test launcher, not the live Mac service.
-    python.write_text('#!/bin/sh\n[ "$(cat \"$PROOF_PID\")" = "$$" ] || exit 1\nprintf "%s\\n" "$@"\n')
-    python.chmod(0o700)
-    monkeypatch.setattr(contract, '_trace_command', lambda path: ['strace', '-o', str(path)])
-    command = contract._candidate_service_command(python, tmp_path, trace, pid_path)
-    assert not list(_tokens(command))
-    result = contract.subprocess.run(command[3:], capture_output=True, text=True, check=True,
-                                     env={'PROOF_PID': str(pid_path)}, timeout=5)
-    assert result.stdout.splitlines() == ['-IB', '-m', 'vibe.service_main']
-    assert list(_tokens([str(python), *result.stdout.splitlines()]))
+def test_capacity_requires_a_provisioned_mount(monkeypatch):
+    monkeypatch.delenv('AVIBE_SQLITE_PROOF_VOLUME', raising=False)
+    with pytest.raises(RuntimeError, match='Missing dedicated'):
+        contract._capacity_volume()
 
 
-def test_absent_or_denied_trace_cannot_qualify(tmp_path, monkeypatch):
-    monkeypatch.setattr(contract.shutil, 'which', lambda _name: None)
-    with pytest.raises(RuntimeError, match='requires Linux with strace'):
-        contract._verify_trace_observer(tmp_path)
-    monkeypatch.setattr(contract, '_trace_command', lambda trace: ['strace'])
+@pytest.mark.parametrize('role,section,row', [
+    ('private', 'devices', ('phone', 'instance', 'digest', None, 'now')),
+    ('main', 'health', ('phone', None, None, None, None, None, None, None, 1, 0, 0)),
+])
+def test_independent_oracle_rejects_self_consistent_omission(tmp_path, role, section, row):
+    from scripts.sqlite_cut_release_probe import verify_projection_image
+    from scripts.sqlite_device_v1_oracle import LAYOUT, verify_rows
+    from storage import device_evidence_slice as fmt
 
-    def deny(*args, **kwargs):
-        raise PermissionError('ptrace not permitted')
-
-    monkeypatch.setattr(contract, '_run', deny)
-    with pytest.raises(PermissionError, match='ptrace not permitted'):
-        contract._verify_trace_observer(tmp_path)
+    image = tmp_path / 'output.sqlite3'
+    # A candidate can produce a structurally correct image and receipts by
+    # omitting the same row on both sides. Its own verifier accepts that.
+    with sqlite3.connect(image) as conn:
+        for spec in fmt.SCHEMAS[role]:
+            for ddl in fmt._ddl(spec):
+                conn.execute(ddl)
+    verify_projection_image(image, role, {spec.name: fmt.Stream().receipt() for spec in fmt.SCHEMAS[role]})
+    expected = {key: [] for key in LAYOUT[role]}
+    expected[section].append(row)
+    with pytest.raises(RuntimeError, match='dropped or changed released rows'):
+        verify_rows(image, role, expected)
+    with sqlite3.connect(image) as conn:
+        conn.execute(f"INSERT INTO {section} VALUES ({','.join('?' for _ in row)})", row)
+    verify_rows(image, role, expected)
 
 
 def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
@@ -373,12 +329,11 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
         if action == 'identity' and fallback:
             return identity
         if action == 'seed-phone':
-            return {**identity, 'version': 'historical-control', 'storage': str(writer.parent.parent / 'storage/__init__.py')}
-        if action == 'projection-sources':
-            return {'version': contract._probe('identity', root)['version'], 'storage': str(contract.ROOT / 'storage/__init__.py'),
-                    'sections': {'fixture': True}, 'bytes': {'main': 32 * 1024 * 1024 if root.name.endswith('-bulk') else 1}}
-        if action == 'seed-bulk-history':
-            return {'version': 'historical-control', 'storage': str(writer.parent.parent / 'storage/__init__.py'), 'new_messages': 1024}
+            return {**identity, 'version': 'historical-control', 'storage': str(writer.parent.parent / 'storage/__init__.py'),
+                    'paired_device': 'phone'}
+        if action in ('seed-bulk-history', 'read-bulk-history'):
+            return {'version': 'historical-control' if historical else 'source-control' if fallback else contract._probe('identity', root)['version'],
+                    'storage': str(python.parent.parent / 'storage/__init__.py'), 'new_messages': contract.BULK_MESSAGES}
         if not historical and action in ('epoch3-seed', 'projection-seed'):
             pytest.fail('only the historical writer can write compact data on the held parent')
         if fallback and action == 'epoch3-read' and loss == 'bad-output':
@@ -422,10 +377,39 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
         if not deferred:
             source_probe(candidate, 'prepare-head', root)
         contract._require_position(root / 'state/vibe.sqlite', *expected_position)
+        private = root / 'state/mobile/mobile.sqlite3'
+        private.parent.mkdir(exist_ok=True)
+        private.touch()
+        st = private.stat()
+        source['inodes']['private'] = [st.st_dev, st.st_ino]
         assert source_probe(candidate, 'read-pairing', root)['pairing'] == pairing
         return {'source_bytes': source['bytes'], 'images': {}, 'max_image_bytes': 0,
                 'total_image_bytes': 0, 'manifest_bytes': 0, 'retained': False}
 
+    from contextlib import nullcontext
+    from scripts import sqlite_proof_capacity as capacity
+
+    real_run_path = runpy.run_path
+
+    def run_path(path, **kwargs):
+        tools = real_run_path(path, **kwargs)
+        if path.endswith('sqlite_cut_release_probe.py'):
+            def facts(root, paired):
+                assert paired == 'phone'
+                db = root / 'state/vibe.sqlite'
+                private = root / 'state/mobile/mobile.sqlite3'
+                private.parent.mkdir(exist_ok=True)
+                private.touch()
+                return {'bytes': {}, 'inodes': {role: [p.stat().st_dev, p.stat().st_ino]
+                                                for role, p in [('main', db), ('private', private)]}}
+            tools['source_facts'] = facts
+        return tools
+
+    monkeypatch.setattr(runpy, 'run_path', run_path)
+    monkeypatch.setattr(contract, '_capacity_volume', lambda: home)
+    monkeypatch.setattr(capacity, 'constrain', lambda *a, **k: nullcontext({}))
+    monkeypatch.setattr(capacity, 'check_window', lambda *a: {})
+    monkeypatch.setattr(capacity, 'used_bytes', lambda p: 100)
     monkeypatch.setattr(contract, 'run_probe', source_probe)
     monkeypatch.setattr(contract, '_run_candidate_service', source_preparation)
     monkeypatch.setattr(contract, '_ordinary_command', lambda *args, **kwargs: True)
@@ -472,7 +456,7 @@ def test_tagged_release_requires_refusal_only_for_exact_promise_or_missing_schem
 
 
 @pytest.mark.parametrize('strict', [False, True])
-def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pass(tmp_path, monkeypatch, strict):
+def test_source_fixture_proves_unsupported_reader_refusal_is_not_a_capability_pass(tmp_path, monkeypatch, strict):
     predecessor, writer, candidate, _ = _source_control(monkeypatch, tmp_path, None, supported=False)
     args = dict(expected_version='source-control', candidate=candidate, history_python=writer, strict=strict)
     if strict:

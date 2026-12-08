@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import sqlite3
 import struct
@@ -96,40 +97,26 @@ def seed_phone(home: Path) -> dict:
 # output image: 5 main sections / 3 private sections, one index each, 4 KiB
 # pages, with headroom for small payload variation. CI also reports actuals.
 PROJECTION_MAX = {'main': 64 * 1024, 'private': 48 * 1024}
-MIN_BULK_GROWTH = 16 * 1024 * 1024
 
 
-def source_facts(home: Path) -> dict:
-    """Snapshot the extractor's declared input rows before the product starts."""
-    from storage import device_evidence_slice as fmt
-    from storage import device_private_namespace as ns
-    from storage.device_cutover import MAIN_TABLES, PREFIX
-
+def source_facts(home: Path, paired_device: str) -> dict:
+    probe = runpy.run_path(str(Path(__file__).with_name('sqlite_device_v1_oracle.py')))
     main = home / 'state/vibe.sqlite'
     private = home / 'state/mobile/mobile.sqlite3'
-    with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as reg, \
-            closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as phone:
-        # Read the released names through TEMP views; nothing is restamped or
-        # written to either source. The output is independently verified later.
-        for db, aliases in ((reg, {t: PREFIX + t for t in MAIN_TABLES}), (phone, ns.TABLES)):
-            for old, new in aliases.items():
-                if db.execute('SELECT 1 FROM main.sqlite_schema WHERE name=?', (old,)).fetchone():
-                    db.execute(f'CREATE TEMP VIEW {new} AS SELECT * FROM main.{old}')
-            db.execute('BEGIN')
-        reg.create_function('device_utf8', 1, fmt.valid_utf8, deterministic=True)
-        reg.text_factory = phone.text_factory = fmt.Text
-        receipts = {}
-        for role, specs in fmt.SCHEMAS.items():
-            receipts[role] = {}
-            for spec in specs:
-                rows = fmt.Stream()
-                for row in fmt._source_rows(spec, role, reg, phone):
-                    rows.add(row)
-                receipts[role][spec.name] = rows.receipt()
-    if receipts['private']['devices'][0] < 1 or receipts['private']['requests'][0] < 1:
-        raise RuntimeError('Projection comparison requires real phone and request rows')
-    return {'sections': receipts, 'bytes': {'main': main.stat().st_size, 'private': private.stat().st_size},
+    return {'sections': probe['released_rows'](main, private, paired_device), 'paired_device': paired_device,
+            'bytes': {'main': main.stat().st_size, 'private': private.stat().st_size},
             'inodes': {role: [p.stat().st_dev, p.stat().st_ino] for role, p in [('main', main), ('private', private)]}}
+
+
+def verify_paired_device(home: Path, source: dict) -> None:
+    """Read the live private store, not just the retained projection."""
+    private = home / 'state/mobile/mobile.sqlite3'
+    with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+        row = db.execute('SELECT id,instance_id,credential_hash,revoked_at,created_at '
+                         'FROM device_private_devices WHERE id=?', (source['paired_device'],)).fetchone()
+    expected = [tuple(row) for row in source['sections']['private']['devices'] if row[0] == source['paired_device']]
+    if len(expected) != 1 or row != expected[0] or row[3] is not None:
+        raise RuntimeError('The live private store lost or changed the released phone enrollment')
 
 
 def verify_projection_image(image: Path, role: str, sections: dict) -> None:
@@ -174,13 +161,16 @@ def projection_files(home: Path, source: dict) -> dict:
         size = image.stat().st_size
         if not 0 < size <= PROJECTION_MAX[role] or size * 2 >= source['bytes'][role]:
             raise RuntimeError(f'{role} projection exceeds the fixed v1 or relative source bound')
-        if hashlib.sha256(image.read_bytes()).hexdigest() != info['sha256'] or info['sections'] != source['sections'][role]:
-            raise RuntimeError(f'{role} projection does not match the retained file and released source rows')
+        if hashlib.sha256(image.read_bytes()).hexdigest() != info['sha256']:
+            raise RuntimeError(f'{role} projection does not match the committed manifest')
         verify_projection_image(image, role, info['sections'])
+        oracle = runpy.run_path(str(Path(__file__).with_name('sqlite_device_v1_oracle.py')))
+        oracle['verify_rows'](image, role, source['sections'][role])
         sizes[role] = {'bytes': size, 'tables': sorted(info['sections']), 'sections': info['sections']}
     for role, path in [('main', main), ('private', mobile / 'mobile.sqlite3')]:
         if [path.stat().st_dev, path.stat().st_ino] != source['inodes'][role]:
             raise RuntimeError(f'Candidate replaced the original {role} database')
+    verify_paired_device(home, source)
     return {'stage': str(stage), 'published': str(directory), 'retained': _retained(receipt), 'images': sizes,
             'source_bytes': source['bytes'], 'max_image_bytes': max(i['bytes'] for i in sizes.values()),
             'total_image_bytes': sum(i['bytes'] for i in sizes.values()), 'manifest_bytes': len(raw)}

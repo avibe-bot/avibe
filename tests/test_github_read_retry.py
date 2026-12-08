@@ -5,7 +5,6 @@ clock keeps retries fast without removing the real subprocess/parser path.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
@@ -13,7 +12,6 @@ import sys
 import pytest
 
 from scripts import release_asset_download as downloads
-from scripts import sqlite_predecessor_contract as contract
 from tests.test_release_asset_download import retry_clock  # noqa: F401
 
 
@@ -58,6 +56,13 @@ PREDECESSOR = {"tag_name": "v3.2.4", "published_at": "2026-11-01T00:00:00Z", "dr
 SUCCESS = {"stdout": json.dumps([[PREDECESSOR]])}
 
 
+def _read_release():
+    [page] = json.loads(downloads.run_gh_read('api', 'repos/test/repo/releases?per_page=100', '--paginate', '--slurp'))
+    if not page:
+        raise RuntimeError('No published predecessor')
+    return page[0]
+
+
 @pytest.mark.parametrize("message", [
     "gh: Service Unavailable (HTTP 503)",
     "gh: jwt:expired (HTTP 618)",
@@ -65,9 +70,9 @@ SUCCESS = {"stdout": json.dumps([[PREDECESSOR]])}
     "read tcp: connection reset by peer",
     "error connecting to api.github.com",
 ])
-def test_predecessor_api_retries_real_gh_failure_then_uses_only_complete_output(fake_gh, retry_clock, message):
+def test_releases_api_retries_real_gh_failure_then_uses_only_complete_output(fake_gh, retry_clock, message):
     calls = fake_gh({"code": 1, "stderr": message, "stdout": "partial response"}, SUCCESS)
-    assert contract.previous_release("test/repo") == PREDECESSOR
+    assert _read_release() == PREDECESSOR
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
     assert recorded == [["api", "repos/test/repo/releases?per_page=100", "--paginate", "--slurp"]] * 2
     assert retry_clock.sleeps == [1.5]
@@ -84,7 +89,7 @@ def test_predecessor_api_retries_real_gh_failure_then_uses_only_complete_output(
 def test_permanent_gh_errors_fail_immediately_with_the_original_reason(fake_gh, retry_clock, message):
     calls = fake_gh({"code": 1, "stderr": message, "stdout": "secondary rate limit"}, SUCCESS)
     with pytest.raises(RuntimeError, match="GitHub read failed") as error:
-        contract.previous_release("test/repo")
+        _read_release()
     assert message in str(error.value)
     assert len(calls.read_text().splitlines()) == 1
     assert retry_clock.sleeps == []
@@ -93,7 +98,7 @@ def test_permanent_gh_errors_fail_immediately_with_the_original_reason(fake_gh, 
 def test_gh_transient_exhaustion_is_three_attempts(fake_gh, retry_clock):
     calls = fake_gh({"code": 1, "stderr": "gh: Bad Gateway (HTTP 502)"})
     with pytest.raises(RuntimeError, match="attempt 3/3"):
-        contract.previous_release("test/repo")
+        _read_release()
     assert len(calls.read_text().splitlines()) == 3
     assert retry_clock.sleeps == [1.5, 2.5]
 
@@ -102,7 +107,7 @@ def test_gh_transient_exhaustion_is_three_attempts(fake_gh, retry_clock):
 def test_successful_transport_with_invalid_release_contract_is_never_retried(fake_gh, retry_clock, body, error):
     calls = fake_gh({"stdout": body}, SUCCESS)
     with pytest.raises(error):
-        contract.previous_release("test/repo")
+        _read_release()
     assert len(calls.read_text().splitlines()) == 1 and retry_clock.sleeps == []
 
 
@@ -116,7 +121,7 @@ def test_gh_retry_uses_remaining_wall_budget(monkeypatch, retry_clock):
 
     monkeypatch.setattr(downloads.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="30s"):
-        contract.previous_release("test/repo")
+        _read_release()
     assert calls == [30.0] and retry_clock.now == 30.0 and retry_clock.sleeps == []
 
 
@@ -128,71 +133,12 @@ def test_gh_rate_limits_never_retry_ahead_of_server_or_beyond_budget(fake_gh, re
         diagnostic += f"\nRetry-After: {retry_after}"
     calls = fake_gh({"code": 1, "stderr": diagnostic}, SUCCESS)
     if retries:
-        assert contract.previous_release("test/repo") == PREDECESSOR
+        assert _read_release() == PREDECESSOR
         assert len(calls.read_text().splitlines()) == 2
     else:
         with pytest.raises(RuntimeError, match="retry budget"):
-            contract.previous_release("test/repo")
+            _read_release()
         assert len(calls.read_text().splitlines()) == 1 and retry_clock.sleeps == []
-
-
-@pytest.mark.parametrize("failure", [None, "digest", "reader", "changed", "unproved_compact", "unproved_migration", "candidate"])
-def test_predecessor_download_replaces_partial_file_but_never_retries_contract(fake_gh, retry_clock, monkeypatch, failure):
-    # This fake release/reader proves epoch 2. Pin its source proof too rather
-    # than accidentally coupling download/retry behavior to the current build.
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", None if failure == "candidate" else 2)
-    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3 if failure == "unproved_compact" else None)
-    content = b"complete wheel fixture"
-    digest = "0" * 64 if failure == "digest" else hashlib.sha256(content).hexdigest()
-    release = {**PREDECESSOR, "assets": [{"name": "avibe_os-3.2.4-py3-none-any.whl", "digest": f"sha256:{digest}"}]}
-    final = {**release, "tag_name": "v3.2.5"} if failure == "changed" else release
-    calls = fake_gh(
-        {"stdout": json.dumps([[release]])},
-        {"code": 1, "stderr": "read tcp: connection reset by peer", "asset": "partial"},
-        {"asset": content.decode()},
-        {"asset": content.decode()},
-        {"stdout": json.dumps([[final]])},
-    )
-    history = {**release, 'tag_name': 'v3.2.11', 'assets': [
-        {'name': 'avibe_os-3.2.11-py3-none-any.whl', 'digest': f'sha256:{digest}'}]}
-    monkeypatch.setattr(contract, '_stable_release', lambda *_args: history)
-    monkeypatch.setattr(contract, '_install_wheel', lambda _wheel, venv: venv / 'bin/python')
-    monkeypatch.setattr(contract, '_build_candidate', lambda work: work / 'candidate/bin/python')
-    monkeypatch.setattr(contract, '_verify_pre_cut', lambda *_args: 3)
-    verified = []
-
-    real_verify = contract.verify_predecessor
-
-    def verify(*args, **kwargs):
-        verified.append(True)
-        if failure == "reader":
-            raise RuntimeError("reader contract mismatch")
-        if failure == "candidate":
-            return real_verify(*args, **kwargs)
-        return contract.BuildCapabilities(None if failure == "unproved_migration" else 2, None)
-
-    def broken_candidate(python, action, home, *, current=False):
-        if action == "identity":
-            return {"version": "3.2.4", "storage": str(python.parent.parent / "storage"), "supported_epochs": [1, 2, 3]}
-        assert action == 'contract-profile'
-        raise RuntimeError('candidate fixture unavailable')
-
-    monkeypatch.setattr(contract, "run_probe", broken_candidate)
-    monkeypatch.setattr(contract, "_verify_migration", lambda *_args: None)
-    monkeypatch.setattr(contract, "activate_build", lambda *_args: pytest.fail("must not touch the build literals"))
-    monkeypatch.setattr(contract, "verify_predecessor", verify)
-    if failure:
-        with pytest.raises(RuntimeError, match={"digest": "checksum mismatch", "reader": "reader contract mismatch",
-                                               "changed": "changed during verification", "candidate": "candidate fixture unavailable",
-                                               "unproved_migration": "enables head no-copy", "unproved_compact": "enables compact writes"}[failure]):
-            contract.main(['--repo', 'test/repo', '--release-tag', 'v3.2.6', '--activate'])
-    else:
-        assert contract.main(["--repo", "test/repo"]) == 0
-    recorded = [json.loads(line) for line in calls.read_text().splitlines()]
-    assert len(recorded) == (3 if failure == 'digest' else 4 if failure in ('reader', 'candidate') else 5)
-    assert len(verified) == (0 if failure == "digest" else 1)
-    assert recorded[1] == recorded[2] and "--clobber" in recorded[1]
-    assert retry_clock.sleeps == [1.5]
 
 
 def test_only_read_only_gh_operations_can_use_retries():

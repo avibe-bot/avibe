@@ -6,18 +6,28 @@ inputs:
   release-tag:
     description: Release tag whose immediately previous published binary is verified
     required: true
+  activate:
+    description: Apply the proven build literals (false for rehearsal)
+    default: 'true'
 
 runs:
   using: composite
   steps:
-    - name: Run predecessor contract
-      # Historical source tags without this contract retain their original behavior.
-      if: hashFiles('scripts/sqlite_predecessor_contract.py') != ''
+    - name: Run bounded predecessor contract
+      # A missing bounded runner must block packaging, not turn into a skip.
       shell: bash
       env:
-        GH_TOKEN: ${{ github.token }}
         RELEASE_TAG: ${{ inputs.release-tag }}
+        ACTIVATE: ${{ inputs.activate }}
       run: |
         set -euo pipefail
-        python scripts/sqlite_predecessor_contract.py \
-          --repo "$GITHUB_REPOSITORY" --release-tag "$RELEASE_TAG" --activate
+        args=(--repo "$GITHUB_REPOSITORY" --release-tag "$RELEASE_TAG")
+        case "$ACTIVATE" in
+          true) args+=(--activate) ;;
+          false) ;;
+          *) exit 2 ;;
+        esac
+        env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" \
+          AVIBE_BUILD_TAG="${AVIBE_BUILD_TAG:-}" \
+          SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION:-}" \
+          AVIBE_DISPOSABLE_SQLITE_RUNNER=1 bash scripts/run_sqlite_predecessor_contract.sh "${args[@]}"

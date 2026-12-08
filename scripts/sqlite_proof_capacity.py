@@ -1,0 +1,110 @@
+"""Admission and measurement for the disposable SQLite release-proof volume."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+
+MIB = 1024 * 1024
+# Enough separation to tell a full allocated main image from available space.
+MAIN_GAP = 64 * MIB
+FLOOR_HEADROOM = 4 * MIB
+
+
+def _mounts():
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        entry, fs = line.split(' - ', 1)
+        _, _, device, root, path, options, *_ = entry.split()
+        kind, origin, _ = fs.split()
+        path = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), path)
+        yield device, root, Path(path), options.split(','), kind, origin
+
+
+def verify_volume(volume: Path) -> int:
+    if sys.platform != 'linux' or os.getuid() == 0 or os.geteuid() != os.getuid():
+        raise RuntimeError('The capacity proof needs an unprivileged Linux runner')
+    volume = volume.resolve(strict=True)
+    entry = volume.stat()
+    device = f'{os.major(entry.st_dev)}:{os.minor(entry.st_dev)}'
+    mounted = False
+    for number, root, path, options, kind, origin in _mounts():
+        if (path == volume and root == '/' and number == device and kind == 'ext4'
+               and re.fullmatch(r'/dev/loop[0-9]+', origin) and {'rw', 'nodev', 'nosuid'} <= set(options)):
+            mounted = True
+        if 'rw' in options and path != volume:
+            raise RuntimeError('Unexpected writable mount in the capacity-proof namespace')
+    if not mounted or entry.st_uid != os.getuid() or not os.access(volume, os.W_OK | os.X_OK):
+        raise RuntimeError('The capacity proof requires a dedicated writable ext4 loop mount')
+    return entry.st_dev
+
+
+def _space(volume: Path) -> tuple[int, int, int]:
+    fs = os.statvfs(volume)
+    return fs.f_bavail * fs.f_frsize, (fs.f_blocks - fs.f_bfree) * fs.f_frsize, fs.f_frsize
+
+
+def volume_numbers(volume: Path, floor: int, allocated: int) -> dict:
+    free, used, _ = _space(volume)
+    f = os.statvfs(volume)
+    return {'floor_bytes': floor, 'main_allocated_bytes': allocated, 'available_bytes': free,
+            'volume_usable_bytes': f.f_blocks * f.f_frsize, 'used_bytes_before': used}
+
+
+def used_bytes(path: Path) -> int:
+    return _space(path)[1]
+
+
+def _check_destinations(volume: Path, home: Path, env: dict, device: int) -> None:
+    for target in (home, home / 'state', home / 'state/mobile', home / 'state/backups',
+                   *(Path(env[key]) for key in ('HOME', 'AVIBE_HOME', 'TMPDIR', 'SQLITE_TMPDIR', 'XDG_RUNTIME_DIR',
+                                                'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME'))):
+        if not target.resolve().is_relative_to(volume) or target.is_symlink():
+            raise RuntimeError('Proof destination escapes the bounded volume')
+        existing = target if target.exists() else target.parent
+        if existing.stat().st_dev != device:
+            raise RuntimeError('Proof destination is not on the bounded volume')
+
+
+def allocated_main(db: Path, device: int) -> int:
+    entry = db.lstat()
+    if (entry.st_dev != device or not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
+            or entry.st_blocks * 512 < entry.st_size):
+        raise RuntimeError('Proof main database must be a fully allocated single file on the volume')
+    return entry.st_blocks * 512
+
+
+def check_window(volume: Path, db: Path, floor: int) -> dict:
+    allocated = allocated_main(db, volume.stat().st_dev)
+    numbers = volume_numbers(volume, floor, allocated)
+    free, _, unit = _space(volume)
+    if not floor <= free <= floor + FLOOR_HEADROOM + unit or allocated - free < MAIN_GAP:
+        raise RuntimeError('Actual free space is outside the proof window')
+    return numbers
+
+
+@contextmanager
+def constrain(volume: Path, home: Path, env: dict, *, floor: int):
+    """Leave a narrow free-space window, without filling any backing filesystem."""
+    volume = volume.resolve(strict=True)
+    device = verify_volume(volume)
+    _check_destinations(volume, home, env, device)
+    allocated = allocated_main(home / 'state/vibe.sqlite', device)
+    target = floor + FLOOR_HEADROOM
+    if allocated - target < MAIN_GAP:
+        raise RuntimeError('The physically allocated main database is too small for the capacity proof')
+    free, _, unit = _space(volume)
+    amount = (free - target) // unit * unit
+    if amount <= 0:
+        raise RuntimeError('Not enough starting capacity on the disposable volume')
+    ballast = volume / '.sqlite-proof-reserve'
+    with ballast.open('xb') as file:
+        try:
+            os.posix_fallocate(file.fileno(), 0, amount)
+            os.fsync(file.fileno())
+            if os.fstat(file.fileno()).st_blocks * 512 < amount:
+                raise RuntimeError('Capacity reserve was not physically allocated')
+            yield check_window(volume, home / 'state/vibe.sqlite', floor)
+        finally:
+            ballast.unlink()
