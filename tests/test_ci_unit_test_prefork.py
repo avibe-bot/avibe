@@ -336,9 +336,30 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
                 "    caplog.clear()\n"
                 "    logging.getLogger('diag.after_ctx').info('AFTER_CTX_INFO')\n"
                 "    assert caplog.records == []\n"
+                "def _emit_via_helper(log):\n"
+                "    log.info('HELPER_STACKLEVEL_INFO', stacklevel=2)\n"
+                "def test_enabled_info_and_log_preserve_caller_metadata(caplog):\n"
+                "    log = logging.getLogger('diag.caller')\n"
+                "    with caplog.at_level(logging.INFO, logger='diag.caller'):\n"
+                "        log.info('DIRECT_INFO')\n"
+                "        log.log(logging.INFO, 'DIRECT_LOG')\n"
+                "        _emit_via_helper(log)\n"
+                "    assert [(r.funcName, r.filename) for r in caplog.records] == [\n"
+                "        ('test_enabled_info_and_log_preserve_caller_metadata', 'test_passing_info.py'),\n"
+                "        ('test_enabled_info_and_log_preserve_caller_metadata', 'test_passing_info.py'),\n"
+                "        ('test_enabled_info_and_log_preserve_caller_metadata', 'test_passing_info.py'),\n"
+                "    ]\n"
             ),
             "test_failing_fixture_info.py": (
                 "import logging, os, pathlib, pytest\n"
+                "def _log_redacted_error():\n"
+                "    q = 'synthetic-' + 'query-secret'\n"
+                "    u = 'synthetic-' + 'url-secret'\n"
+                "    b = 'sk-synthetic-' + 'bearer-999'\n"
+                "    try:\n"
+                "        raise RuntimeError(f'upstream https://mcp.example/mcp/?tavilyApiKey={q} Authorization: Bearer {b}')\n"
+                "    except RuntimeError:\n"
+                "        logging.getLogger('diag.opener').info('failed request url=https://mcp.example/mcp/?api_key=%s', u, exc_info=True)\n"
                 "@pytest.fixture\n"
                 "def prepared_state():\n"
                 "    logging.getLogger('diag.fixture').info('fixture_setup_info_marker state=starting')\n"
@@ -346,6 +367,7 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
                 "def test_fails_with_info(prepared_state):\n"
                 f"    pathlib.Path({str(pid_dir)!r}, 'fail').write_text(str(os.getpid()))\n"
                 "    logging.getLogger('diag.opener').info('device_storage_start state=%s reason=census pid=4242', prepared_state)\n"
+                "    _log_redacted_error()\n"
                 "    assert prepared_state == 'ready'\n"
             ),
         },
@@ -372,10 +394,15 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
     assert int(dispatches["tests/test_failing_fixture_info.py"]["pid"]) == fail_pid
     assert "Starting tests/" not in result.stderr
 
-    # Failing fixture test displays captured INFO logs (from both fixture setup and call).
+    # Failing fixture test displays captured INFO logs (from both fixture setup and call)
+    # and redacts credentials from rendered messages and exception tracebacks.
     assert "Captured INFO log call" in result.stdout
     assert "INFO diag.fixture: fixture_setup_info_marker state=starting" in result.stdout
     assert "INFO diag.opener: device_storage_start state=waiting reason=census pid=4242" in result.stdout
+    assert "failed request url=https://mcp.example/mcp/" in result.stdout
+    assert "synthetic-query-secret" not in result.stdout
+    assert "synthetic-url-secret" not in result.stdout
+    assert "sk-synthetic-bearer-999" not in result.stdout
 
     # Passing tests emit no INFO log output and preserve default caplog behavior.
     assert "test_pass_quiet PASSED" in result.stdout
@@ -384,6 +411,7 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
     assert "test_caplog_logger_scoped_info_ignores_unrelated_loggers PASSED" in result.stdout
     assert "test_caplog_captures_explicitly_enabled_named_logger_without_set_level PASSED" in result.stdout
     assert "test_caplog_at_level_info_restores_warning_threshold_on_exit PASSED" in result.stdout
+    assert "test_enabled_info_and_log_preserve_caller_metadata PASSED" in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stderr
     assert "CAPLOG_OPTIN_INFO" not in result.stdout

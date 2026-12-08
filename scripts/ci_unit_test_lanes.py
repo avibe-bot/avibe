@@ -59,6 +59,7 @@ DEFAULT_TMPFS_DIR = "/dev/shm"
 MIN_TMPFS_FREE_BYTES = 2 * 1024**3
 MAX_FAILURE_LOG_LINES = 200
 MAX_FAILURE_LOG_LINE_CHARS = 4000
+_MAX_RAW_BUFFERED_LINE_CHARS = 65536
 # Test files that depend on default disk filesystem semantics (user.* xattr
 # support and ext4 relatime st_atime_ns preservation; Linux 6.x /dev/shm tmpfs
 # alters st_atime_ns on reads even when user.* xattrs are supported).
@@ -351,6 +352,26 @@ def _utc_timestamp(epoch_seconds: float | None = None) -> str:
     return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{dt.microsecond // 1000:03d}Z"
 
 
+def _redact_failure_log_text(text: str) -> str:
+    """Apply Avibe's provider/diagnostic redaction to rendered failure logs on failure only."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    added_root = repo_root not in sys.path
+    if added_root:
+        sys.path.append(repo_root)
+    try:
+        from core.agent_core.ai.errors import redact_provider_text
+
+        return redact_provider_text(text)
+    except Exception:
+        return text
+    finally:
+        if added_root:
+            try:
+                sys.path.remove(repo_root)
+            except ValueError:
+                pass
+
+
 class _BoundedFailureLogHandler(logging.Handler):
     """Capture INFO+ log records in a bounded ring buffer for failed tests."""
 
@@ -377,8 +398,8 @@ class _BoundedFailureLogHandler(logging.Handler):
         except Exception:
             return
         for raw_line in formatted.splitlines() or [""]:
-            if len(raw_line) > MAX_FAILURE_LOG_LINE_CHARS:
-                raw_line = raw_line[: MAX_FAILURE_LOG_LINE_CHARS - 3] + "..."
+            if len(raw_line) > _MAX_RAW_BUFFERED_LINE_CHARS:
+                raw_line = raw_line[: _MAX_RAW_BUFFERED_LINE_CHARS - 3] + "..."
             self._total_lines += 1
             self._lines.append(raw_line)
 
@@ -407,9 +428,14 @@ class _BoundedFailureLogHandler(logging.Handler):
                 ]
             self._lines.clear()
             self._total_lines = 0
-            return "\n".join(lines)
         finally:
             self.release()
+        redacted = _redact_failure_log_text("\n".join(lines))
+        bounded = [
+            line[: MAX_FAILURE_LOG_LINE_CHARS - 3] + "..." if len(line) > MAX_FAILURE_LOG_LINE_CHARS else line
+            for line in redacted.splitlines()
+        ]
+        return "\n".join(bounded[: self._max_lines])
 
 
 def _inherits_root_threshold(logger: logging.Logger) -> bool:
@@ -480,7 +506,13 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
                 sinfo = None
                 if kwargs.get("stack_info"):
                     try:
-                        _, _, _, sinfo = logger.findCaller(True, kwargs.get("stacklevel", 1))
+                        stacklevel = kwargs.get("stacklevel", 1)
+                        effective_stacklevel = (
+                            max(1, stacklevel) + 2
+                            if isinstance(stacklevel, int) and not isinstance(stacklevel, bool)
+                            else 3
+                        )
+                        _, _, _, sinfo = logger.findCaller(True, effective_stacklevel)
                     except Exception:
                         sinfo = None
                 record = logger.makeRecord(
@@ -512,16 +544,23 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
             orig_log = logging.Logger.log
             orig_call_handlers = logging.Logger.callHandlers
 
+            def _bump_stacklevel(kwargs: dict) -> dict:
+                stacklevel = kwargs.get("stacklevel", 1)
+                if isinstance(stacklevel, int) and not isinstance(stacklevel, bool):
+                    return {**kwargs, "stacklevel": max(1, stacklevel) + 1}
+                return kwargs
+
             def _wrapped_info(logger: logging.Logger, msg, *args, **kwargs) -> None:
                 if logger.isEnabledFor(logging.INFO):
-                    orig_info(logger, msg, *args, **kwargs)
+                    orig_info(logger, msg, *args, **_bump_stacklevel(kwargs))
                     return
                 plugin._record_dropped(logger, logging.INFO, msg, args, kwargs)
 
             def _wrapped_log(logger: logging.Logger, level, msg, *args, **kwargs) -> None:
                 if isinstance(level, int) and level >= logging.INFO and not logger.isEnabledFor(level):
                     plugin._record_dropped(logger, level, msg, args, kwargs)
-                orig_log(logger, level, msg, *args, **kwargs)
+                    return
+                orig_log(logger, level, msg, *args, **_bump_stacklevel(kwargs))
 
             def _wrapped_call_handlers(logger: logging.Logger, record: logging.LogRecord) -> None:
                 if plugin._active and record.levelno >= logging.INFO and _reaches_root(logger):
