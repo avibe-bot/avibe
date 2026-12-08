@@ -7264,10 +7264,23 @@ def _stored_platform_secret(platform: str, field: str) -> str:
     return consumer_value(config, f"sys.im.{platform}.default.{field}")
 
 
-def _stored_platform_field(platform: str, field: str, default: str = "") -> str:
-    platform_config = _stored_platform_config(platform)
-    value = getattr(platform_config, field, default) if platform_config else default
-    return value if isinstance(value, str) else default
+def _lark_credentials(app_id: str, app_secret: str, domain: str) -> tuple[str, str, str]:
+    """Resolve missing fields from one snapshot, never mix a saved secret with a changed app or domain."""
+    if app_id and app_secret:
+        return app_id, app_secret, domain or "feishu"
+    try:
+        config = load_config()
+    except FileNotFoundError:
+        return app_id, app_secret, domain or "feishu"
+    owner = getattr(config, "lark", None)
+    saved_id = getattr(owner, "app_id", "")
+    saved_domain = getattr(owner, "domain", "feishu")
+    app_id, domain = app_id or saved_id, domain or saved_domain
+    if not app_secret and (app_id, domain) == (saved_id, saved_domain):
+        from vibe.system_secrets import consumer_value
+
+        app_secret = consumer_value(config, "sys.im.lark.default.app_secret")
+    return app_id, app_secret, domain
 
 
 def slack_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
@@ -7386,7 +7399,7 @@ def discord_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
 
 
 async def discord_auth_test_async(bot_token: str, proxy_url: str | None = None) -> dict:
-    bot_token = bot_token or _stored_platform_secret("discord", "bot_token")
+    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
     try:
         data = await _discord_api_get_async(bot_token, "users/@me", proxy_url=proxy_url)
         return {"ok": True, "response": data}
@@ -7401,7 +7414,7 @@ def telegram_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
 
 
 async def telegram_auth_test_async(bot_token: str, proxy_url: str | None = None) -> dict:
-    bot_token = bot_token or _stored_platform_secret("telegram", "bot_token")
+    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "telegram", "bot_token")
     try:
         from vibe.proxy import resolve_proxy
 
@@ -7467,7 +7480,7 @@ def discord_list_guilds(bot_token: str) -> dict:
 
 
 async def discord_list_guilds_async(bot_token: str) -> dict:
-    bot_token = bot_token or _stored_platform_secret("discord", "bot_token")
+    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
     try:
         data = await _discord_api_get_async(bot_token, "users/@me/guilds")
         return {"ok": True, "guilds": data}
@@ -16743,12 +16756,10 @@ async def _lark_tenant_token_via_aiohttp(url: str, body: bytes, headers: dict, p
 def lark_auth_test(
     app_id: str,
     app_secret: str,
-    domain: str = "feishu",
+    domain: str = "",
     proxy_url: str | None = None,
 ) -> dict:
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
     from vibe.proxy import resolve_proxy
 
     proxy = resolve_proxy(proxy_url)
@@ -16764,7 +16775,7 @@ def lark_auth_test(
 async def lark_auth_test_async(
     app_id: str,
     app_secret: str,
-    domain: str = "feishu",
+    domain: str = "",
     proxy_url: str | None = None,
 ) -> dict:
     """Test Lark/Feishu app credentials. Only returns ok/error, never exposes token.
@@ -16773,9 +16784,7 @@ async def lark_auth_test_async(
     connects directly and bypasses it — that limitation is surfaced by
     ``modules/im/feishu.py`` once at adapter start.
     """
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = await asyncio.to_thread(_lark_credentials, app_id, app_secret, domain)
     from vibe.proxy import resolve_proxy
 
     proxy = resolve_proxy(proxy_url)
@@ -16791,15 +16800,13 @@ async def lark_auth_test_async(
 def lark_list_chats(
     app_id: str,
     app_secret: str,
-    domain: str = "feishu",
+    domain: str = "",
     force: bool = False,
     include_not_returned: bool = False,
 ) -> dict:
     from core import chat_discovery
 
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
     return chat_discovery.channels_response(
         "lark",
         app_id=app_id,
@@ -17111,13 +17118,11 @@ _temp_ws_lock = __import__("threading").Lock()
 _temp_ws_connection = None
 
 
-def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "feishu") -> dict:
+def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "") -> dict:
     """Start a temporary WebSocket connection so the Feishu console shows the long-connection option."""
     global _temp_ws_connection
 
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
     with _temp_ws_lock:
         # Stop any existing temp connection first
         if not _stop_temp_ws_internal():

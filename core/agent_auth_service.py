@@ -3254,60 +3254,27 @@ class AgentAuthService:
                     env=self._build_claude_full_subprocess_env(force_oauth=True),
                 )
 
-        default_auth_mode = "oauth-personal" if backend == "antigravity" else "oauth"
-        try:
-            config = getattr(self.controller, "config", None)
-            target = getattr(getattr(config, "agents", None), backend, None)
-            saver = getattr(config, "save", None) if config is not None else None
-            if target is not None and callable(saver):
-                try:
-                    from config.v2_config import CONFIG_LOCK
+        from vibe.system_secrets import SystemSecretStore
 
-                    with CONFIG_LOCK:
-                        target.auth_mode = default_auth_mode
-                        target.api_key = None
-                        # Drop the relay base_url too: if the user
-                        # signed in via OAuth after this, the stored
-                        # base_url would still get injected as
-                        # ``ANTHROPIC_BASE_URL`` / Codex provider
-                        # override, sending OAuth requests to a relay
-                        # that only accepts API keys (401).
-                        target.base_url = None
-                        # Sign-out is a full reset of saved codex auth
-                        # state — the OAuth-transition relay marker goes
-                        # with it (Codex-only field; setattr no-ops on
-                        # backends without it via the getattr guard).
-                        if backend == "codex":
-                            target.oauth_relay_marker = None
-                        # Sign out is an explicit user choice — flip
-                        # the marker so ``build_claude_subprocess_env``
-                        # honors ``auth_mode == "oauth"`` strictly
-                        # and strips inherited ``ANTHROPIC_*`` env vars
-                        # (Codex-only field; setattr is a no-op for
-                        # other backends).
-                        if backend == "claude":
-                            target.auth_mode_set = True
-                        if backend == "antigravity":
-                            target.gcp_project = None
-                            target.gcp_location = None
-                        saver()
-                except ImportError:
-                    target.auth_mode = default_auth_mode
-                    target.api_key = None
-                    target.base_url = None
-                    if backend == "codex":
-                        target.oauth_relay_marker = None
-                    if backend == "claude":
-                        target.auth_mode_set = True
-                    if backend == "antigravity":
-                        target.gcp_project = None
-                        target.gcp_location = None
-                    saver()
-        except Exception as err:  # noqa: BLE001
-            # Disk state has already been cleared; surface the V2Config
-            # write failure but report partial success so the UI shows
-            # the auth as removed (which is the user-visible truth).
-            logger.warning("Failed to clear V2Config after remove for %s: %s", backend, err)
+        def clear_saved_auth(config) -> None:
+            target = getattr(config.agents, backend)
+            target.auth_mode = "oauth-personal" if backend == "antigravity" else "oauth"
+            target.api_key = None
+            target.base_url = None
+            if backend == "codex":
+                target.oauth_relay_marker = None
+            elif backend == "claude":
+                target.auth_mode_set = True
+            else:
+                target.gcp_project = target.gcp_location = None
+
+        # Native logout does not remove a V2 key. Retire it and its companion
+        # settings in one lock-fresh transaction, without opening the envelope.
+        try:
+            await _native_auth_thread(SystemSecretStore().update_backend, backend, None, clear_saved_auth)
+        except Exception:
+            logger.warning("Could not finish saved credential removal for %s", backend, exc_info=True)
+            return {"ok": False, "error": "remove_failed"}
 
         if backend == "antigravity":
             await _native_auth_thread(bump_antigravity_auth_epoch)
@@ -5044,7 +5011,8 @@ class AgentAuthService:
                     backend == "codex"
                     and auth_mode == "oauth"
                     and (
-                        bool(getattr(cfg_target, "api_key", None))
+                        bool(getattr(cfg_target, "api_key_ref", None))
+                        or bool(getattr(cfg_target, "api_key", None))
                         or bool(getattr(cfg_target, "base_url", None))
                         or getattr(cfg_target, "oauth_relay_marker", None) is not None
                         or captured_codex_relay is not None
@@ -5093,7 +5061,12 @@ class AgentAuthService:
             # synchronous file I/O. Keep both the fresh-snapshot decision and
             # the mutation inside the worker, but do not block the ASGI loop
             # that services OAuth polling and unrelated UI requests.
-            await _native_auth_thread(update_config_fields, _apply_auth_fields)
+            if backend == "codex" and auth_mode == "oauth":
+                from vibe.system_secrets import SystemSecretStore
+
+                await _native_auth_thread(SystemSecretStore().update_backend, backend, None, _apply_auth_fields)
+            else:
+                await _native_auth_thread(update_config_fields, _apply_auth_fields)
 
             if applied.get("skip"):
                 return
@@ -5107,6 +5080,9 @@ class AgentAuthService:
                     setattr(obj, "auth_mode_set", True)
                 if applied["needs_codex_oauth_cleanup"]:
                     setattr(obj, "api_key", None)
+                    for sidecar in ("api_key_ref", "api_key_generation", "api_key_masked"):
+                        if hasattr(obj, sidecar):
+                            setattr(obj, sidecar, None)
                     setattr(obj, "base_url", None)
                     setattr(obj, "oauth_relay_marker", applied["resolved_marker"])
 

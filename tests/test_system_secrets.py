@@ -367,6 +367,114 @@ async def test_antigravity_status_probes_sealed_key_without_changing_stored_pres
     assert not fake.rpc_methods() and store.config_path.read_bytes() == before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["discord_auth", "discord_guilds", "telegram_auth", "lark_auth"])
+async def test_saved_platform_probe_resolves_off_loop(custody, monkeypatch, route):
+    import threading
+    from unittest.mock import AsyncMock
+    from config.v2_config import LarkConfig, TelegramConfig, update_config_fields
+    from vibe.system_secrets import SystemSecretStore
+
+    platform = route.split("_")[0]
+    store, calls = custody
+    if platform == "telegram":
+        update_config_fields(lambda cfg: setattr(cfg, "telegram", TelegramConfig()))
+    elif platform == "lark":
+        update_config_fields(lambda cfg: setattr(cfg, "lark", LarkConfig(app_id="fixture-app", domain="lark")))
+    field = "app_secret" if platform == "lark" else "bot_token"
+    key = f"sys.im.{platform}.default.{field}"
+    value = "123456:platform-probe-fixture" if platform == "telegram" else "platform-probe-fixture"
+    store.put_and_commit({key: value})
+    loop_thread = threading.get_ident()
+    resolve = SystemSecretStore.resolve
+
+    def worker_resolve(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, "custody read on request loop"
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(SystemSecretStore, "resolve", worker_resolve)
+    transport = AsyncMock(return_value="fixture-result")
+    if platform == "lark":
+        monkeypatch.setattr(api, "_lark_tenant_token_async", transport)
+        result = await api.lark_auth_test_async("", "")
+        assert transport.await_args.args == ("fixture-app", value, "lark")
+        # A draft for a different app or host must not borrow the saved secret.
+        for draft_id, draft_domain in (("other-app", "lark"), ("fixture-app", "feishu")):
+            await api.lark_auth_test_async(draft_id, "", draft_domain)
+            assert transport.await_args.args == (draft_id, "", draft_domain)
+    else:
+        monkeypatch.setattr(api, "_telegram_get_me" if platform == "telegram" else "_discord_api_get_async", transport)
+        probe = {"discord_auth": api.discord_auth_test_async, "discord_guilds": api.discord_list_guilds_async,
+                 "telegram_auth": api.telegram_auth_test_async}[route]
+        result = await probe("")
+        assert transport.await_args.args[0] == value
+    assert result["ok"] and calls == [[key]] and value not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend,transition", [("antigravity", "logout"), ("claude", "logout"),
+                                                  ("codex", "logout"), ("codex", "oauth")])
+async def test_native_credential_removal_retires_saved_generation(custody, monkeypatch, backend, transition):
+    from unittest.mock import AsyncMock
+    from core import agent_auth_service as auth
+    from config.v2_config import update_config_fields
+
+    store, calls = custody
+    key = f"sys.agent.{backend}.default.api_key"
+    store.put_and_commit({key: "fixture-former-account"})
+    saved = BY_KEY[key].owner(V2Config.load(store.config_path))
+    envelope = store.path(key, saved.api_key_generation)
+    service = auth.AgentAuthService(api._WebControllerStub())
+    monkeypatch.setattr(service, "_run_utility_command", AsyncMock(return_value=(True, None)))
+    monkeypatch.setattr(service, "_clear_claude_settings_env_for_logout", AsyncMock(return_value=None))
+    monkeypatch.setattr(auth, "logout_antigravity_via_acp", AsyncMock(return_value=(True, None)))
+    monkeypatch.setattr(service, "_capture_codex_relay_for_oauth", lambda: (None, False))
+    monkeypatch.setattr(service, "_clear_codex_api_key_for_oauth", AsyncMock())
+    def direct_config(cfg):
+        cfg.language = "zh"
+        if backend in {"codex", "claude"}:
+            cfg.model_hub.agents[backend].mode = "direct"
+
+    update_config_fields(direct_config)
+    if transition == "logout":
+        assert await service.remove_web_auth(backend) == {"ok": True}
+    else:
+        await service._persist_backend_auth_mode(backend, "oauth", strict=True)
+    config = V2Config.load(store.config_path)
+    after = BY_KEY[key].owner(config)
+    assert not after.api_key and not after.api_key_ref and not after.api_key_generation and not after.api_key_masked
+    assert not envelope.exists() and config.language == "zh" and not calls
+
+
+@pytest.mark.asyncio
+async def test_native_history_uses_only_the_saved_gemini_key(custody, tmp_path):
+    from config.v2_config import update_config_fields
+    from modules.agents.native_sessions.antigravity import AntigravityNativeSessionProvider
+    from tests.helpers.antigravity_harness import FakeAgyAuthFixture
+
+    store, calls = custody
+    fake = FakeAgyAuthFixture(tmp_path)
+    fake.set_config({"expected_api_key": "fixture-gemini-history"})
+    fake.set_state(authenticated=False)
+    key = "sys.agent.antigravity.default.api_key"
+
+    def select(cfg):
+        cfg.agents.antigravity.auth_mode = "gemini-api-key"
+        cfg.agents.antigravity.cli_path = str(fake.binary)
+
+    update_config_fields(select)
+    store.put_and_commit({key: "fixture-gemini-history", DISCORD: "discord-history-fixture"})
+    provider = AntigravityNativeSessionProvider()
+    entries = await provider.list_metadata_async(str(fake.root))
+    assert [entry.native_session_id for entry in entries] == ["sess-existing"]
+    assert calls == [[key]] and fake.rpc_methods() == ["initialize", "authenticate", "session/list"]
+    cfg = V2Config.load(store.config_path)
+    assert not cfg.agents.antigravity.api_key
+    store.path(key, cfg.agents.antigravity.api_key_generation).unlink()
+    fake.clear_logs()
+    assert await provider.list_metadata_async(str(fake.root)) == [] and not fake.invocations()
+
+
 def test_detached_reader_rotation_unpair_and_missing_current(custody):
     store, _ = custody
     store.put_and_commit({SLACK: "xoxb-before-fixture"})

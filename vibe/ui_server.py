@@ -11812,7 +11812,7 @@ async def lark_auth_test():
     result = await api.lark_auth_test_async(
         payload.get("app_id", ""),
         payload.get("app_secret", ""),
-        payload.get("domain", "feishu"),
+        payload.get("domain", ""),
         proxy_url=payload.get("proxy_url"),
     )
     return jsonify(result)
@@ -11827,7 +11827,7 @@ def lark_chats():
         api.lark_list_chats(
             payload.get("app_id", ""),
             payload.get("app_secret", ""),
-            payload.get("domain", "feishu"),
+            payload.get("domain", ""),
             force=payload.get("force", False) or request.args.get("force") == "1",
             include_not_returned=bool(payload.get("include_not_returned", False)),
         )
@@ -11841,7 +11841,7 @@ def lark_temp_ws_start():
     payload = request.json or {}
     return jsonify(
         api.lark_temp_ws_start(
-            payload.get("app_id", ""), payload.get("app_secret", ""), payload.get("domain", "feishu")
+            payload.get("app_id", ""), payload.get("app_secret", ""), payload.get("domain", "")
         )
     )
 
@@ -11913,7 +11913,7 @@ async def wechat_qr_login_start():
 
     result = await auth.start_login(
         base_url=WECHAT_QR_LOGIN_BASE_URL,
-        local_token_list=_load_wechat_local_tokens(),
+        local_token_list=await asyncio.to_thread(_load_wechat_local_tokens),
     )
     if result.get("ok") is False:
         return jsonify(result), 500
