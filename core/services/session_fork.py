@@ -216,7 +216,7 @@ def reserve_forked_session(
     logic and ignore ``self_fork``; they refuse ``as_of``.
     """
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
 
     from sqlalchemy import select
 

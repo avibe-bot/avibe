@@ -5,8 +5,9 @@ import pytest
 from vibe.authorization import (
     AuthorizationContext,
     InstanceAuthorizationError,
-    _EDITOR_HTTP_NAMESPACES,
+    _MEMBER_HTTP_NAMESPACES,
     _MEMBER_HTTP_RULES,
+    _MEMBER_WORKBENCH_HTTP_RULES,
     _REMOTE_ACCESS_HTTP_NAMESPACE,
     _REMOTE_ACCESS_MEMBER_HTTP_RULES,
     _VIEWER_HTTP_NAMESPACES,
@@ -67,22 +68,22 @@ _PRE_MEMBER_EDITOR_VIEWER_CAPABILITIES = {
 
 
 def test_capabilities_depend_on_instance_role_not_origin_or_membership() -> None:
-    for role in ("viewer", "editor", "member", "owner"):
+    for role in ("viewer", "member", "owner"):
         local = _context(role, remote=False)
         remote = _context(role, remote=True, source="organization_group")
         assert local.capability_projection() == remote.capability_projection()
 
     viewer = _context("viewer", remote=True, source="organization_group")
-    editor = _context("editor", remote=True, source="organization_group")
     member = _context("member", remote=True, source="organization_group")
     owner = _context("owner", remote=True, source="organization_group")
     assert viewer.can_read_instance and not viewer.can_chat
     assert not viewer.can_use_resource("agent")
-    assert editor.can_chat and editor.can_use_resource("agent")
-    assert editor.can_use_files and editor.can_use_terminal
-    assert not editor.can_manage_instance
+    assert not viewer.can_use_files and not viewer.can_use_terminal
+    assert not viewer.can_manage_instance and not viewer.can_use_system
+    assert member.can_chat and member.can_use_resource("agent")
+    assert member.can_use_files and member.can_use_terminal
     assert member.can_manage_instance and member.can_use_system
-    assert member.has_role("editor") and member.can_use_resource("agent")
+    assert member.has_role("member") and member.can_use_resource("agent")
     assert not member.can_manage_access_members
     assert not member.is_instance_owner
     assert owner.can_manage_instance and owner.can_use_system
@@ -90,13 +91,30 @@ def test_capabilities_depend_on_instance_role_not_origin_or_membership() -> None
 
 
 def test_editor_and_viewer_capabilities_match_pre_member_master() -> None:
-    """Editor/viewer bits stay bitwise-equal to master; new keys may appear."""
+    """Viewer stays bitwise-equal to master; former Editor capabilities never shrink on Member."""
 
-    for role, expected in _PRE_MEMBER_EDITOR_VIEWER_CAPABILITIES.items():
-        projection = _context(role, remote=True).capability_projection()
-        for key, value in expected.items():
-            assert projection[key] is value, (role, key)
-        assert projection["can_manage_access_members"] is False
+    viewer = _context("viewer", remote=True).capability_projection()
+    for key, value in _PRE_MEMBER_EDITOR_VIEWER_CAPABILITIES["viewer"].items():
+        assert viewer[key] is value, ("viewer", key)
+    assert viewer["can_manage_access_members"] is False
+    assert viewer["can_use_model_hub_reset_cards"] is False
+
+    legacy_editor = context_from_session_payload(
+        {
+            "sub": "legacy-editor",
+            "vibe_instance_role": "editor",
+            "vibe_instance_access_source": "email",
+        }
+    )
+    assert legacy_editor.instance_role == "member"
+    member = _context("member", remote=True).capability_projection()
+    assert legacy_editor.capability_projection() == member
+    for key, value in _PRE_MEMBER_EDITOR_VIEWER_CAPABILITIES["editor"].items():
+        if value:
+            assert member[key] is True, ("member", key)
+    assert member["is_instance_owner"] is False
+    assert member["can_manage_access_members"] is False
+    assert member["can_use_model_hub_reset_cards"] is False
 
 
 def test_member_is_owner_minus_member_management() -> None:
@@ -122,6 +140,11 @@ def test_unknown_instance_role_fails_closed() -> None:
     projection = context.capability_projection()
     assert all(value is False for value in projection.values())
 
+    # Unnormalized legacy "editor" is dropped as an internal instance role;
+    # only verified wire payloads alias it to "member".
+    raw_editor = _context("editor", remote=True)
+    assert all(value is False for value in raw_editor.capability_projection().values())
+
 
 def test_pre_member_payload_without_member_role_still_loads() -> None:
     context = context_from_session_payload(
@@ -131,9 +154,11 @@ def test_pre_member_payload_without_member_role_still_loads() -> None:
             "vibe_instance_access_source": "email",
         }
     )
-    assert context.instance_role == "editor"
+    assert context.instance_role == "member"
     assert context.can_chat
-    assert not context.can_manage_instance
+    assert context.can_manage_instance
+    assert not context.can_manage_access_members
+    assert not context.is_instance_owner
 
 
 def test_member_session_payload_is_accepted() -> None:
@@ -177,11 +202,12 @@ def test_context_from_session_payload_keeps_role_and_acl_claims() -> None:
             "vibe_group_ids": ["group-a"],
         }
     )
-    assert context.instance_role == "editor"
+    assert context.instance_role == "member"
     assert context.group_ids == frozenset({"group-a"})
     assert context.is_organization_instance
     assert context.can_chat
-    assert not context.can_manage_instance
+    assert context.can_manage_instance
+    assert not context.can_manage_access_members
 
 
 def test_context_from_session_payload_only_recognizes_known_instance_kinds() -> None:
@@ -201,7 +227,7 @@ def test_context_from_session_payload_only_recognizes_known_instance_kinds() -> 
 
 
 def test_http_policy_is_role_only_and_unknown_api_routes_fail_closed() -> None:
-    editor_routes = (
+    member_routes = (
         ("GET", "/api/agents"),
         ("GET", "/api/files/list"),
         ("PUT", "/api/files/write"),
@@ -214,8 +240,8 @@ def test_http_policy_is_role_only_and_unknown_api_routes_fail_closed() -> None:
         ("DELETE", "/api/harness/watches/watch-1"),
         ("GET", "/api/browse/favorites"),
     )
-    for method, path in editor_routes:
-        assert http_authorization_policy(method, path).minimum_role == "editor"
+    for method, path in member_routes:
+        assert http_authorization_policy(method, path).minimum_role == "member"
 
     for method, path in (("GET", "/api/future-owner-capability"), ("DELETE", "/api/control")):
         assert http_authorization_policy(method, path).minimum_role == "owner"
@@ -234,16 +260,16 @@ def test_http_policy_is_role_only_and_unknown_api_routes_fail_closed() -> None:
 
 
 def test_advertised_capability_namespaces_cover_current_and_future_routes() -> None:
-    """Every advertised Editor/Viewer surface is a namespace, not a case list.
+    """Every advertised Member/Viewer surface is a namespace, not a case list.
 
     A newly added Skills, Vault, Harness, Files, Dock, Terminal, System Schedule,
     or Web Push route must inherit the same Instance role as the rest of that capability.
-    The member surface is the opposite shape: an explicit allow-list, so an
-    unknown API fails closed to Owner along with allowlist mutation,
-    pairing-identity writes, and bulk Agent onboarding.
+    Remaining Member surfaces use explicit allow-lists, so an unknown API fails
+    closed to Owner along with allowlist mutation, pairing-identity writes, and
+    bulk Agent onboarding.
     """
 
-    assert _EDITOR_HTTP_NAMESPACES == (
+    assert _MEMBER_HTTP_NAMESPACES == (
         "/api/skills",
         "/api/vault",
         "/api/files",
@@ -256,7 +282,7 @@ def test_advertised_capability_namespaces_cover_current_and_future_routes() -> N
         "/api/web-push",
     )
 
-    editor_examples = (
+    member_workbench_examples = (
         ("POST", "/api/skills"),
         ("POST", "/api/skills/update"),
         ("POST", "/api/skills/preview"),
@@ -292,16 +318,16 @@ def test_advertised_capability_namespaces_cover_current_and_future_routes() -> N
         ("POST", "/api/show-pages/session-1/access-settings/read"),
         ("POST", "/api/show-pages/session-1/access-settings/apply"),
         # The Web UI's ShowPageShareControl reads the page it can mutate;
-        # editors must keep GET access (regression: PR #1606 round 1).
+        # Members must keep GET access (regression: PR #1606 round 1).
         ("GET", "/api/show-pages/session-1"),
         # Read-only model catalogs behind Chat's route picker and the Agents
-        # detail panel. Editor-tier because the picker is an editor surface.
+        # detail panel.
         ("GET", "/api/models/agents/claude/models"),
         ("GET", "/api/claude/models"),
         ("GET", "/api/codex/models"),
     )
-    for method, path in editor_examples:
-        assert http_authorization_policy(method, path).minimum_role == "editor", path
+    for method, path in member_workbench_examples:
+        assert http_authorization_policy(method, path).minimum_role == "member", path
 
     viewer_examples = (
         ("POST", "/api/sessions/session-1/mark-read"),
@@ -398,9 +424,15 @@ def test_member_reachable_routes_are_bounded_by_declaration() -> None:
     from vibe.ui_server import app
 
     def _member_declared(method: str, path: str) -> bool:
+        if any(path == ns or path.startswith(f"{ns}/") for ns in _MEMBER_HTTP_NAMESPACES):
+            return True
         return any(
             rule_method == method and pattern.fullmatch(path)
-            for rule_method, pattern in (*_MEMBER_HTTP_RULES, *_REMOTE_ACCESS_MEMBER_HTTP_RULES)
+            for rule_method, pattern in (
+                *_MEMBER_HTTP_RULES,
+                *_MEMBER_WORKBENCH_HTTP_RULES,
+                *_REMOTE_ACCESS_MEMBER_HTTP_RULES,
+            )
         )
 
     seen_member = False
@@ -417,7 +449,7 @@ def test_member_reachable_routes_are_bounded_by_declaration() -> None:
             swept += 1
             policy = http_authorization_policy(method, path)
             assert policy is not None, f"{method} {path}"
-            assert policy.minimum_role in {"viewer", "editor", "member", "owner"}, f"{method} {path}"
+            assert policy.minimum_role in {"viewer", "member", "owner"}, f"{method} {path}"
             if policy.minimum_role == "member":
                 seen_member = True
                 assert _member_declared(method, path), (
@@ -443,12 +475,10 @@ def test_agents_page_load_reads_are_admitted_for_every_rank_that_sees_the_page()
     while the route is deliberately Owner, and the backend model catalogs the
     detail panel loads were classified by nobody and so fell to the Owner
     default. The property is stated over the ranks rather than over a list of
-    fixed cases: whoever can reach the surface can complete its load. Chat's
-    route picker shares the catalog loader and is an editor surface, so editor is
-    the floor for the catalogs; the rest of the page is member management.
+    fixed cases: whoever can reach the surface can complete its load. Member is
+    the floor for both the catalogs and the rest of the page; Viewer stays denied.
 
-    OpenCode provider management is available to Member; Editor retains its
-    existing typed-model fallback.
+    OpenCode provider management is available to Member.
     """
 
     page_load_reads = (
@@ -464,17 +494,16 @@ def test_agents_page_load_reads_are_admitted_for_every_rank_that_sees_the_page()
         ("GET", "/api/codex/models"),
     )
 
-    for role in ("editor", "member", "owner"):
-        context = _context(role, remote=True)
-        for method, path in catalog_reads:
-            minimum_role = http_authorization_policy(method, path).minimum_role
-            assert minimum_role is not None and context.has_role(minimum_role), f"{role} {path}"
-
     for role in ("member", "owner"):
         context = _context(role, remote=True)
         for method, path in (*page_load_reads, *catalog_reads):
             minimum_role = http_authorization_policy(method, path).minimum_role
             assert minimum_role is not None and context.has_role(minimum_role), f"{role} {path}"
+    viewer = _context("viewer", remote=True)
+    for method, path in (*page_load_reads, *catalog_reads):
+        minimum_role = http_authorization_policy(method, path).minimum_role
+        assert minimum_role == "member", path
+        assert not viewer.has_role(minimum_role), f"viewer {path}"
     assert http_authorization_policy("GET", "/api/backend/opencode/providers").minimum_role == "member"
     # Bulk onboarding claims ownership and remains Owner-only.
     owner_only_page_neighbours = (
@@ -489,7 +518,7 @@ def test_agents_page_load_reads_are_admitted_for_every_rank_that_sees_the_page()
 
 def test_backend_catalog_surface_follows_the_agent_management_boundary() -> None:
     catalog_surface = (
-        ("GET", "/api/models/agents/claude/models", "editor"),
+        ("GET", "/api/models/agents/claude/models", "member"),
         ("GET", "/api/models/agents/claude/models/candidates", "member"),
         ("PUT", "/api/models/agents/claude/models", "member"),
         ("GET", "/api/models/catalog/models-dev", "member"),
@@ -497,7 +526,7 @@ def test_backend_catalog_surface_follows_the_agent_management_boundary() -> None
     for method, path, role in catalog_surface:
         assert http_authorization_policy(method, path).minimum_role == role
 
-    assert not _context("editor", remote=True).has_role("member")
+    assert not _context("viewer", remote=True).has_role("member")
     assert _context("member", remote=True).has_role("member")
 
     source_model_mutations = (
@@ -523,14 +552,13 @@ def test_all_registered_model_hub_routes_follow_instance_management_roles() -> N
     assert ("POST", "/api/models/sources/sample-1/reenable") in endpoints
     assert ("POST", "/api/models/hosted-tools/web_search/services/sample-1/retry") in endpoints
     for method, path in endpoints:
-        picker = method == "GET" and re.fullmatch(r"/api/models/agents/[^/]+/models", path)
         minimum_role = http_authorization_policy(method, path).minimum_role
         # Using a reset card spends a consumable: the Owner role, not the Member role of other changes.
         card_use = method == "POST" and path == "/api/models/sources/sample-1/reset-cards/use"
-        assert minimum_role == ("owner" if card_use else "editor" if picker else "member"), (method, path)
+        assert minimum_role == ("owner" if card_use else "member"), (method, path)
         for kind in ("personal", "organization"):
             for organization_role in ("owner", "admin", "member", None):
-                for role in ("owner", "member", "editor", "viewer", None):
+                for role in ("owner", "member", "viewer", None):
                     context = AuthorizationContext(
                         instance_role=role,
                         instance_kind=kind,
@@ -540,7 +568,7 @@ def test_all_registered_model_hub_routes_follow_instance_management_roles() -> N
                     expected = (
                         role == "owner"
                         if card_use
-                        else role in {"owner", "member"} or bool(picker and role == "editor")
+                        else role in {"owner", "member"}
                     )
                     assert context.has_role(minimum_role) is expected, (
                         kind, organization_role, role, method, path,
@@ -572,26 +600,30 @@ def test_model_hub_source_model_ids_can_contain_slashes(method: str) -> None:
 
 def test_workbench_events_follow_role_boundaries() -> None:
     viewer = _context("viewer", remote=True)
-    editor = _context("editor", remote=True)
+    legacy_editor = context_from_session_payload(
+        {
+            "sub": "legacy-editor",
+            "vibe_instance_role": "editor",
+            "vibe_instance_access_source": "email",
+        }
+    )
     member = _context("member", remote=True)
     owner = _context("owner", remote=True)
     assert can_receive_workbench_event(viewer, "message.new")
-    for context in (viewer, editor, member, owner):
+    for context in (viewer, legacy_editor, member, owner):
         assert can_receive_workbench_event(context, "message.updated")
     assert not can_receive_workbench_event(viewer, "queue.updated")
-    assert can_receive_workbench_event(editor, "queue.updated")
-    # An Editor uses Runs, Harness definitions and Vault, so these instance-wide
-    # invalidations are admitted for them as bare refetch signals. What an Editor
-    # then sees is decided by the refetch under their own authority, and the
-    # payload filter strips any publisher identifier riding along.
-    assert can_receive_workbench_event(editor, "runs.updated")
-    assert can_receive_workbench_event(editor, "definitions.updated")
-    assert can_receive_workbench_event(editor, "vaults.updated")
     assert not can_receive_workbench_event(viewer, "runs.updated")
-    assert can_receive_workbench_event(member, "runs.updated")
-    assert can_receive_workbench_event(member, "definitions.updated")
-    assert can_receive_workbench_event(member, "vaults.updated")
-    assert not can_receive_workbench_event(member, "future.management.event")
+    assert not can_receive_workbench_event(viewer, "definitions.updated")
+    assert not can_receive_workbench_event(viewer, "vaults.updated")
+    assert not can_receive_workbench_event(viewer, "remote_access.quality.changed")
+    for context in (legacy_editor, member):
+        assert can_receive_workbench_event(context, "queue.updated")
+        assert can_receive_workbench_event(context, "runs.updated")
+        assert can_receive_workbench_event(context, "definitions.updated")
+        assert can_receive_workbench_event(context, "vaults.updated")
+        assert can_receive_workbench_event(context, "remote_access.quality.changed")
+        assert not can_receive_workbench_event(context, "future.management.event")
     assert can_receive_workbench_event(owner, "runs.updated")
     assert not can_receive_workbench_event(viewer, "future.management.event")
 
@@ -601,7 +633,7 @@ def test_service_role_guard_defaults_to_instance_owner() -> None:
     assert local.instance_role == "owner"
     assert local.is_instance_owner
     with pytest.raises(InstanceAuthorizationError):
-        require_instance_role(_context("viewer", remote=True), "editor")
+        require_instance_role(_context("viewer", remote=True), "member")
 
 
 def test_session_service_mutations_recheck_instance_role() -> None:
@@ -627,7 +659,7 @@ def test_advertised_manage_capabilities_are_honored_by_service_guards() -> None:
     advertised management surface, so it stays on Owner identity.
     """
 
-    for role in ("viewer", "editor", "member", "owner"):
+    for role in ("viewer", "member", "owner"):
         context = _context(role, remote=True)
         if context.can_manage_projects:
             assert require_instance_role(context, "member") is context
@@ -648,7 +680,7 @@ def test_bulk_agent_onboarding_follows_owner_identity() -> None:
 
     from core.vibe_agents import VibeAgentAccessError, _require_agent_onboarding_access
 
-    for role in ("viewer", "editor", "member", "owner"):
+    for role in ("viewer", "member", "owner"):
         context = _context(role, remote=True)
         if context.is_instance_owner:
             assert _require_agent_onboarding_access(context) is context
@@ -770,9 +802,9 @@ def test_registered_remote_access_writes_default_to_owner(monkeypatch, tmp_path)
     """Every registered /api/remote-access write is owner unless it is a named ops route.
 
     Introspect the live router so a newly added pair/unpair/settings sibling
-    fails this test until it is classified. Viewer and editor stay 403 on the
-    whole namespace, matching master. Member keeps the operations that cannot
-    change pairing identity.
+    fails this test until it is classified. Viewer stays 403 on the whole
+    namespace, matching master. Member (and verified legacy wire editor) keeps
+    the operations that cannot change pairing identity.
     """
 
     from tests.ui_server_test_helpers import csrf_headers, remote_session_cookie, save_config
@@ -814,7 +846,8 @@ def test_registered_remote_access_writes_default_to_owner(monkeypatch, tmp_path)
         for method, path in routes:
             response = _request_remote_access(client, method, path, headers)
             policy_role = http_authorization_policy(method, path).minimum_role
-            admitted = _context(role, remote=True).has_role(policy_role or "owner")
+            effective_role = "member" if role == "editor" else role
+            admitted = _context(effective_role, remote=True).has_role(policy_role or "owner")
             if http_authorization_policy(method, path).direct_loopback_only:
                 # This transport constraint precedes session/role authorization.
                 assert response.status_code == 403, (role, method, path)
@@ -904,9 +937,9 @@ def test_registered_access_administration_routes_are_owner_only(monkeypatch, tmp
     Enumerated from the live router rather than from a list of known routes, so a
     bind-code, bound-user, or onboarding sibling added later is covered the day it
     is registered -- it inherits Owner from the unknown-route default and only a
-    deliberate ``_MEMBER_HTTP_RULES`` entry can widen it. Editor and viewer stay
-    403 across the whole set, matching master, where every one of these routes was
-    already above their rank.
+    deliberate ``_MEMBER_HTTP_RULES`` entry can widen it. Viewer stays 403
+    across the whole set, matching master, and Member (including verified legacy
+    wire editor) stays 403 on every Owner-only route.
     """
 
     from tests.ui_server_test_helpers import (
@@ -957,7 +990,8 @@ def test_registered_access_administration_routes_are_owner_only(monkeypatch, tmp
                 kwargs["json"] = {}
             response = client.request(method, request_path, **kwargs)
             policy_role = http_authorization_policy(method, request_path).minimum_role
-            admitted = _context(role, remote=True).has_role(policy_role or "owner")
+            effective_role = "member" if role == "editor" else role
+            admitted = _context(effective_role, remote=True).has_role(policy_role or "owner")
             if admitted:
                 assert response.status_code != 403, f"{role} {method} {request_path}"
             else:
@@ -966,7 +1000,7 @@ def test_registered_access_administration_routes_are_owner_only(monkeypatch, tmp
 
 
 def test_agent_cli_install_follows_instance_management(monkeypatch, tmp_path) -> None:
-    """Both managers reach the host operation; Editor/Viewer cannot."""
+    """Both managers (and verified legacy wire editor alias) reach the host operation; Viewer cannot."""
 
     from tests.ui_server_test_helpers import (
         csrf_headers,
@@ -1023,15 +1057,15 @@ def test_agent_cli_install_follows_instance_management(monkeypatch, tmp_path) ->
             if method != "GET":
                 kwargs["json"] = {}
             response = client.request(method, path, **kwargs)
-            if role in {"owner", "member"}:
+            if role in {"owner", "member", "editor"}:
                 assert response.status_code == 200, f"{role} {method} {path}"
                 assert response.get_json()["ok"] is True, f"{role} {method} {path}"
             else:
                 assert response.status_code == 403, f"{role} {method} {path}"
                 assert response.get_json()["error"] == "instance_access_forbidden"
 
-    assert reached == [("start", "claude"), ("status", "job-1")] * 2, (
-        "only manager legs may reach the install handler"
+    assert reached == [("start", "claude"), ("status", "job-1")] * 3, (
+        "only manager legs (and legacy wire editor alias) may reach the install handler"
     )
 
 
@@ -1243,7 +1277,7 @@ def test_member_can_set_instance_default_agent(monkeypatch, tmp_path) -> None:
     """Default selection follows Agent management at service and HTTP layers.
 
     Member may point routing at any Agent it can manage, including one narrower
-    than the instance audience. Editor and Viewer stay denied. The default stays
+    than the instance audience. Viewer stays denied. The default stays
     advisory: per-principal degradation remains covered in
     ``tests/test_resource_acl_agents.py``.
     """
@@ -1272,12 +1306,11 @@ def test_member_can_set_instance_default_agent(monkeypatch, tmp_path) -> None:
             backend="codex",
             user_context=member,
         )
-        for role in ("viewer", "editor"):
-            with pytest.raises(VibeAgentAccessError):
-                store.set_default_agent_name(
-                    private_agent.name,
-                    user_context=_context(role, remote=True),
-                )
+        with pytest.raises(VibeAgentAccessError):
+            store.set_default_agent_name(
+                private_agent.name,
+                user_context=_context("viewer", remote=True),
+            )
         assert store.get_default_agent_name() == before
         store.set_default_agent_name(private_agent.name, user_context=member)
         assert store.get_default_agent_name() == private_agent.name

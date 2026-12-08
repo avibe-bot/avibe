@@ -77,7 +77,7 @@ def _admit(floor: str) -> Optional[int]:
 
 
 def main(argv: list[str]) -> int:
-    denied = _admit("editor")
+    denied = _admit("member")
     if denied is not None:
         return denied
     try:

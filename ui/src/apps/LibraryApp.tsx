@@ -63,14 +63,18 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
 }) => {
   const { t } = useTranslation();
   const controller = useShowPages();
-  const { order, pins, builtinIds: dockBuiltinIds } = useDock();
+  const { order, pins, builtinIds: dockBuiltinIds, canEdit: dockCanEdit } = useDock();
+  const canEditDock = dockCanEdit !== false;
   const fallbackBuiltinIds = useVisibleBuiltinAppIds();
   const visibleBuiltinIds = dockBuiltinIds ?? fallbackBuiltinIds;
   const openApp = useOpenApp();
-  // The legacy /admin/show-pages redirect (mobile via prop, desktop window via
-  // params) can request the AI (Show Pages) tab up front; default to Apps otherwise.
-  const startTab: LibraryTab = initialTab === 'showpages' || params?.initialTab === 'showpages' ? 'showpages' : 'apps';
+  // Read-only callers have no editable Dock and no built-in apps beyond the
+  // Library itself, so open directly on Show Pages and hide the Apps tab.
+  const startTab: LibraryTab = !canEditDock || initialTab === 'showpages' || params?.initialTab === 'showpages'
+    ? 'showpages'
+    : 'apps';
   const [tab, setTab] = useState<LibraryTab>(startTab);
+  const activeTab: LibraryTab = canEditDock ? tab : 'showpages';
 
   // Honor an external tab request — the /admin/show-pages redirect focusing an
   // already-open window bumps params.navKey — by adjusting state during render
@@ -90,16 +94,18 @@ export const LibraryApp: React.FC<{ windowId?: string; params?: Record<string, u
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface text-foreground">
       <div className="flex shrink-0 items-center gap-1 border-b border-border px-3 py-2.5 sm:px-4">
-        <TabButton active={tab === 'apps'} onClick={() => setTab('apps')} label={t('library.tab.apps')} count={appsCount} />
+        {canEditDock && (
+          <TabButton active={activeTab === 'apps'} onClick={() => setTab('apps')} label={t('library.tab.apps')} count={appsCount} />
+        )}
         <TabButton
-          active={tab === 'showpages'}
+          active={activeTab === 'showpages'}
           onClick={() => setTab('showpages')}
           label={t('library.tab.ai')}
           count={controller.pages.length}
         />
       </div>
       <div className="min-h-0 flex-1">
-        {tab === 'apps' ? (
+        {activeTab === 'apps' ? (
           <AppsView builtinIds={visibleBuiltinIds} pages={controller.pages} openApp={openApp} />
         ) : (
           <ShowPagesView

@@ -1003,6 +1003,37 @@ def test_organization_refresh_grace_expiry_and_recovery(monkeypatch, tmp_path):
     assert recovered.current is True
     assert recovered.refreshed is True
     assert recovered.payload["vibe_instance_authorization_revision"] == 42
+    assert recovered.payload["vibe_instance_role"] == "member"  # Legacy editor refresh response.
+
+
+def test_legacy_editor_reference_cookie_matches_live_member_authorization(monkeypatch, tmp_path):
+    config = _paired_config(tmp_path)
+    cookie = _organization_cookie(config)
+    identity = remote_access.parse_session_identity(config, cookie)
+    assert identity is not None
+    original_load = remote_access_authorization_service.load_reference_record
+    snapshot_role = "editor"
+
+    def load_legacy_reference(**kwargs):
+        record = original_load(**kwargs)
+        assert record is not None
+        return {
+            **record,
+            "authorization_state": "current",
+            "claims": {**record["claims"], "vibe_instance_role": snapshot_role},
+        }
+
+    monkeypatch.setattr(remote_access_authorization_service, "load_reference_record", load_legacy_reference)
+    result = remote_access.resolve_current_authorization(config, identity, allow_refresh=False)
+    assert result.current and result.payload["vibe_instance_role"] == "member"
+    # The device's on-disk revision fence is independent of role comparison.
+    monkeypatch.setattr(remote_access, "_device_health_revision_matches", lambda *_: True)
+    assert remote_access.live_authorization_is_current(config, result.payload, now=int(time.time()))
+
+    # Canonical equivalence covers only old/new Member spellings. Do not allow
+    # stale Member authority to survive a role change, even with the same SID.
+    snapshot_role = "viewer"
+    assert not remote_access.live_authorization_is_current(config, result.payload, now=int(time.time()))
 
 
 def test_unknown_instance_kind_requires_durable_backfill_before_access(

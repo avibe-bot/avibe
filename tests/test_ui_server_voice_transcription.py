@@ -537,8 +537,8 @@ def test_a_changed_answer_reaches_only_the_same_accounts_other_tabs_and_devices(
     assert published == [("voice.consent.updated", {"user_key": "local"})]
 
     payload = json.dumps({"type": "voice.consent.updated", "data": {"user_key": "remote:alice"}})
-    alice = AuthorizationContext(instance_role="editor", is_remote=True, subject="alice")
-    bob = AuthorizationContext(instance_role="editor", is_remote=True, subject="bob")
+    alice = AuthorizationContext(instance_role="member", is_remote=True, subject="alice")
+    bob = AuthorizationContext(instance_role="member", is_remote=True, subject="bob")
     viewer = AuthorizationContext(instance_role="viewer", is_remote=True, subject="alice")
     assert _workbench_event_visible_to_context(alice, "voice.consent.updated", payload)
     assert not _workbench_event_visible_to_context(bob, "voice.consent.updated", payload)

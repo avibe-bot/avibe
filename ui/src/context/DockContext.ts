@@ -12,6 +12,8 @@ export interface DockValue {
   pins: DockPin[];
   /** Authoritative visible built-in app ids from the Dock provider (server-backed when loaded). */
   builtinIds?: string[];
+  /** Whether the current caller may read/write `/api/dock/*` (pin, undock, reorder). Defaults to true. */
+  canEdit?: boolean;
   /** Whether a session's Show Page is installed (pinned). */
   isPinned: (sessionId: string) => boolean;
   /** Whether a Dock id (built-in or `show:<id>`) is currently in the Dock. */

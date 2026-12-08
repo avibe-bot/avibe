@@ -931,7 +931,7 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {owner && latest.length > 0 && (
+      {latest.length > 0 && (
         <SettingsPanel
           title={t('devices.list.recentActivity')}
           actions={<Button variant="text" size="compact" onClick={actions.onShowActivity}>{t('devices.list.all')}<ChevronRight /></Button>}

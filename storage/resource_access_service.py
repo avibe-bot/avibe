@@ -237,10 +237,10 @@ def resolve_resource_access_context(
 def ensure_harness_definition_write(
     user_context: ResourceUserContext | Mapping[str, Any] | None = None,
 ) -> ResourceUserContext:
-    """Require Editor role for Harness definitions, independent of request origin."""
+    """Require Member role for Harness definitions, independent of request origin."""
 
     context = resolve_resource_access_context(user_context)
-    if not context.has_role("editor"):
+    if not context.has_role("member"):
         raise ResourceAccessError(HARNESS_ACCESS_FORBIDDEN_CODE)
     return context
 
@@ -265,7 +265,7 @@ def metadata_allows_harness_runtime(
         context = resource_user_context_from_metadata(metadata)
     except ResourceAccessError:
         return False
-    return bool(context is not None and context.has_role("editor"))
+    return bool(context is not None and context.has_role("member"))
 
 
 def _normalized_snapshot_email(email: str | None) -> str | None:
@@ -777,7 +777,9 @@ def _migrate_deferred_metadata_value(
     if not isinstance(snapshot, Mapping):
         return None
     if member_repair_cutoff is not None:
-        # Attribute an old Member authorization snapshot, not an immutable row.
+        # Attribute an old *stored* Member authorization snapshot, not an immutable row.
+        # Do not normalize this provenance predicate: the compatibility alias
+        # must not expand the set eligible for the historical binding repair.
         # Authorization re-snapshot and timestamped lifecycle writes advance
         # updated_at; diagnostics and stable-Agent rewrites can preserve it.
         # Current lifecycle checks still apply, including soft deletion.
@@ -1472,7 +1474,7 @@ def _policy_allows(
     if resource_kind in {"skill", "vault_secret"}:
         if (
             context.is_remote
-            and context.has_role("editor")
+            and context.has_role("member")
             and (context.is_active_organization_member or context.is_personal_instance)
         ):
             return True
@@ -1512,11 +1514,11 @@ def _policy_allows_management(context: ResourceUserContext, policy: Mapping[str,
     if policy is None:
         return False
     # Skills and Vault ACL rows are retained for compatibility, but MVP runtime
-    # access and management follow the Instance Editor capability directly.
+    # access and management follow the Instance Member capability directly.
     if policy.get("resource_kind") in {"skill", "vault_secret"}:
-        return context.has_role("editor")
+        return context.has_role("member")
     return bool(
-        context.has_role("editor")
+        context.has_role("member")
         and context.subject
         and context.subject == _clean_optional_string(policy.get("owner_user_id"))
     )
