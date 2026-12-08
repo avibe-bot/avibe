@@ -91,7 +91,7 @@ jobs:
           git merge-base --is-ancestor "$sha" origin/master 2>/dev/null
           git checkout --detach "$sha" >/dev/null 2>&1
           [ "$(git rev-parse HEAD)" = "$sha" ]
-          for token in testSendWithKeyboardUp main_bot_tab conversation_marker main_bot_buttons= bar_buttons=; do
+          for token in testSendWithKeyboardUp main_bot_tab conversation_marker main_bot_buttons= bar_buttons= conversation_marker= bar_kinds= composer_exists= keyboard_up=; do
             if ! grep -qF "$token" ios/AvibeRealGateUITests/SendProbeUITests.swift 2>/dev/null; then
               echo "::error::source_sha predates the Send-button probe diagnostic contract."
               exit 1
@@ -327,7 +327,10 @@ jobs:
           raw="$work/raw.log"
           bundle="$work/Probe.xcresult"
           uuid_pattern='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
-          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3}) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|composer|keyboard|send|confirmation)|verdict=blocked stage=(main_bot_tab|conversation_marker)( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?))?)'
+          bar_kind='(back|new|inbox|workbench|projects|capabilities|apps|more|settings|search|account|main-bot|switch-bot|actions|attach|voice|send|other)'
+          bar_kinds="(none|${bar_kind}(,${bar_kind}){0,8})"
+          page_diag=" bar_kinds=${bar_kinds} composer_exists=(true|false) keyboard_up=(true|false)"
+          fields="keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3})( conversation_marker=(true|false))? (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|keyboard|send|confirmation)|verdict=blocked stage=main_bot_tab( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?))?|verdict=blocked stage=conversation_marker( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?)${page_diag})?|verdict=blocked stage=composer(${page_diag})?)"
 
           run_bounded() {
             /usr/bin/python3 -I - "$@" <<'BOUNDED'
