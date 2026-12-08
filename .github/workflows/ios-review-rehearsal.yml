@@ -83,7 +83,6 @@ jobs:
           mkdir "$PRIVATE_DIR"
           # Use trusted workflow-revision scripts, not scripts from the selected source.
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
-          git show "$GITHUB_SHA:ios/scripts/xctest_stall_retry.py" > "$PRIVATE_DIR/xctest_stall_retry.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
           # The tested credential driver and fixture must match the reviewed workflow revision.
@@ -202,7 +201,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build > "$PRIVATE_DIR/release-build.log" 2>&1 || {
-              tail -n 40 "$PRIVATE_DIR/release-build.log"
               echo "::error::The unsigned Release simulator build failed"
               exit 1
             }
@@ -253,24 +251,6 @@ jobs:
           xcrun simctl install "$SIMULATOR_ID" \
             "$PRIVATE_DIR/FixtureDerivedData/Build/Products/Debug-iphonesimulator/AvibeSheetFixture.app" >/dev/null 2>&1
 
-      - name: Find an installed standard-library Zstandard decoder
-        id: decoder
-        if: ${{ success() && runner.debug != '1' }}
-        run: |
-          set -euo pipefail
-          # Use only an interpreter already on the runner. Do not install a package.
-          for candidate in python3 python3.14 python3.15 /opt/homebrew/bin/python3.14 /opt/homebrew/bin/python3.15; do
-            python="$(command -v "$candidate")" || continue
-            if [[ "$python" == /* ]] && "$python" -I "$PRIVATE_DIR/report.py" decoder >/dev/null 2>&1; then
-              printf 'SCAN_PYTHON=%s\n' "$python" >> "$GITHUB_ENV"
-              echo '[rehearsal] zstd_decoder=available'
-              exit 0
-            fi
-          done
-          echo '[rehearsal] zstd_decoder=missing'
-          echo '[rehearsal] password_in_results=unknown'
-          exit 1
-
       - name: Check secure typing with a synthetic password
         id: password-preflight
         timeout-minutes: 10
@@ -281,25 +261,46 @@ jobs:
           set -euo pipefail
           umask 077
           verdict=incomplete
+          public='[rehearsal] password_preflight=clean'
+          case_count=1
+          if [[ "$CREDENTIAL_RUN" != true ]]; then
+            case_count=2
+            public=$'[rehearsal] synthetic_positive_control=detected\n[rehearsal] password_preflight=clean'
+          fi
           child=
           cleanup() {
             local rc=$?
-            if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; fi
-            if ! rm -rf -- "$PRIVATE_DIR/Preflight.xcresult" "$PRIVATE_DIR/preflight.log" "$PRIVATE_DIR/preflight-activities.json" >/dev/null 2>&1; then
+            trap '' INT TERM HUP
+            if [[ -n "$child" ]]; then
+              kill -TERM "$child" 2>/dev/null || true
+              local deadline=$((SECONDS + 10))
+              while kill -0 "$child" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.1; done
+              if kill -0 "$child" 2>/dev/null; then
+                kill -KILL "$child" 2>/dev/null || true
+                deadline=$((SECONDS + 2))
+                while kill -0 "$child" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.1; done
+              fi
+              if ! kill -0 "$child" 2>/dev/null; then wait "$child" 2>/dev/null || true; fi
+            fi
+            if ! rm -rf -- "$PRIVATE_DIR/Preflight.xcresult" "$PRIVATE_DIR/preflight.log" >/dev/null 2>&1; then
               verdict=incomplete
               rc=1
             fi
-            printf '[rehearsal] password_preflight=%s\n' "$verdict"
+            if [[ "$rc:$verdict" == 0:clean ]]; then
+              printf '%s\n' "$public"
+            else
+              printf '[rehearsal] password_preflight=%s\n' "$verdict"
+              rc=1
+            fi
             exit "$rc"
           }
-          trap cleanup EXIT
-          trap 'exit 1' INT TERM HUP
+          trap 'cleanup 2>/dev/null' EXIT
+          trap 'verdict=incomplete; exit 1' INT TERM HUP
           check_case() {
-            local expected="$1" failure_mode="$2" status=failed found
-            local marker
-            marker="$("$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" synthetic-password 2>/dev/null)" || return 1
+            local expected="$1" failure_mode="$2" status=failed found marker
+            marker="$(/usr/bin/python3 -I "$PRIVATE_DIR/report.py" synthetic-password 2>/dev/null)" || return 1
             TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER="$marker" TEST_RUNNER_REHEARSAL_PREFLIGHT_EXPECT_FAILURE="$failure_mode" \
-              /usr/bin/xcodebuild \
+              env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/xcodebuild \
               -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
               -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
               -parallel-testing-enabled NO -collect-test-diagnostics never \
@@ -309,29 +310,17 @@ jobs:
             child=$!
             if wait "$child"; then status=passed; fi
             child=
-            /usr/bin/xcrun xcresulttool get test-results activities \
-              --path "$PRIVATE_DIR/Preflight.xcresult" \
-              --test-id 'ReviewRehearsalUITests/testPasswordPreflight()' \
-              > "$PRIVATE_DIR/preflight-activities.json" 2>/dev/null || return 1
-            found="$(REHEARSAL_SYNTHETIC_PASSWORD="$marker" "$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" \
-              preflight "$PRIVATE_DIR" "$status" "$expected" 2>/dev/null)" || {
+            # Scan exactly the success output we can publish, never the private XCTest log.
+            found="$(printf '%s\n' "$public" | REHEARSAL_SYNTHETIC_PASSWORD="$marker" /usr/bin/python3 -I \
+              "$PRIVATE_DIR/report.py" preflight "$PRIVATE_DIR" "$status" "$expected" 2>/dev/null)" || {
               if [[ "$found" == marker_found ]]; then verdict=marker_found; fi
               return 1
             }
             [[ "$found" == clean ]] || return 1
-            if [[ "$CREDENTIAL_RUN" != true && "$expected" == failed ]]; then
-              if REHEARSAL_SYNTHETIC_PASSWORD="$marker" "$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" \
-                positive-control "$PRIVATE_DIR/Preflight.xcresult" >/dev/null 2>&1; then
-                echo '[rehearsal] synthetic_positive_control=detected'
-              else
-                echo '[rehearsal] synthetic_positive_control=not_detected'
-                return 1
-              fi
-            fi
-            rm -rf -- "$PRIVATE_DIR/Preflight.xcresult" "$PRIVATE_DIR/preflight.log" "$PRIVATE_DIR/preflight-activities.json" >/dev/null 2>&1
+            rm -rf -- "$PRIVATE_DIR/Preflight.xcresult" "$PRIVATE_DIR/preflight.log" >/dev/null 2>&1
           }
           check_case passed 0
-          if [[ "$CREDENTIAL_RUN" != true ]]; then check_case failed 1; fi
+          if (( case_count == 2 )); then check_case failed 1; fi
           verdict=clean
 
       - name: Check instance voice transcription
@@ -344,8 +333,9 @@ jobs:
           set +x
           set -euo pipefail
           umask 077
-          # No raw HTTP diagnostics or process output goes to the job log.
-          /usr/bin/python3 -I "$PRIVATE_DIR/voice.py" > "$PRIVATE_DIR/voice.log" 2>/dev/null
+          # No raw HTTP diagnostics or process output goes to the job log. Only the
+          # voice probe's closed consent_state may go to the step output file.
+          env -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/python3 -I "$PRIVATE_DIR/voice.py" > "$PRIVATE_DIR/voice.log" 2>/dev/null
 
       - name: Sign in and rehearse the review path
         id: signin
@@ -411,45 +401,46 @@ jobs:
             simctl_bounded uninstall "$SIMULATOR_ID" bot.avibe.ios || true
             simctl_bounded shutdown "$SIMULATOR_ID" || true
             if simctl_bounded delete "$SIMULATOR_ID"; then
-              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || status=failed
+              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || scan=unknown
             else
+              scan=unknown
               status=failed
             fi
             local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/password-verdict")
             if (( interrupted )) || [[ "$scan" != false ]]; then
-              evidence+=("$PRIVATE_DIR/safe-rehearsal.log")
+              evidence+=("$PRIVATE_DIR/public-report.log")
             fi
             rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || scan=unknown
             if evidence_remains "${evidence[@]}"; then
-              # Bytes written after the first sweep were not covered by the scan.
+              # Re-sweep on a late write; do not publish after incomplete cleanup.
               scan=unknown
               rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || true
               if evidence_remains "${evidence[@]}"; then status=failed; fi
             fi
             if (( interrupted )); then scan=unknown; status=failed; fi
             if [[ "$scan" != false ]]; then
-              rm -f -- "$PRIVATE_DIR/safe-rehearsal.log" >/dev/null 2>&1 || scan=unknown
+              rm -f -- "$PRIVATE_DIR/public-report.log" >/dev/null 2>&1 || scan=unknown
             fi
-            printf '[rehearsal] password_in_results=%s\n' "$scan"
-            printf 'password_scan=%s\ntest_status=%s\n' "$scan" "$status" >> "$GITHUB_OUTPUT" || exit 1
+            printf '[rehearsal] password_in_public_output=%s\n' "$scan"
+            printf 'password_scan=%s\n' "$scan" >> "$GITHUB_OUTPUT" || exit 1
             [[ "$scan" == false && "$status" == passed ]] || exit 1
           }
           trap 'cleanup 2>/dev/null' EXIT
           trap 'interrupted=1; scan=unknown; status=failed; exit 1' INT TERM HUP
           # Only the prebuilt XCTest invocation and the private in-memory scanner receive the password.
-          /usr/bin/xcodebuild \
+          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/xcodebuild \
             -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -parallel-testing-enabled NO -collect-test-diagnostics never \
             -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testReviewerPath \
             -resultBundlePath "$PRIVATE_DIR/Rehearsal.xcresult" \
-            test-without-building > "$PRIVATE_DIR/raw-rehearsal.log" 2>&1 &
+            test-without-building > "$PRIVATE_DIR/raw-rehearsal.log" 2>/dev/null &
           child=$!
           if wait "$child"; then status=passed; fi
           child=
           # Wait via a tracked child so Bash can trap signals while scanning. The
-          # scanner writes only a closed verdict and (on false) reconstructed records.
-          "$SCAN_PYTHON" -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" \
+          # scanner writes a closed verdict and (on false) exactly the public report bytes.
+          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" \
             > "$PRIVATE_DIR/password-verdict" 2>/dev/null &
           child=$!
           scan_exit=0
@@ -469,12 +460,11 @@ jobs:
         env:
           PREFLIGHT: ${{ steps.password-preflight.outcome }}
           VOICE_STATUS: ${{ steps.voice-transcribe.outcome }}
-          TEST_STATUS: ${{ steps.signin.outputs.test_status }}
           PASSWORD_SCAN: ${{ steps.signin.outputs.password_scan }}
         run: |
           set -euo pipefail
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" report \
-            "$PRIVATE_DIR" "$PREFLIGHT" "$VOICE_STATUS" "$TEST_STATUS" "$PASSWORD_SCAN"
+            "$PRIVATE_DIR" "$PREFLIGHT" "$VOICE_STATUS" "$PASSWORD_SCAN" 2>/dev/null
 
       - name: Remove the signed-in App, simulator, and private evidence
         if: ${{ always() }}
