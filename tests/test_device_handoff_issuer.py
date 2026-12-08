@@ -451,7 +451,6 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
     import main as service
     from types import SimpleNamespace
     from storage.db import dispose_cached_sqlite_engines
-    from storage.device_migration_target import device_boundary
     from storage.importer import reset_ensured_sqlite_state
     from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 
@@ -460,7 +459,7 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
     private = mobile_store_path()
     copy_released_empty_file(tagged_device_seed, private, tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
-    revision = device_boundary(migrations._script_directory(migrations.alembic_config(main))).revision
+    revision = installed_head()
     try:
         with service._shipping_preparation() as prepare:
             prepare(SimpleNamespace(platform='avibe'))

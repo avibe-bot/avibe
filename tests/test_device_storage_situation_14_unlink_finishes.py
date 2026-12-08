@@ -182,11 +182,13 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
     monkeypatch.setattr(direct_certificates, 'discard_direct_certificates', lambda: None)
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
 
-    assert remote.pair('key_A', 'https://backend.test')['ok']
-    cfg = V2Config.load()
-    cfg.remote_access.vibe_cloud.enabled = False
-    cfg.save()
-    local.ensure_installation_id()
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path):
+        assert remote.pair('key_A', 'https://backend.test')['ok']
+        cfg = V2Config.load()
+        cfg.remote_access.vibe_cloud.enabled = False
+        cfg.save()
+        local.ensure_installation_id()
 
     mobile_dir = registry.parent / 'mobile'
     private_path = mobile_dir / 'mobile.sqlite3'

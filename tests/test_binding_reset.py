@@ -33,6 +33,7 @@ def released_paired_reset_base(pairing_host, monkeypatch, tagged_device_seed):
     import shutil
     from config import paths
     from storage import mobile_store
+    from tests.fixtures.registry_positions import parent_writer_context
 
     root, calls = pairing_host
     seed = tagged_device_seed('empty-file')
@@ -40,7 +41,8 @@ def released_paired_reset_base(pairing_host, monkeypatch, tagged_device_seed):
     shutil.copytree(seed, root, dirs_exist_ok=True)
     path = mobile_store.mobile_store_path()
     assert path.resolve().is_relative_to(root.resolve()) and not path.samefile(seed / 'state/mobile/mobile.sqlite3')
-    return _finish_paired_reset(root, calls, monkeypatch)
+    with parent_writer_context(monkeypatch, root):
+        return _finish_paired_reset(root, calls, monkeypatch)
 
 
 @pytest.fixture
