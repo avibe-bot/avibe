@@ -1,17 +1,13 @@
 name: Published Intel Desktop smoke
 
-# After merge, dispatch on master after Desktop Stage 2 completes and before
-# announcing the stable. The label is the manual pre-merge rehearsal only.
+# Dispatch on master after Desktop Stage 2 completes and before announcing stable.
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Published stable release tag (vX.Y.Z)
+        description: Published release tag (vX.Y.Z; v3.2.11 is the pinned rehearsal)
         required: true
         type: string
-  pull_request:
-    branches: [master]
-    types: [labeled]
 
 permissions:
   contents: read
@@ -22,22 +18,17 @@ concurrency:
 
 jobs:
   smoke:
-    if: >-
-      github.repository == 'avibe-bot/avibe' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') ||
-       (github.event_name == 'pull_request' &&
-        github.event.label.name == 'intel-desktop-smoke' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master'
     runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify, install and launch the published app
         env:
-          RELEASE_TAG: ${{ github.event_name == 'pull_request' && 'v3.2.11' || inputs.release_tag }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: python3 scripts/smoke_published_intel_desktop.py
       - name: Upload only the closed-field smoke verdict
         if: always()

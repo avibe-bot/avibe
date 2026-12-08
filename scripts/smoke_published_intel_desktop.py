@@ -115,11 +115,8 @@ def require_idle_stage2(root: Path) -> None:
 
 
 def approved_mode(tag: str, event: str) -> str:
-    require(STABLE.fullmatch(tag) is not None)
-    if event == "pull_request" and tag == LEGACY_TAG:
-        return "pinned_pre_signed_era"
-    require(event == "workflow_dispatch")
-    return "signed"
+    require(event == "workflow_dispatch" and STABLE.fullmatch(tag) is not None)
+    return "pinned_pre_signed_era" if tag == LEGACY_TAG else "signed"
 
 
 def tag_commit(tag: str, root: Path) -> str:

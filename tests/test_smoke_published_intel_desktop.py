@@ -12,12 +12,12 @@ def test_dispatch_rejects_non_stable_tags(tag):
         smoke.approved_mode(tag, "workflow_dispatch")
 
 
-def test_legacy_pin_is_one_label_rehearsal_not_a_dispatch_option():
-    assert smoke.approved_mode("v3.2.11", "pull_request") == "pinned_pre_signed_era"
-    assert smoke.approved_mode("v3.2.11", "workflow_dispatch") == "signed"
+def test_legacy_pin_is_only_for_the_exact_dispatched_tag():
+    assert smoke.approved_mode("v3.2.11", "workflow_dispatch") == "pinned_pre_signed_era"
+    assert smoke.approved_mode("v3.2.10", "workflow_dispatch") == "signed"
     assert smoke.approved_mode("v3.2.12", "workflow_dispatch") == "signed"
     with pytest.raises(ValueError):
-        smoke.approved_mode("v3.2.12", "pull_request")
+        smoke.approved_mode("v3.2.11", "pull_request")
 
 
 def test_missing_signature_fails_before_dmg_download(monkeypatch, tmp_path):
@@ -28,7 +28,7 @@ def test_missing_signature_fails_before_dmg_download(monkeypatch, tmp_path):
     monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
     monkeypatch.setenv("GITHUB_REPOSITORY", smoke.REPO)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    monkeypatch.setenv("RELEASE_TAG", "v3.2.11")
+    monkeypatch.setenv("RELEASE_TAG", "v3.2.12")
     monkeypatch.setattr(smoke, "require_idle_stage2", lambda _root: None)
     monkeypatch.setattr(smoke, "tag_commit", lambda _tag, _root: "1" * 40)
     downloaded = []
@@ -47,8 +47,8 @@ def test_missing_signature_fails_before_dmg_download(monkeypatch, tmp_path):
     assert evidence.data["verdicts"]["signed_checksums"] == "missing_asset"
     assert evidence.data["verdicts"]["launch"] == "not_run"
     assert downloaded == [
-        "Avibe_3.2.11_x86_64-apple-darwin.SHA256SUMS",
-        "Avibe_3.2.11_x86_64-apple-darwin.SHA256SUMS.sig",
+        "Avibe_3.2.12_x86_64-apple-darwin.SHA256SUMS",
+        "Avibe_3.2.12_x86_64-apple-darwin.SHA256SUMS.sig",
     ]
 
 
