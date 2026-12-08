@@ -58,13 +58,13 @@ def exact_epoch3_graph(tmp_path, monkeypatch):
     env = graph / "env.py"
     env_source = env.read_text(encoding="utf-8")
     installed_head_expression = (
-        "ScriptDirectory.from_config(alembic_config()).get_heads()"
+        "_script_directory(alembic_config()).get_heads()"
     )
     assert installed_head_expression in env_source
     env.write_text(
         env_source.replace(
             installed_head_expression,
-            f"ScriptDirectory({str(source)!r}).get_heads()",
+            f"__import__('alembic.script', fromlist=['ScriptDirectory']).ScriptDirectory({str(source)!r}).get_heads()",
         ),
         encoding="utf-8",
     )

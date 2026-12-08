@@ -119,18 +119,16 @@ def reset_ensured_sqlite_state() -> None:
 
 @lru_cache(maxsize=1)
 def _installed_schema_revision() -> str | None:
-    from alembic.script import ScriptDirectory
-    from storage.migrations import alembic_config
+    from storage.migrations import _script_directory, alembic_config
 
-    return ScriptDirectory.from_config(alembic_config()).get_current_head()
+    return _script_directory(alembic_config()).get_current_head()
 
 
 @lru_cache(maxsize=1)
 def _installed_schema_epoch() -> int:
-    from alembic.script import ScriptDirectory
-    from storage.migrations import alembic_config, declared_compatibility_epoch
+    from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
 
-    script = ScriptDirectory.from_config(alembic_config())
+    script = _script_directory(alembic_config())
     return declared_compatibility_epoch(script, set(script.get_heads()))
 
 
