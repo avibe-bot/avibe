@@ -88,7 +88,8 @@ export const BotStrip: React.FC<{
   placement?: 'sidebar' | 'page';
 }> = ({ unreadBySession, placement = 'sidebar' }) => {
   const { t } = useTranslation();
-  const { enabled, bots, atLimit, statusBySession, displayName, openProfile } = useBots();
+  const { enabled, canManage, bots, atLimit, statusBySession, displayName, openProfile } = useBots();
+  const visible = enabled && (canManage || bots.length > 0);
   const navigate = useNavigate();
   const location = useLocation();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
@@ -146,7 +147,7 @@ export const BotStrip: React.FC<{
     };
     section.addEventListener('touchmove', onTouchMove, { passive: false });
     return () => section.removeEventListener('touchmove', onTouchMove);
-  }, [enabled]);
+  }, [visible]);
   useSlideOnReorder(scrollerRef, bots.map((bot) => bot.handle).join(' '));
   // Scrolling takes the hover card away at once, and no card opens again until
   // the pointer itself moves onto an avatar: a scroll slides avatars under a
@@ -185,10 +186,11 @@ export const BotStrip: React.FC<{
     const observer = new ResizeObserver(measure);
     observer.observe(row);
     return () => observer.disconnect();
-  }, [enabled]);
+  }, [visible]);
 
-  // Inline while every avatar and "Add" fit; pinned "Add" once they do not.
-  const slots = bots.length + (atLimit ? 0 : 1);
+  // Inline while every avatar and "Add" (owner-only) fit; pinned "Add" once they do not.
+  const showAdd = canManage && !atLimit;
+  const slots = bots.length + (showAdd ? 1 : 0);
   const inline = rowWidth === null || slots * SLOT_WIDTH + (slots - 1) * SLOT_GAP + STRIP_PADDING <= rowWidth;
 
   const updateFade = useCallback(() => {
@@ -200,7 +202,7 @@ export const BotStrip: React.FC<{
     updateFade();
   }, [updateFade, bots.length, inline, rowWidth]);
 
-  if (!enabled) return null;
+  if (!visible) return null;
 
   const slotProps = (bot: Bot, index: number) => ({
     bot,
@@ -215,7 +217,7 @@ export const BotStrip: React.FC<{
     showNumber: desktopShortcuts && showNumbers && index < 9 && !desktopPetOwnsBotShortcut(index, pet.state),
   });
 
-  const addSlot = atLimit ? null : (
+  const addSlot = !showAdd ? null : (
     <div className="flex w-[50px] shrink-0 flex-col items-center gap-1">
       <button
         type="button"
@@ -270,7 +272,7 @@ export const BotStrip: React.FC<{
         </div>
         {!inline && addSlot && <div className="shrink-0 pt-1.5">{addSlot}</div>}
       </div>
-      {removing && (
+      {canManage && removing && (
         <RemoveBotDialog
           bot={removing}
           open
@@ -388,7 +390,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
-  const { openProfile } = useBots();
+  const { canManage, openProfile } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const path = botSessionPath(bot);
   const selected = location.pathname === path;
@@ -468,16 +470,17 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
     authorization.runNavigation(() => navigate(path));
   };
 
+  const showMenu = canManage && menuOpen;
   const label = unread > 0 ? t('bots.slotLabelUnread', { name, count: unread }) : name;
-  const showCard = hoverOpen && !menuOpen && !held;
+  const showCard = hoverOpen && !showMenu && !held;
   // Hold to talk (BotHold): the press is the hold's until it is a tap, a scroll, or a right-click.
   const hold = bind?.(bot);
   const voice = heldHere !== null && heldHere.phase !== 'pressing' && heldHere.phase !== 'interrupted';
   // A card or menu open over the strip holds the order, also once the pointer is on it (D13).
-  useBotOrderHold(showCard || menuOpen);
+  useBotOrderHold(showCard || showMenu);
   return (
     <Popover
-      open={showCard || menuOpen}
+      open={showCard || showMenu}
       onOpenChange={(next) => {
         if (!next) {
           setHoverOpen(false);
@@ -518,7 +521,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
             onContextMenu={(event) => {
               // A long press the hold has (a phone's menu gesture) is not the menu.
               hold?.onContextMenu(event);
-              if (event.defaultPrevented) return;
+              if (event.defaultPrevented || !canManage) return;
               event.preventDefault();
               clearTimers();
               setHoverOpen(false);
@@ -564,7 +567,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
           </span>
         </div>
       </PopoverAnchor>
-      {menuOpen ? (
+      {showMenu ? (
         <PopoverContent
           side="bottom"
           align="start"

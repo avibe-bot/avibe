@@ -4,7 +4,7 @@ import type { InboxSession, InstanceCapabilities, WorkbenchMessage, WorkbenchPro
 import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
 import type { Bot, BotAvatar, BotLimit } from '@/lib/bots';
-import { OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
+import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
 
 import { DESIGN_NOW } from './clock';
 import type { DesignSocketMessage, DesignStreamEvent } from './network';
@@ -117,19 +117,43 @@ export interface WorkbenchFixtures {
 export function apiResponses(fixtures: WorkbenchFixtures = {}): Record<string, unknown> {
   // Any write first reads a CSRF token, so every frame can draw a component that saves.
   const responses: Record<string, unknown> = { '/api/csrf-token': { csrf_token: 'design' } };
-  if (fixtures.bots) responses['/api/bots'] = { ok: true, bots: fixtures.bots, limit: fixtures.botLimit ?? botLimitOf(fixtures.bots) };
+  const capabilities = fixtures.capabilities ?? owner;
+  const isOwner = capabilities.is_instance_owner === true;
+  if (fixtures.bots) {
+    responses['/api/bots'] = isOwner
+      ? { ok: true, bots: fixtures.bots, limit: fixtures.botLimit ?? botLimitOf(fixtures.bots) }
+      : {
+          ok: true,
+          bots: fixtures.bots.map(({ handle, display_name, avatar, session_id, builtin }) => ({
+            handle,
+            display_name,
+            avatar,
+            session_id,
+            builtin,
+            agent_status: fixtures.botStatus?.[session_id] ?? 'idle',
+          })),
+        };
+  } else if (capabilities.can_read_instance) {
+    responses['/api/bots'] = { ok: true, bots: [] };
+  }
   // Every Bot Session is read for its status dot; idle unless the frame says otherwise.
   for (const { session_id: sessionId, builtin } of fixtures.bots ?? []) {
     const status = fixtures.botStatus?.[sessionId] ?? 'idle';
     const row = session(sessionId, '', '', { scope_id: null, project_id: null, agent_status: status });
     responses[`/api/sessions/${sessionId}`] = row;
-    // The main Bot's conversation is also read through `/api/sessions/main`, which creates it on first use.
-    if (builtin) responses['/api/sessions/main'] = { session: row };
+    // The main Bot's conversation is also read through `/api/sessions/main`, which is owner-only.
+    if (builtin && isOwner) responses['/api/sessions/main'] = { session: row };
   }
   return { ...responses, ...fixtures.api };
 }
 
 export const owner = OWNER_INSTANCE_CAPABILITIES;
+/** Read-only instance capabilities (reads Bots and Sessions; cannot chat or manage). */
+export const viewer: InstanceCapabilities = {
+  ...DENIED_INSTANCE_CAPABILITIES,
+  can_read_instance: true,
+  can_use_show_pages: true,
+};
 
 /** The phone app's bridge, as `ios/Avibe/NativeBridge.swift` advertises it (`nativeShell`). */
 export const IOS_APP_CAPABILITIES = { accountPresentation: 2, app: 1, haptics: 1, keyboardResizesViewport: 1, viewport: 1, voice: 1 };
@@ -277,37 +301,48 @@ const turnState = (running: boolean) => ({
 });
 
 /** The API a Bot's conversation page reads: its Session, transcript, and turn state, with its
- *  Agent listed as the Bot so the reply header and route read as the Bot. */
-export function botConversationApi(subject: Bot, bots: Bot[], messages: WorkbenchMessage[], running = false): Record<string, unknown> {
+ *  Agent listed as the Bot so the reply header and route read as the Bot. Non-owner frames omit
+ *  the Agent list and owner/chat-only endpoints to mirror the backend contract. */
+export function botConversationApi(
+  subject: Bot,
+  bots: Bot[],
+  messages: WorkbenchMessage[],
+  running = false,
+  options?: { canChat?: boolean; owner?: boolean },
+): Record<string, unknown> {
   const id = subject.session_id;
-  const agents = bots.map((each) => ({
-    id: `agent_${each.handle}`,
-    name: each.agent_name,
-    backend: 'vibey',
-    enabled: true,
-    archived: false,
-    source: each.builtin ? 'builtin' : 'user',
-    model: 'gpt-6-astra',
-    reasoning_effort: 'high',
-    description: each.role,
-    bot: { handle: each.handle, display_name: each.display_name, builtin: each.builtin },
-  }));
+  const isOwner = options?.owner ?? true;
+  const canChat = options?.canChat ?? true;
+  const agents = isOwner
+    ? bots.map((each) => ({
+        id: `agent_${each.handle}`,
+        name: each.agent_name,
+        backend: 'vibey',
+        enabled: true,
+        archived: false,
+        source: each.builtin ? 'builtin' : 'user',
+        model: 'gpt-6-astra',
+        reasoning_effort: 'high',
+        description: each.role,
+        bot: { handle: each.handle, display_name: each.display_name, builtin: each.builtin },
+      }))
+    : [];
   const conversation = session(id, '', subject.display_name, {
     scope_id: null,
     project_id: null,
-    agent_id: `agent_${subject.handle}`,
-    agent_name: subject.agent_name,
+    agent_id: isOwner ? `agent_${subject.handle}` : null,
+    agent_name: isOwner ? subject.agent_name : null,
     agent_status: running ? 'running' : 'idle',
-    workdir: `/Users/demo/.avibe/bots/${subject.handle}`,
+    workdir: isOwner ? `/Users/demo/.avibe/bots/${subject.handle}` : null,
     metadata: { kind: subject.builtin ? 'main' : 'bot' },
   });
   return {
     [`/api/sessions/${id}`]: conversation,
     [`/api/sessions/${id}/bootstrap`]: {
       session: conversation,
-      capabilities: { can_chat: true },
+      capabilities: { can_chat: canChat },
       agents,
-      default_agent_name: 'vibey',
+      default_agent_name: isOwner ? 'vibey' : null,
       config: { ui: {} },
       messages,
       queued: [],
@@ -321,10 +356,14 @@ export function botConversationApi(subject: Bot, bots: Bot[], messages: Workbenc
       ok: true, mode: 'unmanaged', ownership_status: 'unmanaged', access_level: 'private',
       can_use: true, can_manage: false, can_publish_public: false, group_ids: [],
     },
-    '/api/vault/requests': { ok: true, requests: [] },
     '/api/devices/requests/pending': { requests: [] },
     '/api/workbench/prefs': { ok: true, background_work_banner_enabled: true, fast_mode_default: false },
-    '/api/asr/status': { available: false },
-    '/api/models/agents/vibey/models': { ok: false },
+    ...(isOwner || canChat
+      ? {
+          '/api/vault/requests': { ok: true, requests: [] },
+          '/api/asr/status': { available: false },
+          '/api/models/agents/vibey/models': { ok: false },
+        }
+      : {}),
   };
 }

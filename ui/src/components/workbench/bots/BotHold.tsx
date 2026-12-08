@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useApi } from '../../../context/ApiContext';
 import { useBotOrderHold, useBots } from '../../../context/BotsContext';
+import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
@@ -18,7 +19,7 @@ import { fallbackVoiceArc, measureVoiceArc, viewportArcRoot } from '../../voice/
 import { VoiceArcOverlay } from '../../voice/VoiceArcOverlay';
 import { VoiceCard, VoiceEditCard } from '../../voice/VoiceCard';
 import { BotFace } from './BotFace';
-import { BotHoldContext, type BotAvatarHold, type BotHoldValue } from './BotHoldContext';
+import { BotHoldContext, type BotAvatarHold, type BotHoldValue, type HeldBot } from './BotHoldContext';
 
 // Hold a Bot's avatar to talk to it (docs/plans/bots.md D5): the hold-to-talk with 3-target arc
 // (Lock up-left, Cancel straight up, Edit up-right) on the Bots strip, desktop and phone, the
@@ -31,8 +32,60 @@ const AVATAR_HOLD_STYLE: CSSProperties = { WebkitTouchCallout: 'none', WebkitUse
 
 type Target = { handle: string; pointer: HoldPointer };
 
-/** One hold for every Bot avatar, its card, arc, edit card, and toast. Mounted once over the shell. */
+type BindBotHold = (bot: { handle: string }) => BotAvatarHold;
+
+const sameHeld = (a: HeldBot | null, b: HeldBot | null) =>
+  a === b
+  || (a !== null && b !== null
+    && a.handle === b.handle
+    && a.phase === b.phase
+    && a.progress === b.progress
+    && a.pointer === b.pointer
+    && a.over === b.over);
+
+/** One hold for every Bot avatar, its card, arc, edit card, and toast. Mounted once over the shell.
+ *  Keeps a stable provider boundary around `children` so flipping `enabled` when an asynchronous
+ *  non-owner roster arrives never remounts `AppShell`; only the sibling voice machinery mounts
+ *  when the reader can both see Bots and chat (no `/api/asr/status` calls for read-only readers). */
 export function BotHoldProvider({ children }: { children: ReactNode }) {
+  const { enabled } = useBots();
+  const { capabilities } = useInstanceAuthorization();
+  const active = enabled && capabilities.can_chat;
+  const bindImplRef = useRef<BindBotHold | null>(null);
+  const [held, setHeld] = useState<HeldBot | null>(null);
+  const updateHeld = useCallback((next: HeldBot | null) => {
+    setHeld((prev) => (sameHeld(prev, next) ? prev : next));
+  }, []);
+  const bind = useCallback<BindBotHold>((bot) => ({
+    onPointerDown: (event, onTap) => bindImplRef.current?.(bot).onPointerDown(event, onTap),
+    onPointerMove: (event) => bindImplRef.current?.(bot).onPointerMove(event),
+    onPointerUp: (event) => bindImplRef.current?.(bot).onPointerUp(event),
+    onPointerCancel: (event) => bindImplRef.current?.(bot).onPointerCancel(event),
+    onLostPointerCapture: (event) => bindImplRef.current?.(bot).onLostPointerCapture(event),
+    onClick: (event) => bindImplRef.current?.(bot).onClick(event),
+    onContextMenu: (event) => bindImplRef.current?.(bot).onContextMenu(event),
+    style: AVATAR_HOLD_STYLE,
+  }), []);
+  const value = useMemo<BotHoldValue>(
+    () => ({ held: active ? held : null, bind: active ? bind : undefined }),
+    [active, held, bind],
+  );
+
+  return (
+    <BotHoldContext.Provider value={value}>
+      {children}
+      {active && <ActiveBotHold bindImplRef={bindImplRef} onHeld={updateHeld} />}
+    </BotHoldContext.Provider>
+  );
+}
+
+function ActiveBotHold({
+  bindImplRef,
+  onHeld,
+}: {
+  bindImplRef: React.RefObject<BindBotHold | null>;
+  onHeld: (held: HeldBot | null) => void;
+}) {
   const api = useApi();
   const navigate = useNavigate();
   const { enabled, botForHandle, displayName } = useBots();
@@ -117,12 +170,23 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
     style: AVATAR_HOLD_STYLE,
   }), [gesture, phase, sendLocked]);
 
-  const value = useMemo<BotHoldValue>(() => ({
-    held: enabled && target && phase !== 'idle'
+  useEffect(() => {
+    bindImplRef.current = bind;
+    return () => {
+      bindImplRef.current = null;
+    };
+  }, [bindImplRef, bind]);
+
+  const nextHeld = useMemo<HeldBot | null>(
+    () => (enabled && target && phase !== 'idle'
       ? { handle: target.handle, phase, progress: hold.progress, pointer: target.pointer, over: hold.over }
-      : null,
-    bind: enabled ? bind : undefined,
-  }), [enabled, target, phase, hold.progress, hold.over, bind]);
+      : null),
+    [enabled, target, phase, hold.progress, hold.over],
+  );
+  useEffect(() => {
+    onHeld(nextHeld);
+  }, [onHeld, nextHeld]);
+  useEffect(() => () => onHeld(null), [onHeld]);
 
   const heldBot = target ? botForHandle(target.handle) : undefined;
   const face = heldBot ? { name: displayName(heldBot), avatar: heldBot.avatar } : null;
@@ -133,23 +197,19 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (orphaned) discard();
   }, [orphaned, discard]);
+  if (!face || !target) return null;
   return (
-    <BotHoldContext.Provider value={value}>
-      {children}
-      {face && target && (
-        <>
-          <BotHoldLayer hold={hold} bot={face} handle={target.handle} pointer={target.pointer} editInputRef={editInputRef} />
-          <MainBotVoiceToast
-            hold={hold}
-            bot={face}
-            placement="shell"
-            onView={() => {
-              if (heldBot) navigate(botSessionPath(heldBot));
-            }}
-          />
-        </>
-      )}
-    </BotHoldContext.Provider>
+    <>
+      <BotHoldLayer hold={hold} bot={face} handle={target.handle} pointer={target.pointer} editInputRef={editInputRef} />
+      <MainBotVoiceToast
+        hold={hold}
+        bot={face}
+        placement="shell"
+        onView={() => {
+          if (heldBot) navigate(botSessionPath(heldBot));
+        }}
+      />
+    </>
   );
 }
 
