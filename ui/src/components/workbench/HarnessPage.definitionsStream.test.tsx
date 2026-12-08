@@ -30,7 +30,7 @@ import en from '../../i18n/en.json';
 import { ApiProvider } from '../../context/ApiContext';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
 import { ToastContext } from '../../context/ToastContext';
-import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import { USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { HarnessPage } from './HarnessPage';
 
 /** Enough of EventSource to be fed named frames; jsdom ships none. */
@@ -114,8 +114,8 @@ const mountAsEditor = () =>
             value={{
               remote: true,
               instanceKind: 'organization',
-              instanceRole: 'editor',
-              capabilities: capabilitiesFor('editor'),
+              instanceRole: 'member',
+              capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
             }}
           >
             <MemoryRouter initialEntries={['/harness']}>

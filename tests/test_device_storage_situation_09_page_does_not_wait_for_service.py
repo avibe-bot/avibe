@@ -17,6 +17,7 @@ import pytest
 from config import paths
 from config.v2_config import V2Config
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.registry_positions import installed_head
 from tests.fixtures.device_handoff_entry import earlier_page, owned_page
 from tests.fixtures.device_test_helpers import (
     CHILD_KILL_WAIT_SECONDS,
@@ -256,7 +257,7 @@ def test_page_starts_without_waiting_for_service_on_quiet_home(tmp_path, monkeyp
         with closing(SQLiteSessionsService(registry)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
     finally:
         if runtime.current_process_owns_service_instance():
             runtime.release_service_instance_lock()

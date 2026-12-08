@@ -26,7 +26,9 @@ const wm = vi.hoisted(() => ({
 vi.mock('../../context/ApiContext', () => ({ useApi: () => api }));
 vi.mock('../../context/DockContext', () => ({ useDock: () => ({ unpin: vi.fn() }) }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { can_manage_instance: true } }),
+  useInstanceAuthorization: () => ({
+    capabilities: { can_manage_instance: true, can_chat: true, can_use_show_pages: true },
+  }),
 }));
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({ ...await importOriginal<typeof import('../../context/WindowManagerContext')>(), useWindowManager: () => wm }));
 vi.mock('../../context/showPageDrag', () => ({

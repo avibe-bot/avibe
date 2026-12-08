@@ -3707,12 +3707,8 @@ def test_show_page_read_returns_a_page_without_writing_the_table(monkeypatch, tm
 
 
 def test_show_page_read_hides_page_existence_without_project_access(monkeypatch, tmp_path):
-    # The route policy screens the Instance role only, so an Editor still reaches this
-    # read for sessions in projects they are not bound to. The property: to a caller
-    # who fails the project check, a session that HAS a page and a session that has
-    # none are indistinguishable. Without it the read is a page-existence oracle over
-    # arbitrary session ids -- the create path already checks project access before it
-    # acts, and a read must not be the cheaper way to learn what create would refuse.
+    # A Viewer may reach this read but cannot see sessions in unbound Projects.
+    # To that caller a session with a page and one without must be indistinguishable.
     from storage import project_access_service
     from storage.db import create_sqlite_engine
     from vibe.authorization import AuthorizationContext
@@ -3731,8 +3727,8 @@ def test_show_page_read_hides_page_existence_without_project_access(monkeypatch,
     assert result.changed is True
     engine.dispose()
     context = AuthorizationContext(
-        instance_role="editor",
-        subject="remote-editor",
+        instance_role="viewer",
+        subject="remote-viewer",
         email="alice@example.com",
         instance_access_source="email",
         is_remote=True,
@@ -6921,7 +6917,7 @@ def test_private_show_events_stream_ignores_project_access_revocation(monkeypatc
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="remote-editor",
         email="alice@example.com",
         instance_access_source="email",
@@ -6977,7 +6973,7 @@ def test_remote_org_show_events_stream_ignores_resource_acl_changes(
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="remote-editor",
         email="alice@example.com",
         organization_id="org-1",
@@ -14370,5 +14366,6 @@ def test_remote_instance_manager_can_repair_accessible_show_runtime(monkeypatch,
     finally:
         set_show_runtime_manager_for_tests(None)
     assert response.status_code == 200
-    assert manager.automatic_calls == [role not in {"owner", "member"}]
-    assert (b"show-runtime-retry-now" in response.content) == (role in {"owner", "member"})
+    can_repair = role in {"owner", "member", "editor"}
+    assert manager.automatic_calls == [not can_repair]
+    assert (b"show-runtime-retry-now" in response.content) == can_repair

@@ -6,11 +6,14 @@ intentional relaxation, all shared openers, and real SQLite crash atomicity.
 from __future__ import annotations
 
 from contextlib import closing
+import atexit
 from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 
 from alembic import command
 from alembic.script import ScriptDirectory
@@ -25,6 +28,10 @@ from tests.test_sqlite_migration_preflight import _snapshot
 
 pytestmark = pytest.mark.no_sqlite_template
 
+_BRIDGE_CACHE_LOCK = threading.Lock()
+_BRIDGE_GRAPH_CACHE: dict[tuple[str, Path], Path] = {}
+_BRIDGE_DB_CACHE: dict[Path, dict[str, Path]] = {}
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _memoize_migration_policy():
@@ -32,9 +39,8 @@ def _memoize_migration_policy():
         yield
 
 
-@pytest.fixture(scope="module")
-def _bridge_graph_template(tmp_path_factory):
-    """Build the artificial epoch-1 bridge alembic directory once per module.
+def _build_bridge_graph(root: Path) -> Path:
+    """Build the artificial epoch-1 bridge alembic directory under *root*.
 
     The marker-only epoch-2 transition is omitted; epoch-3 schema/lifecycle
     effects remain with its marker held at 1 in this artificial graph. Dropping
@@ -42,7 +48,6 @@ def _bridge_graph_template(tmp_path_factory):
     is exercised separately in test_tool_trace_suppression/test_epoch3_writers.
     This source fixture is not evidence about a published historical binary.
     """
-    root = tmp_path_factory.mktemp("bridge-alembic-root")
     graph = root / "bridge-alembic"
     shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns("__pycache__"))
     script = ScriptDirectory.from_config(migrations.alembic_config(root / "historical.sqlite"))
@@ -79,30 +84,35 @@ def _bridge_graph_template(tmp_path_factory):
     return graph
 
 
-@pytest.fixture(autouse=True)
-def bridge_graph(monkeypatch, _bridge_graph_template):
-    """Point migrations at the read-only bridge graph for every test."""
-    monkeypatch.setattr(migrations, "alembic_dir", lambda: _bridge_graph_template)
-    importer._installed_schema_revision.cache_clear()
-    importer._installed_schema_epoch.cache_clear()
-    yield
-    importer._installed_schema_revision.cache_clear()
-    importer._installed_schema_epoch.cache_clear()
+def _get_bridge_graph(registry_shape: str) -> Path:
+    source_dir = migrations.alembic_dir().resolve()
+    key = (registry_shape, source_dir)
+    if registry_shape == "installed":
+        with _BRIDGE_CACHE_LOCK:
+            cached = _BRIDGE_GRAPH_CACHE.get(key)
+        if cached is not None and cached.is_dir():
+            return cached
+    root = Path(tempfile.mkdtemp(prefix="avibe-bridge-alembic-"))
+    atexit.register(shutil.rmtree, root, True)
+    graph = _build_bridge_graph(root)
+    if registry_shape == "installed":
+        with _BRIDGE_CACHE_LOCK:
+            _BRIDGE_GRAPH_CACHE[key] = graph
+    return graph
 
 
-@pytest.fixture(scope="module")
-def _bridge_db_templates(tmp_path_factory, _bridge_graph_template):
-    """Build checkpointed bridge template DBs once per module."""
-    root = tmp_path_factory.mktemp("bridge-db-templates")
-    head_dir = root / "head_state"
-    head_db = head_dir / "vibe.sqlite"
-    rev_0075 = root / "rev_0075.sqlite"
+def _get_bridge_db_templates(graph: Path) -> dict[str, Path]:
+    resolved_graph = graph.resolve()
+    with _BRIDGE_CACHE_LOCK:
+        cached = _BRIDGE_DB_CACHE.get(resolved_graph)
+        if cached is not None and cached["head"].is_file() and cached["rev_0075"].is_file():
+            return cached
+        root = Path(tempfile.mkdtemp(prefix="avibe-bridge-db-"))
+        atexit.register(shutil.rmtree, root, True)
+        head_dir = root / "head_state"
+        head_db = head_dir / "vibe.sqlite"
+        rev_0075 = root / "rev_0075.sqlite"
 
-    orig_alembic_dir = migrations.alembic_dir
-    migrations.alembic_dir = lambda: _bridge_graph_template
-    importer._installed_schema_revision.cache_clear()
-    importer._installed_schema_epoch.cache_clear()
-    try:
         importer.ensure_sqlite_state(db_path=head_db, state_dir=head_dir)
         dispose_cached_sqlite_engines()
         importer.reset_ensured_sqlite_state()
@@ -113,27 +123,47 @@ def _bridge_db_templates(tmp_path_factory, _bridge_graph_template):
         dispose_cached_sqlite_engines()
         with closing(sqlite3.connect(rev_0075)) as conn:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        migrations.alembic_dir = orig_alembic_dir
-        importer._installed_schema_revision.cache_clear()
-        importer._installed_schema_epoch.cache_clear()
-    return {"head": head_db, "rev_0075": rev_0075}
+
+        templates = {"head": head_db, "rev_0075": rev_0075}
+        _BRIDGE_DB_CACHE[resolved_graph] = templates
+        return templates
+
+
+@pytest.fixture(autouse=True)
+def bridge_graph(monkeypatch, registry_shape):
+    """Keep bridge/next-epoch fault cases at epoch 1 with the parent model.
+
+    Self-contained fixture signature (no local helper fixture dependencies) so
+    sibling modules such as ``tests/test_sqlite_no_copy.py`` can import
+    ``bridge_graph`` directly.
+    """
+    graph = _get_bridge_graph(registry_shape)
+    from tests.fixtures.registry_positions import parent_model_for_fault_graph
+    parent_model_for_fault_graph(monkeypatch)
+    monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
+    importer._installed_schema_revision.cache_clear()
+    importer._installed_schema_epoch.cache_clear()
+    yield
+    importer._installed_schema_revision.cache_clear()
+    importer._installed_schema_epoch.cache_clear()
 
 
 @pytest.fixture
-def bridge_db(tmp_path, _bridge_db_templates):
+def bridge_db(tmp_path):
+    templates = _get_bridge_db_templates(migrations.alembic_dir())
     path = tmp_path / "state" / "vibe.sqlite"
     path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(_bridge_db_templates["head"], path)
+    shutil.copy2(templates["head"], path)
     importer.reset_ensured_sqlite_state()
     dispose_cached_sqlite_engines()
     return path
 
 
 @pytest.fixture
-def bridge_rev_0075_db(tmp_path, _bridge_db_templates):
+def bridge_rev_0075_db(tmp_path):
+    templates = _get_bridge_db_templates(migrations.alembic_dir())
     path = tmp_path / "vibe.sqlite"
-    shutil.copy2(_bridge_db_templates["rev_0075"], path)
+    shutil.copy2(templates["rev_0075"], path)
     dispose_cached_sqlite_engines()
     return path
 
@@ -344,6 +374,7 @@ def _next_graph(tmp_path, monkeypatch, body, *, epoch=None):
     monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
 
 
+@pytest.mark.parametrize('registry_shape', ['installed', 'table', 'column'], indirect=True)
 def test_known_forward_epoch_upgrade_does_not_require_new_columns_before_migration(bridge_db, tmp_path, monkeypatch):
     from sqlalchemy import Column, String, Table
     from storage.models import metadata

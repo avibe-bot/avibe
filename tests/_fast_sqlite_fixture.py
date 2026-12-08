@@ -27,6 +27,10 @@ from storage.db import dispose_cached_sqlite_engines
 _REPO_ALEMBIC_DIR = (Path(__file__).resolve().parents[1] / "storage" / "alembic").resolve()
 
 
+def _is_immutable_alembic_dir(resolved: Path) -> bool:
+    return resolved == _REPO_ALEMBIC_DIR or resolved.name == "parent-writer-alembic"
+
+
 def _versions_mtime(alembic_dir: Path) -> int | None:
     versions_dir = alembic_dir / "versions"
     try:
@@ -83,7 +87,7 @@ def memoize_migration_policy() -> Iterator[None]:
 
     def cached_declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -> int:
         resolved = Path(script.dir).resolve()
-        if resolved == _REPO_ALEMBIC_DIR:
+        if _is_immutable_alembic_dir(resolved):
             mtime = _versions_mtime(resolved)
             if mtime is not None:
                 key = (resolved, mtime, frozenset(revisions))
@@ -114,7 +118,7 @@ def memoize_migration_policy() -> Iterator[None]:
             and not config.messaging_opts
         ):
             resolved = Path(location).resolve()
-            if resolved == _REPO_ALEMBIC_DIR:
+            if _is_immutable_alembic_dir(resolved):
                 mtime = _versions_mtime(resolved)
                 if mtime is not None:
                     key = (resolved, mtime)
@@ -297,7 +301,7 @@ class RevisionSnapshotCache:
         best_path: Path | None = None
         best_size = -1
         for (snap_mode, snap_rev), snap_path in self._snapshots.items():
-            if snap_mode != mode or snap_rev == "head":
+            if snap_mode != mode or snap_rev == "head" or snap_rev.startswith("head:"):
                 continue
             snap_ancestors = self._ancestor_set(snap_rev)
             if snap_ancestors <= target_ancestors and len(snap_ancestors) > best_size:
@@ -306,7 +310,11 @@ class RevisionSnapshotCache:
         return best_path
 
     def _build_snapshot(self, mode: str, revision: str) -> Path:
-        key = (mode, revision)
+        if revision == "head":
+            current_head = ScriptDirectory.from_config(migrations.alembic_config()).get_current_head()
+            key = (mode, f"head:{current_head}")
+        else:
+            key = (mode, revision)
         existing = self._snapshots.get(key)
         if existing is not None:
             return existing

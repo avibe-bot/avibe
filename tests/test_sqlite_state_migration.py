@@ -97,6 +97,7 @@ MESSAGE_PARTIAL_INDEX_PREDICATES = {
 }
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_local_show_access_migration_round_trip_preserves_pages_and_fails_closed(
     tmp_path: Path,
 ) -> None:
@@ -275,6 +276,7 @@ def _restore_legacy_show_page_email_table(db_path: Path) -> None:
         engine.dispose()
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_show_page_access_entry_migration_moves_every_email_row_and_narrows_on_downgrade(
     tmp_path: Path,
 ) -> None:
@@ -351,6 +353,7 @@ def test_show_page_access_entry_migration_moves_every_email_row_and_narrows_on_d
     assert "show_page_authorized_emails" not in tables
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_show_page_access_entry_migration_replay_neither_duplicates_nor_overwrites(
     tmp_path: Path,
 ) -> None:
@@ -450,6 +453,7 @@ def _index_sql(conn: sqlite3.Connection, name: str) -> str:
     return str(row[0] or "")
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_remote_authorization_context_migration_preserves_legacy_rows_both_directions(
     tmp_path: Path,
 ) -> None:
@@ -792,6 +796,7 @@ def test_callback_terminal_turn_identity_migration_preserves_rows_and_scope(
         ]
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_agent_lifecycle_message_index_migration_upgrades_and_downgrades(
     tmp_path: Path,
 ) -> None:
@@ -1148,6 +1153,7 @@ def test_spliced_branch_schema_is_restored_from_every_released_revision(tmp_path
             ]
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_message_transcript_order_upgrade_normalizes_and_indexes_exact_time(
     tmp_path: Path,
 ) -> None:
@@ -1204,6 +1210,7 @@ def test_message_transcript_order_upgrade_normalizes_and_indexes_exact_time(
     )
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_queue_hold_removal_is_schema_complete_and_reversible(
     tmp_path: Path,
 ) -> None:
@@ -1721,6 +1728,7 @@ def test_scoped_native_message_identity_upgrade_preserves_accepted_delivery(
         assert conn.exec_driver_sql("pragma foreign_key_check").all() == []
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_delivery_fsm_upgrade_and_downgrade_preserve_existing_rows(
     tmp_path: Path,
 ) -> None:
@@ -1925,6 +1933,7 @@ def test_session_delivery_fsm_upgrade_and_downgrade_preserve_existing_rows(
     assert versions == {"20260725_0038", "20260729_0042"}
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_delivery_migration_uses_live_dedupe_for_harness_provenance(
     tmp_path: Path,
 ) -> None:
@@ -2046,6 +2055,7 @@ def test_session_delivery_migration_uses_live_dedupe_for_harness_provenance(
     }
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_delivery_migration_binds_each_live_scheduled_run(
     tmp_path: Path,
 ) -> None:
@@ -2147,6 +2157,7 @@ def test_session_delivery_migration_binds_each_live_scheduled_run(
     ]
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_delivery_migration_dedupes_and_avoids_legacy_event_id_collisions(
     tmp_path: Path,
 ) -> None:
@@ -2352,6 +2363,7 @@ def test_session_delivery_migration_refuses_preexisting_operational_tables(
         )
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_delivery_migration_completes_precreated_operational_tables(
     tmp_path: Path,
 ) -> None:
@@ -2417,6 +2429,7 @@ def test_session_delivery_migration_completes_precreated_operational_tables(
         ).fetchone() == (1,)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_delivery_migration_resolves_legacy_pending_by_its_real_owner(
     tmp_path: Path,
 ) -> None:
@@ -2525,6 +2538,7 @@ def test_session_delivery_migration_resolves_legacy_pending_by_its_real_owner(
     ]
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_upgrade_keeps_historical_conflated_callback_rows_sent(
     tmp_path: Path,
 ) -> None:
@@ -2983,6 +2997,7 @@ def test_show_dispatch_state_removal_migration_preserves_existing_events(
     )
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_retirement_marker_migration_is_forward_only(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260726_0035")
@@ -3023,6 +3038,7 @@ def test_retirement_marker_migration_is_forward_only(tmp_path: Path) -> None:
     assert version == (HEAD_REVISION,)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_retirement_reason_migration_preserves_legacy_unknowns(tmp_path: Path) -> None:
     """0053 adds no inferred reason from clocks, edits, or run history."""
 
@@ -3288,6 +3304,7 @@ def test_show_annotation_migration_changes_only_the_user_send_index(
     assert versions == {"20260725_0038", "20260726_0037"}
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_session_pinning_migration_preserves_existing_sessions_as_unpinned(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     _seed_revision(db_path, "20260723_0033")
@@ -3958,6 +3975,7 @@ def test_ensure_sqlite_state_blocks_source_checkout_default_user_state_before_di
     assert not db_path.parent.exists()
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_off_same_inode_memo_precedes_source_checkout_guard(monkeypatch, tmp_path: Path) -> None:
     from core import device_channel_release
 

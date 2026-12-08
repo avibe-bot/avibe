@@ -499,7 +499,7 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
         exc = TaskCliError(
             str(exc),
             code=exc.code,
-            hint="Harness work needs the Editor role on this Avibe instance.",
+            hint="Harness work needs the Member role on this Avibe instance.",
             help_command=help_command,
         )
     if isinstance(exc, TaskCliError):
@@ -3263,7 +3263,7 @@ def _require_cli_turn_authority(
     answers, under this invocation's own authority: a local invocation keeps
     standalone Owner semantics, and a remote one is the caller the host signed.
     Saved automation CONTROL is deliberately not here — running, pausing or
-    removing a stored definition stays Editor admission over the authority the
+    removing a stored definition stays Member admission over the authority the
     definition already carries, and must not restamp itself to whoever asked.
 
     Returns the target it read, because half the question can only be asked later:
@@ -20854,7 +20854,7 @@ def build_parser():
             "The running Avibe service asks avault to generate and seal one static Standard record. "
             "No value is returned. Creates a new secret, or an explicitly named NEW field of an existing "
             "Standard static secret. Never overwrites or rotates values. Use vibe vault request for "
-            "existing values or Protected secrets. Requires editor capability and a compatible service/avault."
+            "existing values or Protected secrets. Requires Member capability and a compatible service/avault."
         ),
         epilog=(
             "Examples: vibe vault generate LOGIN --field password --length 32 --no-lookalikes; "
@@ -22202,10 +22202,10 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("project", "update"): "member",
     # Agents: discovery, selection and running are use; the definition lifecycle
     # is management, admitted before any builtin synchronization or import.
-    ("agent", "list"): "editor",
-    ("agent", "show"): "editor",
-    ("agent", "models"): "editor",
-    ("agent", "run"): "editor",
+    ("agent", "list"): "member",
+    ("agent", "show"): "member",
+    ("agent", "models"): "member",
+    ("agent", "run"): "member",
     ("agent", "create"): "member",
     ("agent", "update"): "member",
     ("agent", "enable"): "member",
@@ -22220,58 +22220,58 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("bot", "set"): "owner",
     ("bot", "update"): "owner",
     ("bot", "remove"): "owner",
-    # Harness: one instance-wide Editor floor for reads and ordinary control.
-    ("runs", "list"): "editor",
-    ("runs", "show"): "editor",
-    ("runs", "cancel"): "editor",
+    # Harness: one instance-wide Member floor for reads and ordinary control.
+    ("runs", "list"): "member",
+    ("runs", "show"): "member",
+    ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
-    ("harness", "status"): "editor",
-    ("task", "add"): "editor",
-    ("task", "update"): "editor",
-    ("task", "list"): "editor",
-    ("task", "show"): "editor",
-    ("task", "pause"): "editor",
-    ("task", "resume"): "editor",
-    ("task", "run"): "editor",
-    ("task", "remove"): "editor",
-    ("watch", "add"): "editor",
-    ("watch", "update"): "editor",
-    ("watch", "list"): "editor",
-    ("watch", "show"): "editor",
-    ("watch", "pause"): "editor",
-    ("watch", "resume"): "editor",
-    ("watch", "remove"): "editor",
+    ("harness", "status"): "member",
+    ("task", "add"): "member",
+    ("task", "update"): "member",
+    ("task", "list"): "member",
+    ("task", "show"): "member",
+    ("task", "pause"): "member",
+    ("task", "resume"): "member",
+    ("task", "run"): "member",
+    ("task", "remove"): "member",
+    ("watch", "add"): "member",
+    ("watch", "update"): "member",
+    ("watch", "list"): "member",
+    ("watch", "show"): "member",
+    ("watch", "pause"): "member",
+    ("watch", "resume"): "member",
+    ("watch", "remove"): "member",
     # Sessions and their queue, mirroring the HTTP surface: reading is Viewer
     # work, editing and the queue are Editor work, and both sides are narrowed
     # further by the effective Project role of each session the command touches.
     ("session", "list"): "viewer",
     ("session", "get"): "viewer",
-    ("session", "models"): "editor",
-    ("session", "update"): "editor",
-    ("session", "send-now"): "editor",
-    ("session", "queue", "list"): "editor",
-    ("session", "queue", "remove"): "editor",
+    ("session", "models"): "member",
+    ("session", "update"): "member",
+    ("session", "send-now"): "member",
+    ("session", "queue", "list"): "member",
+    ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
     # deletion stay Member work, but that answer belongs to the secret's own
     # policy (``_require_secret_resource_management``), which now sees the
     # caller — the same split the browser goes through. Key material is this
     # machine's identity and is the one Owner floor here.
-    ("vault", "list"): "editor",
-    ("vault", "find"): "editor",
-    ("vault", "tags"): "editor",
-    ("vault", "run"): "editor",
-    ("vault", "fetch"): "editor",
-    ("vault", "access"): "editor",
-    ("vault", "sign"): "editor",
-    ("vault", "await"): "editor",
-    ("vault", "withdraw"): "editor",
-    ("vault", "request"): "editor",
-    ("vault", "inject"): "editor",
-    ("vault", "export"): "editor",
-    ("vault", "generate"): "editor",
-    ("vault", "edit"): "editor",
-    ("vault", "remove"): "editor",
+    ("vault", "list"): "member",
+    ("vault", "find"): "member",
+    ("vault", "tags"): "member",
+    ("vault", "run"): "member",
+    ("vault", "fetch"): "member",
+    ("vault", "access"): "member",
+    ("vault", "sign"): "member",
+    ("vault", "await"): "member",
+    ("vault", "withdraw"): "member",
+    ("vault", "request"): "member",
+    ("vault", "inject"): "member",
+    ("vault", "export"): "member",
+    ("vault", "generate"): "member",
+    ("vault", "edit"): "member",
+    ("vault", "remove"): "member",
     ("vault", "key", "export"): "owner",
     ("vault", "key", "import"): "owner",
     # Lets this machine's avault read its key; the Web action is instance-level too.
@@ -22282,19 +22282,19 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("show", "path"): "viewer",
     ("show", "status"): "viewer",
     ("show", "marks"): "viewer",
-    ("show", "update"): "editor",
-    ("show", "mark"): "editor",
-    ("show", "unmark"): "editor",
-    ("show", "reply"): "editor",
-    ("show", "event"): "editor",
-    ("show", "annotate"): "editor",
-    # Skills are an Editor capability; these two already carry their own scope
+    ("show", "update"): "member",
+    ("show", "mark"): "member",
+    ("show", "unmark"): "member",
+    ("show", "reply"): "member",
+    ("show", "event"): "member",
+    ("show", "annotate"): "member",
+    # Skills are a Member capability; these two already carry their own scope
     # contract and keep it.
-    ("skill", "list"): "editor",
-    ("skill", "load"): "editor",
-    ("data", "query"): "editor",
+    ("skill", "list"): "member",
+    ("skill", "load"): "member",
+    ("data", "query"): "member",
     ("data", "cache"): "member",
-    ("data", "skill-usage"): "editor",
+    ("data", "skill-usage"): "member",
     # Kept model requests hold whole prompts, tool definitions and output of every Session, as raw bytes: Owner
     # only, listing included.
     ("model-requests", "list"): "owner",
@@ -22315,7 +22315,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
 # `request`, which follows either kind: the service admits a request by its own kind (Editor for alarms and
 # reminders, the Health gate for Health), as `vibe mobile requests` had no floor.
 _CLI_COMMAND_FLOORS.update(
-    {path: None if path[1:2] in (("health",), ("request",)) else "editor" for path in _device_leaf_paths()}
+    {path: None if path[1:2] in (("health",), ("request",)) else "member" for path in _device_leaf_paths()}
 )
 
 #: Argv-level entry points the supervisor, the installer and the launch-at-login

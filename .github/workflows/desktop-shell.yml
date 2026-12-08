@@ -103,27 +103,36 @@ jobs:
         id: cargo-key
         shell: bash
         env:
+          MATRIX_OS: ${{ matrix.os }}
           BUILD_INPUTS: ${{ hashFiles('desktop/Cargo.lock', 'desktop/**/Cargo.toml', '**/.cargo/config*', '**/rust-toolchain*', '.github/workflows/desktop-shell.yml', 'scripts/desktop_debug_cache.py', 'scripts/ci_desktop_debug_artifact.py') }}
         run: |
           set -euo pipefail
           test -n "$BUILD_INPUTS"
+          case "${MATRIX_OS:-}" in
+            macos-26|windows-latest) host="$RUNNER_OS-$RUNNER_ARCH" ;;
+            xcode-27) host="$RUNNER_OS-$RUNNER_ARCH-xcode-27" ;;
+            *) echo "Unsupported matrix.os: ${MATRIX_OS:-}" >&2; exit 1 ;;
+          esac
           digest=$({
             rustc -vV; cargo -V; clippy-driver --version
             printf '%s\n' "$RUNNER_OS/$RUNNER_ARCH/${ImageOS:-}/${ImageVersion:?}" "$BUILD_INPUTS" "${RUSTFLAGS:-}" "${SDKROOT:-}"
             if [[ "$RUNNER_OS" == macOS ]]; then xcodebuild -version; xcrun --sdk macosx --show-sdk-version; fi
           } | python -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-          echo "key=desktop-pr-debug-v1-$RUNNER_OS-$RUNNER_ARCH-$digest" >> "$GITHUB_OUTPUT"
+          echo "key=desktop-pr-debug-v1-$host-$digest" >> "$GITHUB_OUTPUT"
 
-      # Master-only short-retention artifact store: isolates seeded exact-key
-      # master restores from the shared 10 GB Actions cache repository-headroom.
-      # PRs keep the existing restore-only Actions cache strategy unchanged.
+      # Master-produced short-retention artifact store: isolates exact-key
+      # debug dependency restores (including xcode-27) from the shared 10 GB
+      # Actions cache quota. Only master push runs may upload; PRs are strictly
+      # read-only and verify producer provenance, digest, and tar layout before
+      # staging (falling back safely to Actions cache or cold compile on miss).
       - name: Find a fresh trusted master debug artifact
         id: trusted-artifact
-        if: matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
         env:
+          MATRIX_OS: ${{ matrix.os }}
           EXACT_KEY: ${{ steps.cargo-key.outputs.key }}
           GH_TOKEN: ${{ github.token }}
         run: python -I ../scripts/ci_desktop_debug_artifact.py lookup
@@ -131,8 +140,8 @@ jobs:
       - name: Download exact trusted master debug artifact
         id: artifact-read
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
-          steps.trusted-artifact.outputs.fresh == 'true' &&
+          (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.trusted-artifact.outputs.fresh == 'true')) &&
+          steps.trusted-artifact.outputs.found == 'true' &&
           steps.trusted-artifact.outputs.artifact_id != '' &&
           steps.trusted-artifact.outputs.run_id != ''
         continue-on-error: true
@@ -149,7 +158,7 @@ jobs:
 
       - name: Verify downloaded master debug artifact before staging
         id: artifact-unpack
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.artifact-read.outcome == 'success'
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && steps.artifact-read.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -162,7 +171,7 @@ jobs:
 
       - name: Find an exact debug-profile entry on master
         id: trusted
-        if: matrix.os != 'xcode-27' && (github.event_name == 'push' || github.event_name == 'pull_request')
+        if: matrix.os != 'xcode-27' && (github.event_name == 'push' || (github.event_name == 'pull_request' && steps.artifact-unpack.outputs.ready != 'true'))
         continue-on-error: true
         shell: python
         env:
@@ -524,22 +533,22 @@ jobs:
 
       # Measure real compressed bytes on the existing, successful post-merge
       # build. Master seeds a short-retention Actions artifact independently of
-      # shared Actions cache headroom, and still evaluates the Actions cache
-      # operating budget without evicting other cache families or raising quota.
+      # shared Actions cache headroom (including xcode-27), and still evaluates
+      # the Actions cache operating budget for macos-26/windows-latest without
+      # adding xcode-27 to Actions cache, evicting other families, or raising quota.
       # A cache or artifact failure is never a product failure.
       - name: Measure trusted debug dependency cache
         id: cargo-size
-        # No second macOS cache producer or budget: the candidate host builds cold.
         if: >-
-          matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
           (steps.trusted-artifact.outputs.fresh != 'true' || steps.artifact-unpack.outputs.ready != 'true' || steps.reuse.outcome != 'success' ||
-           (steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained))
+           (matrix.os != 'xcode-27' && steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained))
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NEEDED: ${{ steps.trusted-artifact.outputs.fresh != 'true' || steps.artifact-unpack.outputs.ready != 'true' || steps.reuse.outcome != 'success' }}
-          CHECK_ACTIONS_CACHE: ${{ steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained }}
+          CHECK_ACTIONS_CACHE: ${{ matrix.os != 'xcode-27' && steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained }}
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/desktop-debug-deps.tar.gz"
@@ -569,14 +578,14 @@ jobs:
           PY
           python ../scripts/desktop_debug_cache.py "$archive"
           bytes=$(wc -c < "$archive" | tr -d ' ')
-          artifact_limit=100000000
+          artifact_limit=199000000
           if [[ "${ARTIFACT_NEEDED:-true}" == true ]]; then
             if (( bytes > 0 && bytes <= artifact_limit )); then
               artifact_budget=fits
               echo 'artifact_fits=true' >> "$GITHUB_OUTPUT"
             else
               artifact_budget=archive-over-artifact-limit
-              echo '::notice::Desktop debug artifact not uploaded: exceeds the 100 MB bundle limit.'
+              echo '::notice::Desktop debug artifact not uploaded: exceeds the 199 MB bundle limit.'
             fi
             printf 'Desktop Cargo artifact %s/%s: compressed_bytes=%s artifact_limit=%s retention_days=2 budget=%s\n' \
               "$RUNNER_OS" "$RUNNER_ARCH" "$bytes" "$artifact_limit" "$artifact_budget" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -601,7 +610,7 @@ jobs:
           overwrite: false
 
       - name: Save trusted desktop debug dependencies
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.fits == 'true'
+        if: matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.fits == 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:

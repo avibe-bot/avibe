@@ -799,11 +799,15 @@ def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path
     db.parent.mkdir(parents=True, exist_ok=True)
     config = guard._alembic_config(db)
     guard.command.upgrade(config, '20261201_0106')
-    assert background_tables_ready(db)  # Released names are required before the cut.
-    with closing(sqlite3.connect(db)) as reg, reg:
-        reg.execute('DROP TABLE system_schedule_attempts')
-        reg.execute('DROP TABLE system_schedule_operations')
-    assert not background_tables_ready(db)
+    # This damage control predates the cut. A later binary cannot attest to
+    # ordinary availability at 0106 using tables introduced after 0106.
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path):
+        assert background_tables_ready(db)
+        with closing(sqlite3.connect(db)) as reg, reg:
+            reg.execute('DROP TABLE system_schedule_attempts')
+            reg.execute('DROP TABLE system_schedule_operations')
+        assert not background_tables_ready(db)
     runtime.acquire_service_instance_lock()
     try:
         with runtime.service_database_preparation():
@@ -838,21 +842,49 @@ def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path
 
 
 @pytest.mark.no_sqlite_template
-def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypatch):
+@pytest.mark.parametrize('held_parent', [False, True], ids=['released-0025', 'held-0106'])
+def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypatch, successor, held_parent):
     from contextlib import closing
     from config import paths
-    from storage import background
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from storage import background, migrations
+    from tests.fixtures.post_cut_graph import NEXT
+    from tests.fixtures.registry_positions import PARENT, installed_head, seed_empty_predecessor
+    from tests.test_sqlite_migration_preflight import _snapshot
+    from vibe import runtime
+    import main
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     db = paths.get_sqlite_state_path()
     db.parent.mkdir(parents=True, exist_ok=True)
-    # An ordinary forward migration (not an invented repair of a damaged epoch).
-    guard.command.upgrade(guard._alembic_config(db), '20260627_0025')
-    missing = guard.HEAD_TABLES - guard.table_names(db) - {'device_sealed_system_schedule_operations',
-                                                          'device_sealed_system_schedule_attempts'}
+    if held_parent:
+        successor('table')
+        seed_empty_predecessor(db, test_root=tmp_path)
+        missing = {'opener_fixture'}
+        assert guard.stamped_revision(db) == PARENT and missing.isdisjoint(guard.table_names(db))
+        before = _snapshot(db)
+        with pytest.raises(migrations.ServiceUpdatePending) as pending:
+            background.SQLiteBackgroundTaskStore(db)
+        assert pending.value.code == 'service_update_pending'
+        assert _snapshot(db) == before
+        expected = NEXT
+    else:
+        # Preserve the real released layout and its full missing-table inventory.
+        guard.command.upgrade(guard._alembic_config(db), '20260627_0025')
+        missing = guard.HEAD_TABLES - guard.table_names(db) - {'device_sealed_system_schedule_operations',
+                                                              'device_sealed_system_schedule_attempts'}
+        expected = installed_head()
     assert missing and not background_tables_ready(db)
+    runtime.acquire_service_instance_lock()
+    try:
+        main.prepare_sqlite_state(V2Config.default())
+    finally:
+        runtime.release_service_instance_lock()
+    assert guard.stamped_revision(db) == expected
+    assert missing <= guard.table_names(db)
     with closing(background.SQLiteBackgroundTaskStore(db)):
-        assert missing <= guard.table_names(db)
         assert background_tables_ready(db)
 
 

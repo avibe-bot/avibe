@@ -1,4 +1,6 @@
-export type AccessRole = 'viewer' | 'editor' | 'member';
+export type AccessRole = 'viewer' | 'member';
+/** Wire-compatible instance access role: unmigrated DB rows may still carry 'editor'. */
+export type WireAccessRole = AccessRole | 'editor';
 export type PrincipalKind = 'email' | 'email_domain' | 'organization_group';
 export type ProjectSyncStatus = 'in_sync' | 'pending' | 'offline' | 'error' | 'deleted';
 export type ResourceAccessLevel = 'public' | 'scope' | 'private';
@@ -7,7 +9,7 @@ export type ResourceSyncStatus = 'in_sync' | 'pending' | 'offline' | 'error';
 export type AccessEntry = {
   kind: PrincipalKind;
   value: string;
-  role: AccessRole;
+  role: WireAccessRole;
 };
 
 export type DirectoryMember = {

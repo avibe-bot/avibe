@@ -11,8 +11,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_test_helpers import (
     BoundaryMeasurement,
@@ -188,9 +187,7 @@ def test_moved_home_does_not_reverify_proof_copies_on_subsequent_start(
 
     cfg = V2Config.default()
     cfg.save()
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     if variant == 'populated-health':
         released_device_data(kind='health')
     elif variant == 'populated-schedule':
@@ -210,7 +207,7 @@ def test_moved_home_does_not_reverify_proof_copies_on_subsequent_start(
     assert start0['started'] is True and start0['state'] == 'ready'
 
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
         cut_record = json.loads(
             db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0]
         )

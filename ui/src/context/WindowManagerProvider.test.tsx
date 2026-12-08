@@ -2,9 +2,12 @@
 
 import { act, render } from '@testing-library/react';
 import { useEffect } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { RouteSurfaceActiveContext } from '../lib/routeSurfaceActivity';
+import { saveWorkbenchWindows, WORKBENCH_WINDOWS_STORAGE_KEY } from '../lib/workbenchPersistence';
+import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
 import { useWindowManager, type WindowManagerValue } from './WindowManagerContext';
 import { WindowManagerProvider } from './WindowManagerProvider';
 
@@ -272,5 +275,116 @@ describe('useWindowManager foreground ownership', () => {
     act(() => setSurfaceActive(true));
     act(() => void suspendedLaunch('files'));
     expect(onForeground).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WindowManagerProvider capability filtering', () => {
+  const originalMatchMedia = window.matchMedia;
+
+  afterEach(() => {
+    window.localStorage.removeItem(WORKBENCH_WINDOWS_STORAGE_KEY);
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: originalMatchMedia,
+    });
+  });
+
+  const mockDesktopViewport = () => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: true,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+  };
+
+  it('drops restored files/editor/terminal/preview/models windows when capabilities only allow Show Pages', () => {
+    mockDesktopViewport();
+    const bounds = { x: 100, y: 100, width: 760, height: 520 };
+    saveWorkbenchWindows([
+      { id: 'win-1', appId: 'files', bounds, z: 1, minimized: false, maximized: false },
+      { id: 'win-2', appId: 'terminal', bounds, z: 2, minimized: false, maximized: false },
+      { id: 'win-3', appId: 'editor', bounds, z: 3, minimized: false, maximized: false },
+      { id: 'win-4', appId: 'preview', bounds, z: 4, minimized: false, maximized: false },
+      { id: 'win-5', appId: 'models', bounds, z: 5, minimized: false, maximized: false },
+      { id: 'win-6', appId: 'library', bounds, z: 6, minimized: false, maximized: false },
+      { id: 'win-7', appId: 'showpage', params: { sessionId: 'ses1' }, bounds, z: 7, minimized: false, maximized: false },
+    ]);
+
+    const viewerCapabilities = capabilitiesFor('viewer');
+    let manager: WindowManagerValue | null = null;
+    const Probe = () => {
+      const value = useWindowManager();
+      useEffect(() => {
+        manager = value;
+      }, [value]);
+      return null;
+    };
+
+    const view = render(
+      <WindowManagerProvider isAppAllowed={(appId) => isAppAllowedForCapabilities(appId, viewerCapabilities)}>
+        <Probe />
+      </WindowManagerProvider>,
+    );
+
+    expect(manager!.windows.map((w) => w.appId)).toEqual(['library', 'showpage']);
+    expect(manager!.focusedId).toBe('win-7');
+
+    // Disallowed openApp calls are ignored; allowed ones still open.
+    let deniedId = 'unset';
+    act(() => {
+      deniedId = manager!.openApp('files');
+    });
+    expect(deniedId).toBe('');
+    expect(manager!.windows.map((w) => w.appId)).toEqual(['library', 'showpage']);
+    view.unmount();
+  });
+
+  it('prunes newly disallowed live windows when capabilities narrow', () => {
+    const memberCapabilities = capabilitiesFor('member');
+    const viewerCapabilities = capabilitiesFor('viewer');
+    let manager: WindowManagerValue | null = null;
+    const Probe = () => {
+      const value = useWindowManager();
+      useEffect(() => {
+        manager = value;
+      }, [value]);
+      return null;
+    };
+
+    const view = render(
+      <WindowManagerProvider
+        standalone
+        isAppAllowed={(appId) => isAppAllowedForCapabilities(appId, memberCapabilities)}
+      >
+        <Probe />
+      </WindowManagerProvider>,
+    );
+
+    let showPageId = '';
+    act(() => {
+      showPageId = manager!.openApp('showpage', { params: { sessionId: 'ses1' } });
+      manager!.openApp('files');
+      manager!.openApp('terminal');
+    });
+    expect(manager!.windows.map((w) => w.appId)).toEqual(['showpage', 'files', 'terminal']);
+
+    view.rerender(
+      <WindowManagerProvider
+        standalone
+        isAppAllowed={(appId) => isAppAllowedForCapabilities(appId, viewerCapabilities)}
+      >
+        <Probe />
+      </WindowManagerProvider>,
+    );
+
+    expect(manager!.windows.map((w) => w.appId)).toEqual(['showpage']);
+    expect(manager!.focusedId).toBe(showPageId);
+    view.unmount();
   });
 });

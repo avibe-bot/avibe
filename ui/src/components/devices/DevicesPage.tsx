@@ -151,21 +151,26 @@ export function DevicesPage() {
         setStatusRead('unknown');
       }
     }
-    if (!owner || devices.status !== 'fulfilled') return result;
+    if (devices.status !== 'fulfilled') return result;
     // A device signed out lately is no longer listed: its sign-out receipt still has its name, so the
     // activity names it rather than saying 「一台已不在列表里的设备」.
     const byId = new Map<string, string>(devices.value.signedOut.flatMap((each) => (each.deviceId && each.device ? [[each.deviceId, each.device] as const] : [])));
     for (const each of devices.value.devices) byId.set(each.id, deviceName(t, each));
     const nameOf = (id: string | undefined) => (id ? byId.get(id) ?? null : null);
     names.current = nameOf;
-    const [events, address] = await Promise.allSettled([api.activity(nameOf), api.address()]);
+    // Every signed-in caller may read their own devices' activity (`GET /api/devices/activity`);
+    // the instance address check stays Owner-only.
+    const [events, address] = await Promise.allSettled([
+      api.activity(nameOf),
+      owner ? api.address() : Promise.resolve(null),
+    ]);
     if (!current()) return result;
     if (events.status === 'fulfilled') {
       const page = events.value;
       setFeed((current) => joinNewest(current, page));
     }
     // The notice must be seen; a failed read leaves the last answer as it was.
-    if (address.status === 'fulfilled') {
+    if (owner && address.status === 'fulfilled') {
       setUnrecognizedChange(address.value?.unrecognizedChange ? { hostname: address.value.unrecognizedChange.hostname } : undefined);
     }
     return result;
@@ -212,13 +217,6 @@ export function DevicesPage() {
       stop();
     };
   }, [load, rebindReturn]);
-
-  // The full activity list is the owner's, as 「连接方式」 is: anyone else opening its address is
-  // shown the page itself.
-  const activityView = location.pathname.replace(/\/+$/, '') === DEVICES_ACTIVITY_PATH;
-  useEffect(() => {
-    if (activityView && !owner) navigate(DEVICES_PATH, { replace: true, state: location.state });
-  }, [activityView, location.state, navigate, owner]);
 
   const onStatus = useCallback((next: RemoteAccessStatus) => {
     setStatus(next);

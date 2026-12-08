@@ -44,6 +44,7 @@ const productBot = {
 
 const mockBotsState: BotsState = {
   enabled: true,
+  canManage: false,
   bots: [mainBot, productBot],
   loaded: true,
   listed: true,

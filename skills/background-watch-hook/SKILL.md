@@ -2,7 +2,7 @@
 name: background-watch-hook
 slug: background-watch-hook
 description: Run durable `vibe watch` waits for PR reviews, CI, files or external signals, then resume the Agent in the right Session.
-version: 0.20.5
+version: 0.20.6
 ---
 
 # Background Watch Hook
@@ -46,8 +46,10 @@ Use `--forever` and one owner-specific state file for the whole loop. Seed and
 arm before the watched push/review trigger; for a new PR, create it first, then
 immediately seed/arm. Keep the same Watch and cursor across all later rounds.
 
-- `wait_pr.py --workflow <actual-name>` combines PR activity with exact-head CI;
-  repeat `--workflow` for every required workflow. Omit `--sha` to follow pushes.
+- `wait_pr.py --workflow <exact-name>` (or `--workflow id:<workflow-id>`)
+  combines PR activity with exact-head CI. Names resolve to workflow IDs using
+  the repository workflow list, not run titles; use an ID for duplicate names.
+  Repeat `--workflow` for every required workflow. Omit `--sha` to follow pushes.
 - Authenticated PR watches also report paginated merge-queue timeline events:
   enqueue, removal (with GitHub's reason), and `MERGED` (with merge commit/ref).
   These survive filters, success coalescing, and restart/delivery acknowledgement.
@@ -64,7 +66,7 @@ immediately seed/arm. Keep the same Watch and cursor across all later rounds.
   as `Codex review stalled`, again each further window it lasts; the follow-up
   re-requests the review as `pr-delivery-loop` says.
 - Set `--timeout 0` on both sides of the `--` command separator; six quiet hours
-  is not a PR failure. Verify workflow names: missing CI is never green.
+  is not a PR failure. Verify workflow identities: missing CI is never green.
 - Never reseed or replace its state between rounds. Filters/reporting modes are
   part of cursor ownership; enable them on the initial seed and armed command.
 - Cursor corruption, ownership conflicts or write failures require repair with

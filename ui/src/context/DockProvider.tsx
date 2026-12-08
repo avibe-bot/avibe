@@ -36,17 +36,28 @@ function normalizeServerBuiltins(raw: unknown): string[] | null {
   return result;
 }
 
-const DISABLED_DOCK_VALUE: DockValue = {
-  order: DEFAULT_DOC.order,
-  pins: [],
-  isPinned: () => false,
-  isDocked: (dockId) => DEFAULT_DOC.order.includes(dockId),
-  pinFor: () => null,
-  pin: () => Promise.resolve(),
-  unpin: () => Promise.resolve(),
-  dock: () => Promise.resolve(),
-  undock: () => Promise.resolve(),
-  setOrder: () => Promise.resolve(),
+const NOOP_ASYNC = () => Promise.resolve();
+
+const DisabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const visibleBuiltinIds = useVisibleBuiltinAppIds();
+  const value = useMemo<DockValue>(
+    () => ({
+      order: visibleBuiltinIds,
+      pins: [],
+      builtinIds: visibleBuiltinIds,
+      canEdit: false,
+      isPinned: () => false,
+      isDocked: (dockId) => visibleBuiltinIds.includes(dockId),
+      pinFor: () => null,
+      pin: NOOP_ASYNC,
+      unpin: NOOP_ASYNC,
+      dock: NOOP_ASYNC,
+      undock: NOOP_ASYNC,
+      setOrder: NOOP_ASYNC,
+    }),
+    [visibleBuiltinIds],
+  );
+  return <DockContext.Provider value={value}>{children}</DockContext.Provider>;
 };
 
 export const DockProvider: React.FC<{ children: React.ReactNode; enabled?: boolean }> = ({
@@ -54,9 +65,7 @@ export const DockProvider: React.FC<{ children: React.ReactNode; enabled?: boole
   enabled = true,
 }) => {
   if (!enabled) {
-    return (
-      <DockContext.Provider value={DISABLED_DOCK_VALUE}>{children}</DockContext.Provider>
-    );
+    return <DisabledDockProvider>{children}</DisabledDockProvider>;
   }
   return <EnabledDockProvider>{children}</EnabledDockProvider>;
 };
@@ -249,6 +258,7 @@ const EnabledDockProvider: React.FC<{ children: React.ReactNode }> = ({ children
       order: visibleOrder,
       pins: doc.pins,
       builtinIds: effectiveBuiltinIds,
+      canEdit: true,
       isPinned: (sessionId: string) => pinnedSessions.has(sessionId),
       isDocked: (dockId: string) => dockedSet.has(dockId),
       pinFor: (sessionId: string) => doc.pins.find((p) => p.session_id === sessionId) ?? null,

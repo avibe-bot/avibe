@@ -38,6 +38,7 @@ from config.atomic_io import write_atomic
 from config.v2_config import CONFIG_LOCK, V2Config, config_file_lock, config_recovery_refusal
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
+from vibe.authorization import normalize_instance_role
 from vibe.binding_admission import pairing_operation, publication_operation, run_pairing_operation
 from vibe.shutdown_diagnostics import register_shutdown_hook
 
@@ -73,7 +74,6 @@ _SESSION_AUTHORIZATION_REFERENCE_RE = re.compile(r"\A[A-Za-z0-9_-]{24,64}\Z")
 _SESSION_BROWSER_ID_KEY = "browser_session_id"
 _SESSION_BROWSER_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{24,64}\Z")
 OAUTH_ID_TOKEN_CLOCK_LEEWAY_SECONDS = 30
-_INSTANCE_ACCESS_ROLES = frozenset({"owner", "member", "editor", "viewer"})
 _INSTANCE_ACCESS_SOURCES = frozenset(
     {"owner", "public_instance", "email", "email_domain", "organization_group"}
 )
@@ -173,7 +173,6 @@ _RESOURCE_ACL_ACCESS_LEVELS = frozenset({"public", "scope", "private"})
 _RESOURCE_ACL_SYNC_STATUSES = frozenset({"in_sync", "pending", "offline", "error", "deleted"})
 _RESOURCE_ACL_MAX_REVISION = (1 << 53) - 1
 _RESOURCE_ACL_PENDING_VAULT_RELEASE_PREFIX = "resource_acl_pending_vault_release:"
-_INSTANCE_ACCESS_ROLES = frozenset({"owner", "member", "editor", "viewer"})
 _INSTANCE_ACCESS_SOURCES = frozenset(
     {"owner", "public_instance", "email", "email_domain", "organization_group"}
 )
@@ -2235,7 +2234,7 @@ def cloud_token_for_request(
     cookie_value: str | None,
     scope: str = "asr",
 ) -> dict[str, Any] | None:
-    """Mint a short-lived, subject-bound Cloud ASR token for a remote editor.
+    """Mint a short-lived, subject-bound Cloud ASR token for a remote Member.
 
     Returns ``{base_url, token, expires_at, scope, capabilities}`` for the
     frontend, or ``None`` when the request is not an eligible remote ASR request
@@ -7336,8 +7335,10 @@ def session_claims_from_oidc(config: V2Config, claims: Mapping[str, Any]) -> dic
     instance_id = _oidc_claim_string(claims.get("vibe_instance_id"), reason="invalid_instance_id")
     if instance_id != config.remote_access.vibe_cloud.instance_id:
         raise OAuthCodeExchangeError("invalid_instance_id")
-    instance_role = _oidc_claim_string(claims.get("vibe_instance_role"), reason="invalid_instance_role")
-    if instance_role not in _INSTANCE_ACCESS_ROLES:
+    instance_role = normalize_instance_role(
+        _oidc_claim_string(claims.get("vibe_instance_role"), reason="invalid_instance_role")
+    )
+    if instance_role is None:
         raise OAuthCodeExchangeError("invalid_instance_role")
     access_source_raw = claims.get("vibe_instance_access_source")
     # An explicit null is not equivalent to an omitted organization claim. It
@@ -7930,9 +7931,17 @@ def live_authorization_is_current(config: V2Config, payload: Mapping[str, Any], 
         subject=payload['sub'], now=now,
     )
     # A second request may have checked the same grant a second later. Compare authority, not timestamps.
-    return bool(record and record['authorization_state'] == 'current' and record['email'] == payload['email']
-                and all(record['claims'].get(key) == payload.get(key)
-                        for key in (*_SESSION_AUTHORIZATION_CLAIM_KEYS, 'vibe_instance_kind')))
+    if not record or record['authorization_state'] != 'current' or record['email'] != payload['email']:
+        return False
+    claims = record['claims']
+    role = normalize_instance_role(claims.get('vibe_instance_role'))
+    return bool(
+        role is not None
+        and role == normalize_instance_role(payload.get('vibe_instance_role'))
+        and all(claims.get(key) == payload.get(key)
+                for key in (*_SESSION_AUTHORIZATION_CLAIM_KEYS, 'vibe_instance_kind')
+                if key != 'vibe_instance_role')
+    )
 
 
 def _load_authorization_record(
@@ -8069,10 +8078,12 @@ def _validated_authorization_payload(
     # Callers that already captured the gate pass it in; this function must
     # not trigger a second live read inside the same evaluation.
     gate = binding_is_ready(config, identity) if binding_gate is None else binding_gate
-    if _validated_authorization_claims(config, record, binding_gate=gate) is None:
+    claims = _validated_authorization_claims(config, record, binding_gate=gate)
+    if claims is None:
         return None
     payload = dict(identity)
     payload.update(record['claims'])
+    payload['vibe_instance_role'] = claims['vibe_instance_role']
     reference = record.get("id")
     if isinstance(reference, str):
         payload[_SESSION_AUTHORIZATION_REFERENCE_KEY] = reference

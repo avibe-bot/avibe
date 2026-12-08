@@ -11,6 +11,7 @@ import { Switch } from '../ui/switch';
 import { useApi } from '../../context/ApiContext';
 import { useDock } from '../../context/DockContext';
 import { showDockId } from '../../context/dockDoc';
+import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useToast } from '../../context/ToastContext';
 import {
   hasNativeShare,
@@ -93,6 +94,9 @@ export const ShowPageShareControl: React.FC<{
   /** Dock pin/undock authority. `/api/dock/pins` is an editor-tier route, so
    *  this is deliberately NOT `canManageInstance`. */
   canPinToDock?: boolean;
+  /** Whether the caller may read `/api/show-pages/<id>`, which requires both
+   *  instance chat/editor authority and session-level edit authority. */
+  canReadDetail?: boolean;
   onPayloadChange?: (payload: ShowPageLinkInfo) => void;
   onOpenChange?: (open: boolean) => void;
   compact?: boolean;
@@ -107,6 +111,7 @@ export const ShowPageShareControl: React.FC<{
   initialAccess = null,
   canManageInstance = false,
   canPinToDock = false,
+  canReadDetail,
   onPayloadChange,
   onOpenChange,
   compact = false,
@@ -116,6 +121,7 @@ export const ShowPageShareControl: React.FC<{
 }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { capabilities } = useInstanceAuthorization();
   const { showToast } = useToast();
   const dock = useDock();
   const { pages, mergePage, reload } = useShowPageInventory();
@@ -151,6 +157,12 @@ export const ShowPageShareControl: React.FC<{
   }, [inventoryPage, localPayload, sessionId]);
 
   const canReadPayload = !accessError && (canManageInstance || access?.can_use === true);
+  // `GET /api/show-pages/<id>` requires editor-tier HTTP authority and
+  // session-level edit authority; read-only callers fall back to the
+  // Viewer-readable `/api/show-pages` inventory instead of triggering a 403.
+  const canFetchDetailFor = (candidate: ShowPageAccess | null) =>
+    (canReadDetail ?? true)
+    && (canManageInstance || (capabilities.can_chat && candidate?.can_use === true));
   const payload = canReadPayload ? candidatePayload : null;
   const offline = payload?.visibility === 'offline' || payload?.offline === true;
   const link = payload && !offline ? copyHref(payload) ?? '' : '';
@@ -189,7 +201,7 @@ export const ShowPageShareControl: React.FC<{
 
   const reloadPayload = async () => {
     const seq = ++reqSeq.current;
-    if (!canReadPayload) {
+    if (!canReadPayload || !canFetchDetailFor(access)) {
       reload();
       return;
     }
@@ -290,11 +302,18 @@ export const ShowPageShareControl: React.FC<{
           setAccessLoading(false);
         }
         if (thenLoadPayload) {
-          await loadPayload(canManageInstance || nextAccess?.can_use === true);
+          if (canFetchDetailFor(nextAccess)) {
+            await loadPayload(true);
+          } else {
+            setLoading(false);
+            if ((canManageInstance || nextAccess?.can_use === true) && !inventoryPage) {
+              reload();
+            }
+          }
         }
       })();
     };
-    if (canManageInstance || access?.can_use === true) {
+    if (canFetchDetailFor(access)) {
       void loadPayload(true);
       readAccess(false);
     } else {

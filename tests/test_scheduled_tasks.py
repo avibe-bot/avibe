@@ -12377,18 +12377,15 @@ def test_mobile_maintenance_follows_pairing_lifecycle(tmp_path: Path, monkeypatc
     monkeypatch.setattr(inbox_events, "is_controller_process", lambda: True)
     config = _config()
 
-    def configure():
-        pair_health_install(config, monkeypatch)
-        return config
-
     if initial == "absent":
         home = tmp_path / "no-private-store"
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        configure()
+        pair_health_install(config, monkeypatch)
         with started_pair(monkeypatch, config, test_root=tmp_path) as moved:
             assert moved.existing_store() is None
     else:
-        moved = prepare_moved_device("empty-file", configure=configure)
+        moved = prepare_moved_device("empty-file", configure=lambda: config)
+        pair_health_install(config, monkeypatch)
     phones = signed_phones(config)
     if initial in {"paired", "revoked"}:
         original, _ = phones.add("original")
@@ -12450,11 +12447,8 @@ def channel_callbacks(prepare_moved_device, monkeypatch, tmp_path):
 
     config = _config()
 
-    def configure():
-        pair_health_install(config, monkeypatch)
-        return config
-
-    moved = prepare_moved_device("empty-file", configure=configure)
+    moved = prepare_moved_device("empty-file", configure=lambda: config)
+    pair_health_install(config, monkeypatch)
     monkeypatch.setattr(inbox_events, "is_controller_process", lambda: True)
     sid = "scheduler-origin"
     monkeypatch.setenv("AVIBE_SESSION_ID", sid)

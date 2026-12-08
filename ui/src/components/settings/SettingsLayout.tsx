@@ -50,7 +50,10 @@ type SettingsItem = {
   path: string;
   labelKey: TranslationKey;
   icon: React.ComponentType<{ className?: string }>;
+  /** Requires instance management capability (`can_manage_instance`). */
   ownerOnly?: boolean;
+  /** Requires the Instance Owner (`is_instance_owner`). */
+  instanceOwnerOnly?: boolean;
   feature?: 'channels';
   /** Listed only inside the Avibe desktop shell (the host, not the viewport). */
   desktopShellOnly?: boolean;
@@ -118,13 +121,14 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
         labelKey: 'settings.sections.computerUse',
         icon: MonitorCog,
         desktopShellOnly: true,
+        ownerOnly: true,
       },
       { path: '/settings/service', labelKey: 'settings.sections.service', icon: Layers, ownerOnly: true },
       { path: '/settings/dependencies', labelKey: 'settings.sections.dependencies', icon: Package, ownerOnly: true },
       { path: '/settings/diagnostics', labelKey: 'settings.sections.diagnostics', icon: Stethoscope, ownerOnly: true },
       { path: '/settings/access', labelKey: 'settings.sections.access', icon: ShieldCheck },
-      // Experiments run the owner's local scripts (Source filter): owner-only, like Service.
-      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, ownerOnly: true },
+      // Every item in Experimental is Owner-only on the server.
+      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, instanceOwnerOnly: true },
     ],
   },
 ];
@@ -306,6 +310,7 @@ export const SettingsLayout: React.FC = () => {
         // Over the wizard, only the sections the setup visit keeps: any other
         // row would leave the setup and lose the step it is on.
         if (setupOrigin && !SETUP_VISIT_SETTINGS_PATHS.has(item.path)) return [];
+        if (item.instanceOwnerOnly && !capabilities.is_instance_owner) return [];
         if (item.ownerOnly && !capabilities.can_manage_instance) return [];
         if (item.desktopShellOnly && !desktopShell) return [];
         return [{
@@ -315,7 +320,7 @@ export const SettingsLayout: React.FC = () => {
         }];
       }),
     })).filter((group) => group.items.length > 0),
-    [capabilities.can_manage_instance, channelSettingsVisible, desktopShell, setupOrigin],
+    [capabilities.can_manage_instance, capabilities.is_instance_owner, channelSettingsVisible, desktopShell, setupOrigin],
   );
 
   const activeTrail = (() => {
@@ -376,8 +381,11 @@ export const SettingsLayout: React.FC = () => {
   // guard's check rather than resolving the root on them.
   useEffect(() => {
     if (!atRoot || !isDesktop || provisional) return;
-    navigate(settingsResumePath(capabilities.can_manage_instance), { replace: true });
-  }, [atRoot, capabilities.can_manage_instance, isDesktop, navigate, provisional]);
+    navigate(
+      settingsResumePath(capabilities.can_manage_instance, undefined, capabilities.is_instance_owner),
+      { replace: true },
+    );
+  }, [atRoot, capabilities.can_manage_instance, capabilities.is_instance_owner, isDesktop, navigate, provisional]);
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background md:h-[var(--app-shell-h)]">

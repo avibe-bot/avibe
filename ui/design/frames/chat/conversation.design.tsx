@@ -4,8 +4,9 @@
 // screen at once as sending, then the server's row in its place), what waits for a Bot's Turn with
 // "Hide details" on and off, and the phone app drawn edge to edge.
 import { frames } from '../../frame';
-import { IOS_APP_CAPABILITIES, IPHONE_17_PRO, demoBots } from '../../shell/fixtures';
+import { IOS_APP_CAPABILITIES, IPHONE_17_PRO, botConversationApi, demoBots, viewer } from '../../shell/fixtures';
 import { UNANSWERED } from '../../shell/network';
+import { workbenchFixtures } from '../workbench/fixtures';
 import { CHAT_ID, agentSays, at, chatDesktop, chatFixtures, chatPhone, chatRoute, chatSession, message, runningTurn, userSays } from './fixtures';
 
 const messages = [
@@ -48,6 +49,32 @@ const botWaiting = (hideDetails: boolean) => chatFixtures({
   turnState: { ...runningTurn, pending_input_count: botQueue.length },
   extra: { bots: demoBots.map((each) => ({ ...each, hide_details: hideDetails })) },
 });
+
+const csoBot = demoBots.find((each) => each.handle === 'cso')!;
+const botReadOnlyTranscript = [
+  userSays('检查一下这周新增的依赖里有没有高危漏洞，顺便同步给 @<bot:main>。', 35, {
+    content: {
+      text: '检查一下这周新增的依赖里有没有高危漏洞，顺便同步给 @<bot:main>。',
+      references: [{ kind: 'bot', handle: 'main', display_name: '奶酪包' }],
+    },
+  }),
+  agentSays(
+    '已扫描本周新增的 14 个依赖：\n\n- **高危 0 项**\n- **中危 1 项**：`tar` 传参规范化告警，仅影响打包脚本，不影响运行时\n\n建议随下次例行升级一并处理。',
+    30,
+    { content: { quick_replies: ['继续发布', '先看详情'] } },
+  ),
+];
+const botReadOnlyDesktopFixtures = workbenchFixtures(
+  {
+    ...botConversationApi(csoBot, demoBots, botReadOnlyTranscript, false, { canChat: false, owner: false }),
+    '/api/session': { remote: true, authenticated: true, email: 'reader@acme.dev', instance_role: 'viewer', capabilities: viewer, authorization_state: 'current' },
+  },
+  {
+    bots: demoBots,
+    capabilities: viewer,
+    instanceRole: 'viewer',
+  },
+);
 
 const archived = [
   userSays('把 avault 升到 0.7.0，跑一遍依赖审计。', 60 * 26),
@@ -102,6 +129,16 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(bot.id),
     fixtures: chatFixtures({ session: bot }),
+    render: chatDesktop,
+  },
+  {
+    name: 'bot-read-only-desktop',
+    title: '会话 · 只读成员看伙伴对话 · 桌面（复用只读项目会话状态：无输入框、无管理菜单）',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: chatRoute(bot.id),
+    fixtures: botReadOnlyDesktopFixtures,
     render: chatDesktop,
   },
   {

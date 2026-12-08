@@ -126,6 +126,30 @@ describe('normalizeSessionInfo', () => {
     });
   });
 
+  it('normalizes legacy wire instance_role editor to member', () => {
+    const session = normalizeSessionInfo({
+      remote: true,
+      authenticated: true,
+      email: 'legacy@example.com',
+      instance_kind: 'organization',
+      instance_role: 'editor',
+      capabilities: {
+        ...DENIED_INSTANCE_CAPABILITIES,
+        can_read_instance: true,
+        can_chat: true,
+      },
+    });
+
+    expect(session).toMatchObject({
+      instance_role: 'member',
+      capabilities: {
+        ...DENIED_INSTANCE_CAPABILITIES,
+        can_read_instance: true,
+        can_chat: true,
+      },
+    });
+  });
+
   it('does not grant can_manage_access_members from a pre-member payload', () => {
     const session = normalizeSessionInfo({
       remote: true,

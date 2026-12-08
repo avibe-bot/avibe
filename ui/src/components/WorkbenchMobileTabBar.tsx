@@ -5,6 +5,7 @@ import { Plus } from 'lucide-react';
 
 import { useApi } from '../context/ApiContext';
 import { useBots } from '../context/BotsContext';
+import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
 import { mainBotStartsAtRecognition } from '../lib/appVoice';
 import { MAIN_BOT_SESSION_ID, botSessionPath, type BotAvatar as BotAvatarSpec } from '../lib/bots';
@@ -13,10 +14,10 @@ import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileCh
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
 
-// The Workbench's phone tab bar and what sits in its middle. For the Owner it is
-// the main Bot: a tap opens its conversation (ui/design: mobile/workbench-tab/team),
-// and pressing and holding speaks to it (ui/design: mobile/main-bot-voice/*).
-// Everyone else keeps the new-session ＋ (ui/design: mobile/workbench-tab/member).
+// The Workbench's phone tab bar and what sits in its middle. For everyone who can
+// read the instance it is the main Bot: a tap opens its conversation, and pressing
+// and holding speaks to it for those who can chat (ui/design: mobile/main-bot-voice/*);
+// for a read-only person a hold does nothing.
 // The main Bot's Session id is fixed, so the center is there from the first paint,
 // with the main Bot's default name and mascot until the Bot list answers.
 export const WorkbenchMobileTabBar: React.FC<{
@@ -28,13 +29,46 @@ export const WorkbenchMobileTabBar: React.FC<{
   onNewSession?: () => void;
 }> = ({ items, barHidden = false, onNewSession }) => {
   const { t } = useTranslation();
-  const { enabled } = useBots();
-  if (enabled) return <MainBotTabBar items={items} barHidden={barHidden} />;
+  const { enabled, canManage, mainBot } = useBots();
+  const { capabilities } = useInstanceAuthorization();
+  if (enabled && (canManage || mainBot !== null)) {
+    return capabilities.can_chat
+      ? <MainBotTabBar items={items} barHidden={barHidden} />
+      : <ReadOnlyMainBotTabBar items={items} barHidden={barHidden} />;
+  }
   if (barHidden) return null;
   return (
     <MobileTabBar
       items={items}
       center={onNewSession ? { onClick: onNewSession, label: t('appShell.newSession'), icon: Plus } : undefined}
+    />
+  );
+};
+
+/** Read-only bar: the main Bot sits in the middle so a tap opens its conversation,
+ *  with no hold-to-talk, no hands-free action, and no voice availability request. */
+const ReadOnlyMainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = ({ items, barHidden }) => {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { mainBot, displayName, statusBySession } = useBots();
+  const { unreadBySession } = useWorkbenchInbox({ feed: false });
+  if (barHidden) return null;
+  const sessionId = mainBot?.session_id ?? MAIN_BOT_SESSION_ID;
+  const name = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
+  const avatar: BotAvatarSpec | null = mainBot ? mainBot.avatar : { kind: 'mascot' };
+  const open = () => navigate(botSessionPath({ session_id: sessionId }));
+  return (
+    <MobileTabBar
+      items={items}
+      bot={{
+        avatar,
+        name,
+        label: t('appShell.openMainBot', { name }),
+        unread: unreadBySession[sessionId] ?? 0,
+        running: statusBySession[sessionId] === 'running',
+        onClick: open,
+        phase: 'idle',
+      }}
     />
   );
 };
@@ -59,15 +93,16 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
   const navigate = useNavigate();
   const { mainBot, displayName, statusBySession } = useBots();
   const { unreadBySession } = useWorkbenchInbox({ feed: false });
+  const mainSessionId = mainBot?.session_id ?? MAIN_BOT_SESSION_ID;
   const name = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
   const avatar: BotAvatarSpec | null = mainBot ? mainBot.avatar : { kind: 'mascot' };
   const avatarRef = useRef<HTMLSpanElement | null>(null);
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingFocusRef = useRef(false);
-  const open = () => navigate(botSessionPath({ session_id: MAIN_BOT_SESSION_ID }));
+  const open = () => navigate(botSessionPath({ session_id: mainSessionId }));
   const hold = useHoldToTalk({
     send: async (text, metadata) => {
-      await api.sendSessionMessage(MAIN_BOT_SESSION_ID, { text, metadata });
+      await api.sendSessionMessage(mainSessionId, { text, metadata });
       return true;
     },
     onTap: open,
@@ -78,9 +113,9 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
       editInputRef.current?.focus({ preventScroll: true });
     },
     onSystemInterrupt: 'interrupt',
-    context: () => loadVoiceContext(api.listSessionMessages, MAIN_BOT_SESSION_ID),
+    context: () => loadVoiceContext(api.listSessionMessages, mainSessionId),
     // Kept on the device until sent; if it cannot be, it waits in the main Bot's composer.
-    keep: () => ({ target: MAIN_BOT_SESSION_ID }),
+    keep: () => ({ target: mainSessionId }),
     // A tap here is navigation: the instance may say that it opens no microphone (lib/appVoice).
     startsAtRecognition: mainBotStartsAtRecognition,
     holdSurface: 'main_bot_tab',
@@ -112,8 +147,8 @@ const MainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolean }> = (
           avatar,
           name,
           label: t('appShell.openMainBot', { name }),
-          unread: unreadBySession[MAIN_BOT_SESSION_ID] ?? 0,
-          running: statusBySession[MAIN_BOT_SESSION_ID] === 'running',
+          unread: unreadBySession[mainSessionId] ?? 0,
+          running: statusBySession[mainSessionId] === 'running',
           onClick: sendMode ? () => hold.sendLocked?.() : hold.phase === 'interrupted' && !failedQuietly ? () => undefined : open,
           phase: barPhase,
           canSend,

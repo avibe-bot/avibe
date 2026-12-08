@@ -94,8 +94,7 @@ finally:
 
 
 def _prepare_released_home(tmp_path: Path, monkeypatch, released_device_data, data_kind: str):
-    from core import device_channel_release
-    from storage.importer import repair_sqlite_state
+    from tests.fixtures.registry_positions import seed_empty_predecessor
 
     home = (tmp_path / 'instance').resolve()
     assert home.is_relative_to(tmp_path.resolve())
@@ -105,9 +104,7 @@ def _prepare_released_home(tmp_path: Path, monkeypatch, released_device_data, da
     cfg.save()
     registry = paths.get_sqlite_state_path()
     assert registry.resolve().is_relative_to(tmp_path.resolve())
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(registry, test_root=tmp_path)
     released_device_data(kind=data_kind)
     with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]

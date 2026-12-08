@@ -11,7 +11,7 @@ import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { frames } from '../../frame';
-import type { WorkbenchFixtures } from '../../shell/fixtures';
+import { viewer, type WorkbenchFixtures } from '../../shell/fixtures';
 import { HeldBot } from '../../shell/HeldBot';
 import { aloneFixtures, fullFixtures, manyFixtures, spoken, team as teamBots, teamFixtures } from '../../shell/teamFixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
@@ -49,9 +49,21 @@ const member = inShell({
   inboxSessions: [],
 });
 
+/** A read-only reader: sees the Bots strip (without Add) and the main Bot in the tab bar center (tap opens; hold does nothing). */
+const readOnly = inShell({
+  ...teamFixtures,
+  capabilities: viewer,
+  instanceRole: 'viewer',
+  api: {
+    ...teamFixtures.api,
+    '/api/session': { remote: true, authenticated: true, email: 'reader@acme.dev', instance_role: 'viewer', capabilities: viewer, authorization_state: 'current' },
+  },
+});
+
 const designFrames = frames([
   { name: 'alone', title: '工作台 · 只有歪比', width: 390, height: 844, status: 'shipped', fixtures: alone, route: '/projects', render: page },
   { name: 'team', title: '工作台 · 4 个伙伴：未读、产品经理运行中；每个项目行 ⋯ 右边是 ＋ 新会话', width: 390, height: 844, status: 'shipped', fixtures: team, route: '/projects', render: page },
+  { name: 'read-only', title: '工作台 · 只读成员：看到伙伴条（无「添加」），底栏中间是主伙伴（点开对话、长按无动作）', width: 390, height: 844, status: 'shipped', fixtures: readOnly, route: '/projects', render: page },
   { name: 'at-limit', title: '工作台 · 刚好 8 位伙伴：没有「添加」', width: 390, height: 844, status: 'shipped', fixtures: full, route: '/projects', render: page },
   { name: 'many', title: '工作台 · 限额前留下的 10 位伙伴：都保留、横向滑动，没有「添加」', width: 390, height: 844, status: 'shipped', fixtures: many, route: '/projects', render: page },
   { name: 'team-small', title: '工作台 · 小屏 375×667', width: 375, height: 667, status: 'shipped', fixtures: team, route: '/projects', render: page },
