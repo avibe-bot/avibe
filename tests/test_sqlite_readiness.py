@@ -227,7 +227,7 @@ def test_probe_never_creates_or_changes_unknown_files(tmp_path, state):
         assert not db.parent.exists()
 
 
-def test_uncached_initialization_repairs_replacement_before_returning(ready_db, tmp_path):
+def test_uncached_initialization_repairs_replacement_before_returning(ready_db, tmp_path, historical_parent_writer):
     importer.ensure_sqlite_state(db_path=ready_db, state_dir=ready_db.parent)
     replacement = tmp_path / "replacement" / "vibe.sqlite"
     migrations.run_migrations(replacement, revision="20261020_0071")

@@ -892,7 +892,7 @@ def test_startup_keeps_json_rollbacks_when_import_after_snapshot_fails(monkeypat
     assert all(path.exists() for path in existing)
 
 
-def test_startup_keeps_sqlite_rollbacks_when_import_after_upgrade_fails(monkeypatch, tmp_path: Path) -> None:
+def test_startup_keeps_sqlite_rollbacks_when_import_after_upgrade_fails(monkeypatch, tmp_path: Path, historical_parent_graph) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     db_path = state_dir / "vibe.sqlite"
@@ -950,7 +950,7 @@ def test_failed_schema_upgrade_keeps_existing_sqlite_rollbacks(monkeypatch, tmp_
     )
 
 
-def test_run_migrations_backs_up_only_when_existing_schema_advances(tmp_path: Path) -> None:
+def test_run_migrations_backs_up_only_when_existing_schema_advances(tmp_path: Path, historical_parent_graph) -> None:
     db_path = tmp_path / "state" / "vibe.sqlite"
     db_path.parent.mkdir()
 
@@ -965,7 +965,7 @@ def test_run_migrations_backs_up_only_when_existing_schema_advances(tmp_path: Pa
     assert list((db_path.parent / "backups").glob("avibe-sqlite-migration-*")) == first_backups
 
 
-def test_background_store_schema_upgrade_uses_migration_backup(tmp_path: Path) -> None:
+def test_background_store_schema_upgrade_uses_migration_backup(tmp_path: Path, historical_parent_graph) -> None:
     db_path = tmp_path / "state" / "vibe.sqlite"
     db_path.parent.mkdir()
     run_migrations(db_path, revision="20260627_0025")
