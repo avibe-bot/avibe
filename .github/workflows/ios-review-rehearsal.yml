@@ -300,19 +300,20 @@ jobs:
             local expected="$1" failure_mode="$2" status=failed found marker
             marker="$(/usr/bin/python3 -I "$PRIVATE_DIR/report.py" synthetic-password 2>/dev/null)" || return 1
             TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER="$marker" TEST_RUNNER_REHEARSAL_PREFLIGHT_EXPECT_FAILURE="$failure_mode" \
-              env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/xcodebuild \
+              env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
               -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
               -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
               -parallel-testing-enabled NO -collect-test-diagnostics never \
               -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testPasswordPreflight \
               -resultBundlePath "$PRIVATE_DIR/Preflight.xcresult" \
-              test-without-building > "$PRIVATE_DIR/preflight.log" 2>&1 &
+              test-without-building > "$PRIVATE_DIR/preflight.log" 2>/dev/null &
             child=$!
             if wait "$child"; then status=passed; fi
             child=
             # Scan exactly the success output we can publish, never the private XCTest log.
-            found="$(printf '%s\n' "$public" | REHEARSAL_SYNTHETIC_PASSWORD="$marker" /usr/bin/python3 -I \
-              "$PRIVATE_DIR/report.py" preflight "$PRIVATE_DIR" "$status" "$expected" 2>/dev/null)" || {
+            found="$(printf '%s\n' "$public" | REHEARSAL_SYNTHETIC_PASSWORD="$marker" \
+              env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
+              /usr/bin/python3 -I "$PRIVATE_DIR/report.py" preflight "$PRIVATE_DIR" "$status" "$expected" 2>/dev/null)" || {
               if [[ "$found" == marker_found ]]; then verdict=marker_found; fi
               return 1
             }
@@ -335,7 +336,7 @@ jobs:
           umask 077
           # No raw HTTP diagnostics or process output goes to the job log. Only the
           # voice probe's closed consent_state may go to the step output file.
-          env -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/python3 -I "$PRIVATE_DIR/voice.py" > "$PRIVATE_DIR/voice.log" 2>/dev/null
+          env -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/python3 -I "$PRIVATE_DIR/voice.py" > "$PRIVATE_DIR/voice.log" 2>/dev/null
 
       - name: Sign in and rehearse the review path
         id: signin
@@ -428,7 +429,7 @@ jobs:
           trap 'cleanup 2>/dev/null' EXIT
           trap 'interrupted=1; scan=unknown; status=failed; exit 1' INT TERM HUP
           # Only the prebuilt XCTest invocation and the private in-memory scanner receive the password.
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/xcodebuild \
+          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
             -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -parallel-testing-enabled NO -collect-test-diagnostics never \
@@ -440,7 +441,8 @@ jobs:
           child=
           # Wait via a tracked child so Bash can trap signals while scanning. The
           # scanner writes a closed verdict and (on false) exactly the public report bytes.
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" \
+          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
+            /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" \
             > "$PRIVATE_DIR/password-verdict" 2>/dev/null &
           child=$!
           scan_exit=0

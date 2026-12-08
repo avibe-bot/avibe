@@ -45,6 +45,7 @@ VOICE_LINE = re.compile(
     r"chars=[0-9]{1,3} words_match=(?:true|false) ms=[0-9]{1,6} detail=[a-z_]+"
 )
 CANDIDATES = [f"[rehearsal] step={step} result=passed ms=42 detail=ok\n".encode() for step in STEPS]
+COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY", "GITHUB_PATH", "GITHUB_STATE")
 POISONS = (
     b"canary@example.invalid", b"https://secret.invalid/path", b"private-message-title", b"ses_ABC123",
     b"pass-word!", b"\x1b[31m\r\x00", "１２３".encode(), b"9" * 4096,
@@ -147,17 +148,24 @@ def test_voice_evidence_is_complete_unique_and_consistent(tmp_path, bad):
     log = tmp_path / "voice.log"
     if bad is not None:
         log.write_bytes(bad)
-    assert rehearsal.read_voice(log, "success", "success") == ("failed", 0, 0, "false", 0, "missing_evidence")
+    assert rehearsal.read_voice(log) == ("failed", 0, 0, "false", 0, "missing_evidence")
 
 
-def test_preflight_and_auth_failure_block_ui_even_if_ui_log_present(tmp_path):
-    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES), preflight="failure", voice_status="skipped")
-    assert rc == 1 and all(line.endswith("detail=after_failure") for line in lines[:-1])
-    assert rehearsal.read_voice(tmp_path / "voice.log", "failure", "skipped")[-1] == "preflight_blocked"
-    failure = b"[rehearsal] step=voice_transcribe result=failed http=403 chars=0 words_match=false ms=2 detail=interaction_required\n"
-    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES), voice_status="failure", voice=failure)
-    assert rc == 1 and all(line.endswith("detail=after_failure") for line in lines[:-1])
-    assert rehearsal.read_voice(tmp_path / "voice.log", "success", "failure")[-1] == "interaction_required"
+@pytest.mark.parametrize(("preflight", "voice_status", "detail"), [
+    ("failure", "skipped", b"preflight_blocked"), ("success", "failure", b"missing_evidence"),
+])
+def test_preflight_and_auth_failure_publish_only_fixed_rows(tmp_path, preflight, voice_status, detail):
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES))
+    (tmp_path / "voice.log").write_bytes(
+        b"[rehearsal] step=voice_transcribe result=failed http=403 chars=0 words_match=false ms=2 detail=interaction_required\n"
+    )
+    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), preflight, voice_status, ""],
+                            capture_output=True, check=False)
+    assert (report.returncode, report.stderr) == (1, b"")
+    voice, *ui, summary = report.stdout.splitlines()
+    assert voice == b"[rehearsal] step=voice_transcribe result=failed http=0 chars=0 words_match=false ms=0 detail=" + detail
+    assert len(ui) == len(STEPS) and all(line.endswith(b"detail=after_failure") for line in ui)
+    assert summary == b"[rehearsal] overall=failed failed_step=voice_transcribe"
 
 
 def test_asr_failure_can_leave_ui_evidence_but_never_yields_green(tmp_path):
@@ -313,7 +321,7 @@ def test_voice_shell_keeps_only_closed_consent_output(tmp_path):
     private.mkdir()
     (private / "voice.py").write_text('''import os
 import sys
-assert "GITHUB_ENV" not in os.environ and "GITHUB_STEP_SUMMARY" not in os.environ
+assert not {"GITHUB_ENV", "GITHUB_STEP_SUMMARY", "GITHUB_PATH", "GITHUB_STATE"} & os.environ.keys()
 password = os.environ.pop("REHEARSAL_VOICE_PASSWORD")
 assert password and password not in sys.argv
 with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -324,13 +332,13 @@ print(password, file=sys.stderr)
     steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
     block = next(step["run"] for step in steps if step.get("id") == "voice-transcribe")
     block = block.replace("/usr/bin/python3", shlex.quote(sys.executable))
-    files = {key: str(tmp_path / key) for key in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY")}
+    files = {key: str(tmp_path / key) for key in COMMAND_FILES}
     ran = subprocess.run(["/bin/bash", "-c", block], capture_output=True, timeout=8, env={
         "PATH": "/usr/bin:/bin", "PRIVATE_DIR": str(private), "REHEARSAL_VOICE_PASSWORD": MARKER, **files,
     })
     assert (ran.returncode, ran.stdout, ran.stderr) == (0, b"", b"")
     assert Path(files["GITHUB_OUTPUT"]).read_text() == "consent_state=declined\n"
-    assert not Path(files["GITHUB_ENV"]).exists() and not Path(files["GITHUB_STEP_SUMMARY"]).exists()
+    assert not any(Path(files[key]).exists() for key in COMMAND_FILES if key != "GITHUB_OUTPUT")
     assert (private / "voice.log").stat().st_mode & 0o777 == 0o600
 
 
@@ -428,7 +436,7 @@ def credential_step(tmp_path):
     for name, script in {
         "xcodebuild": """#!/bin/bash
 set -eu
-[[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}" ]] || exit 2
+[[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}${GITHUB_PATH+x}${GITHUB_STATE+x}" ]] || exit 2
 /bin/mkdir "$PRIVATE_DIR/Rehearsal.xcresult"
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" >&2
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" > "$PRIVATE_DIR/Rehearsal.xcresult/private"
@@ -452,8 +460,9 @@ exit "$XCODE_STATUS"
         "scan": """#!/bin/bash
 set -eu
 [[ -n "$TEST_RUNNER_REHEARSAL_PASSWORD" && -f "$PRIVATE_DIR/raw-rehearsal.log" ]] || exit 2
-[[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}" ]] || exit 2
-[[ "$(/usr/bin/stat -f %Lp "$PRIVATE_DIR/raw-rehearsal.log" 2>/dev/null || /usr/bin/stat -c %a "$PRIVATE_DIR/raw-rehearsal.log")" == 600 ]] || exit 2
+[[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}${GITHUB_PATH+x}${GITHUB_STATE+x}" ]] || exit 2
+"$TEST_PYTHON" -c 'import os, stat, sys; sys.exit(stat.S_IMODE(os.stat(sys.argv[1]).st_mode) != 0o600)' \
+  "$PRIVATE_DIR/raw-rehearsal.log" || exit 2
 if [[ "$PAUSE_AT" == scan ]]; then
   printf 'partial private verdict\\n'
   trap 'printf "terminated\\n" > "$STOPPED"; exit 143' TERM
@@ -489,9 +498,8 @@ fi
         tool.chmod(0o700)
     env = {
         "PATH": f"{tools}:/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
-        "TEST_RUNNER_REHEARSAL_PASSWORD": MARKER,
-        "GITHUB_OUTPUT": str(tmp_path / "output"), "GITHUB_ENV": str(tmp_path / "env"),
-        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "TEST_RUNNER_REHEARSAL_PASSWORD": MARKER, "TEST_PYTHON": sys.executable,
+        **{key: str(tmp_path / key) for key in COMMAND_FILES},
         "SIM_CALLS": str(tmp_path / "sim-calls"), "READY": str(tmp_path / "ready"), "STOPPED": str(tmp_path / "stopped"),
         "PAUSE_AT": "", "REWRITE_ON_TERM": "0", "WRITE_AT_DELETE": "0", "REWRITE_ON_FIRST_SWEEP": "0",
         "REWROTE": str(tmp_path / "rewrote"),
@@ -515,12 +523,15 @@ def test_preflight_shell_publishes_only_checked_text(tmp_path, credential_run, m
     xcode = tmp_path / "xcodebuild"
     xcode.write_text('''#!/bin/bash
 set -eu
-[[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}" ]] || exit 2
+[[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}${GITHUB_PATH+x}${GITHUB_STATE+x}" ]] || exit 2
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER" > "$PRIVATE_DIR/stub-private"
 printf 'Type %s into SecureTextField\\n' "$TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER"
 printf 'Diagnostic %s\\n' "$TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER" >&2
 /bin/mkdir "$PRIVATE_DIR/Preflight.xcresult"
-[ "$MISSING_RECEIPT" != 1 ] || exit 0
+if [ "$MISSING_RECEIPT" = 1 ]; then
+  printf '[rehearsal] synthetic_input=received\\n' >&2
+  exit 0
+fi
 printf '[rehearsal] synthetic_input=received\\n'
 if [ "$TEST_RUNNER_REHEARSAL_PREFLIGHT_EXPECT_FAILURE" = 1 ]; then
   printf '[rehearsal] synthetic_case=expected_failure\\n'
@@ -538,11 +549,11 @@ fi
     result = subprocess.run(["/bin/bash", "-c", block], capture_output=True, timeout=8, env={
         "PATH": "/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
         "CREDENTIAL_RUN": credential_run, "MISSING_RECEIPT": str(int(missing_receipt)),
-        **{key: str(tmp_path / key) for key in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY")},
+        **{key: str(tmp_path / key) for key in COMMAND_FILES},
     })
     marker = (private / "stub-private").read_bytes().strip()
     assert marker not in result.stdout and result.stderr == b""
-    assert not any((tmp_path / key).exists() for key in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY"))
+    assert not any((tmp_path / key).exists() for key in COMMAND_FILES)
     assert not (private / "Preflight.xcresult").exists() and not (private / "preflight.log").exists()
     if poison_public or missing_receipt:
         verdict = b"marker_found" if poison_public else b"incomplete"
@@ -557,7 +568,7 @@ def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, delete=T
     assert stdout == f"[rehearsal] password_in_public_output={scan}\n"
     assert stderr == ""
     assert Path(env["GITHUB_OUTPUT"]).read_text() == f"password_scan={scan}\n"
-    assert not Path(env["GITHUB_STEP_SUMMARY"]).exists()
+    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key not in {"GITHUB_OUTPUT", "GITHUB_ENV"})
     assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "delete"]
     assert list(Path(env["PRIVATE_DIR"]).iterdir()) == []
     if delete:

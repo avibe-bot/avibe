@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -108,12 +107,10 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str]]:
     return records
 
 
-def read_voice(log: Path, preflight: str, status: str) -> tuple[str, int, int, str, int, str]:
+def read_voice(log: Path) -> tuple[str, int, int, str, int, str]:
     def failure(detail):
         return "failed", 0, 0, "false", 0, detail
 
-    if preflight != "success":
-        return failure("preflight_blocked")
     try:
         with log.open("rb") as stream:
             raw = stream.read(LINE_LIMIT + 1)
@@ -141,8 +138,7 @@ def read_voice(log: Path, preflight: str, status: str) -> tuple[str, int, int, s
                 or (detail in {"signin_failed", "oidc", "http_error"} and http >= 100)
                 or detail == "protocol"
             )
-        if (not valid or status not in {"success", "failure"}
-                or (status == "failure" and result != "failed")):
+        if not valid:
             return failure("missing_evidence")
         return result, http, chars, words, ms, detail
     except OSError:
@@ -151,16 +147,19 @@ def read_voice(log: Path, preflight: str, status: str) -> tuple[str, int, int, s
 
 def render_report(directory: Path, preflight: str, voice_status: str, status: str, password_scan: str,
                   *, use_private: bool = True) -> tuple[bytes, int]:
-    if not use_private:
+    # If sign-in never ran, no credential-aware step scanned the report. Do not
+    # publish even a well-formed voice line from that path: use fixed rows instead.
+    inspect_private = use_private and preflight == "success" and voice_status == "success" and password_scan == "false"
+    if inspect_private:
+        voice, http, chars, words, ms, detail = read_voice(directory / "voice.log")
+    else:
         voice, http, chars, words, ms, detail = ("failed", 0, 0, "false", 0,
                                                "missing_evidence" if preflight == "success" else "preflight_blocked")
-    else:
-        voice, http, chars, words, ms, detail = read_voice(directory / "voice.log", preflight, voice_status)
     rows = [f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
     records = []
     diagnostic = "missing_evidence"
-    if use_private and preflight == "success" and voice_status == "success" and password_scan == "false":
+    if inspect_private:
         try:
             with (directory / "raw-rehearsal.log").open("rb") as stream:
                 records = read_steps(stream)
