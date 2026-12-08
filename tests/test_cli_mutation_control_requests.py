@@ -329,14 +329,27 @@ def _no_context_copy():
 
 @pytest.mark.asyncio
 async def test_concurrent_callers_keep_their_own_identity_cwd_and_authority(controller, tmp_path):
+    from sqlalchemy import update
     from core.caller_context import CallerContext
     from core.services.sessions import reserve_standalone_agent_session
+    from storage.agent_session_rows import MAIN_BOT_SESSION_ID
+    from storage.db import create_sqlite_engine
+    from storage.models import agent_sessions
     from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
 
     _pair_instance()
-    hidden = reserve_standalone_agent_session(
+    reserved = reserve_standalone_agent_session(
         agent_backend="codex", session_anchor="owner-only", agent_name="worker", workdir=str(tmp_path),
     )
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                update(agent_sessions).where(agent_sessions.c.id == reserved).values(id=MAIN_BOT_SESSION_ID)
+            )
+    finally:
+        engine.dispose()
+    hidden = MAIN_BOT_SESSION_ID
     requests = []
     for index in range(2):
         cwd = tmp_path / f"caller-{index}"
@@ -345,9 +358,9 @@ async def test_concurrent_callers_keep_their_own_identity_cwd_and_authority(cont
             "task.add", ["task", "add", "--cron", "0 * * * *", "--shell", "./sync.sh"],
             env={"AVIBE_SESSION_ID": f"ses-caller-{index}"}, cwd=str(cwd),
         ))
-    # An admitted remote Editor naming a Session it cannot reach is refused only
+    # An admitted remote Member naming an Owner-only Bot Session is refused only
     # if its own authority, not the service's Owner default, reaches the worker.
-    remote = CallerContext(session_id="ses-remote", is_remote=True, resource_user_context=_snapshot("editor"))
+    remote = CallerContext(session_id="ses-remote", is_remote=True, resource_user_context=_snapshot("member"))
     requests.append(_request(
         "task.add", ["task", "add", "--cron", "0 * * * *", "--message", "hi", "--session-id", hidden],
         env=remote.to_env(),

@@ -308,7 +308,7 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
         archive_session(conn, kept.session_id)
     # It is still the owner's: another member is refused before any write, even if the refusal is caught.
     editor = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
-    assert editor.has_role("editor") and not editor.is_instance_owner
+    assert editor.has_role("member") and not editor.is_instance_owner
     with create_sqlite_engine().begin() as conn:
         with pytest.raises(LookupError):
             archive_session(conn, gone.session_id, authorization_context=editor)

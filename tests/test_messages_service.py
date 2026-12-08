@@ -440,8 +440,8 @@ def test_agent_run_provenance_hides_inaccessible_source_session(isolated_state):
             created_at="2026-08-04T00:00:01Z",
         )
 
-    remote_editor = AuthorizationContext(
-        instance_role="editor",
+    remote_viewer = AuthorizationContext(
+        instance_role="viewer",
         email="editor@example.com",
         is_remote=True,
     )
@@ -449,7 +449,7 @@ def test_agent_run_provenance_hides_inaccessible_source_session(isolated_state):
         remote_result = messages_service.list_session_messages(
             conn,
             session_id="ses_target",
-            authorization_context=remote_editor,
+            authorization_context=remote_viewer,
         )
         local_result = messages_service.list_session_messages(
             conn,

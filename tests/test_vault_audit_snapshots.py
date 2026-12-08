@@ -33,11 +33,11 @@ def vault(tmp_path):
 
 
 def _member():
-    # Not the validated remote Editor fast path: this reader must use the
-    # historical resource ACL rather than instance-wide audit administration.
+    # Not the validated remote Member fast path: this non-remote reader still
+    # decodes and evaluates persisted audit snapshots rather than bypassing them.
     return resource_access_service.ResourceUserContext(
         subject="reader", organization_id="org", organization_member_id="member",
-        organization_role="member", instance_role="editor", is_remote=False,
+        organization_role="member", instance_role="member", is_remote=False,
         instance_access_source="organization_group",
     )
 
@@ -84,9 +84,9 @@ def test_inline_and_reference_history_match_through_api_after_secret_recreation(
     monkeypatch.setattr(api, "resolve_resource_access_context", _member)
     visible = api.get_vault_audit(secret_name="KEY")["events"]
     actual = {row["id"]: row for row in visible if row["event"] == "proxied"}
-    assert set(actual) == {"inline", "reference"}
+    assert set(actual) == {"inline", "reference", "private-inline", "private-reference"}
     expected_delivery = '{"host": "example.test", "method": "POST", "status": 201, "field": "value"}'
-    for expected in rows[:2]:
+    for expected in rows:
         assert actual[expected["id"]] == {**expected, "delivery": expected_delivery}
     assert "_resource_access_snapshot" not in json.dumps(visible)
     with vault.connect() as conn:

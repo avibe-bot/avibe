@@ -2515,7 +2515,7 @@ def _require_request_secret_access(
     """Authorize a request before hydrating or mutating its member secrets."""
 
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return
     member_names = _request_member_names(row)
     if not member_names:
@@ -3305,7 +3305,7 @@ def _require_secret_resource_management(conn: Connection, row: dict[str, Any], u
 
 def require_secret_create_access(*, user_context: Any = None):
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return context
     raise VaultSecretAccessError("Vault secret access is not permitted.")
 
@@ -3324,7 +3324,7 @@ def _require_secret_names_access(
     management: bool = False,
 ) -> None:
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return
     member_names = sorted({str(name) for name in names if str(name)})
     if not member_names:
@@ -6955,7 +6955,7 @@ def list_requests(
         query = query.where(vault_requests.c.request_type == request_type)
     # Preserve BOTH original count branches, including SQL negative LIMIT versus
     # Python negative slicing. Retaining metadata never retains NEW proof blobs.
-    has_full_runtime_access = context.has_role("editor")
+    has_full_runtime_access = context.has_role("member")
     requires_post_filter = session is not None or not has_full_runtime_access
     if not requires_post_filter:
         query = query.limit(limit)
@@ -7576,7 +7576,7 @@ def list_grants(
         query = query.where(or_(vault_grants.c.session_id.is_(None), vault_grants.c.session_id == session_id))
     context = resolve_resource_access_context(user_context)
     rows = [dict(row) for row in conn.execute(query).mappings()]
-    if not context.has_role("editor"):
+    if not context.has_role("member"):
         accessible_rows: list[dict[str, Any]] = []
         for row in rows:
             try:
@@ -8067,9 +8067,9 @@ def _audit_snapshot_allows(context: Any, snapshot: dict[str, Any]) -> bool:
 
 
 def _audit_fast_path_allowed(context: Any) -> bool:
-    """Allow local Owner administration and validated remote Editor access."""
+    """Allow local Owner administration and validated remote Member access."""
 
-    return context.is_instance_owner or (context.is_remote and context.has_role("editor"))
+    return context.is_instance_owner or (context.is_remote and context.has_role("member"))
 
 
 def _audit_reference_names_for_row(
@@ -8199,7 +8199,7 @@ def _require_audit_row_access(
     )
     if not names:
         if (
-            context.has_role("editor")
+            context.has_role("member")
         ):
             return
         raise VaultSecretAccessError("Vault secret access is not permitted.")

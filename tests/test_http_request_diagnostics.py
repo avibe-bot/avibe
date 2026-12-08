@@ -170,7 +170,7 @@ def test_snapshot_inherits_existing_auth_roles_and_csrf(ui, role):
     ui_server, config, _ = ui
     client, headers = _remote_client(ui_server, config, role)
     response = _snapshot(client, headers)
-    if role in {"member", "owner"}:
+    if role in {"member", "owner", "editor"}:
         assert response.status_code == 200
         data = response.get_json()
         assert data["ok"] is True and data["request_counts"]["enabled"] is True
