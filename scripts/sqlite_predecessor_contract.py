@@ -151,14 +151,23 @@ def _probe(action: str, home: Path) -> dict:
 
         return {**identity, 'floor_bytes': max(MOVE_FLOOR, _health_bytes(home / 'state/mobile'))}
     if action == 'held-schema':
-        from storage.device_cutover import MAIN_TABLES
-        from storage.models import metadata
+        from alembic.script import ScriptDirectory
+        from storage.device_migration_target import device_boundary
 
+        graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+        cut = device_boundary(graph)
+        head = graph.get_current_head()
         with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
-            missing = [table.name for table in metadata.tables.values() if table.name not in MAIN_TABLES
-                       and set(table.columns.keys()) - {row[0] for row in conn.execute(
-                           'SELECT name FROM pragma_table_info(?)', (table.name,))}]
-        return {**identity, 'missing': missing}
+            stamps = conn.execute('SELECT version_num FROM alembic_version').fetchall()
+        if cut is None or head is None or stamps != [(cut.down_revision,)]:
+            raise RuntimeError('Expected one released parent stamp and one installed cut-bearing head')
+        held = stamps[0][0]
+        pending = [item.revision for item in graph.iterate_revisions(head, held)]
+        if not pending or pending[-1] != cut.revision:
+            raise RuntimeError('Installed upgrade path does not cross the device cut from the held parent')
+        # The cut itself moves device storage; it is not pending application
+        # schema. Every later revision must satisfy the ordinary refusal gate.
+        return {**identity, 'held_revision': held, 'candidate_head': head, 'pending_application': pending[:-1]}
     if action == 'additive-parent':
         from storage.device_migration_target import device_boundary
 
@@ -665,11 +674,19 @@ def _protected_bytes(home: Path) -> dict[str, str]:
 
 def _ordinary_command(python: Path, home: Path, *, required: bool) -> bool:
     before = _protected_bytes(home)
-    result = subprocess.run([str(python.parent / 'vibe'), 'task', 'list', '--global'], cwd=home,
+    result = subprocess.run([str(python), '-B', str(python.parent / 'vibe'), 'task', 'list', '--global'], cwd=home,
                             env=_probe_env(home), capture_output=True, text=True, timeout=30)
     if not required:
         if result.returncode != 0:
             raise RuntimeError(f'Schema-complete ordinary opener was not admitted: {result.stderr!r}')
+        # Read-only SQLite can maintain its shared-memory index. Do not allow
+        # changes to main/WAL bytes, pairing, config, backups or other state.
+        transient = 'state/vibe.sqlite-shm'
+        before.pop(transient, None)
+        after = _protected_bytes(home)
+        after.pop(transient, None)
+        if before != after:
+            raise RuntimeError('Admitted ordinary read changed protected bytes')
         return False
     try:
         reason = json.loads(result.stderr)
@@ -817,7 +834,7 @@ def _require_same_inodes(home: Path, source: dict) -> None:
 
 
 def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict, *, strict: bool, seed: dict) -> int | None:
-    from scripts.sqlite_proof_capacity import check_window, constrain, used_bytes, volume_numbers
+    from scripts.sqlite_proof_capacity import check_window, constrain, used_bytes
 
     volume = _capacity_volume()
     profile, run_id = (seed[key] for key in ('profile', 'run_id'))
@@ -830,13 +847,16 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         return _cut_probe(action, interpreter, identity, home)
 
     _require_position(db, profile['parent'], 3)
-    missing = probe('held-schema', 'candidate')['missing']
-    # A schema-complete older target legitimately admits local commands. Only
-    # the exact 3.2.13 contract requires refusal even if the schema check says
-    # otherwise. Admission is never logged or counted as refusal evidence.
+    held_schema = probe('held-schema', 'candidate')
     head = profile['revision'], profile['epoch']
-    if head[0] == profile['parent'] or head[1] < 4:
-        raise RuntimeError(f'Candidate is not crossing the device cut: {head}')
+    if (head[0] == profile['parent'] or head[1] < 4
+            or held_schema['held_revision'] != profile['parent'] or held_schema['candidate_head'] != head[0]):
+        raise RuntimeError('Candidate and held home do not match the cut-bearing service target')
+    refusal_required = bool(held_schema['pending_application'])
+    print(json.dumps({'cut_release_run': run_id, 'held_revision': held_schema['held_revision'],
+                      'candidate_head': head[0], 'pending_application': held_schema['pending_application']}), flush=True)
+    if not refusal_required:
+        print('candidate adds no pending schema: refusal not applicable', flush=True)
     probe_tools = runpy.run_path(str(Path(__file__).with_name('sqlite_cut_release_probe.py')))
     source = probe_tools['source_facts'](home, seed['paired_device'])
     floor = probe('device-floor', 'candidate')['floor_bytes']
@@ -844,7 +864,6 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         raise RuntimeError('Device move floor changed after transplanting the seed')
     env = _probe_env(home)
     (home / 'state/backups').mkdir(exist_ok=True)
-    refusal_required = strict or bool(missing)
     with constrain(volume, home, env, floor=floor) as baseline:
         print(json.dumps({'cut_release_run': run_id, 'exercise_capacity': baseline}), flush=True)
         before_used = used_bytes(volume)
@@ -859,21 +878,12 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         print(json.dumps({'cut_release_run': run_id,
                           'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
                           'ordinary_used_bytes': [before_used, after_used]}), flush=True)
-        if refused:
-            check_window(volume, db, floor)
-            return _cross_and_reopen(python, candidate, home, reader, strict=strict, seed=seed, source=source,
-                                     probe=probe, head=head, refused=True, probe_tools=probe_tools)
-        print(json.dumps({'cut_release_run': run_id, 'free_bytes_after_ordinary_admission':
-                          volume_numbers(volume, floor, baseline['main_allocated_bytes'])['available_bytes']}), flush=True)
-
-    # A legal opener can change its own SQLite/WAL footprint. Its used bytes
-    # are reported, but it is not a refusal. Establish a new capacity baseline
-    # for the service, on the same final mount and inodes, after that command.
-    with constrain(volume, home, env, floor=floor) as baseline:
-        _require_same_inodes(home, source)
-        print(json.dumps({'cut_release_run': run_id, 'service_capacity_after_admission': baseline}), flush=True)
+        remaining = check_window(volume, db, floor)
+        if not refused:
+            print(json.dumps({'cut_release_run': run_id,
+                              'free_bytes_after_ordinary_admission': remaining['available_bytes']}), flush=True)
         return _cross_and_reopen(python, candidate, home, reader, strict=strict, seed=seed, source=source,
-                                 probe=probe, head=head, refused=False, probe_tools=probe_tools)
+                                 probe=probe, head=head, refused=refused, probe_tools=probe_tools)
 
 
 def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, probe, head, refused, probe_tools):

@@ -238,9 +238,15 @@ The `sqlite-predecessor-contract` action runs before release packaging, not on
 start or update. It seeds a paired home with compact history using the
 checksum-verified public `v3.2.11` wheel. The released seed is transplanted to
 a fresh, bounded ext4 loop volume before the baseline; home, staging and
-backups share that capacity. A schema-incomplete held parent must refuse an
-ordinary command with `service_update_pending` and unchanged protected and
-used bytes. The installed candidate's actual service must reach readiness in
+backups share that capacity. The installed candidate's Alembic graph is checked
+against the held home's revision: application revisions pending beyond the
+device cut require an ordinary command to refuse with
+`service_update_pending/not_executed`, leaving protected files and used volume
+bytes unchanged. If only the device cut is pending, refusal is not applicable:
+the read-only command must succeed without changing protected files (apart
+from SQLite's transient shared-memory index). It runs with bytecode writes
+disabled; the capacity window is rechecked before service without releasing or
+retuning the reserve. The installed candidate's actual service must reach readiness in
 place, with history and pairing intact. Independent SQL against the old layout
 supplies the expected device projection rows. The guard checks both retained
 images, reports their measured sizes, and must reject a missing device row.
@@ -254,9 +260,11 @@ also checks existing compact history, unknown compatible columns and JSON, and
 unsupported-epoch refusal. The same-repository PR rehearsal is non-activating.
 Before `v3.2.12` is published it uses stable `v3.2.11`; its unsupported-epoch
 refusal is only a negative control, not a `3.2.13` fallback qualification.
-A schema-complete candidate may also admit an ordinary command in rehearsal;
-that is not refusal evidence. Run strict rehearsal with the intended
-`3.2.13` tag after stable `v3.2.12` is public and before cutting `3.2.13`.
+After stable `v3.2.12` is public and before cutting `3.2.13`, manual dispatch of
+`sqlite-predecessor-rehearsal.yml` on the exact release candidate ref with the
+intended `release-tag` is required. Confirm the run's checked-out SHA matches
+the intended release SHA; a PR preview (including a skipped workflow) does
+not substitute for it.
 
 - `VERIFIED_PREDECESSOR_EPOCH` applies only to a compatible, tested published
   predecessor and the migration snapshot policy. Skipping a snapshot still

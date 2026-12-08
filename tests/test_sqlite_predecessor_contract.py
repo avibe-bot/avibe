@@ -254,7 +254,7 @@ def test_release_cannot_stamp_with_missing_proof(tmp_path, monkeypatch, failure)
     def exercise(*args):
         if failure == 'unprovisioned':
             raise RuntimeError('Missing dedicated SQLite release-proof volume')
-        return contract.BuildCapabilities(None if failure == 'head' else 4, None, None if failure == 'pre-cut' else 3)
+        return contract.BuildCapabilities(None if failure == 'head' else 4, None, None if failure == 'pre-cut' else 3), 'v3.2.12'
     monkeypatch.setattr(contract, '_exercise_from_seed', exercise)
     reason = {'head': 'Missing exact stable', 'pre-cut': 'Missing independent pre-cut',
               'compact-claim': 'enables compact writes', 'unprovisioned': 'Missing dedicated'}
@@ -291,7 +291,7 @@ def test_requires_actual_refusal_payload_and_unchanged_bytes(tmp_path, monkeypat
     payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed'}
 
     def command(args, **kwargs):
-        assert args[1:] == ['task', 'list', '--global']
+        assert args[3:] == ['task', 'list', '--global']
         if failure == 'bytes':
             db.write_bytes(b'changed main')
         if failure == 'wal':
@@ -312,6 +312,36 @@ def test_requires_actual_refusal_payload_and_unchanged_bytes(tmp_path, monkeypat
             contract._ordinary_command(tmp_path / 'bin/python', tmp_path, required=True)
     else:
         assert contract._ordinary_command(tmp_path / 'bin/python', tmp_path, required=True)
+
+
+@pytest.mark.parametrize('required,write', [(True, None), (False, None), (False, 'vibe.sqlite-shm'), (False, 'vibe.sqlite-wal')])
+def test_installed_ordinary_launcher_does_not_cache_imports_or_allow_protected_writes(tmp_path, required, write):
+    import sys
+
+    binary = tmp_path / 'candidate/bin'
+    binary.mkdir(parents=True)
+    python = binary / 'python'
+    python.symlink_to(sys.executable)
+    (binary / 'fixture_dependency.py').write_text('READY = True\n')
+    home = tmp_path / 'home'
+    (home / 'state').mkdir(parents=True)
+    (home / 'state/vibe.sqlite').write_bytes(b'original')
+    payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed'}
+    entrypoint = binary / 'vibe'
+    entrypoint.write_text(
+        f'#!{sys.executable}\n'
+        'import sys\nfrom pathlib import Path\nfrom fixture_dependency import READY\n'
+        'assert READY and sys.argv[1:] == ["task", "list", "--global"]\n'
+        + (f'Path("state/{write}").write_bytes(b"fixture")\n' if write else '')
+        + (f'print({json.dumps(payload)!r}, file=sys.stderr)\nraise SystemExit(1)\n' if required else '')
+    )
+    entrypoint.chmod(0o755)
+    if write == 'vibe.sqlite-wal':
+        with pytest.raises(RuntimeError, match='Admitted ordinary read changed protected bytes'):
+            contract._ordinary_command(python, home, required=required)
+    else:
+        assert contract._ordinary_command(python, home, required=required) is required
+    assert not list(binary.rglob('*.pyc'))
 
 
 @pytest.mark.parametrize('role,table', [('main', 'messages'), ('private', 'health_days')])
@@ -489,11 +519,11 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
     monkeypatch.setattr(runpy, 'run_path', run_path)
     monkeypatch.setattr(contract, '_capacity_volume', lambda: home)
     monkeypatch.setattr(capacity, 'constrain', lambda *a, **k: nullcontext({}))
-    monkeypatch.setattr(capacity, 'check_window', lambda *a: {})
+    monkeypatch.setattr(capacity, 'check_window', lambda *a: {'available_bytes': 273})
     monkeypatch.setattr(capacity, 'used_bytes', lambda p: 100)
     monkeypatch.setattr(contract, 'run_probe', source_probe)
     monkeypatch.setattr(contract, '_run_candidate_service', source_preparation)
-    monkeypatch.setattr(contract, '_ordinary_command', lambda *args, **kwargs: True)
+    monkeypatch.setattr(contract, '_ordinary_command', lambda *args, required: required)
     assert migrations.alembic_dir().is_relative_to(contract.ROOT)
     return predecessor, writer, candidate, used
 
@@ -514,44 +544,90 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
         assert used.index((candidate, 'write-head')) < used.index((predecessor, 'exercise')) < used.index((candidate, 'verify'))
 
 
-@pytest.mark.parametrize('strict,missing,expected', [(False, [], False), (False, ['messages'], True), (True, [], True)])
-def test_tagged_release_requires_refusal_only_for_exact_promise_or_missing_schema(tmp_path, monkeypatch, capsys,
-                                                                               strict, missing, expected):
+@pytest.mark.parametrize('strict,later,failure', [
+    (False, False, None), (True, False, None), (False, True, None), (True, True, None),
+    (True, False, 'window'), (True, True, 'used-bytes'),
+])
+def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_path, monkeypatch, capsys,
+                                                                          strict, later, failure):
+    from alembic.config import Config
     from scripts import sqlite_proof_capacity as capacity
+    from storage import migrations
 
     predecessor, writer, candidate, _ = _source_control(monkeypatch, tmp_path, None)
     source_probe = contract.run_probe
+    parent, cut, late = '20261201_0106', '20261201_0107', '20261207_0108'
+    graph = tmp_path / 'candidate-graph'
+    versions = graph / 'versions'
+    versions.mkdir(parents=True)
+    for revision, down in [(parent, None), (cut, parent), *([(late, cut)] if later else [])]:
+        device = 'DEVICE_STORAGE_CUT = True\n' if revision == cut else ''
+        (versions / f'{revision}.py').write_text(f'revision = {revision!r}\ndown_revision = {down!r}\n{device}')
+    cfg = Config()
+    cfg.set_main_option('script_location', str(graph))
     calls = []
 
     def probe(python, action, home):
+        if python == candidate and action == 'held-schema':
+            # Run the real probe against the fixture's on-disk Alembic graph
+            # and released parent stamp, not a stubbed policy result.
+            with monkeypatch.context() as m:
+                m.setattr(migrations, 'alembic_config', lambda *a: cfg)
+                return contract._probe(action, home)
         result = source_probe(python, action, home)
-        return {**result, 'missing': missing} if action == 'held-schema' else result
+        if python == candidate and action == 'contract-profile':
+            return {**result, 'revision': late if later else cut}
+        return result
 
     def ordinary(python, home, *, required):
         assert python == candidate and home == tmp_path
-        assert required is expected
+        assert required is later
         calls.append('ordinary')
         return required
 
     @contextmanager
     def constrained(*args, **kwargs):
         calls.append('constrain')
-        yield {'main_allocated_bytes': 400}
+        try:
+            yield {'main_allocated_bytes': 400}
+        finally:
+            calls.append('release-constraint')
+
+    def check_window(*args):
+        calls.append('verify-window')
+        if failure == 'window':
+            raise RuntimeError('Actual free space is outside the proof window')
+        return {'available_bytes': 273}
 
     def cross(*args, **kwargs):
-        assert kwargs['refused'] is expected
+        assert kwargs['refused'] is later
+        assert kwargs['head'] == (late if later else cut, 4)
         calls.append('service-start')
         return 4
 
     monkeypatch.setattr(capacity, 'constrain', constrained)
-    monkeypatch.setattr(capacity, 'volume_numbers', lambda *args: {'available_bytes': 273})
+    monkeypatch.setattr(capacity, 'check_window', check_window)
     monkeypatch.setattr(contract, 'run_probe', probe)
     monkeypatch.setattr(contract, '_ordinary_command', ordinary)
     monkeypatch.setattr(contract, '_cross_and_reopen', cross)
-    assert contract.verify_predecessor(predecessor, tmp_path, expected_version='source-control',
-                                       candidate=candidate, history_python=writer, strict=strict, release_mode=True)[0] == 4
-    assert calls == ['constrain', 'ordinary', *([] if expected else ['constrain']), 'service-start']
-    assert ('"free_bytes_after_ordinary_admission": 273' in capsys.readouterr().out) is (not expected)
+    args = dict(expected_version='source-control', candidate=candidate, history_python=writer,
+                strict=strict, release_mode=True)
+    if failure == 'used-bytes':
+        used = iter([100, 101])
+        monkeypatch.setattr(capacity, 'used_bytes', lambda *a: next(used))
+        with pytest.raises(RuntimeError, match='Refused ordinary command changed the bounded volume used bytes'):
+            contract.verify_predecessor(predecessor, tmp_path, **args)
+        assert calls == ['constrain', 'ordinary', 'release-constraint']
+    elif failure == 'window':
+        with pytest.raises(RuntimeError, match='outside the proof window'):
+            contract.verify_predecessor(predecessor, tmp_path, **args)
+        assert calls == ['constrain', 'ordinary', 'verify-window', 'release-constraint']
+    else:
+        assert contract.verify_predecessor(predecessor, tmp_path, **args)[0] == 4
+        assert calls == ['constrain', 'ordinary', 'verify-window', 'service-start', 'release-constraint']
+    log = capsys.readouterr().out
+    assert ('candidate adds no pending schema: refusal not applicable' in log) is (not later)
+    assert ('"free_bytes_after_ordinary_admission": 273' in log) is (not later and not failure)
 
 
 @pytest.mark.parametrize('strict', [False, True])
