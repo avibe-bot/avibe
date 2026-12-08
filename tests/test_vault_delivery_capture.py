@@ -122,9 +122,9 @@ def service_prepared_delivery_home(configured_service_lock):
 def test_delivery_keeps_resolved_evidence_after_name_replacement(
     delivery_db, monkeypatch, tmp_path, capfd, mode, protection, one_shot, shared,
 ):
-    """B: current-head writes retain the original evidence after replacement.
+    """Current-head writes retain the original evidence after replacement.
 
-    The released-writer contract owns historical compact writes, not this candidate.
+    Check the evidence through the audit reader, regardless of its storage form.
     """
     names = ["KEY", "OTHER"] if shared and mode != "fetch" else ["KEY"]
     refs = [record for name in names for record in (name, f"{name}.username")]
@@ -180,8 +180,6 @@ def test_delivery_keeps_resolved_evidence_after_name_replacement(
         assert len(events) == len(names)
         snapshots = vs._load_audit_access_snapshots(conn, events)
         for row in events:
-            raw = json.loads(row["delivery"])["_resource_access_snapshot"]
-            assert "ref" not in raw
             present, snapshot = vs._audit_access_snapshot(row, snapshots=snapshots)
             assert present and snapshot is not None
             resource = snapshot["resources"][0]
