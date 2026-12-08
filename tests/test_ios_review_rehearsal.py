@@ -233,18 +233,31 @@ def test_preflight_rejects_each_transformed_public_candidate_not_private_evidenc
     assert rehearsal.preflight(tmp_path, MARKER, "passed", "passed", b"public=" + encoded + b"\n") == "marker_found"
 
 
-def test_preflight_requires_success_and_expected_failure_receipts(tmp_path):
-    log = tmp_path / "preflight.log"
-    public = b"[rehearsal] password_preflight=clean\n"
-    assert rehearsal.preflight(tmp_path, MARKER, "passed", "passed", public) == "incomplete"
-    log.write_bytes(rehearsal.RECEIPT + b"\n")
-    assert rehearsal.preflight(tmp_path, MARKER, "passed", "passed", b"") == "incomplete"
-    assert rehearsal.preflight(tmp_path, MARKER, "failed", "passed", public) == "incomplete"
-    assert rehearsal.preflight(tmp_path, MARKER, "failed", "failed", public) == "incomplete"
-    with log.open("ab") as out:
-        out.write(rehearsal.EXPECTED_FAILURE + b"\n")
-    assert rehearsal.preflight(tmp_path, MARKER, "failed", "failed", public) == "clean"
-    assert rehearsal.preflight(tmp_path, "a" * 36, "failed", "failed", public) == "incomplete"
+@pytest.mark.parametrize(("marker", "status", "expected", "raw", "candidate", "reason"), [
+    ("invalid\n::warning::private", "passed", "passed", b"", b"public\n", b"input"),
+    (MARKER, "passed", "unexpected\n::warning::private", b"", b"public\n", b"input"),
+    (MARKER, "failed", "passed", rehearsal.RECEIPT + b"\n", b"public\n", b"status"),
+    (MARKER, "passed", "failed", rehearsal.RECEIPT + b"\n", b"public\n", b"status"),
+    (MARKER, "failed", "failed", rehearsal.RECEIPT + b"\n", b"public\n", b"receipt"),
+    (MARKER, "passed", "passed", b"prefix " + rehearsal.RECEIPT + b"\n", b"public\n", b"receipt"),
+    (MARKER, "passed", "passed", (rehearsal.RECEIPT + b"\n") * 2, b"public\n", b"receipt"),
+    (MARKER, "passed", "passed", rehearsal.RECEIPT + b"\n", b"", b"scan"),
+    (MARKER, "passed", "passed", None, b"public\n", b"io"),
+    (MARKER, "passed", "passed", rehearsal.RECEIPT + b"\n", b"public\n", b"clean"),
+    (MARKER, "failed", "failed", b"\n".join((rehearsal.RECEIPT, rehearsal.EXPECTED_FAILURE, b"")),
+     b"public\n", b"clean"),
+    ("a" * 36, "failed", "failed", b"\n".join((rehearsal.RECEIPT, rehearsal.EXPECTED_FAILURE, b"")),
+     b"public\n", b"control"),
+    (MARKER, "failed", "failed", b"\n".join((rehearsal.EXPECTED_FAILURE, rehearsal.RECEIPT, b"")),
+     b"public\n", b"receipt"),
+])
+def test_preflight_cli_returns_only_the_closed_verdict(tmp_path, marker, status, expected, raw, candidate, reason):
+    if raw is not None:
+        (tmp_path / "preflight.log").write_bytes(raw + b"private=do not publish\n")
+    result = subprocess.run([sys.executable, "-I", str(SCRIPT), "preflight", str(tmp_path), status, expected],
+                            input=candidate, env={"REHEARSAL_SYNTHETIC_PASSWORD": marker}, capture_output=True,
+                            check=False, timeout=5)
+    assert (result.returncode, result.stdout, result.stderr) == (int(reason != b"clean"), reason + b"\n", b"")
 
 
 @pytest.mark.parametrize(("password", "scan"), [(MARKER, b"false"), ("42", b"true"), ("", b"unknown")])
@@ -513,10 +526,16 @@ fi
     return env, sign_in, steps[-1]["run"]
 
 
-@pytest.mark.parametrize(("credential_run", "missing_receipt", "poison_public"), [
-    ("false", False, False), ("true", False, False), ("false", True, False), ("false", False, True),
+@pytest.mark.parametrize(("credential_run", "fault", "diagnostic"), [
+    ("false", "", b""), ("true", "", b""),
+    ("false", "stderr-only", b"incomplete case=passed reason=receipt"),
+    ("false", "no-first-pass", b"incomplete case=passed reason=status"),
+    ("false", "no-second-failure", b"incomplete case=failed reason=status"),
+    ("false", "no-second-receipt", b"incomplete case=failed reason=receipt"),
+    ("false", "poison-public", b"marker_found"),
+    ("false", "poison-reporter", b"incomplete case=passed reason=io"),
 ])
-def test_preflight_shell_publishes_only_checked_text(tmp_path, credential_run, missing_receipt, poison_public):
+def test_preflight_shell_publishes_only_checked_text(tmp_path, credential_run, fault, diagnostic):
     private = tmp_path / "private"
     private.mkdir()
     (private / "report.py").write_bytes(SCRIPT.read_bytes())
@@ -528,36 +547,48 @@ printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER" > "$PRIVATE_DIR/stub-pr
 printf 'Type %s into SecureTextField\\n' "$TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER"
 printf 'Diagnostic %s\\n' "$TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER" >&2
 /bin/mkdir "$PRIVATE_DIR/Preflight.xcresult"
-if [ "$MISSING_RECEIPT" = 1 ]; then
+if [ "$FAULT" = stderr-only ]; then
   printf '[rehearsal] synthetic_input=received\\n' >&2
   exit 0
 fi
 printf '[rehearsal] synthetic_input=received\\n'
 if [ "$TEST_RUNNER_REHEARSAL_PREFLIGHT_EXPECT_FAILURE" = 1 ]; then
-  printf '[rehearsal] synthetic_case=expected_failure\\n'
+  if [ "$FAULT" = no-second-failure ]; then exit 0; fi
+  if [ "$FAULT" != no-second-receipt ]; then
+    printf '[rehearsal] synthetic_case=expected_failure\\n'
+  fi
   exit 1
 fi
+[ "$FAULT" != no-first-pass ]
 ''')
     xcode.chmod(0o700)
     steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
     block = next(step["run"] for step in steps if step.get("id") == "password-preflight")
     block = block.replace("/usr/bin/python3", shlex.quote(sys.executable)).replace("/usr/bin/xcodebuild", shlex.quote(str(xcode)))
-    if poison_public:
+    if fault == "poison-public":
         # Deliberately mutate only the would-be public output at the scan boundary.
         assert '"$public" |' in block
         block = block.replace('"$public" |', '"$marker" |')
+    elif fault == "poison-reporter":
+        # Simulate unexpected bytes on the reporter control channel. They must
+        # not escape into a workflow command or an extra public row.
+        (private / "report.py").write_text(
+            "import sys\nif sys.argv[1] == 'preflight':\n"
+            "    print('receipt\\n::warning::private')\n    raise SystemExit(1)\n"
+            "if sys.argv[1] == 'synthetic-password':\n"
+            f"    print({MARKER!r})\n"
+        )
     result = subprocess.run(["/bin/bash", "-c", block], capture_output=True, timeout=8, env={
         "PATH": "/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
-        "CREDENTIAL_RUN": credential_run, "MISSING_RECEIPT": str(int(missing_receipt)),
+        "CREDENTIAL_RUN": credential_run, "FAULT": fault,
         **{key: str(tmp_path / key) for key in COMMAND_FILES},
     })
     marker = (private / "stub-private").read_bytes().strip()
     assert marker not in result.stdout and result.stderr == b""
     assert not any((tmp_path / key).exists() for key in COMMAND_FILES)
     assert not (private / "Preflight.xcresult").exists() and not (private / "preflight.log").exists()
-    if poison_public or missing_receipt:
-        verdict = b"marker_found" if poison_public else b"incomplete"
-        assert (result.returncode, result.stdout) == (1, b"[rehearsal] password_preflight=" + verdict + b"\n")
+    if diagnostic:
+        assert (result.returncode, result.stdout) == (1, b"[rehearsal] password_preflight=" + diagnostic + b"\n")
     else:
         prefix = b"[rehearsal] synthetic_positive_control=detected\n" if credential_run == "false" else b""
         assert (result.returncode, result.stdout) == (0, prefix + b"[rehearsal] password_preflight=clean\n")

@@ -261,6 +261,8 @@ jobs:
           set -euo pipefail
           umask 077
           verdict=incomplete
+          expected_case=passed
+          reason=io
           public='[rehearsal] password_preflight=clean'
           case_count=1
           if [[ "$CREDENTIAL_RUN" != true ]]; then
@@ -284,21 +286,28 @@ jobs:
             fi
             if ! rm -rf -- "$PRIVATE_DIR/Preflight.xcresult" "$PRIVATE_DIR/preflight.log" >/dev/null 2>&1; then
               verdict=incomplete
+              reason=io
               rc=1
             fi
-            if [[ "$rc:$verdict" == 0:clean ]]; then
-              printf '%s\n' "$public"
-            else
-              printf '[rehearsal] password_preflight=%s\n' "$verdict"
-              rc=1
-            fi
+            case "$rc:$verdict" in
+              0:clean) printf '%s\n' "$public" ;;
+              *:marker_found)
+                printf '[rehearsal] password_preflight=marker_found\n'
+                rc=1 ;;
+              *)
+                printf '[rehearsal] password_preflight=incomplete case=%s reason=%s\n' "$expected_case" "$reason"
+                rc=1 ;;
+            esac
             exit "$rc"
           }
           trap 'cleanup 2>/dev/null' EXIT
-          trap 'verdict=incomplete; exit 1' INT TERM HUP
+          trap 'verdict=incomplete; reason=io; exit 1' INT TERM HUP
           check_case() {
             local expected="$1" failure_mode="$2" status=failed found marker
+            expected_case="$expected"
+            reason=input
             marker="$(/usr/bin/python3 -I "$PRIVATE_DIR/report.py" synthetic-password 2>/dev/null)" || return 1
+            reason=io
             TEST_RUNNER_REHEARSAL_PREFLIGHT_MARKER="$marker" TEST_RUNNER_REHEARSAL_PREFLIGHT_EXPECT_FAILURE="$failure_mode" \
               env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
               -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
@@ -314,7 +323,10 @@ jobs:
             found="$(printf '%s\n' "$public" | REHEARSAL_SYNTHETIC_PASSWORD="$marker" \
               env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
               /usr/bin/python3 -I "$PRIVATE_DIR/report.py" preflight "$PRIVATE_DIR" "$status" "$expected" 2>/dev/null)" || {
-              if [[ "$found" == marker_found ]]; then verdict=marker_found; fi
+              case "$found" in
+                marker_found) verdict=marker_found ;;
+                status|receipt|input|scan|control|io) reason="$found" ;;
+              esac
               return 1
             }
             [[ "$found" == clean ]] || return 1
