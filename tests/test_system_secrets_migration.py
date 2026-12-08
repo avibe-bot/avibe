@@ -173,6 +173,81 @@ def test_sealed_gemini_account_menu_uses_the_generation_actually_opened(custody,
     assert read_antigravity_live_models(first) == [{"id": "fixture-account-1-exclusive"}]
 
 
+def test_migrating_a_running_gemini_backend_keeps_its_account_authority(owner):
+    from config.v2_compat import to_app_config
+    from modules.agents.antigravity.models import account_cache_identity, read_antigravity_live_models, record_antigravity_live_models
+
+    def setup(cfg):
+        cfg.agents.antigravity.enabled = True
+        cfg.agents.antigravity.auth_mode = "gemini-api-key"
+        cfg.agents.antigravity.api_key = "fixture-already-running"
+
+    update_config_fields(setup)
+    running = to_app_config(V2Config.load()).antigravity
+    legacy = account_cache_identity(running)
+
+    def publish(row, cfg=running):
+        record_antigravity_live_models(cfg, {"configOptions": [{"id": "model", "options": [{"value": row}]}]},
+                                       auth_fingerprint=legacy)
+
+    publish("before-migration")
+    runtime.mark_service_instance_started()
+    assert secrets.maintain_config_credentials()
+    saved = V2Config.load()
+    assert saved.agents.antigravity.api_key_generation and not saved.agents.antigravity.api_key
+    assert read_antigravity_live_models() == [{"id": "before-migration"}]
+    publish("late-acp-observation")
+    assert read_antigravity_live_models() == [{"id": "late-acp-observation"}]
+    resolved = secrets.controller_config(saved).antigravity
+    assert resolved.api_key_generation == saved.agents.antigravity.api_key_generation
+    publish("after-reload", resolved)
+    assert api.antigravity_models(schedule_refresh=False)["models"] == ["after-reload"]
+    binding = saved.agents.antigravity.api_key_inventory_binding
+    assert binding not in json.dumps(api.config_to_payload(saved))
+    api.save_config({"agents": {"antigravity": {"api_key_inventory_binding": "forged"}}})
+    assert V2Config.load().agents.antigravity.api_key_inventory_binding == binding
+    # A changed endpoint cannot select the old account even before key rotation.
+    update_config_fields(lambda cfg: setattr(cfg.agents.antigravity, "base_url", "https://example.invalid"))
+    assert read_antigravity_live_models() is None
+    update_config_fields(lambda cfg: setattr(cfg.agents.antigravity, "base_url", None))
+    assert read_antigravity_live_models() == [{"id": "after-reload"}]
+    owner.put_and_commit({"sys.agent.antigravity.default.api_key": "fixture-rotated"})
+    publish("obsolete")
+    assert read_antigravity_live_models() is None
+    assert not V2Config.load().agents.antigravity.api_key_inventory_binding
+
+
+def test_only_consumed_im_credentials_can_pause_an_enabled_transport(custody):
+    from config.v2_config import TelegramConfig
+
+    store, calls = custody
+    def setup(cfg):
+        cfg.slack.bot_token = "xoxb-working"
+        cfg.telegram = TelegramConfig(bot_token="123:working")
+        cfg.platforms.enabled = ["slack", "telegram"]
+
+    update_config_fields(setup)
+    unused = {"sys.im.slack.default.signing_secret": "fixture-signature",
+              "sys.im.telegram.default.webhook_secret_token": "fixture-webhook", DISCORD: "fixture-disabled"}
+    store.put_and_commit(unused)
+    config = V2Config.load()
+    for key in unused:
+        item = BY_KEY[key]
+        store.path(key, getattr(item.owner(config), item.field + "_generation")).unlink()
+    runtime_cfg = secrets.controller_config(config)
+    assert runtime_cfg.enabled_platforms() == ["slack", "telegram"]
+    assert runtime_cfg.system_credentials.summary() == {"state": "ok", "affected_platforms": []} and not calls
+    # An explicitly configured socket token is consumed even though Slack
+    # setup also supports bot-token-only installs.
+    key = "sys.im.slack.default.app_token"
+    store.put_and_commit({key: "xapp-damaged"})
+    config = V2Config.load()
+    store.path(key, config.slack.app_token_generation).unlink()
+    runtime_cfg = secrets.controller_config(config)
+    assert runtime_cfg.enabled_platforms() == ["telegram"]
+    assert runtime_cfg.system_credentials.summary() == {"state": "needs_reentry", "affected_platforms": ["slack"]}
+
+
 @pytest.mark.asyncio
 async def test_platform_fault_isolation_health_and_cross_process_authorization_recovery(custody, monkeypatch):
     from core import internal_server

@@ -195,6 +195,9 @@ class SystemSecretStore:
                     published.append(path)
                 elif previous is not None:
                     deleted.append(previous)
+                if isinstance(target, AntigravityConfig):
+                    # Only a stale-checked migration can carry the old authority.
+                    target.api_key_inventory_binding = None
                 setattr(target, item.field, None if item.field == "api_key" else "")
                 setattr(target, item.field + "_ref", key if update else None)
                 setattr(target, item.field + "_generation", update.generation if update else None)
@@ -219,7 +222,16 @@ class SystemSecretStore:
                 if getattr(owner, item.field, None) != expected or getattr(owner, item.field + "_ref", None):
                     prepared.pop(key, None)
             if prepared:
+                gemini = "sys.agent.antigravity.default.api_key"
+                binding = None
+                if (expected_plaintext and gemini in expected_plaintext
+                        and updates.get(gemini) == expected_plaintext[gemini] and (replacement := prepared.get(gemini))):
+                    from modules.agents.antigravity.models import migrated_inventory_binding
+
+                    binding = migrated_inventory_binding(config.agents.antigravity, replacement.generation)
                 with self.publishing(config, config, prepared):
+                    if binding:
+                        config.agents.antigravity.api_key_inventory_binding = binding
                     config.save(self.config_path)
             return set(prepared)
 
@@ -274,6 +286,8 @@ class SystemSecretStore:
                 # Only a rotation of this credential in the same context may
                 # substitute a generation in a detached snapshot.
                 allowed = {item.field + suffix for suffix in ("", "_ref", "_generation", "_masked")}
+                if isinstance(live_owner, AntigravityConfig) and not live_owner.api_key_inventory_binding:
+                    allowed.add("api_key_inventory_binding")
                 if any(
                     value != getattr(live_owner, name, None)
                     for name, value in vars(owner).items()
@@ -389,9 +403,18 @@ def runtime_config(config: V2Config, *, fields=ACTIVE_FIELDS) -> V2Config:
 def controller_config(config: V2Config):
     """Build the runtime transport roster; never edit the configured roster on disk."""
     from config.credential_fields import PlatformCredentialHealth
+    from config.platform_registry import get_platform_descriptor
     from config.v2_compat import to_app_config
 
-    runtime, errors = _resolved_runtime(config, ACTIVE_FIELDS)
+    # Don't decrypt (or pause on) stored settings with no active transport
+    # consumer. Telegram's adapter currently long-polls; it does not use a
+    # webhook secret. Slack's socket adapter uses both tokens, not a signature.
+    enabled = set(getattr(getattr(config, "platforms", None), "enabled", ()))
+    fields = tuple(item for item in ACTIVE_FIELDS if not item.group.startswith("im.") or (
+        item.section in enabled
+        and item.field in get_platform_descriptor(item.section).runtime_reconcile_field_names()
+    ))
+    runtime, errors = _resolved_runtime(config, fields)
     if not errors:
         return to_app_config(runtime)
     approval, reentry = set(), set()

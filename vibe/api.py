@@ -1002,7 +1002,7 @@ def _strip_preserved_config_secrets(payload: dict) -> dict:
                 break
             node[part] = node = dict(child)
         else:
-            for suffix in ("_ref", "_generation", "_masked"):
+            for suffix in ("_ref", "_generation", "_masked", "_inventory_binding"):
                 node.pop(item.field + suffix, None)
     for config_key, fields in _PLATFORM_SECRET_FIELDS.items():
         section = cleaned.get(config_key)
@@ -1487,6 +1487,7 @@ def _agent_payload(raw: dict, *, include_secrets: bool) -> dict:
     """
     payload = _project_secret_fields(raw, ("api_key",), include_secrets=include_secrets)
     if not include_secrets:
+        payload.pop("api_key_inventory_binding", None)
         payload["api_key"] = None
     return payload
 

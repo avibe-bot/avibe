@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -506,9 +507,7 @@ def _gemini_generation(cfg: Any) -> str | None:
     return None
 
 
-def auth_config_fingerprint(antigravity_config: Any) -> str:
-    """Hash auth-affecting Antigravity config fields without exposing secrets."""
-    cfg = _extract_antigravity_config(antigravity_config)
+def _auth_fingerprint(cfg: Any, generation: str | None) -> str:
     payload = {
         "auth_mode": _canonical_auth_mode(cfg),
         "api_key": _config_str(cfg, "api_key"),
@@ -516,13 +515,36 @@ def auth_config_fingerprint(antigravity_config: Any) -> str:
         "gcp_project": _config_str(cfg, "gcp_project"),
         "gcp_location": _config_str(cfg, "gcp_location"),
     }
-    if generation := _gemini_generation(cfg):
+    if generation:
         # A separate JSON member keeps this namespace disjoint from all legacy
         # plaintext fingerprints, including a key that happens to look like a generation.
         del payload["api_key"]
         payload["api_key_generation"] = generation
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def migrated_inventory_binding(cfg: Any, generation: str) -> str | None:
+    """A verified custody-only move is not a change of account or endpoint."""
+    if _canonical_auth_mode(cfg) != "gemini-api-key" or not _config_str(cfg, "api_key"):
+        return None
+    return f"{_auth_fingerprint(cfg, generation)}:{_auth_fingerprint(cfg, None)}"
+
+
+def auth_config_fingerprint(antigravity_config: Any) -> str:
+    """The same non-secret picker authority for the persisted and live session."""
+    cfg = _extract_antigravity_config(antigravity_config)
+    generation = _gemini_generation(cfg)
+    current = _auth_fingerprint(cfg, generation)
+    if generation:
+        # Keep already observed models and in-flight ACP publishers on the same
+        # row. Never follow this migration binding for another generation or URL.
+        binding = getattr(cfg, "api_key_inventory_binding", None)
+        if isinstance(binding, str):
+            bound_scope, _, legacy_scope = binding.partition(":")
+            if bound_scope == current and re.fullmatch(r"[0-9a-f]{64}", legacy_scope):
+                return legacy_scope
+    return current
 
 
 def account_cache_identity(config: Any) -> str | None:

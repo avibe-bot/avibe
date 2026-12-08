@@ -2155,6 +2155,9 @@ class AntigravityConfig:
     api_key_ref: Optional[str] = None
     api_key_generation: Optional[str] = None
     api_key_masked: Optional[str] = None
+    # Only a migration (not a replacement) can carry the existing picker
+    # authority forward. It is bound to the new generation and auth context.
+    api_key_inventory_binding: Optional[str] = None
 
 
 @dataclass

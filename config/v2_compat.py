@@ -58,6 +58,7 @@ class AntigravityCompatConfig:
     gcp_location: Optional[str] = None
     api_key_ref: Optional[str] = None
     api_key_generation: Optional[str] = None
+    api_key_inventory_binding: Optional[str] = None
 
 
 @dataclass
@@ -214,6 +215,7 @@ def to_app_config(
             gcp_location=v2.agents.antigravity.gcp_location,
             api_key_ref=v2.agents.antigravity.api_key_ref,
             api_key_generation=v2.agents.antigravity.api_key_generation,
+            api_key_inventory_binding=v2.agents.antigravity.api_key_inventory_binding,
         )
     slack = SlackConfig(**v2.slack.__dict__)
     return AppCompatConfig(
