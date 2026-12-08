@@ -727,6 +727,7 @@ def test_installed_post_cut_revisions_are_classified(tmp_path):
     ('table', 'refuse', 1, 'wrong sentence', 'did not refuse with service_update_pending'),
     ('index', 'admit', 0, 'main', 'changed protected bytes'),
     ('index', 'admit', 0, 'frames', 'zero-frame'),
+    ('index', 'admit', 0, 'lock', 'changed protected bytes'),
     ('index', 'admit', 0, 'journal', 'Rollback journal'),
     ('table', None, 0, None, 'not classified'),
 ])
@@ -764,6 +765,8 @@ def test_classified_successor_command(tmp_path, monkeypatch, successor, shape, d
             db.write_bytes(b'changed')
         elif effect == 'frames':
             db.with_name('vibe.sqlite-wal').write_bytes(b'x' * (32 + 24 + 4096))
+        elif effect == 'lock':
+            db.with_name('migration.lock').write_bytes(b'1234')
         elif effect == 'journal':
             db.with_name('vibe.sqlite-journal').touch()
         else:
@@ -778,7 +781,7 @@ def test_classified_successor_command(tmp_path, monkeypatch, successor, shape, d
     monkeypatch.setattr(contract, '_run_ordinary_cli', command)
     required = contract._requires_held_refusal(pending)
     assert required is (declared == 'refuse')
-    args = dict(required=required, block_size=os.statvfs(home).f_frsize)
+    args = dict(required=required, has_pending=bool(pending), block_size=os.statvfs(home).f_frsize)
     if error:
         with pytest.raises(RuntimeError, match=error):
             contract._ordinary_command(Path('candidate'), home, **args)
@@ -834,7 +837,8 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
             return {**result, 'revision': late if later else cut}
         return result
 
-    def ordinary(python, home, *, required, block_size):
+    def ordinary(python, home, *, required, block_size, has_pending):
+        assert has_pending is bool(later)
         assert python == candidate and home == tmp_path
         assert required is expect_refusal and block_size == 4096
         calls.append('ordinary')

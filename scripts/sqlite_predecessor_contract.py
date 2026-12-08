@@ -49,6 +49,7 @@ SHM_REGION_BYTES = 32 * 1024
 STRICT_PREDECESSOR = 'v3.2.12'
 PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 # Independent release-proof expectations for revisions strictly after the device cut.
+# A UNIQUE index or constraint, or an index a query pins with INDEXED BY, is never "needs nothing".
 OPENER_NEEDS_NOTHING = frozenset({'20261209_0108'})  # Five performance indexes; no required schema.
 OPENER_REQUIRES_REFUSAL: frozenset[str] = frozenset()
 EXTRA = {"opaque": ["future", {"value": 7}]}
@@ -747,7 +748,7 @@ def _run_ordinary_cli(python: Path, home: Path, env: dict) -> subprocess.Complet
                           cwd=home, env=env, capture_output=True, timeout=30)
 
 
-def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: int) -> int:
+def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: int, has_pending: bool = False) -> int:
     """Enforce the selected CLI outcome and return permitted physical growth."""
     env = _probe_env(home)
     ignored = {REGISTRY_WAL, REGISTRY_SHM}
@@ -770,7 +771,8 @@ def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: i
             raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
                                f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
     elif result.returncode != 0:
-        raise RuntimeError(f'Ordinary command listed as needing nothing but refused or failed: '
+        expectation = 'listed as needing nothing' if has_pending else 'expected to run with no later revisions pending'
+        raise RuntimeError(f'Ordinary command {expectation} but refused or failed: '
                            f'exit={result.returncode}, stderr={result.stderr!r}')
     after_allocated = _ordinary_sidecar_allocation(home, block_size)
     after = _protected_bytes(home, ignore=ignored)
@@ -979,6 +981,7 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         before_used = baseline['used_bytes_before']
         # No verifier opens either held DB before these two physical samples.
         allowed_growth = _ordinary_command(candidate, home, required=refusal_required,
+                                           has_pending=bool(path['pending_application']),
                                            block_size=baseline['filesystem_block_bytes'])
         refused = refusal_required
         after_open = check_window(volume, db, floor, stage='after ordinary opener')
