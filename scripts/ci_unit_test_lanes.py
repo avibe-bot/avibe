@@ -192,7 +192,7 @@ def _should_use_prefork() -> bool:
 
 
 def _select_tmpfs_base_dir() -> Path | None:
-    """Return a writable tmpfs base dir with >= 2 GiB free, or None to use default TMPDIR."""
+    """Return a writable, executable tmpfs base dir with >= 2 GiB free, or None to use default TMPDIR."""
     if os.environ.get("CI_UNIT_TEST_NO_TMPFS") == "1":
         return None
     override = os.environ.get("CI_UNIT_TEST_TMPFS_DIR", "").strip()
@@ -206,6 +206,10 @@ def _select_tmpfs_base_dir() -> Path | None:
         resolved = candidate.resolve()
         if not resolved.is_dir() or not os.access(resolved, os.W_OK | os.X_OK):
             return None
+        st_noexec = getattr(os, "ST_NOEXEC", 0)
+        if st_noexec and hasattr(os, "statvfs"):
+            if os.statvfs(resolved).f_flag & st_noexec:
+                return None
         if shutil.disk_usage(resolved).free < MIN_TMPFS_FREE_BYTES:
             return None
     except OSError:
@@ -213,14 +217,42 @@ def _select_tmpfs_base_dir() -> Path | None:
     return resolved
 
 
+def _supports_exec(directory: Path) -> bool:
+    """Probe whether executable files inside ``directory`` can actually execute."""
+    probe = directory / f".exec-probe-{os.getpid()}.sh"
+    try:
+        probe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        probe.chmod(0o700)
+        result = subprocess.run(
+            [str(probe)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
 def _create_tmpfs_root(prefix: str) -> Path | None:
     base = _select_tmpfs_base_dir()
     if base is None:
         return None
     try:
-        return Path(tempfile.mkdtemp(prefix=f"{prefix}-{os.getpid()}-", dir=str(base)))
+        root = Path(tempfile.mkdtemp(prefix=f"{prefix}-{os.getpid()}-", dir=str(base)))
     except OSError:
         return None
+    if not _supports_exec(root):
+        _rmtree_best_effort(root)
+        return None
+    return root
 
 
 def _supports_user_xattr(directory: Path) -> bool:

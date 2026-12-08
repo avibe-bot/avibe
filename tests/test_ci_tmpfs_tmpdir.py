@@ -105,6 +105,24 @@ def test_tmpfs_base_dir_eligibility_rules(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("CI_UNIT_TEST_NO_TMPFS", "1")
     assert module._select_tmpfs_base_dir() is None
 
+    # A mount flagged ST_NOEXEC is rejected before creating a tmpfs root.
+    monkeypatch.delenv("CI_UNIT_TEST_NO_TMPFS", raising=False)
+    monkeypatch.setattr(module.os, "ST_NOEXEC", 8, raising=False)
+    monkeypatch.setattr(module.os, "statvfs", lambda _p: SimpleNamespace(f_flag=8), raising=False)
+    assert module._select_tmpfs_base_dir() is None
+
+    # Executable mount passes statvfs check, but exec-probe failure (e.g. noexec/LSM)
+    # cleans up the created root and falls back to None.
+    monkeypatch.setattr(module.os, "statvfs", lambda _p: SimpleNamespace(f_flag=0), raising=False)
+    assert module._select_tmpfs_base_dir() == fake_shm.resolve()
+
+    def deny_exec(*_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(module.subprocess, "run", deny_exec)
+    assert module._create_tmpfs_root("avibe-ci-test") is None
+    assert list(fake_shm.iterdir()) == []
+
 
 def test_rmtree_best_effort_removes_readonly_nested_entries(tmp_path: Path) -> None:
     """Cleanup removes read-only files and 0o000/0o500 directories left by tests."""
