@@ -61,9 +61,9 @@ jobs:
           LIVE_MODE: ${{ (github.event_name == 'pull_request' || inputs.target_tag == 'gh-v3.2.12rc8') && 'REHEARSAL' || 'CANDIDATE PROOF' }}
           LIVE_PREVIOUS_URL: ${{ github.event_name == 'pull_request' && 'https://github.com/avibe-bot/avibe/releases/download/v3.2.11/Avibe_3.2.11_x86_64-pc-windows-msvc.exe' || inputs.previous_url }}
           LIVE_PREVIOUS_SHA256: ${{ github.event_name == 'pull_request' && 'f52468f7fbac672f4e676e2b19015ccfaceb16ea8d747cf287a68f1b67a9eae9' || inputs.previous_sha256 }}
-          LIVE_TARGET_TAG: ${{ github.event_name == 'pull_request' && 'gh-v3.2.12rc8' || inputs.target_tag }}
-          LIVE_TARGET_URL: ${{ github.event_name == 'pull_request' && 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.12rc8/Avibe_3.2.12-rc.8_x86_64-pc-windows-msvc.exe' || inputs.target_url }}
-          LIVE_TARGET_SHA256: ${{ github.event_name == 'pull_request' && '0ac16fe69aa37428538a849f7623ae5a59a9104e575fe231156f7390b8c4c20d' || inputs.target_sha256 }}
+          LIVE_TARGET_TAG: ${{ github.event_name == 'pull_request' && 'gh-v3.2.12rc9' || inputs.target_tag }}
+          LIVE_TARGET_URL: ${{ github.event_name == 'pull_request' && 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.12rc9/Avibe_3.2.12-rc.9_x86_64-pc-windows-msvc.exe' || inputs.target_url }}
+          LIVE_TARGET_SHA256: ${{ github.event_name == 'pull_request' && 'bfceb90df025d6aca3d88254ccb93d1a3ad78f6b519f9f86c7c6dcc2fc33c2bd' || inputs.target_sha256 }}
         run: ./desktop/scripts/windows-live-update/run.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
