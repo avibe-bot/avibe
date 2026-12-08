@@ -38,7 +38,10 @@ LINE = re.compile(
     r"consent_state_unproven|consent_granted|no_bubble|no_reply|test_issue|test_error|missing_evidence|password_scan_blocked|"
     r"password_field_not_focused|new_conversation_unavailable)"
 )
-SUMMARY = re.compile(r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|" + "|".join(STEPS) + ")")
+SUMMARY = re.compile(
+    r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|preflight_not_clean|"
+    + "|".join(STEPS) + ")"
+)
 VOICE_PASS = b"[rehearsal] step=voice_transcribe result=passed http=200 chars=16 words_match=true ms=42 detail=ok\n"
 VOICE_LINE = re.compile(
     r"\[rehearsal\] step=voice_transcribe result=(?:passed|failed|skipped) http=(?:0|[1-5][0-9]{2}) "
@@ -61,13 +64,14 @@ def _run_report(tmp_path, contents, status="passed", *, preflight="success", voi
         (tmp_path / "voice.log").write_bytes(voice)
     candidate, rc = rehearsal.render_report(tmp_path, preflight, voice_status, status, password_scan)
     lines = candidate.decode("ascii").splitlines()
-    assert len(lines) == len(STEPS) + 2
-    assert VOICE_LINE.fullmatch(lines[0])
-    for step, line in zip(STEPS, lines[1:-1], strict=True):
+    assert len(lines) == len(STEPS) + 3
+    assert lines[0] == "[rehearsal] password_preflight_result=" + ("clean" if preflight == "success" else "not_clean")
+    assert VOICE_LINE.fullmatch(lines[1])
+    for step, line in zip(STEPS, lines[2:-1], strict=True):
         assert LINE.fullmatch(line)
         assert f" step={step} " in line
     assert SUMMARY.fullmatch(lines[-1])
-    return rc, lines[1:]
+    return rc, lines[2:]
 
 
 @pytest.mark.parametrize("detail", ("unavailable", "consent_state_unproven", "consent_granted"))
@@ -133,7 +137,7 @@ def test_voice_report_reconstructs_without_echoing_poison(tmp_path, field, poiso
     (tmp_path / "voice.log").write_bytes(bad)
     candidate, rc = rehearsal.render_report(tmp_path, "success", "success", "passed", "false")
     assert rc == 1
-    assert candidate.splitlines()[0] == (
+    assert candidate.splitlines()[1] == (
         b"[rehearsal] step=voice_transcribe result=failed http=0 chars=0 words_match=false ms=0 detail=missing_evidence"
     )
     assert candidate.splitlines()[-1] == b"[rehearsal] overall=failed failed_step=voice_transcribe"
@@ -151,10 +155,8 @@ def test_voice_evidence_is_complete_unique_and_consistent(tmp_path, bad):
     assert rehearsal.read_voice(log) == ("failed", 0, 0, "false", 0, "missing_evidence")
 
 
-@pytest.mark.parametrize(("preflight", "voice_status", "detail"), [
-    ("failure", "skipped", b"preflight_blocked"), ("success", "failure", b"missing_evidence"),
-])
-def test_preflight_and_auth_failure_publish_only_fixed_rows(tmp_path, preflight, voice_status, detail):
+@pytest.mark.parametrize(("preflight", "voice_status"), [("failure", "skipped"), ("success", "failure")])
+def test_unscanned_auth_failure_publishes_only_fixed_rows(tmp_path, preflight, voice_status):
     (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES))
     (tmp_path / "voice.log").write_bytes(
         b"[rehearsal] step=voice_transcribe result=failed http=403 chars=0 words_match=false ms=2 detail=interaction_required\n"
@@ -162,8 +164,9 @@ def test_preflight_and_auth_failure_publish_only_fixed_rows(tmp_path, preflight,
     report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), preflight, voice_status, ""],
                             capture_output=True, check=False)
     assert (report.returncode, report.stderr) == (1, b"")
-    voice, *ui, summary = report.stdout.splitlines()
-    assert voice == b"[rehearsal] step=voice_transcribe result=failed http=0 chars=0 words_match=false ms=0 detail=" + detail
+    preflight_row, voice, *ui, summary = report.stdout.splitlines()
+    assert preflight_row == b"[rehearsal] password_preflight_result=" + (b"clean" if preflight == "success" else b"not_clean")
+    assert voice == b"[rehearsal] step=voice_transcribe result=failed http=0 chars=0 words_match=false ms=0 detail=missing_evidence"
     assert len(ui) == len(STEPS) and all(line.endswith(b"detail=after_failure") for line in ui)
     assert summary == b"[rehearsal] overall=failed failed_step=voice_transcribe"
 
@@ -260,20 +263,27 @@ def test_preflight_cli_returns_only_the_closed_verdict(tmp_path, marker, status,
     assert (result.returncode, result.stdout, result.stderr) == (int(reason != b"clean"), reason + b"\n", b"")
 
 
+@pytest.mark.parametrize("preflight", ("success", "failure", "::warning::private"))
 @pytest.mark.parametrize(("password", "scan"), [(MARKER, b"false"), ("42", b"true"), ("", b"unknown")])
-def test_credential_report_publishes_only_the_scanned_candidate(tmp_path, password, scan):
+def test_credential_report_publishes_only_the_scanned_candidate(tmp_path, password, scan, preflight):
     (tmp_path / "raw-rehearsal.log").write_bytes(MARKER.encode() + b"\n" + b"".join(CANDIDATES))
     (tmp_path / "voice.log").write_bytes(VOICE_PASS)
     result = subprocess.run([sys.executable, "-I", str(SCRIPT), "scan-password", str(tmp_path), "passed"],
-                            env={"TEST_RUNNER_REHEARSAL_PASSWORD": password}, capture_output=True, check=False)
+                            env={"TEST_RUNNER_REHEARSAL_PASSWORD": password, "PREFLIGHT": preflight},
+                            capture_output=True, check=False)
     assert (result.returncode, result.stdout, result.stderr) == (int(scan != b"false"), scan + b"\n", b"")
     candidate = tmp_path / "public-report.log"
-    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), "success", "success", scan.decode()],
+    (tmp_path / "raw-rehearsal.log").unlink()
+    (tmp_path / "voice.log").unlink()
+    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), preflight, "success", scan.decode()],
                             capture_output=True, check=False)
     assert report.stderr == b""
+    assert report.stdout.startswith(b"[rehearsal] password_preflight_result=" + (b"clean\n" if preflight == "success" else b"not_clean\n"))
     if scan == b"false":
-        assert report.returncode == 0 and candidate.read_bytes() == report.stdout
+        assert report.returncode == (preflight != "success") and candidate.read_bytes() == report.stdout
         assert all(line in report.stdout for line in CANDIDATES)
+        if preflight != "success":
+            assert report.stdout.endswith(b"[rehearsal] overall=failed failed_step=preflight_not_clean\n")
     else:
         assert report.returncode == 1 and not candidate.exists()
         assert b"detail=password_scan_blocked" in report.stdout
@@ -297,25 +307,30 @@ def test_workflow_secret_environment_and_no_media_or_upload():
     transcribe, = (i for i, step in enumerate(steps) if step.get("id") == "voice-transcribe")
     sign_in, = (i for i, step in enumerate(steps) if step.get("id") == "signin")
     assert release < preflight < transcribe < sign_in
+    assert steps[preflight]["env"] == {"CREDENTIAL_RUN": "${{ inputs.credential_run }}"}
+    # Github maps the preflight's raw failure outcome to a successful
+    # conclusion only when this typed dispatch boolean is true.
+    assert steps[preflight]["continue-on-error"] == "${{ inputs.credential_run }}"
+    assert all("continue-on-error" not in step for i, step in enumerate(steps) if i != preflight)
     assert steps[transcribe]["env"] == {"REHEARSAL_VOICE_PASSWORD": "${{ secrets.APP_REVIEW_DEMO_PASSWORD }}"}
     assert steps[sign_in]["env"] == {
         "TEST_RUNNER_REHEARSAL_PASSWORD": "${{ secrets.APP_REVIEW_DEMO_PASSWORD }}",
         "TEST_RUNNER_REHEARSAL_VOICE_CONSENT_PROBE": "${{ inputs.voice_consent_probe }}",
         "TEST_RUNNER_REHEARSAL_VOICE_CONSENT_STATE": "${{ steps.voice-transcribe.outputs.consent_state }}",
+        "PREFLIGHT": "${{ steps.password-preflight.outcome }}",
     }
+    report, = (step for step in steps if step.get("name") == "Report the rehearsal (closed alphabet)")
+    assert report["env"]["PREFLIGHT"] == steps[sign_in]["env"]["PREFLIGHT"]
+    assert report["if"] == "${{ inputs.credential_run && always() && !cancelled() && steps.password-preflight.outcome != 'skipped' }}"
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert inputs["credential_run"]["type"] == "boolean" and inputs["credential_run"]["default"] == "false"
     assert "destination" not in inputs
     voice = inputs["voice_consent_probe"]
     assert voice["type"] == "boolean" and voice["default"] == "false"
     assert len(re.findall(r"\$\{\{\s*secrets\b", text)) == 2
-    assert text.count("APP_REVIEW_DEMO_PASSWORD") == 2
-    for i, name in ((transcribe, "REHEARSAL_VOICE_PASSWORD"), (sign_in, "TEST_RUNNER_REHEARSAL_PASSWORD")):
-        assert all(name not in str(step) for j, step in enumerate(steps) if j != i)
-        assert "inputs.credential_run && success()" in steps[i]["if"]
-        assert "steps.password-preflight.outcome == 'success'" in steps[i]["if"]
-        assert "runner.debug != '1'" in steps[i]["if"]
-    assert "steps.voice-transcribe.outcome == 'success'" in steps[sign_in]["if"]
+    assert text.count("secrets.APP_REVIEW_DEMO_PASSWORD") == 2
+    assert steps[transcribe]["if"] == "${{ inputs.credential_run && success() && runner.debug != '1' }}"
+    assert steps[sign_in]["if"] == "${{ inputs.credential_run && success() && steps.voice-transcribe.outcome == 'success' && runner.debug != '1' }}"
     assert '"$PRIVATE_DIR/voice.log" 2>/dev/null' in steps[transcribe]["run"]
     assert steps[-1]["if"] == "${{ always() }}"
     assert [step["uses"].split("@", 1)[0] for step in steps if "uses" in step] == [
@@ -526,16 +541,20 @@ fi
     return env, sign_in, steps[-1]["run"]
 
 
-@pytest.mark.parametrize(("credential_run", "fault", "diagnostic"), [
-    ("false", "", b""), ("true", "", b""),
-    ("false", "stderr-only", b"incomplete case=passed reason=receipt"),
-    ("false", "no-first-pass", b"incomplete case=passed reason=status"),
-    ("false", "no-second-failure", b"incomplete case=failed reason=status"),
-    ("false", "no-second-receipt", b"incomplete case=failed reason=receipt"),
-    ("false", "poison-public", b"marker_found"),
-    ("false", "poison-reporter", b"incomplete case=passed reason=io"),
+@pytest.mark.parametrize(("credential_run", "fault", "diagnostic", "exit_code", "inherited"), [
+    ("false", "", b"", None, {}), ("true", "", b"", None, {}),
+    ("false", "stderr-only", b"incomplete case=passed reason=receipt", None, {}),
+    ("false", "no-first-pass", b"incomplete case=passed reason=status", 65, {}),
+    ("true", "no-first-pass", b"incomplete case=passed reason=status", 65, {}),
+    ("false", "no-first-pass", b"incomplete case=passed reason=status", 65, {"APP_REVIEW_DEMO_PASSWORD": ""}),
+    ("false", "no-first-pass", b"incomplete case=passed reason=status", 65, {"TEST_RUNNER_REHEARSAL_PASSWORD": MARKER}),
+    ("false", "no-first-pass", b"incomplete case=passed reason=status", 65, {"REHEARSAL_VOICE_PASSWORD": MARKER}),
+    ("false", "no-second-failure", b"incomplete case=failed reason=status", 0, {}),
+    ("false", "no-second-receipt", b"incomplete case=failed reason=receipt", None, {}),
+    ("false", "poison-public", b"marker_found", None, {}),
+    ("false", "poison-reporter", b"incomplete case=passed reason=io", None, {}),
 ])
-def test_preflight_shell_publishes_only_checked_text(tmp_path, credential_run, fault, diagnostic):
+def test_preflight_shell_publishes_only_checked_text(tmp_path, credential_run, fault, diagnostic, exit_code, inherited):
     private = tmp_path / "private"
     private.mkdir()
     (private / "report.py").write_bytes(SCRIPT.read_bytes())
@@ -559,7 +578,7 @@ if [ "$TEST_RUNNER_REHEARSAL_PREFLIGHT_EXPECT_FAILURE" = 1 ]; then
   fi
   exit 1
 fi
-[ "$FAULT" != no-first-pass ]
+if [ "$FAULT" = no-first-pass ]; then exit 65; fi
 ''')
     xcode.chmod(0o700)
     steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
@@ -580,7 +599,7 @@ fi
         )
     result = subprocess.run(["/bin/bash", "-c", block], capture_output=True, timeout=8, env={
         "PATH": "/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
-        "CREDENTIAL_RUN": credential_run, "FAULT": fault,
+        "CREDENTIAL_RUN": credential_run, "FAULT": fault, **inherited,
         **{key: str(tmp_path / key) for key in COMMAND_FILES},
     })
     marker = (private / "stub-private").read_bytes().strip()
@@ -588,10 +607,50 @@ fi
     assert not any((tmp_path / key).exists() for key in COMMAND_FILES)
     assert not (private / "Preflight.xcresult").exists() and not (private / "preflight.log").exists()
     if diagnostic:
-        assert (result.returncode, result.stdout) == (1, b"[rehearsal] password_preflight=" + diagnostic + b"\n")
+        assert result.returncode == 1
+        *tail, verdict = result.stdout.splitlines()
+        expected = b"[rehearsal] password_preflight=" + diagnostic
+        if exit_code is None:
+            assert verdict == expected
+        else:
+            assert re.fullmatch(re.escape(expected + f" xcode_exit={exit_code} elapsed_s=".encode()) + rb"[0-9]+", verdict)
+        if exit_code is not None and credential_run == "false" and not inherited:
+            assert tail == [b"[rehearsal-xcode] Type <synthetic> into SecureTextField",
+                            b"[rehearsal-xcode] [rehearsal] synthetic_input=received"]
+        else:
+            assert tail == []
     else:
         prefix = b"[rehearsal] synthetic_positive_control=detected\n" if credential_run == "false" else b""
         assert (result.returncode, result.stdout) == (0, prefix + b"[rehearsal] password_preflight=clean\n")
+
+
+def test_synthetic_tail_limits_and_neutralizes_every_marker_spelling(tmp_path):
+    marker = 'Aa9!/"\\?>' + 'a' * 31
+    spellings = rehearsal.transformed_passwords(marker)
+    rows = [b"drop-this-row", *([b"fill"] * (147 - len(spellings))), b" ".join(spellings[:2]),
+            *[b"x" * 279 + value for value in spellings],
+            b"diagnostic \t\r\x1b\xff::::stop-commands::x pre###[warning]y", b"last"]
+    (tmp_path / "preflight.log").write_bytes(b"\n".join(rows) + b"\n")
+    public = rehearsal.synthetic_status_tail(tmp_path, marker)
+    lines = public.splitlines()
+    assert len(lines) == 150
+    assert b"drop-this-row" not in public and lines[-1] == b"[rehearsal-xcode] last"
+    assert all(line.startswith(b"[rehearsal-xcode] ") and re.fullmatch(rb"[ -~]{1,300}", line) for line in lines)
+    assert all(value not in public for value in spellings)
+    assert all(b"<sy" in line and len(line) == 300 for line in lines[-2-len(spellings):-2])
+    assert b"[rehearsal-xcode] <synthetic> <synthetic>" in lines
+    assert b"::" not in public and b"##[" not in public
+    assert rehearsal.output_scan(public, marker) == "false"
+
+
+@pytest.mark.parametrize("mode", ("true", "", "unexpected"))
+def test_synthetic_tail_cli_refuses_other_modes_without_opening_log(tmp_path, mode):
+    # A FIFO will block if even opened for reading.
+    os.mkfifo(tmp_path / "preflight.log")
+    result = subprocess.run([sys.executable, "-I", str(SCRIPT), "synthetic-status-tail", str(tmp_path)],
+                            env={"CREDENTIAL_RUN": mode, "REHEARSAL_SYNTHETIC_PASSWORD": MARKER},
+                            capture_output=True, check=False, timeout=4)
+    assert (result.returncode, result.stdout, result.stderr) == (1, b"", b"")
 
 
 def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, delete=True):
