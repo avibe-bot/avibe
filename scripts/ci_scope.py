@@ -257,14 +257,14 @@ def validate_plan(plan: object) -> dict:
     return plan
 
 
-# Two-lane Linux unit shards per Python version:
-# - MASTER_FULL runs both 3.12 and 3.15 at 16 shards each (32 runners, 32 lanes/Python).
-# - PR runs the single release-default Python 3.12 at 16 shards (16 runners, 32 lanes).
-# 16 shards is the smallest post-device shard count that keeps slowest hosted
-# execution under 600s with practical slow-host margin across held-out and LOO
-# replays of both Python 3.12 and 3.15 while reducing total runner-seconds.
-MASTER_UNIT_SHARD_COUNT = 16
-PR_UNIT_SHARD_COUNT = 16
+# Four-lane prefork Linux unit shards per Python version:
+# - MASTER_FULL runs both 3.12 and 3.15 at 8 shards each (16 runners, 32 lanes/Python).
+# - PR runs the single release-default Python 3.12 at 8 shards (8 runners, 32 lanes).
+# Four prefork workers per 4-vCPU runner with dynamic LPT scheduling eliminate
+# per-file cold import overhead and cut hosted runner slot demand in half (8 vs 16
+# on PRs, 16 vs 32 on master) while keeping slowest shards well under the deadline.
+MASTER_UNIT_SHARD_COUNT = 8
+PR_UNIT_SHARD_COUNT = 8
 
 
 def unit_shards(portfolio: bool = False, *, mode: str | None = None) -> list[int]:
@@ -431,14 +431,44 @@ def validate_rc_candidate_context(
     )
 
 
+def check_desktop_mobile_boundary(repo_root: Path) -> list[str]:
+    """Ensure executable desktop/ sources never reference mobile-only ui/src/mobile."""
+    desktop_dir = repo_root / "desktop"
+    if not desktop_dir.is_dir():
+        return []
+    problems: list[str] = []
+    for path in sorted(desktop_dir.rglob("*")):
+        if (
+            not path.is_file()
+            or path.suffix in {".md", ".png", ".icns", ".ico", ".patch", ".lock"}
+            or "node_modules" in path.parts
+            or "target" in path.parts
+        ):
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("//", "#", "*", "/*")):
+                continue
+            if "ui/src/mobile" in line:
+                problems.append(f"{rel}:{lineno} references ui/src/mobile")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument('--portfolio-gate', choices=['fast-gate', 'sensitive-proof'])
     commands.add_argument("--gate", choices=[*GATES, "master-full-backstop"])
+    commands.add_argument("--check-desktop-mobile-boundary", action="store_true")
     args = parser.parse_args()
     event_name, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
     try:
+        if args.check_desktop_mobile_boundary:
+            problems = check_desktop_mobile_boundary(Path.cwd())
+            for problem in problems:
+                print(f"::error::{problem}")
+            return int(bool(problems))
         if args.portfolio_gate:
             from scripts.ci_fast_pr import verify
             verify(args.portfolio_gate, json.loads(os.environ['NEEDS_JSON']))
@@ -470,11 +500,16 @@ def main() -> int:
         desktop_bootstrap = desktop_bootstrap_route(
             mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )
+        if portfolio and not plan['docs_only'] and desktop_bootstrap == 'run':
+            dispatch = {**dispatch, 'ui-checks': 'run'}
+        from scripts.ci_fast_pr import browser_smoke_routes
+        main_flow_smoke, u1_update_check = browser_smoke_routes(mode, scope, plan['docs_only'])
         shards = unit_shards(portfolio, mode=mode)
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
+                stream.write(f"main_flow_smoke={main_flow_smoke}\nu1_update_check={u1_update_check}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")

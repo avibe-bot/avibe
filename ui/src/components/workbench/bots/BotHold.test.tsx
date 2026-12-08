@@ -159,15 +159,22 @@ describe('the hold every Bot avatar shares', () => {
     expect(gesture('touch')).toEqual({});
   });
 
-  it('renders a clickable Send avatar above the z-40 shield while a strip take is locked', () => {
-    const { getByText, getByRole, rerender } = render(view([pm, cso]));
+  it('renders both the arc Send button and a clickable Send avatar above the z-40 shield while a strip take is locked', () => {
+    const { container, getByText, getAllByRole, rerender } = render(view([pm, cso]));
     fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
     hold.phase = 'locked';
     rerender(view([pm, cso]));
-    const sendBtn = getByRole('button', { name: 'voice.send' });
-    expect(sendBtn.className).toContain('z-50');
-    fireEvent.click(sendBtn);
+    const arcSend = container.querySelector<HTMLButtonElement>('[data-voice-target="send"]')!;
+    expect(arcSend).toBeTruthy();
+    expect(arcSend.getAttribute('aria-label')).toBe('voice.send');
+    fireEvent.click(arcSend);
     expect(hold.sendLocked).toHaveBeenCalledTimes(1);
+
+    const sendButtons = getAllByRole('button', { name: 'voice.send' });
+    const avatarSend = sendButtons.find((btn) => btn !== arcSend)!;
+    expect(avatarSend.className).toContain('z-50');
+    fireEvent.click(avatarSend);
+    expect(hold.sendLocked).toHaveBeenCalledTimes(2);
   });
 
   it('disables hold-to-talk (and skips useHoldToTalk) for reads-only readers while enabling it for chatters and owner', () => {

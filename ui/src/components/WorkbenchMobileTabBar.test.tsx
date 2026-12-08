@@ -243,11 +243,19 @@ describe('WorkbenchMobileTabBar', () => {
 
     hold.phase = 'locked';
     rerender(barView(bots({}), {}, vi.fn()));
-    const sendBtn = screen.getByRole('button', { name: 'voice.send' });
-    fireEvent.click(sendBtn, { detail: 0 });
+    // Both the Lock-slot Send button in the arc and the tab-bar avatar send while locked.
+    const arcSend = document.querySelector<HTMLButtonElement>('[data-voice-target="send"]')!;
+    expect(arcSend).toBeTruthy();
+    expect(arcSend.getAttribute('aria-label')).toBe('voice.send');
+    fireEvent.click(arcSend);
     expect(hold.sendLocked).toHaveBeenCalledTimes(1);
-    // Sibling nav tabs are inerted/dimmed while locked so taps and keyboard focus cannot navigate away over the overlay.
+
     const nav = document.querySelector('[data-mobile-tab-bar]')!;
+    const avatarSend = nav.querySelector<HTMLButtonElement>('button[aria-label="voice.send"]')!;
+    expect(avatarSend).toBeTruthy();
+    fireEvent.click(avatarSend, { detail: 0 });
+    expect(hold.sendLocked).toHaveBeenCalledTimes(2);
+    // Sibling nav tabs are inerted/dimmed while locked so taps and keyboard focus cannot navigate away over the overlay.
     expect(nav.querySelectorAll('[inert]').length).toBeGreaterThanOrEqual(2);
 
     hold.phase = 'editing';

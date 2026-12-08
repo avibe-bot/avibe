@@ -336,6 +336,7 @@ export function BotHoldLayer({
         heard={heard}
         interruptReason={hold.interruptReason}
         card={card}
+        onSend={hold.sendLocked ?? hold.sendInterrupted}
         onCancel={hold.cancelLocked ?? hold.discard}
         onEdit={hold.editLocked}
         dialogLabel={t('voice.to', { name: bot.name })}

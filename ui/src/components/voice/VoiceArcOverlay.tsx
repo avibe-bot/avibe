@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Lock, Mic, MicOff, PenLine, X } from 'lucide-react';
+import { Lock, MicOff, PenLine, Send, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
@@ -13,7 +13,7 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds
  *  - Viewport edge glow while locked (mint; gold in last 30s) or interrupted (gold)
  *  - Preview card positioned cleanly above the arc
  *  - Dashed arc connecting Lock (up-left), Cancel (straight up), Edit (up-right)
- *  - Three 68 px discs: slide targets while holding, tap buttons + pulsing recording sign once locked
+ *  - Three 68 px discs: slide targets while holding; once locked, Lock becomes Send (with pulsing ring), Cancel and Edit become tap buttons
  *  - One hint line pill between the arc and the thumb/box */
 export function VoiceArcOverlay({
   geo,
@@ -25,6 +25,7 @@ export function VoiceArcOverlay({
   interruptReason,
   card,
   extraAboveArc,
+  onSend,
   onCancel,
   onEdit,
   dialogLabel,
@@ -43,6 +44,7 @@ export function VoiceArcOverlay({
   card: ReactNode;
   /** Optional pill above the arc (e.g. staged composer attachments). */
   extraAboveArc?: ReactNode;
+  onSend?: () => void;
   onCancel?: () => void;
   onEdit?: () => void;
   dialogLabel?: string;
@@ -151,37 +153,55 @@ export function VoiceArcOverlay({
 
             {targets.map(({ key, icon, label }) => {
               const point = geo.t[key];
-              if (key === 'lock' && isTapMode) {
+              if (key === 'lock' && locked) {
                 return (
-                  <div
+                  <button
                     key={key}
-                    data-voice-target="rec"
+                    type="button"
+                    data-voice-target="send"
                     data-voice-warn={nearCap ? 'true' : undefined}
-                    className="pointer-events-none absolute isolate -mb-[34px] -ml-[34px] size-[68px]"
+                    aria-label={t('voice.send')}
+                    onClick={onSend}
+                    className="pointer-events-auto absolute isolate -mb-[34px] -ml-[34px] size-[68px] cursor-pointer rounded-full touch-manipulation active:scale-92 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     style={{ left: point.x, bottom: point.b }}
-                    role="status"
-                    aria-label={interrupted ? t('voice.cutOff') : t('voice.lockedChip')}
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
-                    <div
+                    <span
                       className={clsx(
-                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 leading-none font-bold',
-                        interrupted || nearCap
+                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 text-[11px] font-bold leading-none backdrop-blur-md transition duration-150',
+                        nearCap
                           ? 'border-gold bg-gold-soft text-gold-ink shadow-glow-md-gold'
                           : 'border-mint bg-mint-soft text-mint-ink shadow-glow-md-mint',
                       )}
                     >
-                      {locked && (
-                        <span
-                          className={clsx(
-                            'voice-ring-ping pointer-events-none absolute -inset-0.5 rounded-full border-2',
-                            nearCap ? 'border-gold' : 'border-mint',
-                          )}
-                          aria-hidden="true"
-                        />
-                      )}
-                      {interrupted ? <MicOff className="size-5" /> : <Mic className="size-5" />}
-                      <span className="font-mono text-xs font-bold">{clock(seconds)}</span>
+                      <span
+                        className={clsx(
+                          'voice-ring-ping pointer-events-none absolute -inset-0.5 rounded-full border-2',
+                          nearCap ? 'border-gold' : 'border-mint',
+                        )}
+                        aria-hidden="true"
+                      />
+                      <Send className="size-5.5 -translate-x-px translate-y-px" />
+                      <span>{t('voice.send')}</span>
+                    </span>
+                  </button>
+                );
+              }
+
+              if (key === 'lock' && interrupted) {
+                return (
+                  <div
+                    key={key}
+                    data-voice-target="rec"
+                    className="pointer-events-none absolute isolate -mb-[34px] -ml-[34px] size-[68px]"
+                    style={{ left: point.x, bottom: point.b }}
+                    role="status"
+                    aria-label={t('voice.cutOff')}
+                  >
+                    <span className="voice-target-halo" aria-hidden="true" />
+                    <div className="voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 border-gold bg-gold-soft text-gold-ink leading-none font-bold shadow-glow-md-gold backdrop-blur-md">
+                      <MicOff className="size-5" />
+                      <span className="font-mono text-xs font-bold tabular-nums">{clock(seconds)}</span>
                     </div>
                   </div>
                 );
@@ -194,15 +214,15 @@ export function VoiceArcOverlay({
               const editDisabled = interrupted && key === 'edit' && !heard;
 
               const faceClass = clsx(
-                'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border text-[11px] font-bold leading-none shadow-md transition duration-150',
+                'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none backdrop-blur-md transition duration-150',
                 isTapMode && 'voice-target-snap',
                 active
                   ? key === 'cancel'
-                    ? 'scale-[1.18] border-transparent bg-destructive text-destructive-foreground'
+                    ? 'scale-[1.18] border-2 border-destructive bg-destructive/20 text-destructive-ink shadow-md'
                     : key === 'edit'
-                      ? 'scale-[1.18] border-transparent bg-foreground text-background'
-                      : 'scale-[1.18] border-transparent bg-accent text-accent-foreground'
-                  : 'border-border-strong bg-popover text-foreground',
+                      ? 'scale-[1.18] border-2 border-foreground/70 bg-foreground/15 text-foreground shadow-md'
+                      : 'scale-[1.18] border-2 border-cyan bg-cyan-soft text-cyan-ink shadow-md'
+                  : 'border border-border-strong bg-popover/25 text-foreground shadow-sm',
                 dimmed && 'opacity-50',
                 editDisabled && 'opacity-40',
               );

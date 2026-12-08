@@ -3077,4 +3077,43 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
       pipeline.captureActive = false;
     }
   });
+
+  it('anchors the composer arc to the press X on desktop (and follows it in hit-testing) while keeping phone centred', async () => {
+    const DESKTOP_BOX = new DOMRect(304, 824, 1080, 60);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 });
+    const el = await mount({
+      arcAnchor: () => DESKTOP_BOX,
+      bounds: () => DESKTOP_BOX,
+      arcFollowsPressX: true,
+    });
+    const leftThirdX = DESKTOP_BOX.left + DESKTOP_BOX.width / 3; // 664
+    fireEvent.pointerDown(el, { pointerId: 1, button: 0, clientX: leftThirdX, clientY: 854, pointerType: 'mouse' });
+    await elapse(350);
+    await flush();
+    await elapse(0);
+    await flush();
+
+    expect(hold.geo?.px).toBeCloseTo(leftThirdX, 4);
+    expect(hold.geo?.t.cancel.x).toBeCloseTo(leftThirdX, 4);
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    expect(hold.over).toBe('lock');
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+    // Geometry stays anchored at the press X after locking.
+    expect(hold.geo?.px).toBeCloseTo(leftThirdX, 4);
+    act(() => hold.cancelLocked());
+    cleanup();
+
+    // Phone width (< 768px) ignores press X and stays centred above the input box.
+    const phoneEl = await mountArc({ arcFollowsPressX: true });
+    fireEvent.pointerDown(phoneEl, { pointerId: 1, button: 0, clientX: PHONE_BOX.left + 40, clientY: 798, pointerType: 'touch' });
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    expect(hold.geo?.px).toBeCloseTo(PHONE_BOX.left + PHONE_BOX.width / 2, 4);
+    fireEvent.pointerUp(phoneEl, { pointerId: 1, clientX: PHONE_BOX.left + 40, clientY: 798 });
+  });
 });

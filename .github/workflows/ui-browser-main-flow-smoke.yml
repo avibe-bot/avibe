@@ -30,6 +30,8 @@ jobs:
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      main_flow_smoke: ${{ steps.scope.outputs.main_flow_smoke }}
+      u1_update_check: ${{ steps.scope.outputs.u1_update_check }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -42,7 +44,7 @@ jobs:
   main-flow-smoke:
     name: ui-browser-main-flow-smoke (${{ matrix.browser }})
     needs: changes
-    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.main_flow_smoke == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     container:
@@ -127,7 +129,7 @@ jobs:
   update-check-contract-u1:
     name: ui-update-check-contract-u1 (chromium)
     needs: changes
-    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.u1_update_check == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container:

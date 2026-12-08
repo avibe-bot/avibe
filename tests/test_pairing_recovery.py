@@ -19,9 +19,16 @@ from config import paths
 from config.v2_config import RemoteAccessConfig, V2Config
 from storage import remote_access_authorization_service
 from tests import hang_guard
+from tests._fast_sqlite_fixture import memoize_migration_policy
 from tests.test_remote_access_vibe_cloud import _config
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api, cli, remote_access, ui_server
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoize_migration_policy():
+    with memoize_migration_policy():
+        yield
 
 
 def _response(instance_id="inst_A"):

@@ -69,8 +69,12 @@ export function HeldComposer({
   useLayoutEffect(() => {
     const node = slotRef.current;
     if (!node) return;
-    setMeasuredGeo(measureVoiceArc(node.getBoundingClientRect(), viewportArcRoot(), { wide: pointer === 'mouse' }));
-  }, [pointer]);
+    const rect = node.getBoundingClientRect();
+    setMeasuredGeo(measureVoiceArc(rect, viewportArcRoot(), {
+      wide: pointer === 'mouse',
+      anchorX: rect.left + point.x,
+    }));
+  }, [pointer, point.x]);
   const view: ComposerHoldView = {
     phase: 'idle',
     over: 'home',
@@ -127,7 +131,7 @@ export function HeldComposer({
 function SystemPointer({ at }: { at: { x: number; y: number } }) {
   return (
     <MousePointer2
-      className="absolute size-5 fill-foreground stroke-background"
+      className="absolute z-20 size-5 fill-foreground stroke-background"
       style={{ left: at.x, top: at.y }}
       aria-hidden="true"
     />
