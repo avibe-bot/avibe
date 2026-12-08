@@ -4394,6 +4394,7 @@ class V2Config:
         config_path: Optional[Path] = None,
         *,
         persist_migrations: bool = False,
+        recover: bool = True,
         _migration_reload_depth: int = 0,
     ) -> "V2Config":
         """Load a detached, mutable config. Edits are private until a successful save.
@@ -4402,10 +4403,10 @@ class V2Config:
         current file under its writer lock. A cache hit is not a write fence.
         """
         if not persist_migrations:
-            return copy.deepcopy(cls._read_revision(config_path).template)
+            return copy.deepcopy(cls._read_revision(config_path, recover=recover).template)
         paths.ensure_data_dirs()
         path = config_path or paths.get_config_path()
-        return cls._parse_bytes(path, read_snapshot(path), True, _migration_reload_depth)
+        return cls._parse_bytes(path, read_snapshot(path), True, _migration_reload_depth, recover=recover)
 
     @classmethod
     def read_network(cls, config_path: Optional[Path] = None, *, recover: bool = True) -> NetworkConfigSnapshot:
@@ -4613,6 +4614,7 @@ class V2Config:
                     winning_config = cls.load(
                         config_path=path,
                         persist_migrations=persist_migrations,
+                        recover=recover,
                         _migration_reload_depth=1,
                     )
                     winning_config.load_warnings = tuple(

@@ -31,7 +31,7 @@ from typing import Callable, NamedTuple
 import psutil
 
 from config import paths
-from config.atomic_io import replace_snapshot, write_atomic
+from config.atomic_io import open_snapshot, replace_snapshot, write_atomic
 from config.v2_config import V2Config
 from core import device_channel_release
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
@@ -367,6 +367,38 @@ def read_json(path):
 
 def get_restart_status_path() -> Path:
     return paths.get_runtime_restart_status_path()
+
+
+def service_credential_migration_ready() -> bool:
+    """The lock owner is ready and its upgrade supervisor has finished confirming it.
+
+    The supervisor seeds restart_status *before* spawning a successor and
+    atomically writes succeeded only after wait_for_service_ready and the
+    final runtime claim. Neither the update notification nor a timer is proof.
+    A normal start has no outstanding restart to confirm.
+    """
+    from vibe.restart_state import RestartState
+
+    if not current_process_owns_service_instance() or not service_instance_started(os.getpid()):
+        return False
+    try:
+        with open_snapshot(get_restart_status_path()) as source:
+            modified = os.fstat(source.fileno()).st_mtime
+            job = json.load(source)
+        state = RestartState(job.get("state")) if isinstance(job, dict) else RestartState.UNKNOWN
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+    if state is RestartState.SUCCEEDED:
+        return job.get("ok") is True
+    if state.retention == "result":
+        # A terminal failure from *before* this process was born is not a
+        # rollback window on a later ordinary start. Never expire an in-flight
+        # job on a clock, or excuse a failure from this boot.
+        started = process_create_time(os.getpid())
+        return started is not None and modified < started
+    return False
 
 
 def get_service_lock_path() -> Path:

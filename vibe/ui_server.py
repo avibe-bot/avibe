@@ -4295,6 +4295,17 @@ def handle_exception(e):
 # =============================================================================
 
 
+@app.route("/api/health")
+async def api_health():
+    """Settings health is controller-owned; don't turn a poll into a credential probe."""
+    from vibe import internal_client
+
+    identity = await internal_client.health_identity()
+    if not identity or "system_credentials" not in identity:
+        return jsonify({"ok": False}), 503
+    return jsonify({"ok": True, "system_credentials": identity["system_credentials"]})
+
+
 @app.route("/health")
 async def health():
     result = jsonify({"status": "ok"})

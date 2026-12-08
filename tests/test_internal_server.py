@@ -925,13 +925,11 @@ def test_reconcile_platforms_endpoint_calls_controller(monkeypatch):
     controller = _build_controller_double()
     calls = []
 
-    async def reconcile_platforms(config):
-        calls.append(config)
+    async def reconcile_platforms():
+        calls.append("reload")
         return {"ok": True, "added": ["discord"]}
 
     controller.reconcile_platforms = reconcile_platforms
-    monkeypatch.setattr("config.v2_config.V2Config.load", lambda: "v2-config")
-    monkeypatch.setattr("config.v2_compat.to_app_config", lambda config: f"compat:{config}")
     app = internal_server.create_app(controller)
 
     async def _go():
@@ -943,18 +941,16 @@ def test_reconcile_platforms_endpoint_calls_controller(monkeypatch):
 
     assert resp.status_code == 200
     assert resp.json() == {"ok": True, "added": ["discord"]}
-    assert calls == ["compat:v2-config"]
+    assert calls == ["reload"]
 
 
 def test_reconcile_platforms_endpoint_reports_controller_failure(monkeypatch):
     controller = _build_controller_double()
 
-    async def reconcile_platforms(config):
+    async def reconcile_platforms():
         raise RuntimeError("IM thread for discord did not stop within timeout")
 
     controller.reconcile_platforms = reconcile_platforms
-    monkeypatch.setattr("config.v2_config.V2Config.load", lambda: "v2-config")
-    monkeypatch.setattr("config.v2_compat.to_app_config", lambda config: f"compat:{config}")
     app = internal_server.create_app(controller)
 
     async def _go():

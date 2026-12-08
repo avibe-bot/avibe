@@ -566,12 +566,19 @@ class Controller:
         if primary_formatter is not None:
             self.claude_client.formatter = primary_formatter
 
-    async def reconcile_platforms(self, new_config) -> dict[str, Any]:
+    async def reconcile_platforms(self, new_config=None) -> dict[str, Any]:
         """Hot-apply IM platform enablement and runtime credential changes."""
         if self._reconcile_lock is None:
             self._reconcile_lock = asyncio.Lock()
 
         async with self._reconcile_lock:
+            if new_config is None:
+                from config.v2_config import V2Config
+                from vibe.system_secrets import controller_config
+
+                # Load inside the reconcile lock: a delayed authorization retry
+                # must not install an older snapshot over a concurrent live edit.
+                new_config = await asyncio.to_thread(lambda: controller_config(V2Config.load()))
             current_enabled = list(self.enabled_platforms)
             next_enabled = list(getattr(new_config, "enabled_platforms", lambda: [])())
             current_set = set(current_enabled)
@@ -2550,6 +2557,15 @@ class Controller:
             except Exception:
                 logger.warning("Configured ACP recovery deferred", exc_info=False)
         now = time.monotonic()
+        if now >= getattr(self, "_next_credential_check", 0):
+            from vibe.system_secrets import maintain_config_credentials
+
+            try:
+                completed = maintain_config_credentials(cancel_event)
+            except Exception:
+                logger.info("System credential maintenance deferred")
+                completed = False
+            self._next_credential_check = now + (600 if completed else 5)
         if now >= getattr(self, "_next_sqlite_backup_check", 0):
             at_start = not getattr(self, "_sqlite_backup_start_checked", False)
             result = self._run_sqlite_backup_expiry_pass(cancel_event, at_start=at_start)
@@ -2672,6 +2688,16 @@ class Controller:
                 if self._trace_retention_future is not None and self._trace_retention_future.done():
                     self._trace_retention_future = None
 
+    async def _recover_platform_credentials(self) -> None:
+        health = getattr(self.config, "system_credentials", None)
+        if health and health.approval:
+            from vibe.avault_authorization import authorization_required
+
+            # The authorization action may run in the CLI or Web process. The
+            # shared record is only a wake signal, not proof that a token opened.
+            if not await asyncio.to_thread(authorization_required):
+                await self.reconcile_platforms()
+
     async def periodic_cleanup(self):
         """Sweep idle backend runtime state without interrupting active work.
 
@@ -2682,6 +2708,10 @@ class Controller:
         try:
             while True:
                 await asyncio.sleep(_IDLE_SWEEP_INTERVAL_SECONDS)
+                try:
+                    await self._recover_platform_credentials()
+                except Exception:
+                    logger.warning("Platform credential recovery deferred")
                 claude_timeout, codex_timeout = self._get_idle_cleanup_timeouts()
 
                 try:

@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from config import paths
+from config.credential_fields import valid_generation
 from modules.agents.acp import AcpClient, AcpRpcError
 from modules.agents.acp.models import (
     _clean_optional,
@@ -498,6 +499,13 @@ def _canonical_auth_mode(antigravity_config: Any) -> str:
     return raw if raw in _CANONICAL_AUTH_MODES else "oauth-personal"
 
 
+def _gemini_generation(cfg: Any) -> str | None:
+    generation = getattr(cfg, "api_key_generation", None)
+    if getattr(cfg, "api_key_ref", None) == "sys.agent.antigravity.default.api_key" and valid_generation(generation):
+        return generation
+    return None
+
+
 def auth_config_fingerprint(antigravity_config: Any) -> str:
     """Hash auth-affecting Antigravity config fields without exposing secrets."""
     cfg = _extract_antigravity_config(antigravity_config)
@@ -508,6 +516,11 @@ def auth_config_fingerprint(antigravity_config: Any) -> str:
         "gcp_project": _config_str(cfg, "gcp_project"),
         "gcp_location": _config_str(cfg, "gcp_location"),
     }
+    if generation := _gemini_generation(cfg):
+        # A separate JSON member keeps this namespace disjoint from all legacy
+        # plaintext fingerprints, including a key that happens to look like a generation.
+        del payload["api_key"]
+        payload["api_key_generation"] = generation
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -520,7 +533,7 @@ def account_cache_identity(config: Any) -> str | None:
     valid inside the reporting session regardless of auth mode.
     """
     cfg = _extract_antigravity_config(config)
-    if _canonical_auth_mode(cfg) == "gemini-api-key" and _config_str(cfg, "api_key"):
+    if _canonical_auth_mode(cfg) == "gemini-api-key" and (_gemini_generation(cfg) or _config_str(cfg, "api_key")):
         return auth_config_fingerprint(cfg)
     return None
 
