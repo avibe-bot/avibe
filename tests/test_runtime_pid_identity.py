@@ -3,47 +3,16 @@ import io
 import json
 import os
 import signal
-import subprocess
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 
 import pytest
 
 from config import paths
 from tests.fake_pid_helpers import fake_pid
 from vibe import restart_supervisor, runtime
-
-
-SLEEPER_ARGS = ["-c", "import time; time.sleep(60)"]
-
-
-@contextmanager
-def child(argv, cwd):
-    proc = subprocess.Popen([sys.executable, *argv], cwd=cwd)
-    try:
-        # Popen returning is not proof that the identity reader sees the intended argv.
-        deadline = time.monotonic() + 5
-        while True:
-            if proc.poll() is not None:
-                pytest.fail(f"child pid={proc.pid} exited before argv readiness: {proc.returncode}")
-            try:
-                args = runtime.psutil.Process(proc.pid).cmdline()
-                if args and args[1:] == argv:
-                    break
-                outcome = "unexpected" if args else "empty"
-            except (runtime.psutil.Error, OSError) as exc:
-                outcome = type(exc).__name__
-            if time.monotonic() >= deadline:
-                pytest.fail(f"child pid={proc.pid} did not publish its expected argv: {outcome}")
-            time.sleep(0.01)
-        yield proc
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=5)
+from tests.fixtures.ready_child import READY_SLEEP, SLEEPER_ARGS, ready_child
 
 
 @pytest.fixture
@@ -107,7 +76,7 @@ def test_interrupted_publication_keeps_the_visible_record_verifiable(home, monke
 @pytest.mark.parametrize("legacy", [True, False])
 def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
     path = paths.get_runtime_pid_path() if role == "service" else paths.get_runtime_ui_pid_path()
-    with child(SLEEPER_ARGS, home) as foreign:
+    with ready_child(SLEEPER_ARGS, home) as foreign:
         if legacy:
             path.write_text(str(foreign.pid), encoding="utf-8")
         else:
@@ -152,7 +121,7 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
 @pytest.mark.parametrize("unreadable", ["empty", "denied"])
 def test_legacy_ui_stop_keeps_unverifiable_live_record(home, monkeypatch, unreadable):
     path = paths.get_runtime_ui_pid_path()
-    with child(SLEEPER_ARGS, home) as foreign:
+    with ready_child(SLEEPER_ARGS, home) as foreign:
         path.write_text(str(foreign.pid), encoding="utf-8")
         real_cmdline = runtime.psutil.Process.cmdline
         reads = []
@@ -304,9 +273,9 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
     for marker in ("vibe/runtime.py", "core/controller.py"):
         (home / marker).parent.mkdir(exist_ok=True)
         (home / marker).touch()
-    (home / "main.py").write_text("import time; time.sleep(60)", encoding="utf-8")
+    (home / "main.py").write_text(READY_SLEEP, encoding="utf-8")
     path = paths.get_runtime_pid_path()
-    with child([str(home / "main.py")], home) as service:
+    with ready_child([str(home / "main.py")], home) as service:
         if record_kind == "legacy":
             path.write_text(str(service.pid), encoding="utf-8")
         elif record_kind == "stale":
@@ -334,12 +303,12 @@ def test_legacy_ui_stop_recognizes_released_entry(home, docker):
     (home / "vibe").mkdir()
     (home / "vibe/__init__.py").touch()
     (home / "vibe/ui_server.py").write_text(
-        "import time\ndef run_ui_server(host, port): time.sleep(60)\n", encoding="utf-8"
+        f"def run_ui_server(host, port):\n    {READY_SLEEP}\n", encoding="utf-8"
     )
     argv = ["-c", "\nfrom vibe.ui_server import run_ui_server\nrun_ui_server('0.0.0.0', 5123)\n"] if docker else (
         runtime.ui_server_argv(sys.executable, "127.0.0.1", 5123)[1:]
     )
-    with child(argv, home) as ui:
+    with ready_child(argv, home) as ui:
         path = paths.get_runtime_ui_pid_path()
         path.write_text(str(ui.pid), encoding="utf-8")
         assert runtime.stop_ui(stop_remote_access=False)
@@ -349,7 +318,7 @@ def test_legacy_ui_stop_recognizes_released_entry(home, docker):
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows terminates via a single process handle")
 def test_pid_reuse_after_term_does_not_escalate(home, monkeypatch):
-    with child(["-c", "import time; time.sleep(60)"], home) as proc:
+    with ready_child(SLEEPER_ARGS, home) as proc:
         path = paths.get_runtime_ui_pid_path()
         runtime._write_runtime_pid(path, proc.pid)
         signals = []
