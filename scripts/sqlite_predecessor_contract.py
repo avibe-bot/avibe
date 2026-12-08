@@ -711,14 +711,24 @@ def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple
     return projection
 
 
+def _copy_build_source(source: Path, destination: Path) -> None:
+    # ui/dist is a mandatory wheel input. Discard only root packaging output,
+    # not other directories with that name.
+    def ignored(path, names):
+        excluded = {'node_modules', '.venv', '.pytest_cache', '__pycache__'}
+        if Path(path) == source:
+            excluded.update(('dist', 'release-automation', 'runtime-artifacts', 'ci-junit'))
+        return excluded.intersection(names)
+
+    shutil.copytree(source, destination, symlinks=True, ignore=ignored)
+
+
 def _build_candidate(work: Path) -> Path:
     wheel_dir = work / 'candidate-wheel'
     # Hatch's VCS hook writes vibe/_version.py; build in the bounded mount,
     # never make the release checkout writable to the proof processes.
     build_source = work.parent / 'build-source'
-    shutil.copytree(ROOT, build_source, symlinks=True, ignore=shutil.ignore_patterns(
-        'node_modules', '.venv', '.pytest_cache', '__pycache__', 'release-automation',
-        'runtime-artifacts', 'ci-junit', 'dist'))
+    _copy_build_source(ROOT, build_source)
     try:
         _run('uv', 'build', '--wheel', '--out-dir', str(wheel_dir), cwd=build_source, timeout=180)
     except subprocess.CalledProcessError as exc:

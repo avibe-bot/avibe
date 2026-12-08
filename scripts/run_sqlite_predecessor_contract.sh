@@ -67,8 +67,13 @@ source=$(pwd -P)
 python=$(command -v python)
 prefix=$($python -IB -c 'import sys; print(sys.base_prefix)')
 uv=$(realpath "$(command -v uv)")
-# All privileged tooling gets a fixed env before sudo, never CI tokens.
-priv() { env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sudo -n "$@"; }
+# Clear both sides of sudo: PAM/sudoers can supply a new environment even
+# when sudo itself was started without the caller's variables.
+priv() {
+    local system_path=/usr/sbin:/usr/bin:/sbin:/bin
+    /usr/bin/env -i PATH="$system_path" /usr/bin/sudo -n -- \
+        /usr/bin/env -i PATH="$system_path" "$@"
+}
 uid=$(id -u) gid=$(id -g)
 activate=0
 args=()

@@ -17,6 +17,19 @@ from scripts import sqlite_predecessor_contract as contract
 pytestmark = pytest.mark.no_sqlite_template
 
 
+def test_bounded_candidate_build_copy_retains_wheel_inputs(tmp_path):
+    source, stage = tmp_path / 'checkout', tmp_path / 'stage'
+    files = ('ui/dist/index.html', 'vibe/show_runtime_manifest.json', 'dist/previous.whl', 'ui/node_modules/tool')
+    for name in files:
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    contract._copy_build_source(source, stage)
+    assert {str(path.relative_to(stage)) for path in stage.rglob('*') if path.is_file()} == set(files[:2])
+    for name in files[:2]:
+        assert (stage / name).read_text() == name
+
+
 def _release(tag, at, **values):
     return {'tag_name': tag, 'published_at': at, 'draft': False, **values}
 

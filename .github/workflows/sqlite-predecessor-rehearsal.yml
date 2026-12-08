@@ -25,8 +25,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: sqlite-predecessor-rehearsal-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: sqlite-predecessor-rehearsal-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   predecessor-rehearsal:
@@ -66,11 +66,13 @@ jobs:
           echo "SETUPTOOLS_SCM_PRETEND_VERSION=$PACKAGE_VERSION" >> "$GITHUB_ENV"
           echo "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS=$PACKAGE_VERSION" >> "$GITHUB_ENV"
           echo "AVIBE_BUILD_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
-      - name: Install build and test dependencies
-        run: pip install -e . build pytest
       - name: Install pinned uv
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+      - name: Install locked runtime and test dependencies
+        run: |
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
       - name: Rehearse the shared predecessor guard without activation
         uses: ./.github/actions/sqlite-predecessor-contract
         with:
