@@ -168,7 +168,7 @@ export function VoiceArcOverlay({
                     <span className="voice-target-halo" aria-hidden="true" />
                     <span
                       className={clsx(
-                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 bg-primary text-primary-foreground leading-none font-bold transition duration-150',
+                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 bg-primary text-[11px] font-bold leading-none text-primary-foreground transition duration-150',
                         nearCap
                           ? 'border-gold shadow-glow-md-gold'
                           : 'border-transparent shadow-glow-md-mint',
@@ -182,7 +182,7 @@ export function VoiceArcOverlay({
                         aria-hidden="true"
                       />
                       <Send className="size-5 -translate-x-px translate-y-px" />
-                      <span className="font-mono text-xs font-bold tabular-nums">{clock(seconds)}</span>
+                      <span>{t('voice.send')}</span>
                     </span>
                   </button>
                 );

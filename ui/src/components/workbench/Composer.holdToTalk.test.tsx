@@ -426,11 +426,12 @@ describe('what the composer shows', () => {
     expect(screen.getByText(en.voice.hintLocked)).toBeTruthy();
     expect(en.voice.hintLocked).toBe('Tap to send');
 
-    // Lock slot becomes the primary Send button with the running clock and VoiceOver "Send" label.
+    // Lock slot becomes the primary Send button with the "Send" label (no duplicate clock) and VoiceOver "Send" label.
     const arcSend = container.querySelector<HTMLButtonElement>('[data-voice-target="send"]');
     expect(arcSend).not.toBeNull();
     expect(arcSend!.getAttribute('aria-label')).toBe(en.voice.send);
-    expect(arcSend!.textContent).toContain('0:08');
+    expect(arcSend!.textContent).toBe(en.voice.send);
+    expect(arcSend!.textContent).not.toContain('0:08');
     fireEvent.click(arcSend!);
     expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
 
