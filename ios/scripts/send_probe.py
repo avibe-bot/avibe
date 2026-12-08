@@ -54,7 +54,7 @@ def validate(line: str, device: str) -> re.Match[str] | None:
     if (verdict == "blocked") != bool(stage):
         return None
     has_conversation_counts = record["main_bot_buttons"] is not None
-    if (stage in CONVERSATION_STAGES) != has_conversation_counts:
+    if has_conversation_counts and stage not in CONVERSATION_STAGES:
         return None
     width, height = int(record["screen_w"]), int(record["screen_h"])
     if (width, height) == (0, 0):

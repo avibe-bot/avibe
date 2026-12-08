@@ -116,8 +116,7 @@ final class SendProbeUITests: RealGateUITestCase {
             func flag(_ value: Bool?) -> String { value.map { String($0) } ?? "unknown" }
             let blocked: String
             if verdict == .blocked {
-                if stage == .mainBotTab || stage == .conversationMarker {
-                    let counts = conversationCounts ?? (mainBot: 0, bar: 0)
+                if (stage == .mainBotTab || stage == .conversationMarker), let counts = conversationCounts {
                     blocked = " stage=\(stage.rawValue) main_bot_buttons=\(counts.mainBot) bar_buttons=\(counts.bar)"
                 } else {
                     blocked = " stage=\(stage.rawValue)"

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -83,6 +84,8 @@ def test_all_three_normal_taps_must_be_proved_and_exit_green(capsys, tmp_path):
     PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator_boot_timeout").replace("390", "0").replace("844", "0"),
     CONVERSATION_BLOCK,
     CONVERSATION_BLOCK.replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=0 bar_buttons=0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=main_bot_tab"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation_marker"),
     CONVERSATION_BLOCK.replace("stage=main_bot_tab", "stage=conversation_marker")
     .replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=9 bar_buttons=99"),
     PREFLIGHT_BLOCK.replace("keyboard=false", "keyboard=true").replace("verdict=blocked stage=sign-in", "verdict=not_found"),
@@ -134,8 +137,8 @@ def test_every_printed_field_rejects_poison(original, poison, capsys, tmp_path):
     PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator").replace("390", "0").replace("844", "0"),
     PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation"),
     PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation main_bot_buttons=0 bar_buttons=0"),
-    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=main_bot_tab"),
-    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation_marker"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=main_bot_tab").replace("390", "0").replace("844", "0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation_marker").replace("390", "0").replace("844", "0"),
     PREFLIGHT_BLOCK + " main_bot_buttons=0 bar_buttons=0",
     CONVERSATION_BLOCK.replace("390", "0").replace("844", "0"),
     CONVERSATION_BLOCK.replace("main_bot_buttons=1", "main_bot_buttons=10"),
@@ -176,6 +179,9 @@ def test_dispatch_and_credential_boundary():
     guard = steps[1]["run"]
     assert "[0-9a-f]{40}" in guard and "git merge-base --is-ancestor" in guard
     assert "GITHUB_EVENT_PATH" in guard and "inputs.instance_url" not in WORKFLOW.read_text()
+    for token in ("testSendWithKeyboardUp", "main_bot_tab", "conversation_marker", "main_bot_buttons=", "bar_buttons="):
+        assert token in guard
+    assert "source_sha predates the Send-button probe diagnostic contract." in guard
     setup_node = next(step["with"] for step in steps if "actions/setup-node@" in step.get("uses", ""))
     assert "cache" not in setup_node and setup_node["package-manager-cache"] == "false"
     release = next(i for i, step in enumerate(steps) if "prove it excludes the hooks" in step.get("name", ""))
@@ -184,6 +190,32 @@ def test_dispatch_and_credential_boundary():
     assert set(steps[sign_in]["env"]) == {"TEST_RUNNER_GATE_EMAIL", "TEST_RUNNER_GATE_PASSWORD"}
     assert "upload-artifact" not in WORKFLOW.read_text()
     assert "always()" in steps[-2]["if"] and "always()" in steps[-1]["if"]
+
+
+def test_source_sha_contract_guard_rejects_pre_diagnostic_ui_test(tmp_path):
+    config = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    guard = config["jobs"]["send-probe"]["steps"][1]["run"]
+    match = re.search(r"(for token in testSendWithKeyboardUp.*?done)", guard, re.DOTALL)
+    assert match
+    snippet = "set -euo pipefail\n" + match[1] + "\n"
+
+    ok = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", snippet],
+        cwd=ROOT, text=True, capture_output=True,
+    )
+    assert ok.returncode == 0 and ok.stdout == "" and ok.stderr == ""
+
+    old_tree = tmp_path / "old"
+    old_swift = old_tree / "ios/AvibeRealGateUITests/SendProbeUITests.swift"
+    old_swift.parent.mkdir(parents=True)
+    old_swift.write_text("func testSendWithKeyboardUp() { stage = .conversation }\n", encoding="utf-8")
+    rejected = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", snippet],
+        cwd=old_tree, text=True, capture_output=True,
+    )
+    assert rejected.returncode == 1
+    assert rejected.stdout == "::error::source_sha predates the Send-button probe diagnostic contract.\n"
+    assert rejected.stderr == ""
 
 
 def test_allowlist_and_secret_step_regex_match_report_contract():
@@ -202,6 +234,8 @@ def test_allowlist_and_secret_step_regex_match_report_contract():
     valid_lines = [
         PASS,
         PREFLIGHT_BLOCK,
+        PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=main_bot_tab"),
+        PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation_marker"),
         CONVERSATION_BLOCK,
         CONVERSATION_BLOCK.replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=0 bar_buttons=0"),
         marker_block.replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=9 bar_buttons=99"),
@@ -212,8 +246,8 @@ def test_allowlist_and_secret_step_regex_match_report_contract():
         CONVERSATION_BLOCK.replace("main_bot_buttons=1", "main_bot_buttons=00"),
         CONVERSATION_BLOCK.replace("bar_buttons=12", "bar_buttons=100"),
         CONVERSATION_BLOCK.replace("bar_buttons=12", "bar_buttons=05"),
+        CONVERSATION_BLOCK.removesuffix(" bar_buttons=12"),
         CONVERSATION_BLOCK.replace("stage=main_bot_tab", "stage=conversation"),
-        PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=main_bot_tab"),
         PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator_boot"),
         PREFLIGHT_BLOCK + " main_bot_buttons=0 bar_buttons=0",
         "prefix " + PASS,
@@ -323,6 +357,13 @@ def test_wait_simulator_settled_polls_silently_until_shutdown_or_deadline(monkey
         idx = 0
         now = [0.0]
         killed = []
+        drain_timeouts = []
+        closed = []
+        wait_timeouts = []
+
+        class FakePipe:
+            def close(self):
+                closed.append(True)
 
         class FakePopen:
             def __init__(self, argv, **kwargs):
@@ -330,25 +371,33 @@ def test_wait_simulator_settled_polls_silently_until_shutdown_or_deadline(monkey
                 assert kwargs["start_new_session"] is True
                 self.pid = 4242
                 self.returncode = 0
+                self.stdout = FakePipe()
                 self._response = responses[min(idx, len(responses) - 1)]
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
+                self._timed_out = False
 
             def communicate(self, timeout=None):
                 nonlocal idx
-                if timeout is not None:
+                assert timeout is not None
+                if not self._timed_out:
                     idx += 1
-                    if self._response == "timeout":
+                    if self._response in ("timeout", "hung_drain"):
+                        self._timed_out = True
                         now[0] += timeout
                         raise subprocess.TimeoutExpired(["simctl"], timeout)
+                else:
+                    drain_timeouts.append(timeout)
+                    if self._response == "hung_drain":
+                        now[0] += timeout
+                        raise subprocess.TimeoutExpired(["simctl"], timeout)
+                    return b"", b""
                 if isinstance(self._response, tuple):
                     self.returncode, payload = self._response
                     return payload, b""
                 return b"", b""
+
+            def wait(self, timeout=None):
+                wait_timeouts.append(timeout)
+                return 0
 
         def fake_sleep(seconds):
             now[0] += seconds
@@ -362,7 +411,7 @@ def test_wait_simulator_settled_polls_silently_until_shutdown_or_deadline(monkey
             exec(script, {})
         captured = capsys.readouterr()
         assert captured.out == "" and captured.err == ""
-        return exit_result.value.code, killed
+        return exit_result.value.code, killed, drain_timeouts, closed, wait_timeouts
 
     def payload(state: str) -> bytes:
         return json.dumps({
@@ -370,18 +419,26 @@ def test_wait_simulator_settled_polls_silently_until_shutdown_or_deadline(monkey
         }).encode("utf-8")
 
     # Polls across Booted -> Shutting Down -> transient failure/malformed JSON -> Shutdown and exits 0.
-    code, killed = run_settle([
+    code, killed, drain_timeouts, _, _ = run_settle([
         (0, payload("Booted")),
         (0, payload("Shutting Down")),
         (0, b"[]"),
         (1, b""),
         (0, payload("Shutdown")),
     ])
-    assert code == 0 and killed == []
+    assert code == 0 and killed == [] and drain_timeouts == []
 
-    # Never leaves Booted/timeout within budget -> kills process group on timeout and exits 1.
-    code, killed = run_settle(["timeout", (0, payload("Booted"))], budget=20)
+    # Never leaves Booted/timeout within budget -> kills process group, bounds drain, and exits 1.
+    code, killed, drain_timeouts, closed, _ = run_settle(["timeout", (0, payload("Booted"))], budget=20)
     assert code == 1 and killed and killed[0][0] == 4242
+    assert drain_timeouts and all(0 < t <= 5.0 for t in drain_timeouts)
+    assert closed
+
+    # Descendant holding stdout open after SIGKILL: bounded drain times out, closes stdout, exits 1 promptly.
+    code, killed, drain_timeouts, closed, wait_timeouts = run_settle(["hung_drain"], budget=60)
+    assert code == 1 and killed == [(4242, 9)]
+    assert drain_timeouts == [5.0]
+    assert closed and wait_timeouts == [1.0]
 
 
 def _make_executable(path: Path, body: str) -> None:
@@ -531,6 +588,97 @@ sys.exit(0)
     assert lines[2].endswith("screen_w=0 screen_h=0 verdict=blocked stage=simulator_boot")
     xcrun_calls = log.read_text(encoding="utf-8").splitlines()
     # sim3 was never erased or booted because sim2 never settled.
+    assert not any(sim3 in call for call in xcrun_calls)
+
+
+def test_probe_shell_sigterm_during_settle_does_not_erase_untouched_next_simulator(tmp_path):
+    sim1 = "00000001-1234-4321-ABCD-0123456789AB"
+    sim2 = "00000002-1234-4321-ABCD-0123456789AB"
+    sim3 = "00000003-1234-4321-ABCD-0123456789AB"
+    log = tmp_path / "xcrun.log"
+    waiting_flag = tmp_path / "waiting-settle"
+
+    xcrun_body = f"""#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(log)!r}).open("a") as f:
+    f.write(" ".join(args) + "\\n")
+if args[:4] == ["simctl", "list", "devices", "--json"]:
+    Path({str(waiting_flag)!r}).write_text("1")
+    print(json.dumps({{"devices": {{"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+        {{"udid": {sim1!r}, "state": "Booted"}},
+        {{"udid": {sim2!r}, "state": "Shutdown"}},
+        {{"udid": {sim3!r}, "state": "Shutdown"}},
+    ]}}}}))
+    sys.exit(0)
+sys.exit(0)
+"""
+    xcodebuild_body = f"""#!{sys.executable}
+import os, sys
+dev = os.environ["TEST_RUNNER_SEND_PROBE_DEVICE"]
+print(f"[send-probe] device={{dev}} keyboard=false send_found=false send_enabled=false send_hittable=false "
+      f"intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=390 screen_h=844 "
+      f"verdict=blocked stage=main_bot_tab")
+sys.exit(0)
+"""
+    config = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    step = next(s for s in config["jobs"]["send-probe"]["steps"] if s.get("id") == "probe")
+    work = tmp_path / "ios-send-probe"
+    work.mkdir()
+    (work / "origin").write_text("https://health-demo-app.avibe.bot", encoding="ascii")
+    (work / "spec").write_text(str(work / "fake.xctestrun"), encoding="ascii")
+    for device, udid in {"iphone-17e": sim1, "iphone-18-pro-max": sim2, "ipad-a16": sim3}.items():
+        (work / f"{device}.target").write_text(udid, encoding="ascii")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_xcrun = bin_dir / "xcrun"
+    fake_xcodebuild = bin_dir / "xcodebuild"
+    fake_sleep = bin_dir / "sleep"
+    _make_executable(fake_xcrun, xcrun_body)
+    _make_executable(fake_xcodebuild, xcodebuild_body)
+    _make_executable(fake_sleep, "#!/bin/sh\nexit 0\n")
+
+    script = (
+        step["run"]
+        .replace("/usr/bin/xcrun", str(fake_xcrun))
+        .replace("/usr/bin/xcodebuild", str(fake_xcodebuild))
+        .replace("/usr/bin/python3", sys.executable)
+        .replace("sleep 10", f"{fake_sleep} 10")
+        .replace("time.sleep(sleep_for)", "time.sleep(min(0.1, sleep_for))")
+    )
+    env = {
+        **os.environ,
+        "RUNNER_TEMP": str(tmp_path),
+        "TEST_RUNNER_GATE_EMAIL": "ci@example.test",
+        "TEST_RUNNER_GATE_PASSWORD": "secret",
+    }
+    proc = subprocess.Popen(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not waiting_flag.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert waiting_flag.exists(), "probe shell never reached wait_simulator_settled"
+        os.killpg(proc.pid, signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+    assert proc.returncode != 0
+    assert stdout == ""
+    assert not any(secret in stderr for secret in (sim1, sim2, sim3, "ci@example.test", "secret"))
+    assert not (work / "iphone-18-pro-max.sim").exists()
+    xcrun_calls = log.read_text(encoding="utf-8").splitlines()
+    assert not any(sim2 in call for call in xcrun_calls)
     assert not any(sim3 in call for call in xcrun_calls)
 
 

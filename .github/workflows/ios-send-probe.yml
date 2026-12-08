@@ -91,7 +91,12 @@ jobs:
           git merge-base --is-ancestor "$sha" origin/master 2>/dev/null
           git checkout --detach "$sha" >/dev/null 2>&1
           [ "$(git rev-parse HEAD)" = "$sha" ]
-          grep -qF 'testSendWithKeyboardUp' ios/AvibeRealGateUITests/SendProbeUITests.swift 2>/dev/null
+          for token in testSendWithKeyboardUp main_bot_tab conversation_marker main_bot_buttons= bar_buttons=; do
+            if ! grep -qF "$token" ios/AvibeRealGateUITests/SendProbeUITests.swift 2>/dev/null; then
+              echo "::error::source_sha predates the Send-button probe diagnostic contract."
+              exit 1
+            fi
+          done
           grep -qF 'AvibeDirectBindDelayMs' ios/Avibe/DirectPathController.swift
           grep -qF 'AvibeDirectPathMode' ios/Avibe/DirectPathController.swift
           for hook in AvibeCookieProbes "Cookie probe:" "Sign-in guard:"; do
@@ -322,7 +327,7 @@ jobs:
           raw="$work/raw.log"
           bundle="$work/Probe.xcresult"
           uuid_pattern='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
-          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3}) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|composer|keyboard|send|confirmation)|verdict=blocked stage=(main_bot_tab|conversation_marker) main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?))'
+          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3}) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|composer|keyboard|send|confirmation)|verdict=blocked stage=(main_bot_tab|conversation_marker)( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?))?)'
 
           run_bounded() {
             /usr/bin/python3 -I - "$@" <<'BOUNDED'
@@ -360,13 +365,14 @@ jobs:
                   sys.exit(1)
               timeout = min(15.0, remaining)
               try:
-                  with subprocess.Popen(
+                  child = subprocess.Popen(
                       ["/usr/bin/xcrun", "simctl", "list", "devices", "--json"],
                       stdin=subprocess.DEVNULL,
                       stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL,
                       start_new_session=True,
-                  ) as child:
+                  )
+                  try:
                       try:
                           stdout, _ = child.communicate(timeout=timeout)
                           returncode = child.returncode
@@ -375,9 +381,28 @@ jobs:
                               os.killpg(child.pid, signal.SIGKILL)
                           except ProcessLookupError:
                               pass
-                          child.communicate()
+                          drain_timeout = min(5.0, max(0.1, deadline - time.monotonic()))
+                          try:
+                              child.communicate(timeout=drain_timeout)
+                          except subprocess.TimeoutExpired:
+                              if child.stdout is not None:
+                                  try:
+                                      child.stdout.close()
+                                  except OSError:
+                                      pass
+                              try:
+                                  child.wait(timeout=1.0)
+                              except subprocess.TimeoutExpired:
+                                  pass
+                              sys.exit(1)
                           stdout = b""
                           returncode = 124
+                  finally:
+                      if child.stdout is not None:
+                          try:
+                              child.stdout.close()
+                          except OSError:
+                              pass
                   if returncode == 0:
                       data = json.loads(stdout.decode("utf-8"))
                       devices = data.get("devices") if isinstance(data, dict) else None
@@ -405,21 +430,23 @@ jobs:
           }
           clean_device() {
             rm -rf "$raw" "$bundle"
-            if [[ "$sim" =~ $uuid_pattern ]]; then
-              prev_sim="$sim"
-              run_bounded 60 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-              run_bounded 60 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-              if run_bounded 60 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1 || {
+            if [[ "$active_sim" =~ $uuid_pattern ]]; then
+              prev_sim="$active_sim"
+              run_bounded 60 /usr/bin/xcrun simctl shutdown "$active_sim" >/dev/null 2>&1 || true
+              run_bounded 60 /usr/bin/xcrun simctl shutdown "$active_sim" >/dev/null 2>&1 || true
+              if run_bounded 60 /usr/bin/xcrun simctl erase "$active_sim" >/dev/null 2>&1 || {
                 sleep 10
-                run_bounded 60 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1
+                run_bounded 60 /usr/bin/xcrun simctl erase "$active_sim" >/dev/null 2>&1
               }; then
-                rm -f "$work/$device.sim"
+                rm -f "$work/$active_device.sim"
               fi
             fi
-            sim=""
+            active_sim=""
+            active_device=""
           }
 
-          sim=""
+          active_sim=""
+          active_device=""
           prev_sim=""
           trap clean_device EXIT
           trap 'exit 1' INT TERM
@@ -434,29 +461,29 @@ jobs:
               blocked config
               continue
             fi
-            sim="$(< "$work/$device.target")"
-            if ! [[ "$sim" =~ $uuid_pattern ]]; then
+            candidate_sim="$(< "$work/$device.target")"
+            if ! [[ "$candidate_sim" =~ $uuid_pattern ]]; then
               blocked simulator_target
-              sim=""
               continue
             fi
             if [[ -n "$prev_sim" ]]; then
               if ! wait_simulator_settled "$prev_sim" 60; then
                 blocked simulator_boot
-                sim=""
                 continue
               fi
               prev_sim=""
             fi
-            printf '%s\n' "$sim" > "$work/$device.sim"
-            run_bounded 60 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-            if ! run_bounded 60 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate_sim" > "$work/$device.sim"
+            active_device="$device"
+            active_sim="$candidate_sim"
+            run_bounded 60 /usr/bin/xcrun simctl shutdown "$active_sim" >/dev/null 2>&1 || true
+            if ! run_bounded 60 /usr/bin/xcrun simctl erase "$active_sim" >/dev/null 2>&1; then
               blocked simulator_erase
               clean_device
               continue
             fi
             boot_status=0
-            run_bounded 150 /usr/bin/xcrun simctl bootstatus "$sim" -b >/dev/null 2>&1 || boot_status=$?
+            run_bounded 150 /usr/bin/xcrun simctl bootstatus "$active_sim" -b >/dev/null 2>&1 || boot_status=$?
             if [[ "$boot_status" == 124 ]]; then
               blocked simulator_boot_timeout
               clean_device
@@ -469,7 +496,7 @@ jobs:
 
             status=0
             TEST_RUNNER_SEND_PROBE_DEVICE="$device" run_bounded 540 /usr/bin/xcodebuild \
-              -xctestrun "$spec" -destination "platform=iOS Simulator,id=$sim" \
+              -xctestrun "$spec" -destination "platform=iOS Simulator,id=$active_sim" \
               -parallel-testing-enabled NO -collect-test-diagnostics never \
               -only-testing:AvibeRealGateUITests/SendProbeUITests/testSendWithKeyboardUp \
               -resultBundlePath "$bundle" test-without-building > "$raw" 2>&1 || status=$?
