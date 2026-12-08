@@ -785,8 +785,9 @@ os._exit(73)
     record = json.loads(backups._lifecycle_path(db).read_text(encoding='utf-8'))
     copy = db.parent / 'backups' / record['backup_name']
     assert record['phase'] == 'migrated' and 'ready_at' not in record
+    from tests.fixtures.registry_positions import installed_head
     with sqlite3.connect(db) as conn:
-        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
     runtime.acquire_service_instance_lock()
     try:
         service.prepare_sqlite_state(SimpleNamespace(platform='avibe'))

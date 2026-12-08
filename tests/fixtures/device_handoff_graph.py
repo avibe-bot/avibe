@@ -2,9 +2,11 @@
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
-from unittest.mock import patch
 
 from alembic.script import ScriptDirectory
+from pytest import MonkeyPatch
+
+from tests.fixtures.registry_positions import parent_model_for_fault_graph
 
 
 @contextmanager
@@ -39,5 +41,10 @@ def cut_graph(root: Path, *, declares_device_boundary: bool = True):
             # installed HEAD. Keep its per-step epoch/stamp/commit validation.
             migrations.set_literal_main_option(cfg, 'script_location', str(graph))
         return cfg
-    with patch.object(device_channel_release, 'SHIPS_V1', True), patch.object(migrations, 'alembic_config', fixture_config):
+    # The stand-in cut seals the schedule names, but implements no successor DDL.
+    # Keep it paired with the model it actually serves through the paired restart.
+    with MonkeyPatch.context() as historical:
+        parent_model_for_fault_graph(historical)
+        historical.setattr(device_channel_release, 'SHIPS_V1', True)
+        historical.setattr(migrations, 'alembic_config', fixture_config)
         yield revision
