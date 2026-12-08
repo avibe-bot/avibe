@@ -28,6 +28,31 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private enum Result: String { case passed, failed, skipped }
     private typealias Outcome = (Result, Detail)
 
+    private enum OpenLanding: String {
+        case workbench
+        case signInPage = "sign_in_page"
+        case welcomeOrList = "welcome_or_list"
+        case other
+    }
+
+    private enum AccountSignedIn: String {
+        case `true`
+        case `false`
+        case unknown
+    }
+
+    private struct OpenInstanceObservation {
+        let landing: OpenLanding
+        let accountSignedIn: AccountSignedIn?
+
+        var suffix: String {
+            guard landing != .workbench, let accountSignedIn else {
+                return " landing=\(landing.rawValue)"
+            }
+            return " landing=\(landing.rawValue) account_signed_in=\(accountSignedIn.rawValue)"
+        }
+    }
+
     private static let demoEmail = "demo@avibe.bot"
     private static let host = "demo-app.avibe.bot"
     private static let done = "Done"
@@ -98,13 +123,29 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             awaitCondition(30) { text("Where shall we begin?", in: web).exists && instanceRow(in: web) != nil }
                 ? (.passed, .ok) : (.failed, .notFound)
         }
-        step(.openInstance) {
+        var openObservation: OpenInstanceObservation?
+        step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
+            let beforeTapIssues = issueCount
+            var tapped = false
             guard awaitCondition(30, {
                 guard let row = instanceRow(in: web, onlineOnly: true), hittable(row) else { return false }
                 row.tap()
+                tapped = true
                 return true
-            }) else { return (.failed, .notHittable) }
-            return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
+            }), tapped else { return (.failed, .notHittable) }
+            if waitForWorkbench(app) {
+                openObservation = OpenInstanceObservation(landing: .workbench, accountSignedIn: nil)
+                return (.passed, .ok)
+            }
+            guard issueCount == beforeTapIssues else {
+                openObservation = OpenInstanceObservation(landing: .other, accountSignedIn: .unknown)
+                return (.failed, .testIssue)
+            }
+            let landing = classifyFailedOpenLanding(in: app, web: web)
+            openObservation = OpenInstanceObservation(landing: landing, accountSignedIn: .unknown)
+            let signedIn = observeAccountSignedIn(in: app, web: web)
+            openObservation = OpenInstanceObservation(landing: landing, accountSignedIn: signedIn)
+            return (.failed, .wrongLanding)
         }
         step(.openConversation) {
             openNewConversation(in: web)
@@ -186,14 +227,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
     }
 
-    private func step(_ step: Step, _ run: () -> Outcome) {
+    private func step(_ step: Step, suffix: () -> String = { "" }, _ run: () -> Outcome) {
         let start = ProcessInfo.processInfo.systemUptime
         let before = issueCount
         var outcome: Outcome = failed ? (.skipped, .afterFailure) : run()
         if issueCount != before { outcome = (.failed, .testIssue) }
         failed = failed || outcome.0 == .failed
         let ms = min(999_999, Int((ProcessInfo.processInfo.systemUptime - start) * 1_000))
-        print("[rehearsal] step=\(step.rawValue) result=\(outcome.0.rawValue) ms=\(ms) detail=\(outcome.1.rawValue)")
+        print("[rehearsal] step=\(step.rawValue) result=\(outcome.0.rawValue) ms=\(ms) detail=\(outcome.1.rawValue)\(suffix())")
     }
 
     private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
@@ -334,6 +375,133 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private func shows(_ id: String, in app: XCUIApplication) -> Bool {
         app.descendants(matching: .any)[id].firstMatch.exists
+    }
+
+    private func isWebLoginPage(in web: XCUIElement) -> Bool {
+        // avibe.bot web login markers (also used by FirstOpenRoundUITests); never on bundled pages.
+        web.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "Back to avibe.bot")
+        ).firstMatch.exists
+            || web.buttons["Sign up with email + password"].firstMatch.exists
+    }
+
+    private func isBundledWelcomeScreen(in web: XCUIElement) -> Bool {
+        // Bundled `WelcomeHero` / `SignInWelcome` (rendered only when signed out).
+        let welcomeText = NSPredicate(
+            format: "label CONTAINS %@ OR label BEGINSWITH %@",
+            "I’m Vibey", "Your AI partner"
+        )
+        return web.staticTexts.matching(welcomeText).firstMatch.exists
+            && web.buttons["Continue with email"].firstMatch.exists
+    }
+
+    private func classifyFailedOpenLanding(in app: XCUIApplication, web: XCUIElement) -> OpenLanding {
+        guard web.exists else { return .other }
+        // Do not infer `sign_in_page` from `runtime-open-awaiting-user` alone: `AppModel` enters
+        // `.awaitingUser` for any `.authentication` finish (including OIDC consent). Use actual
+        // login markers and `classifyRehearsalScreen`.
+        if isWebLoginPage(in: web) { return .signInPage }
+        if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
+        return classifyRehearsalScreen(in: app) == .signIn ? .signInPage : .other
+    }
+
+    private func hasAuthorizedInstanceList(in web: XCUIElement) -> Bool {
+        guard !isBundledWelcomeScreen(in: web),
+              !text("Bring your work along.", in: web).exists,
+              !text("Couldn’t load instances", in: web).exists else { return false }
+        if instanceRow(in: web) != nil { return true }
+        let currentButton = web.buttons.matching(NSPredicate(
+            format: "label ENDSWITH %@ OR (label BEGINSWITH %@ AND label ENDSWITH %@)",
+            ", current instance. Return to it", "Open ", " again"
+        )).firstMatch
+        return text("You’re in", in: web).exists && currentButton.exists
+    }
+
+    private func hasSignedInAccountSurface(in web: XCUIElement) -> Bool {
+        // Presence checks only: never read account email or tap Sign out / Delete account.
+        text("Signed in as", in: web).exists
+            && web.buttons["Sign out on this device"].firstMatch.exists
+            && web.buttons["Account and data"].firstMatch.exists
+    }
+
+    /// Bounded read-only Account observation after a non-workbench `open_instance` landing:
+    /// inspects an already-visible bundled surface or uses native `runtime-open-awaiting-user`
+    /// Cancel -> `.onboarding(.instances)` -> bundled Brand `Account`. Anything else is `unknown`.
+    private func observeAccountSignedIn(in app: XCUIApplication, web: XCUIElement) -> AccountSignedIn {
+        let beforeIssues = issueCount
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        func remaining(_ cap: TimeInterval) -> TimeInterval {
+            max(0, min(cap, deadline - ProcessInfo.processInfo.systemUptime))
+        }
+        func settled(_ value: AccountSignedIn) -> AccountSignedIn {
+            issueCount == beforeIssues ? value : .unknown
+        }
+
+        if web.exists, !shows("runtime-open-awaiting-user", in: app), !isWebLoginPage(in: web) {
+            if isBundledWelcomeScreen(in: web) { return settled(.false) }
+            if isOnInstancesOrEmptyScreen(in: web) {
+                return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline))
+            }
+        }
+
+        let banner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch
+        let cancel = banner.buttons["Cancel"].firstMatch
+        guard banner.exists, hittable(cancel) else { return .unknown }
+        cancel.tap()
+        var sawWelcome = false
+        var sawInstances = false
+        _ = awaitCondition(remaining(6)) {
+            guard web.exists, !shows("runtime-open-awaiting-user", in: app) else { return false }
+            if isBundledWelcomeScreen(in: web) {
+                sawWelcome = true
+                return true
+            }
+            if isOnInstancesOrEmptyScreen(in: web) {
+                sawInstances = true
+                return true
+            }
+            return text("Couldn’t load instances", in: web).exists
+        }
+        if sawWelcome { return settled(.false) }
+        guard sawInstances else { return .unknown }
+        return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline))
+    }
+
+    private func observeBundledInstancesAndAccount(in web: XCUIElement, deadline: TimeInterval) -> AccountSignedIn {
+        var sawWelcome = false
+        var sawAuthorizedList = false
+        let listBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
+        _ = awaitCondition(listBudget) {
+            if isBundledWelcomeScreen(in: web) {
+                sawWelcome = true
+                return true
+            }
+            if hasAuthorizedInstanceList(in: web) {
+                sawAuthorizedList = true
+                return true
+            }
+            return text("Bring your work along.", in: web).exists
+                || text("Couldn’t load instances", in: web).exists
+        }
+        if sawWelcome { return .false }
+        guard sawAuthorizedList else { return .unknown }
+        let tapBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
+        guard tapBudget > 0, tap(web.buttons["Account"].firstMatch, within: tapBudget) else { return .unknown }
+        var sawSignedInAccount = false
+        let accountBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
+        _ = awaitCondition(accountBudget) {
+            if isBundledWelcomeScreen(in: web) {
+                sawWelcome = true
+                return true
+            }
+            if hasSignedInAccountSurface(in: web) {
+                sawSignedInAccount = true
+                return true
+            }
+            return false
+        }
+        if sawWelcome { return .false }
+        return sawSignedInAccount ? .true : .unknown
     }
 
     private func openNewConversation(in web: XCUIElement) -> Outcome {

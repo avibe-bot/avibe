@@ -37,6 +37,7 @@ LINE = re.compile(
     r"detail=(?:ok|unavailable|after_failure|config|not_hittable|not_signed_in|not_found|wrong_landing|"
     r"consent_state_unproven|consent_granted|no_bubble|no_reply|test_issue|test_error|missing_evidence|password_scan_blocked|"
     r"password_field_not_focused|new_conversation_unavailable)"
+    r"(?: landing=(?:workbench|sign_in_page|welcome_or_list|other)(?: account_signed_in=(?:true|false|unknown))?)?"
 )
 SUMMARY = re.compile(r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|" + "|".join(STEPS) + ")")
 VOICE_PASS = b"[rehearsal] step=voice_transcribe result=passed http=200 chars=16 words_match=true ms=42 detail=ok\n"
@@ -44,7 +45,12 @@ VOICE_LINE = re.compile(
     r"\[rehearsal\] step=voice_transcribe result=(?:passed|failed|skipped) http=(?:0|[1-5][0-9]{2}) "
     r"chars=[0-9]{1,3} words_match=(?:true|false) ms=[0-9]{1,6} detail=[a-z_]+"
 )
-CANDIDATES = [f"[rehearsal] step={step} result=passed ms=42 detail=ok\n".encode() for step in STEPS]
+CANDIDATES = [
+    f"[rehearsal] step={step} result=passed ms=42 detail=ok"
+    f"{' landing=workbench' if step == 'open_instance' else ''}\n".encode()
+    for step in STEPS
+]
+OPEN_INSTANCE = STEPS.index("open_instance")
 COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY", "GITHUB_PATH", "GITHUB_STATE")
 POISONS = (
     b"canary@example.invalid", b"https://secret.invalid/path", b"private-message-title", b"ses_ABC123",
@@ -79,6 +85,63 @@ def test_pass_and_optional_voice_skip(tmp_path, detail):
     assert rc == 0
     assert lines[-1] == "[rehearsal] overall=passed failed_step=none"
     assert lines[index] == f"[rehearsal] step=voice_consent result=skipped ms=42 detail={detail}"
+
+
+@pytest.mark.parametrize("landing", ("sign_in_page", "welcome_or_list", "other"))
+@pytest.mark.parametrize("account", ("true", "false", "unknown"))
+def test_scan_and_publish_closed_instance_landing(tmp_path, landing, account):
+    row = (f"[rehearsal] step=open_instance result=failed ms=42 detail=wrong_landing"
+           f" landing={landing} account_signed_in={account}\n").encode()
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    scan = subprocess.run([sys.executable, "-I", str(SCRIPT), "scan-password", str(tmp_path), "failed"],
+                          env={"TEST_RUNNER_REHEARSAL_PASSWORD": MARKER}, capture_output=True, check=False)
+    assert (scan.returncode, scan.stdout, scan.stderr) == (0, b"false\n", b"")
+    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), "success", "success", "false"],
+                            capture_output=True, check=False)
+    assert (report.returncode, report.stderr) == (1, b"")
+    assert report.stdout == (tmp_path / "public-report.log").read_bytes()
+    assert report.stdout.splitlines(keepends=True)[OPEN_INSTANCE + 1] == row
+    assert report.stdout.endswith(b"overall=failed failed_step=open_instance\n")
+
+
+@pytest.mark.parametrize("field", (b"landing", b"account_signed_in"))
+@pytest.mark.parametrize("poison", POISONS + (b"sign_in_page\n::warning::private",))
+def test_instance_observation_rejects_poison(tmp_path, field, poison):
+    row = b"[rehearsal] step=open_instance result=failed ms=42 detail=wrong_landing landing=sign_in_page account_signed_in=unknown\n"
+    bad = re.sub(rb"(?<= " + field + rb"=)[a-z_]+", lambda _: poison, row)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + bad)
+    assert rc == 1
+    assert lines[OPEN_INSTANCE] == "[rehearsal] step=open_instance result=failed ms=0 detail=missing_evidence"
+
+
+@pytest.mark.parametrize(("outcome", "suffix"), [
+    (b"passed ms=42 detail=ok", b""),
+    (b"passed ms=42 detail=ok", b" landing=workbench account_signed_in=true"),
+    (b"passed ms=42 detail=ok", b" landing=sign_in_page account_signed_in=false"),
+    (b"failed ms=42 detail=wrong_landing", b""),
+    (b"failed ms=42 detail=wrong_landing", b" account_signed_in=unknown"),
+    (b"failed ms=42 detail=wrong_landing", b" landing=sign_in_page"),
+    (b"failed ms=42 detail=wrong_landing", b" landing=workbench"),
+    (b"failed ms=42 detail=not_hittable", b" landing=other account_signed_in=unknown"),
+])
+def test_instance_observation_rejects_inconsistent_outcomes(tmp_path, outcome, suffix):
+    row = b"[rehearsal] step=open_instance result=" + outcome + suffix + b"\n"
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
+    assert rc == 1 and lines[OPEN_INSTANCE].endswith("ms=0 detail=missing_evidence")
+
+
+def test_instance_observation_rejects_fields_on_other_steps(tmp_path):
+    first = CANDIDATES[0].rstrip(b"\n") + b" landing=workbench\n"
+    rc, lines = _run_report(tmp_path, first + b"".join(CANDIDATES[1:]))
+    assert rc == 1 and lines[0].endswith("ms=0 detail=missing_evidence")
+
+
+@pytest.mark.parametrize("observation", ("", " landing=workbench", " landing=sign_in_page account_signed_in=unknown"))
+def test_open_instance_preserves_test_issue_and_observation(tmp_path, observation):
+    row = f"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue{observation}"
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + row.encode() + b"\n", "failed")
+    assert rc == 1 and lines[OPEN_INSTANCE] == row
 
 
 @pytest.mark.parametrize("field", ("step", "result", "ms", "detail", "overall", "failed_step", "suffix"))
