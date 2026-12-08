@@ -18,11 +18,11 @@ const previousCheck = Number(values['previous-check'] ?? 0);
 const view = action === 'account' ? 'account' : 'updates';
 const deadline = Date.now() + 1000 * seconds;
 const pause = () => new Promise((resolve) => setTimeout(resolve, 250));
-const isExpected = (raw) => {
+const isExpected = (raw, expectedView) => {
   try {
     const url = new URL(raw);
     return url.origin === 'http://tauri.localhost' && url.pathname === '/account/index.html' &&
-      url.searchParams.get('view') === view && !url.username && !url.password && !url.hash;
+      url.searchParams.get('view') === expectedView && !url.username && !url.password && !url.hash;
   } catch { return false; }
 };
 
@@ -38,7 +38,7 @@ function evaluate(expression) {
   });
 }
 const panelExpression = `(() => {
-  if (!(${isExpected.toString()})(location.href) || document.visibilityState !== 'visible') return null;
+  if (!(${isExpected.toString()})(location.href, ${JSON.stringify(view)}) || document.visibilityState !== 'visible') return null;
   const visible = e => !!e?.getClientRects().length;
   const enabled = e => visible(e) && !e.disabled;
   const main = document.querySelector('main[aria-busy="false"]');
@@ -75,7 +75,7 @@ async function observe() {
       const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000), redirect: 'error' });
       if (response.ok) targets = await response.json();
     } catch { /* A new native WebView may not be listed yet. */ }
-    const matches = Array.isArray(targets) ? targets.filter(t => t.type === 'page' && isExpected(t.url)) : [];
+    const matches = Array.isArray(targets) ? targets.filter(t => t.type === 'page' && isExpected(t.url, view)) : [];
     if (matches.length > 1) throw new Error('cdp_trusted_target_ambiguous');
     if (matches.length === 1) { [target] = matches; break; }
     await pause();
