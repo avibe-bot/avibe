@@ -14,7 +14,11 @@ function tree(name, suites) {
   const root = path.join(directory, name);
   for (const [suite, files] of Object.entries(suites)) {
     fs.mkdirSync(path.join(root, suite), { recursive: true });
-    for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(root, suite, file), source);
+    for (const [file, source] of Object.entries(files)) {
+      const target = path.join(root, suite, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, source);
+    }
   }
   fs.mkdirSync(root, { recursive: true });
   return root;
@@ -64,5 +68,127 @@ describe('the e2e type check', () => {
     const result = check(tree('empty', {}));
     expect(result.output).toContain('No e2e suite found');
     expect(result.status).not.toBe(0);
+  });
+
+  it('batches compatible suites into one shared tsc run and cleans up temp configs', () => {
+    const root = tree('shared-batch', {
+      alpha: clean,
+      beta: { 'b.spec.ts': 'export const total: number = 2;\n', 'tsconfig.json': tsconfig('b.spec.ts') },
+    });
+    const result = check(root);
+    expect(result.status).toBe(0);
+    expect(result.output).toContain('2 e2e suites type-check (1 tsc runs)');
+    expect(fs.readdirSync(root).filter((name) => name.startsWith('.typecheck-e2e-'))).toEqual([]);
+  });
+
+  it('catches a shared-dependency prop regression in a grouped suite and isolates only the broken suite', () => {
+    const root = tree('shared-dep-break', {
+      support: { 'widget.ts': 'export function renderWidget(props: { label: string; requiredFlag: boolean }): string { return `${props.label}:${props.requiredFlag}`; }\n' },
+      good: {
+        'a.spec.ts': "import { renderWidget } from '../support/widget';\nexport const out = renderWidget({ label: 'ok', requiredFlag: true });\n",
+        'tsconfig.json': tsconfig('a.spec.ts'),
+      },
+      bad: {
+        'b.spec.ts': "import { renderWidget } from '../support/widget';\nexport const out = renderWidget({ label: 'missing' });\n",
+        'tsconfig.json': tsconfig('b.spec.ts'),
+      },
+    });
+    const result = check(root);
+    expect(result.status).not.toBe(0);
+    expect(result.output).toMatch(/ok {4}.*good/);
+    expect(result.output).toMatch(/FAIL {2}.*bad/);
+    expect(result.output).toContain("Property 'requiredFlag' is missing");
+    expect(fs.readdirSync(root).filter((name) => name.startsWith('.typecheck-e2e-'))).toEqual([]);
+  });
+
+  it('keeps suites with different .d.ts declarations isolated so ambient modules cannot leak', () => {
+    const root = tree('dts-isolation', {
+      'with-dts': {
+        'only-a.d.ts': "declare module 'virtual:only-a' { export const value: number; }\n",
+        'a.spec.ts': "import { value } from 'virtual:only-a';\nexport const doubled: number = value * 2;\n",
+        'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [] }, files: ['a.spec.ts', 'only-a.d.ts'] }),
+      },
+      'without-dts': {
+        'b.spec.ts': "import { value } from 'virtual:only-a';\nexport const doubled: number = value * 2;\n",
+        'tsconfig.json': tsconfig('b.spec.ts'),
+      },
+    });
+    const result = check(root);
+    expect(result.status).not.toBe(0);
+    expect(result.output).toMatch(/ok {4}.*with-dts/);
+    expect(result.output).toMatch(/FAIL {2}.*without-dts/);
+    expect(result.output).toContain("Cannot find module 'virtual:only-a'");
+  });
+
+  it('isolates a Window global referenced by another suite, while sharing strictly private Window augmentations', () => {
+    const domTsconfig = (spec) => JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, types: [], lib: ['ES2022', 'DOM'], moduleDetection: 'force' },
+      files: [spec],
+    });
+    const leaked = check(tree('window-leak', {
+      declarer: {
+        'a.spec.ts': 'export {};\ndeclare global { interface Window { leakedFlag: boolean; } }\nexport const ok = window.leakedFlag;\n',
+        'tsconfig.json': domTsconfig('a.spec.ts'),
+      },
+      consumer: {
+        'b.spec.ts': 'export const broken = window.leakedFlag;\n',
+        'tsconfig.json': domTsconfig('b.spec.ts'),
+      },
+    }));
+    expect(leaked.status).not.toBe(0);
+    expect(leaked.output).toMatch(/ok {4}.*declarer/);
+    expect(leaked.output).toMatch(/FAIL {2}.*consumer/);
+    expect(leaked.output).toContain("Property 'leakedFlag' does not exist");
+
+    const isolated = check(tree('window-private', {
+      declarer: {
+        'a.spec.ts': 'export {};\ndeclare global { interface Window { privateToDeclarerOnly: boolean; } }\nexport const ok = window.privateToDeclarerOnly;\n',
+        'tsconfig.json': domTsconfig('a.spec.ts'),
+      },
+      unrelated: {
+        'b.spec.ts': 'export const ok: number = 42;\n',
+        'tsconfig.json': domTsconfig('b.spec.ts'),
+      },
+    }));
+    expect(isolated.status).toBe(0);
+    expect(isolated.output).toContain('2 e2e suites type-check (1 tsc runs)');
+  });
+
+  it('does not merge suites whose relative paths alias resolves against different directories', () => {
+    const pathConfig = (spec) => JSON.stringify({
+      compilerOptions: {
+        strict: true, noEmit: true, types: [], moduleResolution: 'bundler',
+        paths: { '@local/*': ['./local/*'] },
+      },
+      files: [spec],
+    });
+    const root = tree('paths-origin', {
+      'has-local': {
+        'local/mod.ts': 'export const answer = 42;\n',
+        'a.spec.ts': "import { answer } from '@local/mod';\nexport const n: number = answer;\n",
+        'tsconfig.json': pathConfig('a.spec.ts'),
+      },
+      'missing-local': {
+        'b.spec.ts': "import { answer } from '@local/mod';\nexport const n: number = answer;\n",
+        'tsconfig.json': pathConfig('b.spec.ts'),
+      },
+    });
+    const result = check(root);
+    expect(result.status).not.toBe(0);
+    expect(result.output).toMatch(/ok {4}.*has-local/);
+    expect(result.output).toMatch(/FAIL {2}.*missing-local/);
+  });
+
+  it('fails when a suite tsconfig matches zero input files', () => {
+    const root = tree('zero-inputs', {
+      good: clean,
+      empty: {
+        'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [] }, include: ['*.spec.ts'] }),
+      },
+    });
+    const result = check(root);
+    expect(result.status).not.toBe(0);
+    expect(result.output).toMatch(/ok {4}.*good/);
+    expect(result.output).toMatch(/FAIL {2}.*empty/);
   });
 });

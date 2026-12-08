@@ -26,11 +26,11 @@ export function writeSource(root, file, code) {
   fs.writeFileSync(path.join(root, file), code);
 }
 
-export function lintMessages(code, file = 'src/__probe__/probe.ts') {
+export async function lintMessages(code, file = 'src/__probe__/probe.ts') {
   const root = createLintTree();
   try {
     writeSource(root, file, code);
-    const { results, measurement } = measureLint(root);
+    const { results, measurement } = await measureLint(root);
     if (measurement.fatals.length || measurement.inlineViolations.length || measurement.policyGroups.length
       || measurement.coverage.missing.length || measurement.coverage.unwalked.length) {
       throw new Error(JSON.stringify(measurement));

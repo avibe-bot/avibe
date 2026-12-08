@@ -11,7 +11,7 @@ const TSX_PROBE = 'src/__probe__/Probe.tsx';
 const TS_PROBE = 'src/__probe__/probe.ts';
 
 async function messagesFor(code, filePath = TS_PROBE) {
-  return lintMessages(code, filePath).messages;
+  return (await lintMessages(code, filePath)).messages;
 }
 
 // Presence is not the property these probes defend. `npm run lint` tallies
@@ -54,18 +54,18 @@ describe('a source file nobody has written yet is already covered', () => {
     },
   );
 
-  it('keeps build output out and parses JS scripts without applying TS rules', () => {
+  it('keeps build output out and parses JS scripts without applying TS rules', async () => {
     const root = createLintTree();
     try {
       writeSource(root, 'src/clean.ts', 'export const x = 1;');
       writeSource(root, 'dist/assets/bundle.ts', 'not valid TypeScript!');
       writeSource(root, 'tool.mjs', 'debugger;');
-      let measured = measureLint(root);
+      let measured = await measureLint(root);
       expect(measured.measurement.fatals).toEqual([]);
       expect(measured.measurement.intended).toEqual(['src/clean.ts']);
       expect(measured.results.flatMap((result) => result.messages)).toEqual([]);
       writeSource(root, 'tool.mjs', 'export const = ;');
-      measured = measureLint(root);
+      measured = await measureLint(root);
       expect(measured.measurement.fatals).toEqual([expect.objectContaining({ filePath: 'tool.mjs' })]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
