@@ -15,6 +15,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private enum Detail: String {
         case ok, unavailable, config, notFound = "not_found", notHittable = "not_hittable"
+        case consentStateUnproven = "consent_state_unproven"
         case notSignedIn = "not_signed_in", wrongLanding = "wrong_landing", noBubble = "no_bubble"
         case noReply = "no_reply", afterFailure = "after_failure", testIssue = "test_issue"
     }
@@ -22,6 +23,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private enum Result: String { case passed, failed, skipped }
     private typealias Outcome = (Result, Detail)
 
+    private static let demoEmail = "demo@avibe.bot"
     private static let host = "demo-app.avibe.bot"
     private static let done = "Done"
     private static let launchLanguage = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -72,12 +74,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return signIn(app, web: web, password: password)
         }
         step(.listInstance) {
-            awaitCondition(30) { text("Where shall we begin?", in: web).exists && instanceRow(in: web).exists }
+            awaitCondition(30) { text("Where shall we begin?", in: web).exists && instanceRow(in: web) != nil }
                 ? (.passed, .ok) : (.failed, .notFound)
         }
         step(.openInstance) {
-            let row = instanceRow(in: web, onlineOnly: true)
-            guard tap(row, within: 30, scroll: web) else { return (.failed, .notHittable) }
+            guard awaitCondition(30, {
+                guard let row = instanceRow(in: web, onlineOnly: true), hittable(row) else { return false }
+                row.tap()
+                return true
+            }) else { return (.failed, .notHittable) }
             return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
         }
         step(.inboxAll) {
@@ -109,7 +114,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             guard tap(web.buttons["Send"].firstMatch, within: 10) else { return (.failed, .notHittable) }
             return awaitCondition(15) {
                 guard let emptied = composer(in: web), isEmpty(emptied) else { return false }
-                return markerCount(marker, in: web) == 1
+                // The Agent may have already replied before the next accessibility poll.
+                return markerCount(marker, in: web) >= 1
             } ? (.passed, .ok) : (.failed, .noBubble)
         }
         step(.agentReply) {
@@ -117,15 +123,20 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 ? (.passed, .ok) : (.failed, .noReply)
         }
         step(.voiceConsent) {
+            // A fresh simulator does not reset the shared demo account's answer. With an existing
+            // grant a hold can start a recording, so the lead must explicitly opt in after checking.
+            guard ProcessInfo.processInfo.environment["REHEARSAL_VOICE_CONSENT_PROBE"] == "true" else {
+                return (.skipped, .consentStateUnproven)
+            }
             guard let box = composer(in: web), isEmpty(box), hittable(box) else { return (.skipped, .unavailable) }
             box.press(forDuration: 1.2)
             let consent = text("Turn on voice input?", in: web)
             guard consent.waitForExistence(timeout: 10) else { return (.skipped, .unavailable) }
-            // Close without answering, so no account setting is changed.
-            guard tap(web.buttons["Dismiss"].firstMatch, within: 5), awaitCondition(5, { !consent.exists }) else {
-                return (.failed, .notHittable)
-            }
-            return (.passed, .ok)
+            // Leave without tapping any dialog control. Reopening the same App restores the
+            // instance with the existing session; this is not a sign-out or a consent answer.
+            app.terminate()
+            app.activate()
+            return waitForWorkbench(app, allowInstanceConsent: false) ? (.passed, .ok) : (.failed, .wrongLanding)
         }
         step(.accountAndData) {
             let avatar = web.buttons.matching(NSPredicate(
@@ -180,7 +191,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         else { return (.failed, .notHittable) }
         let email = web.textFields["Email"].firstMatch
         guard tap(email, within: 15) else { return (.failed, .notHittable) }
-        email.typeText("demo@avibe.bot")
+        email.typeText(Self.demoEmail)
         guard typeSecureText(password, in: web), tap(web.buttons["Sign in"].firstMatch, within: 15, scroll: web) else {
             return (.failed, .notHittable)
         }
@@ -205,14 +216,24 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return true
     }
 
-    private func instanceRow(in web: XCUIElement, onlineOnly: Bool = false) -> XCUIElement {
-        let exactHost = NSPredicate(format: "label MATCHES[c] %@", #"(?s)(?:.*\s)?"#
-            + NSRegularExpression.escapedPattern(for: Self.host) + #"(?:\s.*)?"#)
-        let predicates = onlineOnly ? [exactHost, NSPredicate(format: "NOT label CONTAINS[c] %@", "Offline")] : [exactHost]
-        return web.buttons.matching(NSCompoundPredicate(andPredicateWithSubpredicates: predicates)).firstMatch
+    private func instanceRow(in web: XCUIElement, onlineOnly: Bool = false) -> XCUIElement? {
+        // Require the actual standalone host in the row, not a substring of the joined row
+        // label (which includes the display name and owner). The deployed row renders its
+        // host after its name and before the Online/Offline badge. Match that order and fail
+        // closed on multiple candidates, including a name that happens to equal the host.
+        let matches = web.buttons.containing(.staticText, identifier: Self.host).allElementsBoundByIndex.filter { row in
+            let children = row.staticTexts
+            let host = NSPredicate(format: "label == %@", Self.host)
+            guard children.matching(host).count == 1, children.count >= 3,
+                  children.element(boundBy: 1).exists,
+                  host.evaluate(with: children.element(boundBy: 1)) else { return false }
+            let state = NSPredicate(format: "label IN %@", onlineOnly ? ["Online"] : ["Online", "Offline"])
+            return state.evaluate(with: children.element(boundBy: 2))
+        }
+        return matches.count == 1 ? matches[0] : nil
     }
 
-    private func waitForWorkbench(_ app: XCUIApplication) -> Bool {
+    private func waitForWorkbench(_ app: XCUIApplication, allowInstanceConsent: Bool = true) -> Bool {
         let web = app.webViews.firstMatch
         var stableSince: TimeInterval?
         var signInSince: TimeInterval?
@@ -225,7 +246,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             if screen == .error || shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
                 terminal = true
             } else if screen == .consent {
-                if !consentTapped && consentNames(host: Self.host, in: web) {
+                if allowInstanceConsent && !consentTapped && consentNames(host: Self.host, in: web) {
                     let proceed = web.buttons["Continue"].firstMatch
                     if hittable(proceed) { proceed.tap(); consentTapped = true }
                 }
@@ -262,8 +283,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     private func composer(in web: XCUIElement) -> XCUIElement? {
-        let hint = NSPredicate(format: "label BEGINSWITH %@ OR placeholderValue BEGINSWITH %@ OR label CONTAINS %@ OR placeholderValue CONTAINS %@",
-                               "Message ", "Message ", " is on it", " is on it")
+        let hint = NSCompoundPredicate(orPredicateWithSubpredicates: [
+            NSPredicate(format: "label BEGINSWITH %@ OR placeholderValue BEGINSWITH %@ OR label CONTAINS %@ OR placeholderValue CONTAINS %@",
+                        "Message ", "Message ", " is on it", " is on it"),
+            NSPredicate(format: "label IN %@ OR placeholderValue IN %@",
+                        ["Type a message…", "Type to queue while the agent works…", "Message, or hold to talk"],
+                        ["Type a message…", "Type to queue while the agent works…", "Message, or hold to talk"]),
+        ])
         return [web.textViews.matching(hint).firstMatch, web.textFields.matching(hint).firstMatch]
             .first { $0.exists }
     }

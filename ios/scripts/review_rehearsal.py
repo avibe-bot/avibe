@@ -24,7 +24,7 @@ FAILURES = {
     "open_conversation": "not_hittable not_found",
     "send_message": "not_hittable no_bubble",
     "agent_reply": "no_reply",
-    "voice_consent": "not_hittable",
+    "voice_consent": "wrong_landing",
     "account_and_data": "not_hittable not_found",
     "privacy_policy": "not_hittable not_found",
     "delete_account_entry": "not_found",
@@ -35,10 +35,12 @@ LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
     + rb") result=(passed|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
     rb"detail=(ok|config|not_hittable|not_signed_in|not_found|wrong_landing|no_bubble|no_reply|"
-    rb"unavailable|after_failure|test_issue)"
+    rb"unavailable|consent_state_unproven|after_failure|test_issue)"
 )
 LINE_LIMIT = 256
 MAX_LOG = 32 * 1024 * 1024
+PREFLIGHT_TEST = "ReviewRehearsalUITests/testPasswordPreflight()"
+SECURE_TYPING = re.compile(r"Type .+ into (?:\"[^\"\r\n]+\" )?SecureTextField")
 
 
 def allowed_origin(value: str) -> bool:
@@ -82,7 +84,7 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str]]:
         elif result == "failed":
             valid = detail == "test_issue" or detail in FAILURES[step].split()
         else:
-            valid = step == "voice_consent" and detail == "unavailable"
+            valid = step == "voice_consent" and detail in ("unavailable", "consent_state_unproven")
         if not valid:
             break
         failed |= result == "failed"
@@ -140,6 +142,29 @@ def contains_marker(path: Path, marker: bytes) -> bool:
     return False
 
 
+def json_strings(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from json_strings(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from json_strings(item)
+
+
+def activity_titles(nodes: list) -> Iterator[str]:
+    for node in nodes:
+        if not isinstance(node, dict) or not isinstance(node.get("title"), str):
+            raise ValueError
+        yield node["title"]
+        children = node.get("childActivities", [])
+        if not isinstance(children, list):
+            raise ValueError
+        yield from activity_titles(children)
+
+
 def preflight(directory: Path, marker: bytes, status: str) -> str:
     """The synthetic run must actually type, export activity, and scan its entire bundle."""
     if not re.fullmatch(rb"[0-9a-f]{32}", marker):
@@ -159,22 +184,35 @@ def preflight(directory: Path, marker: bytes, status: str) -> str:
                 if path.is_symlink() or not path.is_file():
                     return "incomplete"
                 payload.append(path)
-        if not any(path.parent == bundle / "Data" for path in payload) or bundle / "Info.plist" not in payload:
+        info = bundle / "Info.plist"
+        if not any(path.parent == bundle / "Data" and path.stat().st_size for path in payload) or info not in payload:
             return "incomplete"
         if any(contains_marker(path, marker) for path in (raw, activities, *payload)):
             return "marker_found"
+        if activities.stat().st_size > MAX_LOG:
+            return "incomplete"
         with activities.open("rb") as stream:
             activity_report = json.load(stream)
-        # A successful export alone is not proof that the selected method's activity was present.
-        if not isinstance(activity_report, dict) or not any(
-            isinstance(value, (dict, list)) and value for value in activity_report.values()
-        ):
+        marker_text = marker.decode("ascii")
+        if any(marker_text in value for value in json_strings(activity_report)):
+            return "marker_found"
+        with info.open("rb") as stream:
+            metadata = plistlib.load(stream)
+        if not isinstance(metadata, dict) or not metadata:
+            return "incomplete"
+        if not isinstance(activity_report, dict) or activity_report.get("testIdentifier") != PREFLIGHT_TEST:
+            return "incomplete"
+        runs = activity_report.get("testRuns")
+        if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict):
+            return "incomplete"
+        nodes = runs[0].get("activities")
+        if not isinstance(nodes, list) or sum(bool(SECURE_TYPING.fullmatch(title)) for title in activity_titles(nodes)) != 1:
             return "incomplete"
         with raw.open("rb") as stream:
             received = list(private_lines(stream)) == [RECEIPT]
         if status == "passed" and received:
             return "clean"
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, plistlib.InvalidFileException):
         pass
     return "incomplete"
 

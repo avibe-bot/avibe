@@ -13,6 +13,11 @@ on:
         required: true
         default: "https://demo-app.avibe.bot"
         type: string
+      voice_consent_probe:
+        description: "Opt in only after a fresh read-only check that the shared account has not granted consent"
+        default: false
+        required: false
+        type: boolean
 
 permissions:
   contents: read
@@ -33,24 +38,38 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Verify dispatch before checkout
-        env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
+        id: dispatch
         run: |
           set -euo pipefail
           [ "$GITHUB_REF" = "refs/heads/master" ]
           [ "${RUNNER_DEBUG:-0}" != 1 ]
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          # Raw inputs are not step env: the runner logs those before the shell runs.
+          /usr/bin/python3 -I - <<'PY'
+          import json
+          import os
+          import re
+
+          try:
+              with open(os.environ['GITHUB_EVENT_PATH'], 'rb') as stream:
+                  sha = json.load(stream)['inputs']['source_sha']
+              if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise ValueError
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='ascii') as stream:
+                  stream.write(f'source_sha={sha}\n')
+          except (KeyError, OSError, TypeError, ValueError):
+              raise SystemExit('Invalid dispatch SHA') from None
+          PY
           echo "PRIVATE_DIR=$RUNNER_TEMP/review-rehearsal" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ steps.dispatch.outputs.source_sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Verify checkout, approved origin, and pinned toolchain
         env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ steps.dispatch.outputs.source_sha }}
         run: |
           set -euo pipefail
           umask 077
@@ -260,6 +279,7 @@ jobs:
         timeout-minutes: 12
         env:
           TEST_RUNNER_REHEARSAL_PASSWORD: ${{ secrets.APP_REVIEW_DEMO_PASSWORD }}
+          TEST_RUNNER_REHEARSAL_VOICE_CONSENT_PROBE: ${{ inputs.voice_consent_probe }}
         run: |
           set +x
           set -euo pipefail
