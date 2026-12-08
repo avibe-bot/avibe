@@ -587,7 +587,6 @@ def test_private_post_scan_never_releases_raw_log(tmp_path, monkeypatch, capsys,
 
 def test_workflow_secret_environment_and_no_media_or_upload():
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert 'git show "$GITHUB_SHA:ios/scripts/xctest_stall_retry.py" > "$PRIVATE_DIR/xctest_stall_retry.py"' in text
     assert not re.search(r"upload-artifact|screenshot|attach|recordVideo", text, re.I)
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
     assert list(workflow["on"]) == ["workflow_dispatch"]
@@ -620,10 +619,92 @@ def test_workflow_secret_environment_and_no_media_or_upload():
         assert "steps.password-preflight.outcome == 'success'" in steps[i]["if"]
         assert "runner.debug != '1'" in steps[i]["if"]
     assert "steps.voice-transcribe.outcome == 'success'" in steps[sign_in]["if"]
-    assert '"$GITHUB_SHA:ios/scripts/review_voice_probe.py"' in steps[2]["run"]
-    assert 'git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift' in steps[2]["run"]
     assert '"$PRIVATE_DIR/voice.log" 2>/dev/null' in steps[transcribe]["run"]
     assert steps[-1]["if"] == "${{ always() }}"
+
+
+@pytest.mark.parametrize("wrong_revision", [False, True], ids=["workflow-revision", "source-helper-rejected"])
+def test_verify_checkout_stages_workflow_revision_tools(tmp_path, wrong_revision):
+    # Execute the actual step, with different bytes at the two Git revisions.
+    # Selecting the checked-out copy must not satisfy the staging contract.
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    step, = (step for step in workflow["jobs"]["rehearsal"]["steps"]
+             if step.get("env", {}).get("SOURCE_SHA") == "${{ steps.dispatch.outputs.source_sha }}")
+    checkout, trusted, private, tools, xcode = (tmp_path / name for name in ("source", "trusted", "private", "bin", "Xcode"))
+    for directory in (checkout, trusted, tools, xcode):
+        directory.mkdir()
+    staged_names = {
+        "review_rehearsal.py": "report.py",
+        "xctest_stall_retry.py": "xctest_stall_retry.py",
+        "review_voice_probe.py": "voice.py",
+    }
+    for tree, marker in ((checkout, "selected source revision"), (trusted, "trusted workflow revision")):
+        scripts = tree / "ios/scripts"
+        scripts.mkdir(parents=True)
+        for name in staged_names:
+            script = f"# {marker}: {name}\n"
+            if name == "review_rehearsal.py":
+                script += "import sys\nassert sys.argv[1:] == ['allow-dispatch-origin']\n"
+            (scripts / name).write_text(script, encoding="utf-8")
+    driver = checkout / "ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift"
+    driver.parent.mkdir()
+    driver.touch()
+    for name, script in {
+        "git": """#!/bin/bash
+set -eu
+case "$1" in
+  rev-parse) [[ "$2" == HEAD ]]; printf '%s\\n' "$SOURCE_SHA" ;;
+  merge-base)
+    [[ "$2:$3:$4" == "--is-ancestor:$SOURCE_SHA:origin/master" ]]
+    printf 'approved checkout\\n' >> "$GIT_CHECKS" ;;
+  show)
+    ref=${2%%:*}
+    path=${2#*:}
+    case "$ref" in
+      "$GITHUB_SHA") tree=$TRUSTED_TREE ;;
+      HEAD|"$SOURCE_SHA") tree=$PWD ;;
+      *) exit 2 ;;
+    esac
+    if [[ "$SERVE_SOURCE_HELPER" == 1 && "$path" == ios/scripts/xctest_stall_retry.py ]]; then tree=$PWD; fi
+    /bin/cat "$tree/$path" ;;
+  diff)
+    [[ "$2:$3:$4:$5" == "--quiet:$GITHUB_SHA:HEAD:--" ]]
+    [[ "$6" == ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ]]
+    [[ "$7" == ios/AvibeSheetFixture/SheetFixtureApp.swift ]]
+    printf 'matching driver and fixture\\n' >> "$GIT_CHECKS" ;;
+  *) exit 2 ;;
+esac
+""",
+        "xcodebuild": "#!/bin/bash\nprintf 'Xcode 27.2\\n'\n",
+        "xcrun": "#!/bin/bash\nprintf '27.2\\n'\n",
+    }.items():
+        tool = tools / name
+        tool.write_text(script, encoding="utf-8")
+        tool.chmod(0o700)
+    # macOS's /usr/bin/python3 is an Xcode shim; do not invoke real Xcode.
+    script = step["run"].replace("/usr/bin/python3", shlex.quote(sys.executable))
+    git_checks = tmp_path / "git-checks"
+    run = subprocess.run(
+        ["/bin/bash", "-c", script], cwd=checkout, capture_output=True, timeout=8,
+        env={"PATH": f"{tools}:/usr/bin:/bin", "DEVELOPER_DIR": str(xcode), "PRIVATE_DIR": str(private),
+             "TRUSTED_TREE": str(trusted), "SOURCE_SHA": "1" * 40, "GITHUB_SHA": "2" * 40,
+             "SERVE_SOURCE_HELPER": str(int(wrong_revision)), "GIT_CHECKS": str(git_checks)},
+    )
+    assert (run.returncode, run.stdout, run.stderr) == (0, b"", b"")
+    assert git_checks.read_text().splitlines() == ["approved checkout", "matching driver and fixture"]
+    staged = {name: (private / dest).read_bytes() for name, dest in staged_names.items()}
+    expected = {name: (trusted / "ios/scripts" / name).read_bytes() for name in staged_names}
+    def assert_trusted_bytes():
+        assert staged == expected, "staged tools must match the workflow revision"
+
+    if wrong_revision:
+        helper = "xctest_stall_retry.py"
+        assert staged[helper] == (checkout / "ios/scripts" / helper).read_bytes()
+        with pytest.raises(AssertionError, match="staged tools must match the workflow revision"):
+            assert_trusted_bytes()
+        assert {name for name in staged if staged[name] != expected[name]} == {helper}
+    else:
+        assert_trusted_bytes()
 
 
 @pytest.fixture
@@ -814,7 +895,6 @@ def test_workflow_shell_blocks_parse_and_executable_inputs_are_guarded():
     assert steps[1]["with"]["ref"] == "${{ steps.dispatch.outputs.source_sha }}"
     assert "inputs.source_sha" not in WORKFLOW.read_text(encoding="utf-8")
     assert steps[1]["with"]["persist-credentials"] == "false"
-    assert "merge-base --is-ancestor" in steps[2]["run"]
     for step in steps:
         if "run" in step:
             subprocess.run(["/bin/bash", "-n"], input=step["run"], text=True, check=True)
