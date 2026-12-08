@@ -31,8 +31,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private enum OpenLanding: String {
         case workbench
         case signInPage = "sign_in_page"
+        case consentPage = "consent_page"
         case welcomeOrList = "welcome_or_list"
         case other
+        case unread
     }
 
     private enum AccountSignedIn: String {
@@ -48,17 +50,67 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         case landingProbe = "landing_probe"
     }
 
+    private enum OpenIssueType: String {
+        case none
+        case assertion
+        case thrown
+        case system
+        case timeout
+        case other
+    }
+
+    private enum ConsentOutcome: String {
+        case passed
+        case notPassed = "not_passed"
+        case notShown = "not_shown"
+    }
+
+    private enum ObservationStatus: String {
+        case valid
+        case axIssue = "ax_issue"
+    }
+
+    private struct OAuthConsentTrace {
+        var shown = false
+        var tapped = false
+
+        func outcome(reachedStableWorkbench: Bool) -> ConsentOutcome {
+            guard shown else { return .notShown }
+            return (tapped && reachedStableWorkbench) ? .passed : .notPassed
+        }
+    }
+
+    private struct PostIssueReadState {
+        var cancelTapped = false
+        var accountTapped = false
+        var sawAuthorizedList = false
+        var navigatedByObservation: Bool { cancelTapped || accountTapped }
+    }
+
     private struct OpenInstanceObservation {
         let issuePhase: OpenIssuePhase
+        let issueType: OpenIssueType
+        let consentTapped: Bool
+        let consentOutcome: ConsentOutcome
+        let landingReads: Int?
         let landing: OpenLanding?
         let accountSignedIn: AccountSignedIn?
+        let observation: ObservationStatus?
 
         var suffix: String {
-            var parts = " issue_phase=\(issuePhase.rawValue)"
+            var parts = " issue_phase=\(issuePhase.rawValue) issue_type=\(issueType.rawValue)"
+                + " consent_tapped=\(consentTapped ? "true" : "false")"
+                + " consent_outcome=\(consentOutcome.rawValue)"
+            if let landingReads {
+                parts += " landing_reads=\(landingReads)"
+            }
             guard let landing else { return parts }
             parts += " landing=\(landing.rawValue)"
             if landing != .workbench, let accountSignedIn {
                 parts += " account_signed_in=\(accountSignedIn.rawValue)"
+            }
+            if let observation {
+                parts += " observation=\(observation.rawValue)"
             }
             return parts
         }
@@ -76,9 +128,27 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private var diagnosticObservationActive = false
     private var activeOpenIssuePhase: OpenIssuePhase?
     private var firstOpenIssuePhase: OpenIssuePhase?
+    private var firstOpenIssueType: OpenIssueType?
 
     private final class IssueFlag: @unchecked Sendable {
         var raised = false
+    }
+
+    private static func mapIssueType(_ type: XCTIssue.IssueType) -> OpenIssueType {
+        // Apple's public `XCTIssue.IssueType` has no dedicated timeout or snapshot case.
+        // Never infer from issue descriptions, associatedError, or rawValue.
+        switch type {
+        case .assertionFailure:
+            return .assertion
+        case .thrownError:
+            return .thrown
+        case .system:
+            return .system
+        case .performanceRegression, .uncaughtException, .unmatchedExpectedFailure:
+            return .other
+        @unknown default:
+            return .other
+        }
     }
 
     override func record(_ issue: XCTIssue) {
@@ -86,6 +156,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             issueCount += 1
             if firstOpenIssuePhase == nil, let phase = activeOpenIssuePhase {
                 firstOpenIssuePhase = phase
+                firstOpenIssueType = Self.mapIssueType(issue.type)
             }
         }
         super.record(issue)
@@ -150,9 +221,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
             let beforeTapIssues = issueCount
             firstOpenIssuePhase = nil
+            firstOpenIssueType = nil
             activeOpenIssuePhase = .rowLookup
             defer { activeOpenIssuePhase = nil }
 
+            var consent = OAuthConsentTrace()
             var tapInitiated = false
             _ = awaitCondition(30) {
                 guard let row = instanceRow(in: web, onlineOnly: true), hittable(row) else { return false }
@@ -165,7 +238,17 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             guard tapInitiated else {
                 let hadIssue = issueCount != beforeTapIssues
                 let phase: OpenIssuePhase = hadIssue ? (firstOpenIssuePhase ?? .rowLookup) : .none
-                openObservation = OpenInstanceObservation(issuePhase: phase, landing: nil, accountSignedIn: nil)
+                let issueType: OpenIssueType = hadIssue ? (firstOpenIssueType ?? .other) : .none
+                openObservation = OpenInstanceObservation(
+                    issuePhase: phase,
+                    issueType: issueType,
+                    consentTapped: false,
+                    consentOutcome: .notShown,
+                    landingReads: nil,
+                    landing: nil,
+                    accountSignedIn: nil,
+                    observation: nil
+                )
                 return hadIssue ? (.failed, .testIssue) : (.failed, .notHittable)
             }
 
@@ -174,33 +257,71 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             if issueCount == beforeTapIssues {
                 activeOpenIssuePhase = .landingProbe
                 enteredLandingProbe = true
-                reachedWorkbench = waitForWorkbench(app)
+                reachedWorkbench = waitForWorkbench(app, allowOAuthConsent: true, consent: &consent)
             } else {
                 reachedWorkbench = false
             }
             activeOpenIssuePhase = nil
 
             if reachedWorkbench && issueCount == beforeTapIssues {
-                openObservation = OpenInstanceObservation(issuePhase: .none, landing: .workbench, accountSignedIn: nil)
+                openObservation = OpenInstanceObservation(
+                    issuePhase: .none,
+                    issueType: .none,
+                    consentTapped: consent.tapped,
+                    consentOutcome: consent.outcome(reachedStableWorkbench: true),
+                    landingReads: nil,
+                    landing: .workbench,
+                    accountSignedIn: nil,
+                    observation: nil
+                )
                 return (.passed, .ok)
             }
 
             let hadIssue = issueCount != beforeTapIssues
-            // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
-            // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
-            // cannot overwrite `wrong_landing` with `test_issue` or alter the recorded `issue_phase`.
-            let landing = runDiagnosticObservation(fallback: OpenLanding.other) { _ in
-                classifyFailedOpenLanding(in: app, web: web, allowWorkbench: hadIssue)
-            }
-            let signedIn: AccountSignedIn? = landing == .workbench
-                ? nil
-                : runDiagnosticObservation(fallback: AccountSignedIn.unknown) { flag in
-                    observeAccountSignedIn(in: app, web: web, issueFlag: flag)
-                }
             let phase: OpenIssuePhase = hadIssue
                 ? (firstOpenIssuePhase ?? (enteredLandingProbe ? .landingProbe : .tap))
                 : .none
-            openObservation = OpenInstanceObservation(issuePhase: phase, landing: landing, accountSignedIn: signedIn)
+            let issueType: OpenIssueType = hadIssue ? (firstOpenIssueType ?? .other) : .none
+
+            // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
+            // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
+            // cannot overwrite `wrong_landing` with `test_issue` or alter the recorded `issue_phase`.
+            let landingReads: Int?
+            let landing: OpenLanding
+            let signedIn: AccountSignedIn?
+            let observation: ObservationStatus
+            if hadIssue && phase == .landingProbe {
+                let multi = observeLandingProbePostIssue(in: app, web: web, consent: &consent)
+                landingReads = multi.reads
+                landing = multi.landing
+                signedIn = multi.signedIn
+                observation = multi.observation
+            } else {
+                var readState = PostIssueReadState()
+                let single = observePostFailureOnce(
+                    in: app,
+                    web: web,
+                    allowWorkbench: hadIssue,
+                    deadline: ProcessInfo.processInfo.systemUptime + 12,
+                    deferCancelWhileUnread: false,
+                    state: &readState
+                )
+                if single.landing == .consentPage { consent.shown = true }
+                landingReads = nil
+                landing = single.landing
+                signedIn = single.signedIn
+                observation = single.observation
+            }
+            openObservation = OpenInstanceObservation(
+                issuePhase: phase,
+                issueType: issueType,
+                consentTapped: consent.tapped,
+                consentOutcome: consent.outcome(reachedStableWorkbench: false),
+                landingReads: landingReads,
+                landing: landing,
+                accountSignedIn: signedIn,
+                observation: observation
+            )
             return hadIssue ? (.failed, .testIssue) : (.failed, .wrongLanding)
         }
         step(.openConversation) {
@@ -391,20 +512,77 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     private func waitForWorkbench(_ app: XCUIApplication) -> Bool {
+        var ignored = OAuthConsentTrace()
+        return waitForWorkbench(app, allowOAuthConsent: false, consent: &ignored)
+    }
+
+    private func waitForWorkbench(
+        _ app: XCUIApplication,
+        allowOAuthConsent: Bool,
+        consent: inout OAuthConsentTrace
+    ) -> Bool {
         var stableSince: TimeInterval?
         var signInSince: TimeInterval?
+        var consentTappedAt: TimeInterval?
+        var leftConsentAfterTap = false
         var terminal = false
         var workbench = false
+        let web = app.webViews.firstMatch
+        let beforeIssues = issueCount
         _ = awaitCondition(60) {
             let screen = classifyRehearsalScreen(in: app)
+            guard issueCount == beforeIssues else { return false }
             let now = ProcessInfo.processInfo.systemUptime
             if screen == .error || shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
                 terminal = true
             } else if screen == .consent {
-                // The separate HTTP login proved this path needed no interaction. If that
-                // changes, stop rather than create or refresh an OIDC grant from the UI.
-                terminal = true
+                stableSince = nil
+                signInSince = nil
+                guard allowOAuthConsent else {
+                    terminal = true
+                    return true
+                }
+                consent.shown = true
+                if let tappedAt = consentTappedAt {
+                    // Still there after the tap, or back again: Continue did not get through.
+                    if leftConsentAfterTap || now - tappedAt > GateEvidence.consentSettleSeconds {
+                        terminal = true
+                    }
+                } else {
+                    // Tap Continue at most once only when the same WebView still shows the known
+                    // consent marker (`GateEvidence.consentMarker`), names the exact approved host
+                    // (`consentNames(host: Self.host, in: web)`), has a uniquely hittable Continue
+                    // button, and no XCTest issue has been recorded.
+                    let hostMatches = consentNames(host: Self.host, in: web)
+                    guard issueCount == beforeIssues else { return false }
+                    guard hostMatches else {
+                        terminal = true
+                        return true
+                    }
+                    let continues = web.buttons.matching(NSPredicate(format: "label == %@", "Continue"))
+                    let continueCount = continues.count
+                    guard issueCount == beforeIssues else { return false }
+                    if continueCount > 1 {
+                        terminal = true
+                    } else if continueCount == 1 {
+                        let button = continues.firstMatch
+                        if hittable(button) {
+                            guard issueCount == beforeIssues,
+                                  web.exists,
+                                  workbenchComposer(in: web) == nil,
+                                  hasOAuthConsentMarker(in: web),
+                                  consentNames(host: Self.host, in: web),
+                                  continues.count == 1,
+                                  hittable(button),
+                                  issueCount == beforeIssues else { return false }
+                            consent.tapped = true
+                            consentTappedAt = ProcessInfo.processInfo.systemUptime
+                            button.tap()
+                        }
+                    }
+                }
             } else {
+                if consentTappedAt != nil { leftConsentAfterTap = true }
                 let awaiting = shows("runtime-open-awaiting-user", in: app)
                 signInSince = awaiting || screen == .signIn ? signInSince ?? now : nil
                 terminal = signInSince.map { now - $0 >= GateEvidence.awaitingUserSeconds } ?? false
@@ -415,7 +593,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             return terminal || workbench
         }
-        return workbench
+        return workbench && issueCount == beforeIssues
     }
 
     private func classifyRehearsalScreen(in app: XCUIApplication) -> GateScreen {
@@ -451,19 +629,46 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             && web.buttons["Continue with email"].firstMatch.exists
     }
 
+    private func hasOAuthConsentMarker(in web: XCUIElement) -> Bool {
+        // Matches `RealInstanceGateUITests.consentShown(in:)` via `GateEvidence.consentMarker`.
+        web.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS[c] %@", GateEvidence.consentMarker)
+        ).firstMatch.exists
+    }
+
+    private func hasReadableWebContent(in web: XCUIElement) -> Bool {
+        // Positive existence-only evidence that the WebView exposes loaded AX content
+        // (never reads raw labels or text).
+        web.staticTexts.firstMatch.exists
+            || web.buttons.firstMatch.exists
+            || web.links.firstMatch.exists
+            || web.textFields.firstMatch.exists
+            || web.textViews.firstMatch.exists
+    }
+
     private func classifyFailedOpenLanding(
         in app: XCUIApplication,
         web: XCUIElement,
         allowWorkbench: Bool = false
     ) -> OpenLanding {
-        guard web.exists else { return .other }
-        if allowWorkbench, workbenchComposer(in: web) != nil { return .workbench }
-        // Do not infer `sign_in_page` from `runtime-open-awaiting-user` alone: `AppModel` enters
-        // `.awaitingUser` for any `.authentication` finish (including OIDC consent). Use actual
-        // login markers and `classifyRehearsalScreen`.
-        if isWebLoginPage(in: web) { return .signInPage }
-        if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
-        return classifyRehearsalScreen(in: app) == .signIn ? .signInPage : .other
+        if web.exists {
+            if allowWorkbench, workbenchComposer(in: web) != nil { return .workbench }
+            // Do not infer `sign_in_page` from `runtime-open-awaiting-user` alone: `AppModel` enters
+            // `.awaitingUser` for any `.authentication` finish (including OIDC consent). Use actual
+            // login/consent markers and `classifyRehearsalScreen`.
+            if isWebLoginPage(in: web) { return .signInPage }
+            if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
+            let screen = classifyRehearsalScreen(in: app)
+            if allowWorkbench, screen == .workbench { return .workbench }
+            if screen == .consent { return .consentPage }
+            if screen == .signIn { return .signInPage }
+            if screen == .error { return .other }
+            if hasReadableWebContent(in: web) { return .other }
+        }
+        if shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
+            return .other
+        }
+        return .unread
     }
 
     private func hasAuthorizedInstanceList(in web: XCUIElement) -> Bool {
@@ -487,7 +692,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     /// Runs a failure-only read-only AX observation in a narrow non-strict `XCTExpectFailure`
     /// scope so diagnostic query issues never overwrite an already established `wrong_landing`.
-    private func runDiagnosticObservation<T>(fallback: T, _ body: (IssueFlag) -> T) -> T {
+    private func runDiagnosticObservation<T>(fallback: T, _ body: (IssueFlag) -> T) -> (value: T, hadIssue: Bool) {
         let flag = IssueFlag()
         let options = XCTExpectedFailure.Options()
         options.isStrict = false
@@ -509,7 +714,102 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         ) {
             body(flag)
         }
-        return flag.raised ? fallback : result
+        return (flag.raised ? fallback : result, flag.raised)
+    }
+
+    private func observePostFailureOnce(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        allowWorkbench: Bool,
+        deadline: TimeInterval,
+        deferCancelWhileUnread: Bool,
+        state: inout PostIssueReadState,
+        lockedLanding: OpenLanding? = nil
+    ) -> (landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus) {
+        let landing: OpenLanding
+        let landingHadIssue: Bool
+        if let lockedLanding {
+            landing = lockedLanding
+            landingHadIssue = false
+        } else {
+            let landingRead = runDiagnosticObservation(fallback: OpenLanding.unread) { _ in
+                classifyFailedOpenLanding(in: app, web: web, allowWorkbench: allowWorkbench)
+            }
+            landing = landingRead.value
+            landingHadIssue = landingRead.hadIssue
+        }
+
+        if landing == .workbench {
+            return (.workbench, nil, .valid)
+        }
+
+        guard ProcessInfo.processInfo.systemUptime < deadline else {
+            return (landing, .unknown, landingHadIssue ? .axIssue : .valid)
+        }
+
+        let allowNavigation = !deferCancelWhileUnread || landing != .unread
+        let accountRead = runDiagnosticObservation(fallback: AccountSignedIn.unknown) { flag in
+            observeAccountSignedIn(
+                in: app,
+                web: web,
+                deadline: deadline,
+                allowNavigation: allowNavigation,
+                state: &state,
+                issueFlag: flag
+            )
+        }
+        let observation: ObservationStatus = (landingHadIssue || accountRead.hadIssue) ? .axIssue : .valid
+        return (landing, accountRead.value, observation)
+    }
+
+    private func observeLandingProbePostIssue(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        consent: inout OAuthConsentTrace
+    ) -> (reads: Int, landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus) {
+        let maxRounds = 3
+        let pollInterval: TimeInterval = 2
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        var state = PostIssueReadState()
+        var lockedLanding: OpenLanding?
+        var reads = 0
+        var lastResult: (landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus) =
+            (.unread, .unknown, .axIssue)
+
+        for round in 1...maxRounds {
+            reads = round
+            let hasAnotherRound = round < maxRounds
+                && (ProcessInfo.processInfo.systemUptime + pollInterval < deadline)
+            let result = observePostFailureOnce(
+                in: app,
+                web: web,
+                allowWorkbench: true,
+                deadline: deadline,
+                deferCancelWhileUnread: hasAnotherRound,
+                state: &state,
+                lockedLanding: lockedLanding
+            )
+            if result.landing == .consentPage { consent.shown = true }
+            if state.navigatedByObservation, lockedLanding == nil {
+                lockedLanding = result.landing
+            }
+            lastResult = result
+
+            let landingSettled = result.landing == .workbench
+                || (result.landing != .other && result.landing != .unread)
+                || state.navigatedByObservation
+            let accountSettled = result.landing == .workbench
+                || (result.signedIn != nil && result.signedIn != .unknown)
+            if result.observation == .valid && landingSettled && accountSettled {
+                break
+            }
+            guard round < maxRounds,
+                  ProcessInfo.processInfo.systemUptime + pollInterval < deadline else {
+                break
+            }
+            Thread.sleep(forTimeInterval: pollInterval)
+        }
+        return (reads, lastResult.landing, lastResult.signedIn, lastResult.observation)
     }
 
     /// Scoped lookup for the native `RuntimeOpenAwaitingUserBanner` Cancel button.
@@ -545,9 +845,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private func observeAccountSignedIn(
         in app: XCUIApplication,
         web: XCUIElement,
+        deadline: TimeInterval,
+        allowNavigation: Bool,
+        state: inout PostIssueReadState,
         issueFlag: IssueFlag
     ) -> AccountSignedIn {
-        let deadline = ProcessInfo.processInfo.systemUptime + 12
         func remaining(_ cap: TimeInterval) -> TimeInterval {
             max(0, min(cap, deadline - ProcessInfo.processInfo.systemUptime))
         }
@@ -555,19 +857,36 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             issueFlag.raised ? .unknown : value
         }
 
+        guard ProcessInfo.processInfo.systemUptime < deadline, !issueFlag.raised else { return .unknown }
+
+        if state.accountTapped {
+            guard web.exists, !shows("runtime-open-awaiting-user", in: app), !isWebLoginPage(in: web) else {
+                return .unknown
+            }
+            if isBundledWelcomeScreen(in: web) { return settled(.false) }
+            if state.sawAuthorizedList, hasSignedInAccountSurface(in: web) { return settled(.true) }
+            return .unknown
+        }
+
         if web.exists, !shows("runtime-open-awaiting-user", in: app), !isWebLoginPage(in: web) {
             if isBundledWelcomeScreen(in: web) { return settled(.false) }
-            if isOnInstancesOrEmptyScreen(in: web) {
-                return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, issueFlag: issueFlag))
+            if allowNavigation, isOnInstancesOrEmptyScreen(in: web) {
+                return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, state: &state, issueFlag: issueFlag))
             }
         }
 
-        guard let cancel = awaitingUserCancelButton(in: app), !issueFlag.raised else { return .unknown }
+        guard !state.cancelTapped, allowNavigation, ProcessInfo.processInfo.systemUptime < deadline else {
+            return .unknown
+        }
+        guard let cancel = awaitingUserCancelButton(in: app),
+              !issueFlag.raised,
+              ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
+        state.cancelTapped = true
         cancel.tap()
-        guard !issueFlag.raised else { return .unknown }
+        guard !issueFlag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
         var sawWelcome = false
         var sawInstances = false
-        _ = awaitCondition(remaining(6), abort: { issueFlag.raised }) {
+        _ = awaitCondition(remaining(6), abort: { issueFlag.raised || ProcessInfo.processInfo.systemUptime >= deadline }) {
             guard web.exists, !shows("runtime-open-awaiting-user", in: app) else { return false }
             if isBundledWelcomeScreen(in: web) {
                 sawWelcome = true
@@ -580,19 +899,21 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return text("Couldn’t load instances", in: web).exists
         }
         if sawWelcome { return settled(.false) }
-        guard sawInstances, !issueFlag.raised else { return .unknown }
-        return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, issueFlag: issueFlag))
+        guard sawInstances, !issueFlag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
+        return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, state: &state, issueFlag: issueFlag))
     }
 
     private func observeBundledInstancesAndAccount(
         in web: XCUIElement,
         deadline: TimeInterval,
+        state: inout PostIssueReadState,
         issueFlag: IssueFlag
     ) -> AccountSignedIn {
+        guard ProcessInfo.processInfo.systemUptime < deadline, !issueFlag.raised else { return .unknown }
         var sawWelcome = false
         var sawAuthorizedList = false
         let listBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
-        _ = awaitCondition(listBudget, abort: { issueFlag.raised }) {
+        _ = awaitCondition(listBudget, abort: { issueFlag.raised || ProcessInfo.processInfo.systemUptime >= deadline }) {
             if isBundledWelcomeScreen(in: web) {
                 sawWelcome = true
                 return true
@@ -605,17 +926,32 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 || text("Couldn’t load instances", in: web).exists
         }
         if sawWelcome { return issueFlag.raised ? .unknown : .false }
-        guard sawAuthorizedList, !issueFlag.raised else { return .unknown }
+        guard sawAuthorizedList, !issueFlag.raised, ProcessInfo.processInfo.systemUptime < deadline else {
+            return .unknown
+        }
+        state.sawAuthorizedList = true
+        guard !state.accountTapped else { return .unknown }
         let accountButton = web.buttons["Account"].firstMatch
         let tapBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
-        guard tapBudget > 0, awaitCondition(tapBudget, abort: { issueFlag.raised }, {
-            guard hittable(accountButton) else { return false }
-            accountButton.tap()
-            return true
-        }) else { return .unknown }
+        guard tapBudget > 0, awaitCondition(
+            tapBudget,
+            abort: { issueFlag.raised || ProcessInfo.processInfo.systemUptime >= deadline },
+            {
+                guard !state.accountTapped,
+                      ProcessInfo.processInfo.systemUptime < deadline,
+                      hasAuthorizedInstanceList(in: web),
+                      hittable(accountButton),
+                      !issueFlag.raised,
+                      ProcessInfo.processInfo.systemUptime < deadline else { return false }
+                state.accountTapped = true
+                accountButton.tap()
+                return true
+            }
+        ) else { return .unknown }
+        guard !issueFlag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
         var sawSignedInAccount = false
         let accountBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
-        _ = awaitCondition(accountBudget, abort: { issueFlag.raised }) {
+        _ = awaitCondition(accountBudget, abort: { issueFlag.raised || ProcessInfo.processInfo.systemUptime >= deadline }) {
             if isBundledWelcomeScreen(in: web) {
                 sawWelcome = true
                 return true

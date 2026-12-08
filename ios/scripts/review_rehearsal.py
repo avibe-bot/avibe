@@ -40,8 +40,10 @@ LINE = re.compile(
     rb"detail=(ok|config|not_hittable|not_signed_in|password_field_not_focused|not_found|wrong_landing|no_bubble|no_reply|"
     rb"new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
     rb"after_failure|test_issue)"
-    rb"(?: issue_phase=(none|row_lookup|tap|landing_probe))?"
-    rb"(?: landing=(workbench|sign_in_page|welcome_or_list|other)(?: account_signed_in=(true|false|unknown))?)?"
+    rb"(?: issue_phase=(none|row_lookup|tap|landing_probe) issue_type=(assertion|thrown|system|timeout|other|none)"
+    rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
+    rb"(?: landing=(workbench|sign_in_page|welcome_or_list|consent_page|other|unread)"
+    rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue))?)?"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -79,14 +81,45 @@ def private_lines(stream: BinaryIO) -> Iterator[bytes]:
             raise ValueError
 
 
-def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str, str, str]]:
+def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tapped: str, consent: str, reads: str,
+                      landing: str, account: str, observation: str) -> bool:
+    if not phase:
+        return False  # Executed open_instance must always include phase, issue type and consent state.
+    if detail == "test_issue":
+        if phase == "none" or issue_type == "none" or bool(reads) != (phase == "landing_probe"):
+            return False
+    elif phase != "none" or issue_type != "none" or reads:
+        return False
+    if tapped == "true" and consent == "not_shown":
+        return False
+    if result == "passed":
+        return (landing == "workbench" and not (account or observation)
+                and (tapped, consent) in {("true", "passed"), ("false", "not_shown")})
+    if consent == "passed" or (landing == "consent_page" and consent != "not_passed"):
+        return False
+    if phase == "row_lookup" or detail == "not_hittable":
+        return not (landing or account or observation) and (tapped, consent) == ("false", "not_shown")
+    if phase == "tap" and tapped == "true":
+        return False  # A failed instance-row tap is observed, never followed by a consent tap.
+    if landing == "workbench":
+        return detail == "test_issue" and not account and observation == "valid"
+    # An AX issue in the landing read yields unread; its independently completed
+    # Account read can still be definitive. An issue in Account yields unknown.
+    return bool(landing and account and observation) and (
+        observation != "ax_issue" or landing == "unread" or account == "unknown"
+    )
+
+
+def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str]]:
     records = []
     failed = False
     for raw in private_lines(stream):
         match = LINE.fullmatch(raw)
         if match is None or len(records) >= len(STEPS):
             break
-        step, result, ms, detail, phase, landing, account = ((field or b"").decode("ascii") for field in match.groups())
+        step, result, ms, detail, phase, kind, tapped, consent, reads, landing, account, observation = (
+            (field or b"").decode("ascii") for field in match.groups()
+        )
         if step != STEPS[len(records)]:
             break
         if failed:
@@ -97,24 +130,21 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str, str, str]]:
             valid = detail == "test_issue" or detail in FAILURES[step].split()
         else:
             valid = step == "voice_consent" and detail in ("unavailable", "consent_state_unproven", "consent_granted")
-        if step != "open_instance" or result == "skipped":
-            valid = valid and not (phase or landing or account)
-        elif detail == "test_issue":
-            if phase == "row_lookup":
-                valid = valid and not (landing or account)
-            else:
-                valid = valid and phase in {"tap", "landing_probe"} and bool(landing)
-                valid = valid and (not account if landing == "workbench" else bool(account))
-        elif result == "passed":
-            valid = valid and phase == "none" and landing == "workbench" and not account
-        elif detail == "wrong_landing":
-            valid = valid and phase == "none" and landing in {"sign_in_page", "welcome_or_list", "other"} and bool(account)
+        if step == "open_instance" and result != "skipped":
+            valid = valid and valid_open_fields(result, detail, phase, kind, tapped, consent, reads,
+                                                landing, account, observation)
         else:
-            valid = valid and phase == "none" and not (landing or account)
+            valid = valid and not (phase or landing)  # The regex nests all other fields under these two.
         if not valid:
             break
         failed |= result == "failed"
-        records.append((result, int(ms), detail, phase, landing, account))
+        suffix = "".join(
+            f" {key}={value}" for key, value in (
+                ("issue_phase", phase), ("issue_type", kind), ("consent_tapped", tapped), ("consent_outcome", consent),
+                ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
+            ) if value
+        )
+        records.append((result, int(ms), detail, suffix))
     else:
         return records
     # A duplicate or unexpected candidate following a complete passing report invalidates it.
@@ -191,20 +221,15 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
     if password_scan != "false" and not ui_blocked:
         diagnostic = "password_scan_blocked"
     for index, step in enumerate(STEPS):
-        phase = landing = account = ""
+        observation = ""
         if ui_blocked or ui_failure != "none":
             result, ms, detail = "skipped", 0, "after_failure"
         elif index < len(records):
-            result, ms, detail, phase, landing, account = records[index]
+            result, ms, detail, observation = records[index]
         else:
             result, ms, detail = "failed", 0, diagnostic
         if result == "failed":
             ui_failure = step
-        observation = f" issue_phase={phase}" if phase else ""
-        if landing:
-            observation += f" landing={landing}"
-        if account:
-            observation += f" account_signed_in={account}"
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
     failed_step = VOICE_STEP if voice == "failed" else ui_failure
     if failed_step == "none" and preflight != "success":
