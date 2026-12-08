@@ -73,6 +73,35 @@ export function csoFixtures({
 /** The conversation once the spoken message is in: the security lead is on it. */
 export const csoSentMessages = [...csoTranscript, { ...message('ses_cso', 'c3', 'user', said.final, 0), metadata: { ...VOICE_MESSAGE_METADATA } }];
 
+/** Dense multi-turn conversation filling the scroll area behind the arc discs for glass legibility checks. */
+export const csoDenseMessages: WorkbenchMessage[] = [
+  ...csoTranscript,
+  message('ses_cso', 'c3', 'user', '令牌刷新的边界情况顺便核对一下：多设备同时刷新、旧 token 延迟到达、以及离线重连后的回退逻辑都要测到。', 14),
+  message(
+    'ses_cso',
+    'c4',
+    'agent',
+    '已经逐项列出回归清单：1) 并发刷新只允许一次签发，其余复用新票据；2) 过期的旧 token 返回 401 且不覆盖已写入的新凭证；3) 离线恢复时先探测 /api/session 再决定重登还是续期。',
+    11,
+  ),
+  message('ses_cso', 'c5', 'user', '第三方脚本自托管的方案也一起整理进这份审计里，周一下午评审前发出。', 8),
+  message(
+    'ses_cso',
+    'c6',
+    'agent',
+    '好的，自托管清单包含静态资源哈希校验、CSP 白名单收紧、以及构建产物离线打包四项改动；目前已在本地回归环境验证通过，预计今天傍晚前整理成一页摘要同步给产品经理。',
+    5,
+  ),
+  message('ses_cso', 'c7', 'user', '收到，记得把 avault 签名链路涉及的 PR 链接单独标出来，方便我逐条过目。', 2),
+  message(
+    'ses_cso',
+    'c8',
+    'agent',
+    '明白，已把 avault 签名与密钥边界相关的提交单独分组，并在每一条后面附上本地回归记录与影响范围说明，方便你直接对照检查。',
+    1,
+  ),
+];
+
 const turnState = { in_flight: false, foreground: 'idle', native_turn_started: false, pending_input_count: 0, background_activities: [], pending_activity_output_count: 0, connection: 'connected' };
 
 /** An ordinary Session in a project: the cache fix in avibe. */

@@ -15,12 +15,12 @@ function check(code, count = 0, filename = FILE) {
   const file = path.posix.join(path.posix.dirname(filename), `__case${cases.length}__`, path.posix.basename(filename));
   cases.push({ code, count, file });
 }
-afterEach(() => {
+afterEach(async () => {
   if (!cases.length) return;
   const root = createLintTree();
   try {
     for (const { code, file } of cases) writeSource(root, file, code);
-    const { results, measurement } = measureLint(root);
+    const { results, measurement } = await measureLint(root);
     expect(measurement.fatals).toEqual([]);
     expect(measurement.policyGroups).toEqual([]);
     expect(measurement.inlineViolations).toEqual([]);

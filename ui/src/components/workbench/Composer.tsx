@@ -1875,6 +1875,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
     bounds: () => boxRef.current?.getBoundingClientRect() ?? null,
     arcAnchor: () => boxRef.current?.getBoundingClientRect() ?? null,
+    arcFollowsPressX: true,
     onEditStart: () => {
       pendingEditFocusRef.current = true;
       focusInput();

@@ -155,6 +155,9 @@ export type HoldToTalkOptions = {
   bounds?: () => DOMRect | null;
   /** The box the 3-target arc (Lock / Cancel / Edit) anchors around. Defaults to `bounds?.()`. */
   arcAnchor?: () => DOMRect | null;
+  /** On wide layouts, centre the arc cluster horizontally on the pointer press X (clamped to the
+   *  anchor's column and viewport) instead of the anchor box's midpoint. Used by the composer. */
+  arcFollowsPressX?: boolean;
   /** Called synchronously inside the release/tap gesture when Edit is chosen, so a mobile WebView
    *  can focus the field and raise the keyboard before the tidied text arrives. */
   onEditStart?: () => void;
@@ -1914,7 +1917,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     pointerRef.current = isMouse ? 'mouse' : 'touch';
     if (mounted.current) setPointerState(isMouse ? 'mouse' : 'touch');
     const anchorRect = latest.current.arcAnchor?.() ?? latest.current.bounds?.() ?? element.getBoundingClientRect();
-    setGeo(measureVoiceArc(anchorRect, viewportArcRoot(), { wide: isMouse }));
+    setGeo(measureVoiceArc(anchorRect, viewportArcRoot(), {
+      wide: isMouse,
+      ...(latest.current.arcFollowsPressX ? { anchorX: event.clientX } : {}),
+    }));
     let unfollow: (() => void) | null = null;
     let ends: (() => void) | null = null;
     if (isMouse) {
