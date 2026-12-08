@@ -728,7 +728,9 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
     if protected:
         from tests.fixtures.registry_positions import ordinary_parent_open, sqlite_file_snapshot
         private_before = sqlite_file_snapshot(private)
-        with ordinary_parent_open(selected, unchanged=(selected, physical), first_open=True):
+        # released_home already migrated and validated the tagged DB at its parent.
+        # Renaming only the main file can leave that reader's empty sidecars at selected.
+        with ordinary_parent_open(selected, unchanged=(selected, physical)):
             migrations.run_migrations(selected, move_empty=True)
         assert sqlite_file_snapshot(private) == private_before  # not opened, even for inspection
         assert private.read_bytes() == contents
