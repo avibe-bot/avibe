@@ -2872,6 +2872,15 @@ def _vault_field_service_error(exc: Exception) -> VaultApiError:
     return VaultApiError(str(exc), code="vault_error")
 
 
+def _vault_secret_operation_error(exc: Exception) -> VaultApiError:
+    from storage import vault_service
+
+    # These refusals apply to the whole temporary secret, not to field validation.
+    if isinstance(exc, (vault_service.TemporarySecretImmutableError, vault_service.TemporarySecretDeliveryError)):
+        return VaultApiError(str(exc), code=exc.code, status=409)
+    return _vault_field_service_error(exc)
+
+
 def _vault_create_field_specs(
     payload: dict[str, Any],
     *,
@@ -3736,7 +3745,7 @@ def create_vault_reveal_context(
     try:
         with engine.begin() as conn:
             record_ref = secret_name if field_name is None else f"{secret_name}.{field_name}"
-            record_meta = _vault_record_meta(conn, record_ref, user_context=user_context)
+            record_meta = vault_service.get_secret_record_meta(conn, record_ref, user_context=user_context, delivery_mode="reveal")
             meta = dict(record_meta)
             if meta.get("protection") != "protected":
                 raise VaultApiError("reveal context is only valid for protected secrets", code="not_protected", status=409)
@@ -3784,7 +3793,7 @@ def create_vault_reveal_context(
     ) as exc:
         raise _vault_field_service_error(exc) from exc
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     return {"ok": True, "context": signed_context, "envelope": envelope_payload}
 
 
@@ -4264,6 +4273,18 @@ def create_vault_secret(
 
     if not isinstance(payload, dict):
         raise VaultApiError("payload must be an object", code="invalid_payload")
+    provision_request_id = str(payload.get("provision_request_id") or "") or None
+    if provision_request_id:
+        with _vault_engine().connect() as conn:
+            temporary = vault_service.is_temporary_provision(conn, provision_request_id)
+        if temporary:
+            _reject_plaintext_value_fields(payload)
+            # Only a Standard browser blind box can create the temporary value.
+            # Ignore tags, tier, and signing or Protected setup inputs entirely.
+            payload = {key: payload[key] for key in (
+                "name", "provision_request_id", "blind_box", "fields", "default_field", "description", "policy",
+            ) if key in payload}
+            payload.update(protection="standard", kind="static")
     protected_hd = payload.get("signer_kind") == vault_hd.SIGNER_KIND and payload.get("protection") == "protected"
     if protected_hd:
         _validate_protected_hd_create(payload)
@@ -4289,7 +4310,6 @@ def create_vault_secret(
     signer_kind = payload.get("signer_kind")
     if signer_kind is not None:
         signer_kind = str(signer_kind)
-    provision_request_id = str(payload.get("provision_request_id") or "") or None
     if kind == "keypair" and ("fields" in payload or "default_field" in payload or "default_field" in (public_meta or {})):
         raise VaultApiError(
             "keypair secrets do not support fields or default_field",
@@ -4597,10 +4617,11 @@ def update_vault_secret(name: str, payload: dict, *, user_context: Any = None) -
         vault_service.FieldExistsError,
         vault_service.TooManyFieldsError,
         vault_service.FieldsNotSupportedError,
+        vault_service.TemporarySecretImmutableError,
         vault_service.FieldsCorruptError,
         vault_service.SecretConflictError,
     ) as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     except vault_service.SigningPolicyDowngradeUnavailableError as exc:
         raise VaultApiError(str(exc), code="vault_policy_authz_required", status=409, message_key="vault.policy.authz_required") from exc
     except vault_service.VaultServiceError as exc:
@@ -4658,7 +4679,7 @@ def update_vault_secret_field(
     except vault_service.SecretNotFoundError as exc:
         raise VaultApiError(f"secret '{secret_name}' not found", code="secret_not_found", status=404) from exc
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
 
     if meta.get("kind") == "keypair":
         raise VaultApiError(
@@ -4714,7 +4735,7 @@ def update_vault_secret_field(
                 user_context=user_context,
             )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     release_vault_agent_scopes(release_scopes, reason="update_vault_secret_field")
     _publish_vaults_updated(scope="secret", secret_name=meta.get("name") or secret_name)
     return {"ok": True, "secret": vault_public_capabilities(meta)}
@@ -4749,7 +4770,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
             meta, default_field=payload.get("default_field"), values=values, remove=remove,
         )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
 
     # Validate the complete tier-specific request before invoking custody. Never
     # hold a database transaction across subprocess/cryptography work.
@@ -4786,7 +4807,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
                 release_scopes=release_scopes, user_context=user_context,
             )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     release_vault_agent_scopes(release_scopes, reason="update_vault_secret_fields")
     _publish_vaults_updated(scope="secret", secret_name=secret_name)
     return {"ok": True, "secret": vault_public_capabilities(updated)}
@@ -4829,7 +4850,7 @@ def delete_vault_secret_field(
     except vault_service.SecretNotFoundError as exc:
         raise VaultApiError(f"secret '{secret_name}' not found", code="secret_not_found", status=404) from exc
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     if meta.get("kind") == "keypair":
         raise VaultApiError(
             f"{secret_name} does not support fields",
@@ -4851,7 +4872,7 @@ def delete_vault_secret_field(
                 user_context=user_context,
             )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     release_vault_agent_scopes(release_scopes, reason="delete_vault_secret_field")
     _publish_vaults_updated(scope="secret", secret_name=updated.get("name") or secret_name)
     return {"ok": True, "secret": updated}

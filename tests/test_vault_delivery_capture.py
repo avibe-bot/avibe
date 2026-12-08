@@ -102,7 +102,14 @@ def test_capture_keeps_identity_envelope_and_acl_in_one_snapshot(delivery_db, mo
         assert captured.metadata["policy"]["allowed_hosts"] == ["example.test"]
 
 
-@pytest.mark.parametrize("proof", [2, 3])
+@pytest.fixture
+def service_prepared_delivery_home(configured_service_lock):
+    from config.v2_config import V2Config
+    from main import prepare_sqlite_state
+
+    prepare_sqlite_state(V2Config.default())
+
+
 @pytest.mark.parametrize("mode", ["fetch", "run", "inject"])
 @pytest.mark.parametrize("protection,one_shot,shared", [
     ("standard", False, False),
@@ -110,12 +117,15 @@ def test_capture_keeps_identity_envelope_and_acl_in_one_snapshot(delivery_db, mo
     ("protected", False, True),
     ("protected", True, False),
 ])
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.no_sqlite_template
+@pytest.mark.usefixtures("service_prepared_delivery_home")
 def test_delivery_keeps_resolved_evidence_after_name_replacement(
-    delivery_db, monkeypatch, tmp_path, capfd, mode, protection, one_shot, shared, proof,
+    delivery_db, monkeypatch, tmp_path, capfd, mode, protection, one_shot, shared,
 ):
-    """B: replace after resolution; inline and reference evidence must retain identity."""
-    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", proof)
+    """Current-head writes retain the original evidence after replacement.
+
+    Check the evidence through the audit reader, regardless of its storage form.
+    """
     names = ["KEY", "OTHER"] if shared and mode != "fetch" else ["KEY"]
     refs = [record for name in names for record in (name, f"{name}.username")]
     grant = None
@@ -170,8 +180,6 @@ def test_delivery_keeps_resolved_evidence_after_name_replacement(
         assert len(events) == len(names)
         snapshots = vs._load_audit_access_snapshots(conn, events)
         for row in events:
-            raw = json.loads(row["delivery"])["_resource_access_snapshot"]
-            assert ("ref" in raw) == (mode == "fetch" and proof == 3)
             present, snapshot = vs._audit_access_snapshot(row, snapshots=snapshots)
             assert present and snapshot is not None
             resource = snapshot["resources"][0]
@@ -193,8 +201,8 @@ def test_batch_rejects_changed_preflight_before_grant_resolution(delivery_db, mo
         original_id = _create(conn, "KEY")
     capture = cli._capture_vault_batch
 
-    def change_after_capture(*args):
-        result = capture(*args)
+    def change_after_capture(*args, **kwargs):
+        result = capture(*args, **kwargs)
         with delivery_db.begin() as conn:
             if change == "identity":
                 vs.delete_secret(conn, "KEY")

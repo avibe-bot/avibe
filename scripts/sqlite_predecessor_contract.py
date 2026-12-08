@@ -50,7 +50,7 @@ STRICT_PREDECESSOR = 'v3.2.12'
 PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 # Independent release-proof expectations for revisions strictly after the device cut.
 OPENER_NEEDS_NOTHING = frozenset({'20261209_0108'})  # Five performance indexes; no required schema.
-OPENER_REQUIRES_REFUSAL: frozenset[str] = frozenset()
+OPENER_REQUIRES_REFUSAL = frozenset({'20261209_0109'})  # Vault commands need the temporary lifetime table.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
 

@@ -155,6 +155,9 @@ def validate_vault_result(value: object, operation: str) -> dict[str, Any]:
             operation == "vault.fetch" and response["execution"] == "not_executed"
             and payload.get("code") == "approval_required" and isinstance(approval, dict)
             and all(isinstance(approval.get(key), str) and approval[key] for key in ("auth", "request_id"))
+            and ("provision_request_id" not in approval or (
+                isinstance(approval["provision_request_id"], str) and bool(approval["provision_request_id"])
+            ))
             and type(approval.get("timeout")) in {int, float}
             and math.isfinite(approval["timeout"]) and approval["timeout"] > 0
         )

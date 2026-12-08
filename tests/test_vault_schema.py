@@ -89,7 +89,8 @@ def test_vault_fields_migration_round_trip_preserves_old_rows(tmp_path: Path, mo
         original_columns = ", ".join(column[0] for column in cursor.description)
         conn.commit()
 
-    migrations.run_migrations(db_path)
+    # Round-trip the frozen fields migration, not the current service-owned cut.
+    migrations.run_migrations(db_path, revision="20261013_0065")
     with sqlite3.connect(db_path) as conn:
         columns = {row[1] for row in conn.execute("pragma table_info(vault_secrets)")}
         row = conn.execute(
@@ -137,6 +138,31 @@ def test_vault_fields_migration_round_trip_preserves_old_rows(tmp_path: Path, mo
         assert {"name": "uq_vault_secrets_name", "column_names": ["name"]} in inspect(engine).get_unique_constraints("vault_secrets")
     finally:
         engine.dispose()
+
+
+def test_temporary_migration_replays_over_unversioned_models_registry(tmp_path: Path):
+    from scripts.migration_release_guard import prepare_fixture_head
+
+    db_path = tmp_path / "state" / "vibe.sqlite"
+    db_path.parent.mkdir()
+    engine = create_sqlite_engine(db_path)
+    metadata.create_all(engine)
+    engine.dispose()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "insert into vault_secrets (id, name, ciphertext, created_at, updated_at) "
+            "values ('vlt_ordinary', 'ORDINARY', 'fixture', '2026-12-01', '2026-12-01')"
+        )
+        assert conn.execute("select name from sqlite_schema where name='alembic_version'").fetchone() is None
+
+    # The models already installed the lifetime table and its index; the real
+    # opener replays the Vault migration anyway. Ordinary Vault bytes must survive that replay.
+    prepare_fixture_head(db_path)
+    with sqlite3.connect(db_path) as conn:
+        (stamp,), = conn.execute("select version_num from alembic_version").fetchall()
+        assert stamp == migrations._script_directory(migrations.alembic_config()).get_current_head()
+        assert conn.execute("select ciphertext from vault_secrets where id='vlt_ordinary'").fetchone() == ("fixture",)
+        assert conn.execute("select name from sqlite_schema where name='ix_vault_temporary_lifetimes_expiry'").fetchone() is not None
 
 
 def test_head_repair_adds_missing_fields_column_without_dropping_rows(tmp_path: Path):
