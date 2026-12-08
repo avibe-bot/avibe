@@ -11086,6 +11086,37 @@ class ModelHubService:
         # Compatibility for existing callers: elapsed timers only admit a try.
         self.recovery.annotations(self.store.load())
 
+    async def record_native_recovery(
+        self,
+        source_id: str,
+        retry_state: ModelHubSourceStateConfig,
+        generation: int,
+        *,
+        backend: EventAgent,
+        model_id: str,
+    ) -> None:
+        """Clear only the cooldown retried by a successful native inference."""
+
+        async with self._mutation_lock:
+            config = self.store.load()
+            source = next((item for item in config.sources if item.id == source_id), None)
+            if (
+                source is None or source.supply_channel != "native_cli"
+                or source.state.status != "cooldown" or source.state != retry_state
+                or generation != self._latest_source_attempt_generation.get(source_id)
+                or not self._settlement_current(source, generation)
+            ):
+                return
+            updated = self._replace_source(
+                config, replace(source, state=ModelHubSourceStateConfig(status="active")),
+            )
+            if not await self._save_runtime_config(config, updated):
+                return
+            self._record_event(
+                agent=backend, kind="recover", model_id=model_id, reason="recovery",
+                to_source=source_id, to_label=source.display_name, now=self.now(),
+            )
+
     async def _record_recovery_success(
         self, source_id: str, generation: int | None, *, backend: EventAgent, model_id: str,
         tested_source: ModelHubSourceConfig | None = None,
