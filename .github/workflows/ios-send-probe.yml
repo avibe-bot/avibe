@@ -50,10 +50,7 @@ jobs:
           git show "$GITHUB_SHA:ios/scripts/send_probe.py" > "$work/send_probe.py"
           # Same origin policy as first-open-rounds. Read dispatch inputs privately
           # rather than exposing unvalidated values in the step's printed env metadata.
-          /usr/bin/python3 -I - "$work" >/dev/null 2>&1 <<'VALIDATE' || {
-            echo "::error::Expected an exact lowercase source SHA and a clean public HTTPS origin."
-            exit 1
-          }
+          if ! /usr/bin/python3 -I - "$work" >/dev/null 2>&1 <<'VALIDATE'
           import json
           import os
           import re
@@ -86,6 +83,10 @@ jobs:
           (work / "origin").write_text(f"https://{host}", encoding="ascii")
           (work / "sha").write_text(sha, encoding="ascii")
           VALIDATE
+          then
+            echo "::error::Expected an exact lowercase source SHA and a clean public HTTPS origin."
+            exit 1
+          fi
           sha="$(< "$work/sha")"
           git merge-base --is-ancestor "$sha" origin/master 2>/dev/null
           git checkout --detach "$sha" >/dev/null 2>&1

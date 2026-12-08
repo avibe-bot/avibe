@@ -167,7 +167,7 @@ def workflow_python(delimiter: str) -> str:
     config = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
     for step in config["jobs"]["send-probe"]["steps"]:
         body = step.get("run", "")
-        match = re.search(rf"<<'{delimiter}'[^\n]*\n(?:.*?^\}}\n)?(.*?)^{delimiter}$", body, re.MULTILINE | re.DOTALL)
+        match = re.search(rf"<<'{delimiter}'[^\n]*\n(.*?)^{delimiter}$", body, re.MULTILINE | re.DOTALL)
         if match:
             return match[1]
     raise AssertionError(f"No script for {delimiter}")
