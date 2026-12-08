@@ -30,9 +30,14 @@ STEPS = (
 LINE = re.compile(
     r"\[rehearsal\] step=(?:" + "|".join(STEPS) + r") result=(?:passed|failed|skipped) ms=[0-9]{1,6} "
     r"detail=(?:ok|unavailable|after_failure|config|not_hittable|not_signed_in|not_found|wrong_landing|"
-    r"consent_state_unproven|no_bubble|no_reply|test_issue|test_error|missing_evidence|preflight_blocked)"
+    r"consent_state_unproven|consent_granted|no_bubble|no_reply|test_issue|test_error|missing_evidence)"
 )
-SUMMARY = re.compile(r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|" + "|".join(STEPS) + ")")
+SUMMARY = re.compile(r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|" + "|".join(STEPS) + ")")
+VOICE_PASS = b"[rehearsal] step=voice_transcribe result=passed http=200 chars=16 words_match=true ms=42 detail=ok\n"
+VOICE_LINE = re.compile(
+    r"\[rehearsal\] step=voice_transcribe result=(?:passed|failed|skipped) http=(?:0|[1-5][0-9]{2}) "
+    r"chars=[0-9]{1,3} words_match=(?:true|false) ms=[0-9]{1,6} detail=[a-z_]+"
+)
 CANDIDATES = [f"[rehearsal] step={step} result=passed ms=42 detail=ok\n".encode() for step in STEPS]
 POISONS = (
     b"canary@example.invalid", b"https://secret.invalid/path", b"private-message-title", b"ses_ABC123",
@@ -41,22 +46,27 @@ POISONS = (
 MARKER = b"1234567890abcdef1234567890abcdef"
 
 
-def _run_report(tmp_path, contents, status="passed"):
-    log = tmp_path / "private.log"
+def _run_report(tmp_path, contents, status="passed", *, preflight="success", voice_status="success", voice=VOICE_PASS):
     if contents is not None:
-        log.write_bytes(contents)
-    ran = subprocess.run([sys.executable, str(SCRIPT), "report", str(log), status], capture_output=True, check=False)
+        (tmp_path / "raw-rehearsal.log").write_bytes(contents)
+    if voice is not None:
+        (tmp_path / "voice.log").write_bytes(voice)
+    ran = subprocess.run(
+        [sys.executable, str(SCRIPT), "report", str(tmp_path), preflight, voice_status, status],
+        capture_output=True, check=False,
+    )
     assert ran.stderr == b""
     lines = ran.stdout.decode("ascii").splitlines()
-    assert len(lines) == len(STEPS) + 1
-    for step, line in zip(STEPS, lines[:-1], strict=True):
+    assert len(lines) == len(STEPS) + 2
+    assert VOICE_LINE.fullmatch(lines[0])
+    for step, line in zip(STEPS, lines[1:-1], strict=True):
         assert LINE.fullmatch(line)
         assert f" step={step} " in line
     assert SUMMARY.fullmatch(lines[-1])
-    return ran.returncode, lines
+    return ran.returncode, lines[1:]
 
 
-@pytest.mark.parametrize("detail", ("unavailable", "consent_state_unproven"))
+@pytest.mark.parametrize("detail", ("unavailable", "consent_state_unproven", "consent_granted"))
 def test_pass_and_optional_voice_skip(tmp_path, detail):
     rows = CANDIDATES.copy()
     rows[7] = rows[7].replace(b"passed ms=42 detail=ok", f"skipped ms=42 detail={detail}".encode())
@@ -94,7 +104,6 @@ def test_records_preserve_first_failure_and_do_not_allow_progress_after_it(tmp_p
 
 
 @pytest.mark.parametrize(("contents", "status", "step", "detail"), [
-    (None, "blocked", "signin_password", "preflight_blocked"),
     (None, "failed", "signin_password", "test_error"),
     (b"".join(CANDIDATES), "failed", "delete_account_entry", "test_error"),
     (b"".join(CANDIDATES + CANDIDATES[:1]), "passed", "delete_account_entry", "missing_evidence"),
@@ -108,6 +117,50 @@ def test_fail_closed_on_incomplete_or_inconsistent_evidence(tmp_path, contents, 
     assert rc == 1
     assert f"[rehearsal] step={step} result=failed ms=0 detail={detail}" in lines
     assert lines[-1].endswith(f"overall=failed failed_step={step}")
+
+
+@pytest.mark.parametrize("field", (b"step", b"result", b"http", b"chars", b"words_match", b"ms", b"detail", b"suffix"))
+@pytest.mark.parametrize("poison", POISONS)
+def test_voice_report_reconstructs_without_echoing_poison(tmp_path, field, poison, capsys):
+    bad = (VOICE_PASS.rstrip(b"\n") + b" " + poison + b"\n" if field == b"suffix" else
+           re.sub(rb"(?<= " + field + rb"=)[a-z0-9_]+", lambda _: poison, VOICE_PASS))
+    (tmp_path / "voice.log").write_bytes(bad)
+    assert rehearsal.report(tmp_path, "success", "success", "passed") == 1
+    out = capsys.readouterr()
+    assert out.err == ""
+    assert out.out.splitlines()[0] == (
+        "[rehearsal] step=voice_transcribe result=failed http=0 chars=0 words_match=false ms=0 detail=missing_evidence"
+    )
+    assert out.out.splitlines()[-1] == "[rehearsal] overall=failed failed_step=voice_transcribe"
+
+
+@pytest.mark.parametrize("bad", [
+    None, VOICE_PASS * 2, VOICE_PASS[:-1], VOICE_PASS.replace(b"chars=16", b"chars=1000"),
+    VOICE_PASS.replace(b"chars=16", b"chars=0"), VOICE_PASS.replace(b"http=200", b"http=403"),
+    VOICE_PASS.replace(b"result=passed", b"result=skipped"), VOICE_PASS.replace(b"words_match=true", b"words_match=false"),
+])
+def test_voice_evidence_is_complete_unique_and_consistent(tmp_path, bad):
+    log = tmp_path / "voice.log"
+    if bad is not None:
+        log.write_bytes(bad)
+    assert rehearsal.read_voice(log, "success", "success") == ("failed", 0, 0, "false", 0, "missing_evidence")
+
+
+def test_preflight_and_auth_failure_block_ui_even_if_ui_log_present(tmp_path):
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES), preflight="failure", voice_status="skipped")
+    assert rc == 1 and all(line.endswith("detail=after_failure") for line in lines[:-1])
+    assert rehearsal.read_voice(tmp_path / "voice.log", "failure", "skipped")[-1] == "preflight_blocked"
+    failure = b"[rehearsal] step=voice_transcribe result=failed http=403 chars=0 words_match=false ms=2 detail=interaction_required\n"
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES), voice_status="failure", voice=failure)
+    assert rc == 1 and all(line.endswith("detail=after_failure") for line in lines[:-1])
+    assert rehearsal.read_voice(tmp_path / "voice.log", "success", "failure")[-1] == "interaction_required"
+
+
+def test_asr_failure_can_leave_ui_evidence_but_never_yields_green(tmp_path):
+    failure = b"[rehearsal] step=voice_transcribe result=failed http=200 chars=16 words_match=false ms=2 detail=words_mismatch\n"
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES), voice=failure)
+    assert rc == 1 and lines[0] == CANDIDATES[0].decode().strip()
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=voice_transcribe"
 
 
 @pytest.mark.parametrize("origin", [
@@ -229,18 +282,26 @@ def test_workflow_secret_environment_and_no_media_or_upload():
     steps = job["steps"]
     release, = (i for i, step in enumerate(steps) if "prove it excludes" in step.get("name", ""))
     preflight, = (i for i, step in enumerate(steps) if step.get("id") == "password-preflight")
+    transcribe, = (i for i, step in enumerate(steps) if step.get("id") == "voice-transcribe")
     sign_in, = (i for i, step in enumerate(steps) if step.get("id") == "signin")
-    assert release < preflight < sign_in
+    assert release < preflight < transcribe < sign_in
+    assert steps[transcribe]["env"] == {"REHEARSAL_VOICE_PASSWORD": "${{ secrets.APP_REVIEW_DEMO_PASSWORD }}"}
     assert steps[sign_in]["env"] == {
         "TEST_RUNNER_REHEARSAL_PASSWORD": "${{ secrets.APP_REVIEW_DEMO_PASSWORD }}",
         "TEST_RUNNER_REHEARSAL_VOICE_CONSENT_PROBE": "${{ inputs.voice_consent_probe }}",
+        "TEST_RUNNER_REHEARSAL_VOICE_CONSENT_STATE": "${{ steps.voice-transcribe.outputs.consent_state }}",
     }
     voice = workflow["on"]["workflow_dispatch"]["inputs"]["voice_consent_probe"]
     assert voice["type"] == "boolean" and voice["default"] == "false"
-    assert len(re.findall(r"\$\{\{\s*secrets\b", text)) == 1
-    assert text.count("APP_REVIEW_DEMO_PASSWORD") == 1
-    assert all("TEST_RUNNER_REHEARSAL_PASSWORD" not in str(step) for i, step in enumerate(steps) if i != sign_in)
-    assert "steps.password-preflight.outcome == 'success'" in steps[sign_in]["if"]
+    assert len(re.findall(r"\$\{\{\s*secrets\b", text)) == 2
+    assert text.count("APP_REVIEW_DEMO_PASSWORD") == 2
+    for i, name in ((transcribe, "REHEARSAL_VOICE_PASSWORD"), (sign_in, "TEST_RUNNER_REHEARSAL_PASSWORD")):
+        assert all(name not in str(step) for j, step in enumerate(steps) if j != i)
+        assert "steps.password-preflight.outcome == 'success'" in steps[i]["if"]
+        assert "runner.debug != '1'" in steps[i]["if"]
+    assert "steps.voice-transcribe.outcome == 'success'" in steps[sign_in]["if"]
+    assert '"$GITHUB_SHA:ios/scripts/review_voice_probe.py"' in steps[2]["run"]
+    assert '"$PRIVATE_DIR/voice.log" 2>/dev/null' in steps[transcribe]["run"]
     assert "report.py" not in steps[sign_in]["run"]
     assert "raw-rehearsal.log\" 2>&1" in steps[sign_in]["run"]
     assert steps[-1]["if"] == "${{ always() }}"

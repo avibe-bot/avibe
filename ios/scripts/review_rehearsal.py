@@ -35,7 +35,14 @@ LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
     + rb") result=(passed|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
     rb"detail=(ok|config|not_hittable|not_signed_in|not_found|wrong_landing|no_bubble|no_reply|"
-    rb"unavailable|consent_state_unproven|after_failure|test_issue)"
+    rb"unavailable|consent_state_unproven|consent_granted|after_failure|test_issue)"
+)
+VOICE_STEP = "voice_transcribe"
+VOICE_LINE = re.compile(
+    rb"\[rehearsal\] step=voice_transcribe result=(passed|failed|skipped) "
+    rb"http=(0|[1-5][0-9]{2}) chars=(0|[1-9][0-9]{0,2}) words_match=(true|false) ms=(0|[1-9][0-9]{0,5}) "
+    rb"detail=(ok|consent_not_granted|asr_unavailable|missing_password|signin_failed|interaction_required|"
+    rb"oidc|rate_limited|http_error|network|protocol|timeout|audio_failed|empty_transcript|words_mismatch|internal)"
 )
 LINE_LIMIT = 256
 MAX_LOG = 32 * 1024 * 1024
@@ -84,7 +91,7 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str]]:
         elif result == "failed":
             valid = detail == "test_issue" or detail in FAILURES[step].split()
         else:
-            valid = step == "voice_consent" and detail in ("unavailable", "consent_state_unproven")
+            valid = step == "voice_consent" and detail in ("unavailable", "consent_state_unproven", "consent_granted")
         if not valid:
             break
         failed |= result == "failed"
@@ -97,14 +104,56 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str]]:
     return records
 
 
-def report(log: Path, status: str) -> int:
+def read_voice(log: Path, preflight: str, status: str) -> tuple[str, int, int, str, int, str]:
+    def failure(detail):
+        return "failed", 0, 0, "false", 0, detail
+
+    if preflight != "success":
+        return failure("preflight_blocked")
+    try:
+        with log.open("rb") as stream:
+            raw = stream.read(LINE_LIMIT + 1)
+        match = VOICE_LINE.fullmatch(raw[:-1]) if raw.endswith(b"\n") else None
+        if not match:
+            return failure("missing_evidence")
+        result, http, chars, words, ms, detail = (field.decode("ascii") for field in match.groups())
+        http, chars, ms = int(http), int(chars), int(ms)
+        success = 200 <= http < 300
+        if result == "passed":
+            valid = detail == "ok" and success and words == "true" and chars >= 13
+        elif result == "skipped":
+            valid = detail == "consent_not_granted" and (success or http == 403) and words == "false" and chars == 0
+        elif words != "false":
+            valid = False
+        elif detail == "words_mismatch":
+            valid = success and chars > 0
+        else:
+            valid = chars == 0 and (
+                (detail in {"network", "timeout", "audio_failed", "missing_password", "internal"} and http == 0)
+                or (detail == "empty_transcript" and (success or http == 422))
+                or (detail == "asr_unavailable" and success)
+                or (detail == "rate_limited" and http == 429)
+                or (detail == "interaction_required" and http in {200, 302, 303, 307, 308, 403})
+                or (detail in {"signin_failed", "oidc", "http_error"} and http >= 100)
+                or detail == "protocol"
+            )
+        if (not valid or status not in {"success", "failure"}
+                or (status == "failure" and result != "failed")):
+            return failure("missing_evidence")
+        return result, http, chars, words, ms, detail
+    except OSError:
+        return failure("missing_evidence")
+
+
+def report(directory: Path, preflight: str, voice_status: str, status: str) -> int:
+    voice, http, chars, words, ms, detail = read_voice(directory / "voice.log", preflight, voice_status)
+    print(f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
+          f"words_match={words} ms={ms} detail={detail}", flush=True)
     records = []
     diagnostic = "missing_evidence"
-    if status == "blocked":
-        diagnostic = "preflight_blocked"
-    else:
+    if preflight == "success" and voice_status == "success":
         try:
-            with log.open("rb") as stream:
+            with (directory / "raw-rehearsal.log").open("rb") as stream:
                 records = read_steps(stream)
         except (OSError, ValueError):
             pass
@@ -112,17 +161,19 @@ def report(log: Path, status: str) -> int:
             diagnostic = "test_error"
             if len(records) == len(STEPS) and all(result != "failed" for result, _, _ in records):
                 records.pop()  # A runner failure after the last line must not yield a green run.
-    failed_step = "none"
+    ui_failure = "none"
+    ui_blocked = preflight != "success" or voice_status != "success"
     for index, step in enumerate(STEPS):
-        if failed_step != "none":
+        if ui_blocked or ui_failure != "none":
             result, ms, detail = "skipped", 0, "after_failure"
         elif index < len(records):
             result, ms, detail = records[index]
         else:
             result, ms, detail = "failed", 0, diagnostic
         if result == "failed":
-            failed_step = step
+            ui_failure = step
         print(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}", flush=True)
+    failed_step = VOICE_STEP if voice == "failed" else ui_failure
     overall = "passed" if failed_step == "none" else "failed"
     print(f"[rehearsal] overall={overall} failed_step={failed_step}", flush=True)
     return int(failed_step != "none")
@@ -255,8 +306,8 @@ def main(args: list[str]) -> int:
             return int(not isinstance(value, str) or not allowed_origin(value))
         except (KeyError, OSError, TypeError, ValueError):
             return 1
-    if len(args) == 3 and args[0] == "report":
-        return report(Path(args[1]), args[2])
+    if len(args) == 5 and args[0] == "report":
+        return report(Path(args[1]), args[2], args[3], args[4])
     if len(args) == 3 and args[0] == "preflight":
         marker = sys.stdin.buffer.read(33)
         result = preflight(Path(args[1]), marker, args[2])

@@ -14,7 +14,7 @@ on:
         default: "https://demo-app.avibe.bot"
         type: string
       voice_consent_probe:
-        description: "Opt in only after a fresh read-only check that the shared account has not granted consent"
+        description: "Check the consent prompt only if this run confirms no prior grant"
         default: false
         required: false
         type: boolean
@@ -76,8 +76,9 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
           git merge-base --is-ancestor "$SOURCE_SHA" origin/master
           mkdir "$PRIVATE_DIR"
-          # Always use the report script from the workflow revision, not the selected source.
+          # Use trusted workflow-revision scripts, not scripts from the selected source.
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
+          git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
           [ -f ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ]
           [ -d "$DEVELOPER_DIR" ]
@@ -273,13 +274,27 @@ jobs:
             *) exit 1 ;;
           esac
 
+      - name: Check instance voice transcription
+        id: voice-transcribe
+        if: ${{ success() && steps.password-preflight.outcome == 'success' && runner.debug != '1' }}
+        timeout-minutes: 4
+        env:
+          REHEARSAL_VOICE_PASSWORD: ${{ secrets.APP_REVIEW_DEMO_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          # No raw HTTP diagnostics or process output goes to the job log.
+          /usr/bin/python3 -I "$PRIVATE_DIR/voice.py" > "$PRIVATE_DIR/voice.log" 2>/dev/null
+
       - name: Sign in and rehearse the review path
         id: signin
-        if: ${{ success() && steps.password-preflight.outcome == 'success' && runner.debug != '1' }}
+        if: ${{ success() && steps.password-preflight.outcome == 'success' && steps.voice-transcribe.outcome == 'success' && runner.debug != '1' }}
         timeout-minutes: 12
         env:
           TEST_RUNNER_REHEARSAL_PASSWORD: ${{ secrets.APP_REVIEW_DEMO_PASSWORD }}
           TEST_RUNNER_REHEARSAL_VOICE_CONSENT_PROBE: ${{ inputs.voice_consent_probe }}
+          TEST_RUNNER_REHEARSAL_VOICE_CONSENT_STATE: ${{ steps.voice-transcribe.outputs.consent_state }}
         run: |
           set +x
           set -euo pipefail
@@ -302,11 +317,12 @@ jobs:
         timeout-minutes: 1
         env:
           PREFLIGHT: ${{ steps.password-preflight.outcome }}
+          VOICE_STATUS: ${{ steps.voice-transcribe.outcome }}
           TEST_STATUS: ${{ steps.signin.outputs.test_status }}
         run: |
           set -euo pipefail
-          if [ "$PREFLIGHT" != success ]; then TEST_STATUS=blocked; fi
-          /usr/bin/python3 -I "$PRIVATE_DIR/report.py" report "$PRIVATE_DIR/raw-rehearsal.log" "$TEST_STATUS"
+          /usr/bin/python3 -I "$PRIVATE_DIR/report.py" report \
+            "$PRIVATE_DIR" "$PREFLIGHT" "$VOICE_STATUS" "$TEST_STATUS"
 
       - name: Remove the signed-in App, simulator, and private evidence
         if: ${{ always() }}

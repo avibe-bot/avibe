@@ -15,7 +15,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private enum Detail: String {
         case ok, unavailable, config, notFound = "not_found", notHittable = "not_hittable"
-        case consentStateUnproven = "consent_state_unproven"
+        case consentStateUnproven = "consent_state_unproven", consentGranted = "consent_granted"
         case notSignedIn = "not_signed_in", wrongLanding = "wrong_landing", noBubble = "no_bubble"
         case noReply = "no_reply", afterFailure = "after_failure", testIssue = "test_issue"
     }
@@ -123,9 +123,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 ? (.passed, .ok) : (.failed, .noReply)
         }
         step(.voiceConsent) {
-            // A fresh simulator does not reset the shared demo account's answer. With an existing
-            // grant a hold can start a recording, so the lead must explicitly opt in after checking.
-            guard ProcessInfo.processInfo.environment["REHEARSAL_VOICE_CONSENT_PROBE"] == "true" else {
+            // A fresh simulator does not reset account consent. A hold with a grant can record.
+            let env = ProcessInfo.processInfo.environment
+            let consentState = env["REHEARSAL_VOICE_CONSENT_STATE"]
+            if consentState == "granted" { return (.skipped, .consentGranted) }
+            guard env["REHEARSAL_VOICE_CONSENT_PROBE"] == "true", consentState == "not_granted" else {
                 return (.skipped, .consentStateUnproven)
             }
             guard let box = composer(in: web), isEmpty(box), hittable(box) else { return (.skipped, .unavailable) }
