@@ -1885,12 +1885,21 @@ pre,
   -webkit-mask-image: var(--voice-overlay-halo-mask);
   mask-image: var(--voice-overlay-halo-mask);
 }
-/* Tight circular separation around each 68px arc target disc; fades cleanly inside 10px. */
+/* Tight circular separation around each 68px arc target disc; fades smoothly to transparent
+   inside the 10px halo (closest-side so 100% meets the circle edge with no hard rim). */
 .voice-target-halo {
+  --voice-target-halo-mask: radial-gradient(
+    closest-side,
+    #000 74%,
+    rgb(0 0 0 / 0.8) 81%,
+    rgb(0 0 0 / 0.44) 88%,
+    rgb(0 0 0 / 0.14) 94%,
+    transparent 100%
+  );
   inset: -10px;
   border-radius: 9999px;
-  -webkit-mask-image: radial-gradient(circle, #000 66%, rgb(0 0 0 / 0.4) 84%, transparent 100%);
-  mask-image: radial-gradient(circle, #000 66%, rgb(0 0 0 / 0.4) 84%, transparent 100%);
+  -webkit-mask-image: var(--voice-target-halo-mask);
+  mask-image: var(--voice-target-halo-mask);
 }
 /* The cancel target (a 56px ×, 8px gap, a 16px hint line) has one halo made of two ellipses
    joined: one around the ×, set a little above it and wide, so the page's header beside and above

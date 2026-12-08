@@ -158,6 +158,7 @@ export function MainBotHoldOverlay({
       heard={heard}
       interruptReason={hold.interruptReason}
       card={card}
+      onSend={hold.sendLocked ?? hold.sendInterrupted}
       onCancel={hold.cancelLocked ?? hold.discard}
       onEdit={hold.editLocked}
       dialogLabel={t('voice.to', { name: bot.name })}

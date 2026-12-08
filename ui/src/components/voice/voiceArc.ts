@@ -2,6 +2,8 @@
 // Matches the approved interactive prototype (radius 160 pt phone / 170 pt desktop, 50° either side,
 // 68 pt discs, 46 pt hit radius, 58 pt leave radius so targets never flicker).
 
+import { DESKTOP_MIN_WIDTH } from '../../lib/useIsDesktop';
+
 export type VoiceArcTarget = 'cancel' | 'lock' | 'edit';
 
 /** Where the pointer is during a live hold: at home (release sends), over one of the three arc
@@ -44,6 +46,33 @@ export type VoiceArcGeo = {
 
 export const VOICE_ARC_HIT_ENTER_PX = 46;
 export const VOICE_ARC_HIT_LEAVE_PX = 58;
+const VOICE_ARC_DISC_HALO_HALF_PX = 44; // 34 px disc radius + 10 px frosted halo
+
+export type MeasureVoiceArcOptions = {
+  wide?: boolean;
+  /** Viewport clientX of the press. On wide layouts (`root.width >= DESKTOP_MIN_WIDTH`),
+   *  centres the cluster horizontally on this coordinate, clamped to both the viewport
+   *  and `homeRect`'s column. Ignored on phone widths so narrow screens stay centred. */
+  anchorX?: number;
+};
+
+function clampWithin(value: number, min: number, max: number): number {
+  return min <= max ? Math.min(Math.max(value, min), max) : (min + max) / 2;
+}
+
+function clampHorizontalWithColumn(
+  desired: number,
+  fallbackCenter: number,
+  vpMin: number,
+  vpMax: number,
+  colMin: number,
+  colMax: number,
+): number {
+  const min = Math.max(vpMin, colMin);
+  const max = Math.min(vpMax, colMax);
+  if (min <= max) return Math.min(Math.max(desired, min), max);
+  return clampWithin(fallbackCenter, vpMin, vpMax);
+}
 
 export const LOCKED_MAX_SECONDS = 300;
 export const LOCKED_WARN_SECONDS = 270;
@@ -67,14 +96,19 @@ export function viewportArcRoot(): VoiceArcRoot {
 export function measureVoiceArc(
   homeRect: VoiceArcRect,
   root: VoiceArcRoot = viewportArcRoot(),
-  options: { wide?: boolean } = {},
+  options: MeasureVoiceArcOptions = {},
 ): VoiceArcGeo | null {
   if (homeRect.width <= 0 && homeRect.height <= 0) return null;
   const W = root.width;
   const H = root.height;
   if (W <= 0 || H <= 0) return null;
-  const wide = options.wide ?? W >= 768;
-  const pxRaw = homeRect.left - root.left + homeRect.width / 2;
+  const wide = options.wide ?? W >= DESKTOP_MIN_WIDTH;
+  const colL = homeRect.left - root.left;
+  const colR = homeRect.right - root.left;
+  const colW = Math.max(0, colR - colL);
+  const colCenter = colL + colW / 2;
+  const followAnchorX = options.anchorX !== undefined && Number.isFinite(options.anchorX) && W >= DESKTOP_MIN_WIDTH;
+  const pxRaw = followAnchorX ? options.anchorX! - root.left : colCenter;
   const pbRaw = root.bottom - (homeRect.top + homeRect.height / 2);
   const angleDeg = W < 340 ? 42 : 50;
   const a = (angleDeg * Math.PI) / 180;
@@ -85,11 +119,24 @@ export function measureVoiceArc(
     const R = 128;
     const dx = R * Math.sin(a);
     const dy = R * Math.cos(a);
-    const desiredPx = wide && pxRaw < 240 ? homeRect.right - root.left + dx + 56 : pxRaw;
-    const px = Math.min(Math.max(desiredPx, dx + 40), W - dx - 40);
+    const desiredPx = !followAnchorX && wide && pxRaw < 240 ? homeRect.right - root.left + dx + 56 : pxRaw;
+    const px = followAnchorX
+      ? clampHorizontalWithColumn(
+          desiredPx,
+          colCenter,
+          dx + 40,
+          W - dx - 40,
+          colL + dx + VOICE_ARC_DISC_HALO_HALF_PX,
+          colR - dx - VOICE_ARC_DISC_HALO_HALF_PX,
+        )
+      : Math.min(Math.max(desiredPx, dx + 40), W - dx - 40);
     const pb = Math.min(pbRaw, Math.max(120, H - (homeRect.bottom + 340)));
-    const cardW = Math.min(wide ? 448 : 560, W - 40);
+    const baseCardW = Math.min(wide ? 448 : 560, W - 40);
+    const cardW = followAnchorX ? Math.min(baseCardW, Math.max(280, colW)) : baseCardW;
     const cardB = Math.min(H - 220, pb + R + 34 + 16);
+    const cardL = followAnchorX
+      ? clampHorizontalWithColumn(px - cardW / 2, colCenter - cardW / 2, 20, W - cardW - 20, colL, colR - cardW)
+      : Math.min(Math.max(px - cardW / 2, 20), W - cardW - 20);
     return {
       px,
       pb,
@@ -102,15 +149,15 @@ export function measureVoiceArc(
         edit: { x: px + dx, b: pb + dy },
       },
       home: {
-        l: homeRect.left - root.left,
-        r: homeRect.right - root.left,
+        l: colL,
+        r: colR,
         b0: root.bottom - homeRect.bottom,
         b1: root.bottom - homeRect.top,
       },
       hint: { x: px, b: Math.max(24, pb + dy - 56) },
       cardB,
       cardW,
-      cardL: Math.min(Math.max(px - cardW / 2, 20), W - cardW - 20),
+      cardL,
       rootLeft: root.left,
       rootBottom: root.bottom,
     };
@@ -120,9 +167,22 @@ export function measureVoiceArc(
   const R = Math.max(104, Math.min(wide ? 170 : 160, H - pb - 40 - 250));
   const dx = R * Math.sin(a);
   const dy = R * Math.cos(a);
-  const px = Math.min(Math.max(pxRaw, dx + 40), W - dx - 40);
-  const cardW = Math.min(560, W - 40);
+  const px = followAnchorX
+    ? clampHorizontalWithColumn(
+        pxRaw,
+        colCenter,
+        dx + 40,
+        W - dx - 40,
+        colL + dx + VOICE_ARC_DISC_HALO_HALF_PX,
+        colR - dx - VOICE_ARC_DISC_HALO_HALF_PX,
+      )
+    : Math.min(Math.max(pxRaw, dx + 40), W - dx - 40);
+  const baseCardW = Math.min(560, W - 40);
+  const cardW = followAnchorX ? Math.min(baseCardW, Math.max(280, colW)) : baseCardW;
   const cardB = pb + R + 34 + 16;
+  const cardL = followAnchorX
+    ? clampHorizontalWithColumn(px - cardW / 2, colCenter - cardW / 2, 20, W - cardW - 20, colL, colR - cardW)
+    : Math.min(Math.max(px - cardW / 2, 20), W - cardW - 20);
   return {
     px,
     pb,
@@ -135,15 +195,15 @@ export function measureVoiceArc(
       edit: { x: px + dx, b: pb + dy },
     },
     home: {
-      l: homeRect.left - root.left,
-      r: homeRect.right - root.left,
+      l: colL,
+      r: colR,
       b0: root.bottom - homeRect.bottom,
       b1: root.bottom - homeRect.top,
     },
     hint: { x: px, b: root.bottom - homeRect.top + 26 },
     cardB,
     cardW,
-    cardL: Math.min(Math.max(px - cardW / 2, 20), W - cardW - 20),
+    cardL,
     rootLeft: root.left,
     rootBottom: root.bottom,
   };
@@ -189,7 +249,7 @@ export function fallbackVoiceArc(
   entry: 'composer' | 'avatar',
   root: VoiceArcRoot = viewportArcRoot(),
 ): VoiceArcGeo {
-  const wide = root.width >= 768;
+  const wide = root.width >= DESKTOP_MIN_WIDTH;
   const homeRect: VoiceArcRect = entry === 'avatar'
     ? {
         left: root.width / 2 - 27,
