@@ -1,6 +1,7 @@
 """Controls for the guard; no source fixture certifies a published binary."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from io import BytesIO
 import hashlib
 import json
@@ -475,10 +476,13 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
 
 
 @pytest.mark.parametrize('strict,missing,expected', [(False, [], False), (False, ['messages'], True), (True, [], True)])
-def test_tagged_release_requires_refusal_only_for_exact_promise_or_missing_schema(tmp_path, monkeypatch,
+def test_tagged_release_requires_refusal_only_for_exact_promise_or_missing_schema(tmp_path, monkeypatch, capsys,
                                                                                strict, missing, expected):
+    from scripts import sqlite_proof_capacity as capacity
+
     predecessor, writer, candidate, _ = _source_control(monkeypatch, tmp_path, None)
     source_probe = contract.run_probe
+    calls = []
 
     def probe(python, action, home):
         result = source_probe(python, action, home)
@@ -487,13 +491,28 @@ def test_tagged_release_requires_refusal_only_for_exact_promise_or_missing_schem
     def ordinary(python, home, *, required):
         assert python == candidate and home == tmp_path
         assert required is expected
-        raise RuntimeError('ordinary requirement observed')
+        calls.append('ordinary')
+        return required
 
+    @contextmanager
+    def constrained(*args, **kwargs):
+        calls.append('constrain')
+        yield {'main_allocated_bytes': 400}
+
+    def cross(*args, **kwargs):
+        assert kwargs['refused'] is expected
+        calls.append('service-start')
+        return 4
+
+    monkeypatch.setattr(capacity, 'constrain', constrained)
+    monkeypatch.setattr(capacity, 'volume_numbers', lambda *args: {'available_bytes': 273})
     monkeypatch.setattr(contract, 'run_probe', probe)
     monkeypatch.setattr(contract, '_ordinary_command', ordinary)
-    with pytest.raises(RuntimeError, match='ordinary requirement observed'):
-        contract.verify_predecessor(predecessor, tmp_path, expected_version='source-control',
-                                    candidate=candidate, history_python=writer, strict=strict, release_mode=True)
+    monkeypatch.setattr(contract, '_cross_and_reopen', cross)
+    assert contract.verify_predecessor(predecessor, tmp_path, expected_version='source-control',
+                                       candidate=candidate, history_python=writer, strict=strict, release_mode=True)[0] == 4
+    assert calls == ['constrain', 'ordinary', *([] if expected else ['constrain']), 'service-start']
+    assert ('"free_bytes_after_ordinary_admission": 273' in capsys.readouterr().out) is (not expected)
 
 
 @pytest.mark.parametrize('strict', [False, True])

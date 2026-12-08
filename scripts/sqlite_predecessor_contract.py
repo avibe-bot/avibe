@@ -817,7 +817,7 @@ def _require_same_inodes(home: Path, source: dict) -> None:
 
 
 def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict, *, strict: bool, seed: dict) -> int | None:
-    from scripts.sqlite_proof_capacity import check_window, constrain, used_bytes
+    from scripts.sqlite_proof_capacity import check_window, constrain, used_bytes, volume_numbers
 
     volume = _capacity_volume()
     profile, run_id = (seed[key] for key in ('profile', 'run_id'))
@@ -844,21 +844,36 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         raise RuntimeError('Device move floor changed after transplanting the seed')
     env = _probe_env(home)
     (home / 'state/backups').mkdir(exist_ok=True)
+    refusal_required = strict or bool(missing)
     with constrain(volume, home, env, floor=floor) as baseline:
         print(json.dumps({'cut_release_run': run_id, 'exercise_capacity': baseline}), flush=True)
         before_used = used_bytes(volume)
-        refused = _ordinary_command(candidate, home, required=strict or bool(missing))
+        refused = _ordinary_command(candidate, home, required=refusal_required)
         after_used = used_bytes(volume)
+        if refused != refusal_required:
+            raise RuntimeError('Ordinary command did not match the required admission policy')
         if refused and before_used != after_used:
             raise RuntimeError('Refused ordinary command changed the bounded volume used bytes')
         _require_same_inodes(home, source)
         _require_position(db, profile['parent'], 3)
-        check_window(volume, db, floor)
         print(json.dumps({'cut_release_run': run_id,
                           'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
                           'ordinary_used_bytes': [before_used, after_used]}), flush=True)
+        if refused:
+            check_window(volume, db, floor)
+            return _cross_and_reopen(python, candidate, home, reader, strict=strict, seed=seed, source=source,
+                                     probe=probe, head=head, refused=True, probe_tools=probe_tools)
+        print(json.dumps({'cut_release_run': run_id, 'free_bytes_after_ordinary_admission':
+                          volume_numbers(volume, floor, baseline['main_allocated_bytes'])['available_bytes']}), flush=True)
+
+    # A legal opener can change its own SQLite/WAL footprint. Its used bytes
+    # are reported, but it is not a refusal. Establish a new capacity baseline
+    # for the service, on the same final mount and inodes, after that command.
+    with constrain(volume, home, env, floor=floor) as baseline:
+        _require_same_inodes(home, source)
+        print(json.dumps({'cut_release_run': run_id, 'service_capacity_after_admission': baseline}), flush=True)
         return _cross_and_reopen(python, candidate, home, reader, strict=strict, seed=seed, source=source,
-                                 probe=probe, head=head, refused=refused, probe_tools=probe_tools)
+                                 probe=probe, head=head, refused=False, probe_tools=probe_tools)
 
 
 def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, probe, head, refused, probe_tools):
