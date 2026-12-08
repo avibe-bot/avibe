@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from io import BytesIO
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import sqlite3
@@ -280,38 +281,80 @@ def test_wrong_previous_binary_is_rejected_before_any_store_write(tmp_path, monk
     assert not (tmp_path / 'state').exists()
 
 
-@pytest.mark.parametrize('failure', [None, 'unrelated', 'success', 'bytes', 'wal', 'pairing', 'state-sibling', 'empty-backup'])
-def test_requires_actual_refusal_payload_and_unchanged_bytes(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('effect,error', [
+    (None, None), ('empty-wal/shm', None), ('new-stamp', None), ('changed-stamp', None),
+    ('header-only-wal', None), ('wal-with-frames', 'zero-frame'), ('invalid-header', 'zero-frame'),
+    ('unrelated', 'did not refuse'), ('success', 'did not refuse'), ('journal', 'Rollback journal'),
+    ('bytes', 'changed protected bytes'), ('pairing', 'changed protected bytes'),
+    ('state-sibling', 'changed protected bytes'), ('other-lock', 'changed protected bytes'),
+    ('empty-backup', 'changed protected bytes'), ('removed-stamp', 'removed, replaced'),
+    ('chmod-stamp', 'changed metadata'), ('symlink-lock', 'regular, single-link PID'),
+    ('arbitrary-stamp', 'regular, single-link PID'),
+])
+def test_requires_actual_refusal_and_only_permitted_side_effects(tmp_path, monkeypatch, effect, error):
+    from contextlib import closing
+
     db = tmp_path / 'state/vibe.sqlite'
     db.parent.mkdir()
     db.write_bytes(b'main')
+    wal = db.with_name('vibe.sqlite-wal')
+    shm = db.with_name('vibe.sqlite-shm')
+    lock = db.with_name('migration.lock')
     config = tmp_path / 'config/config.json'
     config.parent.mkdir()
     config.write_bytes(b'pairing')
+    if effect in ('changed-stamp', 'removed-stamp', 'chmod-stamp'):
+        lock.write_bytes(b'75')
+    initial_stamp = lock.stat().st_blocks * 512 if lock.exists() else 0
     payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed'}
 
     def command(args, **kwargs):
         assert args[3:] == ['task', 'list', '--global']
-        if failure == 'bytes':
+        if effect == 'bytes':
             db.write_bytes(b'changed main')
-        if failure == 'wal':
-            db.with_name('vibe.sqlite-wal').write_bytes(b'sidecar')
-        if failure == 'pairing':
+        if effect in ('header-only-wal', 'wal-with-frames', 'invalid-header'):
+            generated = tmp_path / 'wal-source.sqlite'
+            with closing(sqlite3.connect(generated)) as conn:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('CREATE TABLE witness(n)')
+                raw = generated.with_name('wal-source.sqlite-wal').read_bytes()
+            assert len(raw) > 32
+            wal.write_bytes(raw if effect == 'wal-with-frames' else b'x' * 32 if effect == 'invalid-header' else raw[:32])
+        if effect == 'empty-wal/shm':
+            wal.touch()
+            shm.write_bytes(b'x' * 32768)
+        if effect == 'journal':
+            db.with_name('vibe.sqlite-journal').touch()
+        if effect in ('new-stamp', 'changed-stamp'):
+            lock.write_bytes(b'1234')
+        if effect == 'removed-stamp':
+            lock.unlink()
+        if effect == 'chmod-stamp':
+            lock.chmod(0o400)
+        if effect == 'symlink-lock':
+            lock.symlink_to(config)
+        if effect == 'arbitrary-stamp':
+            lock.write_bytes(b'not a PID')
+        if effect == 'other-lock':
+            db.with_name('other-migration.lock').write_bytes(b'1234')
+        if effect == 'pairing':
             config.write_bytes(b'changed pairing')
-        if failure == 'state-sibling':
+        if effect == 'state-sibling':
             db.with_name('side.sqlite3').write_bytes(b'new file')
-        if failure == 'empty-backup':
+        if effect == 'empty-backup':
             (db.parent / 'backups' / 'empty').mkdir(parents=True)
-        if failure == 'unrelated':
+        if effect == 'unrelated':
             payload['code'] = 'service_unavailable'
-        return SimpleNamespace(returncode=0 if failure == 'success' else 1, stdout='', stderr=json.dumps(payload))
+        return SimpleNamespace(returncode=0 if effect == 'success' else 1, stdout=b'', stderr=json.dumps(payload).encode())
 
     monkeypatch.setattr(contract.subprocess, 'run', command)
-    if failure:
-        with pytest.raises(RuntimeError, match='did not refuse|changed protected bytes'):
-            contract._ordinary_command(tmp_path / 'bin/python', tmp_path, required=True)
+    args = dict(required=True, block_size=os.statvfs(tmp_path).f_frsize)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            contract._ordinary_command(tmp_path / 'bin/python', tmp_path, **args)
     else:
-        assert contract._ordinary_command(tmp_path / 'bin/python', tmp_path, required=True)
+        growth = contract._ordinary_command(tmp_path / 'bin/python', tmp_path, **args)
+        assert growth == sum(p.stat().st_blocks * 512 for p in (wal, shm, lock) if p.exists()) - initial_stamp
 
 
 @pytest.mark.parametrize('required,write', [(True, None), (False, None), (False, 'vibe.sqlite-shm'), (False, 'vibe.sqlite-wal')])
@@ -337,10 +380,10 @@ def test_installed_ordinary_launcher_does_not_cache_imports_or_allow_protected_w
     )
     entrypoint.chmod(0o755)
     if write == 'vibe.sqlite-wal':
-        with pytest.raises(RuntimeError, match='Admitted ordinary read changed protected bytes'):
-            contract._ordinary_command(python, home, required=required)
+        with pytest.raises(RuntimeError, match='zero-frame'):
+            contract._ordinary_command(python, home, required=required, block_size=os.statvfs(home).f_frsize)
     else:
-        assert contract._ordinary_command(python, home, required=required) is required
+        assert contract._ordinary_command(python, home, required=required, block_size=os.statvfs(home).f_frsize) >= 0
     assert not list(binary.rglob('*.pyc'))
 
 
@@ -470,6 +513,9 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
         if action == 'identity' and fallback:
             return identity
         if action == 'seed-phone':
+            private = root / 'state/mobile/mobile.sqlite3'
+            private.parent.mkdir(exist_ok=True)
+            private.touch()
             return {**identity, 'version': 'historical-control', 'storage': str(writer.parent.parent / 'storage/__init__.py'),
                     'paired_device': 'phone'}
         if action in ('seed-bulk-history', 'read-bulk-history'):
@@ -549,12 +595,12 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
 
     monkeypatch.setattr(runpy, 'run_path', run_path)
     monkeypatch.setattr(contract, '_capacity_volume', lambda: home)
-    capacity_facts = {'available_bytes': 273, 'used_bytes_before': 100}
+    capacity_facts = {'available_bytes': 273, 'used_bytes_before': 100, 'filesystem_block_bytes': 4096}
     monkeypatch.setattr(capacity, 'constrain', lambda *a, **k: nullcontext(capacity_facts))
     monkeypatch.setattr(capacity, 'check_window', lambda *a, **k: capacity_facts)
     monkeypatch.setattr(contract, 'run_probe', source_probe)
     monkeypatch.setattr(contract, '_run_candidate_service', source_preparation)
-    monkeypatch.setattr(contract, '_ordinary_command', lambda *args, required: required)
+    monkeypatch.setattr(contract, '_ordinary_command', lambda *args, **kwargs: 0)
     assert migrations.alembic_dir().is_relative_to(contract.ROOT)
     return predecessor, writer, candidate, used
 
@@ -600,28 +646,33 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
     calls = []
 
     def probe(python, action, home):
-        if python == candidate and action == 'held-schema':
-            # Run the real probe against the fixture's on-disk Alembic graph
-            # and released parent stamp, not a stubbed policy result.
+        if python == candidate and action == 'parent-upgrade-path':
+            # The actual installed graph, without opening the held database.
             with monkeypatch.context() as m:
                 m.setattr(migrations, 'alembic_config', lambda *a: cfg)
+                m.setattr(contract.sqlite3, 'connect', lambda *a, **k: pytest.fail('graph probe opened the held DB'))
                 return contract._probe(action, home)
         result = source_probe(python, action, home)
         if python == candidate and action == 'contract-profile':
             return {**result, 'revision': late if later else cut}
         return result
 
-    def ordinary(python, home, *, required):
+    def ordinary(python, home, *, required, block_size):
         assert python == candidate and home == tmp_path
-        assert required is later
+        assert required is later and block_size == 4096
         calls.append('ordinary')
-        return required
+        return 32768 if later else 0
+
+    def position(*args):
+        if 'ordinary' in calls:
+            calls.append('position')
+        original_position(*args)
 
     @contextmanager
     def constrained(*args, **kwargs):
         calls.append('constrain')
         try:
-            yield {'used_bytes_before': 100}
+            yield {'used_bytes_before': 100, 'filesystem_block_bytes': 4096}
         finally:
             calls.append('release-constraint')
 
@@ -629,7 +680,7 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
         calls.append(stage)
         if failure == stage:
             raise RuntimeError(f'Actual free space is outside the proof window: {stage}')
-        used = 101 if failure == 'used-bytes' else 100
+        used = 100 + (32768 if later else 0) + (4096 if failure == 'used-bytes' else 0)
         return {'available_bytes': 273, 'used_bytes_before': used}
 
     def cross(*args, **kwargs):
@@ -642,12 +693,14 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
     monkeypatch.setattr(capacity, 'check_window', check_window)
     monkeypatch.setattr(contract, 'run_probe', probe)
     monkeypatch.setattr(contract, '_ordinary_command', ordinary)
+    original_position = contract._require_position
+    monkeypatch.setattr(contract, '_require_position', position)
     monkeypatch.setattr(contract, '_cross_and_reopen', cross)
     args = dict(expected_version='source-control', candidate=candidate, history_python=writer,
                 strict=strict, release_mode=True)
-    stages = ['after ordinary opener', 'after held position verification']
+    stages = ['after ordinary opener', 'position', 'after held position verification']
     if failure == 'used-bytes':
-        with pytest.raises(RuntimeError, match='Refused ordinary command changed the bounded volume used bytes'):
+        with pytest.raises(RuntimeError, match='grew the bounded volume beyond SQLite side-file'):
             contract.verify_predecessor(predecessor, tmp_path, **args)
         assert calls == ['constrain', 'ordinary', stages[0], 'release-constraint']
     elif failure:

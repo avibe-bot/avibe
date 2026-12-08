@@ -419,9 +419,9 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
     assert builders == set(expected_tags)
 
 
-@pytest.mark.parametrize("activate", ["true", "false"])
+@pytest.mark.parametrize('activate,observe', [('true', 'false'), ('false', 'false'), ('false', 'true')])
 @pytest.mark.parametrize("status", [0, 42])
-def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status, activate):
+def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status, activate, observe):
     action = yaml.safe_load(
         (ROOT / ".github/actions/sqlite-predecessor-contract/action.yml").read_text(encoding="utf-8")
     )
@@ -431,7 +431,9 @@ def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status,
     step, = action["runs"]["steps"]
     assert step["shell"] == "bash" and not step.get("continue-on-error")
     assert not step.get('if'), 'Missing proof prerequisites must fail, not skip'
-    assert step["env"] == {"RELEASE_TAG": "${{ inputs.release-tag }}", "ACTIVATE": "${{ inputs.activate }}"}
+    assert action['inputs']['observe-no-shm']['default'] == 'false'
+    assert step['env'] == {'RELEASE_TAG': '${{ inputs.release-tag }}', 'ACTIVATE': '${{ inputs.activate }}',
+                           'OBSERVE_NO_SHM': '${{ inputs.observe-no-shm }}'}
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     planted = dict.fromkeys(("GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
@@ -445,16 +447,20 @@ def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status,
     result = subprocess.run(
         ["bash", "-c", step["run"] + "\ntouch packaging-reached"], cwd=tmp_path,
         env={"PATH": os.defpath, "GITHUB_REPOSITORY": "fixture/repo", "RUNNER_TEMP": str(tmp_path),
-             "RELEASE_TAG": "gh-v3.2.13rc1", "ACTIVATE": activate, **planted}, capture_output=True, text=True,
+             'RELEASE_TAG': 'gh-v3.2.13rc1', 'ACTIVATE': activate, 'OBSERVE_NO_SHM': observe, **planted}, capture_output=True, text=True,
     )
     assert result.returncode == status, result.stdout + result.stderr
     args = ["--repo", "fixture/repo", "--release-tag", "gh-v3.2.13rc1"]
-    assert (tmp_path / "arguments.txt").read_text().splitlines() == args + (["--activate"] if activate == "true" else [])
+    if activate == 'true':
+        args.append('--activate')
+    if observe == 'true':
+        args.append('--observe-no-shm')
+    assert (tmp_path / 'arguments.txt').read_text().splitlines() == args
     assert (tmp_path / "packaging-reached").exists() == (status == 0)
     (scripts / "run_sqlite_predecessor_contract.sh").unlink()
     missing = subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path,
                              env={"PATH": os.defpath, "GITHUB_REPOSITORY": "fixture/repo", "RUNNER_TEMP": str(tmp_path),
-                                  "RELEASE_TAG": "gh-v3.2.13rc1", "ACTIVATE": activate}, capture_output=True)
+                                  'RELEASE_TAG': 'gh-v3.2.13rc1', 'ACTIVATE': activate, 'OBSERVE_NO_SHM': observe}, capture_output=True)
     assert missing.returncode != 0
 
 
@@ -471,7 +477,11 @@ def test_predecessor_rehearsal_has_no_publish_authority():
     checkout = job['steps'][0]
     assert checkout['uses'] == _step(_job('publish.yml', 'build'), 'Checkout')['uses'].split()[0]
     assert checkout['with'] == {'ref': '${{ github.event.pull_request.head.sha || github.sha }}', 'persist-credentials': False}
-    gate = job['steps'][-1]
+    gate, artifact = job['steps'][-2:]
+    assert gate['with']['observe-no-shm'] == 'true'
+    assert not gate.get('continue-on-error')
+    assert artifact['if'] == '${{ !cancelled() }}' and artifact['continue-on-error'] is True
+    assert artifact['with']['path'] == '${{ runner.temp }}/sqlite-proof-no-shm.json'
     assert gate['uses'] == './.github/actions/sqlite-predecessor-contract' and gate['with']['activate'] == 'false'
     assert gate['with']['release-tag'] == '${{ inputs.release-tag }}'
     assert workflow[True]['workflow_dispatch']['inputs']['release-tag']['required'] is False

@@ -238,18 +238,28 @@ The `sqlite-predecessor-contract` action runs before release packaging, not on
 start or update. It seeds a paired home with compact history using the
 checksum-verified public `v3.2.11` wheel. The released seed is transplanted to
 a fresh, bounded ext4 loop volume before the baseline; home, staging and
-backups share that capacity. The installed candidate's Alembic graph is checked
-against the held home's revision: application revisions pending beyond the
-device cut require an ordinary command to refuse with
-`service_update_pending/not_executed`, leaving protected files and used volume
-bytes unchanged. If only the device cut is pending, refusal is not applicable:
-the read-only command must succeed without changing protected files (apart
-from SQLite's transient shared-memory index). It runs with bytecode writes
-disabled; the capacity window is rechecked before service without releasing or
-retuning the reserve. The installed candidate's actual service must reach readiness in
-place, with history and pairing intact. Independent SQL against the old layout
-supplies the expected device projection rows. The guard checks both retained
-images, reports their measured sizes, and must reject a missing device row.
+backups share that capacity. Before any verifier opens the held DB, the
+installed candidate's Alembic graph identifies the path from the released
+parent. If application revisions are pending beyond the device cut, the
+ordinary CLI must refuse with `service_update_pending/not_executed`. The
+main DB and all other protected state/config bytes must match, except that
+SQLite's shared-memory index and an empty or valid header-only WAL may
+appear or change. No rollback journal is allowed. Only the regular
+`state/migration.lock` may be created or have its PID stamp changed; no
+other lock file is exempt. Observed volume growth is capped by the actual
+increase in allocated blocks for just those files: at most 32 KiB of SHM,
+one 32-byte WAL header and one PID stamp, each rounded to the filesystem
+block size (40,960 B total on 4 KiB ext4, or 36,864 B if the lock already
+has its block). The proof does not remove the side files. If only the device
+cut is pending, refusal is not applicable: the ordinary read must succeed;
+the zero-frame WAL and SHM allowance applies but not a changed PID stamp.
+It runs with bytecode writes disabled. The held stamp and rows are verified
+after the opener; the capacity window is rechecked before service without
+releasing or retuning the reserve. The installed candidate's service must
+reach readiness in place, with history and pairing intact. Independent SQL
+against the old layout supplies the expected device projection rows. The
+guard checks both retained images, reports their measured sizes, and must
+reject a missing device row.
 The constraint establishes that the update completes with less free space
 than the main DB's allocated size. It cannot rule out smaller temporary files.
 
@@ -264,7 +274,12 @@ After stable `v3.2.12` is public and before cutting `3.2.13`, manual dispatch of
 `sqlite-predecessor-rehearsal.yml` on the exact release candidate ref with the
 intended `release-tag` is required. Confirm the run's checked-out SHA matches
 the intended release SHA; a PR preview (including a skipped workflow) does
-not substitute for it.
+not substitute for it. On a candidate with later application revisions, the
+rehearsal separately tries the same installed CLI on a disposable bootstrap
+copy with less than 32 KiB free and no existing SHM allocation. It logs and
+uploads the observed stdout, stderr and exit code without rewriting the
+product's output. This diagnostic cannot satisfy or waive the required
+refusal check on the final volume.
 
 - `VERIFIED_PREDECESSOR_EPOCH` applies only to a compatible, tested published
   predecessor and the migration snapshot policy. Skipping a snapshot still

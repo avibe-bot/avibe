@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+import errno
 import hashlib
 import importlib.metadata
 import json
@@ -19,6 +20,8 @@ import re
 import runpy
 import shutil
 import sqlite3
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,12 @@ BULK_BATCH = 32
 BULK_TEXT = 'synthetic release proof. ' * 7000
 COMPACT_HISTORY_TAG = 'v3.2.11'
 ADDITIVE_WRITER_TAG = 'v3.2.9'
+REGISTRY_WAL = 'state/vibe.sqlite-wal'
+REGISTRY_SHM = 'state/vibe.sqlite-shm'
+REGISTRY_JOURNAL = 'state/vibe.sqlite-journal'
+MIGRATION_LOCK = 'state/migration.lock'
+WAL_HEADER_BYTES = 32
+SHM_REGION_BYTES = 32 * 1024
 STRICT_PREDECESSOR = 'v3.2.12'
 PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 EXTRA = {"opaque": ["future", {"value": 7}]}
@@ -150,24 +159,21 @@ def _probe(action: str, home: Path) -> dict:
         from storage.device_move_space import MOVE_FLOOR, _health_bytes
 
         return {**identity, 'floor_bytes': max(MOVE_FLOOR, _health_bytes(home / 'state/mobile'))}
-    if action == 'held-schema':
+    if action == 'parent-upgrade-path':
         from alembic.script import ScriptDirectory
         from storage.device_migration_target import device_boundary
 
         graph = ScriptDirectory.from_config(migrations.alembic_config(db))
         cut = device_boundary(graph)
         head = graph.get_current_head()
-        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
-            stamps = conn.execute('SELECT version_num FROM alembic_version').fetchall()
-        if cut is None or head is None or stamps != [(cut.down_revision,)]:
-            raise RuntimeError('Expected one released parent stamp and one installed cut-bearing head')
-        held = stamps[0][0]
-        pending = [item.revision for item in graph.iterate_revisions(head, held)]
+        if cut is None or head is None:
+            raise RuntimeError('Expected one installed cut-bearing head')
+        # Graph only: no SQLite open on the held home before the ordinary
+        # command. Its actual stamp and epoch are verified before service.
+        pending = [item.revision for item in graph.iterate_revisions(head, cut.down_revision)]
         if not pending or pending[-1] != cut.revision:
             raise RuntimeError('Installed upgrade path does not cross the device cut from the held parent')
-        # The cut itself moves device storage; it is not pending application
-        # schema. Every later revision must satisfy the ordinary refusal gate.
-        return {**identity, 'held_revision': held, 'candidate_head': head, 'pending_application': pending[:-1]}
+        return {**identity, 'parent_revision': cut.down_revision, 'candidate_head': head, 'pending_application': pending[:-1]}
     if action == 'additive-parent':
         from storage.device_migration_target import device_boundary
 
@@ -656,10 +662,13 @@ def _require_position(db: Path, revision: str, epoch: int) -> None:
         raise RuntimeError(f"Expected fixture at {revision} epoch {epoch}; found {stamps}, {marker}")
 
 
-def _protected_bytes(home: Path) -> dict[str, str]:
+def _protected_bytes(home: Path, *, ignore: set[str]) -> dict[str, str]:
     paths = [*(home / 'state').rglob('*'), *(home / 'config').rglob('*')]
     result = {}
     for path in paths:
+        relative = str(path.relative_to(home))
+        if relative in ignore:
+            continue
         if path.is_symlink():
             value = 'link:' + os.readlink(path)
         elif path.is_dir():
@@ -669,38 +678,102 @@ def _protected_bytes(home: Path) -> dict[str, str]:
                 value = hashlib.file_digest(file, 'sha256').hexdigest()
         else:
             value = 'special'
-        result[str(path.relative_to(home))] = value
+        result[relative] = value
     return result
 
 
-def _ordinary_command(python: Path, home: Path, *, required: bool) -> bool:
-    before = _protected_bytes(home)
-    result = subprocess.run([str(python), '-B', str(python.parent / 'vibe'), 'task', 'list', '--global'], cwd=home,
-                            env=_probe_env(home), capture_output=True, text=True, timeout=30)
+def _valid_wal_header(header: bytes) -> bool:
+    # Eight big-endian words. The magic selects the byte order of the
+    # checksum input, not of the two stored checksum words.
+    if len(header) != WAL_HEADER_BYTES:
+        return False
+    magic, version, page_size, _, _, _, first, second = struct.unpack('>8I', header)
+    if (magic not in (0x377F0682, 0x377F0683) or version != 3007000
+            or not 512 <= page_size <= 65536 or page_size & (page_size - 1)):
+        return False
+    words = struct.unpack('<6I' if magic == 0x377F0682 else '>6I', header[:24])
+    s0 = s1 = 0
+    for a, b in zip(words[::2], words[1::2]):
+        s0 = (s0 + a + s1) & 0xFFFFFFFF
+        s1 = (s1 + b + s0) & 0xFFFFFFFF
+    return (s0, s1) == (first, second)
+
+
+def _refusal_sidecar_allocation(home: Path, block_size: int) -> int:
+    if os.path.lexists(home / REGISTRY_JOURNAL):
+        raise RuntimeError('Rollback journal present around the refused ordinary command')
+    total = 0
+    for name, max_size in ((REGISTRY_WAL, WAL_HEADER_BYTES), (REGISTRY_SHM, SHM_REGION_BYTES)):
+        path = home / name
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise RuntimeError(f'Unexpected SQLite side-file type: {name}')
+        if name == REGISTRY_WAL and entry.st_size and (
+            entry.st_size != WAL_HEADER_BYTES or not _valid_wal_header(path.read_bytes())
+        ):
+            raise RuntimeError('Refusal WAL is not empty or a valid zero-frame header')
+        allocated = entry.st_blocks * 512
+        rounded_limit = ((entry.st_size + block_size - 1) // block_size) * block_size
+        if entry.st_size > max_size or allocated > rounded_limit:
+            raise RuntimeError(f'SQLite side file exceeds its refusal allocation bound: {name}')
+        total += allocated
+    return total
+
+
+def _migration_lock_stamp(home: Path, block_size: int) -> tuple[tuple, int] | None:
+    path = home / MIGRATION_LOCK
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return None
+    allocated = entry.st_blocks * 512
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or not 1 <= entry.st_size <= 10
+            or allocated > block_size or not re.fullmatch(rb'[1-9][0-9]*', path.read_bytes())):
+        raise RuntimeError('Refusal migration.lock is not a regular, single-link PID stamp')
+    return ((entry.st_dev, entry.st_ino, entry.st_mode, entry.st_uid, entry.st_gid), allocated)
+
+
+def _run_ordinary_cli(python: Path, home: Path, env: dict) -> subprocess.CompletedProcess:
+    return subprocess.run([str(python), '-B', str(python.parent / 'vibe'), 'task', 'list', '--global'],
+                          cwd=home, env=env, capture_output=True, timeout=30)
+
+
+def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: int) -> int:
+    """Enforce the selected CLI outcome and return permitted physical growth."""
+    env = _probe_env(home)
+    ignored = {REGISTRY_WAL, REGISTRY_SHM}
+    if required:
+        ignored.add(MIGRATION_LOCK)
+    before = _protected_bytes(home, ignore=ignored)
+    before_allocated = _refusal_sidecar_allocation(home, block_size)
+    before_lock = _migration_lock_stamp(home, block_size) if required else None
+    result = _run_ordinary_cli(python, home, env)
     if not required:
         if result.returncode != 0:
             raise RuntimeError(f'Schema-complete ordinary opener was not admitted: {result.stderr!r}')
-        # Read-only SQLite can maintain its shared-memory index. Do not allow
-        # changes to main/WAL bytes, pairing, config, backups or other state.
-        transient = 'state/vibe.sqlite-shm'
-        before.pop(transient, None)
-        after = _protected_bytes(home)
-        after.pop(transient, None)
-        if before != after:
+        if before != _protected_bytes(home, ignore=ignored):
             raise RuntimeError('Admitted ordinary read changed protected bytes')
-        return False
+        return max(0, _refusal_sidecar_allocation(home, block_size) - before_allocated)
     try:
         reason = json.loads(result.stderr)
-    except json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         reason = None
     if result.returncode != 1 or result.stdout or not isinstance(reason, dict) or (
         reason.get('schema_version'), reason.get('ok'), reason.get('kind'), reason.get('code'), reason.get('execution')
     ) != (1, False, 'error', 'service_update_pending', 'not_executed'):
         raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
                            f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
-    if _protected_bytes(home) != before:
-        raise RuntimeError('Refused candidate opener changed protected bytes')
-    return True
+    after_allocated = _refusal_sidecar_allocation(home, block_size)
+    if _protected_bytes(home, ignore=ignored) != before:
+        raise RuntimeError('Refused ordinary command changed protected bytes')
+    after_lock = _migration_lock_stamp(home, block_size)
+    if before_lock is not None and (after_lock is None or after_lock[0] != before_lock[0]):
+        raise RuntimeError('Refusal removed, replaced or changed metadata of migration.lock')
+    return max(0, after_allocated + (after_lock[1] if after_lock else 0)
+                  - before_allocated - (before_lock[1] if before_lock else 0))
 
 
 def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict,
@@ -822,7 +895,8 @@ def _seed_cut(candidate: Path, history_python: Path, home: Path) -> dict:
         probe(action)
     if probe('seed-bulk-history')['new_messages'] != BULK_MESSAGES:
         raise RuntimeError('Bulk fixture must be committed by the released application writer')
-    _require_position(db, profile['parent'], 3)
+    # Do not reopen SQLite after the final released writer closes. That could
+    # create side files which would then be copied into the exercise baseline.
     floor = _cut_probe('device-floor', candidate, profile, home)['floor_bytes']
     return dict(profile=profile, history=history, run_id=run_id, pairing=pairing, paired_device=paired_device, floor=floor)
 
@@ -847,19 +921,20 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         interpreter, identity = (candidate, profile) if role == 'candidate' else (python, reader)
         return _cut_probe(action, interpreter, identity, home)
 
-    _require_position(db, profile['parent'], 3)
-    held_schema = probe('held-schema', 'candidate')
+    path = probe('parent-upgrade-path', 'candidate')
     head = profile['revision'], profile['epoch']
     if (head[0] == profile['parent'] or head[1] < 4
-            or held_schema['held_revision'] != profile['parent'] or held_schema['candidate_head'] != head[0]):
-        raise RuntimeError('Candidate and held home do not match the cut-bearing service target')
-    refusal_required = bool(held_schema['pending_application'])
-    print(json.dumps({'cut_release_run': run_id, 'held_revision': held_schema['held_revision'],
-                      'candidate_head': head[0], 'pending_application': held_schema['pending_application']}), flush=True)
+            or path['parent_revision'] != profile['parent'] or path['candidate_head'] != head[0]):
+        raise RuntimeError('Candidate and released seed do not match the cut-bearing service target')
+    refusal_required = bool(path['pending_application'])
+    print(json.dumps({'cut_release_run': run_id, 'seed_revision': profile['parent'],
+                      'candidate_head': head[0], 'pending_application': path['pending_application']}), flush=True)
     if not refusal_required:
         print('candidate adds no pending schema: refusal not applicable', flush=True)
     probe_tools = runpy.run_path(str(Path(__file__).with_name('sqlite_cut_release_probe.py')))
-    source = probe_tools['source_facts'](home, seed['paired_device'])
+    inodes = {role: [entry.st_dev, entry.st_ino] for role, entry in (
+        ('main', db.lstat()), ('private', (home / 'state/mobile/mobile.sqlite3').lstat()),
+    )}
     floor = probe('device-floor', 'candidate')['floor_bytes']
     if floor != seed['floor']:
         raise RuntimeError('Device move floor changed after transplanting the seed')
@@ -868,18 +943,21 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
     with constrain(volume, home, env, floor=floor) as baseline:
         print(json.dumps({'cut_release_run': run_id, 'exercise_capacity': baseline}), flush=True)
         before_used = baseline['used_bytes_before']
-        refused = _ordinary_command(candidate, home, required=refusal_required)
+        # No verifier opens either held DB before these two physical samples.
+        allowed_growth = _ordinary_command(candidate, home, required=refusal_required,
+                                           block_size=baseline['filesystem_block_bytes'])
+        refused = refusal_required
         after_open = check_window(volume, db, floor, stage='after ordinary opener')
         after_used = after_open['used_bytes_before']
         print(json.dumps({'cut_release_run': run_id, 'capacity_after_ordinary_opener': after_open,
                           'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
-                          'ordinary_used_bytes': [before_used, after_used]}), flush=True)
-        if refused != refusal_required:
-            raise RuntimeError('Ordinary command did not match the required admission policy')
-        if refused and before_used != after_used:
-            raise RuntimeError('Refused ordinary command changed the bounded volume used bytes')
-        _require_same_inodes(home, source)
+                          'ordinary_used_bytes': [before_used, after_used],
+                          'ordinary_allowed_allocation_growth_bytes': allowed_growth}), flush=True)
+        if after_used - before_used > allowed_growth:
+            raise RuntimeError('Ordinary command grew the bounded volume beyond SQLite side-file and permitted PID stamp allocation')
+        _require_same_inodes(home, {'inodes': inodes})
         _require_position(db, profile['parent'], 3)
+        source = probe_tools['source_facts'](home, seed['paired_device'])
         remaining = check_window(volume, db, floor, stage='after held position verification')
         print(json.dumps({'cut_release_run': run_id, 'capacity_after_position_check': remaining}), flush=True)
         if not refused:
@@ -1269,6 +1347,80 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCa
     return proofs, predecessor['tag']
 
 
+def _no_shm_observation(work: Path, volume: Path) -> dict:
+    # This is the bootstrap copy, after the independent final volume was
+    # transplanted. No diagnostic can change the timed service fixture.
+    record = json.loads((work / 'bootstrap.json').read_text())
+    profile = record['seed']['profile']
+    home = work / 'state-proof'
+    candidate = work / 'candidate/bin/python'
+    path = _cut_probe('parent-upgrade-path', candidate, profile, home)
+    facts = {'candidate_version': profile['version'], 'candidate_head': path['candidate_head'],
+             'pending_application': path['pending_application'], 'required_shm_bytes': SHM_REGION_BYTES}
+    if not path['pending_application']:
+        return dict(facts, status='not applicable: candidate adds no pending schema')
+    if path['parent_revision'] != profile['parent'] or path['candidate_head'] != profile['revision']:
+        raise RuntimeError('Diagnostic does not use the expected installed upgrade path')
+    db = home / 'state/vibe.sqlite'
+    _require_position(db, profile['parent'], 3)
+    # Quiesce only this disposable copy through SQLite, before restricting
+    # capacity. Neither the required refusal nor this CLI is patched.
+    with closing(sqlite3.connect(db.as_uri() + '?mode=rw', uri=True)) as conn:
+        if conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() != (0, 0, 0):
+            raise RuntimeError('Could not checkpoint the disposable diagnostic fixture')
+    with db.open('rb') as file:
+        header = file.read(20)
+    if header[18:20] != b'\x02\x02' or any(os.path.lexists(home / name) for name in (REGISTRY_WAL, REGISTRY_SHM, REGISTRY_JOURNAL)):
+        raise RuntimeError('Diagnostic needs a quiescent WAL-mode home without preallocated side files')
+    env = _probe_env(home)
+    ballast = volume / '.no-shm-reserve'
+
+    def available() -> int:
+        fs = os.statvfs(volume)
+        return fs.f_bavail * fs.f_frsize
+
+    with ballast.open('xb') as file:
+        # Leave two filesystem blocks for incidental metadata. Large extent
+        # allocation may itself use blocks; back off on ENOSPC and resample.
+        unit = os.statvfs(volume).f_frsize
+        offset = 0
+        chunk = available()
+        while available() >= SHM_REGION_BYTES:
+            length = min(chunk, max(unit, available() - 2 * unit))
+            if length < unit:
+                raise RuntimeError('Could not obtain the diagnostic no-SHM range')
+            try:
+                os.posix_fallocate(file.fileno(), offset, length)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC:
+                    raise
+                chunk = (length // unit // 2) * unit
+            else:
+                offset += length
+        os.fsync(file.fileno())
+        free = available()
+        if not 0 <= free < SHM_REGION_BYTES:
+            raise RuntimeError('Diagnostic volume can still allocate SHM')
+        facts.update(available_bytes_before=free, filesystem_block_bytes=unit, shm_absent_before=True)
+        try:
+            result = _run_ordinary_cli(candidate, home, env)
+            output = dict(status='observed', exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        except subprocess.TimeoutExpired as exc:
+            output = dict(status='timed out', exit_code=None, stdout=exc.stdout or b'', stderr=exc.stderr or b'')
+        shm = home / REGISTRY_SHM
+        try:
+            entry = shm.lstat()
+        except FileNotFoundError:
+            entry = None
+        facts.update(available_bytes_after=available(), shm_size_after=entry.st_size if entry else None,
+                     shm_allocated_bytes_after=entry.st_blocks * 512 if entry else 0)
+    ballast.unlink()
+    # surrogateescape plus JSON ASCII escaping preserves even non-UTF8 output.
+    for stream in ('stdout', 'stderr'):
+        output[stream] = output[stream].decode('utf-8', errors='surrogateescape')
+    return {**facts, **output}
+
+
 def main(argv: list[str] | None = None) -> int:
     if not __debug__:
         raise RuntimeError("SQLite predecessor verification requires Python assertions")
@@ -1282,10 +1434,10 @@ def main(argv: list[str] | None = None) -> int:
                                             'exercise', 'verify', 'projection-seed', 'projection-read', 'write-head',
                                             'epoch3-prepare', 'epoch3-seed', 'epoch3-read', 'epoch3-exercise', 'epoch3-return',
                                             'seed-pairing', 'read-pairing', 'service-ready', 'contract-profile', 'read-seed',
-                                            'additive-parent', 'held-schema', 'seed-phone', 'seed-bulk-history', 'read-bulk-history',
+                                            'additive-parent', 'parent-upgrade-path', 'seed-phone', 'seed-bulk-history', 'read-bulk-history',
                                             'device-floor', 'projection-files'),
                         help=argparse.SUPPRESS)
-    parser.add_argument('--capacity-phase', choices=('seed', 'exercise'), help=argparse.SUPPRESS)
+    parser.add_argument('--capacity-phase', choices=('seed', 'exercise', 'diagnostic'), help=argparse.SUPPRESS)
     parser.add_argument('--proof-result', type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -1314,6 +1466,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.capacity_phase == 'seed':
         work.mkdir()
         _seed_on_bootstrap(args.repo, args.release_tag, work)
+        return 0
+    if args.capacity_phase == 'diagnostic':
+        try:
+            info = _no_shm_observation(work, volume)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            info = {'status': 'not observed: diagnostic setup or collection failed', 'error': str(exc)}
+        receipt = json.dumps({'informational_only': True, 'command': 'vibe task list --global', **info})
+        print(receipt, flush=True)
         return 0
     if args.capacity_phase != 'exercise' or args.proof_result != volume / 'verified.json':
         parser.error('Run the two-volume proof via scripts/run_sqlite_predecessor_contract.sh')

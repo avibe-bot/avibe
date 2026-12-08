@@ -75,11 +75,18 @@ priv() {
         /usr/bin/env -i PATH="$system_path" "$@"
 }
 uid=$(id -u) gid=$(id -g)
-activate=0
+activate=0 observe_no_shm=0
 args=()
 for arg; do
-    if [[ $arg == --activate ]]; then activate=1; else args+=("$arg"); fi
+    case "$arg" in
+        --activate) activate=1 ;;
+        --observe-no-shm) observe_no_shm=1 ;;
+        *) args+=("$arg") ;;
+    esac
 done
+if (( observe_no_shm )); then
+    [[ $activate == 0 && -n ${RUNNER_TEMP:-} ]]
+fi
 if (( activate )); then
     # Parse before provisioning; no untagged or malformed activation path.
     release_tag=
@@ -145,6 +152,13 @@ PY
 )
 make_volume "$final" "$size"
 cp -a --reflink=never --sparse=never -- "$bootstrap/work" "$final/work"
+if (( observe_no_shm )); then
+    # Only stdout crosses this boundary; no writable mount or GitHub runtime
+    # variables are added to the disposable bootstrap jail.
+    if ! run_phase diagnostic "$bootstrap" | tee "$RUNNER_TEMP/sqlite-proof-no-shm.json"; then
+        echo 'Informational no-SHM diagnostic did not complete; not refusal evidence' >&2
+    fi
+fi
 priv umount "$bootstrap"
 rm -- "$bootstrap.img"
 rmdir "$bootstrap"

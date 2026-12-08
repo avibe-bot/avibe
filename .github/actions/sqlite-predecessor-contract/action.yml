@@ -9,6 +9,9 @@ inputs:
   activate:
     description: Apply the proven build literals (false for rehearsal)
     default: 'true'
+  observe-no-shm:
+    description: Record an informational no-SHM observation on the disposable rehearsal bootstrap copy
+    default: 'false'
 
 runs:
   using: composite
@@ -19,12 +22,18 @@ runs:
       env:
         RELEASE_TAG: ${{ inputs.release-tag }}
         ACTIVATE: ${{ inputs.activate }}
+        OBSERVE_NO_SHM: ${{ inputs.observe-no-shm }}
       run: |
         set -euo pipefail
         args=(--repo "$GITHUB_REPOSITORY")
         if [[ -n "$RELEASE_TAG" ]]; then args+=(--release-tag "$RELEASE_TAG"); fi
         case "$ACTIVATE" in
           true) [[ -n "$RELEASE_TAG" ]]; args+=(--activate) ;;
+          false) ;;
+          *) exit 2 ;;
+        esac
+        case "$OBSERVE_NO_SHM" in
+          true) [[ "$ACTIVATE" == false ]]; args+=(--observe-no-shm) ;;
           false) ;;
           *) exit 2 ;;
         esac

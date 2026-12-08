@@ -78,3 +78,12 @@ jobs:
         with:
           release-tag: ${{ inputs.release-tag }}
           activate: 'false'
+          observe-no-shm: 'true'
+      - name: Upload informational no-SHM observation
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sqlite-proof-no-shm-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sqlite-proof-no-shm.json
+          if-no-files-found: warn
