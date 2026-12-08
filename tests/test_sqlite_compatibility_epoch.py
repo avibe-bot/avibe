@@ -257,6 +257,10 @@ import os, sys
 from pathlib import Path
 from sqlalchemy import Engine, event
 from storage import migrations
+from pytest import MonkeyPatch
+from tests.fixtures.registry_positions import parent_model_for_fault_graph
+# A new interpreter does not inherit bridge_graph's historical model.
+parent_model_for_fault_graph(MonkeyPatch())
 migrations.alembic_dir = lambda: Path(sys.argv[2])
 def crash_before_commit(conn, cursor, statement, parameters, context, executemany):
     if sys.argv[3] == 'before-commit' and statement.startswith('UPDATE alembic_version SET') and '20261108_0076' in statement:
