@@ -404,13 +404,15 @@ def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | No
     return cfg
 
 
-def _versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int], ...]:
-    entries: list[tuple[str, int, int, int]] = []
+def _versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int, int, int], ...]:
+    entries: list[tuple[str, int, int, int, int, int]] = []
     with os.scandir(versions_dir) as it:
         for entry in it:
             if entry.name.endswith(".py") and entry.is_file():
                 st = entry.stat()
-                entries.append((entry.name, st.st_mtime_ns, st.st_size, st.st_ino))
+                entries.append(
+                    (entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino)
+                )
     entries.sort()
     return tuple(entries)
 
@@ -418,7 +420,7 @@ def _versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int]
 @lru_cache(maxsize=8)
 def _installed_script_directory(
     location: str,
-    versions_fingerprint: tuple[tuple[str, int, int, int], ...],
+    versions_fingerprint: tuple[tuple[str, int, int, int, int, int], ...],
 ) -> ScriptDirectory:
     # An installed binary's graph is immutable. Keying on each version file's
     # stat metadata keeps isolated source/test graphs honest on additions,
@@ -447,7 +449,9 @@ def _script_directory(cfg: Config) -> ScriptDirectory:
 
 
 @lru_cache(maxsize=512)
-def _cached_file_migration_epoch(path: str, mtime_ns: int, size: int, ino: int) -> int | None:
+def _cached_file_migration_epoch(
+    path: str, mtime_ns: int, ctime_ns: int, size: int, dev: int, ino: int
+) -> int | None:
     return declared_migration_epoch(Path(path).read_text(encoding="utf-8"), strict=True)
 
 
@@ -458,7 +462,9 @@ def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -
         path = Path(item.path)
         st = path.stat()
         try:
-            epoch = _cached_file_migration_epoch(str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+            epoch = _cached_file_migration_epoch(
+                str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino
+            )
         except (ValueError, SyntaxError) as exc:
             raise CompatibilityEpochError(f"invalid compatibility_epoch declaration in {item.revision}: {exc}") from exc
         # Module-level annotations/defaults and opaque breaking helpers can

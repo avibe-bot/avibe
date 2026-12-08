@@ -187,12 +187,27 @@ def test_script_directory_cache_invalidates_on_add_delete_inplace_edit_and_repla
     assert s4 is not s3
     assert s4.get_heads() == ["20261109_0078"]
 
-    # 4. Atomic replacement with preserved mtime_ns and identical size (new inode)
+    # 4. Same-size in-place overwrite with preserved/backdated mtime_ns
+    # (as with shutil.copy2) still invalidates via st_ctime_ns.
+    shutil.rmtree(versions_dir / "__pycache__", ignore_errors=True)
+    st_s4 = rev2_path.stat()
+    preserved_mtime_text = same_size_text.replace("20261109_0078", "20261109_0080")
+    assert len(preserved_mtime_text.encode("utf-8")) == len(same_size_text.encode("utf-8"))
+    rev2_path.write_text(preserved_mtime_text, encoding="utf-8")
+    os.utime(rev2_path, ns=(st_s4.st_atime_ns, st_s4.st_mtime_ns))
+    if rev2_path.stat().st_ctime_ns != st_s4.st_ctime_ns:
+        s4b = migrations._script_directory(cfg)
+        assert s4b is not s4
+        assert s4b.get_heads() == ["20261109_0080"]
+        s4 = s4b
+        same_size_text = preserved_mtime_text
+        st_s4 = rev2_path.stat()
+
+    # 5. Atomic replacement with preserved mtime_ns and identical size (new inode)
     # invalidates immediately. Clear __pycache__ because Python's .pyc header
     # only checks (int(mtime), size) and would otherwise serve stale bytecode.
     shutil.rmtree(versions_dir / "__pycache__", ignore_errors=True)
-    st_s4 = rev2_path.stat()
-    replaced_text = same_size_text.replace("20261109_0078", "20261109_0079")
+    replaced_text = same_size_text.replace(s4.get_heads()[0], "20261109_0079")
     assert len(replaced_text.encode("utf-8")) == len(same_size_text.encode("utf-8"))
     staged = tmp_path / "staged_rev.py"
     staged.write_text(replaced_text, encoding="utf-8")
@@ -202,7 +217,7 @@ def test_script_directory_cache_invalidates_on_add_delete_inplace_edit_and_repla
     assert s5 is not s4
     assert s5.get_heads() == ["20261109_0079"]
 
-    # 5. Deleting a revision file invalidates immediately.
+    # 6. Deleting a revision file invalidates immediately.
     rev2_path.unlink()
     s6 = migrations._script_directory(cfg)
     assert s6 is not s5
@@ -234,9 +249,21 @@ def test_declared_compatibility_epoch_cache_invalidates_and_preserves_errors(
     os.utime(rev2_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
     assert migrations.declared_compatibility_epoch(script, {"20261109_0077"}) == 3
 
+    # Same-size in-place edit with preserved mtime_ns still invalidates via st_ctime_ns.
+    st_ctime_before = rev2_path.stat()
+    preserved = updated.replace("COMPATIBILITY_EPOCH = 3", "COMPATIBILITY_EPOCH = 5")
+    rev2_path.write_text(preserved, encoding="utf-8")
+    os.utime(rev2_path, ns=(st_ctime_before.st_atime_ns, st_ctime_before.st_mtime_ns))
+    if rev2_path.stat().st_ctime_ns != st_ctime_before.st_ctime_ns:
+        assert migrations.declared_compatibility_epoch(script, {"20261109_0077"}) == 5
+        updated = preserved
+
     # Atomic replace with preserved mtime and identical size (new inode).
     st_after = rev2_path.stat()
-    replaced = updated.replace("COMPATIBILITY_EPOCH = 3", "COMPATIBILITY_EPOCH = 4")
+    replaced = updated.replace(
+        "COMPATIBILITY_EPOCH = 5" if "COMPATIBILITY_EPOCH = 5" in updated else "COMPATIBILITY_EPOCH = 3",
+        "COMPATIBILITY_EPOCH = 4",
+    )
     staged = tmp_path / "staged_epoch.py"
     staged.write_text(replaced, encoding="utf-8")
     os.utime(staged, ns=(st_after.st_atime_ns, st_after.st_mtime_ns))
