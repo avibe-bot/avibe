@@ -1,4 +1,7 @@
 import asyncio
+import contextlib
+import logging
+import time
 
 import pytest
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -286,36 +289,106 @@ def test_session_capability_is_only_advertised_after_admission(monkeypatch, tmp_
     assert admitted["event_stream_transport"] == "websocket-sse-v1"
 
 
-async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monkeypatch, tmp_path):
+# Preserve the sync client's opening deadline, distinct from the frame recv timeout.
+_DIRECT_WS_OPEN_TIMEOUT_SECONDS = 10
+
+
+async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monkeypatch, tmp_path, caplog):
     from websockets.exceptions import InvalidStatus
     from websockets.sync.client import connect
-    from tests.test_direct_ingress import HOSTNAME, _client_context, _connect, _running
+    from tests.test_direct_ingress import AsyncioByteStream, HOSTNAME, _client_context, _connect, _running
     from tests.ui_server_test_helpers import _save_config, remote_session_cookie
     from vibe import remote_access, ui_server
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _save_config(tmp_path)
     cookie = remote_session_cookie(config, "owner@example.com", "owner-1")
-    async with _running(ui_server.app, tmp_path) as harness:
-        def subscribe(cookie_value):
-            status, sock = _connect(harness.transport_port)
-            assert status == 200
+    streams = []
+
+    class ObservedStream(AsyncioByteStream):
+        last_read = last_write = None
+
+        def __init__(self, reader, writer):
+            super().__init__(reader, writer)
+            streams.append(self)
+
+        async def read(self, max_bytes):
+            data = await super().read(max_bytes)
+            if data:
+                self.last_read = time.monotonic()
+            return data
+
+        async def write(self, data):
+            self.last_write = time.monotonic()
+            await super().write(data)
+
+    async with _running(ui_server.app, tmp_path, stream_factory=ObservedStream) as harness:
+        async def subscribe(cookie_value):
+            status = None
+            opened = False
+            started = last_tick = time.monotonic()
+            max_gap = 0.0
+            first_stream, first_record = len(streams), len(caplog.records)
+
+            async def heartbeat():
+                nonlocal last_tick, max_gap
+                while True:
+                    await asyncio.sleep(0.1)
+                    now = time.monotonic()
+                    max_gap = max(max_gap, now - last_tick)
+                    last_tick = now
+
+            def exchange():
+                nonlocal status, opened
+                status, sock = _connect(harness.transport_port)
+                try:
+                    assert status == 200
+                    with connect(
+                        f"wss://{HOSTNAME}/api/events", sock=sock,
+                        ssl=_client_context(harness.certificate.cafile), server_hostname=HOSTNAME,
+                        origin=f"https://{HOSTNAME}", proxy=None, open_timeout=_DIRECT_WS_OPEN_TIMEOUT_SECONDS,
+                        additional_headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie_value}"},
+                    ) as socket:
+                        opened = True
+                        assert socket.recv(timeout=2) == ": stream connected\n\n"
+                        return socket.recv(timeout=2)
+                finally:
+                    sock.close()
+
+            tick = asyncio.create_task(heartbeat())
             try:
-                with connect(
-                    f"wss://{HOSTNAME}/api/events", sock=sock,
-                    ssl=_client_context(harness.certificate.cafile), server_hostname=HOSTNAME,
-                    origin=f"https://{HOSTNAME}", proxy=None,
-                    additional_headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie_value}"},
-                ) as socket:
-                    assert socket.recv(timeout=2) == ": stream connected\n\n"
-                    return socket.recv(timeout=2)
+                with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+                    return await asyncio.to_thread(exchange)
+            except Exception as exc:
+                expected_403 = not cookie_value and isinstance(exc, InvalidStatus) and exc.response.status_code == 403
+                if not opened and not expected_403:
+                    stream = streams[first_stream] if len(streams) > first_stream else None
+
+                    def traffic(count, timestamp):
+                        return f"{count}B@+{timestamp - started:.3f}s" if timestamp is not None else "0B@never"
+
+                    # Only allowlisted outcomes, counts and times; never log frames or headers.
+                    admission = "not_logged"
+                    for record in caplog.records[first_record:]:
+                        if record.name == "uvicorn.error" and '"WebSocket /api/events"' in record.getMessage():
+                            admission = "accepted" if "[accepted]" in record.getMessage() else "rejected"
+                    rx = traffic(stream.bytes_read, stream.last_read) if stream else "0B@never"
+                    tx = traffic(stream.bytes_written, stream.last_write) if stream else "0B@never"
+                    print(
+                        f"direct-ws handshake attempt={'authenticated' if cookie_value else 'anonymous'} "
+                        f"connect={status} transport_rx={rx} transport_tx={tx} admission={admission} "
+                        f"max_loop_gap={max(max_gap, time.monotonic() - last_tick):.3f}s"
+                    )
+                raise
             finally:
-                sock.close()
+                tick.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await tick
 
         with pytest.raises(InvalidStatus) as error:
-            await asyncio.to_thread(subscribe, "")
+            await subscribe("")
         assert error.value.response.status_code == 403
-        frame = await asyncio.to_thread(subscribe, cookie)
+        frame = await subscribe(cookie)
         assert '"via":"direct"' in frame
 
 

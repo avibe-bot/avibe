@@ -398,7 +398,8 @@ def test_requires_actual_refusal_and_only_permitted_side_effects(tmp_path, monke
     if effect in ('changed-stamp', 'removed-stamp', 'chmod-stamp'):
         lock.write_bytes(b'75')
     initial_stamp = lock.stat().st_blocks * 512 if lock.exists() else 0
-    payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed'}
+    payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed',
+               'error': 'Avibe has not finished updating. Restart Avibe, then try again.'}
 
     def command(args, **kwargs):
         assert args[3:] == ['task', 'list', '--global']
@@ -461,7 +462,8 @@ def test_installed_ordinary_launcher_does_not_cache_imports_or_allow_protected_w
     home = tmp_path / 'home'
     (home / 'state').mkdir(parents=True)
     (home / 'state/vibe.sqlite').write_bytes(b'original')
-    payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed'}
+    payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed',
+               'error': 'Avibe has not finished updating. Restart Avibe, then try again.'}
     entrypoint = binary / 'vibe'
     entrypoint.write_text(
         f'#!{sys.executable}\n'
@@ -712,10 +714,91 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
         assert used.index((candidate, 'write-head')) < used.index((predecessor, 'exercise')) < used.index((candidate, 'verify'))
 
 
+def test_installed_post_cut_revisions_are_classified(tmp_path):
+    path = contract._probe('parent-upgrade-path', tmp_path)
+    contract._requires_held_refusal(path['pending_application'])
+
+
+@pytest.mark.parametrize('shape,declared,exit_code,effect,error', [
+    ('index', 'admit', 0, None, None),
+    ('index', 'admit', 1, None, 'listed as needing nothing but refused'),
+    ('table', 'refuse', 1, None, None),
+    ('table', 'refuse', 0, None, 'did not refuse with service_update_pending'),
+    ('table', 'refuse', 1, 'wrong sentence', 'did not refuse with service_update_pending'),
+    ('index', 'admit', 0, 'main', 'changed protected bytes'),
+    ('index', 'admit', 0, 'frames', 'zero-frame'),
+    ('index', 'admit', 0, 'journal', 'Rollback journal'),
+    ('table', None, 0, None, 'not classified'),
+])
+def test_classified_successor_command(tmp_path, monkeypatch, successor, shape, declared, exit_code, effect, error):
+    from tests.fixtures.post_cut_graph import NEXT
+
+    successor(shape)
+    path = contract._probe('parent-upgrade-path', tmp_path)
+    # The synthetic index graph forks directly from the original cut. The
+    # table graph extends the installed head and retains its classifications.
+    admits = set() if shape == 'index' else set(contract.OPENER_NEEDS_NOTHING)
+    refuses = set() if shape == 'index' else set(contract.OPENER_REQUIRES_REFUSAL)
+    if declared == 'admit':
+        admits.add(NEXT)
+    elif declared == 'refuse':
+        refuses.add(NEXT)
+    monkeypatch.setattr(contract, 'OPENER_NEEDS_NOTHING', admits)
+    monkeypatch.setattr(contract, 'OPENER_REQUIRES_REFUSAL', refuses)
+    pending = path['pending_application']
+    if declared is None:
+        with pytest.raises(RuntimeError) as exc:
+            contract._requires_held_refusal(pending)
+        assert str(exc.value) == (f'Revision {NEXT} comes after the device cut and is not classified. '
+            'Add it to OPENER_NEEDS_NOTHING in scripts/sqlite_predecessor_contract.py if an ordinary command needs '
+            'nothing it adds (for example indexes only), or to OPENER_REQUIRES_REFUSAL if a command must be refused '
+            'until the service has updated the home.')
+        return
+    home = tmp_path / 'command'
+    db = home / 'state/vibe.sqlite'
+    db.parent.mkdir(parents=True)
+    db.write_bytes(b'held main')
+
+    def command(*args):
+        if effect == 'main':
+            db.write_bytes(b'changed')
+        elif effect == 'frames':
+            db.with_name('vibe.sqlite-wal').write_bytes(b'x' * (32 + 24 + 4096))
+        elif effect == 'journal':
+            db.with_name('vibe.sqlite-journal').touch()
+        else:
+            db.with_name('vibe.sqlite-shm').touch()
+            db.with_name('vibe.sqlite-wal').touch()
+        reason = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending',
+                  'execution': 'not_executed', 'error': 'wrong' if effect == 'wrong sentence' else
+                  'Avibe has not finished updating. Restart Avibe, then try again.'}
+        return SimpleNamespace(returncode=exit_code, stdout=b'' if exit_code else b'{}',
+                               stderr=json.dumps(reason).encode() if exit_code else b'')
+
+    monkeypatch.setattr(contract, '_run_ordinary_cli', command)
+    required = contract._requires_held_refusal(pending)
+    assert required is (declared == 'refuse')
+    args = dict(required=required, block_size=os.statvfs(home).f_frsize)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            contract._ordinary_command(Path('candidate'), home, **args)
+    else:
+        contract._ordinary_command(Path('candidate'), home, **args)
+
+
+@pytest.mark.parametrize('conflict', [True, False])
+def test_classifications_cannot_overlap_or_name_absent_revisions(monkeypatch, conflict):
+    monkeypatch.setattr(contract, 'OPENER_NEEDS_NOTHING', {'example'})
+    monkeypatch.setattr(contract, 'OPENER_REQUIRES_REFUSAL', {'example'} if conflict else set())
+    with pytest.raises(RuntimeError, match='Conflicting' if conflict else 'outside the installed'):
+        contract._requires_held_refusal([])
+
+
 @pytest.mark.parametrize('strict,later,failure', [
-    (False, False, None), (True, False, None), (False, True, None), (True, True, None),
-    (True, False, 'after ordinary opener'), (True, False, 'after held position verification'),
-    (True, True, 'used-bytes'),
+    (False, None, None), (True, None, None), (False, 'refuse', None), (True, 'refuse', None),
+    (True, 'admit', None), (False, 'unknown', 'unclassified'),
+    (True, None, 'after ordinary opener'), (True, None, 'after held position verification'),
+    (True, 'refuse', 'used-bytes'),
 ])
 def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_path, monkeypatch, capsys,
                                                                           strict, later, failure):
@@ -726,6 +809,9 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
     predecessor, writer, candidate, _ = _source_control(monkeypatch, tmp_path, None)
     source_probe = contract.run_probe
     parent, cut, late = '20261201_0106', '20261201_0107', '20261207_0108'
+    expect_refusal = later == 'refuse'
+    monkeypatch.setattr(contract, 'OPENER_NEEDS_NOTHING', {late} if later == 'admit' else set())
+    monkeypatch.setattr(contract, 'OPENER_REQUIRES_REFUSAL', {late} if expect_refusal else set())
     graph = tmp_path / 'candidate-graph'
     versions = graph / 'versions'
     versions.mkdir(parents=True)
@@ -750,7 +836,7 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
 
     def ordinary(python, home, *, required, block_size):
         assert python == candidate and home == tmp_path
-        assert required is later and block_size == 4096
+        assert required is expect_refusal and block_size == 4096
         calls.append('ordinary')
         return 32768 if later else 0
 
@@ -775,7 +861,7 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
         return {'available_bytes': 273, 'used_bytes_before': used}
 
     def cross(*args, **kwargs):
-        assert kwargs['refused'] is later
+        assert kwargs['refused'] is expect_refusal
         assert kwargs['head'] == (late if later else cut, 4)
         calls.append('service-start')
         return 4
@@ -790,6 +876,11 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
     args = dict(expected_version='source-control', candidate=candidate, history_python=writer,
                 strict=strict, release_mode=True)
     stages = ['after ordinary opener', 'position', 'after held position verification']
+    if failure == 'unclassified':
+        with pytest.raises(RuntimeError, match=f'Revision {late} comes after the device cut and is not classified'):
+            contract.verify_predecessor(predecessor, tmp_path, **args)
+        assert not calls
+        return
     if failure == 'used-bytes':
         with pytest.raises(RuntimeError, match='grew the bounded volume beyond SQLite side-file'):
             contract.verify_predecessor(predecessor, tmp_path, **args)
@@ -803,7 +894,8 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
         assert calls == ['constrain', 'ordinary', *stages, 'service-start', 'release-constraint']
     log = capsys.readouterr().out
     assert ('candidate adds no pending schema: refusal not applicable' in log) is (not later)
-    assert ('"free_bytes_after_ordinary_admission": 273' in log) is (not later and not failure)
+    assert ('admitted: later revisions add nothing an opener needs' in log) is (later == 'admit')
+    assert ('"free_bytes_after_ordinary_admission": 273' in log) is (not expect_refusal and not failure)
 
 
 @pytest.mark.parametrize('strict', [False, True])

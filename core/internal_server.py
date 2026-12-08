@@ -58,6 +58,7 @@ _PROCESSING_RECORD_ENTRY_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
 _COMPUTER_SCRIPT_REQUEST_MAX_BYTES = 8 * 1024 * 1024
 # `{"source_id": ..., "selection": {"kind": ..., "count": ...}}`: a Source id, one short word and a number.
 _RESET_CARD_REQUEST_MAX_BYTES = 1024
+_FAST_CLI_REQUEST_MAX_BYTES = 64 * 1024
 
 
 class _RequestBodyTooLarge(RuntimeError):
@@ -247,6 +248,8 @@ def create_app(
     app.state.in_flight_dispatches = in_flight
     show_access_write_lock = asyncio.Lock()
     app.state.show_access_write_lock = show_access_write_lock
+    bound_avibe_home = os.path.realpath(os.path.expanduser(os.fspath(paths.get_vibe_remote_dir())))
+    app.state.avibe_home = bound_avibe_home
 
     def _publish_scheduled_queue_growth(session_id: str, state: str) -> None:
         if state != "queued":
@@ -318,6 +321,26 @@ def create_app(
         finally:
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
+
+    @app.post("/internal/cli/dispatch")
+    async def _fast_cli_dispatch(request: Request) -> Any:
+        from core.handlers.cli_requests import handle_fast_cli_dispatch
+
+        try:
+            payload = await _bounded_json_object(request, limit=_FAST_CLI_REQUEST_MAX_BYTES)
+        except _RequestBodyTooLarge:
+            return JSONResponse(
+                status_code=413,
+                content={"ok": False, "code": "request_too_large"},
+            )
+        status_code, response = await handle_fast_cli_dispatch(
+            controller,
+            payload,
+            run_sync=_run_store_step,
+            server_home=bound_avibe_home,
+        )
+        content = await asyncio.to_thread(_json_bytes, response)
+        return Response(status_code=status_code, content=content, media_type="application/json")
 
     async def _off_loop(operation: Callable[[], Any]) -> tuple["asyncio.Future[Any]", bool]:
         """Run one scheduled-turn store step on the runtime-work executor, the door the

@@ -183,12 +183,13 @@ is_transient_bin_dir() {
 }
 
 is_avibe_launcher() {
-    # pip and uv generate this console script from vibe.cli:main, including
-    # legacy vibe-remote installs. Inspect it; never execute an unknown command
-    # merely because it happens to be named vibe. Symlinks retain their logical
-    # public directory while these reads follow the installed script.
+    # pip and uv generate this console script from vibe._fast_cli:main (or
+    # legacy vibe.cli:main, including vibe-remote installs). Inspect it; never
+    # execute an unknown command merely because it happens to be named vibe.
+    # Symlinks retain their logical public directory while these reads follow
+    # the installed script.
     [ -f "$1" ] && [ -x "$1" ] &&
-        LC_ALL=C grep -qE '^from vibe[.]cli import main[[:space:]]*$' "$1" &&
+        LC_ALL=C grep -qE '^from vibe[.](cli|_fast_cli) import main[[:space:]]*$' "$1" &&
         LC_ALL=C grep -qE '^[[:space:]]*sys[.]exit\(main\(\)\)[[:space:]]*$' "$1"
 }
 

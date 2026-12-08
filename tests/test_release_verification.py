@@ -470,6 +470,8 @@ def test_predecessor_rehearsal_has_no_publish_authority():
     workflow = yaml.safe_load(text)
     job, = workflow['jobs'].values()
     assert set(workflow[True]) == {'pull_request', 'workflow_dispatch'}
+    assert {'storage/alembic/versions/**', 'storage/migrations.py', 'storage/alembic/env.py'} <= set(
+        workflow[True]['pull_request']['paths'])
     assert workflow['permissions'] == {'contents': 'read'}
     assert 'concurrency' in workflow and job.get('timeout-minutes')
     assert 'permissions' not in job and 'environment' not in job and 'secrets.' not in text
