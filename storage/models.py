@@ -493,6 +493,13 @@ agent_runs = Table(
     Index("ix_agent_runs_created_id", "created_at", "id"),
     Index("ix_agent_runs_definition_created", "definition_id", "created_at"),
     Index("ix_agent_runs_definition_status", "definition_id", "status"),
+    Index(
+        "ix_agent_runs_definition_type_updated_id",
+        "definition_id",
+        "run_type",
+        "updated_at",
+        "id",
+    ),
     Index("ix_agent_runs_status_created", "status", "created_at"),
     Index("ix_agent_runs_type_status_created", "run_type", "status", "created_at"),
     Index("ix_agent_runs_timeline_times", "id", "started_at", "completed_at"),
@@ -675,6 +682,12 @@ agent_events = Table(
     Column("updated_at", String, nullable=False),
     Index("ix_agent_events_session_created_id", "session_id", "created_at", "id"),
     Index("ix_agent_events_session_type_created_id", "session_id", "event_type", "created_at", "id"),
+    Index(
+        "ix_agent_events_created_visibility_type",
+        "created_at",
+        "visibility",
+        "event_type",
+    ),
     Index(
         "ix_agent_events_session_type_context_seq",
         "session_id",
@@ -980,6 +993,7 @@ messages = Table(
     Index("ix_messages_scope_created", "scope_id", "created_at"),
     Index("ix_messages_scope_unread", "scope_id", "read_at"),
     Index("ix_messages_author_created", "author", "created_at"),
+    Index("ix_messages_author_type_created_context", "author", "type", "created_at", "context_seq"),
     CheckConstraint(
         "type not in ('queued', 'pending', 'draft', 'harness_dedupe', 'silent', 'tool_call')",
         name="ck_messages_communication_type",
@@ -1862,6 +1876,7 @@ vault_requests = Table(
     # callback owed (e.g. rows created before this feature, or born-fulfilled).
     Column("callback_status", String, nullable=True),
     Index("ix_vault_requests_status_created", "status", "created_at"),
+    Index("ix_vault_requests_status_expires", "status", "expires_at"),
     Index("ix_vault_requests_callback_status", "callback_status", "decided_at"),
 )
 
@@ -2004,6 +2019,7 @@ vault_audit = Table(
     Column("grant_id", String, nullable=True),
     Index("ix_vault_audit_ts", "ts"),
     Index("ix_vault_audit_secret_ts", "secret_name", "ts"),
+    Index("ix_vault_audit_secret_event_ts_id", "secret_name", "event", "ts", "id"),
 )
 
 imported_state_tables = [

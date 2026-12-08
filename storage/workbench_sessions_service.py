@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from sqlalchemy import Integer, and_, case, cast, func, or_, select, union, update
+from sqlalchemy import Integer, and_, case, cast, func, literal, or_, select, union, union_all, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
@@ -1720,12 +1720,22 @@ def _open_turn_for_session(session_id: str):
     """A durable Turn of the session that has not settled: one is starting, running,
     or queued to start on the backend it was claimed for."""
 
-    return (
+    sid = str(session_id)
+    live = (
         select(session_turns.c.id)
-        .where(session_turns.c.session_id == str(session_id))
-        .where(session_turns.c.state != "terminal")
-        .limit(1)
+        .where(session_turns.c.session_id == sid)
+        .where(
+            session_turns.c.state.in_(
+                [literal("starting", literal_execute=True), literal("active", literal_execute=True)]
+            )
+        )
     )
+    waiting = (
+        select(session_turns.c.id)
+        .where(session_turns.c.session_id == sid)
+        .where(session_turns.c.state == literal("waiting", literal_execute=True))
+    )
+    return union_all(live, waiting).limit(1)
 
 
 def _backend_for_agent_name(conn: Connection, agent_name: str) -> str:
