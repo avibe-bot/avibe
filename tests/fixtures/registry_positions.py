@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 import shutil
 import json
-import subprocess
+from tempfile import TemporaryDirectory
 import sqlite3
 from uuid import uuid4
 
@@ -20,25 +20,34 @@ def installed_head():
 
 
 @lru_cache(maxsize=1)
-def _released_model():
-    """Only the model declarations from the pinned 0106 release, not a released binary proof."""
-    from types import ModuleType
+def _parent_metadata():
+    """The installed migrations, not checkout history, define the 0106 schema."""
+    from sqlalchemy import MetaData, create_engine
+    from storage.migrations import run_migrations, sqlite_url
 
-    root = Path(__file__).resolve().parents[2]
-    commit = 'c9bc6cdb239cc749e1056611124225b243289bbf'  # v3.2.11
-    source = subprocess.check_output(['git', 'show', f'{commit}:storage/models.py'], cwd=root)
-    module = ModuleType('released_0106_models')
-    exec(compile(source, 'v3.2.11:storage/models.py', 'exec'), module.__dict__)
-    return module
+    metadata = MetaData()
+    # Reflect once per test process, before any fixture prunes the installed graph.
+    # Return only declarations; close all handles before removing the scratch DB.
+    with TemporaryDirectory(prefix='avibe-parent-schema-') as root:
+        db = Path(root) / 'parent.sqlite'
+        run_migrations(db, revision=PARENT)
+        engine = create_engine(sqlite_url(db))
+        try:
+            with engine.connect() as conn:
+                assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').all() == [(PARENT,)]
+                metadata.reflect(bind=conn, only=lambda name, _: name != 'alembic_version')
+        finally:
+            engine.dispose()
+    return metadata
 
 
 def parent_model_for_fault_graph(monkeypatch):
     """Match validation and the empty-import query to the historical graph under test."""
     from storage import models, vault_service
 
-    released = _released_model()
-    monkeypatch.setattr(models, 'metadata', released.metadata)
-    monkeypatch.setattr(vault_service, 'vault_requests', released.vault_requests)
+    parent = _parent_metadata()
+    monkeypatch.setattr(models, 'metadata', parent)
+    monkeypatch.setattr(vault_service, 'vault_requests', parent.tables['vault_requests'])
 
 
 def install_parent_writer(monkeypatch, root, *, through_cut=False):

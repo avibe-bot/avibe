@@ -17,6 +17,7 @@ from core import device_channel_release
 from storage import device_cutover_admission as admission
 from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, runtime_overlay, settle_launch_files
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from tests.fixtures.device_test_helpers import measure_device_boundary, reap_child
 from vibe import device_cutover_handoff as handoff, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
@@ -24,13 +25,9 @@ from vibe.device_storage_state import UNUSABLE_KEY
 pytestmark = pytest.mark.no_sqlite_template
 
 
-def _seed_predecessor_home(monkeypatch):
-    import main
-
+def _seed_predecessor_home(tmp_path):
     config = SimpleNamespace(platform='avibe')
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        path = main.prepare_sqlite_state(config).db_path
+    path = seed_empty_predecessor(paths.get_sqlite_state_path(), test_root=tmp_path)
     return config, path
 
 
@@ -262,7 +259,7 @@ def test_exclusive_registry_holder_is_contention_not_a_phase(tmp_path, monkeypat
     import main
     from storage import migrations
 
-    config, path = _seed_predecessor_home(monkeypatch)
+    config, path = _seed_predecessor_home(tmp_path)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     def incomplete(**_):
         raise handoff.processes.CoverageUnknown
@@ -378,10 +375,10 @@ with main._shipping_preparation() as prepare:
 
 
 @pytest.mark.parametrize('when', ['in-census', 'before-repair', 'after-repair'])
-def test_lost_physical_service_lock_waits_and_preserves_successor(monkeypatch, when, released_device_data):
+def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monkeypatch, when, released_device_data):
     import main
 
-    config, path = _seed_predecessor_home(monkeypatch)
+    config, path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
@@ -492,7 +489,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
     from tests.test_service_readiness import _install_runtime_ready_dependencies
     from vibe import restart_supervisor
 
-    config, reg_path = _seed_predecessor_home(monkeypatch)
+    config, reg_path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = reg_path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
@@ -594,11 +591,11 @@ def test_candidate_restart_uses_exact_code_not_ambient_import_path(monkeypatch, 
     [('ui', False), ('ui', True), ('service', False)],
     ids=['older-ui-quiet', 'older-ui-serving', 'older-service-deadline'],
 )
-def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, role, serving, released_device_data):
+def test_unpublished_ui_never_turns_timeout_into_permission(tmp_path, monkeypatch, role, serving, released_device_data):
     import main
     from vibe import restart_supervisor as supervisor
 
-    config, path = _seed_predecessor_home(monkeypatch)
+    config, path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
@@ -639,11 +636,11 @@ def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, role, s
         handoff._parent(time.monotonic() + 5.0)
 
 
-def test_sealing_uses_bounded_preparation_not_readiness(monkeypatch, released_device_data):
+def test_sealing_uses_bounded_preparation_not_readiness(tmp_path, monkeypatch, released_device_data):
     import main
     from storage import importer
 
-    config, _ = _seed_predecessor_home(monkeypatch)
+    config, _ = _seed_predecessor_home(tmp_path)
     released_device_data()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
