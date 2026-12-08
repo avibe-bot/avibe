@@ -45,7 +45,7 @@ def _remote_authorization_record(
     record = web_push_notifications.web_push_authorization_context_record(
         user_key,
         AuthorizationContext(
-            instance_role="editor",
+            instance_role="member",
             subject=subject,
             email=f"{subject}@example.com",
             instance_access_source=instance_access_source,
@@ -83,6 +83,7 @@ def test_kindless_web_push_snapshot_adopts_current_personal_pairing_kind(
         "remote:personal-user",
         instance_id="inst-push",
     )
+    record["vibe_instance_role"] = "editor"  # Released persisted snapshot.
 
     decision = web_push_notifications._evaluate_record_authorization(
         config,
@@ -92,6 +93,7 @@ def test_kindless_web_push_snapshot_adopts_current_personal_pairing_kind(
 
     assert decision.authorized
     assert decision.context is not None
+    assert decision.context.instance_role == "member"
     assert decision.context.is_personal_instance
 
 
@@ -269,13 +271,13 @@ def test_badge_reconciliation_coalesces_owner_wakes_and_keeps_latest_context(mon
             threads.append(self)
 
     first_context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="user-a",
         email="old@example.com",
         is_remote=True,
     )
     latest_context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="user-a",
         email="new@example.com",
         is_remote=True,
@@ -1009,7 +1011,7 @@ def test_send_to_enabled_subscriptions_rejects_stale_instance_authorization_revi
     authorization_record = web_push_notifications.web_push_authorization_context_record(
         "remote:user-a",
         AuthorizationContext(
-            instance_role="editor",
+            instance_role="member",
             subject="user-a",
             email="member@example.com",
             instance_access_source="email",
@@ -1462,7 +1464,7 @@ def test_snapshot_from_previous_paired_instance_is_rejected(monkeypatch, tmp_pat
     stale_instance_record = web_push_notifications.web_push_authorization_context_record(
         "remote:user-a",
         AuthorizationContext(
-            instance_role="editor",
+            instance_role="member",
             subject="user-a",
             email="member@example.com",
             instance_access_source="email",
@@ -2700,7 +2702,7 @@ def test_send_to_enabled_subscriptions_rechecks_restricted_project_access(monkey
     engine = create_sqlite_engine()
     now = "2026-06-04T00:00:00Z"
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="user-a",
         email="member@example.com",
         instance_access_source="email",
@@ -2905,7 +2907,7 @@ def test_send_to_enabled_subscriptions_personal_editor_ignores_restricted_projec
     engine = create_sqlite_engine()
     now = "2026-06-04T00:00:00Z"
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="personal-user",
         email="personal@example.com",
         instance_access_source="email",
@@ -3057,7 +3059,7 @@ def test_send_to_enabled_subscriptions_sets_visible_badge_count(monkeypatch, tmp
     engine = create_sqlite_engine()
     now = "2026-06-04T00:00:00Z"
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="user-a",
         email="member@example.com",
         instance_access_source="email",

@@ -3731,7 +3731,7 @@ def test_show_page_read_hides_page_existence_without_project_access(monkeypatch,
     assert result.changed is True
     engine.dispose()
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="remote-editor",
         email="alice@example.com",
         instance_access_source="email",
@@ -6921,7 +6921,7 @@ def test_private_show_events_stream_ignores_project_access_revocation(monkeypatc
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="remote-editor",
         email="alice@example.com",
         instance_access_source="email",
@@ -6977,7 +6977,7 @@ def test_remote_org_show_events_stream_ignores_resource_acl_changes(
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         subject="remote-editor",
         email="alice@example.com",
         organization_id="org-1",

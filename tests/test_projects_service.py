@@ -1137,7 +1137,7 @@ def test_project_default_agent_is_advisory_and_degrades_at_use_time(engine, tmp_
     """
 
     member = _organization_context("member-1", instance_role="member")
-    other = _organization_context("member-2", instance_role="editor")
+    other = _organization_context("member-2", instance_role="member")
     shared_id = _agent_with_policy(
         engine, name="team-shared", access_level="public", owner_user_id="member-1"
     )

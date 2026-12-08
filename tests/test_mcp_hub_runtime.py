@@ -464,7 +464,7 @@ def test_editor_discovers_but_cannot_manage(generated, argv, allowed, capsys):
     from vibe import mcp_cli
     from vibe.authorization import AuthorizationContext, invocation_authority
 
-    editor = AuthorizationContext(instance_role="editor", is_remote=True, instance_kind="organization")
+    editor = AuthorizationContext(instance_role="member", is_remote=True, instance_kind="organization")
     with invocation_authority(editor):
         code = mcp_cli.main(argv)
     assert (code == 0) is allowed

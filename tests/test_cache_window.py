@@ -82,4 +82,4 @@ def test_creation_window_compares_across_edge_and_marks_unseen_legacy_baseline(s
     # The two clocks can return the same count, but count different requests.
     assert sum(r['input_tokens'] for r in default['routes']) - sum(r['input_tokens'] for r in bounded['routes']) == 99 - 50
     with pytest.raises(ReadOnlyQueryError, match='agent_events'):
-        run_read_only_query(sql, db_path=state_db, page_request=None, user_context=AuthorizationContext(instance_role='editor'))
+        run_read_only_query(sql, db_path=state_db, page_request=None, user_context=AuthorizationContext(instance_role='member'))

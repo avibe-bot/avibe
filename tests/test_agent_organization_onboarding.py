@@ -117,7 +117,7 @@ def test_upgrade_onboarding_inventories_custom_and_system_agents_as_private(monk
         visible = {
             agent.name
             for agent in store.list_agents(
-                user_context=_organization_context(subject="editor-1", instance_role="editor"),
+                user_context=_organization_context(subject="editor-1", instance_role="member"),
             )
         }
         # Editor access is still narrowed by each Agent ACL: the matching scope
@@ -155,7 +155,7 @@ def test_fresh_install_onboarding_preserves_new_private_agent_and_authorizes_int
             group_ids=["group-engineering"],
         )
         visible = store.list_agents(
-            user_context=_organization_context(subject="editor-1", instance_role="editor"),
+            user_context=_organization_context(subject="editor-1", instance_role="member"),
         )
         # The scoped builtin is visible to this group; the private custom Agent
         # remains owner-only until its ACL is changed.
@@ -393,7 +393,7 @@ def test_owner_http_workflow_lists_and_onboards_agents_and_editor_is_admitted(mo
 
     client.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
-        _organization_cookie(config, instance_role="editor"),
+        _organization_cookie(config, instance_role="member"),
         domain="alex.avibe.bot",
     )
     denied = client.get(

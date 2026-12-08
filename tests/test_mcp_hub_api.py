@@ -149,7 +149,7 @@ def test_project_reads_require_project_access(owner, monkeypatch, tmp_path):
     client = app.test_client()
     assert [row["name"] for row in client.get(f"/api/mcp?project={project_id}").get_json()["servers"]] == ["echo"]
 
-    editor = AuthorizationContext(instance_role="editor", email="member@example.com", is_remote=True)
+    editor = AuthorizationContext(instance_role="member", email="member@example.com", is_remote=True)
     monkeypatch.setattr(ui_server, "_request_authorization_context", lambda context=None: editor)
     for path in (f"/api/mcp?project={project_id}", f"/api/mcp/echo?project={project_id}"):
         response = client.get(path)

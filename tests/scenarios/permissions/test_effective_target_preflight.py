@@ -50,7 +50,7 @@ from tests.scenarios.permissions.test_cli_invocation_authority import (
     _snapshot,
 )
 
-EDITOR_EMAIL = "editor@example.com"
+BOUND_VIEWER_EMAIL = "viewer@example.com"
 IM_SCOPE_KEY = "slack::channel::C123"
 IM_ANCHOR = "slack_C123"
 
@@ -93,7 +93,7 @@ def targets(request, tmp_path):
                 "bindings": [
                     {
                         "principal_kind": "email",
-                        "principal_value": EDITOR_EMAIL,
+                        "principal_value": BOUND_VIEWER_EMAIL,
                         "access_role": "editor",
                     }
                 ],
@@ -130,6 +130,31 @@ def targets(request, tmp_path):
                 ("standalone", None),
             )
         }
+        now = conn.execute(
+            select(agent_sessions.c.created_at).where(agent_sessions.c.id == sessions["open"])
+        ).scalar_one()
+        if (
+            conn.execute(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main").limit(1)).first()
+            is None
+        ):
+            conn.execute(
+                agent_sessions.insert().values(
+                    id="ses_main",
+                    scope_id=None,
+                    agent_id=agent.id,
+                    agent_name=agent.name,
+                    agent_backend=agent.backend,
+                    agent_variant="default",
+                    session_anchor="anchor_main_bot",
+                    native_session_id="",
+                    status="active",
+                    metadata_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                    last_active_at=now,
+                )
+            )
+        sessions["bot"] = "ses_main"
 
     # The legacy target: an IM thread, resolved by ``(scope, anchor)`` exactly the
     # way an inbound message resolves it.
@@ -215,7 +240,7 @@ def run_cli(monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "_wait_for_watch_startup", stored_watch)
 
-    def run(argv, *, role="editor", kind="organization", caller_session=None):
+    def run(argv, *, role="member", kind="organization", caller_session=None):
         for name in CALLER_CONTEXT_ENV_NAMES:
             monkeypatch.delenv(name, raising=False)
         if role is not None:
@@ -244,10 +269,10 @@ def run_cli(monkeypatch, capsys):
     return run
 
 
-def _editor_email_snapshot_matches_open_project() -> bool:
-    """The signed Editor snapshot carries the email the open Project binds."""
+def _viewer_email_snapshot_matches_open_project() -> bool:
+    """The signed Viewer snapshot carries the email the open Project binds as editor."""
 
-    return _snapshot("editor")["email"] == EDITOR_EMAIL
+    return _snapshot("viewer")["email"] == BOUND_VIEWER_EMAIL
 
 
 def _message_task_argv(session_flag, value, *, name="t"):
@@ -294,10 +319,10 @@ def _placed_argv(kind_of_work, placement, scope_id, *, name="p"):
     return ["watch", "add", "--name", name, "--message", "hello", *flags, "--", "true"]
 
 
-def test_permissions_028_the_open_project_binds_the_signed_editor():
-    """PERMISSIONS-028: the fixture's positive control is the caller the Project actually names."""
+def test_permissions_028_the_open_project_binds_the_signed_viewer():
+    """PERMISSIONS-028: the fixture's Viewer control matches the open Project's editor binding."""
 
-    assert _editor_email_snapshot_matches_open_project()
+    assert _viewer_email_snapshot_matches_open_project()
 
 
 @pytest.mark.parametrize(
@@ -308,22 +333,29 @@ def test_permissions_028_every_producer_refuses_an_unreachable_target(targets, r
     """PERMISSIONS-028: no producer writes work into a Session its caller cannot drive."""
 
     state = targets
-    standalone = state.sessions["standalone"]
+    bot = state.sessions["bot"]
+    open_session = state.sessions["open"]
     before = state.counts()
 
-    argv = {
-        "agent_run": ["agent", "run", "--session-id", standalone, "--message", "hi", "--no-callback"],
-        "task_add": _message_task_argv("--session-id", standalone),
-        "watch_add": _watch_argv("--session-id", standalone),
-    }[command]
+    def _argv(session_id: str) -> list[str]:
+        return {
+            "agent_run": ["agent", "run", "--session-id", session_id, "--message", "hi", "--no-callback"],
+            "task_add": _message_task_argv("--session-id", session_id),
+            "watch_add": _watch_argv("--session-id", session_id),
+        }[command]
 
-    code, payload = run_cli(argv, kind=state.kind)
+    # A Bot session is Owner-only on either instance kind, so both Member and
+    # verified legacy wire editor are refused before writing any row.
+    for role in ("member", "editor"):
+        code, payload = run_cli(_argv(bot), role=role, kind=state.kind)
+        assert code == 1
+        assert payload["code"] == "session_not_found"
+        assert state.counts() == before
 
-    # A standalone Session belongs to no Project, so it is runtime-management
-    # work on either instance kind -- the one negative that does not depend on
-    # a Personal instance's signed-kind Editor bypass.
-    assert code == 1
-    assert payload["code"] == "session_not_found"
+    # Even with an editor Project binding, a Viewer is refused before any write.
+    viewer_code, viewer_payload = run_cli(_argv(open_session), role="viewer", kind=state.kind)
+    assert viewer_code == 1
+    assert viewer_payload["code"] == "instance_access_forbidden"
     assert state.counts() == before
 
 
@@ -339,14 +371,24 @@ def test_permissions_028_the_callers_own_session_is_an_effective_target(targets,
     code, payload = run_cli(
         ["task", "add", "--name", "t", "--cron", "0 9 * * *", "--message", "hello"],
         kind=state.kind,
-        caller_session=state.sessions["standalone"],
+        caller_session=state.sessions["bot"],
     )
     assert code == 1
     assert payload["code"] == "session_not_found"
     assert state.counts() == before
 
+    viewer_code, viewer_payload = run_cli(
+        ["task", "add", "--name", "t", "--cron", "0 9 * * *", "--message", "hello"],
+        role="viewer",
+        kind=state.kind,
+        caller_session=state.sessions["open"],
+    )
+    assert viewer_code == 1
+    assert viewer_payload["code"] == "instance_access_forbidden"
+    assert state.counts() == before
 
-@pytest.mark.parametrize("target", ["open", "standalone"])
+
+@pytest.mark.parametrize("target", ["open", "bot"])
 def test_permissions_028_deprecated_callback_flags_never_add_a_destination(targets, run_cli, target):
     """PERMISSIONS-028: ignored callback flags add no route and cannot bypass target admission."""
 
@@ -355,11 +397,11 @@ def test_permissions_028_deprecated_callback_flags_never_add_a_destination(targe
     code, payload = run_cli(
         [
             "agent", "run", "--session-id", state.sessions[target], "--message", "hi",
-            "--callback-session-id", state.sessions["standalone"],
+            "--callback-session-id", state.sessions["bot"],
         ],
         kind=state.kind,
     )
-    if target == "standalone":
+    if target == "bot":
         assert code == 1
         assert payload["code"] == "session_not_found"
         assert state.counts() == before
@@ -370,48 +412,42 @@ def test_permissions_028_deprecated_callback_flags_never_add_a_destination(targe
             assert conn.execute(select(agent_runs.c.callback_session_id)).scalars().all() == [None]
 
 
-def test_permissions_028_a_forbidden_project_target_is_refused(targets, run_cli):
-    """PERMISSIONS-028: Project chat access decides, with the Personal bypass intact."""
-
-    state = targets
-    before = state.counts()
-    code, payload = run_cli(
-        _message_task_argv("--session-id", state.sessions["closed"]),
-        kind=state.kind,
-    )
-
-    if state.kind == "organization":
-        assert code == 1
-        assert payload["code"] == "session_not_found"
-        assert state.counts() == before
-    else:
-        # A Personal instance has no Organization to restrict against; its
-        # Editor bypass is the intended answer here, not a gap.
-        assert code == 0
-        assert state.counts()["tasks"] == before["tasks"] + 1
-
-
-def test_permissions_028_an_unusable_agent_refuses_the_turn(targets, run_cli):
-    """PERMISSIONS-028: the Session's own Agent is the one the caller must be able to use."""
+def test_permissions_028_member_and_legacy_editor_reach_project_and_policyless_agent_while_viewer_is_refused(
+    targets, run_cli
+):
+    """PERMISSIONS-028: Member (and legacy wire editor) reach restricted projects and policy-less agents; Viewer never does."""
 
     state = targets
     state.unusable_agent()
     before = state.counts()
 
-    code, payload = run_cli(
+    for argv in (
+        _message_task_argv("--session-id", state.sessions["open"]),
         ["agent", "run", "--session-id", state.sessions["open"], "--message", "hi", "--no-callback"],
-        kind=state.kind,
-    )
+    ):
+        viewer_code, viewer_payload = run_cli(argv, role="viewer", kind=state.kind)
+        assert viewer_code == 1
+        assert viewer_payload["code"] == "instance_access_forbidden"
+    assert state.counts() == before
 
-    if state.kind == "organization":
-        assert code == 1
-        assert payload["code"] == "agent_access_forbidden"
-        assert state.counts() == before
-    else:
-        assert code == 0
+    for index, role in enumerate(("member", "editor")):
+        task_code, task_payload = run_cli(
+            _message_task_argv("--session-id", state.sessions["closed"], name=f"t-{role}"),
+            role=role,
+            kind=state.kind,
+        )
+        assert task_code == 0, task_payload
+        run_code, run_payload = run_cli(
+            ["agent", "run", "--session-id", state.sessions["open"], "--message", "hi", "--no-callback"],
+            role=role,
+            kind=state.kind,
+        )
+        assert run_code == 0, run_payload
+        assert state.counts()["tasks"] == before["tasks"] + index + 1
+        assert state.counts()["runs"] == before["runs"] + index + 1
 
 
-def test_permissions_028_a_permitted_editor_still_queues_the_turn(targets, run_cli):
+def test_permissions_028_a_permitted_member_still_queues_the_turn(targets, run_cli):
     """PERMISSIONS-028: the gate refuses what a caller may not reach, nothing more."""
 
     state = targets
@@ -431,9 +467,9 @@ def test_permissions_028_a_permitted_editor_still_queues_the_turn(targets, run_c
     assert state.counts()["tasks"] == tasks_before["tasks"] + 1
 
 
-@pytest.mark.parametrize("role", ["member", "owner", None])
+@pytest.mark.parametrize("role", ["member", "editor", "owner", None])
 def test_permissions_028_runtime_management_and_local_callers_are_unchanged(targets, run_cli, role):
-    """PERMISSIONS-028: Member, Owner and local callers keep the reach they had."""
+    """PERMISSIONS-028: Member (and legacy wire editor), Owner and local callers keep their reach."""
 
     state = targets
     before = state.counts()
@@ -446,6 +482,15 @@ def test_permissions_028_runtime_management_and_local_callers_are_unchanged(targ
     assert code == 0, payload
     assert state.counts()["runs"] == before["runs"] + 1
 
+    if role in {"owner", None}:
+        bot_code, bot_payload = run_cli(
+            ["agent", "run", "--session-id", state.sessions["bot"], "--message", "hi", "--no-callback"],
+            role=role,
+            kind=state.kind,
+        )
+        assert bot_code == 0, bot_payload
+        assert state.counts()["runs"] == before["runs"] + 2
+
 
 def test_permissions_028_an_update_reauthorizes_its_effective_target(targets, run_cli):
     """PERMISSIONS-028: retargeting rewrites the definition under the invoker."""
@@ -457,7 +502,7 @@ def test_permissions_028_an_update_reauthorizes_its_effective_target(targets, ru
     before = state.counts()
 
     code, payload = run_cli(
-        ["task", "update", task_id, "--session-id", state.sessions["standalone"]],
+        ["task", "update", task_id, "--session-id", state.sessions["bot"]],
         kind=state.kind,
     )
     assert code == 1
@@ -466,12 +511,22 @@ def test_permissions_028_an_update_reauthorizes_its_effective_target(targets, ru
     assert state.task_rows() == rows
     assert state.counts() == before
 
+    viewer_code, viewer_payload = run_cli(
+        ["task", "update", task_id, "--name", "viewer-edit"],
+        role="viewer",
+        kind=state.kind,
+    )
+    assert viewer_code == 1
+    assert viewer_payload["code"] == "instance_access_forbidden"
+    assert state.task_rows() == rows
+    assert state.counts() == before
+
 
 def test_permissions_028_an_inherited_update_target_is_checked_too(targets, run_cli):
     """PERMISSIONS-028: an edit that never names the Session still speaks in it."""
 
     state = targets
-    seeded, seeded_payload = run_cli(_watch_argv("--session-id", state.sessions["standalone"]), role=None)
+    seeded, seeded_payload = run_cli(_watch_argv("--session-id", state.sessions["bot"]), role=None)
     assert seeded == 0, seeded_payload
     rows = state.watch_rows()
     watch_id = next(iter(rows))
@@ -505,18 +560,11 @@ def test_permissions_028_a_permitted_destination_still_takes_the_work(
     )
 
 
-@pytest.mark.parametrize("role", ["editor", "member", None])
+@pytest.mark.parametrize("role", ["viewer", "member", "editor", None])
 def test_permissions_028_per_run_work_with_no_scope_is_a_stream_of_standalone_sessions(
     targets, run_cli, role
 ):
-    """PERMISSIONS-028: creating unplaced Sessions repeatedly needs the reach to create one.
-
-    A ``create_per_run`` definition with no Scope reserves a standalone Session on
-    every fire, which is the reach an Editor is refused when they name one directly.
-    Deciding it at creation is the same answer, delivered where the caller is -- and
-    on both instance kinds, because an unplaced Session is runtime-management work
-    that no Personal Project bypass applies to.
-    """
+    """PERMISSIONS-028: creating unplaced Sessions repeatedly requires Member reach."""
 
     state = targets
     before = state.counts()
@@ -526,9 +574,9 @@ def test_permissions_028_per_run_work_with_no_scope_is_a_stream_of_standalone_se
         kind=state.kind,
     )
 
-    if role == "editor":
+    if role == "viewer":
         assert code == 1
-        assert payload["code"] == "project_access_denied"
+        assert payload["code"] == "instance_access_forbidden"
         assert state.counts() == before
     else:
         assert code == 0, payload
@@ -542,16 +590,16 @@ def test_permissions_028_a_replacement_target_is_the_one_that_is_admitted(
     """PERMISSIONS-028: an edit that replaces the Session is judged on where it lands.
 
     The definition will never speak in the old row again, so holding the caller to
-    it would refuse an Editor for a Session their own edit is removing. What has to
-    be admitted is the destination they chose -- and it is, by the reservation
-    writer, before the replacement Session exists.
+    the abandoned Bot session would refuse a Member for a Session their own edit is
+    removing. What has to be admitted is the destination they chose -- and it is,
+    by the reservation writer, before the replacement Session exists.
     """
 
     state = targets
     seeded = (
-        _message_task_argv("--session-id", state.sessions["standalone"], name="move")
+        _message_task_argv("--session-id", state.sessions["bot"], name="move")
         if kind_of_work == "task"
-        else _watch_argv("--session-id", state.sessions["standalone"], name="move")
+        else _watch_argv("--session-id", state.sessions["bot"], name="move")
     )
     assert run_cli(seeded, role=None)[0] == 0
     rows = state.task_rows() if kind_of_work == "task" else state.watch_rows()
@@ -572,21 +620,15 @@ def test_permissions_028_a_replacement_target_is_the_one_that_is_admitted(
 
     after = (state.task_rows() if kind_of_work == "task" else state.watch_rows())[definition_id]
     assert after["session_policy"] == "create_once"
-    assert after["session_id"] not in (None, "", state.sessions["standalone"])
+    assert after["session_id"] not in (None, "", state.sessions["bot"])
 
 
 @pytest.mark.parametrize("kind_of_work", ["task", "watch"])
 @pytest.mark.parametrize("placement", ["--create-session", "--create-session-per-run"])
-def test_permissions_028_a_replacement_cannot_land_where_the_caller_cannot_chat(
+def test_permissions_028_a_replacement_refuses_viewer_and_admits_member(
     targets, run_cli, kind_of_work, placement
 ):
-    """PERMISSIONS-028: replacing the target does not buy a Project the caller lacks.
-
-    Both placements are covered because they refuse in different places: one
-    reusable Session is reserved during the edit, while one Session per run is only
-    described by it -- and a description that nothing admits would hand every future
-    fire a Project this caller may not chat in.
-    """
+    """PERMISSIONS-028: Viewer (even with an editor project binding) cannot retarget; Member can."""
 
     state = targets
     seeded = (
@@ -599,7 +641,24 @@ def test_permissions_028_a_replacement_cannot_land_where_the_caller_cannot_chat(
     definition_id = next(iter(rows))
     before = state.counts()
 
-    code, payload = run_cli(
+    viewer_code, viewer_payload = run_cli(
+        [
+            kind_of_work,
+            "update",
+            definition_id,
+            placement,
+            "--scope-id",
+            state.open_project["scope_id"],
+        ],
+        role="viewer",
+        kind=state.kind,
+    )
+    assert viewer_code == 1
+    assert viewer_payload["code"] == "instance_access_forbidden"
+    assert state.counts() == before
+    assert (state.task_rows() if kind_of_work == "task" else state.watch_rows()) == rows
+
+    member_code, member_payload = run_cli(
         [
             kind_of_work,
             "update",
@@ -610,32 +669,14 @@ def test_permissions_028_a_replacement_cannot_land_where_the_caller_cannot_chat(
         ],
         kind=state.kind,
     )
-
-    if state.kind == "organization":
-        assert code == 1
-        assert payload["code"] == "project_access_denied"
-        # Neither the replacement Session nor the edited definition was written.
-        assert state.counts() == before
-        assert (state.task_rows() if kind_of_work == "task" else state.watch_rows()) == rows
-    else:
-        # Same Personal-instance bypass as every other Project negative here.
-        assert code == 0, payload
+    assert member_code == 0, member_payload
 
 
 @pytest.mark.parametrize("kind_of_work", ["task", "watch"])
 def test_permissions_028_per_run_work_admits_the_agent_every_fire_will_use(
     targets, run_cli, kind_of_work
 ):
-    """PERMISSIONS-028: a definition that follows no Session picks its own Agent.
-
-    ``--clear-agent`` records that the bound Session owns the Agent choice, and the
-    edit that reads that marker deliberately resolves nothing -- re-resolving would
-    pin today's default over the Session (HFR-245). Converting the same definition
-    to one Session per run leaves no Session to own anything, so the marker survived
-    describing a row that no longer exists: the placement below was handed no Agent,
-    admitted the Scope alone, and every future fire then created its Session on the
-    Scope's default Agent, which nobody had been asked about.
-    """
+    """PERMISSIONS-028: converting follow-the-Session work to per-run resolves the Agent and refuses Viewers."""
 
     state = targets
     seeded = (
@@ -647,12 +688,27 @@ def test_permissions_028_per_run_work_admits_the_agent_every_fire_will_use(
     definition_id = next(iter(state.task_rows() if kind_of_work == "task" else state.watch_rows()))
     assert run_cli([kind_of_work, "update", definition_id, "--clear-agent"], kind=state.kind)[0] == 0
 
-    # The Agent those fires would pick is now one this caller may not use. Nothing
-    # about the definition changed: it is the destination that did.
     state.unusable_agent()
     rows = state.task_rows() if kind_of_work == "task" else state.watch_rows()
     assert rows[definition_id]["metadata"][BINDING_FOLLOWS_SESSION_METADATA_KEY] is True
     before = state.counts()
+
+    viewer_code, viewer_payload = run_cli(
+        [
+            kind_of_work,
+            "update",
+            definition_id,
+            "--create-session-per-run",
+            "--scope-id",
+            state.open_project["scope_id"],
+        ],
+        role="viewer",
+        kind=state.kind,
+    )
+    assert viewer_code == 1
+    assert viewer_payload["code"] == "instance_access_forbidden"
+    assert (state.task_rows() if kind_of_work == "task" else state.watch_rows()) == rows
+    assert state.counts() == before
 
     code, payload = run_cli(
         [
@@ -665,15 +721,10 @@ def test_permissions_028_per_run_work_admits_the_agent_every_fire_will_use(
         ],
         kind=state.kind,
     )
-
-    if state.kind == "organization":
-        assert code == 1
-        assert payload["code"] == "agent_access_forbidden"
-        # Including the marker: a refused edit leaves the definition as it was.
-        assert (state.task_rows() if kind_of_work == "task" else state.watch_rows()) == rows
-        assert state.counts() == before
-    else:
-        assert code == 0, payload
+    assert code == 0, payload
+    after = (state.task_rows() if kind_of_work == "task" else state.watch_rows())[definition_id]
+    assert BINDING_FOLLOWS_SESSION_METADATA_KEY not in after["metadata"]
+    assert after["agent_name"] == state.agent.name
 
 
 @pytest.mark.parametrize("kind_of_work", ["task", "watch"])
@@ -832,21 +883,24 @@ def test_permissions_028_clearing_the_agent_on_per_run_work_resolves_one(
     assert rows[definition_id]["session_policy"] == "create_per_run"
     before = state.counts()
 
+    viewer_code, viewer_payload = run_cli(
+        [kind_of_work, "update", definition_id, "--clear-agent", "--name", "renamed"],
+        role="viewer",
+        kind=state.kind,
+    )
+    assert viewer_code == 1
+    assert viewer_payload["code"] == "instance_access_forbidden"
+    assert (state.task_rows() if kind_of_work == "task" else state.watch_rows()) == rows
+    assert state.counts() == before
+
     code, payload = run_cli(
         [kind_of_work, "update", definition_id, "--clear-agent", "--name", "renamed"],
         kind=state.kind,
     )
-
-    if state.kind == "organization":
-        assert code == 1
-        assert payload["code"] == "agent_access_forbidden"
-        assert (state.task_rows() if kind_of_work == "task" else state.watch_rows()) == rows
-        assert state.counts() == before
-    else:
-        assert code == 0, payload
-        after = (state.task_rows() if kind_of_work == "task" else state.watch_rows())[definition_id]
-        assert BINDING_FOLLOWS_SESSION_METADATA_KEY not in after["metadata"]
-        assert after["agent_name"] == state.agent.name
+    assert code == 0, payload
+    after = (state.task_rows() if kind_of_work == "task" else state.watch_rows())[definition_id]
+    assert BINDING_FOLLOWS_SESSION_METADATA_KEY not in after["metadata"]
+    assert after["agent_name"] == state.agent.name
 
 
 @pytest.mark.parametrize("role", ["member", "owner", None])
@@ -882,12 +936,17 @@ def test_permissions_028_saved_control_keeps_the_definitions_own_authority(targe
     """PERMISSIONS-028: pausing saved work is admission, not a reauthorization."""
 
     state = targets
-    assert run_cli(_message_task_argv("--session-id", state.sessions["standalone"]), role=None)[0] == 0
+    assert run_cli(_message_task_argv("--session-id", state.sessions["bot"]), role=None)[0] == 0
     rows = state.task_rows()
     task_id = next(iter(rows))
 
-    # An Editor may steer a definition they could not have created: the target was
-    # admitted when it was written, and control must not restamp it to the invoker.
+    # A Viewer cannot steer saved work at all.
+    viewer_code, viewer_payload = run_cli(["task", "pause", task_id], role="viewer", kind=state.kind)
+    assert viewer_code == 1
+    assert viewer_payload["code"] == "instance_access_forbidden"
+
+    # A Member may steer a definition targeting a Bot session they could not
+    # have created: control must not restamp it to the invoker.
     assert run_cli(["task", "pause", task_id], kind=state.kind)[0] == 0
     paused = state.task_rows()[task_id]
     assert paused["session_id"] == rows[task_id]["session_id"]
