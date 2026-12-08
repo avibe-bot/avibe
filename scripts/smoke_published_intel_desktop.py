@@ -36,7 +36,7 @@ PORT = 5123  # Desktop's fresh-default loopback setup port; never use an existin
 STAGES = (
     "admission", "stage2_idle", "signed_controls", "signed_checksums", "dmg_checksum",
     "gui_session", "dmg_signature", "dmg_notarization", "install", "app_signature",
-    "app_notarization", "quarantine", "launch", "health", "version", "quit",
+    "app_notarization", "quarantine", "launch_services", "first_open", "launch", "health", "version", "quit",
 )
 
 
@@ -219,6 +219,33 @@ const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("bot
 if (apps.count > 1) throw Error("multiple instances");
 apps.count === 1 ? apps.objectAtIndex(0).processIdentifier : 0;'''
 
+# The usual first-download acknowledgement is not a Gatekeeper override.
+# Only the system process, Avibe's name, the download text and the normal
+# two-button choice together permit a click. A denial or unknown UI stays red.
+FIRST_OPEN = '''tell application "System Events"
+    if not (exists application process "CoreServicesUIAgent") then return "not_present"
+    tell application process "CoreServicesUIAgent"
+        repeat with w in windows
+            if (name of every button of w) contains "Open" and (name of every button of w) contains "Cancel" ¬
+                and (count buttons of w) is 2 then
+                set foundApp to false
+                set foundDownload to false
+                repeat with t in static texts of w
+                    set s to value of t as text
+                    if s contains "Avibe" then set foundApp to true
+                    if s contains "downloaded from the Internet" then set foundDownload to true
+                end repeat
+                if foundApp and foundDownload then
+                    click button "Open" of w
+                    return "confirmed"
+                end if
+            end if
+        end repeat
+        if (count windows) > 0 then return "unrecognized"
+    end tell
+    return "not_present"
+end tell'''
+
 QUIT = '''on run argv
     set appPID to item 1 of argv as integer
     tell application "System Events"
@@ -246,6 +273,25 @@ end run'''
 
 def app_pid() -> int:
     return int(command("/usr/bin/osascript", "-l", "JavaScript", "-e", APP_PID, timeout=8))
+
+
+def wait_for_launch(evidence: Evidence) -> int:
+    def probe() -> int:
+        pid = app_pid()
+        if pid or evidence.data["verdicts"]["first_open"] == "confirmed":
+            return pid
+        try:
+            result = command("/usr/bin/osascript", "-e", FIRST_OPEN, timeout=4).decode().strip()
+        except (subprocess.SubprocessError, UnicodeError):
+            result = "automation_unavailable"
+        if result in {"confirmed", "unrecognized", "automation_unavailable"}:
+            evidence.data["verdicts"]["first_open"] = result
+        return 0
+
+    pid = wait_for(probe, 45)
+    if evidence.data["verdicts"]["first_open"] == "not_run":
+        evidence.data["verdicts"]["first_open"] = "not_needed"
+    return pid
 
 
 def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> None:
@@ -280,7 +326,7 @@ def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> Non
         require(command("/usr/bin/xattr", "-p", "com.apple.quarantine", app).strip() == attribute.encode())
     pid = 0
     try:
-        with evidence.stage("launch"):
+        with evidence.stage("launch_services"):
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             manifest = json.loads((app / "Contents/Resources/runtime/runtime-manifest.json").read_bytes())
             runtime_id = manifest["archive_sha256"]
@@ -294,7 +340,8 @@ def launch_smoke(dmg: Path, version: str, root: Path, evidence: Evidence) -> Non
                 path.mkdir()
                 options.extend(("--env", f"{name}={path}"))
             command("/usr/bin/open", "-n", *options, app)
-            pid = wait_for(app_pid, 30)
+        with evidence.stage("launch"):
+            pid = wait_for_launch(evidence)
         with evidence.stage("health"):
             wait_for(lambda: ready_runtime(runtime_id), 180)
             require(app_pid() == pid and (root / "state/runtime/service.lock").is_file())
