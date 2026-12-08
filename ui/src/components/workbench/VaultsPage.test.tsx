@@ -17,7 +17,7 @@ import { stubBlankPopup, stubReleaseFetch } from '../../lib/__fixtures__/vaultSa
 
 import { InstanceAuthorizationContext, type InstanceAuthorizationValue } from '../../context/InstanceAuthorizationContext';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
-import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { VaultsPage } from './VaultsPage';
 
 type WorkbenchEventHandlers = {
@@ -56,8 +56,8 @@ const remoteOwner = {
 const editor: InstanceAuthorizationValue = {
   remote: true,
   instanceKind: 'organization',
-  instanceRole: 'editor',
-  capabilities: capabilitiesFor('editor'),
+  instanceRole: 'member',
+  capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
 };
 
 const member: InstanceAuthorizationValue = {

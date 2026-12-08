@@ -7587,7 +7587,7 @@
     },
     "access": {
       "title": "Who can access this Avibe",
-      "description": "Viewer and Manager assignments for the current Avibe.",
+      "description": "Viewer and Member assignments for the current Avibe.",
       "protectedOwner": "Protected owner identity",
       "ownerBody": "The owner always retains management access.",
       "emptyTitle": "No additional access",
@@ -7597,7 +7597,7 @@
       "publicAssignmentsBody": "Anyone can access this Avibe. Explicit assignments below may grant a higher role.",
       "addTitle": "Add access",
       "editTitle": "Edit access",
-      "dialogBody": "Assign Viewer or Manager access for this Avibe.",
+      "dialogBody": "Assign Viewer or Member access for this Avibe.",
       "narrowTitle": "Confirm access reduction",
       "narrowBody": "Changing the principal or reducing its role removes existing access. Confirm this policy change before saving.",
       "emailPlaceholder": "name@example.com",

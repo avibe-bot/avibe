@@ -90,7 +90,7 @@ afterEach(() => {
 });
 
 describe('PERMISSIONS-022 HarnessPage background-work banner follows instance-preference authority', () => {
-  it('leaves the switch read-only without instance management authority and attempts no write', async () => {
+  it('leaves the switch read-only for an editor and attempts no write', async () => {
     const api = makeApi();
     renderAsRole('member', api, USE_WITHOUT_MANAGE_CAPABILITIES);
 
@@ -124,7 +124,7 @@ describe('PERMISSIONS-022 HarnessPage background-work banner follows instance-pr
     await waitFor(() => expect(control.getAttribute('aria-checked')).toBe('false'));
   });
 
-  it('refuses the write in the same render instance management authority is revoked', async () => {
+  it('refuses the write in the same render a member is downgraded to editor', async () => {
     const api = makeApi();
     const view = renderAsRole('member', api);
     await waitFor(() => expect(api.getWorkbenchPrefs).toHaveBeenCalled());
