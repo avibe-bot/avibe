@@ -156,7 +156,7 @@ def test_temporary_migration_replays_over_unversioned_models_registry(tmp_path: 
         assert conn.execute("select name from sqlite_schema where name='alembic_version'").fetchone() is None
 
     # The models already installed the lifetime table and its index; the real
-    # opener replays 0108 anyway. Ordinary Vault bytes must survive that replay.
+    # opener replays the Vault migration anyway. Ordinary Vault bytes must survive that replay.
     prepare_fixture_head(db_path)
     with sqlite3.connect(db_path) as conn:
         (stamp,), = conn.execute("select version_num from alembic_version").fetchall()
