@@ -2,6 +2,280 @@ import CoreGraphics
 import Foundation
 import XCTest
 
+// BEGIN REHEARSAL INSTANCE PREDICATES
+/// Mechanically synced English/Chinese copy from `ui/src/i18n/{en,zh}.json` for remote instance
+/// DOM surfaces observed during the App Store review rehearsal. Native/bundled iOS App surfaces
+/// (launched under fixed `-AppleLanguages (en) -AppleLocale en_US`), SpringBoard alerts, and
+/// external `avibe.bot` login/OAuth pages are intentionally excluded.
+enum RehearsalInstanceCopy {
+    // BEGIN REHEARSAL INSTANCE COPY
+    static let navInbox = ["Inbox", "收件箱"] // i18n: nav.inbox
+    static let navWorkbench = ["Workbench", "工作台"] // i18n: nav.workbench
+    static let navCapabilities = ["Capabilities", "能力"] // i18n: nav.capabilities
+    static let navApps = ["Apps", "Apps"] // i18n: nav.apps
+    static let newSessionCenter = ["New", "新建"] // i18n: appShell.newSession
+    static let newSessionTitle = ["New session", "新建会话"] // i18n: newSession.title
+    static let newSessionLoadError = ["Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"] // i18n: newSession.loadError
+    static let noProjectForChat = ["No projects yet — add one before starting a chat", "还没有项目 — 先添加一个，再开始对话"] // i18n: workbench.home.noProjectForChat
+    static let newSessionPlaceholder = ["Describe what you want the agent to do…", "描述你想让 agent 做什么…"] // i18n: newSession.placeholder
+    static let composePlaceholder = ["Type a message…", "输入消息…"] // i18n: chat.compose.placeholder
+    static let composePlaceholderBusy = ["Type to queue while the agent works…", "Agent 处理中，输入将排队…"] // i18n: chat.compose.placeholderBusy
+    static let voiceComposerPlaceholder = ["Message, or hold to talk", "输入消息，或按住说话"] // i18n: voice.composer.placeholder
+    static let homeInputPlaceholder = ["Tell the agent what you want…", "和 Agent 聊点什么…"] // i18n: workbench.home.inputPlaceholder
+    static let voiceHomePlaceholder = ["Tell the agent what you want, or hold to talk", "和 Agent 聊点什么，或按住说话"] // i18n: voice.composer.homePlaceholder
+    static let homeBotPlaceholder = ["Message {{name}}…", "和{{name}}说…"] // i18n: workbench.home.placeholder
+    static let botConversationPlaceholder = ["Message {{name}}…", "给{{name}}发消息…"] // i18n: bots.conversation.placeholder
+    static let voiceBotPlaceholder = ["Message {{name}}, or hold to talk", "给{{name}}发消息，或按住说话"] // i18n: voice.composer.botPlaceholder
+    static let botConversationWorking = ["{{name}} is on it — you can keep talking…", "{{name}}正在忙，有话可以接着说…"] // i18n: bots.conversation.working
+    static let composeSend = ["Send", "发送"] // i18n: chat.compose.send
+    static let composeQueueSend = ["Send to queue", "排队发送"] // i18n: chat.compose.queueSend
+    static let composeStop = ["Stop", "停止"] // i18n: chat.compose.stop
+    static let chatBack = ["Back", "返回"] // i18n: chat.back
+    static let backToInbox = ["Back to Inbox", "回到收件箱"] // i18n: workbench.notifications.back
+    static let onboardingBackToProviders = ["Back to providers", "返回供应商"] // i18n: onboarding.flow.backToProviders
+    static let modelBackToProviders = ["Back to providers", "返回模型供应商列表"] // i18n: settings.models.sourceDetail.back
+    static let switchBot = ["{{name}}, switch Bot", "{{name}}，切换伙伴"] // i18n: bots.switchBot
+    static let sessionActions = ["Session actions", "会话操作"] // i18n: workbench.sessionActions
+    static let composeAttach = ["Attach files", "添加附件"] // i18n: chat.compose.attach
+    static let composeVoice = ["Voice input", "语音输入"] // i18n: chat.compose.voice
+    static let composeStopRecording = ["Finish recording", "完成录音"] // i18n: chat.compose.stopRecording
+    static let composeCancelRecording = ["Cancel recording", "取消录音"] // i18n: chat.compose.cancelRecording
+    static let openMainBot = ["{{name}}: tap to open, hold to speak", "{{name}}：点一下打开对话，按住说话"] // i18n: appShell.openMainBot
+    static let navNewChat = ["New chat", "新建会话"] // i18n: workbench.nav.newChat
+    static let projectsTitle = ["Projects", "项目"] // i18n: projects.title
+    static let navSettings = ["Settings", "设置"] // i18n: nav.settings
+    static let traySettings = ["Settings…", "设置…"] // i18n: desktopBootstrap.tray.settings
+    static let moreSettings = ["More Settings", "更多设置"] // i18n: appShell.moreSettings
+    static let moreAccount = ["Account", "账号"] // i18n: more.account
+    static let openMobileAccount = ["Account and Avibes", "账号与 Avibe"] // i18n: appShell.openMobileAccount
+    static let appShellSignOut = ["Sign out", "退出登录"] // i18n: appShell.signOut
+    static let accountMenuLabel = ["Account ({{email}})", "账号（{{email}}）"] // i18n: appShell.accountMenuLabel
+    static let switchInstanceLabel = ["{{name}}, current instance. Switch instance", "{{name}}，当前实例。切换实例"] // i18n: appShell.switchInstanceLabel
+    static let voiceConsentTitle = ["Turn on voice input?", "开启语音输入？"] // i18n: voice.consent.title
+    // END REHEARSAL INSTANCE COPY
+}
+
+/// Pure-Foundation bilingual predicates compiled from `RehearsalInstanceCopy` (extractable for
+/// standalone fixture tests without XCTest).
+enum RehearsalInstancePredicates {
+    private static func unique(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.filter { seen.insert($0).inserted }
+    }
+
+    /// Wraps a literal substring in ICU `\Q...\E` so `NSPredicate`'s NFKC normalization never turns
+    /// full-width punctuation (such as `（` / `）`) or regex metacharacters into active syntax.
+    private static func quoteRegexLiteral(_ literal: String) -> String {
+        guard !literal.isEmpty else { return "" }
+        return "\\Q" + literal.replacingOccurrences(of: "\\E", with: "\\E\\\\E\\Q") + "\\E"
+    }
+
+    /// Compiles a verbatim i18next template into an anchored ICU regex pattern where every literal
+    /// segment is quoted with `\Q...\E` and every `{{placeholder}}` requires >= 1 non-newline char.
+    static func anchoredTemplatePattern(_ template: String) -> String {
+        var result = "^"
+        var index = template.startIndex
+        while index < template.endIndex {
+            guard let open = template.range(of: "{{", range: index..<template.endIndex),
+                  let close = template.range(of: "}}", range: open.upperBound..<template.endIndex) else {
+                result += quoteRegexLiteral(String(template[index..<template.endIndex]))
+                break
+            }
+            if index < open.lowerBound {
+                result += quoteRegexLiteral(String(template[index..<open.lowerBound]))
+            }
+            result += "[^\\r\\n]+"
+            index = close.upperBound
+        }
+        result += "$"
+        return result
+    }
+
+    /// `MobileChrome.tsx` (`badgeLabel` / `MobileNavLink`, lines 21, 50–56) renders an optional
+    /// unread count (`1`–`99` or `99+`) before the label span, while some AX flattenings place the
+    /// count after the label. Match the exact label or count prefix/suffix separated by whitespace.
+    static func inboxTabPattern(for label: String) -> String {
+        let quoted = quoteRegexLiteral(label)
+        return "^(?:\(quoted)|\(quoted)\\s+[0-9]+\\+?|[0-9]+\\+?\\s+\(quoted))$"
+    }
+
+    static func exactLabel(_ labels: [String]) -> NSPredicate {
+        NSPredicate(format: "label IN %@", unique(labels))
+    }
+
+    static func templateLabel(_ templates: [String]) -> NSPredicate {
+        NSCompoundPredicate(orPredicateWithSubpredicates: unique(templates).map { template in
+            NSPredicate(format: "label MATCHES %@", anchoredTemplatePattern(template))
+        })
+    }
+
+    static func exactOrTemplateLabel(exact: [String], templates: [String]) -> NSPredicate {
+        var predicates: [NSPredicate] = []
+        let uniqueExact = unique(exact)
+        if !uniqueExact.isEmpty {
+            predicates.append(NSPredicate(format: "label IN %@", uniqueExact))
+        }
+        for template in unique(templates) {
+            predicates.append(NSPredicate(format: "label MATCHES %@", anchoredTemplatePattern(template)))
+        }
+        return predicates.count == 1 ? predicates[0] : NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
+    }
+
+    static func composer(exact: [String], templates: [String]) -> NSPredicate {
+        var predicates: [NSPredicate] = []
+        let uniqueExact = unique(exact)
+        if !uniqueExact.isEmpty {
+            predicates.append(NSPredicate(format: "label IN %@ OR placeholderValue IN %@", uniqueExact, uniqueExact))
+        }
+        for template in unique(templates) {
+            let pattern = anchoredTemplatePattern(template)
+            predicates.append(NSPredicate(format: "label MATCHES %@ OR placeholderValue MATCHES %@", pattern, pattern))
+        }
+        return predicates.count == 1 ? predicates[0] : NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
+    }
+
+    static var inboxTabLabel: NSPredicate {
+        NSCompoundPredicate(orPredicateWithSubpredicates: unique(RehearsalInstanceCopy.navInbox).map { label in
+            NSPredicate(format: "label MATCHES %@", inboxTabPattern(for: label))
+        })
+    }
+
+    static var workbenchNavLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.navWorkbench) }
+    static var capabilitiesNavLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.navCapabilities) }
+    static var appsNavLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.navApps) }
+    static var newSessionCenterLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionCenter) }
+    static var newSessionTitleLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionTitle) }
+    static var newSessionLoadErrorLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionLoadError) }
+    static var noProjectForChatLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.noProjectForChat) }
+    static var sendButtonLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.composeSend) }
+    static var chatBackLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.chatBack) }
+    static var voiceConsentTitleLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.voiceConsentTitle) }
+
+    static var newSessionComposer: NSPredicate {
+        composer(exact: RehearsalInstanceCopy.newSessionPlaceholder, templates: [])
+    }
+
+    static var chatComposer: NSPredicate {
+        composer(
+            exact: RehearsalInstanceCopy.composePlaceholder
+                + RehearsalInstanceCopy.composePlaceholderBusy
+                + RehearsalInstanceCopy.voiceComposerPlaceholder,
+            templates: RehearsalInstanceCopy.homeBotPlaceholder
+                + RehearsalInstanceCopy.botConversationPlaceholder
+                + RehearsalInstanceCopy.voiceBotPlaceholder
+                + RehearsalInstanceCopy.botConversationWorking
+        )
+    }
+
+    static var homeComposer: NSPredicate {
+        composer(
+            exact: RehearsalInstanceCopy.homeInputPlaceholder + RehearsalInstanceCopy.voiceHomePlaceholder,
+            templates: []
+        )
+    }
+
+    static var accountAvatarLabel: NSPredicate {
+        exactOrTemplateLabel(
+            exact: RehearsalInstanceCopy.openMobileAccount,
+            templates: RehearsalInstanceCopy.accountMenuLabel
+        )
+    }
+
+    static var switchInstanceLabel: NSPredicate {
+        templateLabel(RehearsalInstanceCopy.switchInstanceLabel)
+    }
+
+    /// Validates that a flattened-`<nav>` fallback `New` candidate's vertical center (`candidateMidY`)
+    /// lies strictly within the real `Inbox` tab's vertical bounds (`inboxMinY ... inboxMaxY`),
+    /// rejecting controls hovering above the bottom tab bar (such as a ProjectPicker `New` chip
+    /// 12pt above the bar) without extending ±24pt tolerance to `New`.
+    static func isWithinTabVerticalBounds(
+        candidateMidY: Double,
+        inboxMinY: Double,
+        inboxMaxY: Double
+    ) -> Bool {
+        candidateMidY.isFinite && inboxMinY.isFinite && inboxMaxY.isFinite
+            && inboxMinY < inboxMaxY
+            && candidateMidY >= inboxMinY
+            && candidateMidY <= inboxMaxY
+    }
+
+    /// Validates that a tab-bar `New` candidate sits in the horizontal center slot: strictly right
+    /// of `Inbox` (`candidateMidX > inboxMidX`) and, when bar horizontal bounds are valid, within
+    /// the middle half (`0.25...0.75`, matching 50% for 2/4 tabs and 62.5% for 3 tabs).
+    static func isCenterTabHorizontalPosition(
+        candidateMidX: Double,
+        inboxMidX: Double,
+        barMinX: Double?,
+        barWidth: Double?
+    ) -> Bool {
+        guard candidateMidX.isFinite, inboxMidX.isFinite, candidateMidX > inboxMidX else {
+            return false
+        }
+        if let barMinX, let barWidth, barMinX.isFinite, barWidth.isFinite, barWidth > 0 {
+            let relativeMidX = (candidateMidX - barMinX) / barWidth
+            guard relativeMidX >= 0.25 && relativeMidX <= 0.75 else { return false }
+        }
+        return true
+    }
+
+    /// Fixed canonical order of `AppShell` mobile nav tabs.
+    static var navControls: [(token: String, predicate: NSPredicate)] {
+        [
+            ("inbox", inboxTabLabel),
+            ("workbench", workbenchNavLabel),
+            ("capabilities", capabilitiesNavLabel),
+            ("apps", appsNavLabel),
+        ]
+    }
+
+    /// Fixed 15-item canonical order matching `SendProbeUITests.KnownBarKind`, bilingual for
+    /// remote instance chrome without modifying `SendProbeUITests.swift`.
+    static var barControls: [(token: String, predicate: NSPredicate)] {
+        [
+            ("back", exactLabel(
+                RehearsalInstanceCopy.chatBack
+                    + RehearsalInstanceCopy.backToInbox
+                    + RehearsalInstanceCopy.onboardingBackToProviders
+                    + RehearsalInstanceCopy.modelBackToProviders
+            )),
+            ("switch-bot", templateLabel(RehearsalInstanceCopy.switchBot)),
+            ("actions", exactLabel(RehearsalInstanceCopy.sessionActions)),
+            ("attach", exactLabel(RehearsalInstanceCopy.composeAttach)),
+            ("voice", exactLabel(
+                RehearsalInstanceCopy.composeVoice
+                    + RehearsalInstanceCopy.composeStopRecording
+                    + RehearsalInstanceCopy.composeCancelRecording
+            )),
+            ("send", exactLabel(
+                RehearsalInstanceCopy.composeSend
+                    + RehearsalInstanceCopy.composeQueueSend
+                    + RehearsalInstanceCopy.composeStop
+            )),
+            ("main-bot", templateLabel(RehearsalInstanceCopy.openMainBot)),
+            ("new", exactLabel(RehearsalInstanceCopy.newSessionCenter + RehearsalInstanceCopy.navNewChat)),
+            ("inbox", inboxTabLabel),
+            ("workbench", workbenchNavLabel),
+            ("projects", exactLabel(RehearsalInstanceCopy.projectsTitle)),
+            ("capabilities", capabilitiesNavLabel),
+            ("apps", appsNavLabel),
+            ("settings", exactLabel(
+                RehearsalInstanceCopy.navSettings
+                    + RehearsalInstanceCopy.traySettings
+                    + RehearsalInstanceCopy.moreSettings
+            )),
+            ("account", exactOrTemplateLabel(
+                exact: RehearsalInstanceCopy.moreAccount
+                    + RehearsalInstanceCopy.openMobileAccount
+                    + RehearsalInstanceCopy.appShellSignOut,
+                templates: RehearsalInstanceCopy.accountMenuLabel
+                    + RehearsalInstanceCopy.switchInstanceLabel
+            )),
+        ]
+    }
+}
+// END REHEARSAL INSTANCE PREDICATES
+
 /// Exactly one review run, on a new simulator. XCTest's own output is private to the runner;
 /// the workflow publishes only the report's typed records.
 /// Known limit: a hung XCUITest accessibility snapshot is bounded only by XCTest's own timeout
@@ -163,13 +437,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let fingerprintReadCap: TimeInterval = 2
     private static let fingerprintTotalCap: TimeInterval = 3
     private static let fingerprintAccountReserve: TimeInterval = 6
-    // `MobileNavLink` renders badge before label (`<span badge>1</span><span>Inbox</span>`),
-    // while some AX flattenings place the count after `Inbox`. Match both closed shapes only.
-    private static let inboxTabLabelPredicate = NSPredicate(
-        format: "label == %@ OR label MATCHES %@",
-        "Inbox",
-        "^(?:Inbox\\s+[0-9]+\\+?|[0-9]+\\+?\\s+Inbox)$"
-    )
     // Public XCTest predicate query against XCElementSnapshot's keyboard-focus attribute
     // (no private selector or KVC call). If focus cannot be proven, typing is skipped.
     private static let keyboardFocusPredicate = NSPredicate(format: "hasKeyboardFocus == true")
@@ -414,8 +681,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             // Deliberately no coordinates, keyboard Return, retry of Send, or alternative send.
             guard tapSendOnce(in: web, within: 10) else { return (.failed, .notHittable) }
             return awaitCondition(30) {
-                guard !text("New session", in: web).exists,
-                      web.buttons["Back"].firstMatch.exists,
+                guard !text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
+                      web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists,
                       let emptied = chatComposer(in: web), isEmpty(emptied) else { return false }
                 // The Agent may have already replied before the next accessibility poll.
                 return markerCount(marker, in: web) >= 1
@@ -434,7 +701,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             guard let box = chatComposer(in: web), isEmpty(box), hittable(box) else { return (.skipped, .unavailable) }
             box.press(forDuration: 1.2)
-            let consent = text("Turn on voice input?", in: web)
+            let consent = text(matching: RehearsalInstancePredicates.voiceConsentTitleLabel, in: web)
             guard consent.waitForExistence(timeout: 10) else { return (.skipped, .unavailable) }
             // Leave without tapping any dialog control. Relaunching with the same language
             // arguments restores the instance with the existing session; this is not a sign-out
@@ -446,13 +713,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
         }
         step(.accountAndData) {
-            let avatar = web.buttons.matching(NSPredicate(
-                format: "label BEGINSWITH %@ OR label == %@", "Account (", "Account and Avibes"
-            )).firstMatch
-            if !hittable(avatar) { _ = tap(web.buttons["Back"].firstMatch, within: 10) }
-            let accountContext = web.buttons.matching(NSPredicate(
-                format: "label ENDSWITH %@", ", current instance. Switch instance"
-            )).firstMatch
+            let avatar = web.buttons.matching(RehearsalInstancePredicates.accountAvatarLabel).firstMatch
+            if !hittable(avatar) {
+                _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 10)
+            }
+            let accountContext = web.buttons.matching(RehearsalInstancePredicates.switchInstanceLabel).firstMatch
             guard awaitCondition(15, { hittable(accountContext) && hittable(avatar) }),
                   tap(avatar, within: 15) else { return (.failed, .notHittable) }
             // Scroll the presented `#sheet-account` web view, not the runtime web view behind it.
@@ -874,23 +1139,18 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         guard active() else { return nil }
         var barKinds: [KnownBarKind] = []
         if barCount > 0 {
-            for (kind, predicate) in knownBarControls {
+            for (token, predicate) in RehearsalInstancePredicates.barControls {
                 guard active() else { return nil }
-                if web.buttons.matching(predicate).firstMatch.exists {
+                if let kind = KnownBarKind(rawValue: token),
+                   web.buttons.matching(predicate).firstMatch.exists {
                     barKinds.append(kind)
                 }
                 guard active() else { return nil }
             }
         }
 
-        let navPredicates: [(NavKind, NSPredicate)] = [
-            (.inbox, Self.inboxTabLabelPredicate),
-            (.workbench, NSPredicate(format: "label == %@", "Workbench")),
-            (.capabilities, NSPredicate(format: "label == %@", "Capabilities")),
-            (.apps, NSPredicate(format: "label == %@", "Apps")),
-        ]
         var navKinds: [NavKind] = []
-        for (kind, predicate) in navPredicates {
+        for (token, predicate) in RehearsalInstancePredicates.navControls {
             guard active() else { return nil }
             var exists = web.links.matching(predicate).firstMatch.exists
             guard active() else { return nil }
@@ -898,7 +1158,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 exists = web.buttons.matching(predicate).firstMatch.exists
                 guard active() else { return nil }
             }
-            if exists {
+            if exists, let kind = NavKind(rawValue: token) {
                 navKinds.append(kind)
             }
         }
@@ -1241,19 +1501,19 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     private func openNewConversation(in web: XCUIElement) -> Outcome {
-        // Directly locate the member account's center `+` ("New") button in the bottom tab bar
+        // Directly locate the member account's center `+` ("New" / "新建") button in the bottom tab bar
         // (`WorkbenchMobileTabBar` -> `NewSessionCenter`) on the Workbench landing page without
         // touching Inbox, existing conversations, or any owner/Main Bot fallback.
-        if !hittable(web.links.matching(Self.inboxTabLabelPredicate).firstMatch),
-           !hittable(web.buttons.matching(Self.inboxTabLabelPredicate).firstMatch) {
-            _ = tap(web.buttons["Back"].firstMatch, within: 5)
+        if !hittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch),
+           !hittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch) {
+            _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 5)
         }
-        if text("No projects yet — add one before starting a chat", in: web).exists {
+        if text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists {
             return (.failed, .newConversationUnavailable)
         }
         var tappedCenter = false
         _ = awaitCondition(15) {
-            guard !text("No projects yet — add one before starting a chat", in: web).exists,
+            guard !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
                   let center = centerNewTabButton(in: web) else { return false }
             center.tap()
             tappedCenter = true
@@ -1263,9 +1523,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         // `NewSessionSheet` automatically selects `projects[0]` and the default agent once loaded;
         // if no project is available or loading fails, fail closed instead of guessing.
         let sheetReady = awaitCondition(15) {
-            guard text("New session", in: web).exists,
-                  !text("Couldn't load projects — close and reopen to retry.", in: web).exists,
-                  !text("No projects yet — add one before starting a chat", in: web).exists,
+            guard text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
+                  !text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
+                  !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
                   let box = newSessionComposer(in: web) else { return false }
             return box.isEnabled && isEmpty(box)
         }
@@ -1276,39 +1536,71 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         memberTabBarCenterNewButton(in: web)
     }
 
+    private func isCenterTabPosition(
+        _ candidateFrame: CGRect,
+        inboxFrame: CGRect,
+        barBounds: CGRect
+    ) -> Bool {
+        RehearsalInstancePredicates.isCenterTabHorizontalPosition(
+            candidateMidX: Double(candidateFrame.midX),
+            inboxMidX: Double(inboxFrame.midX),
+            barMinX: validFrame(barBounds) ? Double(barBounds.minX) : nil,
+            barWidth: validFrame(barBounds) ? Double(barBounds.width) : nil
+        )
+    }
+
     /// Positive member-Workbench bottom tab bar proof (`AppShell` + `WorkbenchMobileTabBar` +
     /// `MobileChrome.MobileTabBar` -> `NewSessionCenter`): requires Inbox (with optional unread
-    /// badge), the `Workbench` navigation link, and a unique hittable `New` button in the same
-    /// tab bar (never ProjectPicker's `New` chip or global labels). Prefers a semantic `<nav>`
-    /// container and falls back to the tight horizontal Inbox band only when WKWebView does not
-    /// expose one.
+    /// badge), the `Workbench` navigation link, and a unique hittable center `New` button in the
+    /// same tab bar (never ProjectPicker's `New` chip or global labels). Prefers a semantic `<nav>`
+    /// container and fails closed whenever one is identified; falls back to the tight horizontal
+    /// Inbox band only when WKWebView does not expose a semantic `<nav>` tab bar.
     private func memberTabBarCenterNewButton(in web: XCUIElement) -> XCUIElement? {
-        let workbenchPredicate = NSPredicate(format: "label == %@", "Workbench")
-        let newPredicate = NSPredicate(format: "label == %@", "New")
+        let inboxPredicate = RehearsalInstancePredicates.inboxTabLabel
+        let workbenchPredicate = RehearsalInstancePredicates.workbenchNavLabel
+        let newPredicate = RehearsalInstancePredicates.newSessionCenterLabel
 
-        // 1. Preferred: semantic `<nav>` container exposing Inbox + Workbench link + unique New.
+        // 1. Preferred: semantic `<nav>` container exposing Inbox + Workbench link. Once any
+        // semantic tab-bar container is identified, fail closed on missing/ambiguous controls —
+        // never fall through to global web lookup.
         let navContainers = web.descendants(matching: .navigationBar).allElementsBoundByIndex
-        var semanticMatches: [XCUIElement] = []
+        var tabBarContainers: [(nav: XCUIElement, inboxItems: [XCUIElement], workbenchLinks: [XCUIElement])] = []
         for nav in navContainers {
-            let inboxLinks = nav.links.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+            let inboxLinks = nav.links.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
             let inboxItems = inboxLinks.isEmpty
-                ? nav.buttons.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+                ? nav.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
                 : inboxLinks
-            guard inboxItems.count == 1 else { continue }
+            guard !inboxItems.isEmpty else { continue }
             let workbenchLinks = nav.links.matching(workbenchPredicate).allElementsBoundByIndex.filter(hittable)
-            guard workbenchLinks.count == 1 else { continue }
-            let newButtons = nav.buttons.matching(newPredicate).allElementsBoundByIndex.filter(hittable)
-            guard newButtons.count == 1 else { continue }
-            semanticMatches.append(newButtons[0])
+            guard !workbenchLinks.isEmpty else { continue }
+            tabBarContainers.append((nav: nav, inboxItems: inboxItems, workbenchLinks: workbenchLinks))
         }
-        if semanticMatches.count == 1 { return semanticMatches[0] }
-        if semanticMatches.count > 1 { return nil }
+        if !tabBarContainers.isEmpty {
+            guard tabBarContainers.count == 1,
+                  tabBarContainers[0].inboxItems.count == 1,
+                  tabBarContainers[0].workbenchLinks.count == 1 else {
+                return nil
+            }
+            let tabBar = tabBarContainers[0]
+            let newButtons = tabBar.nav.buttons.matching(newPredicate).allElementsBoundByIndex.filter(hittable)
+            guard newButtons.count == 1 else { return nil }
+            let candidate = newButtons[0]
+            let candidateFrame = candidate.frame
+            let inboxFrame = tabBar.inboxItems[0].frame
+            let navFrame = tabBar.nav.frame
+            let barBounds = validFrame(navFrame) ? navFrame : web.frame
+            guard validFrame(candidateFrame), validFrame(inboxFrame),
+                  isCenterTabPosition(candidateFrame, inboxFrame: inboxFrame, barBounds: barBounds) else {
+                return nil
+            }
+            return candidate
+        }
 
-        // 2. Fallback when WKWebView flattens `<nav>`: require unique hittable Inbox, exact
-        // `Workbench` nav link, and unique hittable `New` button all in the same bottom band.
-        let inboxLinks = web.links.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+        // 2. Fallback only when WKWebView flattens `<nav>`: require unique hittable Inbox, exact
+        // `Workbench` nav link, and unique hittable center `New` button all in the same bottom band.
+        let inboxLinks = web.links.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
         let inboxItems = inboxLinks.isEmpty
-            ? web.buttons.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+            ? web.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
             : inboxLinks
         guard inboxItems.count == 1 else { return nil }
         let barFrame = inboxItems[0].frame
@@ -1324,44 +1616,38 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
         guard workbenchLinks.count == 1 else { return nil }
 
-        let candidates = web.buttons.matching(newPredicate)
-            .allElementsBoundByIndex.filter { button in
-                guard hittable(button) else { return false }
+        let candidates: [(button: XCUIElement, frame: CGRect)] = web.buttons.matching(newPredicate)
+            .allElementsBoundByIndex.compactMap { button in
+                guard hittable(button) else { return nil }
                 let frame = button.frame
-                return validFrame(frame) && frame.midY >= bandMinY && frame.midY <= bandMaxY
+                guard validFrame(frame),
+                      RehearsalInstancePredicates.isWithinTabVerticalBounds(
+                          candidateMidY: Double(frame.midY),
+                          inboxMinY: Double(barFrame.minY),
+                          inboxMaxY: Double(barFrame.maxY)
+                      ) else { return nil }
+                return (button, frame)
             }
-        return candidates.count == 1 ? candidates[0] : nil
+        guard candidates.count == 1 else { return nil }
+        let candidate = candidates[0]
+        guard isCenterTabPosition(candidate.frame, inboxFrame: barFrame, barBounds: web.frame) else {
+            return nil
+        }
+        return candidate.button
     }
 
     private func chatComposer(in web: XCUIElement, shouldContinue: () -> Bool = { true }) -> XCUIElement? {
-        let exact = [
-            "Type a message…",
-            "Type to queue while the agent works…",
-            "Message, or hold to talk",
-        ]
-        let hint = NSCompoundPredicate(orPredicateWithSubpredicates: [
-            NSPredicate(format: "label BEGINSWITH %@ OR placeholderValue BEGINSWITH %@ OR label CONTAINS %@ OR placeholderValue CONTAINS %@",
-                        "Message ", "Message ", " is on it", " is on it"),
-            NSPredicate(format: "label IN %@ OR placeholderValue IN %@", exact, exact),
-        ])
-        return matchingComposer(hint, in: web, shouldContinue: shouldContinue)
+        matchingComposer(RehearsalInstancePredicates.chatComposer, in: web, shouldContinue: shouldContinue)
     }
 
     private func workbenchComposer(in web: XCUIElement, shouldContinue: () -> Bool = { true }) -> XCUIElement? {
         if let chat = chatComposer(in: web, shouldContinue: shouldContinue) { return chat }
         guard shouldContinue() else { return nil }
-        let home = [
-            "Tell the agent what you want…",
-            "Tell the agent what you want, or hold to talk",
-        ]
-        let hint = NSPredicate(format: "label IN %@ OR placeholderValue IN %@", home, home)
-        return matchingComposer(hint, in: web, shouldContinue: shouldContinue)
+        return matchingComposer(RehearsalInstancePredicates.homeComposer, in: web, shouldContinue: shouldContinue)
     }
 
     private func newSessionComposer(in web: XCUIElement) -> XCUIElement? {
-        let placeholder = "Describe what you want the agent to do…"
-        let hint = NSPredicate(format: "label == %@ OR placeholderValue == %@", placeholder, placeholder)
-        return matchingComposer(hint, in: web)
+        matchingComposer(RehearsalInstancePredicates.newSessionComposer, in: web)
     }
 
     private func matchingComposer(
@@ -1379,7 +1665,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval) -> Bool {
-        let sends = web.buttons.matching(NSPredicate(format: "label == %@", "Send"))
+        let sends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel)
         return awaitCondition(seconds) {
             guard let button = sends.allElementsBoundByIndex.first(where: hittable) else { return false }
             button.tap()
@@ -1398,7 +1684,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     private func text(_ label: String, in web: XCUIElement) -> XCUIElement {
-        web.staticTexts.matching(NSPredicate(format: "label == %@", label)).firstMatch
+        text(matching: NSPredicate(format: "label == %@", label), in: web)
+    }
+
+    private func text(matching predicate: NSPredicate, in web: XCUIElement) -> XCUIElement {
+        web.staticTexts.matching(predicate).firstMatch
     }
 
     private func hittable(_ element: XCUIElement) -> Bool {
