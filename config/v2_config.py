@@ -4208,6 +4208,9 @@ class _NetworkCloud(NamedTuple):
     tunnel_token: str
     client_id: str
     credentials: tuple[str, str, str] | None
+    instance_secret_ref: str | None = None
+    tunnel_token_ref: str | None = None
+    session_secret_ref: str | None = None
 
     def runtime_credentials(self) -> tuple[str, str, str] | None:
         return self.credentials
@@ -4261,7 +4264,7 @@ class NetworkConfigSnapshot(NamedTuple):
             _NetworkRemoteAccess(_NetworkCloud(
                 cloud.enabled, cloud.backend_url, cloud.public_url, cloud.instance_id, cloud.instance_kind,
                 cloud.instance_secret, cloud.session_secret, cloud.tunnel_token, cloud.client_id,
-                cloud.runtime_credentials(),
+                cloud.runtime_credentials(), cloud.instance_secret_ref, cloud.tunnel_token_ref, cloud.session_secret_ref,
             )),
             config.load_warnings, config._recovery_guard,
         )
@@ -5097,6 +5100,8 @@ class V2Config:
     def pending_write_refusal(self) -> Optional[str]:
         """Why saving this snapshot would be refused, before anything runs."""
 
+        if getattr(self, "_runtime_only", False):
+            return "Resolved runtime credentials must not be saved"
         if not self.load_warnings:
             return None
         guard = _active_recovery_guard(self)

@@ -111,3 +111,264 @@ def test_short_values_do_not_escape_mask():
     assert mask_secret_value("xoxb-1234") == "****1234"
     assert mask_secret_value("xoxb-testing-1234") == "xoxb-****1234"
     assert mask_secret_value(None) is None
+
+
+@pytest.mark.skipif(
+    not __import__("os").environ.get("AVIBE_TEST_AVAULT_SYSTEM_SECRET_BINARY"),
+    reason="requires an explicit avault system-secret binary",
+)
+def test_real_system_custody(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from vibe.avault_agent import AvaultAgentManager
+
+    binary = Path(os.environ["AVIBE_TEST_AVAULT_SYSTEM_SECRET_BINARY"])
+    assert binary.is_absolute() and binary.is_file()
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    for variable in ("HOME", "AVIBE_HOME", "AVAULT_HOME"):
+        monkeypatch.setenv(variable, str(home))
+    monkeypatch.setenv("AVAULT_STORE", "file")
+    key = "sys.im.slack.default.bot_token"
+    value = b"xoxb-fixture-only\x00\xff"
+
+    def cli(*words, stdin):
+        return subprocess.run([str(binary), "--store", "file", *words], input=stdin, capture_output=True, timeout=10)
+
+    sealed = cli("system", "seal", "--key", key, stdin=value)
+    assert sealed.returncode == 0
+    envelope = json.loads(sealed.stdout)
+    assert cli("system", "unseal", "--key", key, stdin=sealed.stdout).stdout == value
+    user = cli("seal", "--name", "FIXTURE", stdin=b"user-fixture")
+    assert user.returncode == 0
+    wrong = cli("system", "unseal", "--key", key, stdin=user.stdout)
+    assert wrong.returncode != 0 and not wrong.stdout
+    if os.name == "nt":
+        return
+    # Darwin's Unix socket pathname limit is shorter than pytest's tmp_path.
+    with tempfile.TemporaryDirectory(prefix="sys-", dir="/tmp") as run:
+        manager = AvaultAgentManager(
+            socket_path=Path(run) / "s", binary_resolver=lambda: str(binary), store_args=lambda: ["--store", "file"]
+        )
+        try:
+            client = manager.client()
+            other = "sys.agent.codex.default.api_key"
+            second = client.system_seal(key=other, plaintext_bytes=b"fixture-only")
+            opened = client.system_unseal(
+                items=[
+                    {"key": key, "envelope": envelope},
+                    {"key": key, "envelope": json.loads(user.stdout)},
+                    {"key": other, "envelope": second},
+                ]
+            )
+            assert opened[0]["plaintext_bytes"] == value
+            assert not opened[1]["ok"] and opened[1]["code"] == "corrupt_envelope"
+            assert opened[2]["plaintext_bytes"] == b"fixture-only"
+        finally:
+            manager.reset()
+
+
+SLACK = "sys.im.slack.default.bot_token"
+DISCORD = "sys.im.discord.default.bot_token"
+CLAUDE = "sys.agent.claude.default.api_key"
+
+
+@pytest.fixture
+def custody(tmp_path, monkeypatch):
+    """Offline fake at the Rust boundary only. Envelope paths and config IO are real."""
+    import uuid
+    from config import paths
+    from vibe import system_secrets as system
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(system, "live_sealing_enabled", lambda: True)
+    monkeypatch.setattr(api, "avault_supports_system_secrets", lambda: True)
+    values, calls = {}, []
+
+    def seal(key, value):
+        token = uuid.uuid4().hex
+        values[key, token] = value
+        return {"key": key, "domain": "system", "id": token}
+
+    def unseal(key, env):
+        try:
+            return values[key, env.get("id")]
+        except KeyError:
+            raise api.AvaultError("invalid envelope") from None
+
+    def batch(*, items):
+        calls.append([i["key"] for i in items])
+        result = []
+        for i in items:
+            try:
+                result.append(dict(key=i["key"], ok=True, plaintext_bytes=unseal(i["key"], i["envelope"])))
+            except api.AvaultError:
+                result.append(dict(key=i["key"], ok=False, code="corrupt_envelope"))
+        return result
+
+    from types import SimpleNamespace
+
+    manager = SimpleNamespace(
+        ensure_running=lambda: None,
+        serves_current_binary=lambda: True,
+        client=lambda: SimpleNamespace(system_unseal=batch),
+    )
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: manager)
+    monkeypatch.setattr(api, "avault_system_seal", seal)
+    monkeypatch.setattr(api, "avault_system_unseal", unseal)
+    config = V2Config.default()
+    from config.v2_config import DiscordConfig
+
+    config.discord = DiscordConfig()
+    config.save(paths.get_config_path())
+    return system.SystemSecretStore(), calls
+
+
+def test_live_im_and_backend_write_only_verified_envelopes(custody):
+    import stat
+    from sqlalchemy import select
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import vault_secrets
+    from vibe import system_secrets as system
+
+    store, calls = custody
+    expected = {SLACK: "xoxb-first-fixture", DISCORD: "discord-first-fixture", CLAUDE: "legacy-claude-fixture"}
+    api.save_config({"slack": {"bot_token": expected[SLACK]}, "discord": {"bot_token": expected[DISCORD]}})
+    # Claude native auth has its own owner. Existing V2Config credentials can
+    # use the store without creating a new writer for Claude's native settings.
+    store.put_and_commit({CLAUDE: expected[CLAUDE]})
+    config = V2Config.load(store.config_path)
+    text = store.config_path.read_text()
+    for key, value in expected.items():
+        item = BY_KEY[key]
+        owner = item.owner(config)
+        assert value not in text and not getattr(owner, item.field)
+        assert getattr(owner, item.field + "_ref") == key
+        path = store.path(key, getattr(owner, item.field + "_generation"))
+        assert value not in path.read_text()
+        if __import__("os").name != "nt":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert system.resolve_config_secrets(config).values == expected
+    assert not system.resolve_config_secrets(config).errors
+    assert calls[0] == list(expected)
+    assert api.get_vault_secrets()["secrets"] == []
+    with get_cached_sqlite_engine().connect() as conn:
+        assert conn.execute(select(vault_secrets.c.name)).all() == []
+    runtime = system.runtime_config(config)
+    assert runtime.slack.bot_token == expected[SLACK]
+    with pytest.raises(ValueError, match="must not be saved"):
+        runtime.save(store.config_path)
+
+
+def test_detached_reader_rotation_unpair_and_missing_current(custody):
+    store, _ = custody
+    store.put_and_commit({SLACK: "xoxb-before-fixture"})
+    detached = V2Config.load(store.config_path)
+    original = store.path(SLACK, detached.slack.bot_token_generation)
+    store.put_and_commit({SLACK: "xoxb-after-fixture"})
+    assert original.is_file()
+    assert store.resolve(detached).values == {SLACK: "xoxb-before-fixture"}
+    # Expired reader once the old generation is collected.
+    assert store.gc_unreferenced_envelopes(grace_seconds=0) == 1
+    assert store.resolve(detached).values == {SLACK: "xoxb-after-fixture"}
+    current = V2Config.load(store.config_path)
+    store.path(SLACK, current.slack.bot_token_generation).unlink()
+    assert store.resolve(detached).errors == {SLACK: "envelope_missing"}
+    store.delete_and_commit([SLACK])
+    result = store.resolve(detached)
+    assert not result.values and not result.errors
+
+
+def test_seal_paused_before_publication_gc_and_stale_guard(custody, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from vibe import system_secrets as system
+    from config.v2_config import update_config_fields
+
+    store, _ = custody
+    before = "xoxb-before-fixture"
+    update_config_fields(lambda cfg: setattr(cfg.slack, "bot_token", before))
+    sealed, resume = Event(), Event()
+    original = system._verify
+
+    def pause(key, value):
+        result = original(key, value)
+        sealed.set()
+        assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(system, "_verify", pause)
+    with ThreadPoolExecutor(max_workers=1) as exe:
+        job = exe.submit(store.put_and_commit, {SLACK: before}, expected_plaintext={SLACK: before})
+        try:
+            assert sealed.wait(5)
+            assert store.gc_unreferenced_envelopes(0) == 0
+            assert not list(store.root.glob("*/*.envelope.json"))
+            update_config_fields(lambda cfg: setattr(cfg.slack, "bot_token", "xoxb-live-fixture"))
+        finally:
+            resume.set()
+        assert job.result() == set()
+    assert not list(store.root.glob("*/*.envelope.json"))
+    assert V2Config.load(store.config_path).slack.bot_token == "xoxb-live-fixture"
+
+
+def test_commit_failure_does_not_undo_rotation(custody, monkeypatch):
+    store, _ = custody
+    store.put_and_commit({SLACK: "xoxb-before-fixture"})
+    files = set(store.root.glob("*/*.envelope.json"))
+    before = store.config_path.read_bytes()
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("no space")
+
+        patch.setattr(V2Config, "_write_locked", fail)
+        with pytest.raises(OSError):
+            store.put_and_commit({SLACK: "xoxb-lost-fixture", DISCORD: "discord-lost-fixture"})
+        assert set(store.root.glob("*/*.envelope.json")) == files
+        assert store.config_path.read_bytes() == before
+    store.put_and_commit({SLACK: "xoxb-current-fixture"})
+    assert store.resolve(V2Config.load(store.config_path)).values == {SLACK: "xoxb-current-fixture"}
+
+
+def test_batch_item_and_frame_errors(custody, monkeypatch):
+    from vibe.avault_agent import AvaultAgentAuthorizationRequiredError
+
+    store, calls = custody
+    store.put_and_commit({SLACK: "xoxb-valid-fixture", DISCORD: "discord-bad-fixture"})
+    config = V2Config.load(store.config_path)
+    path = store.path(DISCORD, config.discord.bot_token_generation)
+    doc = json.loads(path.read_text())
+    doc["envelope"]["id"] = "not-present"
+    path.write_text(json.dumps(doc))
+    result = store.resolve(config)
+    assert calls == [[SLACK, DISCORD]]
+    assert result.values == {SLACK: "xoxb-valid-fixture"}
+    assert result.errors == {DISCORD: "corrupt_envelope"}
+    assert result.elapsed_ms >= 0
+
+    def denied():
+        raise AvaultAgentAuthorizationRequiredError("approval needed")
+
+    monkeypatch.setattr(api._avault_agent_manager(), "ensure_running", denied)
+    result = store.resolve(config)
+    assert not result.values and set(result.errors.values()) == {"keychain_authorization_required"}
+    assert len(result.errors) == 2
+
+
+@pytest.mark.parametrize("name", ["instance_secret", "session_secret", "tunnel_token"])
+def test_remote_ref_is_not_unbound_or_authority(tmp_path, monkeypatch, name):
+    from config import paths
+    from vibe.network_position import BindingState, binding_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = V2Config.default()
+    cloud = config.remote_access.vibe_cloud
+    setattr(cloud, name + "_ref", "sys.remote.vibe_cloud.default." + name)
+    setattr(cloud, name + "_generation", GEN)
+    config.save()
+    assert binding_state(config) is BindingState.UNAVAILABLE
+    assert binding_state(V2Config.read_network(paths.get_config_path())) is BindingState.UNAVAILABLE

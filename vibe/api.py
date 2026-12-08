@@ -1220,6 +1220,18 @@ def save_config(
     payload = {key: value for key, value in payload.items() if key not in {"model_hub", "model_hub_manual_test_proofs"}}
     payload = _strip_agent_auth_fields(payload)
     payload = _strip_preserved_config_secrets(payload)
+    from config.credential_fields import FIELDS
+    from vibe.system_secrets import SystemSecretStore
+
+    secret_store = SystemSecretStore()
+    secret_edits = {}
+    for item in FIELDS:
+        section = payload
+        for part in item.section.split("."):
+            section = section.get(part) if isinstance(section, dict) else None
+        if isinstance(section, dict) and item.field in section:
+            secret_edits[item.key] = section[item.field]
+    prepared = secret_store.prepare_live(secret_edits)
     payload = _mark_explicit_audio_asr_enabled(payload)
     # The list-operations verb is a merge instruction, never config
     # state: pull it out before anything treats the payload as data —
@@ -1291,6 +1303,20 @@ def save_config(
         merged_payload = _merge_legacy_discord_guild_scope_fields(merged_payload, payload, base_config)
         sanitized_payload, guild_scope_update = _extract_settings_scopes_from_config_payload(merged_payload)
         config = V2Config.from_payload(sanitized_payload)
+        # Validate explicit clears against the new value, not the old sidecar.
+        # No unsupported binary may overwrite an existing reference with a
+        # plaintext replacement. Deletions need no custody binary.
+        from config.credential_fields import BY_KEY
+
+        for key in secret_edits:
+            item = BY_KEY[key]
+            owner = item.owner(config)
+            if owner is not None and getattr(owner, item.field + "_ref", None):
+                if key not in prepared:
+                    raise ValueError("Cannot replace a stored credential without a compatible custody provider")
+                setattr(owner, item.field + "_ref", None)
+                setattr(owner, item.field + "_generation", None)
+                setattr(owner, item.field + "_masked", None)
         if generic_remote_access:
             from config.v2_config import UiConfig
 
@@ -1400,7 +1426,8 @@ def save_config(
             bool(base_config.update.auto_update) if base_config is not None else UpdateConfig().auto_update
         )
         with publishing(base_config, config):
-            config.save()
+            with secret_store.publishing(base_config, config, prepared):
+                config.save()
         if previous_auto_update and not config.update.auto_update:
             from core.update_checker import clear_package_failure
 
@@ -7233,9 +7260,13 @@ def _stored_platform_config(platform: str) -> Any | None:
 
 
 def _stored_platform_secret(platform: str, field: str) -> str:
-    platform_config = _stored_platform_config(platform)
-    value = getattr(platform_config, field, "") if platform_config else ""
-    return value if isinstance(value, str) else ""
+    from vibe.system_secrets import consumer_value
+
+    try:
+        config = load_config()
+    except FileNotFoundError:
+        return ""
+    return consumer_value(config, f"sys.im.{platform}.default.{field}")
 
 
 def _stored_platform_field(platform: str, field: str, default: str = "") -> str:
@@ -10536,6 +10567,7 @@ AVAULT_KEYCHAIN_AUTHORIZATION_MIN_VERSION = "0.1.8"
 # Developer ID signed release (identifier bot.avibe.avault, Team 68B2SQ6YK3): a
 # master key an ad-hoc release created needs one "Authorize avault" after the
 # upgrade, and later signed releases read it without asking again.
+AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
 AVAULT_VERSION = "0.1.14"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
@@ -11357,6 +11389,7 @@ def _avault_agent_manager():
         if _AVAULT_AGENT_MANAGER is None:
             _AVAULT_AGENT_MANAGER = AvaultAgentManager(
                 binary_resolver=_require_avault_path,
+                store_args=_avault_store_args,
                 command_env=_command_env_for,
             )
         manager = _AVAULT_AGENT_MANAGER
@@ -11433,6 +11466,50 @@ def _raise_if_agent_authorization_required(exc: Exception) -> None:
         raise error(backend_t("errors.staleLoginSession")) from exc
     if isinstance(exc, AvaultAgentAuthorizationRequiredError):
         raise _avault_authorization_required(str(exc), session_state=session_state) from exc
+
+
+def avault_supports_system_secrets() -> bool:
+    path = _resolve_avault_cli_path()
+    return bool(path and _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION))
+
+
+def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
+    from config.credential_fields import validate_system_key
+
+    validate_system_key(key)
+    path = _require_avault_path()
+    if not _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION):
+        raise AvaultPreHandoffError("system credentials require avault >= " + AVAULT_SYSTEM_SECRETS_MIN_VERSION)
+    # Neither stream is diagnostic data: stdout may contain a credential and
+    # an incompatible executable could reflect its stdin to stderr.
+    try:
+        proc = subprocess.run([path, *_avault_args(["system", operation, "--key", key])],
+                              input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=_command_env_for(path), timeout=_AVAULT_TIMEOUT_SECONDS,
+                              **isolated_subprocess_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        raise AvaultError("system credential transport unavailable") from None
+    if proc.returncode == _AVAULT_EXIT_AUTHORIZATION_REQUIRED:
+        raise _avault_authorization_required()
+    if proc.returncode:
+        raise AvaultError("system credential operation failed")
+    return proc.stdout
+
+
+def avault_system_seal(key: str, plaintext: bytes) -> dict[str, Any]:
+    try:
+        envelope = json.loads(_system_credential_command("seal", key, plaintext))
+    except (UnicodeError, ValueError):
+        raise AvaultError("invalid system credential envelope") from None
+    if not isinstance(envelope, dict) or envelope.get("domain") != "system" or envelope.get("key") != key:
+        raise AvaultError("invalid system credential envelope")
+    return envelope
+
+
+def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:
+    if envelope.get("domain") != "system" or envelope.get("key") != key:
+        raise AvaultError("invalid system credential envelope")
+    return _system_credential_command("unseal", key, json.dumps(envelope).encode())
 
 
 def _avault_supports_keychain_authorization(path: str | None) -> bool:
@@ -14141,7 +14218,9 @@ def remove_backend_api_key(backend: str) -> dict:
             if backend == "claude":
                 target.auth_mode_set = True
 
-        update_config_fields(_clear_auth_fields)
+        from vibe.system_secrets import SystemSecretStore
+
+        SystemSecretStore().update_backend(backend, None, _clear_auth_fields)
         if backend == "antigravity":
             bump_antigravity_auth_epoch()
     except Exception as exc:  # noqa: BLE001
@@ -14423,8 +14502,8 @@ def save_codex_auth(payload: dict) -> dict:
             with CONFIG_LOCK:
                 try:
                     existing = load_config()
-                    stored = getattr(getattr(existing, "agents", None), "codex", None)
-                    api_key = getattr(stored, "api_key", None) or None
+                    from vibe.system_secrets import consumer_value
+                    api_key = consumer_value(existing, "sys.agent.codex.default.api_key") or None
                 except Exception:
                     api_key = None
         if not api_key:
@@ -14582,7 +14661,9 @@ def save_codex_auth(payload: dict) -> dict:
             cfg.agents.codex.oauth_relay_marker = None
 
     try:
-        update_config_fields(_apply_codex_auth)
+        from vibe.system_secrets import SystemSecretStore
+
+        SystemSecretStore().update_backend("codex", api_key if auth_mode == "api_key" else None, _apply_codex_auth)
     except Exception:
         # The on-disk codex files are authoritative and the durable
         # marker state was pre-persisted, but the V2Config mirror
@@ -14821,8 +14902,8 @@ def save_claude_auth(payload: dict, *, _native_lease=None) -> dict:
         with CONFIG_LOCK:
             try:
                 existing = load_config()
-                stored = getattr(getattr(existing, "agents", None), "claude", None)
-                credential = getattr(stored, "api_key", None) or None
+                from vibe.system_secrets import consumer_value
+                credential = consumer_value(existing, "sys.agent.claude.default.api_key") or None
             except Exception:
                 pass
         if not credential:
@@ -14880,7 +14961,9 @@ def save_claude_auth(payload: dict, *, _native_lease=None) -> dict:
         cfg.agents.claude.api_key = None
         cfg.agents.claude.base_url = None
 
-    update_config_fields(_apply_claude_auth)
+    from vibe.system_secrets import SystemSecretStore
+
+    SystemSecretStore().update_backend("claude", None, _apply_claude_auth)
 
     oauth_cleanup_result: dict | None = None
     if auth_mode == "api_key":
@@ -15068,8 +15151,9 @@ def save_antigravity_auth(payload: dict) -> dict:
 
     def _apply_antigravity_auth(cfg: V2Config) -> None:
         target = cfg.agents.antigravity
+        from config.credential_fields import has_credential
         effective_key = api_key if api_key else (target.api_key or "").strip() or None
-        if auth_mode == "gemini-api-key" and not effective_key:
+        if auth_mode == "gemini-api-key" and not (effective_key or has_credential(target, "api_key", "agent.antigravity")):
             validation_error["message"] = backend_t("antigravityAuth.apiKeyRequired", language)
             return
         target.auth_mode = auth_mode
@@ -15084,12 +15168,19 @@ def save_antigravity_auth(payload: dict) -> dict:
         if gcp_location_present:
             target.gcp_location = gcp_location_change
         saved_snapshot["auth_mode"] = target.auth_mode
-        saved_snapshot["api_key"] = target.api_key or ""
+        saved_snapshot["has_api_key"] = has_credential(target, "api_key", "agent.antigravity")
+        saved_snapshot["api_key_length"] = len(target.api_key or "")
+        saved_snapshot["api_key_masked"] = _mask_api_key(target.api_key) if target.api_key else getattr(target, "api_key_masked", None)
         saved_snapshot["base_url"] = target.base_url
         saved_snapshot["gcp_project"] = target.gcp_project
         saved_snapshot["gcp_location"] = target.gcp_location
 
-    update_config_fields(_apply_antigravity_auth)
+    if auth_mode == "gemini-api-key" and api_key:
+        from vibe.system_secrets import SystemSecretStore
+
+        SystemSecretStore().update_backend("antigravity", api_key, _apply_antigravity_auth)
+    else:
+        update_config_fields(_apply_antigravity_auth)
     if validation_error:
         return {"ok": False, "message": validation_error["message"]}
     bump_antigravity_auth_epoch()
@@ -15103,13 +15194,12 @@ def save_antigravity_auth(payload: dict) -> dict:
         restart = {"ok": False, "message": str(exc)}
 
     adc = detect_antigravity_adc()
-    stored_key = saved_snapshot.get("api_key") or ""
     return {
         "ok": True,
         "auth_mode": saved_snapshot["auth_mode"],
-        "has_api_key": bool(stored_key),
-        "api_key_length": len(stored_key),
-        "api_key_masked": _mask_api_key(stored_key),
+        "has_api_key": saved_snapshot["has_api_key"],
+        "api_key_length": saved_snapshot["api_key_length"],
+        "api_key_masked": saved_snapshot["api_key_masked"],
         "base_url": saved_snapshot["base_url"],
         "gcp_project": saved_snapshot["gcp_project"],
         "gcp_location": saved_snapshot["gcp_location"],

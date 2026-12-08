@@ -2,11 +2,13 @@
 
 The resident agent is the protected-tier delivery boundary: Python sends names,
     sealed envelopes, grant ids, and browser-sealed DEK blind boxes over a Unix socket.
-Plaintext and DEKs stay inside ``avault``.
+User Vault plaintext and DEKs stay inside ``avault``. Only the domain-separated
+system credential verbs deliver runtime values to their local consumer.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -109,6 +111,35 @@ class AvaultAgentClient:
         detail = f": {last_error}" if last_error else ""
         raise AvaultAgentError(f"failed to connect to avault agent{detail}")
 
+    def system_seal(self, *, key: str, plaintext_bytes: bytes) -> dict[str, Any]:
+        result = self.request({"type": "system.seal", "key": key,
+                               "plaintext_b64": base64.b64encode(plaintext_bytes).decode("ascii")})
+        envelope = result.get("envelope")
+        if result.get("key") != key or not isinstance(envelope, dict) or envelope.get("domain") != "system" or envelope.get("key") != key:
+            raise AvaultAgentError("invalid system.seal response")
+        return envelope
+
+    def system_unseal(self, *, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        opened = []
+        for start in range(0, len(items), 128):
+            chunk = items[start:start + 128]
+            results = self.request({"type": "system.unseal", "items": chunk}).get("items")
+            if not isinstance(results, list) or len(results) != len(chunk):
+                raise AvaultAgentError("invalid system.unseal response")
+            for request, item in zip(chunk, results):
+                if not isinstance(item, dict) or item.get("key") != request["key"]:
+                    raise AvaultAgentError("invalid system.unseal result identity")
+                if item.get("ok") is True:
+                    try:
+                        plaintext = base64.b64decode(item["plaintext_b64"], validate=True)
+                    except (KeyError, TypeError, ValueError):
+                        raise AvaultAgentError("invalid system.unseal result") from None
+                    opened.append({"key": request["key"], "ok": True, "plaintext_bytes": plaintext})
+                else:
+                    opened.append({"key": request["key"], "ok": False, "code": item.get("code", "corrupt_envelope"),
+                                   "error": item.get("error", "system credential unavailable")})
+        return opened
+
     def pubkey(self) -> dict[str, Any]:
         return self.request({"type": "pubkey"})
 
@@ -206,11 +237,14 @@ class AvaultAgentManager:
         socket_path: str | Path | None = None,
         binary_resolver: Callable[[], str] | None = None,
         command_env: Callable[[str], dict[str, str] | None] | None = None,
+        store_args: Callable[[], list[str]] | None = None,
         idle_timeout_secs: int = DEFAULT_AGENT_IDLE_TIMEOUT_SECS,
         start_timeout: float = DEFAULT_AGENT_START_TIMEOUT,
     ) -> None:
         self.socket_path = Path(socket_path) if socket_path is not None else default_agent_socket_path()
         self._binary_resolver = binary_resolver or _missing_binary_resolver
+        self._store_args = store_args or (lambda: ["--store", "file"])
+        self._spawned_store_args: list[str] | None = None
         self._command_env = command_env
         self.idle_timeout_secs = idle_timeout_secs
         self.start_timeout = start_timeout
@@ -257,12 +291,18 @@ class AvaultAgentManager:
             current = _binary_identity(self._binary_resolver())
         except (OSError, ValueError, AvaultAgentError):
             return False
+        # Legacy identity records only ever selected the file store.
+        if isinstance(recorded, dict):
+            if recorded.pop("store_args", ["--store", "file"]) != self._store_args():
+                return False
         return isinstance(recorded, dict) and current is not None and recorded == current
 
     def _record_binary_identity_locked(self) -> None:
         identity = _binary_identity(self._spawned_binary) if self._spawned_binary else None
         if identity is None:
             return
+        if self._spawned_store_args is not None:
+            identity["store_args"] = self._spawned_store_args
         tmp = self.binary_identity_path.with_name(f"{self.binary_identity_path.name}.tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -278,13 +318,13 @@ class AvaultAgentManager:
         _remove_stale_agent_socket(self.socket_path)
         self.binary_identity_path.unlink(missing_ok=True)
         self._spawned_binary = binary
+        self._spawned_store_args = self._store_args()
         try:
             self._process = subprocess.Popen(
                 [
                     binary,
                     "agent",
-                    "--store",
-                    "file",
+                    *self._spawned_store_args,
                     "--socket",
                     str(self.socket_path),
                     "--idle-timeout-secs",

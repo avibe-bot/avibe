@@ -1669,7 +1669,8 @@ def create_app(
             from config.v2_compat import to_app_config
             from config.v2_config import V2Config
 
-            result = await controller.reconcile_platforms(to_app_config(V2Config.load()))
+            runtime_config = await asyncio.to_thread(lambda: to_app_config(V2Config.load()))
+            result = await controller.reconcile_platforms(runtime_config)
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:
             logger.exception("internal platform reconcile failed")

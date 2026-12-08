@@ -144,6 +144,10 @@ def to_app_config(
     *,
     resolve_agent_paths: bool = True,
 ) -> AppCompatConfig:
+    from vibe.system_secrets import runtime_config
+
+    if resolve_agent_paths:
+        v2 = runtime_config(v2)
     claude = ClaudeCompatConfig(
         enabled=v2.agents.claude.enabled,
         permission_mode="bypassPermissions",
