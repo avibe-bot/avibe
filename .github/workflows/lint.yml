@@ -999,6 +999,7 @@ jobs:
           # default shallow checkout fetches no tags, which would leave it with no
           # shipped graph to compare against.
           fetch-depth: 0
+          persist-credentials: false
 
       # Editable installs require the force-included directory; this job only needs the
       # migration chain to import.
@@ -1050,11 +1051,8 @@ jobs:
                    'tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]' \
                    'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]'
 
-      - name: Exercise the immediately previous published SQLite reader and writer
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python scripts/sqlite_predecessor_contract.py --repo "$GITHUB_REPOSITORY"
-
+      # The separate, credential-free rehearsal owns the bounded live-wheel proof.
+      # This job still checks historical source/tag migrations and owns their JUnit evidence.
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
       - name: Upload junit reports

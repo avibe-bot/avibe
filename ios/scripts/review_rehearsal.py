@@ -34,6 +34,11 @@ FAILURES = {
 PREFIX = b"[rehearsal] "
 RECEIPT = PREFIX + b"synthetic_input=received"
 EXPECTED_FAILURE = PREFIX + b"synthetic_case=expected_failure"
+WORKBENCH_LANDINGS = {"workbench", "workbench_member"}
+PAGE_FIELDS = ("bar_kinds", "nav_kinds", "composer_exists", "keyboard_up", "listener_failure", "open_timeout", "web_error")
+BAR_KINDS = ("back", "switch-bot", "actions", "attach", "voice", "send", "main-bot", "new", "inbox", "workbench",
+             "projects", "capabilities", "apps", "settings", "account")
+NAV_KINDS = ("inbox", "workbench", "capabilities", "apps")
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
     + rb") result=(passed|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
@@ -42,8 +47,10 @@ LINE = re.compile(
     rb"after_failure|test_issue)"
     rb"(?: issue_phase=(none|row_lookup|tap|landing_probe) issue_type=(assertion|thrown|system|timeout|other|none)"
     rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
-    rb"(?: landing=(workbench|sign_in_page|welcome_or_list|consent_page|other|unread)"
-    rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue))?)?"
+    rb"(?: landing=(workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
+    rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
+    rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
+    rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -54,6 +61,7 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
+STEP_LINE_LIMIT = 576  # The closed maximum with 15 bar and 4 nav tokens is 519 bytes including LF.
 MAX_LOG = 32 * 1024 * 1024
 
 
@@ -62,16 +70,16 @@ def allowed_origin(value: str) -> bool:
     return value in ("https://demo-app.avibe.bot", "https://demo-app.avibe.bot/")
 
 
-def private_lines(stream: BinaryIO) -> Iterator[bytes]:
+def private_lines(stream: BinaryIO, limit: int = LINE_LIMIT) -> Iterator[bytes]:
     """Read LF-delimited private records; do not treat control bytes as separators."""
     total = 0
-    while raw := stream.readline(LINE_LIMIT + 1):
+    while raw := stream.readline(limit + 1):
         total += len(raw)
         candidate = raw.startswith(PREFIX)
-        if len(raw) > LINE_LIMIT and not raw.endswith(b"\n"):
+        if len(raw) > limit:
             # Drain overlong physical lines without considering any continuation a candidate.
             while raw and not raw.endswith(b"\n") and total <= MAX_LOG:
-                raw = stream.readline(LINE_LIMIT + 1)
+                raw = stream.readline(limit + 1)
                 total += len(raw)
             if candidate:
                 yield b""
@@ -93,7 +101,7 @@ def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tap
     if tapped == "true" and consent == "not_shown":
         return False
     if result == "passed":
-        return (landing == "workbench" and not (account or observation)
+        return (landing in WORKBENCH_LANDINGS and not (account or observation)
                 and (tapped, consent) in {("true", "passed"), ("false", "not_shown")})
     if consent == "passed" or (landing == "consent_page" and consent != "not_passed"):
         return False
@@ -101,7 +109,7 @@ def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tap
         return not (landing or account or observation) and (tapped, consent) == ("false", "not_shown")
     if phase == "tap" and tapped == "true":
         return False  # A failed instance-row tap is observed, never followed by a consent tap.
-    if landing == "workbench":
+    if landing in WORKBENCH_LANDINGS:
         return not account and observation == "valid" and (
             detail == "test_issue" or (detail, tapped, consent) == ("wrong_landing", "false", "not_passed")
         )
@@ -112,14 +120,21 @@ def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tap
     )
 
 
+def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
+    if value == "none":
+        return True
+    kinds = value.split(",")
+    return kinds == [kind for kind in allowed if kind in kinds]
+
+
 def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str]]:
     records = []
     failed = False
-    for raw in private_lines(stream):
+    for raw in private_lines(stream, STEP_LINE_LIMIT):
         match = LINE.fullmatch(raw)
         if match is None or len(records) >= len(STEPS):
             break
-        step, result, ms, detail, phase, kind, tapped, consent, reads, landing, account, observation = (
+        step, result, ms, detail, phase, kind, tapped, consent, reads, landing, account, observation, *page = (
             (field or b"").decode("ascii") for field in match.groups()
         )
         if step != STEPS[len(records)]:
@@ -135,6 +150,8 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str]]:
         if step == "open_instance" and result != "skipped":
             valid = valid and valid_open_fields(result, detail, phase, kind, tapped, consent, reads,
                                                 landing, account, observation)
+            if page[0]:
+                valid = valid and result == "failed" and ordered_kinds(page[0], BAR_KINDS) and ordered_kinds(page[1], NAV_KINDS)
         else:
             valid = valid and not (phase or landing)  # The regex nests all other fields under these two.
         if not valid:
@@ -144,6 +161,7 @@ def read_steps(stream: BinaryIO) -> list[tuple[str, int, str, str]]:
             f" {key}={value}" for key, value in (
                 ("issue_phase", phase), ("issue_type", kind), ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
+                *zip(PAGE_FIELDS, page, strict=True),
             ) if value
         )
         records.append((result, int(ms), detail, suffix))

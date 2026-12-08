@@ -85,9 +85,9 @@ jobs:
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
-          # The tested credential driver and fixture must match the reviewed workflow revision.
+          # The driver, shared AX predicates and fixture must match the reviewed workflow revision.
           git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift \
-            ios/AvibeSheetFixture/SheetFixtureApp.swift
+            ios/AvibeRealGateUITests/SendProbeUITests.swift ios/AvibeSheetFixture/SheetFixtureApp.swift
           [ -f ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ]
           [ -d "$DEVELOPER_DIR" ]
           [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]

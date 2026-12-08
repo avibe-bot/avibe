@@ -340,11 +340,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.resolve-tag.outputs.source_sha }}
 
       - name: Checkout release automation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.resolve-tag.outputs.workflow_sha }}
           path: release-automation
           sparse-checkout: |
@@ -454,7 +456,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
-      - name: Verify SQLite migration and compact-writer capabilities before packaging
+      - name: Verify the published SQLite predecessor before packaging
         uses: ./release-automation/.github/actions/sqlite-predecessor-contract
         with:
           release-tag: ${{ needs.resolve-tag.outputs.tag }}

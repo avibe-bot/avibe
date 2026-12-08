@@ -26,6 +26,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests.fixtures.ready_child import SLEEPER_ARGS, ready_child
 from vibe import runtime
 from vibe.desktop_runtime import DESKTOP_RUNTIME_ID_ENV
 
@@ -95,14 +96,10 @@ def test_the_command_lookup_reads_a_live_process_without_starting_one(monkeypatc
     stay one argument.
     """
 
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "/tmp/Vibe Tools/cloudflared"])
     launched = []
-    try:
+    with ready_child([*SLEEPER_ARGS, "/tmp/Vibe Tools/cloudflared"]) as child:
         monkeypatch.setattr(runtime.subprocess, "run", lambda command, **kwargs: launched.append(command))
         command = runtime.get_process_command(child.pid)
-    finally:
-        child.kill()
-        child.wait(timeout=10)
 
     assert launched == []
     assert command is not None
