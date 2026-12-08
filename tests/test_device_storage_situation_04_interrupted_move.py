@@ -26,7 +26,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from tests.fixtures.registry_positions import seed_empty_predecessor
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage import device_cutover as cut, migrations
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
 from storage.lock import migration_lock_path_for
@@ -86,7 +86,7 @@ def _advance_main_to_uninspected(cfg: V2Config, reg: Path) -> dict:
     finally:
         runtime.release_service_instance_lock()
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
         record = cut._phase(db)
     assert record['phase'] == 'uninspected'
     return record
@@ -302,7 +302,7 @@ def _install_successor_graph(tmp_path: Path, monkeypatch) -> Path:
     (graph / 'versions' / '20991231_9999_later_main_table.py').write_text(
         "from alembic import op\n"
         "revision = '20991231_9999'\n"
-        "down_revision = '20261201_0107'\n"
+        f"down_revision = {installed_head()!r}\n"
         "branch_labels = None\n"
         "depends_on = None\n"
         "MIGRATION_COMPATIBILITY = 'additive'\n"
