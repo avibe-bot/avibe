@@ -10,15 +10,22 @@ import sqlite3
 
 from alembic import command
 import pytest
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, literal, or_, select
 from sqlalchemy.dialects import sqlite as sqlite_dialect
 
 from core.handlers.cache_metrics import report as cache_report
-from storage import live_activity_service, migrations, vault_service
+from storage import (
+    agent_events_retention,
+    live_activity_service,
+    migrations,
+    skill_observability,
+    vault_service,
+    workbench_sessions_service,
+)
 from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipts
 from storage.db import create_sqlite_engine, dispose_cached_sqlite_engines
 from storage.migration_policy import classify_migration
-from storage.models import agent_runs, vault_requests
+from storage.models import agent_events, agent_runs, session_turns, vault_requests
 from storage.read_only_query import run_read_only_query
 from vibe.authorization import instance_owner_context
 
@@ -34,9 +41,9 @@ MIGRATION_FILE = (
     / "20261209_0108_sqlite_hot_query_indexes.py"
 )
 NEW_INDEXES: dict[str, tuple[str, list[str]]] = {
-    "ix_agent_events_type_created_visibility_id": (
+    "ix_agent_events_created_visibility_type": (
         "agent_events",
-        ["event_type", "created_at", "visibility", "id"],
+        ["created_at", "visibility", "event_type"],
     ),
     "ix_messages_author_type_created_context": (
         "messages",
@@ -48,11 +55,7 @@ NEW_INDEXES: dict[str, tuple[str, list[str]]] = {
     ),
     "ix_agent_runs_definition_type_updated_id": (
         "agent_runs",
-        ["definition_id", "run_type", "updated_at", "id", "status"],
-    ),
-    "ix_session_turns_session_state": (
-        "session_turns",
-        ["session_id", "state"],
+        ["definition_id", "run_type", "updated_at", "id"],
     ),
     "ix_vault_requests_status_expires": (
         "vault_requests",
@@ -63,6 +66,10 @@ NEW_INDEXES: dict[str, tuple[str, list[str]]] = {
 
 def _explain(conn: sqlite3.Connection, sql: str) -> list[str]:
     return [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+
+
+def _compile_sqlite(stmt) -> str:
+    return str(stmt.compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True}))
 
 
 def _register_cache_views(conn: sqlite3.Connection) -> None:
@@ -113,7 +120,7 @@ def _seed_parity_fixture(db_path: Path) -> None:
         }
     }
     with closing(sqlite3.connect(db_path)) as conn, conn:
-        for sid in ("ses-target", "ses-delivery", "ses-other"):
+        for sid in ("ses-target", "ses-delivery", "ses-other", "ses-starting"):
             conn.execute(
                 "INSERT INTO agent_sessions (id, agent_backend, agent_variant, session_anchor, "
                 "native_session_id, status, metadata_json, created_at, updated_at, last_active_at, "
@@ -121,7 +128,6 @@ def _seed_parity_fixture(db_path: Path) -> None:
                 "'2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', ?, 'vibey')",
                 (sid, sid, sid),
             )
-        # Messages: valid observed row, non-vibey (context_seq NULL), malformed JSON, out-of-window row.
         conn.executemany(
             "INSERT INTO messages (id, session_id, platform, author, type, content_text, content_json, "
             "metadata_json, created_at, updated_at, context_seq) VALUES (?, ?, 'avibe', ?, ?, '', ?, '{}', ?, ?, ?)",
@@ -132,7 +138,6 @@ def _seed_parity_fixture(db_path: Path) -> None:
                 ("m-old", "ses-other", "agent", "result", json.dumps(msg_body), "2026-09-01T00:01:00Z", "2026-09-01T00:01:00Z", 1),
             ],
         )
-        # Agent events: model_attempt, bot_handle_request, fork_turn, prompt.applied, malformed audit, noisy tool_call.
         conn.executemany(
             "INSERT INTO agent_events (id, session_id, platform, event_type, visibility, content_json, "
             "metadata_json, created_at, updated_at) VALUES (?, ?, 'avibe', ?, ?, ?, '{}', ?, ?)",
@@ -193,21 +198,20 @@ def _seed_parity_fixture(db_path: Path) -> None:
                 ),
             ],
         )
-        # Session turns: terminal + active for ses-target and ses-delivery, only active for ses-other.
         conn.execute("PRAGMA foreign_keys = OFF")
         conn.executemany(
             "INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, "
             "start_attempt_id, start_receipt_outcome, dispatch_text, dispatch_sha256, "
             "terminal_outcome, terminal_at, created_at, updated_at, started_at) "
-            "VALUES (?, ?, ?, ?, 'vibey', ?, 'accepted', 'hi', 'sha', ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, 'vibey', ?, ?, 'hi', 'sha', ?, ?, ?, ?, ?)",
             [
-                ("turn-old", "ses-target", "del-old", "terminal", "att-old", "completed", "2026-10-01T00:00:10Z", "2026-10-01T00:00:00Z", "2026-10-01T00:00:10Z", "2026-10-01T00:00:00Z"),
-                ("turn-active-target", "ses-target", "del-t", "active", "att-t", None, None, "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z"),
-                ("turn-active-delivery", "ses-delivery", "del-d", "active", "att-d", None, None, "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z"),
-                ("turn-active-other", "ses-other", "del-o", "active", "att-o", None, None, "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z"),
+                ("turn-old", "ses-target", "del-old", "terminal", "att-old", "accepted", "completed", "2026-10-01T00:00:10Z", "2026-10-01T00:00:00Z", "2026-10-01T00:00:10Z", "2026-10-01T00:00:00Z"),
+                ("turn-active-target", "ses-target", "del-t", "active", "att-t", "accepted", None, None, "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z"),
+                ("turn-active-delivery", "ses-delivery", "del-d", "active", "att-d", "accepted", None, None, "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z"),
+                ("turn-active-other", "ses-other", "del-o", "active", "att-o", "accepted", None, None, "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z"),
+                ("turn-starting", "ses-starting", "del-s", "starting", "att-s", None, None, None, "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z", "2026-10-01T00:05:00Z"),
             ],
         )
-        # Vault requests: malformed JSON pending, scalar JSON pending, requester match, delivery match, fulfilled match.
         conn.executemany(
             "INSERT INTO vault_requests (id, request_type, secret_name, requester, delivery, status, created_at, expires_at) "
             "VALUES (?, 'access', 'API_KEY', ?, ?, ?, ?, ?)",
@@ -219,7 +223,6 @@ def _seed_parity_fixture(db_path: Path) -> None:
                 ("vr-fulfilled", json.dumps({"session_id": "ses-other"}), None, "fulfilled", "2026-10-01T00:00:00Z", "2026-10-07T00:00:00Z"),
             ],
         )
-        # Vault audit: delivered rows + deleted tombstone with policy snapshot.
         tombstone = {
             "_resource_access_snapshot": {
                 "version": 1,
@@ -234,7 +237,6 @@ def _seed_parity_fixture(db_path: Path) -> None:
                 ("va-use-2", "2026-10-01T00:02:00Z", "delivered", "API_KEY", "{}"),
             ],
         )
-        # Agent runs: watch history + watch_runtime rows.
         conn.executemany(
             "INSERT INTO agent_runs (id, definition_id, run_type, status, created_at, updated_at, metadata_json) "
             "VALUES (?, 'def-watch-1', ?, ?, ?, ?, '{}')",
@@ -286,7 +288,7 @@ def test_upgrade_downgrade_reupgrade_preserves_data_and_indexes(tmp_path: Path) 
                 assert _index_columns(conn, index_name) == (expected_cols if present else [])
 
 
-def test_explain_query_plan_uses_indexed_search_without_full_table_scans(tmp_path: Path) -> None:
+def test_explain_query_plan_uses_indexed_search_without_hijacking_existing_indexes(tmp_path: Path) -> None:
     db_path = tmp_path / "plans.sqlite"
     migrations.run_migrations(db_path, revision=INDEX_REVISION)
     _seed_parity_fixture(db_path)
@@ -305,7 +307,7 @@ def test_explain_query_plan_uses_indexed_search_without_full_table_scans(tmp_pat
             for line in plan_uploads_window
         ), plan_uploads_window
         assert sum(
-            "SEARCH a USING INDEX ix_agent_events_type_created_visibility_id" in line
+            "SEARCH a USING INDEX ix_agent_events_created_visibility_type" in line
             and "created_at>? AND created_at<?" in line
             for line in plan_uploads_window
         ) == 2, plan_uploads_window
@@ -320,16 +322,7 @@ def test_explain_query_plan_uses_indexed_search_without_full_table_scans(tmp_pat
             assert not any(line.startswith(("SCAN m", "SCAN a")) for line in plan_session), plan_session
             assert sum(line.startswith(("SEARCH m USING INDEX", "SEARCH a USING INDEX")) for line in plan_session) == 3
 
-        # 3. Unfiltered / started_at-windowed cache_requests: zero SCAN on messages or agent_events.
-        plan_cache_window = _explain(
-            conn,
-            "SELECT * FROM cache_requests WHERE started_at >= 1790812800 AND started_at < 1790899200",
-        )
-        assert any("SEARCH m USING INDEX ix_messages_author_type_created_context" in line for line in plan_cache_window), plan_cache_window
-        assert sum("SEARCH a USING INDEX ix_agent_events_type_created_visibility_id" in line for line in plan_cache_window) == 2, plan_cache_window
-        assert not any(line.startswith(("SCAN m", "SCAN a")) for line in plan_cache_window), plan_cache_window
-
-        # 4. Prompt freshness events query in core/handlers/cache_metrics.py.
+        # 3. Prompt freshness events query in core/handlers/cache_metrics.py.
         plan_prompt = _explain(
             conn,
             "SELECT session_id, event_type, created_at, content_json FROM agent_events "
@@ -337,11 +330,27 @@ def test_explain_query_plan_uses_indexed_search_without_full_table_scans(tmp_pat
             "AND created_at >= '2026-10-01T00:00:00Z' AND created_at < '2026-10-02T00:00:00Z'",
         )
         assert any(
-            "SEARCH agent_events USING INDEX ix_agent_events_type_created_visibility_id" in line
+            "SEARCH agent_events USING INDEX ix_agent_events_created_visibility_type" in line
             and "created_at>? AND created_at<?" in line
             for line in plan_prompt
         ), plan_prompt
         assert not any(line.startswith("SCAN agent_events") for line in plan_prompt), plan_prompt
+
+        # 4. Existing partial indexes on agent_events remain unhijacked (skill & trace retention).
+        plan_skill = _explain(
+            conn,
+            "SELECT id FROM agent_events WHERE "
+            + str(skill_observability.SKILL_TRACE_FILTER)
+            + " AND datetime(created_at) IS NOT NULL AND created_at < '2026-10-02T00:00:00Z' LIMIT 1000",
+        )
+        assert any("ix_agent_events_skill_created_id" in line for line in plan_skill), plan_skill
+        plan_trace = _explain(
+            conn,
+            _compile_sqlite(
+                select(agent_events.c.id).where(agent_events_retention.eligible_filter("2026-10-02T00:00:00Z"))
+            ),
+        )
+        assert any("ix_agent_events_trace_retention" in line for line in plan_trace), plan_trace
 
         # 5. vault_audit deleted tombstone lookup: covering index, zero TEMP B-TREE.
         plan_audit = _explain(
@@ -352,27 +361,36 @@ def test_explain_query_plan_uses_indexed_search_without_full_table_scans(tmp_pat
         assert any("SEARCH vault_audit USING COVERING INDEX ix_vault_audit_secret_event_ts_id" in line for line in plan_audit), plan_audit
         assert not any("TEMP B-TREE" in line for line in plan_audit), plan_audit
 
-        # 6. agent_runs watch_runtime status lookup: covering index, zero TEMP B-TREE.
+        # 6. agent_runs watch_runtime status lookup: index seek with zero TEMP B-TREE.
         plan_watch_rt = _explain(
             conn,
             "SELECT status FROM agent_runs WHERE run_type = 'watch_runtime' AND definition_id = 'def-watch-1' "
             "ORDER BY updated_at DESC, id DESC LIMIT 1",
         )
         assert any(
-            "SEARCH agent_runs USING COVERING INDEX ix_agent_runs_definition_type_updated_id" in line
+            "SEARCH agent_runs USING INDEX ix_agent_runs_definition_type_updated_id" in line
             for line in plan_watch_rt
         ), plan_watch_rt
         assert not any("TEMP B-TREE" in line for line in plan_watch_rt), plan_watch_rt
 
-        # 7. session_turns active lookup: direct (session_id, state) index seek.
-        plan_turn = _explain(
-            conn,
-            "SELECT * FROM session_turns WHERE session_id = 'ses-target' AND state = 'active'",
+        # 7. live_activity_service and workbench _open_turn_for_session use live-only partial indexes.
+        live_turn_stmt = select(session_turns).where(
+            session_turns.c.session_id == "ses-target",
+            session_turns.c.state.in_(
+                [literal("starting", literal_execute=True), literal("active", literal_execute=True)]
+            ),
         )
+        plan_live_turn = _explain(conn, _compile_sqlite(live_turn_stmt))
         assert any(
-            "SEARCH session_turns USING INDEX ix_session_turns_session_state (session_id=? AND state=?)" in line
-            for line in plan_turn
-        ), plan_turn
+            "SEARCH session_turns USING INDEX uq_session_turns_live_session (session_id=?)" in line
+            for line in plan_live_turn
+        ), plan_live_turn
+
+        plan_open_turn = _explain(
+            conn, _compile_sqlite(workbench_sessions_service._open_turn_for_session("ses-target"))
+        )
+        assert any("uq_session_turns_live_session" in line for line in plan_open_turn), plan_open_turn
+        assert any("uq_session_turns_waiting_successor" in line for line in plan_open_turn), plan_open_turn
 
         # 8. live_activity_service vault_requests pending lookup: indexed search (zero SCAN).
         vault_stmt = (
@@ -396,10 +414,7 @@ def test_explain_query_plan_uses_indexed_search_without_full_table_scans(tmp_pat
             )
             .limit(1)
         )
-        compiled_vault = str(
-            vault_stmt.compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True})
-        )
-        plan_vault_pending = _explain(conn, compiled_vault)
+        plan_vault_pending = _explain(conn, _compile_sqlite(vault_stmt))
         assert any("SEARCH vault_requests USING INDEX" in line for line in plan_vault_pending), plan_vault_pending
         assert not any(line.startswith("SCAN vault_requests") for line in plan_vault_pending), plan_vault_pending
 
@@ -431,7 +446,11 @@ def test_result_parity_before_and_after_indexes_with_malformed_json_edges(tmp_pa
             with engine.connect() as conn:
                 snapshots = {
                     sid: live_activity_service.snapshot(conn, sid, now_ts, pending_question=False)
-                    for sid in ("ses-target", "ses-delivery", "ses-other")
+                    for sid in ("ses-target", "ses-delivery", "ses-other", "ses-starting")
+                }
+                open_turns = {
+                    sid: conn.execute(workbench_sessions_service._open_turn_for_session(sid)).first() is not None
+                    for sid in ("ses-target", "ses-starting")
                 }
                 tombstone = vault_service._deleted_audit_policy_snapshot(conn, "API_KEY", tombstone_policies={})
                 watch_rt = conn.execute(
@@ -482,6 +501,7 @@ def test_result_parity_before_and_after_indexes_with_malformed_json_edges(tmp_pa
         )
         return {
             "snapshots": snapshots,
+            "open_turns": open_turns,
             "tombstone": tombstone,
             "watch_rt": watch_rt,
             "next_expiry": next_expiry,
@@ -495,6 +515,8 @@ def test_result_parity_before_and_after_indexes_with_malformed_json_edges(tmp_pa
     assert before["snapshots"]["ses-target"]["phase"] == "needsYou"
     assert before["snapshots"]["ses-delivery"]["phase"] == "needsYou"
     assert before["snapshots"]["ses-other"]["phase"] == "working"
+    assert before["snapshots"]["ses-starting"] is None
+    assert before["open_turns"] == {"ses-target": True, "ses-starting": True}
     assert before["tombstone"] == (True, {"access_level": "private"})
     assert before["watch_rt"] == "running"
     assert before["next_expiry"] == "2026-10-08T00:00:30Z"

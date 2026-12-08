@@ -499,7 +499,6 @@ agent_runs = Table(
         "run_type",
         "updated_at",
         "id",
-        "status",
     ),
     Index("ix_agent_runs_status_created", "status", "created_at"),
     Index("ix_agent_runs_type_status_created", "run_type", "status", "created_at"),
@@ -684,11 +683,10 @@ agent_events = Table(
     Index("ix_agent_events_session_created_id", "session_id", "created_at", "id"),
     Index("ix_agent_events_session_type_created_id", "session_id", "event_type", "created_at", "id"),
     Index(
-        "ix_agent_events_type_created_visibility_id",
-        "event_type",
+        "ix_agent_events_created_visibility_type",
         "created_at",
         "visibility",
-        "id",
+        "event_type",
     ),
     Index(
         "ix_agent_events_session_type_context_seq",
@@ -1143,7 +1141,6 @@ session_turns = Table(
         name="ck_session_turns_control_shape",
     ),
     Index("ix_session_turns_session_outcome", "session_id", "terminal_outcome", "id"),
-    Index("ix_session_turns_session_state", "session_id", "state"),
     Index("ix_turns_session_started", "session_id", "start_receipt_outcome", "started_at", "id"),
     Index("ix_session_turns_session_created", "session_id", "created_at", "id"),
     Index(

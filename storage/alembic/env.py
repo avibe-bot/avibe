@@ -87,9 +87,9 @@ def run_migrations_online() -> None:
             "ix_agent_runs_timeline_times", "ix_turns_session_started", "ix_who_messages_legacy",
             "ix_who_runs_incoming", "ix_who_runs_outgoing", "ix_delegations_recipient_message",
             "ix_definitions_armed_kind", "ix_agents_archived",
-            "ix_agent_events_type_created_visibility_id", "ix_messages_author_type_created_context",
+            "ix_agent_events_created_visibility_type", "ix_messages_author_type_created_context",
             "ix_vault_audit_secret_event_ts_id", "ix_agent_runs_definition_type_updated_id",
-            "ix_session_turns_session_state", "ix_vault_requests_status_expires",
+            "ix_vault_requests_status_expires",
         }:
             logging.getLogger("storage.migrations").info("Building SQLite index %s", clauseelement.element.name)
 
