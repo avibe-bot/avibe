@@ -12,7 +12,7 @@ import pytest
 pytestmark = pytest.mark.no_sqlite_template
 
 
-def test_skill_schema_upgrade_downgrade_preserves_existing_events(tmp_path):
+def test_skill_schema_upgrade_downgrade_preserves_existing_events(tmp_path, historical_parent_graph):
     path = tmp_path / "state.sqlite"
     migrations.run_migrations(path, revision="20260821_0060")
     with sqlite3.connect(path) as conn:
