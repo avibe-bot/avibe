@@ -12,7 +12,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from tests.fixtures.registry_positions import seed_empty_predecessor
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_processes, runtime
@@ -211,7 +211,7 @@ def test_hot_journal_main_with_health_store_and_incomplete_coverage_recovers_and
         assert not getattr(prepare, 'device_staged_generation', None)
 
         with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
 
         with closing(SQLiteSessionsService(reg)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT

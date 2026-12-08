@@ -29,7 +29,7 @@ from config import paths
 from config.v2_config import V2Config
 import main as service_main
 from storage import device_cutover as cut
-from tests.fixtures.registry_positions import seed_empty_predecessor
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_fresh_paired import started_pair
 from tests.fixtures.device_moved_home import copy_released_empty_file
@@ -190,7 +190,7 @@ def _prepare_partial_file_true_home(
             runtime.release_service_instance_lock()
 
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
         receipt = cut._phase(db)
         assert receipt['phase'] == stop_at_phase
         assert receipt['file'] is True
