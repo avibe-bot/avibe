@@ -989,7 +989,21 @@ def _strip_preserved_config_secrets(payload: dict) -> dict:
     """
     if not isinstance(payload, dict):
         return payload
+    # Reference metadata is store-owned. A submitted settings projection must
+    # not select a generation, redirect another field, or supply a display hint.
+    from config.credential_fields import FIELDS
+
     cleaned = dict(payload)
+    for item in FIELDS:
+        node = cleaned
+        for part in item.section.split("."):
+            child = node.get(part)
+            if not isinstance(child, dict):
+                break
+            node[part] = node = dict(child)
+        else:
+            for suffix in ("_ref", "_generation", "_masked"):
+                node.pop(item.field + suffix, None)
     for config_key, fields in _PLATFORM_SECRET_FIELDS.items():
         section = cleaned.get(config_key)
         if not isinstance(section, dict):
@@ -1031,15 +1045,14 @@ def _runtime_credential_fields_for_platform(platform: str) -> tuple[str, ...]:
     return get_platform_descriptor(platform).credential_fields
 
 
-def _payload_edits_runtime_credential(section: dict, field: str, base_value: object) -> bool:
+def _payload_edits_runtime_credential(section: dict, field: str, base_owner: object) -> bool:
     if field not in section:
         return False
-    value = section.get(field)
-    if value == base_value:
-        return False
+    value = section[field]
     if not value and section.get(f"has_{field}") is True:
         return False
-    return True
+    # A sealed value has empty plaintext. Explicitly clearing it is still an edit.
+    return bool(getattr(base_owner, field + "_ref", None)) or value != getattr(base_owner, field, None)
 
 
 def _platforms_requiring_runtime_credential_validation(
@@ -1061,11 +1074,7 @@ def _platforms_requiring_runtime_credential_validation(
         section = payload.get(descriptor.config_key)
         base_platform_config = descriptor.get_config(base_config) if base_config is not None else None
         if isinstance(section, dict) and any(
-            _payload_edits_runtime_credential(
-                section,
-                field,
-                getattr(base_platform_config, field, None),
-            )
+            _payload_edits_runtime_credential(section, field, base_platform_config)
             for field in required_fields
         ):
             platforms.add(platform)
@@ -1091,7 +1100,9 @@ def _validate_enabled_platform_runtime_credentials(
             continue
         descriptor = get_platform_descriptor(platform)
         platform_config = descriptor.get_config(config)
-        missing = [field for field in required_fields if not getattr(platform_config, field, None)]
+        from config.credential_fields import has_credential
+
+        missing = [field for field in required_fields if not has_credential(platform_config, field, f"im.{descriptor.config_key}")]
         if missing:
             fields_text = "', '".join(f"{descriptor.config_key}.{field}" for field in missing)
             raise ValueError(f"Config '{fields_text}' must be provided when {platform} is enabled")
@@ -1204,6 +1215,18 @@ def save_config(
     payload = {key: value for key, value in payload.items() if key not in {"model_hub", "model_hub_manual_test_proofs"}}
     payload = _strip_agent_auth_fields(payload)
     payload = _strip_preserved_config_secrets(payload)
+    from config.credential_fields import FIELDS
+    from vibe.system_secrets import SystemSecretStore
+
+    secret_store = SystemSecretStore()
+    secret_edits = {}
+    for item in FIELDS:
+        section = payload
+        for part in item.section.split("."):
+            section = section.get(part) if isinstance(section, dict) else None
+        if isinstance(section, dict) and item.field in section:
+            secret_edits[item.key] = section[item.field]
+    prepared = secret_store.prepare_live(secret_edits)
     payload = _mark_explicit_audio_asr_enabled(payload)
     # The list-operations verb is a merge instruction, never config
     # state: pull it out before anything treats the payload as data —
@@ -1275,6 +1298,20 @@ def save_config(
         merged_payload = _merge_legacy_discord_guild_scope_fields(merged_payload, payload, base_config)
         sanitized_payload, guild_scope_update = _extract_settings_scopes_from_config_payload(merged_payload)
         config = V2Config.from_payload(sanitized_payload)
+        # Validate explicit clears against the new value, not the old sidecar.
+        # No unsupported binary may overwrite an existing reference with a
+        # plaintext replacement. Deletions need no custody binary.
+        from config.credential_fields import BY_KEY
+
+        for key in secret_edits:
+            item = BY_KEY[key]
+            owner = item.owner(config)
+            if owner is not None and getattr(owner, item.field + "_ref", None):
+                if key not in prepared:
+                    raise ValueError("Cannot replace a stored credential without a compatible custody provider")
+                setattr(owner, item.field + "_ref", None)
+                setattr(owner, item.field + "_generation", None)
+                setattr(owner, item.field + "_masked", None)
         if generic_remote_access:
             from config.v2_config import UiConfig
 
@@ -1384,7 +1421,8 @@ def save_config(
             bool(base_config.update.auto_update) if base_config is not None else UpdateConfig().auto_update
         )
         with publishing(base_config, config):
-            config.save()
+            with secret_store.publishing(base_config, config, prepared):
+                config.save()
         if previous_auto_update and not config.update.auto_update:
             from core.update_checker import clear_package_failure
 
@@ -1436,10 +1474,7 @@ def _vibe_cloud_payload(config: V2Config, include_secrets: bool) -> dict:
     payload.pop("direct_choice", None)
     payload.pop("public_relay_choice", None)
     payload["paired"] = vibe_cloud.is_runtime_paired()
-    if not include_secrets:
-        for key in ("tunnel_token", "instance_secret", "session_secret"):
-            payload.pop(key, None)
-    return payload
+    return _project_secret_fields(payload, ("tunnel_token", "instance_secret", "session_secret"), include_secrets=include_secrets)
 
 
 def _agent_payload(raw: dict, *, include_secrets: bool) -> dict:
@@ -1450,14 +1485,7 @@ def _agent_payload(raw: dict, *, include_secrets: bool) -> dict:
     secrets-included path (used by the setup wizard's "load existing
     config" flow) sees the raw value.
     """
-    payload = dict(raw)
-    api_key = payload.get("api_key")
-    if isinstance(api_key, str):
-        payload["api_key_length"] = len(api_key)
-        payload["has_api_key"] = bool(api_key)
-    else:
-        payload["api_key_length"] = 0
-        payload["has_api_key"] = False
+    payload = _project_secret_fields(raw, ("api_key",), include_secrets=include_secrets)
     if not include_secrets:
         payload["api_key"] = None
     return payload
@@ -1466,17 +1494,20 @@ def _agent_payload(raw: dict, *, include_secrets: bool) -> dict:
 def _project_secret_fields(payload: dict | None, fields: tuple[str, ...], *, include_secrets: bool) -> dict | None:
     if payload is None:
         return None
+    from config.credential_fields import mask_secret_value, valid_generation
+
     projected = dict(payload)
     for field in fields:
         value = projected.get(field)
-        if isinstance(value, str):
-            projected[f"has_{field}"] = bool(value)
-            projected[f"{field}_length"] = len(value)
-        else:
-            projected[f"has_{field}"] = False
-            projected[f"{field}_length"] = 0
+        stored = bool(projected.get(field + "_ref") and valid_generation(projected.get(field + "_generation")))
+        projected[f"has_{field}"] = bool(value or stored)
+        projected[f"{field}_length"] = len(value) if isinstance(value, str) else 0
         if not include_secrets:
             projected.pop(field, None)
+            projected.pop(field + "_ref", None)
+            projected.pop(field + "_generation", None)
+            if isinstance(value, str) and value:
+                projected[field + "_masked"] = mask_secret_value(value)
     return projected
 
 
@@ -7245,15 +7276,32 @@ def _stored_platform_config(platform: str) -> Any | None:
 
 
 def _stored_platform_secret(platform: str, field: str) -> str:
-    platform_config = _stored_platform_config(platform)
-    value = getattr(platform_config, field, "") if platform_config else ""
-    return value if isinstance(value, str) else ""
+    from vibe.system_secrets import consumer_value
+
+    try:
+        config = load_config()
+    except FileNotFoundError:
+        return ""
+    return consumer_value(config, f"sys.im.{platform}.default.{field}")
 
 
-def _stored_platform_field(platform: str, field: str, default: str = "") -> str:
-    platform_config = _stored_platform_config(platform)
-    value = getattr(platform_config, field, default) if platform_config else default
-    return value if isinstance(value, str) else default
+def _lark_credentials(app_id: str, app_secret: str, domain: str) -> tuple[str, str, str]:
+    """Resolve missing fields from one snapshot, never mix a saved secret with a changed app or domain."""
+    if app_id and app_secret:
+        return app_id, app_secret, domain or "feishu"
+    try:
+        config = load_config()
+    except FileNotFoundError:
+        return app_id, app_secret, domain or "feishu"
+    owner = getattr(config, "lark", None)
+    saved_id = getattr(owner, "app_id", "")
+    saved_domain = getattr(owner, "domain", "feishu")
+    app_id, domain = app_id or saved_id, domain or saved_domain
+    if not app_secret and (app_id, domain) == (saved_id, saved_domain):
+        from vibe.system_secrets import consumer_value
+
+        app_secret = consumer_value(config, "sys.im.lark.default.app_secret")
+    return app_id, app_secret, domain
 
 
 def slack_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
@@ -7372,7 +7420,7 @@ def discord_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
 
 
 async def discord_auth_test_async(bot_token: str, proxy_url: str | None = None) -> dict:
-    bot_token = bot_token or _stored_platform_secret("discord", "bot_token")
+    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
     try:
         data = await _discord_api_get_async(bot_token, "users/@me", proxy_url=proxy_url)
         return {"ok": True, "response": data}
@@ -7387,7 +7435,7 @@ def telegram_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
 
 
 async def telegram_auth_test_async(bot_token: str, proxy_url: str | None = None) -> dict:
-    bot_token = bot_token or _stored_platform_secret("telegram", "bot_token")
+    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "telegram", "bot_token")
     try:
         from vibe.proxy import resolve_proxy
 
@@ -7453,7 +7501,7 @@ def discord_list_guilds(bot_token: str) -> dict:
 
 
 async def discord_list_guilds_async(bot_token: str) -> dict:
-    bot_token = bot_token or _stored_platform_secret("discord", "bot_token")
+    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
     try:
         data = await _discord_api_get_async(bot_token, "users/@me/guilds")
         return {"ok": True, "guilds": data}
@@ -10548,6 +10596,7 @@ AVAULT_KEYCHAIN_AUTHORIZATION_MIN_VERSION = "0.1.8"
 # Developer ID signed release (identifier bot.avibe.avault, Team 68B2SQ6YK3): a
 # master key an ad-hoc release created needs one "Authorize avault" after the
 # upgrade, and later signed releases read it without asking again.
+AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
 AVAULT_VERSION = "0.1.14"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
@@ -11369,6 +11418,7 @@ def _avault_agent_manager():
         if _AVAULT_AGENT_MANAGER is None:
             _AVAULT_AGENT_MANAGER = AvaultAgentManager(
                 binary_resolver=_require_avault_path,
+                store_args=_avault_store_args,
                 command_env=_command_env_for,
             )
         manager = _AVAULT_AGENT_MANAGER
@@ -11445,6 +11495,50 @@ def _raise_if_agent_authorization_required(exc: Exception) -> None:
         raise error(backend_t("errors.staleLoginSession")) from exc
     if isinstance(exc, AvaultAgentAuthorizationRequiredError):
         raise _avault_authorization_required(str(exc), session_state=session_state) from exc
+
+
+def avault_supports_system_secrets() -> bool:
+    path = _resolve_avault_cli_path()
+    return bool(path and _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION))
+
+
+def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
+    from config.credential_fields import validate_system_key
+
+    validate_system_key(key)
+    path = _require_avault_path()
+    if not _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION):
+        raise AvaultPreHandoffError("system credentials require avault >= " + AVAULT_SYSTEM_SECRETS_MIN_VERSION)
+    # Neither stream is diagnostic data: stdout may contain a credential and
+    # an incompatible executable could reflect its stdin to stderr.
+    try:
+        proc = subprocess.run([path, *_avault_args(["system", operation, "--key", key])],
+                              input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=_command_env_for(path), timeout=_AVAULT_TIMEOUT_SECONDS,
+                              **isolated_subprocess_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        raise AvaultError("system credential transport unavailable") from None
+    if proc.returncode == _AVAULT_EXIT_AUTHORIZATION_REQUIRED:
+        raise _avault_authorization_required()
+    if proc.returncode:
+        raise AvaultError("system credential operation failed")
+    return proc.stdout
+
+
+def avault_system_seal(key: str, plaintext: bytes) -> dict[str, Any]:
+    try:
+        envelope = json.loads(_system_credential_command("seal", key, plaintext))
+    except (UnicodeError, ValueError):
+        raise AvaultError("invalid system credential envelope") from None
+    if not isinstance(envelope, dict) or envelope.get("domain") != "system" or envelope.get("key") != key:
+        raise AvaultError("invalid system credential envelope")
+    return envelope
+
+
+def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:
+    if envelope.get("domain") != "system" or envelope.get("key") != key:
+        raise AvaultError("invalid system credential envelope")
+    return _system_credential_command("unseal", key, json.dumps(envelope).encode())
 
 
 def _avault_supports_keychain_authorization(path: str | None) -> bool:
@@ -14153,7 +14247,9 @@ def remove_backend_api_key(backend: str) -> dict:
             if backend == "claude":
                 target.auth_mode_set = True
 
-        update_config_fields(_clear_auth_fields)
+        from vibe.system_secrets import SystemSecretStore
+
+        SystemSecretStore().update_backend(backend, None, _clear_auth_fields)
         if backend == "antigravity":
             bump_antigravity_auth_epoch()
     except Exception as exc:  # noqa: BLE001
@@ -14435,8 +14531,8 @@ def save_codex_auth(payload: dict) -> dict:
             with CONFIG_LOCK:
                 try:
                     existing = load_config()
-                    stored = getattr(getattr(existing, "agents", None), "codex", None)
-                    api_key = getattr(stored, "api_key", None) or None
+                    from vibe.system_secrets import consumer_value
+                    api_key = consumer_value(existing, "sys.agent.codex.default.api_key") or None
                 except Exception:
                     api_key = None
         if not api_key:
@@ -14594,7 +14690,9 @@ def save_codex_auth(payload: dict) -> dict:
             cfg.agents.codex.oauth_relay_marker = None
 
     try:
-        update_config_fields(_apply_codex_auth)
+        from vibe.system_secrets import SystemSecretStore
+
+        SystemSecretStore().update_backend("codex", api_key if auth_mode == "api_key" else None, _apply_codex_auth)
     except Exception:
         # The on-disk codex files are authoritative and the durable
         # marker state was pre-persisted, but the V2Config mirror
@@ -14833,8 +14931,8 @@ def save_claude_auth(payload: dict, *, _native_lease=None) -> dict:
         with CONFIG_LOCK:
             try:
                 existing = load_config()
-                stored = getattr(getattr(existing, "agents", None), "claude", None)
-                credential = getattr(stored, "api_key", None) or None
+                from vibe.system_secrets import consumer_value
+                credential = consumer_value(existing, "sys.agent.claude.default.api_key") or None
             except Exception:
                 pass
         if not credential:
@@ -14892,7 +14990,9 @@ def save_claude_auth(payload: dict, *, _native_lease=None) -> dict:
         cfg.agents.claude.api_key = None
         cfg.agents.claude.base_url = None
 
-    update_config_fields(_apply_claude_auth)
+    from vibe.system_secrets import SystemSecretStore
+
+    SystemSecretStore().update_backend("claude", None, _apply_claude_auth)
 
     oauth_cleanup_result: dict | None = None
     if auth_mode == "api_key":
@@ -14943,7 +15043,9 @@ async def get_antigravity_auth_async() -> dict:
         resolve_antigravity_cli_path,
     )
 
+    from config.credential_fields import has_credential
     from modules.agents.antigravity.auth import _passive_status
+    from vibe.system_secrets import antigravity_probe_config
 
     try:
         config = await asyncio.to_thread(load_config)
@@ -14953,7 +15055,10 @@ async def get_antigravity_auth_async() -> dict:
 
     raw_mode = getattr(cfg, "auth_mode", None)
     auth_mode = raw_mode if raw_mode in ANTIGRAVITY_AUTH_MODES else "oauth-personal"
-    api_key = (getattr(cfg, "api_key", None) or "").strip() if cfg is not None else ""
+    key_ref = getattr(cfg, "api_key_ref", None)
+    has_key = has_credential(cfg, "api_key", "agent.antigravity")
+    api_key = "" if key_ref else (getattr(cfg, "api_key", None) or "").strip()
+    masked_key = getattr(cfg, "api_key_masked", None) if key_ref and has_key else _mask_api_key(api_key)
     base_url = (getattr(cfg, "base_url", None) or "").strip() if cfg is not None else ""
     gcp_project = (getattr(cfg, "gcp_project", None) or "").strip() if cfg is not None else ""
     gcp_location = (getattr(cfg, "gcp_location", None) or "").strip() if cfg is not None else ""
@@ -14965,6 +15070,8 @@ async def get_antigravity_auth_async() -> dict:
     key = (
         configured_cli or default_cli,
         auth_mode,
+        key_ref,
+        getattr(cfg, "api_key_generation", None),
         hashlib.sha256(api_key.encode("utf-8")).hexdigest() if api_key else "",
         base_url,
         gcp_project,
@@ -14976,11 +15083,17 @@ async def get_antigravity_auth_async() -> dict:
 
     async def _probe() -> dict:
         cli_health = await detect_cli_async(configured_cli or default_cli, "antigravity")
+        probe_cfg = cfg
         if cli_health["status"] == "ok":
             binary = cli_health["path"] or await asyncio.to_thread(
                 resolve_antigravity_cli_path, configured_cli or default_cli
             )
-            probe = await probe_antigravity_passive_status(binary, config=cfg, auth_mode=auth_mode)
+            if key_ref and auth_mode == "gemini-api-key":
+                probe_cfg = await asyncio.to_thread(antigravity_probe_config, config)
+            if key_ref and auth_mode == "gemini-api-key" and not probe_cfg.api_key:
+                probe = _passive_status(uncertain=True, error="credential_unavailable")
+            else:
+                probe = await probe_antigravity_passive_status(binary, config=probe_cfg, auth_mode=auth_mode)
         else:
             probe = _passive_status(
                 ok=False,
@@ -14990,7 +15103,7 @@ async def get_antigravity_auth_async() -> dict:
 
         authenticated = bool(probe.get("authenticated"))
         if auth_mode == "gemini-api-key":
-            credentials_present = bool(api_key)
+            credentials_present = has_key
         elif auth_mode == "agent-platform":
             credentials_present = bool(adc["present"]) or authenticated
         else:
@@ -15007,9 +15120,9 @@ async def get_antigravity_auth_async() -> dict:
             "inference_verified": False,
             "cli_installed": bool(cli_health["found"]),
             "cli_version": cli_health.get("version"),
-            "has_api_key": bool(api_key),
-            "api_key_length": len(api_key),
-            "api_key_masked": _mask_api_key(api_key),
+            "has_api_key": has_key,
+            "api_key_length": len(api_key if probe_cfg is cfg else probe_cfg.api_key or ""),
+            "api_key_masked": masked_key,
             "base_url": base_url or None,
             "gcp_project": gcp_project or None,
             "gcp_location": gcp_location or None,
@@ -15080,8 +15193,9 @@ def save_antigravity_auth(payload: dict) -> dict:
 
     def _apply_antigravity_auth(cfg: V2Config) -> None:
         target = cfg.agents.antigravity
+        from config.credential_fields import has_credential
         effective_key = api_key if api_key else (target.api_key or "").strip() or None
-        if auth_mode == "gemini-api-key" and not effective_key:
+        if auth_mode == "gemini-api-key" and not (effective_key or has_credential(target, "api_key", "agent.antigravity")):
             validation_error["message"] = backend_t("antigravityAuth.apiKeyRequired", language)
             return
         target.auth_mode = auth_mode
@@ -15096,12 +15210,19 @@ def save_antigravity_auth(payload: dict) -> dict:
         if gcp_location_present:
             target.gcp_location = gcp_location_change
         saved_snapshot["auth_mode"] = target.auth_mode
-        saved_snapshot["api_key"] = target.api_key or ""
+        saved_snapshot["has_api_key"] = has_credential(target, "api_key", "agent.antigravity")
+        saved_snapshot["api_key_length"] = len(target.api_key or "")
+        saved_snapshot["api_key_masked"] = _mask_api_key(target.api_key) if target.api_key else getattr(target, "api_key_masked", None)
         saved_snapshot["base_url"] = target.base_url
         saved_snapshot["gcp_project"] = target.gcp_project
         saved_snapshot["gcp_location"] = target.gcp_location
 
-    update_config_fields(_apply_antigravity_auth)
+    if auth_mode == "gemini-api-key" and api_key:
+        from vibe.system_secrets import SystemSecretStore
+
+        SystemSecretStore().update_backend("antigravity", api_key, _apply_antigravity_auth)
+    else:
+        update_config_fields(_apply_antigravity_auth)
     if validation_error:
         return {"ok": False, "message": validation_error["message"]}
     bump_antigravity_auth_epoch()
@@ -15115,13 +15236,12 @@ def save_antigravity_auth(payload: dict) -> dict:
         restart = {"ok": False, "message": str(exc)}
 
     adc = detect_antigravity_adc()
-    stored_key = saved_snapshot.get("api_key") or ""
     return {
         "ok": True,
         "auth_mode": saved_snapshot["auth_mode"],
-        "has_api_key": bool(stored_key),
-        "api_key_length": len(stored_key),
-        "api_key_masked": _mask_api_key(stored_key),
+        "has_api_key": saved_snapshot["has_api_key"],
+        "api_key_length": saved_snapshot["api_key_length"],
+        "api_key_masked": saved_snapshot["api_key_masked"],
         "base_url": saved_snapshot["base_url"],
         "gcp_project": saved_snapshot["gcp_project"],
         "gcp_location": saved_snapshot["gcp_location"],
@@ -16657,12 +16777,10 @@ async def _lark_tenant_token_via_aiohttp(url: str, body: bytes, headers: dict, p
 def lark_auth_test(
     app_id: str,
     app_secret: str,
-    domain: str = "feishu",
+    domain: str = "",
     proxy_url: str | None = None,
 ) -> dict:
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
     from vibe.proxy import resolve_proxy
 
     proxy = resolve_proxy(proxy_url)
@@ -16678,7 +16796,7 @@ def lark_auth_test(
 async def lark_auth_test_async(
     app_id: str,
     app_secret: str,
-    domain: str = "feishu",
+    domain: str = "",
     proxy_url: str | None = None,
 ) -> dict:
     """Test Lark/Feishu app credentials. Only returns ok/error, never exposes token.
@@ -16687,9 +16805,7 @@ async def lark_auth_test_async(
     connects directly and bypasses it — that limitation is surfaced by
     ``modules/im/feishu.py`` once at adapter start.
     """
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = await asyncio.to_thread(_lark_credentials, app_id, app_secret, domain)
     from vibe.proxy import resolve_proxy
 
     proxy = resolve_proxy(proxy_url)
@@ -16705,15 +16821,13 @@ async def lark_auth_test_async(
 def lark_list_chats(
     app_id: str,
     app_secret: str,
-    domain: str = "feishu",
+    domain: str = "",
     force: bool = False,
     include_not_returned: bool = False,
 ) -> dict:
     from core import chat_discovery
 
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
     return chat_discovery.channels_response(
         "lark",
         app_id=app_id,
@@ -17025,13 +17139,11 @@ _temp_ws_lock = __import__("threading").Lock()
 _temp_ws_connection = None
 
 
-def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "feishu") -> dict:
+def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "") -> dict:
     """Start a temporary WebSocket connection so the Feishu console shows the long-connection option."""
     global _temp_ws_connection
 
-    app_id = app_id or _stored_platform_field("lark", "app_id")
-    app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
-    domain = domain or _stored_platform_field("lark", "domain", "feishu")
+    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
     with _temp_ws_lock:
         # Stop any existing temp connection first
         if not _stop_temp_ws_internal():

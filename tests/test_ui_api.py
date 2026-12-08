@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import modules.agents.opencode.client_manager as opencode_client_manager
+from tests._fast_sqlite_fixture import memoize_migration_policy
 from tests.opencode_generation_fakes import lease_via
 from tests.opencode_generation_fakes import ui_lease
 from config.v2_config import (
@@ -31,6 +32,12 @@ from core.services import scope_settings
 from modules.agents.catalog import AGENT_BACKENDS
 from vibe import api, backend_model_catalog, cli_paths
 from vibe.opencode_config import parse_jsonc_object
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoize_migration_policy():
+    with memoize_migration_policy():
+        yield
 
 
 @pytest.fixture
@@ -3901,8 +3908,9 @@ def test_vibe_agent_api_delete_archives_and_hides_agent(tmp_path, monkeypatch):
     assert removed["archived_agent"]["name"] in [agent["name"] for agent in archived]
 
 
-def test_vibe_agent_api_localizes_archive_refusal(tmp_path, monkeypatch):
-    store = VibeAgentStore(tmp_path / "state" / "vibe.sqlite")
+def test_vibe_agent_api_localizes_archive_refusal(tmp_path, monkeypatch, sqlite_db_factory):
+    db_path = sqlite_db_factory(tmp_path / "state" / "vibe.sqlite")
+    store = VibeAgentStore(db_path)
     store.create(name="only-agent", backend="codex")
     store.set_default_agent_name("only-agent")
     monkeypatch.setattr(api, "VibeAgentStore", lambda: store)
@@ -3944,8 +3952,9 @@ def test_vibe_agent_api_localizes_invalid_reference_metadata_on_rename(monkeypat
     }
 
 
-def test_vibe_agent_api_localizes_archived_edit_refusal(tmp_path, monkeypatch):
-    store = VibeAgentStore(tmp_path / "state" / "vibe.sqlite")
+def test_vibe_agent_api_localizes_archived_edit_refusal(tmp_path, monkeypatch, sqlite_db_factory):
+    db_path = sqlite_db_factory(tmp_path / "state" / "vibe.sqlite")
+    store = VibeAgentStore(db_path)
     store.create(name="archive-fallback", backend="codex")
     store.create(name="worker", backend="codex")
     archived = store.archive("worker")
