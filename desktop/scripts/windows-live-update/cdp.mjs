@@ -83,10 +83,12 @@ async function updatePanel() {
     const setting = name => panel.querySelector('[role="switch"][aria-label="' + name + '"]');
     const state = element => element?.getAttribute('aria-checked') === 'true' ? true : element?.getAttribute('aria-checked') === 'false' ? false : null;
     const check = panel.querySelector('button[aria-label="Check for updates"]');
+    const prerelease = setting('Get pre-release updates');
     return { panel_view: trusted ? 'trusted_shell' : 'workbench', current: current ? normalize(current) : null, offered: offered ? normalize(offered) : null,
       status: panel.getAttribute('data-update-status'), checked_at: panel.querySelector('time[datetime]')?.getAttribute('datetime') ?? null,
       bridge_error: trusted && !!document.querySelector('[role="alert"]'), auto_update: state(setting('Update automatically')),
-      prereleases: state(setting('Get pre-release updates')), check_enabled: !!check && !check.disabled };
+      prereleases: state(prerelease), prerelease_enabled: !!prerelease && !prerelease.disabled && !!prerelease.getClientRects().length,
+      check_enabled: !!check && !check.disabled && !!check.getClientRects().length };
   })()`;
   let state;
   while (Date.now() < deadline) {
@@ -101,27 +103,38 @@ async function updatePanel() {
   const shown = (s) => s ? { panel_view: s.panel_view, current: cleanVersion(s.current), offered: cleanVersion(s.offered),
     status: ['current', 'available', 'check-failed', 'update-failed', 'checking', 'not-checked', 'disabled', 'unknown', 'downloading', 'installing'].includes(s.status) ? s.status : 'other',
     checked_at: /^\d{4}-\d{2}-\d{2}T[0-9:.+Z-]+$/.test(s.checked_at ?? '') ? s.checked_at : null,
-    auto_update: s.auto_update, prereleases: s.prereleases, check_enabled: s.check_enabled } : null;
+    auto_update: s.auto_update, prereleases: s.prereleases, prerelease_enabled: s.prerelease_enabled, check_enabled: s.check_enabled } : null;
   const steps = { opened: shown(state), prerelease_switch_clicked: false };
   lastPanel = steps.opened;
   if (values.action === 'update-verify') return { ok: true, steps, ...lastPanel };
   if (state.auto_update !== false || state.prereleases !== false) throw new Error('update_fresh_preferences_unproven');
   const automatic = false;
-  {
-    const toggled = await evaluate(`(() => {
-      const e = document.querySelector('[data-update-panel] [role="switch"][aria-label="Get pre-release updates"]');
-      if (!e || e.disabled || e.getAttribute('aria-checked') !== 'false') return false;
-      e.click(); return true;
-    })()`);
-    if (!toggled) throw new Error('update_prerelease_switch_click_unproven');
-    steps.prerelease_switch_clicked = true;
+  // The Workbench renders old/current status while its first refresh still
+  // disables the controls. Wait for the actual switch and Check to be enabled.
+  while (!state?.prerelease_enabled || !state.check_enabled) {
+    if (Date.now() >= deadline) throw new Error('update_prerelease_or_check_disabled');
+    await pause(250);
+    state = await evaluate(panelExpression);
+    lastPanel = shown(state);
+    if (state?.bridge_error) throw new Error('update_bridge_request_failed');
   }
+  const toggled = await evaluate(`(() => {
+    const fresh = ${panelExpression};
+    if (!fresh || !fresh.prerelease_enabled || !fresh.check_enabled || fresh.current !== ${JSON.stringify(current)} ||
+        fresh.prereleases !== false || fresh.auto_update !== false) return false;
+    const controls = [...document.querySelectorAll('[data-update-panel] [role="switch"][aria-label="Get pre-release updates"]')].filter(e => e.getClientRects().length);
+    if (controls.length !== 1) return false;
+    controls[0].click(); return true;
+  })()`);
+  if (!toggled) throw new Error('update_prerelease_switch_click_unproven');
+  steps.prerelease_switch_clicked = true;
   while (Date.now() < deadline) {
     state = await evaluate(panelExpression);
-    if (state?.check_enabled && (values.action !== 'update-start' || state.prereleases)) break;
+    lastPanel = shown(state);
+    if (state?.check_enabled && state.prereleases) break;
     await pause(250);
   }
-  if (!state?.check_enabled) throw new Error('update_check_button_unavailable');
+  if (!state?.check_enabled || !state.prereleases) throw new Error('update_test_channel_check_unavailable');
   if (state.auto_update !== automatic) throw new Error('update_auto_setting_changed');
   const previousReceipt = state.checked_at;
   // A timestamp may have only second precision (including the channel-change
