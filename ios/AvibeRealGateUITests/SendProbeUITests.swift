@@ -202,13 +202,48 @@ final class SendProbeUITests: RealGateUITestCase {
             conversation.exists && editor.matching(empty).firstMatch.exists && matchingUserBubbles(in: webView) == 1
         }
         if tap == .coordinate { verdict = .covered }
-        guard wait(until: 20, for: hasSendEvidence) else { sent = false; return }
+        // Wait for the composer to react to the tap, but don't require the first bubble to
+        // still be visible: even before going back, the reply may have scrolled it away.
+        guard wait(until: 20, for: { conversation.exists && editor.matching(empty).firstMatch.exists }) else {
+            sent = false
+            return
+        }
         let back = webView.buttons.matching(NSPredicate(format: "label == %@", "Back")).firstMatch
         guard back.exists, back.isHittable else { return }
         back.tap()
         guard wait(until: 15, for: { !conversation.exists }), openMainBot(in: webView) else { return }
-        sent = wait(until: 60, for: hasSendEvidence)
+        guard conversation.waitForExistence(timeout: 15) else { return }
+        sent = confirmAfterReopen(in: webView, keyboard: softwareKeyboard, evidence: hasSendEvidence)
         if tap == .hittable && sent == true { verdict = .reachable }
+    }
+
+    /// A long reply may hide the user bubble just above the live tail. Look back through
+    /// the transcript itself, then return to the tail so a slow acknowledgement can still
+    /// appear on the next pass. Never scroll or dismiss the keyboard to enable a Send tap.
+    private func confirmAfterReopen(in webView: XCUIElement, keyboard: XCUIElement, evidence: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(60)
+        let upper = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.27))
+        let lower = webView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.69))
+        let tailButton = webView.buttons.matching(NSPredicate(format: "label == %@", "Scroll to latest")).firstMatch
+        repeat {
+            if wait(until: 2, for: evidence) { return true }
+            guard !keyboard.exists else { continue }
+            for _ in 0..<8 {
+                if Date() >= end { return false }
+                upper.press(forDuration: 0.05, thenDragTo: lower)
+                if evidence() { return true }
+            }
+            if Date() < end, tailButton.exists && tailButton.isHittable {
+                tailButton.tap()
+            } else {
+                for _ in 0..<8 {
+                    if Date() >= end { return false }
+                    lower.press(forDuration: 0.05, thenDragTo: upper)
+                    if evidence() { return true }
+                }
+            }
+        } while Date() < end
+        return false
     }
 
     /// The Workbench renders user bubbles on the trailing (right, in this en-US run) side
