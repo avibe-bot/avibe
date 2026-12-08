@@ -19,6 +19,7 @@ import inspect
 import itertools
 import json
 import logging
+import time
 import uuid
 import weakref
 from contextlib import contextmanager, suppress
@@ -2277,15 +2278,42 @@ class SessionTurnManager:
             return error.code
         if context is None or not context.can_chat:
             return "remote_chat_access_forbidden"
-        if not project_access_service.can_chat_session(conn, context, str(delivery["session_id"])):
+        identity = delivery_store.web_bot_conversation_identity(delivery)
+        bot_conversation = identity is not None
+        if bot_conversation:
+            from core.services.settings import load_config
+            from storage.agent_session_rows import visible_bot_session_agent_id
+            from vibe import remote_access
+
+            if visible_bot_session_agent_id(conn, delivery["session_id"]) is None:
+                return "remote_chat_access_forbidden"
+            try:
+                config = load_config()
+                current = (
+                    config.remote_access.vibe_cloud.enabled
+                    and identity.get("sub") == context.subject
+                    and remote_access.session_authorization_is_current(config, {
+                        "vibe_instance_authorization_revision": context.authorization_revision,
+                    })
+                    and not remote_access._browser_session_is_revoked(identity, now=int(time.time()))
+                )
+            except Exception:
+                logger.warning("Shared Bot delivery authority could not be rechecked", exc_info=True)
+                current = False
+            if not current:
+                return "remote_chat_access_forbidden"
+        if not project_access_service.can_chat_session(
+            conn, context, str(delivery["session_id"]), bot_conversation=bot_conversation,
+        ):
             return "remote_project_access_forbidden"
         try:
             session = workbench_sessions_service.get_session(
                 conn,
                 str(delivery["session_id"]),
                 authorization_context=context,
+                bot_conversation=bot_conversation,
             )
-            ensure_session_agent_access(conn, session, user_context=context)
+            ensure_session_agent_access(conn, session, user_context=context, bot_conversation=bot_conversation)
         except LookupError:
             return "remote_session_or_agent_not_found"
         except PermissionError:
@@ -2963,6 +2991,22 @@ class SessionTurnManager:
                 error_type=type(exc).__name__,
             )
         else:
+            # Every immediate, pending and promoted steer reaches this last
+            # check before writing to the native turn. In a mixed batch a
+            # refusal retires only the denied inputs, not anyone else's work.
+            shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
+            denied_ids: set[str] = set()
+            if shared_bot_inputs:
+                with self._sqlite_engine().connect() as conn:
+                    denied_ids = {
+                        str(row["id"]) for row in shared_bot_inputs
+                        if self._remote_delivery_execution_denial(conn, row) is not None
+                    }
+            if denied_ids:
+                return await self._finish_steer(
+                    delivery_id, steer_result(SteerOutcome.REFUSED, reason="remote_chat_access_forbidden"),
+                    context=context, expected_attempt_id=attempt_id, retire_delivery_ids=denied_ids,
+                )
             receipt = await self._attempt_steer(backend, request)
         return await self._finish_steer(delivery_id, receipt, context=context, expected_attempt_id=attempt_id)
 
@@ -3542,6 +3586,7 @@ class SessionTurnManager:
         *,
         context: Optional["MessageContext"],
         expected_attempt_id: Optional[str] = None,
+        retire_delivery_ids: set[str] | None = None,
     ) -> DeliveryResult:
         outcome = getattr(receipt, "outcome", SteerOutcome.UNKNOWN)
         outcome_value = str(getattr(outcome, "value", outcome))
@@ -3676,7 +3721,7 @@ class SessionTurnManager:
                             expected_version=int(row["version"]),
                             expected_states=(str(row["state"]),),
                             outcome=outcome_value,
-                            next_state=next_state,
+                            next_state="retired" if str(row["id"]) in (retire_delivery_ids or ()) else next_state,
                             next_priority="p3",
                             receipt=body,
                         )
@@ -3691,7 +3736,7 @@ class SessionTurnManager:
                             "fallback_cas_lost",
                         )
                     saved = fallback_rows[0]
-                    should_drain = saved is not None and saved["state"] == "queued"
+                    should_drain = any(row is not None and row["state"] == "queued" for row in fallback_rows)
         except Exception:
             logger.exception("failed to persist steering receipt for delivery=%s", delivery_id)
             try:

@@ -58,6 +58,18 @@ POSSIBLY_WRITTEN_DELIVERY_STATES = frozenset({"accepted", "steering", "reconcili
 UNWRITTEN_STEER_STATES = frozenset({"queued", "pending_steer"})
 FAILURE_RETRY_HISTORY_KIND = "backend_failure_retry"
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
+# This entry sits inside the private resource_user_context envelope. Only the
+# authenticated Web composer sets it; Harness and other callers cannot opt in.
+WEB_BOT_CONVERSATION = "web_bot_conversation"
+
+
+def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    payload = delivery_payload(dict(row)) if "metadata" not in row else row
+    authority = (payload.get("metadata") or {}).get("resource_user_context")
+    identity = authority.get(WEB_BOT_CONVERSATION) if isinstance(authority, dict) else None
+    if payload.get("author") != "user" or payload.get("source") != "user" or not isinstance(identity, dict):
+        return None
+    return identity
 WEB_PUSH_USER_KEYS_METADATA = "_web_push_user_keys"
 WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA = "_web_push_authorization_contexts"
 VIBEY_RESUME_METADATA_KEY = "vibey_resume"

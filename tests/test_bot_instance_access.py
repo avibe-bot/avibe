@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from unittest.mock import AsyncMock
@@ -160,6 +161,10 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
         for method, route in MANAGEMENT:
             response = call(client, method, route, **({"json": {}} if method != "GET" else {}))
             assert response.status_code == 403, (method, route, response.get_json())
+    if can_chat and role != "owner":
+        for sid in ("ses_removed", "ses_ops"):
+            for suffix in ("/reset", "/fork", "/cancel"):
+                assert call(client, "POST", f"/api/sessions/{sid}{suffix}", json={}).status_code == 404
 
 
 def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
@@ -196,7 +201,129 @@ def test_mentions_live_frames_and_push_use_one_roster(installed_state):
         assert set(resolved.bots) == {"visible"}
         for session_id, hidden in (("ses_visible", ["stale"]), ("ses_removed", keys), ("ses_ops", keys)):
             assert _owners_hidden_from_session(conn, session_id=session_id, user_keys=keys, contexts=contexts) == hidden
-            frame = json.dumps({"type": "message.new", "data": {"session_id": session_id}})
+            frame = json.dumps({"type": "message.new", "data": {"session_id": session_id, "type": "result"}})
             assert ui_server._workbench_event_visible_to_context(viewer, "message.new", frame) == (session_id == "ses_visible")
     payload = json.dumps({"type": "bots.changed", "data": {"handle": "removed"}})
     assert json.loads(ui_server._workbench_event_payload_for_context(viewer, "bots.changed", payload))["data"] == {}
+
+
+def test_bot_chat_does_not_grant_generic_session_or_turn_authority(installed_state):
+    from storage import project_access_service, workbench_sessions_service
+
+    member = AuthorizationContext(instance_role="member", is_remote=True, subject="member")
+    with create_sqlite_engine().connect() as conn:
+        sid = "ses_visible"
+        assert project_access_service.can_chat_session(conn, member, sid, bot_conversation=True)
+        assert not project_access_service.can_chat_session(conn, member, sid)
+        for operation in (workbench_sessions_service.get_session, workbench_sessions_service.get_active_session,
+                          workbench_sessions_service.require_session_chat_access,
+                          workbench_sessions_service.require_session_turn_authority):
+            with pytest.raises(LookupError):
+                operation(conn, sid, authorization_context=member)
+
+
+def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeypatch):
+    from storage import message_deliveries
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    send_now = AsyncMock(return_value={"status_code": 200, "body": {"ok": True}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    monkeypatch.setattr(internal_client, "send_now", send_now)
+    owner, member = (signed_client(installed_state, role) for role in ("owner", "member"))
+    base = "/api/sessions/ses_visible"
+    queued = []
+    for role, client in (("owner", owner), ("member", member)):
+        assert call(client, "POST", base + "/messages", json={"text": f"{role} queue item"}).status_code == 202
+        delivery_id = dispatch.await_args.args[0]["user_message_id"]
+        queued.append(delivery_id)
+        with create_sqlite_engine().begin() as conn:
+            row = message_deliveries.get_delivery(conn, delivery_id)
+            assert message_deliveries.cas_delivery(
+                conn, delivery_id, expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"},
+            )
+    owner_id, member_id = queued
+    assert {row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]} == set(queued)
+    assert [row["id"] for row in call(member, "GET", base + "/queue").get_json()["queued"]] == [member_id]
+    assert [row["id"] for row in call(member, "GET", base + "/bootstrap").get_json()["queued"]] == [member_id]
+    assert call(member, "DELETE", f"{base}/queue/{owner_id}").get_json() == {"removed": False}
+    assert call(member, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 404
+    send_now.assert_not_awaited()
+    assert call(member, "POST", f"{base}/queue/{member_id}/send-now").status_code == 200
+    send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=member_id)
+    assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": True}
+    assert [row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]] == [owner_id]
+
+
+@pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed"])
+def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypatch, reason):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    client = signed_client(installed_state, "member")
+    assert call(client, "POST", "/api/sessions/ses_visible/messages", json={"text": "before access change"}).status_code == 202
+    with create_sqlite_engine().connect() as conn:
+        delivery = message_deliveries.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) is None
+    if reason == "removed":
+        with BotService() as service:
+            service.remove_bot("visible")
+    elif reason == "revoked":
+        monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
+    else:
+        monkeypatch.setattr(remote_access, "session_authorization_revision_state", lambda *_args, **_kwargs: "mismatch")
+    with create_sqlite_engine().connect() as conn:
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) == "remote_chat_access_forbidden"
+
+
+def test_revision_drift_retires_claimed_bot_steer_without_native_write(installed_state, monkeypatch):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    session_id = "ses_visible"
+    delivery_ids = []
+    for role in ("owner", "member"):
+        client = signed_client(installed_state, role)
+        assert call(client, "POST", f"/api/sessions/{session_id}/messages", json={"text": role}).status_code == 202
+        delivery_ids.append(dispatch.await_args.args[0]["user_message_id"])
+    initial_id, steering_id = delivery_ids
+    engine = create_sqlite_engine()
+    turn_id = message_deliveries.new_turn_id()
+    attempt_id = message_deliveries.new_attempt_id()
+    with engine.begin() as conn:
+        message_deliveries.insert_turn(
+            conn, turn_id=turn_id, session_id=session_id, initial_delivery_id=initial_id,
+            state="active", backend="vibey",
+        )
+        row = message_deliveries.get_delivery(conn, steering_id)
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, row) is None
+        claimed = message_deliveries.open_steer_attempt_batch(
+            conn, deliveries=[row], turn_id=turn_id, attempt_id=attempt_id,
+            expected_native_turn_id="native-1",
+        )
+    monkeypatch.setattr(remote_access, "session_authorization_revision_state", lambda *_args, **_kwargs: "mismatch")
+    manager = SessionTurnManager()
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    native_write = AsyncMock()
+    monkeypatch.setattr(manager, "_steer", native_write)
+    result = asyncio.run(manager._dispatch_steer_batch(
+        "vibey", claimed, logical_turn_id=turn_id, native_turn_id="native-1", attempt_id=attempt_id, context=None,
+    ))
+    assert result.state == "retired"
+    native_write.assert_not_awaited()
+    with engine.connect() as conn:
+        assert message_deliveries.get_delivery(conn, steering_id)["state"] == "retired"
+        assert message_deliveries.active_turn(conn, session_id)["id"] == turn_id
+
+
+@pytest.mark.parametrize("event", ["message.new", "message.updated"])
+@pytest.mark.parametrize("role", ["viewer", "member", "owner"])
+def test_shared_bot_stream_only_sends_transcript_rows(installed_state, event, role):
+    context = AuthorizationContext(instance_role=role, is_remote=True, subject=role)
+    for subtype in ("tool_call", "assistant", "future_private_type", None, "result", "user", "notify"):
+        frame = json.dumps({"type": event, "data": {"session_id": "ses_visible", "type": subtype, "text": "fixture"}})
+        visible = ui_server._workbench_event_visible_to_context(context, event, frame)
+        assert visible == (role == "owner" or subtype in {"result", "user", "notify"}), (subtype, event, role)

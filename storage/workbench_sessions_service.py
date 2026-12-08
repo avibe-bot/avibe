@@ -47,8 +47,6 @@ from storage.agent_session_rows import (
     create_agent_session_row,
     hidden_bot_session_ids,
     is_bot_session,
-    is_bot_session_id,
-    visible_bot_session_agent_id,
     is_reserved_bot_session,
     new_session_id,
     session_speed,
@@ -373,6 +371,7 @@ def get_session(
     session_id: str,
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
+    bot_conversation: bool = False,
 ) -> dict[str, Any]:
     context = require_instance_role(authorization_context, "viewer")
     row = conn.execute(
@@ -380,16 +379,16 @@ def get_session(
     ).mappings().first()
     if row is None:
         raise LookupError(f"Session not found: {session_id}")
-    if not _has_runtime_management_access(context) or (
-        not context.is_instance_owner and is_bot_session(conn, session_id)
-    ):
+    bot = is_bot_session(conn, session_id)
+    if bot and not context.is_instance_owner and not bot_conversation:
+        raise LookupError(f"Session not found: {session_id}")
+    if (bot and bot_conversation) or not _has_runtime_management_access(context):
         if not project_access_service.role_allows(
-            project_access_service.get_effective_session_role(conn, context, session_id), "viewer",
+            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
+            "viewer",
         ):
             raise LookupError(f"Session not found: {session_id}")
-    include_details = _include_local_details(context) and (
-        context.is_instance_owner or not is_bot_session(conn, session_id)
-    )
+    include_details = _include_local_details(context) and (context.is_instance_owner or not bot)
     return _session_payloads(conn, [row], include_local_details=include_details)[0]
 
 
@@ -433,7 +432,7 @@ def require_session_chat_access(
 
     context = require_instance_role(authorization_context, "editor")
     payload = get_active_session(conn, session_id, authorization_context=context)
-    if not _has_runtime_management_access(context) or is_bot_session_id(session_id):
+    if not _has_runtime_management_access(context):
         if not project_access_service.can_chat_session(conn, context, session_id):
             raise LookupError(f"Session not found: {session_id}")
     return payload
@@ -469,14 +468,11 @@ def require_session_turn_authority(
     context = require_instance_role(authorization_context, "editor")
     payload = require_session_chat_access(conn, session_id, authorization_context=context)
 
-    from core.vibe_agents import ensure_agent_selection_access, ensure_session_agent_access
+    from core.vibe_agents import ensure_agent_selection_access
 
-    if visible_bot_session_agent_id(conn, session_id) is not None:
-        ensure_session_agent_access(conn, payload, user_context=context)
-    else:
-        ensure_agent_selection_access(
-            conn, agent_name=payload.get("agent_name"), agent_id=payload.get("agent_id"), user_context=context,
-        )
+    ensure_agent_selection_access(
+        conn, agent_name=payload.get("agent_name"), agent_id=payload.get("agent_id"), user_context=context,
+    )
     return payload
 
 

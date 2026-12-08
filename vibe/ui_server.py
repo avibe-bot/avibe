@@ -3233,12 +3233,14 @@ def enforce_project_role_capabilities():
         access = _bot_conversation_capability(request.method, f"/{suffix[4]}" if len(suffix) == 5 else "")
         with _projects_engine().connect() as conn:
             if is_bot_session(conn, session_id):
+                role = project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=True)
+                if not context.is_instance_owner and role is None:
+                    return jsonify({"ok": False, "error": "not_found"}), 404
                 if access is None:
                     if not context.is_instance_owner:
                         return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "owner"}), 403
                 else:
-                    role = project_access_service.get_effective_session_role(conn, context, session_id)
-                    if not project_access_service.role_allows(role, "viewer"):
+                    if role is None:
                         return jsonify({"ok": False, "error": "not_found"}), 404
                     if access == "chat" and not context.can_chat:
                         return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
@@ -14126,7 +14128,9 @@ def _session_can_chat(conn, authorization_context, session_id: str) -> bool:
     """
     from storage import project_access_service
 
-    return project_access_service.can_chat_session(conn, authorization_context, session_id) if authorization_context else False
+    return bool(authorization_context and project_access_service.can_chat_session(
+        conn, authorization_context, session_id, bot_conversation=True,
+    ))
 
 
 @app.route("/api/sessions/<session_id>", methods=["GET"])
@@ -14141,6 +14145,7 @@ def sessions_get(session_id: str):
                 conn,
                 session_id,
                 authorization_context=authorization_context,
+                bot_conversation=True,
             )
             return jsonify(
                 {
@@ -14223,7 +14228,7 @@ def _session_runtime_projection(
     return projection
 
 
-def _active_unmaterialized_input(conn, session_id: str) -> dict[str, Any] | None:
+def _active_unmaterialized_input(conn, session_id: str, authorization_context=None) -> dict[str, Any] | None:
     """Project the active claimed Delivery as a temporary transcript row."""
 
     from storage import message_deliveries
@@ -14236,7 +14241,7 @@ def _active_unmaterialized_input(conn, session_id: str) -> dict[str, Any] | None
         conn,
         str(turn["id"]),
     )
-    if payload is None:
+    if not _queue_item_for_context(conn, session_id, payload, authorization_context):
         return None
     payload = message_deliveries.public_delivery_payload(payload)
     payload.update(
@@ -14318,6 +14323,7 @@ def _read_session_bootstrap(session_id, authorization_context):
                 conn,
                 session_id,
                 authorization_context=authorization_context,
+                bot_conversation=True,
             )
         except LookupError as err:
             return jsonify({"error": str(err)}), 404
@@ -14333,15 +14339,12 @@ def _read_session_bootstrap(session_id, authorization_context):
         )
         messages_result = _append_active_input(
             messages_result,
-            _active_unmaterialized_input(conn, session_id),
+            _active_unmaterialized_input(conn, session_id, authorization_context),
         )
         from storage import message_deliveries
 
         queued = (
-            [
-                message_deliveries.public_delivery_payload(item)
-                for item in message_deliveries.list_queued(conn, session_id, include_steering=True)
-            ]
+            _web_conversation_queue(conn, session_id, authorization_context)
             if can_chat
             else []
         )
@@ -15126,6 +15129,7 @@ def sessions_messages_list(session_id: str):
                 conn,
                 session_id,
                 authorization_context=authorization_context,
+                bot_conversation=True,
             )
         except LookupError as err:
             return jsonify({"error": str(err)}), 404
@@ -15154,7 +15158,7 @@ def sessions_messages_list(session_id: str):
         ):
             result = _append_active_input(
                 result,
-                _active_unmaterialized_input(conn, session_id),
+                _active_unmaterialized_input(conn, session_id, authorization_context),
             )
     return jsonify(result)
 
@@ -15182,6 +15186,7 @@ def sessions_messages_find(session_id: str):
                 conn,
                 session_id,
                 authorization_context=authorization_context,
+                bot_conversation=True,
             )
         except LookupError as err:
             return jsonify({"error": str(err)}), 404
@@ -15227,6 +15232,7 @@ def sessions_activity(session_id: str):
                 conn,
                 session_id,
                 authorization_context=authorization_context,
+                bot_conversation=True,
             )
         except LookupError as err:
             return jsonify({"error": str(err)}), 404
@@ -15875,7 +15881,9 @@ def _request_can_read_media_row(conn, token: str, row: dict[str, Any]) -> bool:
         return any(
             (privileged and not is_bot_session(conn, session_id))
             or project_access_service.role_allows(
-                project_access_service.get_effective_session_role(conn, context or instance_owner_context(), session_id),
+                project_access_service.get_effective_session_role(
+                    conn, context or instance_owner_context(), session_id, bot_conversation=True,
+                ),
                 "viewer",
             )
             for session_id in session_ids
@@ -16063,7 +16071,7 @@ async def sessions_attachments_create(session_id: str, starlette_request: FastAP
             engine = _projects_engine()
             with engine.connect() as conn:
                 session = workbench_sessions_service.get_session(
-                    conn, session_id, authorization_context=getattr(g, "authorization_context", None),
+                    conn, session_id, authorization_context=getattr(g, "authorization_context", None), bot_conversation=True,
                 )
             return engine, session
 
@@ -16867,7 +16875,7 @@ def _require_workbench_send_target(conn, session, user_context):
                 raise refusal
 
     try:
-        selected = ensure_session_agent_access(conn, session, user_context=user_context)
+        selected = ensure_session_agent_access(conn, session, user_context=user_context, bot_conversation=True)
     except AgentUnavailableError as exc:
         # The strict default resolver can refuse before checking the Agent ACL.
         if not configured_id(exc.agent_name):
@@ -16930,7 +16938,9 @@ def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = F
 
     with engine.connect() as conn:
         authorization = getattr(g, "authorization_context", None)
-        session = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
+        session = workbench_sessions_service.get_session(
+            conn, session_id, authorization_context=authorization, bot_conversation=True,
+        )
         if authorization is not None and not _session_can_chat(conn, authorization, session_id):
             raise PermissionError("session chat access denied")
         _, _, user_context = _remote_resource_access_context()
@@ -17141,7 +17151,7 @@ async def sessions_messages_create(session_id: str):
 
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries
-        from storage.agent_session_rows import is_bot_session, reserve_write_lock
+        from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
 
         with engine.begin() as conn:
             reserve_write_lock(conn)
@@ -17150,7 +17160,7 @@ async def sessions_messages_create(session_id: str):
             if continue_agent is None:
                 authorization = getattr(g, "authorization_context", None)
                 current_session = workbench_sessions_service.get_session(
-                    conn, session_id, authorization_context=authorization,
+                    conn, session_id, authorization_context=authorization, bot_conversation=True,
                 )
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
@@ -17193,6 +17203,14 @@ async def sessions_messages_create(session_id: str):
                 },
                 getattr(g, "authorization_context", None),
             )
+            remote_authority = message_metadata.get(resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY)
+            if isinstance(remote_authority, dict) and visible_bot_session_agent_id(conn, session_id) is not None:
+                identity = getattr(g, "remote_session_identity", None) or {}
+                remote_authority[message_deliveries.WEB_BOT_CONVERSATION] = {
+                    key: identity[key]
+                    for key in ("sub", "browser_session_id", "_device_binding", "auth_time", "claims_issued_at", "iat")
+                    if key in identity
+                }
             from vibe.input_source import resolve_source
 
             # Overwrite caller-supplied resolved facts, including retries from old clients.
@@ -17591,6 +17609,7 @@ def sessions_mark_read(session_id: str):
                 conn,
                 session_id,
                 authorization_context=authorization_context,
+                bot_conversation=True,
             )
             accessible_scope_ids = _request_accessible_project_scope_ids(conn)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
@@ -17695,10 +17714,16 @@ async def sessions_turn_state(session_id: str):
         )
     body = result.get("body") or {}
     authority = getattr(g, "authorization_context", None)
+    shared_bot = bool(authority and not authority.is_instance_owner and _is_bot_session(session_id))
+    own_pending = None
+    if shared_bot:
+        with _projects_engine().connect() as conn:
+            own_pending = len(_web_conversation_queue(conn, session_id, authority)) if authority.can_chat else 0
     projection = _session_runtime_projection(
         body,
         authorization_context=authority,
-        shared_bot=bool(authority and not authority.is_instance_owner and _is_bot_session(session_id)),
+        shared_bot=shared_bot,
+        pending_input_count=own_pending,
     )
     projection["recovered_agent_status"] = bool(
         body.get("recovered_agent_status", False)
@@ -17706,17 +17731,34 @@ async def sessions_turn_state(session_id: str):
     return jsonify(projection)
 
 
+def _queue_item_for_context(conn, session_id, row, context) -> bool:
+    from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
+    from storage import message_deliveries
+
+    if not row or row.get("session_id") != session_id:
+        return False
+    if context is None or context.is_instance_owner or not is_bot_session(conn, session_id):
+        return True
+    identity = message_deliveries.web_bot_conversation_identity(row)
+    return bool(context.can_chat and context.subject and identity and identity.get("sub") == context.subject
+                and visible_bot_session_agent_id(conn, session_id) is not None)
+
+
+def _web_conversation_queue(conn, session_id, context) -> list[dict]:
+    from storage import message_deliveries
+
+    return [
+        message_deliveries.public_delivery_payload(row)
+        for row in message_deliveries.list_queued(conn, session_id, include_steering=True)
+        if _queue_item_for_context(conn, session_id, row, context)
+    ]
+
+
 @app.route("/api/sessions/<session_id>/queue", methods=["GET"])
 def sessions_queue_list(session_id: str):
     """Pending send-while-busy messages for a session (shown above the composer)."""
-    from storage import message_deliveries
-
-    engine = _projects_engine()
-    with engine.connect() as conn:
-        queued = [
-            message_deliveries.public_delivery_payload(item)
-            for item in message_deliveries.list_queued(conn, session_id, include_steering=True)
-        ]
+    with _projects_engine().connect() as conn:
+        queued = _web_conversation_queue(conn, session_id, getattr(g, "authorization_context", None))
     return jsonify({"queued": queued})
 
 
@@ -17731,6 +17773,10 @@ def sessions_queue_remove(session_id: str, message_id: str):
     engine = _projects_engine()
     with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
+        context = getattr(g, "authorization_context", None)
+        row = message_deliveries.get_delivery(conn, message_id)
+        if row is not None and not _queue_item_for_context(conn, session_id, row, context):
+            return jsonify({"removed": False})
         removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
     if removed:
         broker.publish("queue.updated", {"session_id": session_id})
@@ -17740,8 +17786,17 @@ def sessions_queue_remove(session_id: str, message_id: str):
 @app.route("/api/sessions/<session_id>/queue/<message_id>/send-now", methods=["POST"])
 async def sessions_queue_send_now(session_id: str, message_id: str):
     """Promote the exact queue head represented by the clicked row."""
+    from storage import message_deliveries
+    from storage.agent_session_rows import is_bot_session
     from vibe import internal_client
 
+    context = getattr(g, "authorization_context", None)
+    if context is not None and not context.is_instance_owner:
+        with _projects_engine().connect() as conn:
+            if is_bot_session(conn, session_id):
+                row = message_deliveries.get_delivery(conn, message_id)
+                if not _queue_item_for_context(conn, session_id, row, context):
+                    return jsonify({"ok": False, "code": "not_found"}), 404
     try:
         result = await internal_client.send_now(
             session_id,
@@ -17793,9 +17848,14 @@ def sessions_draft_set(session_id: str):
             # SQLite's writer slot before either read prevents a concurrent
             # commit from turning this transaction's snapshot into BUSY_SNAPSHOT.
             reserve_write_lock(conn)
-            session = workbench_sessions_service.get_session(
-                conn, session_id, authorization_context=getattr(g, "authorization_context", None),
-            )
+            from storage.agent_session_rows import is_bot_session
+
+            if is_bot_session(conn, session_id):
+                session = workbench_sessions_service.get_session(
+                    conn, session_id, authorization_context=getattr(g, "authorization_context", None), bot_conversation=True,
+                )
+            else:
+                session = workbench_sessions_service.get_session(conn, session_id)
             # Archive is terminal: drop a late/debounced draft save (e.g. the
             # composer flushing as it unmounts right after archive) so it can't
             # recreate a draft on a session whose drafts were just reclaimed.
@@ -17906,8 +17966,9 @@ def _workbench_event_heartbeat_frame() -> str:
     return f'event: heartbeat\ndata: {{"interval_ms":{interval_ms}}}\n\n'
 
 
-_BOT_CHAT_EVENTS = frozenset({
-    "inbox.session.updated", "inbox.unread.changed", "message.new", "message.updated",
+_BOT_MESSAGE_EVENTS = frozenset({"message.new", "message.updated"})
+_BOT_CHAT_EVENTS = _BOT_MESSAGE_EVENTS | frozenset({
+    "inbox.session.updated", "inbox.unread.changed",
     "queue.updated", "session.activity", "session.status", "turn.start", "turn.end",
 })
 
@@ -17932,6 +17993,13 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
                     if visible_bot_session_agent_id(conn, session_id) is None:
                         return False
                     if context is not None and not context.is_instance_owner:
+                        if event_type in _BOT_MESSAGE_EVENTS:
+                            from storage.messages_service import TRANSCRIPT_TYPES
+
+                            # The bus also publishes private assistant/tool activity
+                            # as message.new. Match the HTTP transcript, not the topic.
+                            if data.get("type") not in TRANSCRIPT_TYPES:
+                                return False
                         return (
                             event_type in _BOT_CHAT_EVENTS and context.can_read_instance
                             and (event_type != "queue.updated" or context.can_chat)

@@ -699,14 +699,16 @@ def ensure_session_agent_access(
     session: dict[str, Any],
     *,
     user_context: Any = None,
+    bot_conversation: bool = False,
 ) -> VibeAgent | None:
     """Revalidate the Agent selected by a persisted session before dispatch."""
 
     context = resolve_resource_access_context(user_context)
-    if session.get("agent_id") and visible_bot_session_agent_id(connection, session.get("id")) == session["agent_id"]:
+    if (bot_conversation and session.get("agent_id")
+            and visible_bot_session_agent_id(connection, session.get("id")) == session["agent_id"]):
         from storage import project_access_service
 
-        if not project_access_service.can_chat_session(connection, context, session["id"]):
+        if not project_access_service.can_chat_session(connection, context, session["id"], bot_conversation=True):
             raise VibeAgentAccessError("Bot conversation access is not permitted.")
         # Only this validated permanent Session may use its fixed Agent under
         # chat authority. Agent selection and catalogue ACLs are unchanged.

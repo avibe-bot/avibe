@@ -625,7 +625,8 @@ def test_bot_sessions_are_reserved_but_members_can_chat(service):
         assert bot.session_id not in listed | searched
         from storage import project_access_service
 
-        assert project_access_service.can_chat_session(conn, member, bot.session_id)
+        assert project_access_service.can_chat_session(conn, member, bot.session_id, bot_conversation=True)
+        assert not project_access_service.can_chat_session(conn, member, bot.session_id)
 
 
 def test_the_inbox_includes_visible_bot_sessions_for_readers(service):
