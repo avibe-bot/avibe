@@ -11,7 +11,7 @@ from fastapi import Request
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, Response
 
-from core.mobile_health_contract import MobileError, object_fields
+from core.mobile_health_contract import HeldPollStillLocked, MobileError, object_fields
 from vibe.health_refusal_log import log_refusal
 from storage import device_channel_registry as registry
 from storage.compatibility import CompatibilityEpochError
@@ -234,7 +234,8 @@ def register_device_channel_routes(app):
                     if hint := await asyncio.to_thread(restart_hint):
                         answer['hint'] = hint  # Additive: a client that ignores it behaves as before.
                     return JSONResponse(answer, status_code=503, headers={**NO_STORE, 'Retry-After': '2'})
-                return reply({'ok': False, 'code': err.code}, err.status)
+                headers = {**NO_STORE, 'Retry-After': '1'} if isinstance(err, HeldPollStillLocked) else NO_STORE
+                return reply({'ok': False, 'code': err.code}, err.status, headers)
             except (
                 SQLAlchemyError,
                 SQLiteError,
