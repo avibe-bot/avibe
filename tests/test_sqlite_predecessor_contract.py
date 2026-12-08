@@ -226,7 +226,8 @@ def test_interrupted_observation_is_not_no_copy(trace):
 
 
 @pytest.mark.parametrize('failure', [None, 'overwrite-main', 'overwrite-private', 'replace-main', 'replace-private',
-                                    'unexplained-file', 'missing-journal-delete'])
+                                    'unexplained-file', 'missing-journal-delete', 'extra-private', 'missing-private',
+                                    'mkdir-wrong-pid', 'mkdir-wrong-error', 'mkdir-after-publication'])
 def test_only_closed_projection_lifecycles_are_admitted(tmp_path, failure):
     stage = tmp_path / 'state/mobile/.pair-test'
     final = stage.with_name('baseline-test')
@@ -236,7 +237,17 @@ def test_only_closed_projection_lifecycles_are_admitted(tmp_path, failure):
     def create(path, size=16):
         return f'123 openat(AT_FDCWD, "{path}", O_RDWR|O_CREAT|O_EXCL, 0600) = 3\n' + pwrite(path, size)
     trace = f'123 mkdir("{stage}", 0700) = 0\n'
-    trace += create(stage / 'main.sqlite3') + create(stage / 'private.sqlite3')
+    existing = f'123 mkdir("{stage}", 0700) = -1 EEXIST (File exists)\n'
+    if failure == 'mkdir-wrong-pid':
+        trace = '123 clone(child_stack=NULL, flags=SIGCHLD) = 124\n' + trace
+        trace += existing.replace('123 ', '124 ') + '124 +++ exited with 0 +++\n'
+    elif failure == 'mkdir-wrong-error':
+        trace += existing.replace('EEXIST (File exists)', 'EACCES (Permission denied)')
+    elif failure != 'mkdir-after-publication':
+        trace += existing
+    trace += create(stage / 'main.sqlite3')
+    if failure != 'missing-private':
+        trace += create(stage / 'private.sqlite3')
     journal = stage / 'main.sqlite3-journal'
     trace += create(journal)
     if failure != 'missing-journal-delete':
@@ -250,9 +261,12 @@ def test_only_closed_projection_lifecycles_are_admitted(tmp_path, failure):
         trace += create(stage / 'other')
     trace += create(stage / 'manifest', 8)
     trace += f'123 renameat2(AT_FDCWD, "{stage}", AT_FDCWD, "{final}", RENAME_NOREPLACE) = 0\n'
+    if failure == 'mkdir-after-publication':
+        trace += existing
     trace += '123 +++ exited with 0 +++\n'
+    roles = ('main',) if failure == 'extra-private' else ('main', 'private')
     projection = {'stage': str(stage), 'published': str(final), 'manifest_bytes': 8,
-                  'images': {r: {'bytes': 16} for r in ('main', 'private')}}
+                  'images': {r: {'bytes': 16} for r in roles}}
     if failure:
         with pytest.raises(contract.DatabaseCopyObserved):
             contract._require_copy_free_trace(trace, owner=123, home=tmp_path, projection=projection)
@@ -261,19 +275,45 @@ def test_only_closed_projection_lifecycles_are_admitted(tmp_path, failure):
 
 
 @pytest.mark.parametrize('role,table', [('main', 'messages'), ('private', 'health_days')])
-def test_planted_full_store_table_is_not_a_projection(tmp_path, role, table):
+@pytest.mark.parametrize('also_has_projection', [False, True])
+def test_planted_full_store_table_is_not_a_projection(tmp_path, role, table, also_has_projection):
     from scripts.sqlite_cut_release_probe import verify_projection_image
     from storage import device_evidence_slice as fmt
 
     directory = tmp_path / '.pair-test'
     directory.mkdir()
     image = directory / (role + '.sqlite3')
+    sections = {section.name: fmt.Stream().receipt() for section in fmt.SCHEMAS[role]}
+    if also_has_projection:
+        with sqlite3.connect(image) as db:
+            for spec in fmt.SCHEMAS[role]:
+                for ddl in fmt._ddl(spec):
+                    db.execute(ddl)
+        verify_projection_image(image, role, sections)
     with sqlite3.connect(image) as db:
         db.execute(f'CREATE TABLE {table}(id INTEGER PRIMARY KEY, body TEXT)')
         db.execute(f'INSERT INTO {table}(body) VALUES (?)', ('unrelated full store contents',))
-    sections = {section.name: fmt.Stream().receipt() for section in fmt.SCHEMAS[role]}
     with pytest.raises(ValueError, match='invalid device evidence'):
         verify_projection_image(image, role, sections)
+
+
+def test_observer_argv_does_not_qualify_as_a_service(tmp_path, monkeypatch):
+    from vibe.device_cutover_processes import _tokens
+
+    trace = tmp_path / 'trace'
+    pid_path = tmp_path / 'service.pid'
+    python = tmp_path / 'candidate/bin/python'
+    python.parent.mkdir(parents=True)
+    # Exercise only the test launcher, not the live Mac service.
+    python.write_text('#!/bin/sh\n[ "$(cat \"$PROOF_PID\")" = "$$" ] || exit 1\nprintf "%s\\n" "$@"\n')
+    python.chmod(0o700)
+    monkeypatch.setattr(contract, '_trace_command', lambda path: ['strace', '-o', str(path)])
+    command = contract._candidate_service_command(python, tmp_path, trace, pid_path)
+    assert not list(_tokens(command))
+    result = contract.subprocess.run(command[3:], capture_output=True, text=True, check=True,
+                                     env={'PROOF_PID': str(pid_path)}, timeout=5)
+    assert result.stdout.splitlines() == ['-IB', '-m', 'vibe.service_main']
+    assert list(_tokens([str(python), *result.stdout.splitlines()]))
 
 
 def test_absent_or_denied_trace_cannot_qualify(tmp_path, monkeypatch):
@@ -382,6 +422,28 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
         assert contract.verify_predecessor(predecessor, tmp_path, **args) == (4, None, None)
         assert used.index((writer, 'epoch3-seed')) < used.index((candidate, 'prepare-head')) < used.index((candidate, 'write-head'))
         assert used.index((candidate, 'write-head')) < used.index((predecessor, 'exercise')) < used.index((candidate, 'verify'))
+
+
+@pytest.mark.parametrize('strict,missing,expected', [(False, [], False), (False, ['messages'], True), (True, [], True)])
+def test_tagged_release_requires_refusal_only_for_exact_promise_or_missing_schema(tmp_path, monkeypatch,
+                                                                               strict, missing, expected):
+    predecessor, writer, candidate, _ = _source_control(monkeypatch, tmp_path, None)
+    source_probe = contract.run_probe
+
+    def probe(python, action, home):
+        result = source_probe(python, action, home)
+        return {**result, 'missing': missing} if action == 'held-schema' else result
+
+    def ordinary(python, home, *, required):
+        assert python == candidate and home == tmp_path
+        assert required is expected
+        raise RuntimeError('ordinary requirement observed')
+
+    monkeypatch.setattr(contract, 'run_probe', probe)
+    monkeypatch.setattr(contract, '_ordinary_command', ordinary)
+    with pytest.raises(RuntimeError, match='ordinary requirement observed'):
+        contract.verify_predecessor(predecessor, tmp_path, expected_version='source-control',
+                                    candidate=candidate, history_python=writer, strict=strict, release_mode=True)
 
 
 @pytest.mark.parametrize('strict', [False, True])

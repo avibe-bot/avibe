@@ -774,6 +774,10 @@ def _projection_lifecycle(events: list, projection: dict) -> set[int]:
         if call in ('mkdir', 'mkdirat') and scoped == {stage} and stage_pid is None and success_zero:
             stage_pid = pid
             continue
+        if (call in ('mkdir', 'mkdirat') and paths == {stage} and pid == stage_pid and not moved
+                and not created and result.startswith('-1 EEXIST (')):
+            # The publisher tightens permissions on the directory it just made.
+            continue
         if call in ('rename', 'renameat', 'renameat2') and stage != published and scoped == {stage, published}:
             # The source and destination must be exactly these two paths in
             # that order, not a rename in the reverse direction or a replace.
@@ -909,6 +913,16 @@ def _verify_trace_observer(home: Path) -> None:
         trace.unlink(missing_ok=True)
 
 
+def _candidate_service_command(python: Path, home: Path, trace: Path, pid_path: Path) -> list[str]:
+    launcher = home / 'start-proof-service.sh'
+    # The live census examines every argv, including strace's. Keep the
+    # recognized service entry out of the observer's args, not out of the
+    # actual service's args. The exec keeps the recorded PID.
+    with launcher.open('x') as script:
+        script.write('#!/bin/sh\nset -eu\nprintf "%s\\n" "$$" > "$1"\nexec "$2" -IB -m vibe.service_main\n')
+    return _trace_command(trace) + ['sh', str(launcher), str(pid_path), str(python)]
+
+
 def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict,
                            source: dict | None = None) -> dict | None:
     env = _probe_env(home)
@@ -916,8 +930,7 @@ def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple
     pid_path = home / 'candidate-service.pid'
     with (home / 'service.out').open('w+') as log:
         process = subprocess.Popen(
-            _trace_command(trace) + ['sh', '-c', 'echo "$$" > "$1"; shift; exec "$@"', 'start', str(pid_path),
-                                     str(python), '-IB', '-m', 'vibe.service_main'],
+            _candidate_service_command(python, home, trace, pid_path),
             cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT,
         )
         try:
@@ -979,7 +992,7 @@ def _build_candidate(work: Path) -> Path:
 
 
 def _verify_cut_release(python: Path, candidate: Path, history_python: Path, home: Path,
-                        reader: dict, *, strict: bool, release_mode: bool) -> int | None:
+                        reader: dict, *, strict: bool) -> int | None:
     profile = run_probe(candidate, 'contract-profile', home)
     if not Path(profile['storage']).is_relative_to(candidate.parent.parent) or not profile['cut']:
         raise RuntimeError(f'Candidate proof did not import the installed cut-bearing wheel: {profile}')
@@ -1014,7 +1027,10 @@ def _verify_cut_release(python: Path, candidate: Path, history_python: Path, hom
         probe(action, 'history')
     _require_position(db, profile['parent'], 3)
     missing = probe('held-schema', 'candidate')['missing']
-    refused = _ordinary_command(candidate, home, required=release_mode or strict or bool(missing))
+    # A schema-complete older target legitimately admits local commands. Only
+    # the exact 3.2.13 contract requires refusal even if the schema check says
+    # otherwise. Admission is never logged or counted as refusal evidence.
+    refused = _ordinary_command(candidate, home, required=strict or bool(missing))
     _require_position(db, profile['parent'], 3)
     head = profile['revision'], profile['epoch']
     if head[0] == profile['parent'] or head[1] < 4:
@@ -1091,8 +1107,7 @@ def verify_predecessor(python: Path, home: Path, *, expected_version: str, requi
     if not require_refusal and (release_mode or strict or candidate is not None or history_python is not None):
         if candidate is None or history_python is None:
             raise RuntimeError('The cut proof needs both an installed candidate and a released compact-history writer')
-        epoch = _verify_cut_release(python, candidate, history_python, home, identity,
-                                    strict=strict, release_mode=release_mode)
+        epoch = _verify_cut_release(python, candidate, history_python, home, identity, strict=strict)
         return BuildCapabilities(epoch, None)
     predecessor_epoch = _verify_migration(python, home, identity["supported_epochs"])
     if require_refusal and predecessor_epoch is not None:
