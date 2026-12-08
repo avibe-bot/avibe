@@ -220,34 +220,39 @@ def output_scan(candidate: bytes, password: str) -> str:
 
 
 def preflight(directory: Path, marker: str, status: str, expected: str, candidate: bytes) -> str:
-    """Check the private input receipt and only scan the bytes intended for publication."""
+    """Return a closed verdict or reason; never return a private record or exception."""
     if not re.fullmatch(r"[!-~]{32,96}", marker) or expected not in {"passed", "failed"}:
-        return "incomplete"
+        return "input"
+    if status != expected:
+        return "status"
     try:
         with (directory / "preflight.log").open("rb") as stream:
             receipts = [RECEIPT, EXPECTED_FAILURE] if expected == "failed" else [RECEIPT]
-            if status != expected or list(private_lines(stream)) != receipts:
-                return "incomplete"
-        public = candidate + b"".join((
-            b"[rehearsal] password_preflight=incomplete\n",
-            b"[rehearsal] password_preflight=marker_found\n",
-        ))
+            if list(private_lines(stream)) != receipts:
+                return "receipt"
+        # Include every fixed preflight failure line the shell can publish. The
+        # synthetic marker cannot affect which public text the shell formats.
+        public = candidate + PREFIX + b"password_preflight=marker_found\n" + b"".join(
+            PREFIX + f"password_preflight=incomplete case={case} reason={reason}\n".encode("ascii")
+            for case in ("passed", "failed")
+            for reason in ("status", "receipt", "input", "scan", "control", "io")
+        )
         scan = output_scan(public, marker) if candidate else "unknown"
         if scan == "true":
             return "marker_found"
-        if scan == "false":
-            if expected == "failed":
-                # Distinct positive controls use the same scanner, never its output sink.
-                checks = (marker.encode(), quote(marker, safe="").encode(),
-                          base64.b64encode(marker.encode()), json.dumps(marker)[1:-1].encode())
-                if len(set(checks)) != len(checks) or any(
-                    output_scan(b"control=" + value + b"\n", marker) != "true" for value in checks
-                ):
-                    return "incomplete"
-            return "clean"
+        if scan != "false":
+            return "scan"
+        if expected == "failed":
+            # Distinct positive controls use the same scanner, never its output sink.
+            checks = (marker.encode(), quote(marker, safe="").encode(),
+                      base64.b64encode(marker.encode()), json.dumps(marker)[1:-1].encode())
+            if len(set(checks)) != len(checks) or any(
+                output_scan(b"control=" + value + b"\n", marker) != "true" for value in checks
+            ):
+                return "control"
+        return "clean"
     except (OSError, ValueError):
-        pass
-    return "incomplete"
+        return "io"
 
 
 def configure_test_run(products: Path) -> None:
@@ -291,7 +296,12 @@ def main(args: list[str]) -> int:
         return 0
     if len(args) == 4 and args[0] == "preflight":
         marker = os.environ.pop("REHEARSAL_SYNTHETIC_PASSWORD", "")
-        result = preflight(Path(args[1]), marker, args[2], args[3], sys.stdin.buffer.read(MAX_LOG + 1))
+        try:
+            candidate = sys.stdin.buffer.read(MAX_LOG + 1)
+        except OSError:
+            result = "io"
+        else:
+            result = preflight(Path(args[1]), marker, args[2], args[3], candidate)
         print(result, flush=True)
         return int(result != "clean")
     if len(args) == 3 and args[0] == "scan-password":
