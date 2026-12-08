@@ -233,7 +233,7 @@ def test_resolve_mentions_uses_live_titles_enforces_access_and_uses_pk_index(tmp
             .where(agent_sessions.c.id == "sesalpha1234")
             .values(title="Renamed Live Title")
         )
-    # Create a Bot so @<bot:product> and its Bot session resolve for Owner only.
+    # Create a Bot so @<bot:product> follows the shared roster; # keeps its current boundary.
     BotService(VibeAgentStore(db_path)).create_bot(
         display_name="产品伙伴",
         handle="product",
@@ -304,7 +304,7 @@ def test_resolve_mentions_uses_live_titles_enforces_access_and_uses_pk_index(tmp
             language="en",
         )
         assert set(viewer_resolved.sessions) == {"sesalpha1234", "sesuntitled1"}
-        assert viewer_resolved.bots == {}
+        assert set(viewer_resolved.bots) == {"product"}
 
 
 def test_transcript_and_inbox_previews_enrich_mentions_per_reader(tmp_path, monkeypatch):
@@ -380,14 +380,14 @@ def test_transcript_and_inbox_previews_enrich_mentions_per_reader(tmp_path, monk
         assert msg["content"]["references"] == expected_refs
         assert harness_msg["content"]["references"] == expected_refs
 
-        # Restricted viewer gets only openable Session refs; Bot refs and unshared Agent refs are omitted.
+        # Restricted viewer still gets no unshared Agent references, but may resolve the visible Bot.
         viewer_transcript = messages_service.list_session_messages(
             conn,
             session_id="sesmain00001",
             authorization_context=_viewer_context("viewer-1"),
         )
         assert viewer_transcript["messages"][1]["content"]["references"] == [
-            expected_refs[0],
+            ref for ref in expected_refs if ref == expected_refs[0] or ref["kind"] == "bot"
         ]
 
         inbox = messages_service.list_inbox_sessions(
@@ -676,7 +676,7 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
         )
         assert projected_inbox["data"]["preview_text"] == "Started 登录跳转修复."
 
-        # Non-owner viewer on SSE receives neither restricted-Project nor Bot mentions.
+        # Non-owner viewer on SSE is allowed Bot mentions, not restricted-Project mentions.
         with engine.begin() as conn:
             proj_secret, _ = _seed_project_session(
                 conn,
@@ -729,7 +729,8 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
                 "session_id": "sesw34zgzgcvp",
                 "title": "登录跳转修复",
                 "openable": True,
-            }
+            },
+            {"kind": "bot", "handle": "product", "display_name": "产品伙伴"},
         ]
 
         secret_inbox = json.dumps(
@@ -747,10 +748,9 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
             )
             or "{}"
         )
-        assert viewer_inbox["data"]["preview_text"] == "See #sessecret001 and @<bot:product>."
+        assert viewer_inbox["data"]["preview_text"] == "See #sessecret001 and @产品伙伴."
 
-        # Live Harness message.new rows are enriched per reader too (owner sees openable
-        # Session + Bot refs; restricted viewer sees only openable Session refs).
+        # Live Harness message.new rows obey the same Project and Bot boundaries.
         harness_sse = json.dumps(
             {
                 "type": "message.new",
@@ -801,7 +801,8 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
                 "session_id": "sesw34zgzgcvp",
                 "title": "登录跳转修复",
                 "openable": True,
-            }
+            },
+            {"kind": "bot", "handle": "product", "display_name": "产品伙伴"},
         ]
 
 

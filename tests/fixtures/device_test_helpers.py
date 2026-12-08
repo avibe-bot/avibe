@@ -812,6 +812,17 @@ def start_until_ready(
             if private_path is not None
             else f"boundary={timing!r}"
         )
+        if timing.state_name == 'unusable':
+            # The worker persists a boolean marker, not the StoredDeviceDefect text.
+            marker = 'not inspected'
+            if registry is not None:
+                try:
+                    with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+                        row = db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone()
+                    marker = 'present' if row else 'absent'
+                except (sqlite3.Error, ValueError) as exc:
+                    marker = f'unreadable ({type(exc).__name__})'
+            diag = f'{UNUSABLE_KEY}: {marker}; worker exposes no defect code or message\n{diag}'
         if timing.start_log is not None:
             diag = f"{timing.start_log}\n{diag}"
         raise AssertionError(

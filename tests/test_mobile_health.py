@@ -266,10 +266,10 @@ def channel_owner(prepare_moved_device, monkeypatch):
 
         def configure():
             config.save()
-            assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=kind)["ready"]
             return config
 
         source = prepare_moved_device("empty-file", configure=configure)
+        assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=kind)["ready"]
         env = signed_phones(config)
         phone, _ = env.add("health-owner-phone")
         phone.ctx = replace(phone.ctx, instance_kind=kind)

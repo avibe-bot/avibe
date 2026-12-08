@@ -16,6 +16,7 @@ import {
   type VaultPendingRequestsSurface,
 } from '@/lib/vaultPendingRequests';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
+import { isTemporaryVaultRequest, temporaryVaultRequestMinutes } from '@/lib/vaultTemporary';
 
 import { Badge } from './badge';
 import { Button } from './button';
@@ -34,8 +35,10 @@ const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultReq
   const isSign = type === 'sign';
   const isProvision = type === 'provision';
   const isDelete = type === 'delete';
+  const isTemporary = isProvision && isTemporaryVaultRequest(r);
+  const temporaryMinutes = isTemporary ? temporaryVaultRequestMinutes(r) : null;
   // A summary row has no card; it names the tier itself.
-  const isProtected = card.protection === 'protected' || r.protection === 'protected';
+  const isProtected = !isTemporary && (card.protection === 'protected' || r.protection === 'protected');
   const Icon = isDelete ? Trash2 : isSign || card.kind === 'keypair' ? Wallet : KeyRound;
   const session = vaultRequestSessionDisplay(r);
   const handoff = useVaultPasskeyHandoff();
@@ -52,6 +55,9 @@ const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultReq
             <Badge variant="info">
               {isProvision ? t('vaults.requests.provision') : isSign ? t('vaults.requests.sign') : isDelete ? t('vaults.requests.delete') : t('vaults.requests.access')}
             </Badge>
+            {isTemporary && temporaryMinutes != null ? (
+              <Badge variant="success">{t('vaults.requests.tempDuration', { minutes: temporaryMinutes })}</Badge>
+            ) : null}
             {isProtected ? <Badge variant="warning">{t('vaults.protected')}</Badge> : null}
           </div>
           <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
@@ -296,7 +302,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
     if (vaultRequestReviewType(request) === 'provision') {
       LazyVaultSecretDialog.reset();
       setProvisioning(request);
-      setProvisionStartsProtected(startProtected);
+      setProvisionStartsProtected(isTemporaryVaultRequest(request) ? false : startProtected);
     } else {
       LazyVaultApprovalDialog.reset();
       setReviewing(request);

@@ -785,8 +785,9 @@ os._exit(73)
     record = json.loads(backups._lifecycle_path(db).read_text(encoding='utf-8'))
     copy = db.parent / 'backups' / record['backup_name']
     assert record['phase'] == 'migrated' and 'ready_at' not in record
+    from tests.fixtures.registry_positions import installed_head
     with sqlite3.connect(db) as conn:
-        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
     runtime.acquire_service_instance_lock()
     try:
         service.prepare_sqlite_state(SimpleNamespace(platform='avibe'))
@@ -837,6 +838,7 @@ def test_direct_start_does_not_recover_expiry_authority_after_proof_loss(tmp_pat
         runtime.release_service_instance_lock()
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_busy_readiness_retries_on_maintenance_without_renewing_clock(monkeypatch, tmp_path):
     from config import paths
     from core.controller import Controller
@@ -890,6 +892,7 @@ def test_busy_readiness_retries_on_maintenance_without_renewing_clock(monkeypatc
     assert not worker.is_alive()
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_service_cannot_adopt_another_process_validation(monkeypatch, tmp_path):
     from config import paths
     from storage.importer import reset_ensured_sqlite_state
@@ -914,6 +917,7 @@ def test_service_cannot_adopt_another_process_validation(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("phase", ["migrated", "validating", "validated"])
 @pytest.mark.parametrize("receipt", ["manifest", "sidecar"])
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_optional_receipt_failure_retains_backup_without_failing_startup(monkeypatch, tmp_path, phase, receipt):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -971,6 +975,7 @@ def test_initial_fence_failure_aborts_before_sql_changes(monkeypatch, tmp_path):
         assert backups._stamped_revisions(connection) == ("20260627_0025",)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_relocated_backup_directory_keeps_upgrades_working_without_age_expiry(tmp_path):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -991,6 +996,7 @@ def test_relocated_backup_directory_keeps_upgrades_working_without_age_expiry(tm
         assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_import_failure_keeps_migrated_backup_unconfirmed(monkeypatch, tmp_path):
     from storage import importer
 

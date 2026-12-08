@@ -165,13 +165,14 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
                   *, use_private: bool = True) -> tuple[bytes, int]:
     # If sign-in never ran, no credential-aware step scanned the report. Do not
     # publish even a well-formed voice line from that path: use fixed rows instead.
-    inspect_private = use_private and preflight == "success" and voice_status == "success" and password_scan == "false"
+    inspect_private = use_private and voice_status == "success" and password_scan == "false"
     if inspect_private:
         voice, http, chars, words, ms, detail = read_voice(directory / "voice.log")
     else:
-        voice, http, chars, words, ms, detail = ("failed", 0, 0, "false", 0,
-                                               "missing_evidence" if preflight == "success" else "preflight_blocked")
-    rows = [f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
+        voice, http, chars, words, ms, detail = ("failed", 0, 0, "false", 0, "missing_evidence")
+    preflight_result = "clean" if preflight == "success" else "not_clean"
+    rows = [f"[rehearsal] password_preflight_result={preflight_result}\n",
+            f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
     records = []
     diagnostic = "missing_evidence"
@@ -186,7 +187,7 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
             if len(records) == len(STEPS) and all(record[0] != "failed" for record in records):
                 records.pop()  # A runner failure after the last line must not yield a green run.
     ui_failure = "none"
-    ui_blocked = preflight != "success" or voice_status != "success"
+    ui_blocked = voice_status != "success"
     if password_scan != "false" and not ui_blocked:
         diagnostic = "password_scan_blocked"
     for index, step in enumerate(STEPS):
@@ -206,6 +207,8 @@ def render_report(directory: Path, preflight: str, voice_status: str, status: st
             observation += f" account_signed_in={account}"
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
     failed_step = VOICE_STEP if voice == "failed" else ui_failure
+    if failed_step == "none" and preflight != "success":
+        failed_step = "preflight_not_clean"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
     return "".join(rows).encode("ascii"), int(failed_step != "none")
@@ -242,34 +245,63 @@ def output_scan(candidate: bytes, password: str) -> str:
 
 
 def preflight(directory: Path, marker: str, status: str, expected: str, candidate: bytes) -> str:
-    """Check the private input receipt and only scan the bytes intended for publication."""
+    """Return a closed verdict or reason; never return a private record or exception."""
     if not re.fullmatch(r"[!-~]{32,96}", marker) or expected not in {"passed", "failed"}:
-        return "incomplete"
+        return "input"
+    if status != expected:
+        return "status"
     try:
         with (directory / "preflight.log").open("rb") as stream:
             receipts = [RECEIPT, EXPECTED_FAILURE] if expected == "failed" else [RECEIPT]
-            if status != expected or list(private_lines(stream)) != receipts:
-                return "incomplete"
-        public = candidate + b"".join((
-            b"[rehearsal] password_preflight=incomplete\n",
-            b"[rehearsal] password_preflight=marker_found\n",
-        ))
+            if list(private_lines(stream)) != receipts:
+                return "receipt"
+        # Include every fixed preflight failure line the shell can publish. The
+        # synthetic marker cannot affect which public text the shell formats.
+        public = candidate + PREFIX + b"password_preflight=marker_found\n" + b"".join(
+            PREFIX + f"password_preflight=incomplete case={case} reason={reason}\n".encode("ascii")
+            for case in ("passed", "failed")
+            for reason in ("status", "receipt", "input", "scan", "control", "io")
+        )
         scan = output_scan(public, marker) if candidate else "unknown"
         if scan == "true":
             return "marker_found"
-        if scan == "false":
-            if expected == "failed":
-                # Distinct positive controls use the same scanner, never its output sink.
-                checks = (marker.encode(), quote(marker, safe="").encode(),
-                          base64.b64encode(marker.encode()), json.dumps(marker)[1:-1].encode())
-                if len(set(checks)) != len(checks) or any(
-                    output_scan(b"control=" + value + b"\n", marker) != "true" for value in checks
-                ):
-                    return "incomplete"
-            return "clean"
+        if scan != "false":
+            return "scan"
+        if expected == "failed":
+            # Distinct positive controls use the same scanner, never its output sink.
+            checks = (marker.encode(), quote(marker, safe="").encode(),
+                      base64.b64encode(marker.encode()), json.dumps(marker)[1:-1].encode())
+            if len(set(checks)) != len(checks) or any(
+                output_scan(b"control=" + value + b"\n", marker) != "true" for value in checks
+            ):
+                return "control"
+        return "clean"
     except (OSError, ValueError):
-        pass
-    return "incomplete"
+        return "io"
+
+
+def synthetic_status_tail(directory: Path, marker: str) -> bytes:
+    """Temporary diagnostic: bounded, redacted stdout from the local synthetic fixture only."""
+    if not re.fullmatch(r"[!-~]{32,96}", marker):
+        return b""
+    with (directory / "preflight.log").open("rb") as stream:
+        raw = stream.read(MAX_LOG + 1)
+    if len(raw) > MAX_LOG:
+        return b""
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    prefix = b"[rehearsal-xcode] "
+    spellings = sorted(transformed_passwords(marker), key=len, reverse=True)
+    redact = re.compile(b"|".join(re.escape(value) for value in spellings))
+    lines = []
+    for line in raw.rsplit(b"\n", 150)[-150:] if raw else ():
+        line = redact.sub(b"<synthetic>", line)
+        line = re.sub(rb"[^ -~]", b"?", line)
+        # A fixed prefix and inert command delimiters keep diagnostics as text.
+        line = re.sub(rb"#{2,}(?=\[)", b"# #", re.sub(rb":{2,}", b": :", line))
+        lines.append(prefix + line[:300 - len(prefix)] + b"\n")
+    public = b"".join(lines)
+    return public if output_scan(public, marker) == "false" else b""
 
 
 def configure_test_run(products: Path) -> None:
@@ -311,9 +343,24 @@ def main(args: list[str]) -> int:
     if args == ["synthetic-password"]:
         print('Aa9!/"\\?>' + secrets.token_urlsafe(27))
         return 0
+    if len(args) == 2 and args[0] == "synthetic-status-tail":
+        if os.environ.get("CREDENTIAL_RUN") != "false":
+            return 1
+        marker = os.environ.pop("REHEARSAL_SYNTHETIC_PASSWORD", "")
+        try:
+            public = synthetic_status_tail(Path(args[1]), marker)
+        except (OSError, ValueError):
+            return 1
+        sys.stdout.buffer.write(public)
+        return 0
     if len(args) == 4 and args[0] == "preflight":
         marker = os.environ.pop("REHEARSAL_SYNTHETIC_PASSWORD", "")
-        result = preflight(Path(args[1]), marker, args[2], args[3], sys.stdin.buffer.read(MAX_LOG + 1))
+        try:
+            candidate = sys.stdin.buffer.read(MAX_LOG + 1)
+        except OSError:
+            result = "io"
+        else:
+            result = preflight(Path(args[1]), marker, args[2], args[3], candidate)
         print(result, flush=True)
         return int(result != "clean")
     if len(args) == 3 and args[0] == "scan-password":
@@ -321,7 +368,7 @@ def main(args: list[str]) -> int:
         directory = Path(args[1])
         result = "unknown"
         try:
-            candidate, _ = render_report(directory, "success", "success", args[2], "false")
+            candidate, _ = render_report(directory, os.environ.get("PREFLIGHT", ""), "success", args[2], "false")
             result = output_scan(candidate + b"[rehearsal] password_in_public_output=false\npassword_scan=false\n",
                                  password)
             if result == "false":

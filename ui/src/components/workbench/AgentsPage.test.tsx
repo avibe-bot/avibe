@@ -311,7 +311,7 @@ describe('AgentsPage contextual selection', () => {
       bots: {
         enabled: true, bots: [cso], loaded: true, listed: true, mainBot: null, statusBySession: {},
         botForSession: () => undefined, botForAgent: (name) => (name === 'cso' ? cso : undefined), botForHandle: () => cso,
-        displayName: (bot) => bot.display_name, afterWrite: vi.fn(), moveBot: vi.fn(), openProfile: vi.fn(),
+        displayName: (bot) => bot.display_name, afterWrite: vi.fn(), moveBot: vi.fn(), openProfile: vi.fn(), canManage: true,
         profileRequest: null, closeProfile: vi.fn(),
       },
     });
@@ -3315,6 +3315,7 @@ const bot = (handle: string, displayName: string, role: string, builtin = false)
 
 const botsState = (bots: Bot[], extra: Partial<BotsState> = {}): BotsState => ({
   enabled: true,
+  canManage: true,
   bots,
   loaded: true,
   listed: true,
@@ -3501,5 +3502,16 @@ describe('AgentsPage Bots and Agents', () => {
     expect(screen.queryByText(/^bots\.limit\./)).toBeNull();
     fireEvent.click(add);
     expect(bots.openProfile).toHaveBeenCalledWith({ kind: 'create' });
+  });
+
+  it('hides Bots management and Set as Bot for non-owners even when they can manage Agents', async () => {
+    const bots = botsState([mainBot, cso], { enabled: true, canManage: false, limit: null, atLimit: false });
+    renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
+    await waitFor(() => expect(agentRow('helper')).toBeTruthy());
+
+    expect(screen.queryByText('bots.addLabel')).toBeNull();
+    fireEvent.click(agentRow('helper')!);
+    await waitFor(() => expect(within(panel()).getByDisplayValue('helper')).toBeTruthy());
+    expect(within(panel()).queryByText('bots.agents.setAsBot')).toBeNull();
   });
 });

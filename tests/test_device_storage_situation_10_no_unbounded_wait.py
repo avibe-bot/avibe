@@ -17,7 +17,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut, device_empty_move as empty, migrations
 from storage.db import create_sqlite_engine
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from storage.lock import MigrationLockTimeout, migration_lock_path_for, probe_lock_holder
 from storage.mobile_store import MobileStore
 from storage.registry_binding import RegistryBinding
@@ -57,9 +57,7 @@ def _seed_predecessor(tmp_path: Path, monkeypatch) -> tuple[Path, V2Config]:
     cfg = V2Config.default()
     reg = paths.get_sqlite_state_path()
     assert reg.resolve().is_relative_to(tmp_path.resolve())
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     cfg.save()
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]

@@ -15,6 +15,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_empty_move
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.registry_positions import installed_head
 from tests.fixtures.device_handoff_entry import prior_install
 from tests.fixtures.device_serving_origin import serving_prepared_origin
 from tests.fixtures.device_test_helpers import (
@@ -160,7 +161,7 @@ def test_restart_with_visible_unknown_keeps_service_scope_and_reaches_ready(tmp_
             with closing(SQLiteSessionsService(main_path)) as sessions:
                 assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
             with closing(sqlite3.connect(main_path.as_uri() + '?mode=ro', uri=True)) as db:
-                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
                 receipt = json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])
                 assert receipt['phase'] == 'uninspected'
                 assert db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.unusable.v1'").fetchone() is None
@@ -225,7 +226,7 @@ def test_seeded_service_start_with_unknown_process_keeps_released_health(tmp_pat
             assert runtime.service_instance_started(os.getpid())
             with closing(SQLiteSessionsService(registry)) as sessions:
                 assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
-            assert stamp() == '20261201_0107'
+            assert stamp() == installed_head()
             with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
                 receipt = json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])
                 assert receipt['phase'] == 'uninspected'
@@ -460,7 +461,7 @@ main.main()
                 assert bool(getattr(prepare, 'device_staged_generation', None)) is bool(expected)
                 with closing(SQLiteSessionsService(registry)) as sessions:
                     assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
-                assert stamp() == [('20261201_0107',)]
+                assert stamp() == [(installed_head(),)]
                 assert cut_phase() == ('paired' if expected else 'uninspected')
                 origin, _ = lifetime.enter_context(serving_prepared_origin(launch, prepare))
                 with httpx.Client(base_url=origin, trust_env=False) as browser:

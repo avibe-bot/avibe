@@ -44,8 +44,8 @@ function agentNameHandle(name: string): string {
 
 /** The add/edit dialog wherever the shell mounts it: open on the provider's request. */
 export const BotProfileDialogHost: React.FC = () => {
-  const { enabled, profileRequest, closeProfile } = useBots();
-  if (!enabled) return null;
+  const { canManage, profileRequest, closeProfile } = useBots();
+  if (!canManage) return null;
   return <BotProfileDialog request={profileRequest} onClose={closeProfile} />;
 };
 

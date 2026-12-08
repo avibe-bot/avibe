@@ -26,8 +26,8 @@ pytestmark = pytest.mark.no_sqlite_template
 
 
 @pytest.fixture(autouse=True)
-def bridge_graph(tmp_path, monkeypatch):
-    """Keep bridge/next-epoch fault cases at epoch 1 with today's additive schema.
+def bridge_graph(tmp_path, monkeypatch, registry_shape):
+    """Keep bridge/next-epoch fault cases at epoch 1 with the parent model.
 
     The marker-only epoch-2 transition is omitted; epoch-3 schema/lifecycle
     effects remain with its marker held at 1 in this artificial graph. Dropping
@@ -68,6 +68,8 @@ def bridge_graph(tmp_path, monkeypatch):
             )
             assert replacement != source
             path.write_text(replacement)
+    from tests.fixtures.registry_positions import parent_model_for_fault_graph
+    parent_model_for_fault_graph(monkeypatch)
     monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
     importer._installed_schema_revision.cache_clear()
     importer._installed_schema_epoch.cache_clear()
@@ -292,6 +294,7 @@ def _next_graph(tmp_path, monkeypatch, body, *, epoch=None):
     monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
 
 
+@pytest.mark.parametrize('registry_shape', ['installed', 'table', 'column'], indirect=True)
 def test_known_forward_epoch_upgrade_does_not_require_new_columns_before_migration(bridge_db, tmp_path, monkeypatch):
     from sqlalchemy import Column, String, Table
     from storage.models import metadata

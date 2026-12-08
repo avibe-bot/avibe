@@ -2,8 +2,6 @@
 import pytest
 from sqlalchemy import Column, MetaData, Table, Text
 
-from storage import importer, migrations, models
-
 NEXT = '20991231_9988'
 
 
@@ -11,6 +9,7 @@ NEXT = '20991231_9988'
 def successor(tmp_path, monkeypatch):
     """A real additive successor and its model, outside the shipped versions directory."""
     from alembic.script import ScriptDirectory
+    from storage import importer, migrations, models
 
     def install(shape='column'):
         assert shape in ('table', 'column')
