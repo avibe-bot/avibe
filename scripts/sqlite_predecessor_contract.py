@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+import errno
 import hashlib
 import importlib.metadata
 import json
@@ -683,10 +684,81 @@ def _trace_events(trace: str, owner: int | None) -> list[tuple[str, str, str]]:
 
 _BYTE_WRITES = frozenset({'write', 'writev', 'pwrite64', 'pwritev', 'pwritev2'})
 _TRANSFER = frozenset({'copy_file_range', 'sendfile', 'splice'})
+_TRACE_SYSCALLS = ('open,openat,openat2,creat,mkdir,mkdirat,rename,renameat,renameat2,'
+                   'link,linkat,symlink,symlinkat,unlink,unlinkat,rmdir,clone,clone3,fork,vfork,'
+                   'write,writev,pwrite64,pwritev,pwritev2,copy_file_range,sendfile,splice,'
+                   'truncate,ftruncate,fallocate,ioctl,lseek,mmap')
+_TRACE_NAMES = frozenset(_TRACE_SYSCALLS.split(','))
+_TRACE_PATH = re.compile(r'"((?:[^"\\]|\\.)*)"|<(/[^>]+)>')
+_TRACE_ERRNOS = frozenset(errno.errorcode.values())
+_MKDIR = re.compile(r'mkdir\("([^"\\]+)", 0[0-7]+\)\s+=\s+')
+_MKDIRAT = re.compile(r'mkdirat\((AT_FDCWD|-?\d+)(?:<(/[^>\\]+)>)?, "([^"\\]+)", 0[0-7]+\)\s+=\s+')
 
 
 def _event_paths(event: str) -> list[str]:
-    return [quoted or dirfd for quoted, dirfd in re.findall(r'"((?:[^"\\]|\\.)*)"|<(/[^>]+)>', event)]
+    return [quoted or dirfd for quoted, dirfd in _TRACE_PATH.findall(event)]
+
+
+def _mkdir_target(call: str, event: str) -> Path | None:
+    """Resolve the pathname operand, not the base descriptor that -yy includes."""
+    if call == 'mkdir' and (match := _MKDIR.match(event)):
+        target, base = Path(match[1]), None
+    elif call == 'mkdirat' and (match := _MKDIRAT.match(event)):
+        target, base = Path(match[3]), match[2]
+    else:
+        return None
+    if '..' in target.parts or (base and base.endswith(' (deleted)')):
+        return None
+    if target.is_absolute():
+        return target
+    return Path(base) / target if base else None
+
+
+def _trace_failure_summary(pid: str, call: str, event: str, *, owner: str, home: Path | None,
+                           stage: Path | None = None, published: Path | None = None) -> str:
+    """Return only fixed labels and bounded numeric fields, never raw trace text."""
+    redacted = _TRACE_PATH.sub('', event)
+    result = redacted.rsplit(' = ', 1)[-1].split()
+    code = result[0] if result and re.fullmatch(r'-?\d{1,19}', result[0]) else 'non-integer'
+    if code == '-1' and len(result) > 1 and result[1] in _TRACE_ERRNOS:
+        code += ' ' + result[1]
+    if call in ('open', 'openat', 'openat2', 'creat'):
+        flags = set(re.findall(r'\bO_[A-Z_]+\b', redacted))
+        operation = ('create' if call == 'creat' or flags & {'O_CREAT', 'O_TMPFILE'} else
+                     'open-for-write' if flags & {'O_WRONLY', 'O_RDWR', 'O_TRUNC'} else 'open-for-read')
+    else:
+        operation = next((label for calls, label in (
+            ({'mkdir', 'mkdirat'}, 'mkdir'), ({'rename', 'renameat', 'renameat2'}, 'rename'),
+            ({'unlink', 'unlinkat', 'rmdir'}, 'unlink'), ({'link', 'linkat', 'symlink', 'symlinkat'}, 'link'),
+            (_BYTE_WRITES, 'write'), (_TRANSFER, 'copy'), ({'ftruncate', 'truncate'}, 'truncate'),
+            ({'lseek'}, 'seek'), ({'mmap'}, 'map'), ({'ioctl'}, 'ioctl'), ({'fallocate'}, 'allocate'),
+        ) if call in calls), 'other')
+    roles = {'main.sqlite3': 'main-image', 'private.sqlite3': 'private-image', 'manifest': 'manifest',
+             'main.sqlite3-journal': 'main-journal', 'private.sqlite3-journal': 'private-journal'}
+    paths = set()
+    target = _mkdir_target(call, event)
+    for value in [str(target)] if target is not None else _event_paths(event):
+        path = Path(value.removesuffix(' (deleted)'))
+        if home is not None and not path.is_absolute():
+            path = home / path
+        for directory, role, shape in ((stage, 'stage-dir', 'state/mobile/<stage>'),
+                                       (published, 'published-dir', 'state/mobile/<published>')):
+            if directory is not None and path == directory:
+                paths.add((role, shape))
+                break
+            if directory is not None and directory in path.parents:
+                name = path.name if path.parent == directory and path.name in roles else None
+                paths.add((roles[name] if name else 'other-cutover-file', f'{shape}/{name or "<other>"}'))
+                break
+        else:
+            backups = home / 'state/backups' if home is not None else None
+            if backups is not None and (path == backups or backups in path.parents):
+                paths.add(('backup', 'state/backups/<entry>' if path != backups else 'state/backups'))
+            else:
+                paths.add(('outside-cutover', '<outside>'))
+    return json.dumps({'syscall': call if call in _TRACE_NAMES else 'unknown', 'operation': operation,
+                       'paths': [{'role': role, 'shape': shape} for role, shape in sorted(paths)],
+                       'pid_role': 'service' if pid == owner else 'child', 'return_code': code}, sort_keys=True)
 
 
 def _is_db_copy(syscall: str, event: str, home: Path | None) -> bool:
@@ -713,6 +785,8 @@ def _is_db_copy(syscall: str, event: str, home: Path | None) -> bool:
     # -yy decodes dirfd paths. Inspect source and destination of a rename or
     # link, so staged database creation cannot disappear with a later unlink.
     paths = _event_paths(event)
+    if (mkdir_target := _mkdir_target(syscall, event)) is not None:
+        paths.append(str(mkdir_target))
     if re.search(r'\bO_TMPFILE\b', event):
         return True
     live = {'vibe.sqlite', 'mobile.sqlite3', 'device-v1.sqlite3'}
@@ -746,7 +820,7 @@ def _is_db_copy(syscall: str, event: str, home: Path | None) -> bool:
     return False
 
 
-def _projection_lifecycle(events: list, projection: dict) -> set[int]:
+def _projection_lifecycle(events: list, projection: dict, *, owner: str, home: Path | None) -> set[int]:
     """Require one creation and one disjoint, bounded write pass per image.
 
     A final valid hash cannot excuse an earlier image, overwrite, truncate,
@@ -763,20 +837,29 @@ def _projection_lifecycle(events: list, projection: dict) -> set[int]:
     used = set()
     stage_pid = None
     moved = False
+
+    def unexplained(reason: str, pid: str, call: str, event: str) -> DatabaseCopyObserved:
+        summary = _trace_failure_summary(pid, call, event, owner=owner, home=home, stage=stage, published=published)
+        return DatabaseCopyObserved(f'{reason}: {summary}')
+
     for index, (pid, call, event) in enumerate(events):
         paths = {Path(p.removesuffix(' (deleted)')) for p in _event_paths(event) if p}
+        target = _mkdir_target(call, event)
+        if target is not None:
+            paths.add(target)
         scoped = {p for p in paths if p == stage or p == published or stage in p.parents or published in p.parents}
         if not scoped:
             continue
         used.add(index)
         result = event.rsplit(' = ', 1)[-1]
         success_zero = result == '0'
-        if call in ('mkdir', 'mkdirat') and scoped == {stage} and stage_pid is None and success_zero:
+        if target == stage and stage_pid is None and success_zero and scoped == {stage}:
             stage_pid = pid
             continue
-        if (call in ('mkdir', 'mkdirat') and paths == {stage} and pid == stage_pid and not moved
-                and not created and result.startswith('-1 EEXIST (')):
-            # The publisher tightens permissions on the directory it just made.
+        if (target == stage and scoped == {stage} and pid == stage_pid and pid != owner and not moved
+                and not created and re.fullmatch(r'-1 EEXIST(?: \([^\n]*\))?', result)):
+            # mkdtemp created this exact directory; ensure_private_directory
+            # retries mkdir. -yy can also include the cwd/dirfd, not a target.
             continue
         if call in ('rename', 'renameat', 'renameat2') and stage != published and scoped == {stage, published}:
             # The source and destination must be exactly these two paths in
@@ -785,23 +868,23 @@ def _projection_lifecycle(events: list, projection: dict) -> set[int]:
                     or _event_paths(event) != [str(stage), str(published)]
                     or moved or pid != stage_pid or not success_zero
                     or set(created) != set(limits) | removed):
-                raise DatabaseCopyObserved('Device evidence directory was replaced or published out of order')
+                raise unexplained('Device evidence directory was replaced or published out of order', pid, call, event)
             moved = True
             continue
         file_paths = scoped - {stage, published}
         if not file_paths and call in ('open', 'openat', 'openat2') and 'O_DIRECTORY' in event and 'O_CREAT' not in event:
             continue
         if len(file_paths) != 1:
-            raise DatabaseCopyObserved('Unexplained device evidence filesystem operation')
+            raise unexplained('Unexplained device evidence filesystem operation', pid, call, event)
         path = file_paths.pop()
         name = path.name
         journal = name.endswith('-journal') and name.removesuffix('-journal') in images
         if path.parent not in {stage, published} or (name not in limits and not journal):
-            raise DatabaseCopyObserved('Unexpected file in device evidence publication')
+            raise unexplained('Unexpected file in device evidence publication', pid, call, event)
         if call in ('open', 'openat', 'openat2'):
             if not any(flag in event for flag in ('O_CREAT', 'O_TRUNC', 'O_TMPFILE')):
                 if name not in created or name in removed:
-                    raise DatabaseCopyObserved('Opened device evidence outside its creation lifetime')
+                    raise unexplained('Opened device evidence outside its creation lifetime', pid, call, event)
                 continue
             if (name == 'manifest' and name in created and pid == stage_pid and not moved
                     and not writes.get(name) and 'O_TRUNC' in event and result[0].isdigit()):
@@ -811,16 +894,16 @@ def _projection_lifecycle(events: list, projection: dict) -> set[int]:
             if (moved or pid != stage_pid or name in created or path.parent != stage or 'O_CREAT' not in event
                     or 'O_TMPFILE' in event or 'O_TRUNC' in event
                     or ('O_EXCL' not in event and not journal) or not result[0].isdigit()):
-                raise DatabaseCopyObserved('Device evidence was replaced or did not have one exclusive creation')
+                raise unexplained('Device evidence was replaced or did not have one exclusive creation', pid, call, event)
             if journal and name.removesuffix('-journal') not in created:
-                raise DatabaseCopyObserved('Unbound device evidence journal')
+                raise unexplained('Unbound device evidence journal', pid, call, event)
             created[name] = pid
             if journal:
                 journals.add(name)
             continue
         if call in ('unlink', 'unlinkat') and journal and name in journals and name not in removed:
             if moved or pid != stage_pid or not success_zero:
-                raise DatabaseCopyObserved('Unexplained device evidence journal deletion')
+                raise unexplained('Unexplained device evidence journal deletion', pid, call, event)
             removed.add(name)
             continue
         if call == 'lseek' and name in created and name not in removed:
@@ -841,7 +924,7 @@ def _projection_lifecycle(events: list, projection: dict) -> set[int]:
                              else not any(beginning < b and a < end for a, b in intervals))):
                     intervals.append((beginning, end))
                     continue
-        raise DatabaseCopyObserved('Unexplained write, replacement, or deletion of device evidence')
+        raise unexplained('Unexplained write, replacement, or deletion of device evidence', pid, call, event)
     if not stage_pid or moved != (stage != published) or set(created) != set(limits) | journals or journals != removed:
         raise DatabaseCopyObserved('Device evidence lifecycle did not close')
     for name, limit in limits.items():
@@ -853,10 +936,12 @@ def _projection_lifecycle(events: list, projection: dict) -> set[int]:
 def _require_copy_free_trace(trace: str, *, owner: int | None = None, home: Path | None = None,
                              projection: dict | None = None) -> None:
     events = _trace_events(trace, owner)
-    explained = _projection_lifecycle(events, projection) if projection is not None else set()
-    for index, (_, syscall, event) in enumerate(events):
+    root = str(owner) if owner is not None else events[0][0]
+    explained = _projection_lifecycle(events, projection, owner=root, home=home) if projection is not None else set()
+    for index, (pid, syscall, event) in enumerate(events):
         if index not in explained and _is_db_copy(syscall, event, home):
-            raise DatabaseCopyObserved('Candidate attempted a database copy in the observed process tree')
+            summary = _trace_failure_summary(pid, syscall, event, owner=root, home=home)
+            raise DatabaseCopyObserved(f'Candidate attempted a database copy in the observed process tree: {summary}')
 
 
 def _read_copy_trace(trace: Path, home: Path, *, owner: int | None = None, projection: dict | None = None) -> None:
@@ -870,12 +955,8 @@ def _trace_command(trace: Path) -> list[str]:
     tracer = shutil.which('strace')
     if not tracer or sys.platform != 'linux':
         raise RuntimeError('The SQLite release proof requires Linux with strace for transient DB copies')
-    files = ('open,openat,openat2,creat,mkdir,mkdirat,rename,renameat,renameat2,'
-             'link,linkat,symlink,symlinkat,unlink,unlinkat,rmdir,clone,clone3,fork,vfork,'
-             'write,writev,pwrite64,pwritev,pwritev2,copy_file_range,sendfile,splice,'
-             'truncate,ftruncate,fallocate,ioctl,lseek,mmap')
     # File names/fd paths remain decoded; -s 0 suppresses all write buffers.
-    return [tracer, '-f', '--kill-on-exit', '-yy', '-s', '0', '-e', f'trace={files}', '-o', str(trace)]
+    return [tracer, '-f', '--kill-on-exit', '-yy', '-s', '0', '-e', f'trace={_TRACE_SYSCALLS}', '-o', str(trace)]
 
 
 def _verify_trace_observer(home: Path) -> None:

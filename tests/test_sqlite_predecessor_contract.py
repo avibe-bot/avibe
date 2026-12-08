@@ -227,42 +227,56 @@ def test_interrupted_observation_is_not_no_copy(trace):
 
 @pytest.mark.parametrize('failure', [None, 'overwrite-main', 'overwrite-private', 'replace-main', 'replace-private',
                                     'unexplained-file', 'missing-journal-delete', 'extra-private', 'missing-private',
-                                    'mkdir-wrong-pid', 'mkdir-wrong-error', 'mkdir-after-publication'])
+                                    'mkdir-wrong-pid', 'mkdir-service-pid', 'mkdir-wrong-error',
+                                    'mkdir-after-publication', 'mkdir-outside', 'mkdir-backup', 'mkdir-wrong-target'])
 def test_only_closed_projection_lifecycles_are_admitted(tmp_path, failure):
     stage = tmp_path / 'state/mobile/.pair-test'
     final = stage.with_name('baseline-test')
     role = 'private' if failure in ('overwrite-private', 'replace-private') else 'main'
+    publisher = 123 if failure == 'mkdir-service-pid' else 124
+
     def pwrite(path, length=16, offset=0):
-        return f'123 pwrite64(3<{path}>, ""..., {length}, {offset}) = {length}\n'
+        return f'{publisher} pwrite64(3<{path}>, ""..., {length}, {offset}) = {length}\n'
+
     def create(path, size=16):
-        return f'123 openat(AT_FDCWD, "{path}", O_RDWR|O_CREAT|O_EXCL, 0600) = 3\n' + pwrite(path, size)
-    trace = f'123 mkdir("{stage}", 0700) = 0\n'
-    existing = f'123 mkdir("{stage}", 0700) = -1 EEXIST (File exists)\n'
+        return f'{publisher} openat(AT_FDCWD, "{path}", O_RDWR|O_CREAT|O_EXCL, 0600) = 3\n' + pwrite(path, size)
+
+    trace = '' if publisher == 123 else '123 clone(child_stack=NULL, flags=SIGCHLD) = 124\n'
+    trace += f'{publisher} mkdir("{stage}", 0700) = 0\n'
+    existing = f'{publisher} mkdirat(AT_FDCWD<{tmp_path}>, "{stage}", 0700) = -1 EEXIST (File exists)\n'
     if failure == 'mkdir-wrong-pid':
-        trace = '123 clone(child_stack=NULL, flags=SIGCHLD) = 124\n' + trace
-        trace += existing.replace('123 ', '124 ') + '124 +++ exited with 0 +++\n'
+        trace += existing.replace('124 ', '123 ', 1)
     elif failure == 'mkdir-wrong-error':
         trace += existing.replace('EEXIST (File exists)', 'EACCES (Permission denied)')
     elif failure != 'mkdir-after-publication':
         trace += existing
+    if failure in ('mkdir-outside', 'mkdir-backup', 'mkdir-wrong-target'):
+        directory, target = {
+            'mkdir-outside': (tmp_path / 'elsewhere', stage.name),
+            'mkdir-backup': (tmp_path / 'state/backups', 'other'),
+            'mkdir-wrong-target': (stage, 'other'),
+        }[failure]
+        trace += f'{publisher} mkdirat(4<{directory}>, "{target}", 0700) = -1 EEXIST (File exists)\n'
     trace += create(stage / 'main.sqlite3')
     if failure != 'missing-private':
         trace += create(stage / 'private.sqlite3')
     journal = stage / 'main.sqlite3-journal'
     trace += create(journal)
     if failure != 'missing-journal-delete':
-        trace += f'123 unlink("{journal}") = 0\n'
+        trace += f'{publisher} unlink("{journal}") = 0\n'
     if failure and failure.startswith('overwrite-'):
         trace += pwrite(stage / (role + '.sqlite3'))
     if failure and failure.startswith('replace-'):
-        trace += f'123 unlink("{stage}/{role}.sqlite3") = 0\n'
+        trace += f'{publisher} unlink("{stage}/{role}.sqlite3") = 0\n'
         trace += create(stage / (role + '.sqlite3'))
     if failure == 'unexplained-file':
         trace += create(stage / 'other')
     trace += create(stage / 'manifest', 8)
-    trace += f'123 renameat2(AT_FDCWD, "{stage}", AT_FDCWD, "{final}", RENAME_NOREPLACE) = 0\n'
+    trace += f'{publisher} renameat2(AT_FDCWD, "{stage}", AT_FDCWD, "{final}", RENAME_NOREPLACE) = 0\n'
     if failure == 'mkdir-after-publication':
         trace += existing
+    if publisher != 123:
+        trace += f'{publisher} +++ exited with 0 +++\n'
     trace += '123 +++ exited with 0 +++\n'
     roles = ('main',) if failure == 'extra-private' else ('main', 'private')
     projection = {'stage': str(stage), 'published': str(final), 'manifest_bytes': 8,
@@ -295,6 +309,17 @@ def test_planted_full_store_table_is_not_a_projection(tmp_path, role, table, als
         db.execute(f'INSERT INTO {table}(body) VALUES (?)', ('unrelated full store contents',))
     with pytest.raises(ValueError, match='invalid device evidence'):
         verify_projection_image(image, role, sections)
+
+
+def test_observer_failure_summary_is_closed(tmp_path):
+    stage = tmp_path / 'state/mobile/.pair-sensitive-token'
+    call = f'mkdirat(AT_FDCWD<{tmp_path}>, "{stage}", 0700) = -1 EACCES (sensitive payload)'
+    output = contract._trace_failure_summary('987654', 'mkdirat', call, owner='123', home=tmp_path, stage=stage)
+    assert json.loads(output) == {
+        'syscall': 'mkdirat', 'operation': 'mkdir', 'pid_role': 'child', 'return_code': '-1 EACCES',
+        'paths': [{'role': 'stage-dir', 'shape': 'state/mobile/<stage>'}],
+    }
+    assert str(tmp_path) not in output and 'sensitive' not in output and '987654' not in output
 
 
 def test_observer_argv_does_not_qualify_as_a_service(tmp_path, monkeypatch):
