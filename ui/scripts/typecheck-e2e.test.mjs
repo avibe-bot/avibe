@@ -154,6 +154,49 @@ describe('the e2e type check', () => {
     expect(isolated.output).toContain('2 e2e suites type-check (1 tsc runs)');
   });
 
+  it('inspects transitive dependencies so an imported ambient declaration cannot mask errors in another suite', () => {
+    const domTsconfig = (spec) => JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, types: [], lib: ['ES2022', 'DOM'], moduleDetection: 'force' },
+      files: [spec],
+    });
+    const transitiveWindow = check(tree('transitive-window-leak', {
+      support: {
+        'global.ts': 'export const init = 1;\ndeclare global { interface Window { onlyFromAlpha: boolean; } }\n',
+      },
+      alpha: {
+        'a.spec.ts': "import { init } from '../support/global';\nexport const ok = init && window.onlyFromAlpha;\n",
+        'tsconfig.json': domTsconfig('a.spec.ts'),
+      },
+      beta: {
+        'b.spec.ts': 'export const broken = window.onlyFromAlpha;\n',
+        'tsconfig.json': domTsconfig('b.spec.ts'),
+      },
+    }));
+    expect(transitiveWindow.status).not.toBe(0);
+    expect(transitiveWindow.output).toMatch(/ok {4}.*alpha/);
+    expect(transitiveWindow.output).toMatch(/FAIL {2}.*beta/);
+    expect(transitiveWindow.output).toContain("Property 'onlyFromAlpha' does not exist");
+
+    const transitiveModule = check(tree('transitive-module-leak', {
+      support: {
+        'base.ts': 'export interface Config { base: number; }\n',
+        'augment.ts': "export const init = 1;\ndeclare module './base' { interface Config { onlyFromAlpha: string; } }\n",
+      },
+      alpha: {
+        'a.spec.ts': "import { init } from '../support/augment';\nimport type { Config } from '../support/base';\nexport const read = (c: Config) => `${init}:${c.onlyFromAlpha}`;\n",
+        'tsconfig.json': domTsconfig('a.spec.ts'),
+      },
+      beta: {
+        'b.spec.ts': "import type { Config } from '../support/base';\nexport const read = (c: Config) => c.onlyFromAlpha;\n",
+        'tsconfig.json': domTsconfig('b.spec.ts'),
+      },
+    }));
+    expect(transitiveModule.status).not.toBe(0);
+    expect(transitiveModule.output).toMatch(/ok {4}.*alpha/);
+    expect(transitiveModule.output).toMatch(/FAIL {2}.*beta/);
+    expect(transitiveModule.output).toContain("Property 'onlyFromAlpha' does not exist");
+  });
+
   it('does not merge suites whose relative paths alias resolves against different directories', () => {
     const pathConfig = (spec) => JSON.stringify({
       compilerOptions: {

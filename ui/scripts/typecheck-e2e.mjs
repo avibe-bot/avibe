@@ -12,14 +12,24 @@
 // tsconfig.json is checked whether or not it has specs. Shared helpers without
 // specs (e2e/support) are checked through the suites that import them.
 //
-// Most suites share the same resolved compilerOptions and declaration set, and
-// each would otherwise re-check the full ui/src/ dependency graph independently.
-// Suites whose resolved compilerOptions, root `.d.ts` set, and module-resolution
-// root match—and whose root files introduce no ambient declarations visible to
-// any other suite—are checked in one shared `tsc` invocation. If a shared check
-// fails for any reason, every suite in that group is re-checked individually so
-// failure attribution and diagnostics remain 100% identical to running `tsc -p`
-// per suite.
+// Most suites share the same resolved compilerOptions and transitive ambient
+// type graph, and each would otherwise re-check the full ui/src/ dependency
+// graph independently. Before grouping any suites into a shared `tsc` run, we
+// resolve each suite's full program file list (`tsc --listFilesOnly`) and
+// require:
+//   1. Identical canonicalized `compilerOptions` and `paths` origin.
+//   2. Identical transitive set of files carrying any opaque ambient/global/
+//      module declaration (`.d.ts` scripts, `declare module`, `export as
+//      namespace`, non-interface `declare global`, etc., across both repo and
+//      `node_modules`).
+//   3. For any file present in suite A's transitive graph but not suite B's
+//      whose only ambient contribution is static property/method signatures on
+//      a global interface (`declare global { interface Window|Document { ... } }`),
+//      none of those declared property names appears anywhere in suite B's
+//      transitive program files.
+// If a shared check fails for any reason, every suite in that group is
+// re-checked individually so failure attribution and diagnostics remain 100%
+// identical to running `tsc -p` per suite.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -32,7 +42,7 @@ const TSC = path.join(path.dirname(require.resolve('typescript/package.json')), 
 const CONFIG_CONCURRENCY = Math.max(1, Math.min(4, os.availableParallelism()));
 // Native tsc (TS 7) is itself multi-threaded and uses ~1.5-2 GB RAM per full
 // UI check; running two checks at a time avoids CPU/cache/memory thrashing on
-// 4-vCPU CI runners while overlapping the remaining singletons with the main group.
+// 4-vCPU CI runners while overlapping smaller groups with the main groups.
 const CHECK_CONCURRENCY = Math.max(1, Math.min(2, os.availableParallelism()));
 
 const SINGLE_PATH_OPTIONS = [
@@ -43,6 +53,8 @@ const ARRAY_PATH_OPTIONS = ['rootDirs', 'typeRoots'];
 const PARSEABLE_SOURCE_RE = /\.[cm]?[jt]sx?$/i;
 const DECLARATION_FILE_RE = /\.d\.[cm]?ts$/i;
 const TRIPLE_SLASH_REF_RE = /^\/\s*<reference\b/u;
+const TRIPLE_SLASH_NO_DEFAULT_LIB_RE = /^\/\s*<reference\b[^>]*\bno-default-lib\b/u;
+const IDENTIFIER_KEY_RE = /^[A-Za-z_$][\w$]*$/u;
 
 const root = path.resolve(process.argv[2] ?? 'e2e');
 const label = (file) => path.relative(process.cwd(), file) || '.';
@@ -142,7 +154,6 @@ function resolveExtendsTarget(fromConfigPath, specifier) {
 }
 
 // Find the directory that anchors `compilerOptions.paths` along the `extends` chain.
-// Returns `{ ok: true, pathsBaseDir, hasConfigDirTemplate: false }` or `{ ok: false }`.
 function resolvePathsOrigin(configPath, compilerOptions) {
   const visited = new Set();
   let current = configPath;
@@ -191,87 +202,156 @@ function canonicalizeCompilerOptions(compilerOptions, suiteDir, pathsBaseDir) {
   return normalized;
 }
 
-// Inspect a suite's non-.d.ts root files to verify they do not contribute ambient
-// declarations that could mask errors in another suite. Only suite-private
-// `declare global { interface Window { prop: ... } }` declarations are allowed
-// to participate in the disjointness check; everything else stays isolated.
-function analyzeSourceAmbient(filePath, compilerOptions) {
-  if (!PARSEABLE_SOURCE_RE.test(filePath)) return { opaque: false, windowProps: [] };
-  let code;
-  try { code = fs.readFileSync(filePath, 'utf8'); } catch { return { opaque: true, windowProps: [] }; }
-  const parsed = parseSync(filePath, code);
-  if (parsed.errors.length > 0) return { opaque: true, windowProps: [] };
+// Shared per-process caches across all inspected suites (each unique file in
+// the transitive program graph is read and parsed at most once).
+const fileTextCache = new Map();
+function readFileCached(filePath) {
+  if (!fileTextCache.has(filePath)) {
+    try {
+      fileTextCache.set(filePath, fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      fileTextCache.set(filePath, null);
+    }
+  }
+  return fileTextCache.get(filePath);
+}
 
+const ambientCache = new Map();
+// Classify a single file in a suite's resolved program graph:
+// - `opaque`: contributes any ambient/global/module type that cannot be proven
+//   invisible by identifier disjointness (non-module `.d.ts`, `declare module`,
+//   `export as namespace`, non-interface `declare global`, script without
+//   module syntax, syntax error, or unreadable file).
+// - `globalProps`: static property/method names declared inside pure
+//   `declare global { interface Window|Document { ... } }` blocks.
+function analyzeFileAmbient(filePath, moduleDetectionForce, hasDomLib) {
+  const cacheKey = `${moduleDetectionForce ? 1 : 0}:${hasDomLib ? 1 : 0}:${filePath}`;
+  if (ambientCache.has(cacheKey)) return ambientCache.get(cacheKey);
+
+  if (!PARSEABLE_SOURCE_RE.test(filePath)) {
+    const result = { opaque: false, globalProps: [] };
+    ambientCache.set(cacheKey, result);
+    return result;
+  }
+
+  const code = readFileCached(filePath);
+  if (code === null) {
+    const result = { opaque: true, globalProps: [] };
+    ambientCache.set(cacheKey, result);
+    return result;
+  }
+
+  const isDts = DECLARATION_FILE_RE.test(filePath);
+  // Fast path: when moduleDetection=force, a non-.d.ts file with no `declare`,
+  // `namespace`, or triple-slash directive cannot contribute any ambient
+  // declaration to the global/module namespace.
+  if (
+    !isDts &&
+    moduleDetectionForce &&
+    !code.includes('declare') &&
+    !code.includes('<reference') &&
+    !code.includes('namespace')
+  ) {
+    const result = { opaque: false, globalProps: [] };
+    ambientCache.set(cacheKey, result);
+    return result;
+  }
+
+  const parsed = parseSync(filePath, code);
+  if (parsed.errors.length > 0) {
+    const result = { opaque: true, globalProps: [] };
+    ambientCache.set(cacheKey, result);
+    return result;
+  }
+
+  // Non-module `.d.ts` files (and non-module scripts when moduleDetection is
+  // not `force`) declare top-level bindings in the shared global scope.
+  if ((isDts || !moduleDetectionForce) && !parsed.module.hasModuleSyntax) {
+    const result = { opaque: true, globalProps: [] };
+    ambientCache.set(cacheKey, result);
+    return result;
+  }
+
+  // Triple-slash references in non-.d.ts sources (or `no-default-lib` in any
+  // file) can alter global lib/type visibility beyond explicit imports.
   for (const comment of parsed.comments) {
-    if (comment.type === 'Line' && TRIPLE_SLASH_REF_RE.test(comment.value)) {
-      return { opaque: true, windowProps: [] };
+    if (comment.type !== 'Line') continue;
+    if ((!isDts && TRIPLE_SLASH_REF_RE.test(comment.value)) || TRIPLE_SLASH_NO_DEFAULT_LIB_RE.test(comment.value)) {
+      const result = { opaque: true, globalProps: [] };
+      ambientCache.set(cacheKey, result);
+      return result;
     }
   }
 
-  // Without moduleDetection=force, a file with no import/export syntax is a
-  // global script whose top-level bindings leak into the shared global scope.
-  if (compilerOptions.moduleDetection !== 'force' && !parsed.module.hasModuleSyntax) {
-    return { opaque: true, windowProps: [] };
-  }
-
-  const windowProps = [];
+  const globalProps = [];
+  let opaque = false;
   for (const stmt of parsed.program.body) {
     if (stmt.type === 'TSNamespaceExportDeclaration') {
-      return { opaque: true, windowProps: [] };
+      opaque = true;
+      break;
     }
     if (stmt.type !== 'TSModuleDeclaration') continue;
     if (stmt.kind === 'global') {
-      const members = stmt.body?.body;
-      if (!Array.isArray(members)) return { opaque: true, windowProps: [] };
+      // Only allow Window/Document property augmentations into disjointness
+      // checking when `lib.dom.d.ts` already defines those interfaces globally.
+      const members = hasDomLib ? stmt.body?.body : null;
+      if (!Array.isArray(members)) {
+        opaque = true;
+        break;
+      }
       for (const decl of members) {
         if (
           decl.type !== 'TSInterfaceDeclaration' ||
-          decl.id?.name !== 'Window' ||
+          (decl.id?.name !== 'Window' && decl.id?.name !== 'Document') ||
           (decl.extends && decl.extends.length > 0) ||
           decl.typeParameters
         ) {
-          return { opaque: true, windowProps: [] };
+          opaque = true;
+          break;
         }
         for (const member of decl.body?.body ?? []) {
           if (
             (member.type !== 'TSPropertySignature' && member.type !== 'TSMethodSignature') ||
             member.computed
           ) {
-            return { opaque: true, windowProps: [] };
+            opaque = true;
+            break;
           }
           const name = member.key?.type === 'Identifier'
             ? member.key.name
             : member.key?.type === 'Literal' && typeof member.key.value === 'string'
               ? member.key.value
               : null;
-          if (!name) return { opaque: true, windowProps: [] };
-          windowProps.push(name);
+          if (!name || !IDENTIFIER_KEY_RE.test(name)) {
+            opaque = true;
+            break;
+          }
+          globalProps.push(name);
         }
+        if (opaque) break;
       }
+      if (opaque) break;
       continue;
     }
     // `declare module '...'` or ambient namespace augmentation.
     if (stmt.declare || stmt.id?.type === 'Literal') {
-      return { opaque: true, windowProps: [] };
+      opaque = true;
+      break;
     }
   }
-  return { opaque: false, windowProps };
-}
 
-function collectRootSourceFiles(dir, out = []) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist') continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) collectRootSourceFiles(full, out);
-    else if (PARSEABLE_SOURCE_RE.test(entry.name)) out.push(full);
-  }
-  return out;
+  const result = opaque ? { opaque: true, globalProps: [] } : { opaque: false, globalProps };
+  ambientCache.set(cacheKey, result);
+  return result;
 }
 
 async function inspectSuite(tsconfig) {
   const suiteDir = path.dirname(tsconfig);
-  const shown = await runTsc(['-p', tsconfig, '--showConfig']);
-  if (shown.code !== 0) return { tsconfig, suiteDir, mergeable: false };
+  const [shown, listed] = await Promise.all([
+    runTsc(['-p', tsconfig, '--showConfig']),
+    runTsc(['-p', tsconfig, '--noEmit', '--listFilesOnly']),
+  ]);
+  if (shown.code !== 0 || listed.code !== 0) return { tsconfig, suiteDir, mergeable: false };
 
   let config;
   try { config = JSON.parse(shown.stdout); } catch { return { tsconfig, suiteDir, mergeable: false }; }
@@ -296,28 +376,30 @@ async function inspectSuite(tsconfig) {
   if (!canonicalOptions) return { tsconfig, suiteDir, mergeable: false };
 
   const resolvedFiles = files.map((file) => path.resolve(suiteDir, file));
-  const dtsFiles = resolvedFiles.filter((file) => DECLARATION_FILE_RE.test(file)).sort();
-  const dtsSet = new Set(dtsFiles);
-  const filesToInspect = new Set(resolvedFiles.filter((file) => !dtsSet.has(file)));
-  // Also inspect any non-root files inside `suiteDir` that could be transitively
-  // imported by this suite without appearing in `config.files`.
-  for (const localFile of collectRootSourceFiles(suiteDir)) {
-    if (dtsSet.has(localFile)) continue;
-    if (DECLARATION_FILE_RE.test(localFile)) return { tsconfig, suiteDir, mergeable: false };
-    filesToInspect.add(localFile);
-  }
+  const programFiles = listed.stdout.trim().split(/\r?\n/u).filter(Boolean).map((file) => path.resolve(file));
+  if (programFiles.length === 0) return { tsconfig, suiteDir, mergeable: false };
+  const programFileSet = new Set(programFiles);
 
-  const windowProps = new Set();
-  for (const file of filesToInspect) {
-    const analysis = analyzeSourceAmbient(file, compilerOptions);
-    if (analysis.opaque) return { tsconfig, suiteDir, mergeable: false };
-    for (const prop of analysis.windowProps) windowProps.add(prop);
+  const moduleDetectionForce = compilerOptions.moduleDetection === 'force';
+  const hasDomLib = programFiles.some((file) => path.basename(file).toLowerCase() === 'lib.dom.d.ts');
+  const opaqueAmbientFiles = [];
+  // Map of filePath -> array of global interface property names declared by that file.
+  const globalPropFiles = new Map();
+
+  for (const file of programFiles) {
+    const analysis = analyzeFileAmbient(file, moduleDetectionForce, hasDomLib);
+    if (analysis.opaque) {
+      opaqueAmbientFiles.push(file);
+    } else if (analysis.globalProps.length > 0) {
+      globalPropFiles.set(file, analysis.globalProps);
+    }
   }
+  opaqueAmbientFiles.sort();
 
   const groupKey = JSON.stringify({
     compilerOptions: canonicalOptions,
-    dtsFiles,
     pathsBaseDir: origin.pathsBaseDir,
+    opaqueAmbientFiles,
   });
 
   return {
@@ -326,8 +408,29 @@ async function inspectSuite(tsconfig) {
     mergeable: true,
     groupKey,
     resolvedFiles,
-    windowProps,
+    programFiles,
+    programFileSet,
+    globalPropFiles,
   };
+}
+
+// Verify whether any file in suite `provider` (absent from suite `consumer`'s
+// transitive program graph) declares a global interface property whose name
+// appears anywhere in `consumer`'s transitive program files.
+function hasAmbientLeak(provider, consumer) {
+  const extraProps = new Set();
+  for (const [file, props] of provider.globalPropFiles) {
+    if (consumer.programFileSet.has(file)) continue;
+    for (const prop of props) extraProps.add(prop);
+  }
+  if (extraProps.size === 0) return false;
+
+  const pattern = new RegExp(`(?<![\\w$])(?:${[...extraProps].map(escapeRegExp).join('|')})(?![\\w$])`, 'u');
+  for (const file of consumer.programFiles) {
+    const content = readFileCached(file);
+    if (content === null || pattern.test(content)) return true;
+  }
+  return false;
 }
 
 function planGroups(inspected) {
@@ -343,81 +446,36 @@ function planGroups(inspected) {
     buckets.get(item.groupKey).push(item);
   }
 
-  // Lazy-read source texts under `root` only if at least one candidate bucket
-  // has multiple suites and at least one of those suites augments `Window`.
-  let rootFileContents = null;
-  const getRootFileContents = () => {
-    if (rootFileContents) return rootFileContents;
-    rootFileContents = new Map();
-    for (const file of collectRootSourceFiles(root)) {
-      try { rootFileContents.set(file, fs.readFileSync(file, 'utf8')); } catch { /* ignore unreadable */ }
-    }
-    return rootFileContents;
-  };
-  const extraFileContents = new Map();
-  const readTextCached = (file) => {
-    const rootMap = getRootFileContents();
-    if (rootMap.has(file)) return rootMap.get(file);
-    if (!extraFileContents.has(file)) {
-      try { extraFileContents.set(file, fs.readFileSync(file, 'utf8')); } catch { extraFileContents.set(file, ''); }
-    }
-    return extraFileContents.get(file);
-  };
-
   for (const bucket of buckets.values()) {
     if (bucket.length === 1) {
       groups.push(bucket);
       continue;
     }
 
-    const merged = [];
+    // Greedily pack suites into mutually non-leaking groups: two suites share
+    // a group only when neither leaks any transitive global interface property
+    // into any file of the other's resolved program graph.
+    const packed = [];
     for (const candidate of bucket) {
-      if (candidate.windowProps.size === 0) {
-        merged.push(candidate);
-        continue;
-      }
-
-      // A suite's `declare global { interface Window { prop } }` is safe to
-      // merge only when no file outside this suite's directory (under `root` or
-      // in any other candidate suite's root files) references `prop`.
-      const suitePrefix = `${candidate.suiteDir}${path.sep}`;
-      const props = [...candidate.windowProps];
-      const pattern = new RegExp(`(?<![\\w$])(?:${props.map(escapeRegExp).join('|')})(?![\\w$])`, 'u');
-      let leaked = false;
-
-      for (const [file, content] of getRootFileContents()) {
-        if (file.startsWith(suitePrefix)) continue;
-        if (pattern.test(content)) {
-          leaked = true;
+      let placed = false;
+      for (const group of packed) {
+        if (group.every((member) => !hasAmbientLeak(candidate, member) && !hasAmbientLeak(member, candidate))) {
+          group.push(candidate);
+          placed = true;
           break;
         }
       }
-      if (!leaked) {
-        for (const other of bucket) {
-          if (other === candidate) continue;
-          for (const file of other.resolvedFiles) {
-            if (file.startsWith(suitePrefix)) continue;
-            if (pattern.test(readTextCached(file))) {
-              leaked = true;
-              break;
-            }
-          }
-          if (leaked) break;
-        }
-      }
-
-      if (leaked) groups.push([candidate]);
-      else merged.push(candidate);
+      if (!placed) packed.push([candidate]);
     }
-
-    if (merged.length > 0) groups.push(merged);
+    groups.push(...packed);
   }
 
-  // Schedule larger groups first so the main shared check starts immediately.
+  // Schedule heavier groups (larger transitive program graphs) first so long
+  // checks start immediately and tiny suites fill tail slots.
   groups.sort((a, b) => {
-    const filesA = a.reduce((sum, item) => sum + (item.resolvedFiles?.length ?? 1), 0);
-    const filesB = b.reduce((sum, item) => sum + (item.resolvedFiles?.length ?? 1), 0);
-    return filesB - filesA || a[0].tsconfig.localeCompare(b[0].tsconfig);
+    const weightA = Math.max(...a.map((item) => item.programFiles?.length ?? 1)) + a.length;
+    const weightB = Math.max(...b.map((item) => item.programFiles?.length ?? 1)) + b.length;
+    return weightB - weightA || a[0].tsconfig.localeCompare(b[0].tsconfig);
   });
   return groups;
 }
