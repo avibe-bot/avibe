@@ -27,7 +27,9 @@ async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch
     from storage import mobile_store, device_link_read_proof
     from unittest.mock import AsyncMock, Mock
 
-    from storage.importer import ensure_sqlite_state
+    from tests.fixtures.registry_positions import prepare_uninspected_main
+    from config.v2_config import V2Config
+    from config import paths
     released = tagged_device_seed('cancelled-callback')
     home = tmp_path / 'scheduler-instance'
     shutil.copytree(released, home)
@@ -35,7 +37,10 @@ async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch
     request_id = json.loads((released.parent / 'cancelled-request.json').read_text())
     private = mobile_store_path()
     assert private.is_relative_to(home) and not private.samefile(released / 'state/mobile/mobile.sqlite3')
-    ensure_sqlite_state()
+    assert paths.get_config_path().resolve().is_relative_to(home.resolve())
+    cfg = V2Config.default()
+    cfg.save()
+    prepare_uninspected_main(cfg, paths.get_sqlite_state_path())
     before_runs = runs()
     def saved():
         # Observe the released file read-only, independently of either product opener.

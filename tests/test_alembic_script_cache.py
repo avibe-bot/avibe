@@ -24,6 +24,7 @@ from alembic.script import ScriptDirectory
 from alembic.util import pyfiles
 
 from storage import migrations
+from storage.device_migration_target import device_boundary
 from storage.compatibility import BRIDGE_REVISION, CompatibilityEpochError
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -120,11 +121,13 @@ def test_run_migrations_does_not_reload_graph_or_reparse_epochs_per_step(
     modern_revisions = sum(1 for _ in installed.walk_revisions(base=BRIDGE_REVISION))
     assert modern_revisions >= 10
 
-    # Without caching, env.py called from_config once per modern step (~34x) and
-    # declared_migration_epoch O(N^2) times (~500+). With caching, from_config is
-    # only called once for _installed_script_directory plus once per command.upgrade
-    # (1 or 2 hops), and each modern file is AST-parsed at most once.
-    assert from_config_calls <= 3
+    # Fresh installation commits the parent, cuts over, then reaches head in a
+    # single upgrade if it lies beyond the cut, regardless of later step count.
+    cut = device_boundary(installed)
+    assert cut is not None
+    upgrade_frames = len({cut.down_revision, cut.revision, installed.get_current_head()})
+    # One cold installed-directory lookup plus at most one load per command.upgrade.
+    assert from_config_calls <= 1 + upgrade_frames
     assert load_calls <= (from_config_calls * total_revisions) + 4
     assert epoch_parse_calls <= modern_revisions
 
@@ -137,7 +140,7 @@ def test_run_migrations_does_not_reload_graph_or_reparse_epochs_per_step(
     db2 = tmp_path / "second.sqlite"
     migrations.run_migrations(db2)
 
-    assert from_config_calls <= 2
+    assert from_config_calls <= upgrade_frames
     assert load_calls <= (from_config_calls * total_revisions) + 4
     assert epoch_parse_calls == 0
 

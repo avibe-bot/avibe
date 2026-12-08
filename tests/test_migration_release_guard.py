@@ -842,15 +842,32 @@ def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('held_parent', [False, True], ids=['released-0025', 'held-0106'])
-def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypatch, successor, held_parent):
+def test_background_store_constructor_initializes_absent_registry_at_head(tmp_path, monkeypatch):
+    from contextlib import closing
+    from config import paths
+    from storage import background
+    from tests.fixtures.registry_positions import installed_head
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'new-instance'))
+    db = paths.get_sqlite_state_path()
+    assert not db.exists()
+    with closing(background.SQLiteBackgroundTaskStore(db)):
+        assert guard.stamped_revision(db) == installed_head()
+        assert background_tables_ready(db)
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('held_parent', [False, True], ids=['released-0025', 'held-0106-refuses-before-preparation'])
+def test_service_prepares_missing_ordinary_schema_before_background_store_opens(tmp_path, monkeypatch, successor, held_parent):
     from contextlib import closing
     from config import paths
     from config.v2_config import V2Config
     from core import device_channel_release
     from storage import background, migrations
     from tests.fixtures.post_cut_graph import NEXT
-    from tests.fixtures.registry_positions import PARENT, installed_head, seed_empty_predecessor
+    from tests.fixtures.registry_positions import (
+        PARENT, assert_refusal_preserved_database, installed_head, seed_empty_predecessor, sqlite_file_snapshot,
+    )
     from tests.test_sqlite_migration_preflight import _snapshot
     from vibe import runtime
     import main
@@ -864,9 +881,15 @@ def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypa
         seed_empty_predecessor(db, test_root=tmp_path)
         missing = {'opener_fixture'}
         assert guard.stamped_revision(db) == PARENT and missing.isdisjoint(guard.table_names(db))
+        # _snapshot opens SQLite. Take both physical observations outside that reader,
+        # so only the refused constructor can create files between them.
         before = _snapshot(db)
+        physical = sqlite_file_snapshot(db)
+        assert set(physical) == {db.name}  # closed WAL-mode home, initially no sidecars
+        assert physical[db.name][18:20] == b'\x02\x02'
         with pytest.raises(migrations.ServiceUpdatePending) as pending:
             background.SQLiteBackgroundTaskStore(db)
+        assert_refusal_preserved_database(db, physical)
         assert pending.value.code == 'service_update_pending'
         assert _snapshot(db) == before
         expected = NEXT

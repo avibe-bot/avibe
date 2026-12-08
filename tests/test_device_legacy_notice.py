@@ -68,7 +68,7 @@ def test_schedule_notice_facts_do_not_require_attachment(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
-def test_notice_debt_is_exact_and_crash_safe(seal_home, monkeypatch, tagged_device_seed, tmp_path):
+def test_notice_debt_is_exact_and_crash_safe(seal_home, monkeypatch, tagged_device_seed, tmp_path, original_cut_graph):
     released = tagged_device_seed('notice-debt')
     home = tmp_path / 'notice-instance'
     shutil.copytree(released, home)

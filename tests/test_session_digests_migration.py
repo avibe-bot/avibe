@@ -57,7 +57,7 @@ def _digests(path) -> dict:
         return {row[0]: row[1:] for row in rows}
 
 
-def test_upgrade_gives_each_session_its_latest_checkpoint_memory(tmp_path):
+def test_upgrade_gives_each_session_its_latest_checkpoint_memory(tmp_path, historical_parent_graph):
     path = tmp_path / "state.sqlite"
     migrations.run_migrations(path, revision=PREVIOUS_REVISION)
     with sqlite3.connect(path) as conn:

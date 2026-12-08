@@ -65,7 +65,8 @@ async def _restore(backend, session_id=SESSION):
     return tracker
 
 
-async def test_break_details_survive_compact_restart_and_the_cache_report(backend, monkeypatch, precut_registry):
+@pytest.mark.usefixtures('historical_parent_writer')
+async def test_break_details_survive_compact_restart_and_the_cache_report(backend, monkeypatch):
     from datetime import datetime, timezone
 
     from config.paths import get_sqlite_state_path
