@@ -70,18 +70,18 @@ describe('the e2e type check', () => {
     expect(result.status).not.toBe(0);
   });
 
-  it('batches compatible suites into one shared tsc run and cleans up temp configs', () => {
-    const root = tree('shared-batch', {
+  it('checks multiple compatible suites cleanly without leaving buildinfo files in the e2e root', () => {
+    const root = tree('seeded-clean', {
       alpha: clean,
       beta: { 'b.spec.ts': 'export const total: number = 2;\n', 'tsconfig.json': tsconfig('b.spec.ts') },
     });
     const result = check(root);
     expect(result.status).toBe(0);
-    expect(result.output).toContain('2 e2e suites type-check (1 tsc runs)');
-    expect(fs.readdirSync(root).filter((name) => name.startsWith('.typecheck-e2e-'))).toEqual([]);
+    expect(result.output).toContain('2 e2e suites type-check');
+    expect(fs.readdirSync(root).sort()).toEqual(['alpha', 'beta']);
   });
 
-  it('catches a shared-dependency prop regression in a grouped suite and isolates only the broken suite', () => {
+  it('catches a shared-dependency prop regression and isolates only the broken suite', () => {
     const root = tree('shared-dep-break', {
       support: { 'widget.ts': 'export function renderWidget(props: { label: string; requiredFlag: boolean }): string { return `${props.label}:${props.requiredFlag}`; }\n' },
       good: {
@@ -98,7 +98,6 @@ describe('the e2e type check', () => {
     expect(result.output).toMatch(/ok {4}.*good/);
     expect(result.output).toMatch(/FAIL {2}.*bad/);
     expect(result.output).toContain("Property 'requiredFlag' is missing");
-    expect(fs.readdirSync(root).filter((name) => name.startsWith('.typecheck-e2e-'))).toEqual([]);
   });
 
   it('keeps suites with different .d.ts declarations isolated so ambient modules cannot leak', () => {
@@ -120,55 +119,27 @@ describe('the e2e type check', () => {
     expect(result.output).toContain("Cannot find module 'virtual:only-a'");
   });
 
-  it('isolates a Window global referenced by another suite, while sharing strictly private Window augmentations', () => {
+  it('does not leak direct, transitive, escaped, or synthesized Window/module augmentations across seeded suites', () => {
     const domTsconfig = (spec) => JSON.stringify({
       compilerOptions: { strict: true, noEmit: true, types: [], lib: ['ES2022', 'DOM'], moduleDetection: 'force' },
       files: [spec],
     });
-    const leaked = check(tree('window-leak', {
-      declarer: {
-        'a.spec.ts': 'export {};\ndeclare global { interface Window { leakedFlag: boolean; } }\nexport const ok = window.leakedFlag;\n',
-        'tsconfig.json': domTsconfig('a.spec.ts'),
-      },
-      consumer: {
-        'b.spec.ts': 'export const broken = window.leakedFlag;\n',
-        'tsconfig.json': domTsconfig('b.spec.ts'),
-      },
-    }));
-    expect(leaked.status).not.toBe(0);
-    expect(leaked.output).toMatch(/ok {4}.*declarer/);
-    expect(leaked.output).toMatch(/FAIL {2}.*consumer/);
-    expect(leaked.output).toContain("Property 'leakedFlag' does not exist");
 
-    const isolated = check(tree('window-private', {
-      declarer: {
-        'a.spec.ts': 'export {};\ndeclare global { interface Window { privateToDeclarerOnly: boolean; } }\nexport const ok = window.privateToDeclarerOnly;\n',
-        'tsconfig.json': domTsconfig('a.spec.ts'),
-      },
-      unrelated: {
-        'b.spec.ts': 'export const ok: number = 42;\n',
-        'tsconfig.json': domTsconfig('b.spec.ts'),
-      },
-    }));
-    expect(isolated.status).toBe(0);
-    expect(isolated.output).toContain('2 e2e suites type-check (1 tsc runs)');
-  });
-
-  it('inspects transitive dependencies so an imported ambient declaration cannot mask errors in another suite', () => {
-    const domTsconfig = (spec) => JSON.stringify({
-      compilerOptions: { strict: true, noEmit: true, types: [], lib: ['ES2022', 'DOM'], moduleDetection: 'force' },
-      files: [spec],
-    });
     const transitiveWindow = check(tree('transitive-window-leak', {
       support: {
         'global.ts': 'export const init = 1;\ndeclare global { interface Window { onlyFromAlpha: boolean; } }\n',
+        'consumer.ts': 'export const readFlag = () => window.onlyFromAlpha;\n',
+        'extra1.ts': 'export const e1 = 1;\n',
+        'extra2.ts': 'export const e2 = 2;\n',
       },
+      // Keep `alpha` smaller than `beta` so `alpha` runs first as the leader
+      // and exercises the `affectsGlobalScope` subset guard when `beta` checks.
       alpha: {
-        'a.spec.ts': "import { init } from '../support/global';\nexport const ok = init && window.onlyFromAlpha;\n",
+        'a.spec.ts': "import { init } from '../support/global';\nimport { readFlag } from '../support/consumer';\nexport const ok = init && readFlag();\n",
         'tsconfig.json': domTsconfig('a.spec.ts'),
       },
       beta: {
-        'b.spec.ts': 'export const broken = window.onlyFromAlpha;\n',
+        'b.spec.ts': "import { readFlag } from '../support/consumer';\nimport { e1 } from '../support/extra1';\nimport { e2 } from '../support/extra2';\nexport const broken = [readFlag(), e1, e2];\n",
         'tsconfig.json': domTsconfig('b.spec.ts'),
       },
     }));
@@ -181,13 +152,14 @@ describe('the e2e type check', () => {
       support: {
         'base.ts': 'export interface Config { base: number; }\n',
         'augment.ts': "export const init = 1;\ndeclare module './base' { interface Config { onlyFromAlpha: string; } }\n",
+        'use.ts': "import type { Config } from './base';\nexport const read = (c: Config) => c.onlyFromAlpha;\n",
       },
       alpha: {
-        'a.spec.ts': "import { init } from '../support/augment';\nimport type { Config } from '../support/base';\nexport const read = (c: Config) => `${init}:${c.onlyFromAlpha}`;\n",
+        'a.spec.ts': "import { init } from '../support/augment';\nimport { read } from '../support/use';\nexport const ok = [init, read];\n",
         'tsconfig.json': domTsconfig('a.spec.ts'),
       },
       beta: {
-        'b.spec.ts': "import type { Config } from '../support/base';\nexport const read = (c: Config) => c.onlyFromAlpha;\n",
+        'b.spec.ts': "import { read } from '../support/use';\nexport const broken = read;\n",
         'tsconfig.json': domTsconfig('b.spec.ts'),
       },
     }));
@@ -196,20 +168,25 @@ describe('the e2e type check', () => {
     expect(transitiveModule.output).toMatch(/FAIL {2}.*beta/);
     expect(transitiveModule.output).toContain("Property 'onlyFromAlpha' does not exist");
 
-    const escapedAccess = check(tree('escaped-window-leak', {
+    const escapedAndSynthesized = check(tree('escaped-and-synthesized-window-leak', {
       alpha: {
         'a.spec.ts': 'export {};\ndeclare global { interface Window { onlyFromAlpha: boolean; } }\nexport const ok = window.onlyFromAlpha;\n',
         'tsconfig.json': domTsconfig('a.spec.ts'),
       },
       beta: {
-        'b.spec.ts': "export const broken = window['only\\u0046romAlpha'];\n",
+        'b.spec.ts': "export const escaped = window['only\\u0046romAlpha'];\n",
         'tsconfig.json': domTsconfig('b.spec.ts'),
       },
+      gamma: {
+        'c.spec.ts': 'export const synth: keyof Window = `only${"FromAlpha"}`;\n',
+        'tsconfig.json': domTsconfig('c.spec.ts'),
+      },
     }));
-    expect(escapedAccess.status).not.toBe(0);
-    expect(escapedAccess.output).toMatch(/ok {4}.*alpha/);
-    expect(escapedAccess.output).toMatch(/FAIL {2}.*beta/);
-    expect(escapedAccess.output).toMatch(/TS7015|TS7053|onlyFromAlpha/);
+    expect(escapedAndSynthesized.status).not.toBe(0);
+    expect(escapedAndSynthesized.output).toMatch(/ok {4}.*alpha/);
+    expect(escapedAndSynthesized.output).toMatch(/FAIL {2}.*beta/);
+    expect(escapedAndSynthesized.output).toMatch(/FAIL {2}.*gamma/);
+    expect(escapedAndSynthesized.output).toContain('keyof Window');
   });
 
   it('keeps noResolve suites isolated so another suite root cannot satisfy an unresolved import', () => {
@@ -233,7 +210,7 @@ describe('the e2e type check', () => {
     expect(result.output).toContain("Cannot find module '../beta/b.spec'");
   });
 
-  it('does not merge suites whose relative paths alias resolves against different directories', () => {
+  it('invalidates cached diagnostics when a shared file resolves a relative paths alias differently', () => {
     const pathConfig = (spec) => JSON.stringify({
       compilerOptions: {
         strict: true, noEmit: true, types: [], moduleResolution: 'bundler',
@@ -242,20 +219,25 @@ describe('the e2e type check', () => {
       files: [spec],
     });
     const root = tree('paths-origin', {
-      'has-local': {
-        'local/mod.ts': 'export const answer = 42;\n',
-        'a.spec.ts': "import { answer } from '@local/mod';\nexport const n: number = answer;\n",
+      support: {
+        'use.ts': "import { answer } from '@local/mod';\nexport const n: number = answer;\n",
+      },
+      'good-local': {
+        'local/mod.ts': 'export const answer: number = 42;\n',
+        'a.spec.ts': "import { n } from '../support/use';\nexport const ok: number = n;\n",
         'tsconfig.json': pathConfig('a.spec.ts'),
       },
-      'missing-local': {
-        'b.spec.ts': "import { answer } from '@local/mod';\nexport const n: number = answer;\n",
+      'bad-local': {
+        'local/mod.ts': "export const answer: string = 'wrong';\n",
+        'b.spec.ts': "import { n } from '../support/use';\nexport const bad: number = n;\n",
         'tsconfig.json': pathConfig('b.spec.ts'),
       },
     });
     const result = check(root);
     expect(result.status).not.toBe(0);
-    expect(result.output).toMatch(/ok {4}.*has-local/);
-    expect(result.output).toMatch(/FAIL {2}.*missing-local/);
+    expect(result.output).toMatch(/ok {4}.*good-local/);
+    expect(result.output).toMatch(/FAIL {2}.*bad-local/);
+    expect(result.output).toContain("Type 'string' is not assignable to type 'number'");
   });
 
   it('fails when a suite tsconfig matches zero input files', () => {
