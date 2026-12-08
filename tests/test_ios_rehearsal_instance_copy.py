@@ -95,6 +95,45 @@ for x in [195.0, 243.75] {
 for x in [45.0, 80.0, 330.0] {
     precondition(!P.isCenterTabHorizontalPosition(candidateMidX: x, inboxMidX: 45, barMinX: 0, barWidth: 390))
 }
+// Only exact transient snapshot/query families may invalidate a main landing sample.
+for message in [
+    "Timed out while evaluating UI query.",
+    "Failed to get matching snapshots: Timed out while evaluating UI query.",
+    "Error getting main window -25204",
+    "Failed to get matching snapshot: kAXErrorCannotComplete",
+    "Failed to get matching snapshot: AX error -25204.",
+] {
+    precondition(P.isToleratedAXSnapshotCompactDescription(message))
+}
+for message in [
+    "Timed out waiting for app to idle",
+    "Timed out while evaluating UI queryable",
+    "Failed to get matching snapshot: Error getting main window kAXErrorServerNotFound",
+    "Failed to get matching snapshot: kAXErrorInvalidUIElement",
+    "Failed to get matching snapshot: AX error -25205",
+    "Failed to get matching snapshot: AX error -252040",
+    "Failed to get matching snapshot: kAXErrorCannotCompleteExtra",
+    "Failed to get matching snapshot: Application is not running",
+    "No matches for 'Timed out while evaluating UI query.'",
+    "kAXErrorCannotComplete",
+] {
+    precondition(!P.isToleratedAXSnapshotCompactDescription(message))
+}
+precondition(P.saturatingAddAXIssues(0, delta: 1) == 1)
+precondition(P.saturatingAddAXIssues(98, delta: 1) == 99)
+precondition(P.saturatingAddAXIssues(99, delta: 1) == 99)
+var stability = RehearsalOpenInstanceStability(deadline: 60, requiredStableSeconds: 3)
+func member(_ time: TimeInterval, loading: Bool = false, awaiting: Bool = false) -> String? {
+    stability.recordCleanSample(landing: "workbench_member", loading: loading, awaiting: awaiting, at: time)
+}
+precondition(member(10) == nil && member(12.9) == nil)
+stability.reset() // The failed sample between the two clean streaks contributes no evidence.
+precondition(member(13.01) == nil && member(15.9) == nil && member(16.1) == "workbench_member")
+precondition(member(17, loading: true) == nil && member(17.1) == nil)
+precondition(member(20.2, awaiting: true) == nil && member(20.3) == nil)
+precondition(stability.recordCleanSample(landing: "workbench", loading: false, awaiting: false, at: 24) == nil)
+precondition(member(56.5) == nil && member(59) == nil && member(60) == nil)
+precondition(stability.canTapStrictContinue(at: 59.999) && !stability.canTapStrictContinue(at: 60))
 print("instance-predicates=ok")
 ''', encoding="utf-8")
     result = subprocess.run([swift, str(script)], capture_output=True, check=False, timeout=35,
