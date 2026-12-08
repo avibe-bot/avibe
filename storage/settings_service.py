@@ -219,7 +219,7 @@ class SQLiteSettingsService:
         # General config still accepts Editor preferences and may round-trip
         # the legacy Discord scope projection. HTTP/API management callers
         # require Member before entering; every non-owner preserves access here.
-        context = require_instance_role(user_context, "editor")
+        context = require_instance_role(user_context, "member")
         draft = state
         saved_bindings: list[tuple[ChannelSettings | UserSettings, RoutingSettings]] = []
         with self.engine.begin() as conn:

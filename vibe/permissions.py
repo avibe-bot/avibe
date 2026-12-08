@@ -35,7 +35,9 @@ _ACCESS_MODES = frozenset({"allowlist", "public"})
 _PERMISSION_AUTHORITIES = frozenset({"instance", "cloud"})
 _REQUIRED_PERMISSION_CAPABILITY = "instance.permissions.read"
 _PRINCIPAL_KINDS = frozenset({"email", "email_domain", "organization_group"})
-_ACCESS_ROLES = frozenset({"viewer", "editor", "member"})
+# Cloud allowlist wire values, not instance authorization roles. Keep the old
+# value round-trippable until the cloud changes its writers and the UI follows.
+_CLOUD_ACCESS_ENTRY_ROLES = frozenset({"viewer", "editor", "member"})
 _PROJECT_ACCESS_ROLES = frozenset({"viewer", "editor"})
 _ORGANIZATION_ROLES = frozenset({"owner", "admin", "member"})
 _PROJECT_ACCESS_MODES = frozenset({"inherit", "restricted"})
@@ -253,7 +255,7 @@ def _validate_access_entries(value: Any) -> list[Any]:
         _require_keys(entry, "kind", "value", "role")
         _require_enum(entry["kind"], _PRINCIPAL_KINDS)
         _require_nonempty_string(entry["value"])
-        _require_enum(entry["role"], _ACCESS_ROLES)
+        _require_enum(entry["role"], _CLOUD_ACCESS_ENTRY_ROLES)
         identities.append(_principal_identity(entry["kind"], entry["value"]))
     _require_unique_identities(identities)
     return entries

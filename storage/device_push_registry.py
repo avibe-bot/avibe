@@ -6,6 +6,7 @@ from sqlalchemy.dialects.sqlite import insert
 from storage.models import remote_device_sessions as sessions
 from storage.models import remote_device_push_links as links, web_push_subscriptions as push
 from storage import web_push_service
+from vibe.authorization import normalize_instance_role
 from vibe.device_metadata import describe, device_key
 
 
@@ -14,7 +15,7 @@ def attest(conn, row, session, binding, subject, logical_id, email, login_role):
         binding=binding,
         subject=subject,
         email=email,
-        login_role=login_role,
+        login_role=normalize_instance_role(login_role) or login_role,
         push_id=row["device_id"],
         session_id=session,
         device_id=logical_id,
@@ -101,7 +102,10 @@ def join_devices(conn, grouped, binding, subject, owner):
             id=key,
             kind=metadata["kind"],
             display_name=row.device_label or metadata["display_name"],
-            account={"subject": row.subject, "email": row.email, "login_role": row.login_role} if row.subject else None,
+            account={
+                "subject": row.subject, "email": row.email,
+                "login_role": normalize_instance_role(row.login_role),
+            } if row.subject else None,
             app_version=metadata["app_version"],
             system_version=None,
             signed_in_at=None,
@@ -165,7 +169,7 @@ def stop_targets(conn, binding, subject, owner, caller, device_id, keep_device, 
         label = (meta['kind'], row.device_label or meta['display_name'])
         if row.logical_id:
             # With the role its proven account signed in with, for the receipt.
-            stopped[(row.logical_id, row.subject)] = (*label, row.login_role)
+            stopped[(row.logical_id, row.subject)] = (*label, normalize_instance_role(row.login_role))
         else:
             group = _legacy_key(binding, row)
             if group not in legacy or row.id < legacy[group][0]:
@@ -193,7 +197,8 @@ def stop_targets(conn, binding, subject, owner, caller, device_id, keep_device, 
             conn.execute(
                 links.update()
                 .where(links.c.subscription_id == row.id)
-                .values(session_id=survivor[0], device_id=survivor[1], email=email, login_role=role)
+                .values(session_id=survivor[0], device_id=survivor[1], email=email,
+                        login_role=normalize_instance_role(role) or role)
             )
         else:
             web_push_service.disable_subscription(conn, endpoint=row.endpoint, user_key=row.user_key)
