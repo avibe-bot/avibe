@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { MobileBotCenter } from '../../src/components/MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from '../../src/components/voice/MainBotVoice';
+import { VoiceCard } from '../../src/components/voice/VoiceCard';
 import { useHoldToTalk } from '../../src/components/voice/useHoldToTalk';
 import { BotHoldProvider } from '../../src/components/workbench/bots/BotHold';
 import { BotStrip } from '../../src/components/workbench/bots/BotStrip';
@@ -243,13 +244,48 @@ export function BotStripHarness() {
   );
 }
 
-const surface = new URLSearchParams(location.search).get('surface');
+/** Isolated VoiceCard header layout harness (`?surface=card-header&lang=zh|en`) at 390 px width. */
+function VoiceCardHeaderHarness() {
+  const params = new URLSearchParams(location.search);
+  const lang = params.get('lang') === 'zh' ? 'zh' : 'en';
+  const title60 = 'Issue #4696: config.json schema migration and fallback tests';
+  const title = lang === 'zh' ? `发到「${title60}」` : `To “${title60}”`;
+  return (
+    <div className="flex w-[390px] flex-col gap-4 bg-background p-5">
+      <div data-card-case="session-locked">
+        <VoiceCard to={{ name: title60, title }} phase="locked" text="测试语音输入" seconds={6} />
+      </div>
+      <div data-card-case="session-near-cap">
+        <VoiceCard to={{ name: title60, title }} phase="locked" text="测试语音输入" seconds={280} />
+      </div>
+      <div data-card-case="session-holding">
+        <VoiceCard to={{ name: title60, title }} phase="recording" text="测试语音输入" seconds={6} />
+      </div>
+      <div data-card-case="avatar-locked">
+        <VoiceCard to={{ name: title60, avatar: { kind: 'mascot' }, title }} phase="locked" text="测试语音输入" seconds={6} />
+      </div>
+      <div data-card-case="session-interrupted">
+        <VoiceCard to={{ name: title60, title }} phase="interrupted" text="测试语音输入" seconds={6} reason="dropped" />
+      </div>
+    </div>
+  );
+}
+
+const params = new URLSearchParams(location.search);
+const surface = params.get('surface');
+if (params.get('lang') === 'zh') await i18n.changeLanguage('zh');
 // The app loads these with the chat page and the first-screen prefetch.
 await loadDeferredParts();
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ToastProvider>
-      {surface === 'center' ? <MainBotCenterHarness /> : surface === 'strip' ? <BotStripHarness /> : <VoiceShortcutHarness />}
+      {surface === 'card-header'
+        ? <VoiceCardHeaderHarness />
+        : surface === 'center'
+          ? <MainBotCenterHarness />
+          : surface === 'strip'
+            ? <BotStripHarness />
+            : <VoiceShortcutHarness />}
     </ToastProvider>
   </StrictMode>,
 );

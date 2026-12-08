@@ -132,16 +132,15 @@ export function VoiceCard({
           {to.avatar !== undefined ? (
             <BotAvatar avatar={to.avatar} name={to.name} size={22} />
           ) : (
-            <span className="grid size-5.5 place-items-center rounded-full bg-surface-2 text-muted">
+            <span className="grid size-5.5 shrink-0 place-items-center rounded-full bg-surface-2 text-muted">
               <MessagesSquare className="size-3" />
             </span>
           )}
-          <span className="min-w-0 truncate font-semibold text-foreground">{to.title ?? t('voice.to', { name: to.name })}</span>
-          <span className="flex-1" />
+          <span className="min-w-0 flex-1 truncate font-semibold text-foreground">{to.title ?? t('voice.to', { name: to.name })}</span>
           {locked ? (
             <span
               className={clsx(
-                'inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 font-bold',
+                'inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 font-bold',
                 nearCap
                   ? 'border-gold/45 bg-gold-soft text-gold-ink'
                   : 'border-mint/40 bg-mint-soft text-mint-ink',
@@ -149,7 +148,7 @@ export function VoiceCard({
             >
               <span
                 className={clsx(
-                  'voice-rec-dot size-2 rounded-full',
+                  'voice-rec-dot size-2 shrink-0 rounded-full',
                   nearCap ? 'bg-gold shadow-glow-dot-gold' : 'bg-mint shadow-glow-xs-mint',
                 )}
                 aria-hidden="true"
@@ -158,9 +157,9 @@ export function VoiceCard({
               <span className="font-mono font-semibold">{clock(seconds)}</span>
             </span>
           ) : interrupted ? (
-            <span className="inline-flex h-6 items-center rounded-full border border-gold/45 bg-gold-soft px-2.5 font-bold text-gold-ink">{t('voice.cutOff')}</span>
+            <span className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded-full border border-gold/45 bg-gold-soft px-2.5 font-bold text-gold-ink">{t('voice.cutOff')}</span>
           ) : (
-            <span className={clsx('font-mono', armed ? 'text-destructive-ink' : 'text-muted')}>{clock(seconds)}</span>
+            <span className={clsx('shrink-0 whitespace-nowrap font-mono', armed ? 'text-destructive-ink' : 'text-muted')}>{clock(seconds)}</span>
           )}
         </div>
         <div className="relative">

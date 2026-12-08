@@ -408,28 +408,67 @@ def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | No
     return cfg
 
 
-@lru_cache(maxsize=4)
-def _installed_script_directory(location: str, versions_mtime: int) -> ScriptDirectory:
-    # An installed binary's graph is immutable. The directory mtime also keeps
-    # isolated source/check-out tests honest when a new revision file is added.
+def _versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int, int, int], ...]:
+    entries: list[tuple[str, int, int, int, int, int]] = []
+    with os.scandir(versions_dir) as it:
+        for entry in it:
+            if entry.name.endswith(".py") and entry.is_file():
+                st = entry.stat()
+                entries.append(
+                    (entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino)
+                )
+    entries.sort()
+    return tuple(entries)
+
+
+@lru_cache(maxsize=8)
+def _installed_script_directory(
+    location: str,
+    versions_fingerprint: tuple[tuple[str, int, int, int, int, int], ...],
+) -> ScriptDirectory:
+    # An installed binary's graph is immutable. Keying on each version file's
+    # stat metadata keeps isolated source/test graphs honest on additions,
+    # deletions, replacements, and in-place edits.
     cfg = Config()
     set_literal_main_option(cfg, "script_location", location)
-    return ScriptDirectory.from_config(cfg)
+    script = ScriptDirectory.from_config(cfg)
+    # Eagerly materialize Alembic's lazy revision map before publishing the
+    # cached instance so concurrent readers never race on its initialization.
+    script.get_heads()
+    return script
 
 
 def _script_directory(cfg: Config) -> ScriptDirectory:
     location = cfg.get_main_option("script_location")
-    if not cfg.get_main_option("version_locations") and location and Path(location).is_dir():
-        return _installed_script_directory(location, (Path(location) / "versions").stat().st_mtime_ns)
+    if (
+        not cfg.get_main_option("version_locations")
+        and not cfg.get_main_option("recursive_version_locations")
+        and not cfg.get_main_option("sourceless")
+        and location
+    ):
+        versions_dir = Path(location) / "versions"
+        if versions_dir.is_dir():
+            return _installed_script_directory(location, _versions_fingerprint(versions_dir))
     return ScriptDirectory.from_config(cfg)
+
+
+@lru_cache(maxsize=512)
+def _cached_file_migration_epoch(
+    path: str, mtime_ns: int, ctime_ns: int, size: int, dev: int, ino: int
+) -> int | None:
+    return declared_migration_epoch(Path(path).read_text(encoding="utf-8"), strict=True)
 
 
 def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -> int:
     """Epoch at an exact bridge-or-later revision set, using the Alembic graph."""
     epochs = []
     for item in script.iterate_revisions(tuple(revisions), BRIDGE_REVISION, inclusive=True):
+        path = Path(item.path)
+        st = path.stat()
         try:
-            epoch = declared_migration_epoch(Path(item.path).read_text(encoding="utf-8"), strict=True)
+            epoch = _cached_file_migration_epoch(
+                str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino
+            )
         except (ValueError, SyntaxError) as exc:
             raise CompatibilityEpochError(f"invalid compatibility_epoch declaration in {item.revision}: {exc}") from exc
         # Module-level annotations/defaults and opaque breaking helpers can
@@ -923,7 +962,7 @@ def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirecto
     if script is None:
         # Normal readiness uses the installed graph, not a URL for a second DB.
         location = alembic_dir()
-        script = _installed_script_directory(str(location), (location / 'versions').stat().st_mtime_ns)
+        script = _installed_script_directory(str(location), _versions_fingerprint(location / 'versions'))
     boundary = device_boundary(script)
     return boundary is not None and epoch >= cut_epoch(boundary)
 
