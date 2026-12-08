@@ -641,7 +641,16 @@ set -eu
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" > "$PRIVATE_DIR/Rehearsal.xcresult/private"
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD"
 if [[ "$PAUSE_AT" == xcodebuild ]]; then
-  trap 'printf "terminated\\n" > "$STOPPED"; exit 143' TERM
+  on_term() {
+    if [[ "$REWRITE_ON_TERM" == 1 ]]; then
+      /bin/sleep 2
+      /bin/mkdir -p "$PRIVATE_DIR/Rehearsal.xcresult"
+      printf 'synthetic late evidence\\n' > "$PRIVATE_DIR/Rehearsal.xcresult/late"
+    fi
+    printf 'terminated\\n' > "$STOPPED"
+    exit 143
+  }
+  trap on_term TERM
   : > "$READY"
   while :; do /bin/sleep 0.05; done
 fi
@@ -663,11 +672,21 @@ printf '%s\\n' "$SCAN_VERDICT"
 set -eu
 [[ "$1" == simctl && "$3" == synthetic-simulator ]] || exit 2
 [[ -z "${TEST_RUNNER_REHEARSAL_PASSWORD+x}" ]] || { printf 'secret environment\\n' >> "$SIM_CALLS"; exit 2; }
-[[ ! -e "$PRIVATE_DIR/Rehearsal.xcresult" && ! -e "$PRIVATE_DIR/raw-rehearsal.log" && ! -e "$PRIVATE_DIR/password-verdict" ]] || {
-  printf 'private evidence still present\\n' >> "$SIM_CALLS"; exit 2;
-}
+if [[ "$2" == delete && "$WRITE_AT_DELETE" == 1 ]]; then
+  /bin/mkdir -p "$PRIVATE_DIR/Rehearsal.xcresult"
+  printf 'synthetic simulator tail\\n' > "$PRIVATE_DIR/Rehearsal.xcresult/late"
+fi
 printf '%s\\n' "$2" >> "$SIM_CALLS"
 [[ "$2" != delete || "$DELETE_STATUS" == 0 ]]
+""",
+        "rm": """#!/bin/bash
+set -eu
+/bin/rm "$@"
+if [[ "$REWRITE_ON_FIRST_SWEEP" == 1 && "$*" == *Rehearsal.xcresult* && ! -e "$REWROTE" ]]; then
+  : > "$REWROTE"
+  /bin/mkdir "$PRIVATE_DIR/Rehearsal.xcresult"
+  printf 'synthetic late evidence\\n' > "$PRIVATE_DIR/Rehearsal.xcresult/late"
+fi
 """,
     }.items():
         tool = tools / name
@@ -678,7 +697,9 @@ printf '%s\\n' "$2" >> "$SIM_CALLS"
         "TEST_RUNNER_REHEARSAL_PASSWORD": MARKER, "SCAN_PYTHON": str(tools / "scan"),
         "GITHUB_OUTPUT": str(tmp_path / "output"), "GITHUB_ENV": str(tmp_path / "env"),
         "SIM_CALLS": str(tmp_path / "sim-calls"), "READY": str(tmp_path / "ready"), "STOPPED": str(tmp_path / "stopped"),
-        "PAUSE_AT": "", "XCODE_STATUS": "0", "SCAN_VERDICT": "false", "DELETE_STATUS": "0",
+        "PAUSE_AT": "", "REWRITE_ON_TERM": "0", "WRITE_AT_DELETE": "0", "REWRITE_ON_FIRST_SWEEP": "0",
+        "REWROTE": str(tmp_path / "rewrote"),
+        "XCODE_STATUS": "0", "SCAN_VERDICT": "false", "DELETE_STATUS": "0",
     }
     steps = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
     sign_in, = (step["run"] for step in steps if step.get("id") == "signin")
@@ -706,6 +727,8 @@ def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, delete=T
     ({"SCAN_VERDICT": "true"}, "true", "passed"),
     ({"SCAN_VERDICT": "synthetic private line"}, "unknown", "passed"),
     ({"DELETE_STATUS": "1"}, "false", "failed"),
+    ({"WRITE_AT_DELETE": "1"}, "false", "passed"),
+    ({"REWRITE_ON_FIRST_SWEEP": "1"}, "unknown", "passed"),
 ])
 def test_credential_step_removes_private_evidence_and_preserves_closed_status(credential_step, tool_result, scan, status):
     env, sign_in, _ = credential_step
@@ -715,11 +738,13 @@ def test_credential_step_removes_private_evidence_and_preserves_closed_status(cr
                               scan=scan, status=status, delete=env["DELETE_STATUS"] == "0")
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
-@pytest.mark.parametrize("phase", ["xcodebuild", "scan"])
-def test_credential_step_cleans_up_when_interrupted(credential_step, signum, phase):
+@pytest.mark.parametrize(("signum", "phase", "rewrite"), [
+    (sig, stage, False) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) for stage in ("xcodebuild", "scan")
+] + [(signal.SIGTERM, "xcodebuild", True)])
+def test_credential_step_cleans_up_when_interrupted(credential_step, signum, phase, rewrite):
     env, sign_in, _ = credential_step
     env["PAUSE_AT"] = phase
+    env["REWRITE_ON_TERM"] = str(int(rewrite))
     with subprocess.Popen(["/bin/bash", "-c", sign_in], env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, start_new_session=True) as shell:
         try:
@@ -728,9 +753,9 @@ def test_credential_step_cleans_up_when_interrupted(credential_step, signum, pha
                 time.sleep(0.01)
             assert Path(env["READY"]).exists()
             shell.send_signal(signum)
-            stdout, stderr = shell.communicate(timeout=4)
-            # File removal alone does not prove that the active tool was stopped.
-            deadline = time.monotonic() + 2
+            stdout, stderr = shell.communicate(timeout=8)
+            # Wait for the stub's last write before checking that nothing survives.
+            deadline = time.monotonic() + 4
             while not Path(env["STOPPED"]).exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert Path(env["STOPPED"]).read_text() == "terminated\n"

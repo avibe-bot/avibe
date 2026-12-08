@@ -362,27 +362,80 @@ jobs:
           status=failed
           scan=unknown
           child=
+          interrupted=0
+          wait_for_exit() {
+            local pid="$1" deadline=$((SECONDS + $2))
+            while kill -0 "$pid" 2>/dev/null; do
+              (( SECONDS < deadline )) || return 1
+              sleep 0.1
+            done
+          }
+          stop_child() {
+            local pid="$1"
+            kill -TERM "$pid" 2>/dev/null || true
+            if ! wait_for_exit "$pid" 10; then
+              kill -KILL "$pid" 2>/dev/null || true
+              wait_for_exit "$pid" 2 || return 1
+            fi
+            wait "$pid" || true  # Reap without replacing the closed verdict with a tool exit code.
+          }
+          simctl_bounded() {
+            local pid
+            /usr/bin/xcrun simctl "$@" >/dev/null 2>&1 &
+            pid=$!
+            if ! wait_for_exit "$pid" 8; then
+              kill -KILL "$pid" 2>/dev/null || true
+              if wait_for_exit "$pid" 2; then wait "$pid" || true; fi
+              return 1
+            fi
+            wait "$pid"
+          }
+          evidence_remains() {
+            local path
+            for path in "$@"; do
+              if [[ -e "$path" || -L "$path" ]]; then return 0; fi
+            done
+            return 1
+          }
           cleanup() {
+            # A second cancellation must not interrupt cleanup or turn the job green.
+            trap 'interrupted=1' INT TERM HUP
             unset TEST_RUNNER_REHEARSAL_PASSWORD
-            if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; fi
-            # Unlink the private evidence first; remove the app/simulator next to stop any test descendants.
-            rm -rf -- "$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" \
-              "$PRIVATE_DIR/password-verdict" >/dev/null 2>&1 || scan=unknown
-            printf '[rehearsal] password_in_results=%s\n' "$scan"
-            # The final always() step also sweeps in case this step was killed.
-            /usr/bin/xcrun simctl terminate "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
-            /usr/bin/xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
-            /usr/bin/xcrun simctl shutdown "$SIMULATOR_ID" >/dev/null 2>&1 || true
-            if /usr/bin/xcrun simctl delete "$SIMULATOR_ID" >/dev/null 2>&1; then
-              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV"
+            if [[ -n "$child" ]] && ! stop_child "$child"; then
+              scan=unknown
+              status=failed
+            fi
+            # Stop writers before unlinking evidence. The final always() sweep
+            # still covers an uncatchable kill or runner interruption.
+            simctl_bounded terminate "$SIMULATOR_ID" bot.avibe.ios || true
+            simctl_bounded uninstall "$SIMULATOR_ID" bot.avibe.ios || true
+            simctl_bounded shutdown "$SIMULATOR_ID" || true
+            if simctl_bounded delete "$SIMULATOR_ID"; then
+              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || status=failed
             else
               status=failed
             fi
-            printf 'password_scan=%s\ntest_status=%s\n' "$scan" "$status" >> "$GITHUB_OUTPUT"
+            local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/password-verdict")
+            if (( interrupted )) || [[ "$scan" != false ]]; then
+              evidence+=("$PRIVATE_DIR/safe-rehearsal.log")
+            fi
+            rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || scan=unknown
+            if evidence_remains "${evidence[@]}"; then
+              # Bytes written after the first sweep were not covered by the scan.
+              scan=unknown
+              rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || true
+              if evidence_remains "${evidence[@]}"; then status=failed; fi
+            fi
+            if (( interrupted )); then scan=unknown; status=failed; fi
+            if [[ "$scan" != false ]]; then
+              rm -f -- "$PRIVATE_DIR/safe-rehearsal.log" >/dev/null 2>&1 || scan=unknown
+            fi
+            printf '[rehearsal] password_in_results=%s\n' "$scan"
+            printf 'password_scan=%s\ntest_status=%s\n' "$scan" "$status" >> "$GITHUB_OUTPUT" || exit 1
             [[ "$scan" == false && "$status" == passed ]] || exit 1
           }
-          trap cleanup EXIT
-          trap 'scan=unknown; status=failed; exit 1' INT TERM HUP
+          trap 'cleanup 2>/dev/null' EXIT
+          trap 'interrupted=1; scan=unknown; status=failed; exit 1' INT TERM HUP
           # Only the prebuilt XCTest invocation and the private in-memory scanner receive the password.
           /usr/bin/xcodebuild \
             -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
