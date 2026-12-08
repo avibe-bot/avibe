@@ -52,6 +52,7 @@ jobs:
   testflight:
     needs: source
     if: github.ref == 'refs/heads/master'
+    environment: ios-release
     runs-on: xcode-27
     timeout-minutes: 120
     env:
