@@ -91,6 +91,16 @@ def test_non_pr_modes_never_use_tia(tmp_path: Path, mode: str) -> None:
     assert plan.selected_files == ()
 
 
+def test_added_revision_runs_installed_predecessor_classification():
+    from scripts.ci_fast_pr import selected
+
+    scope = _scope('storage/alembic/versions/20991231_9999_future.py', status='A')
+    assert 'unit-test-shards' in selected(scope)[1]
+    plan = select_unit_tests(mode='PR', portfolio=True, unit_job_route='run', scope=scope, repo_root=ROOT)
+    assert plan.mode == 'full'
+    assert ROOT / 'tests/test_sqlite_predecessor_contract.py' in discover_unit_test_files(ROOT / 'tests')
+
+
 def test_pr_without_fast_pr_enabled_never_uses_tia(tmp_path: Path) -> None:
     repo = _make_mini_repo(tmp_path)
     plan = select_unit_tests(

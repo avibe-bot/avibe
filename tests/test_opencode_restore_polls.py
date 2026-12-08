@@ -1784,7 +1784,9 @@ def test_a_restore_whose_publication_fails_leaves_no_poll_task_waiting_on_it() -
         with pytest.raises(RuntimeError, match="database is locked"):
             await agent.restore_active_polls()
         handed_off = dict(agent._active_requests)
-        await asyncio.wait(handed_off.values(), timeout=1.0)
+        # Both tasks may already have released their requests during restore cleanup.
+        if handed_off:
+            await asyncio.wait(handed_off.values(), timeout=1.0)
         left = (
             sorted(key for key, task in handed_off.items() if not task.done()),
             sorted(agent._active_requests),
@@ -1794,7 +1796,8 @@ def test_a_restore_whose_publication_fails_leaves_no_poll_task_waiting_on_it() -
         # Only a task that would wait forever is still running here.
         for task in handed_off.values():
             task.cancel()
-        await asyncio.wait(handed_off.values())
+        if handed_off:
+            await asyncio.wait(handed_off.values())
         await agent.reap_runtime_generations()
         await asyncio.gather(*agent._active_requests.values())
         return left

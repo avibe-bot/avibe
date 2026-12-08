@@ -4099,12 +4099,14 @@ class Handler(BaseHTTPRequestHandler):
 
         def apply():
             global config, gateway, management
-            config = yaml.safe_load(body)
+            updated_config = yaml.safe_load(body)
             if torn and loss == 'refused_keys':
                 # The 3.2.1rc8 race: a later reload kept the port but not the keys.
                 gateway = management = 'engine-default'
             with open('config-reloads', 'a', encoding='utf-8') as handle:
                 handle.write('reload\\n')
+            # Once model queries see this generation, the reload must be countable.
+            config = updated_config
 
         # CPA acknowledges the write and applies it from a debounced watcher.
         threading.Timer({reload_delay!r}, apply).start()

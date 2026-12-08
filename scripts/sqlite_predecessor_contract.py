@@ -48,6 +48,9 @@ WAL_HEADER_BYTES = 32
 SHM_REGION_BYTES = 32 * 1024
 STRICT_PREDECESSOR = 'v3.2.12'
 PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
+# Independent release-proof expectations for revisions strictly after the device cut.
+OPENER_NEEDS_NOTHING = frozenset({'20261209_0108'})  # Five performance indexes; no required schema.
+OPENER_REQUIRES_REFUSAL: frozenset[str] = frozenset()
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
 
@@ -698,9 +701,9 @@ def _valid_wal_header(header: bytes) -> bool:
     return (s0, s1) == (first, second)
 
 
-def _refusal_sidecar_allocation(home: Path, block_size: int) -> int:
+def _ordinary_sidecar_allocation(home: Path, block_size: int) -> int:
     if os.path.lexists(home / REGISTRY_JOURNAL):
-        raise RuntimeError('Rollback journal present around the refused ordinary command')
+        raise RuntimeError('Rollback journal present around the ordinary command')
     total = 0
     for name, max_size in ((REGISTRY_WAL, WAL_HEADER_BYTES), (REGISTRY_SHM, SHM_REGION_BYTES)):
         path = home / name
@@ -713,11 +716,11 @@ def _refusal_sidecar_allocation(home: Path, block_size: int) -> int:
         if name == REGISTRY_WAL and entry.st_size and (
             entry.st_size != WAL_HEADER_BYTES or not _valid_wal_header(path.read_bytes())
         ):
-            raise RuntimeError('Refusal WAL is not empty or a valid zero-frame header')
+            raise RuntimeError('Ordinary command WAL is not empty or a valid zero-frame header')
         allocated = entry.st_blocks * 512
         rounded_limit = ((entry.st_size + block_size - 1) // block_size) * block_size
         if entry.st_size > max_size or allocated > rounded_limit:
-            raise RuntimeError(f'SQLite side file exceeds its refusal allocation bound: {name}')
+            raise RuntimeError(f'SQLite side file exceeds its allocation bound: {name}')
         total += allocated
     return total
 
@@ -747,27 +750,31 @@ def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: i
     if required:
         ignored.add(MIGRATION_LOCK)
     before = _protected_bytes(home, ignore=ignored)
-    before_allocated = _refusal_sidecar_allocation(home, block_size)
+    before_allocated = _ordinary_sidecar_allocation(home, block_size)
     before_lock = _migration_lock_stamp(home, block_size) if required else None
     result = _run_ordinary_cli(python, home, env)
+    if required:
+        try:
+            reason = json.loads(result.stderr)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            reason = None
+        if result.returncode != 1 or result.stdout or not isinstance(reason, dict) or (
+            reason.get('schema_version'), reason.get('ok'), reason.get('kind'), reason.get('code'),
+            reason.get('execution'), reason.get('error')
+        ) != (1, False, 'error', 'service_update_pending', 'not_executed',
+              'Avibe has not finished updating. Restart Avibe, then try again.'):
+            raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
+                               f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
+    elif result.returncode != 0:
+        raise RuntimeError(f'Ordinary command listed as needing nothing but refused or failed: '
+                           f'exit={result.returncode}, stderr={result.stderr!r}')
+    after_allocated = _ordinary_sidecar_allocation(home, block_size)
+    after = _protected_bytes(home, ignore=ignored)
+    if before != after:
+        changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+        raise RuntimeError(f'Ordinary command changed protected bytes: {changed}')
     if not required:
-        if result.returncode != 0:
-            raise RuntimeError(f'Schema-complete ordinary opener was not admitted: {result.stderr!r}')
-        if before != _protected_bytes(home, ignore=ignored):
-            raise RuntimeError('Admitted ordinary read changed protected bytes')
-        return max(0, _refusal_sidecar_allocation(home, block_size) - before_allocated)
-    try:
-        reason = json.loads(result.stderr)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        reason = None
-    if result.returncode != 1 or result.stdout or not isinstance(reason, dict) or (
-        reason.get('schema_version'), reason.get('ok'), reason.get('kind'), reason.get('code'), reason.get('execution')
-    ) != (1, False, 'error', 'service_update_pending', 'not_executed'):
-        raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
-                           f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
-    after_allocated = _refusal_sidecar_allocation(home, block_size)
-    if _protected_bytes(home, ignore=ignored) != before:
-        raise RuntimeError('Refused ordinary command changed protected bytes')
+        return max(0, after_allocated - before_allocated)
     after_lock = _migration_lock_stamp(home, block_size)
     if before_lock is not None and (after_lock is None or after_lock[0] != before_lock[0]):
         raise RuntimeError('Refusal removed, replaced or changed metadata of migration.lock')
@@ -909,6 +916,23 @@ def _require_same_inodes(home: Path, source: dict) -> None:
             raise RuntimeError(f'Proof no longer uses the original {role} database inode')
 
 
+def _requires_held_refusal(pending: list[str]) -> bool:
+    """The held home is at the cut's parent: pending lists the entire post-cut graph."""
+    installed = set(pending)
+    both = OPENER_NEEDS_NOTHING & OPENER_REQUIRES_REFUSAL
+    if both:
+        raise RuntimeError(f'Conflicting ordinary opener classifications: {sorted(both)}')
+    classified = OPENER_NEEDS_NOTHING | OPENER_REQUIRES_REFUSAL
+    for revision in sorted(installed - classified):
+        raise RuntimeError(f'Revision {revision} comes after the device cut and is not classified. '
+                           'Add it to OPENER_NEEDS_NOTHING in scripts/sqlite_predecessor_contract.py '
+                           'if an ordinary command needs nothing it adds (for example indexes only), '
+                           'or to OPENER_REQUIRES_REFUSAL if a command must be refused until the service has updated the home.')
+    if classified - installed:
+        raise RuntimeError(f'Classified revisions outside the installed post-cut graph: {sorted(classified - installed)}')
+    return bool(installed & OPENER_REQUIRES_REFUSAL)
+
+
 def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict, *, strict: bool, seed: dict) -> int | None:
     from scripts.sqlite_proof_capacity import check_window, constrain
 
@@ -927,10 +951,10 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
     if (head[0] == profile['parent'] or head[1] < 4
             or path['parent_revision'] != profile['parent'] or path['candidate_head'] != head[0]):
         raise RuntimeError('Candidate and released seed do not match the cut-bearing service target')
-    refusal_required = bool(path['pending_application'])
+    refusal_required = _requires_held_refusal(path['pending_application'])
     print(json.dumps({'cut_release_run': run_id, 'seed_revision': profile['parent'],
                       'candidate_head': head[0], 'pending_application': path['pending_application']}), flush=True)
-    if not refusal_required:
+    if not path['pending_application']:
         print('candidate adds no pending schema: refusal not applicable', flush=True)
     probe_tools = runpy.run_path(str(Path(__file__).with_name('sqlite_cut_release_probe.py')))
     inodes = {role: [entry.st_dev, entry.st_ino] for role, entry in (
@@ -951,7 +975,9 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         after_open = check_window(volume, db, floor, stage='after ordinary opener')
         after_used = after_open['used_bytes_before']
         print(json.dumps({'cut_release_run': run_id, 'capacity_after_ordinary_opener': after_open,
-                          'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
+                          'ordinary_command': 'service_update_pending/not_executed' if refused else (
+                              'admitted: later revisions add nothing an opener needs' if path['pending_application']
+                              else 'admitted: no later revisions'),
                           'ordinary_used_bytes': [before_used, after_used],
                           'ordinary_allowed_allocation_growth_bytes': allowed_growth}), flush=True)
         if after_used - before_used > allowed_growth:
@@ -1353,7 +1379,8 @@ def _no_shm_observation(work: Path, volume: Path) -> dict:
     candidate = work / 'candidate/bin/python'
     path = _cut_probe('parent-upgrade-path', candidate, profile, home)
     facts = {'candidate_version': profile['version'], 'candidate_head': path['candidate_head'],
-             'pending_application': path['pending_application'], 'required_shm_bytes': SHM_REGION_BYTES}
+             'pending_application': path['pending_application'], 'required_shm_bytes': SHM_REGION_BYTES,
+             'normal_space_refusal_required': _requires_held_refusal(path['pending_application'])}
     if not path['pending_application']:
         return dict(facts, status='not applicable: candidate adds no pending schema')
     if path['parent_revision'] != profile['parent'] or path['candidate_head'] != profile['revision']:
