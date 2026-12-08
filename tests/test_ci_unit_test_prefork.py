@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -286,3 +287,126 @@ def test_prefork_planner_failure_fails_closed(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "All unit test files passed" not in result.stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Path) -> None:
+    """Dispatch lines name slot/file/pid/start time; failures show INFO logs; passing runs stay quiet."""
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_passing_info.py": (
+                "import logging, os, pathlib, pytest\n"
+                "@pytest.fixture\n"
+                "def info_caplog(caplog):\n"
+                "    caplog.set_level(logging.INFO)\n"
+                "    return caplog\n"
+                "def test_pass_quiet():\n"
+                f"    pathlib.Path({str(pid_dir)!r}, 'pass').write_text(str(os.getpid()))\n"
+                "    logging.getLogger('diag.passing').info('PASSING_INFO_MUST_NOT_APPEAR')\n"
+                "def test_caplog_fixture_opt_in_still_captures_info(info_caplog):\n"
+                "    logging.getLogger('diag.optin').info('CAPLOG_OPTIN_INFO')\n"
+                "    assert [r.getMessage() for r in info_caplog.records] == ['CAPLOG_OPTIN_INFO']\n"
+                "def test_caplog_keeps_default_warning_threshold(caplog):\n"
+                "    logging.getLogger('diag.caplog').info('CAPLOG_UNREQUESTED_INFO')\n"
+                "    assert caplog.records == []\n"
+                "    logging.getLogger('diag.caplog').warning('CAPLOG_EXPECTED_WARNING')\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['CAPLOG_EXPECTED_WARNING']\n"
+            ),
+            "test_failing_fixture_info.py": (
+                "import logging, os, pathlib, pytest\n"
+                "@pytest.fixture\n"
+                "def prepared_state():\n"
+                "    logging.getLogger('diag.fixture').info('fixture_setup_info_marker state=starting')\n"
+                "    return 'waiting'\n"
+                "def test_fails_with_info(prepared_state):\n"
+                f"    pathlib.Path({str(pid_dir)!r}, 'fail').write_text(str(os.getpid()))\n"
+                "    logging.getLogger('diag.opener').info('device_storage_start state=%s reason=census pid=4242', prepared_state)\n"
+                "    assert prepared_state == 'ready'\n"
+            ),
+        },
+        lanes=2,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+
+    pass_pid = int((pid_dir / "pass").read_text())
+    fail_pid = int((pid_dir / "fail").read_text())
+    dispatch_re = re.compile(
+        r"^\[lane (?P<lane>\d+)\] Starting (?P<file>tests/\S+) "
+        r"\(slot=(?P<slot>\d+), pid=(?P<pid>\d+), started=(?P<started>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z), "
+        r"timeout \d+s(?:, budgeted from its recorded [^)]+)?\)\.$"
+    )
+    dispatches: dict[str, dict[str, str]] = {}
+    for line in result.stdout.splitlines():
+        match = dispatch_re.match(line)
+        if match:
+            assert match.group("lane") == match.group("slot")
+            dispatches[match.group("file")] = match.groupdict()
+
+    assert set(dispatches) == {"tests/test_passing_info.py", "tests/test_failing_fixture_info.py"}
+    assert int(dispatches["tests/test_passing_info.py"]["pid"]) == pass_pid
+    assert int(dispatches["tests/test_failing_fixture_info.py"]["pid"]) == fail_pid
+    assert "Starting tests/" not in result.stderr
+
+    # Failing fixture test displays captured INFO logs (from both fixture setup and call).
+    assert "Captured INFO log call" in result.stdout
+    assert "INFO diag.fixture: fixture_setup_info_marker state=starting" in result.stdout
+    assert "INFO diag.opener: device_storage_start state=waiting reason=census pid=4242" in result.stdout
+
+    # Passing tests emit no INFO log output and preserve default caplog behavior.
+    assert "test_pass_quiet PASSED" in result.stdout
+    assert "test_caplog_fixture_opt_in_still_captures_info PASSED" in result.stdout
+    assert "test_caplog_keeps_default_warning_threshold PASSED" in result.stdout
+    assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stdout
+    assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stderr
+    assert "CAPLOG_OPTIN_INFO" not in result.stdout
+    assert "CAPLOG_OPTIN_INFO" not in result.stderr
+    assert "CAPLOG_UNREQUESTED_INFO" not in result.stdout
+    assert "CAPLOG_UNREQUESTED_INFO" not in result.stderr
+
+    # Final FAILED files summary names slot, file, and worker pid.
+    fail_slot = dispatches["tests/test_failing_fixture_info.py"]["slot"]
+    stdout_lines = result.stdout.splitlines()
+    assert stdout_lines[-2:] == [
+        "FAILED files:",
+        f"  slot={fail_slot} file=tests/test_failing_fixture_info.py pid={fail_pid}",
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_bounds_captured_info_logs_per_failed_test(tmp_path: Path) -> None:
+    """Failure INFO log capture is capped at MAX_FAILURE_LOG_LINES per failing test."""
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_chatty_fail.py": (
+                "import logging\n"
+                "def test_chatty_failure():\n"
+                "    log = logging.getLogger('diag.chatty')\n"
+                "    for i in range(250):\n"
+                "        log.info('burst_line_%03d', i)\n"
+                "    assert False\n"
+            ),
+            "test_quiet_pass.py": "def test_ok():\n    pass\n",
+        },
+        lanes=1,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+
+    lines = result.stdout.splitlines()
+    header_idx = next(i for i, line in enumerate(lines) if "Captured INFO log call" in line)
+    section_lines: list[str] = []
+    for line in lines[header_idx + 1 :]:
+        payload = line.removeprefix("[lane 0] ")
+        if payload.startswith(("=", "_")) or (payload.startswith("-") and "Captured " in payload):
+            break
+        section_lines.append(payload)
+
+    assert len(section_lines) == 200
+    assert section_lines[0] == "... (51 earlier log line(s) omitted; showing last 199 of 250) ..."
+    assert any("burst_line_051" in line for line in section_lines)
+    assert any("burst_line_249" in line for line in section_lines)
+    assert not any("burst_line_000" in line for line in section_lines)
+    assert not any("burst_line_050" in line for line in section_lines)
