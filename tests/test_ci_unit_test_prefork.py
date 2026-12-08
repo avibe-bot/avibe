@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -286,3 +287,185 @@ def test_prefork_planner_failure_fails_closed(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "All unit test files passed" not in result.stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Path) -> None:
+    """Dispatch lines name slot/file/pid/start time; failures show INFO logs; passing runs stay quiet."""
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_passing_info.py": (
+                "import logging, os, pathlib, pytest\n"
+                "@pytest.fixture\n"
+                "def info_caplog(caplog):\n"
+                "    caplog.set_level(logging.INFO)\n"
+                "    return caplog\n"
+                "def test_pass_quiet():\n"
+                f"    pathlib.Path({str(pid_dir)!r}, 'pass').write_text(str(os.getpid()))\n"
+                "    logging.getLogger('diag.passing').info('PASSING_INFO_MUST_NOT_APPEAR')\n"
+                "def test_caplog_fixture_opt_in_still_captures_info(info_caplog):\n"
+                "    logging.getLogger('diag.optin').info('CAPLOG_OPTIN_INFO')\n"
+                "    assert [r.getMessage() for r in info_caplog.records] == ['CAPLOG_OPTIN_INFO']\n"
+                "def test_caplog_keeps_default_warning_threshold(caplog):\n"
+                "    logging.getLogger('diag.caplog').info('CAPLOG_UNREQUESTED_INFO')\n"
+                "    assert caplog.records == []\n"
+                "    logging.getLogger('diag.caplog').warning('CAPLOG_EXPECTED_WARNING')\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['CAPLOG_EXPECTED_WARNING']\n"
+                "def test_caplog_logger_scoped_info_ignores_unrelated_loggers(caplog):\n"
+                "    with caplog.at_level('INFO', logger='diag.scoped'):\n"
+                "        logging.getLogger('diag.scoped').info('SCOPED_ALLOWED_INFO')\n"
+                "        logging.getLogger('diag.unrelated').info('UNRELATED_INFO_MUST_NOT_LEAK')\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['SCOPED_ALLOWED_INFO']\n"
+                "def test_caplog_captures_explicitly_enabled_named_logger_without_set_level(caplog):\n"
+                "    named = logging.getLogger('diag.named_explicit')\n"
+                "    old = named.level\n"
+                "    named.setLevel(logging.INFO)\n"
+                "    try:\n"
+                "        named.info('NAMED_EXPLICIT_INFO')\n"
+                "        logging.getLogger('diag.still_notset').info('STILL_NOTSET_INFO')\n"
+                "    finally:\n"
+                "        named.setLevel(old)\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['NAMED_EXPLICIT_INFO']\n"
+                "def test_caplog_at_level_info_restores_warning_threshold_on_exit(caplog):\n"
+                "    with caplog.at_level(logging.INFO):\n"
+                "        logging.getLogger('diag.inside_ctx').info('INSIDE_CTX_INFO')\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['INSIDE_CTX_INFO']\n"
+                "    caplog.clear()\n"
+                "    logging.getLogger('diag.after_ctx').info('AFTER_CTX_INFO')\n"
+                "    assert caplog.records == []\n"
+                "def _emit_via_helper(log):\n"
+                "    log.info('HELPER_STACKLEVEL_INFO', stacklevel=2)\n"
+                "def test_enabled_info_and_log_preserve_caller_metadata(caplog):\n"
+                "    log = logging.getLogger('diag.caller')\n"
+                "    with caplog.at_level(logging.INFO, logger='diag.caller'):\n"
+                "        log.info('DIRECT_INFO')\n"
+                "        log.log(logging.INFO, 'DIRECT_LOG')\n"
+                "        _emit_via_helper(log)\n"
+                "    assert [(r.funcName, r.filename) for r in caplog.records] == [\n"
+                "        ('test_enabled_info_and_log_preserve_caller_metadata', 'test_passing_info.py'),\n"
+                "        ('test_enabled_info_and_log_preserve_caller_metadata', 'test_passing_info.py'),\n"
+                "        ('test_enabled_info_and_log_preserve_caller_metadata', 'test_passing_info.py'),\n"
+                "    ]\n"
+            ),
+            "test_failing_fixture_info.py": (
+                "import logging, os, pathlib, pytest\n"
+                "def _log_redacted_error():\n"
+                "    q = 'synthetic-' + 'query-secret'\n"
+                "    u = 'synthetic-' + 'url-secret'\n"
+                "    b = 'sk-synthetic-' + 'bearer-999'\n"
+                "    try:\n"
+                "        raise RuntimeError(f'upstream https://mcp.example/mcp/?tavilyApiKey={q} Authorization: Bearer {b}')\n"
+                "    except RuntimeError:\n"
+                "        logging.getLogger('diag.opener').info('failed request url=https://mcp.example/mcp/?api_key=%s', u, exc_info=True)\n"
+                "@pytest.fixture\n"
+                "def prepared_state():\n"
+                "    logging.getLogger('diag.fixture').info('fixture_setup_info_marker state=starting')\n"
+                "    return 'waiting'\n"
+                "def test_fails_with_info(prepared_state):\n"
+                f"    pathlib.Path({str(pid_dir)!r}, 'fail').write_text(str(os.getpid()))\n"
+                "    logging.getLogger('diag.opener').info('device_storage_start state=%s reason=census pid=4242', prepared_state)\n"
+                "    _log_redacted_error()\n"
+                "    assert prepared_state == 'ready'\n"
+            ),
+        },
+        lanes=2,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+
+    pass_pid = int((pid_dir / "pass").read_text())
+    fail_pid = int((pid_dir / "fail").read_text())
+    dispatch_re = re.compile(
+        r"^\[lane (?P<lane>\d+)\] Starting (?P<file>tests/\S+) "
+        r"\(slot=(?P<slot>\d+), pid=(?P<pid>\d+), started=(?P<started>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z), "
+        r"timeout \d+s(?:, budgeted from its recorded [^)]+)?\)\.$"
+    )
+    dispatches: dict[str, dict[str, str]] = {}
+    for line in result.stdout.splitlines():
+        match = dispatch_re.match(line)
+        if match:
+            assert match.group("lane") == match.group("slot")
+            dispatches[match.group("file")] = match.groupdict()
+
+    assert set(dispatches) == {"tests/test_passing_info.py", "tests/test_failing_fixture_info.py"}
+    assert int(dispatches["tests/test_passing_info.py"]["pid"]) == pass_pid
+    assert int(dispatches["tests/test_failing_fixture_info.py"]["pid"]) == fail_pid
+    assert "Starting tests/" not in result.stderr
+
+    # Failing fixture test displays captured INFO logs (from both fixture setup and call)
+    # and redacts credentials from rendered messages and exception tracebacks.
+    assert "Captured INFO log call" in result.stdout
+    assert "INFO diag.fixture: fixture_setup_info_marker state=starting" in result.stdout
+    assert "INFO diag.opener: device_storage_start state=waiting reason=census pid=4242" in result.stdout
+    assert "failed request url=https://mcp.example/mcp/" in result.stdout
+    assert "synthetic-query-secret" not in result.stdout
+    assert "synthetic-url-secret" not in result.stdout
+    assert "sk-synthetic-bearer-999" not in result.stdout
+
+    # Passing tests emit no INFO log output and preserve default caplog behavior.
+    assert "test_pass_quiet PASSED" in result.stdout
+    assert "test_caplog_fixture_opt_in_still_captures_info PASSED" in result.stdout
+    assert "test_caplog_keeps_default_warning_threshold PASSED" in result.stdout
+    assert "test_caplog_logger_scoped_info_ignores_unrelated_loggers PASSED" in result.stdout
+    assert "test_caplog_captures_explicitly_enabled_named_logger_without_set_level PASSED" in result.stdout
+    assert "test_caplog_at_level_info_restores_warning_threshold_on_exit PASSED" in result.stdout
+    assert "test_enabled_info_and_log_preserve_caller_metadata PASSED" in result.stdout
+    assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stdout
+    assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stderr
+    assert "CAPLOG_OPTIN_INFO" not in result.stdout
+    assert "CAPLOG_OPTIN_INFO" not in result.stderr
+    assert "CAPLOG_UNREQUESTED_INFO" not in result.stdout
+    assert "CAPLOG_UNREQUESTED_INFO" not in result.stderr
+    assert "SCOPED_ALLOWED_INFO" not in result.stdout
+    assert "UNRELATED_INFO_MUST_NOT_LEAK" not in result.stdout
+    assert "NAMED_EXPLICIT_INFO" not in result.stdout
+    assert "STILL_NOTSET_INFO" not in result.stdout
+    assert "INSIDE_CTX_INFO" not in result.stdout
+    assert "AFTER_CTX_INFO" not in result.stdout
+
+    # Final FAILED files summary names slot, file, and worker pid.
+    fail_slot = dispatches["tests/test_failing_fixture_info.py"]["slot"]
+    stdout_lines = result.stdout.splitlines()
+    assert stdout_lines[-2:] == [
+        "FAILED files:",
+        f"  slot={fail_slot} file=tests/test_failing_fixture_info.py pid={fail_pid}",
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_bounds_captured_info_logs_per_failed_test(tmp_path: Path) -> None:
+    """Failure INFO log capture is capped at MAX_FAILURE_LOG_LINES per failing test."""
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_chatty_fail.py": (
+                "import logging\n"
+                "def test_chatty_failure():\n"
+                "    log = logging.getLogger('diag.chatty')\n"
+                "    for i in range(250):\n"
+                "        log.info('burst_line_%03d', i)\n"
+                "    assert False\n"
+            ),
+            "test_quiet_pass.py": "def test_ok():\n    pass\n",
+        },
+        lanes=1,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+
+    lines = result.stdout.splitlines()
+    header_idx = next(i for i, line in enumerate(lines) if "Captured INFO log call" in line)
+    section_lines: list[str] = []
+    for line in lines[header_idx + 1 :]:
+        payload = line.removeprefix("[lane 0] ")
+        if payload.startswith(("=", "_")) or (payload.startswith("-") and "Captured " in payload):
+            break
+        section_lines.append(payload)
+
+    assert len(section_lines) == 200
+    assert section_lines[0] == "... (51 earlier log line(s) omitted; showing last 199 of 250) ..."
+    assert any("burst_line_051" in line for line in section_lines)
+    assert any("burst_line_249" in line for line in section_lines)
+    assert not any("burst_line_000" in line for line in section_lines)
+    assert not any("burst_line_050" in line for line in section_lines)
