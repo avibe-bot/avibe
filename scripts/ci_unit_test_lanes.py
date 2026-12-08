@@ -2,42 +2,464 @@
 
 A hosted Linux runner has four vCPUs, while the one-interpreter-per-file suite
 is single-threaded and CPU-bound: about 86% of each file's wall time is its own
-process CPU (``CI_TEST_METRICS``). One serial lane per runner therefore leaves
-most of every runner idle while the shards set the workflow's critical path.
+process CPU (``CI_TEST_METRICS``), and repeated cold interpreter/library startup
+across 1,000+ files adds ~13-20% overhead.
 
-Shard ``i`` of ``N`` with ``L`` lanes runs virtual shards ``i*L .. i*L+L-1`` of
-``N*L``, each through ``scripts/ci_unit_tests.sh``. The same timing-balanced
-planner assigns every discovered file to exactly one virtual shard, so
-discovery, one process per file, per-file watchdogs and failure propagation are
-unchanged; only the number of files in flight on a runner grows to ``L``.
+On Linux (or when ``CI_UNIT_TEST_PREFORK=1`` is set), this launcher runs a
+single-threaded prefork coordinator that:
+- runs ``scripts/ci_unit_test_shards.py`` once for ``(shard_index, shard_total)``;
+- pre-imports only verified stub-free third-party packages (``pytest``,
+  ``pydantic``, ``sqlalchemy``, ``alembic``, ``fastapi``, ``httpx``,
+  ``jsonschema``, ``yaml``, ``pytest_asyncio``, ``scripts.ci_pytest_metrics``)
+  while keeping every repository module (``core``, ``modules``, ``vibe``,
+  ``storage``, ``config``, ``tests``) and optional platform dependency
+  unimported;
+- freezes GC generations for Copy-on-Write sharing and forks one fresh OS
+  process per test file across up to ``LANES`` concurrent dynamic-queue slots
+  (longest-file-first).
 
-Lanes are child processes of this foreground interpreter rather than shell
-background jobs: a shell without job control starts ``&`` jobs with SIGINT
-ignored, and every test process would inherit that, unlike the serial launcher.
-Each output line is prefixed with its lane so interleaved lanes stay readable.
+Every test file still executes in its own isolated OS process with its own
+``sys.modules``, per-file ``faulthandler`` watchdog, ``FileMetrics``, JUnit XML
+output, and default ``SIGINT`` disposition. When prefork is unavailable or
+disabled (``CI_UNIT_TEST_NO_PREFORK=1``), it falls back to spawning ``LANES``
+``scripts/ci_unit_tests.sh`` child processes.
 """
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import dataclass, field
+import errno
+import faulthandler
+import gc
+import os
+from pathlib import Path
+import random
+import selectors
 import signal
 import subprocess
 import sys
 import threading
-from pathlib import Path
+import time
 
 LANE_RUNNER = Path(__file__).with_name("ci_unit_tests.sh")
 
+# Verified stub-free third-party packages pre-imported once before os.fork().
+# Repository modules (core, modules, vibe, storage, config, tests) and optional
+# platform dependencies mutated in sys.modules by tests (aiohttp, slack_sdk,
+# psutil, py_vapid, pywebpush) are intentionally excluded so every forked child
+# starts with an unpolluted repository import slate.
+PREFORK_SAFE_MODULES = (
+    "pytest",
+    "pydantic",
+    "sqlalchemy",
+    "alembic",
+    "fastapi",
+    "httpx",
+    "jsonschema",
+    "yaml",
+    "pytest_asyncio",
+)
 
-def main(argv: list[str] | None = None) -> int:
-    args = list(argv if argv is not None else sys.argv[1:])
-    if len(args) != 3 or any(not value.isdigit() for value in args):
-        print("Usage: ci_unit_test_lanes.py SHARD_INDEX SHARD_TOTAL LANES", file=sys.stderr)
-        return 2
-    shard_index, shard_total, lanes = (int(value) for value in args)
-    if shard_total < 1 or lanes < 1 or shard_index >= shard_total:
-        print("Shard index must be less than a positive shard total, with at least one lane.", file=sys.stderr)
-        return 2
 
+@dataclass
+class _PlannedFile:
+    path: str
+    budget: int
+    baseline: str
+
+
+@dataclass
+class _RunningChild:
+    slot: int
+    pid: int
+    item: _PlannedFile
+    started_at: float
+    stdout_fd: int
+    stderr_fd: int
+    stdout_buf: bytearray = field(default_factory=bytearray)
+    stderr_buf: bytearray = field(default_factory=bytearray)
+
+
+def _file_timeout_floor() -> int:
+    raw = os.environ.get("CI_TEST_FILE_TIMEOUT_SECONDS", "300")
+    if not raw.isdigit() or int(raw) <= 0:
+        raise ValueError(f"CI_TEST_FILE_TIMEOUT_SECONDS must be a positive integer, got: {raw}")
+    return int(raw)
+
+
+def _plan_shard_files(shard_index: int, shard_total: int, floor: int) -> list[_PlannedFile]:
+    planner = Path("scripts/ci_unit_test_shards.py")
+    proc = subprocess.run(
+        [sys.executable, str(planner), f"--budget-floor={floor}", str(shard_index), str(shard_total)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        print("Unit file planning failed", file=sys.stderr)
+        raise SystemExit(1)
+    planned: list[_PlannedFile] = []
+    for raw_line in proc.stdout.splitlines():
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split("\t")
+        path = parts[0]
+        if not path:
+            continue
+        raw_budget = parts[1] if len(parts) > 1 else ""
+        budget = int(raw_budget) if raw_budget.isdigit() and int(raw_budget) > 0 else floor
+        baseline = parts[2] if len(parts) > 2 else ""
+        planned.append(_PlannedFile(path=path, budget=budget, baseline=baseline))
+    if not planned:
+        print("Empty unit file plan", file=sys.stderr)
+        raise SystemExit(1)
+    return planned
+
+
+def _should_use_prefork() -> bool:
+    if os.environ.get("CI_UNIT_TEST_NO_PREFORK") == "1":
+        return False
+    if not hasattr(os, "fork"):
+        return False
+    if os.environ.get("CI_UNIT_TEST_PREFORK") == "1":
+        return True
+    return sys.platform.startswith("linux")
+
+
+def _preimport_safe_modules() -> bool:
+    """Import stub-free dependencies once before forking.
+
+    Returns False if pre-importing cannot keep the parent single-threaded or if
+    pytest / FileMetrics are unavailable, allowing a safe subprocess fallback.
+    """
+    cwd = str(Path.cwd())
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
+    try:
+        import pytest as _pytest  # noqa: F401
+        from scripts.ci_pytest_metrics import FileMetrics as _FileMetrics  # noqa: F401
+    except Exception:
+        return False
+    if not os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD"):
+        for mod_name in PREFORK_SAFE_MODULES:
+            try:
+                __import__(mod_name)
+            except Exception:
+                pass
+    if threading.active_count() != 1:
+        return False
+    gc.collect()
+    if hasattr(gc, "freeze"):
+        gc.freeze()
+    return True
+
+
+def _run_child_test_file(item: _PlannedFile, stdout_w: int, stderr_w: int, close_fds: list[int]) -> None:
+    """Execute one test file inside a freshly forked OS process and exit."""
+    for fd in close_fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull_fd, 0)
+    finally:
+        os.close(devnull_fd)
+    os.dup2(stdout_w, 1)
+    os.dup2(stderr_w, 2)
+    os.close(stdout_w)
+    os.close(stderr_w)
+
+    # Restore standard Python SIGINT handling and default SIGTERM in the child.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    random.seed()
+
+    started_at = time.perf_counter()
+    diagnostics = os.fdopen(os.dup(2), "w", encoding="utf-8", errors="replace")
+    faulthandler.enable(file=diagnostics)
+    faulthandler.dump_traceback_later(item.budget, file=diagnostics, exit=True)
+
+    import pytest
+    from scripts.ci_pytest_metrics import FileMetrics
+
+    argv = [
+        item.path,
+        "-m", "not integration",
+        "-p", "no:randomly",
+        "-p", "no:faulthandler",
+        "-o", "addopts=",
+        "-v",
+    ]
+    sys.argv = ["pytest", *argv]
+    metrics = FileMetrics(item.path, started_at)
+    exit_code = int(pytest.main(argv, plugins=[metrics]))
+    metrics.emit(diagnostics, exit_code)
+    try:
+        diagnostics.flush()
+    except OSError:
+        pass
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except OSError:
+        pass
+    # Use sys.exit (not os._exit) so leaked non-daemon threads still trigger
+    # the per-file shutdown watchdog, matching scripts/ci_unit_tests.sh.
+    sys.exit(exit_code)
+
+
+def _write_lane_line(out_buf, slot: int, raw_line: bytes) -> None:
+    out_buf.write(f"[lane {slot}] ".encode() + raw_line)
+    out_buf.flush()
+
+
+def _drain_fd(fd: int, buf: bytearray) -> tuple[list[bytes], bool]:
+    """Read available non-blocking bytes and return (complete_lines, eof)."""
+    eof = False
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            break
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                break
+            eof = True
+            break
+        if not chunk:
+            eof = True
+            break
+        buf.extend(chunk)
+    lines: list[bytes] = []
+    while True:
+        nl = buf.find(b"\n")
+        if nl == -1:
+            break
+        lines.append(bytes(buf[: nl + 1]))
+        del buf[: nl + 1]
+    if eof and buf:
+        lines.append(bytes(buf) + b"\n")
+        buf.clear()
+    return lines, eof
+
+
+def _decode_wait_status(status: int) -> int:
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
+    floor = _file_timeout_floor()
+    planned = _plan_shard_files(shard_index, shard_total, floor)
+    if not _preimport_safe_modules():
+        return _run_subprocess_lanes(shard_index, shard_total, lanes)
+
+    out_buf = sys.stdout.buffer
+    err_buf = sys.stderr.buffer
+    pending = deque(planned)
+    free_slots: deque[int] = deque(range(lanes))
+    active: dict[int, _RunningChild] = {}
+    selector = selectors.DefaultSelector()
+
+    slot_passed = [0] * lanes
+    slot_empty: list[list[str]] = [[] for _ in range(lanes)]
+    slot_failed: list[list[str]] = [[] for _ in range(lanes)]
+    selected = 0
+
+    def _forward_signal(signum: int, _frame) -> None:
+        for child in list(active.values()):
+            try:
+                os.kill(child.pid, signum)
+            except ProcessLookupError:
+                pass
+
+    signal.signal(signal.SIGTERM, _forward_signal)
+    signal.signal(signal.SIGINT, _forward_signal)
+
+    def _relay_output(child: _RunningChild, fd: int, is_stderr: bool) -> bool:
+        buf = child.stderr_buf if is_stderr else child.stdout_buf
+        lines, eof = _drain_fd(fd, buf)
+        for line in lines:
+            if is_stderr:
+                err_buf.write(line)
+                err_buf.flush()
+            else:
+                _write_lane_line(out_buf, child.slot, line)
+        if eof:
+            try:
+                selector.unregister(fd)
+            except (KeyError, ValueError):
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if is_stderr:
+                child.stderr_fd = -1
+            else:
+                child.stdout_fd = -1
+        return eof
+
+    try:
+        while pending or active:
+            while free_slots and pending:
+                slot = free_slots.popleft()
+                item = pending.popleft()
+                selected += 1
+                if item.baseline:
+                    start_msg = f"Starting {item.path} (timeout {item.budget}s, budgeted from its recorded {item.baseline}s).\n"
+                else:
+                    start_msg = f"Starting {item.path} (timeout {item.budget}s).\n"
+                _write_lane_line(out_buf, slot, start_msg.encode())
+
+                stdout_r, stdout_w = os.pipe()
+                stderr_r, stderr_w = os.pipe()
+                other_fds = [stdout_r, stderr_r]
+                for existing in active.values():
+                    if existing.stdout_fd >= 0:
+                        other_fds.append(existing.stdout_fd)
+                    if existing.stderr_fd >= 0:
+                        other_fds.append(existing.stderr_fd)
+
+                sys.stdout.flush()
+                sys.stderr.flush()
+                started_at = time.monotonic()
+                pid = os.fork()
+                if pid == 0:
+                    _run_child_test_file(item, stdout_w, stderr_w, other_fds)
+                    os._exit(1)
+
+                os.close(stdout_w)
+                os.close(stderr_w)
+                os.set_blocking(stdout_r, False)
+                os.set_blocking(stderr_r, False)
+                child = _RunningChild(
+                    slot=slot,
+                    pid=pid,
+                    item=item,
+                    started_at=started_at,
+                    stdout_fd=stdout_r,
+                    stderr_fd=stderr_r,
+                )
+                active[pid] = child
+                selector.register(stdout_r, selectors.EVENT_READ, (child, False))
+                selector.register(stderr_r, selectors.EVENT_READ, (child, True))
+
+            events = selector.select(timeout=0.05)
+            for key, _mask in events:
+                child, is_stderr = key.data
+                _relay_output(child, key.fileobj, is_stderr)
+
+            while active:
+                try:
+                    pid, status = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if pid == 0:
+                    break
+                child = active.pop(pid, None)
+                if child is None:
+                    continue
+                # Drain any remaining pipe output after process exit.
+                for fd, is_stderr in ((child.stdout_fd, False), (child.stderr_fd, True)):
+                    if fd >= 0:
+                        os.set_blocking(fd, True)
+                        while not _relay_output(child, fd, is_stderr):
+                            pass
+                rc = _decode_wait_status(status)
+                elapsed = int(time.monotonic() - child.started_at)
+                _write_lane_line(
+                    out_buf,
+                    child.slot,
+                    f"Finished {child.item.path} in {elapsed}s with exit code {rc}.\n".encode(),
+                )
+                if rc != 0 and elapsed >= child.item.budget:
+                    _write_lane_line(
+                        out_buf,
+                        child.slot,
+                        f"  ^ {child.item.path} hit its {child.item.budget}s watchdog.\n".encode(),
+                    )
+                    if child.item.baseline:
+                        _write_lane_line(
+                            out_buf,
+                            child.slot,
+                            f"    That budget is a multiple of this file's own recorded {child.item.baseline}s, so being the slowest file is not enough to reach it.\n".encode(),
+                        )
+                    else:
+                        _write_lane_line(
+                            out_buf,
+                            child.slot,
+                            f"    No recorded duration for this file, so it ran on the {floor}s floor; refresh scripts/ci_unit_test_timings.json to give it a budget of its own.\n".encode(),
+                        )
+                    _write_lane_line(
+                        out_buf,
+                        child.slot,
+                        b"    The traceback above is where the main thread stood when the budget expired, not necessarily where it stalled.\n",
+                    )
+                if rc == 0:
+                    slot_passed[child.slot] += 1
+                elif rc == 5:
+                    slot_empty[child.slot].append(child.item.path)
+                else:
+                    slot_failed[child.slot].append(child.item.path)
+                free_slots.append(child.slot)
+    finally:
+        selector.close()
+
+    if selected != len(planned):
+        print("Incomplete unit file plan execution", file=sys.stderr)
+        return 1
+
+    discovered = sum(
+        1 for p in Path("tests").rglob("test_*.py") if "tests/e2e/" not in p.as_posix()
+    )
+    total_passed = sum(slot_passed)
+    codes = [0] * lanes
+    for slot in range(lanes):
+        _write_lane_line(out_buf, slot, b"========================================\n")
+        _write_lane_line(out_buf, slot, f"Discovered {discovered} unit test file(s).\n".encode())
+        ran_in_slot = slot_passed[slot] + len(slot_empty[slot]) + len(slot_failed[slot])
+        _write_lane_line(
+            out_buf,
+            slot,
+            f"Ran {ran_in_slot} unit test file(s), one process each, for shard {shard_index}/{shard_total} lane {slot}/{lanes}.\n".encode(),
+        )
+        if slot_empty[slot]:
+            _write_lane_line(out_buf, slot, b"No unit tests collected (skipped):\n")
+            for f in slot_empty[slot]:
+                _write_lane_line(out_buf, slot, f"  {f}\n".encode())
+        if slot_failed[slot]:
+            _write_lane_line(out_buf, slot, b"FAILED files:\n")
+            for f in slot_failed[slot]:
+                _write_lane_line(out_buf, slot, f"  {f}\n".encode())
+            codes[slot] = 1
+        elif ran_in_slot > 0 and slot_passed[slot] > 0:
+            _write_lane_line(out_buf, slot, b"All unit test files passed.\n")
+
+    if total_passed == 0:
+        print("No unit file passed in this shard", file=sys.stderr)
+        return 1
+
+    failed = [slot for slot, code in enumerate(codes) if code != 0]
+    print(
+        f"Shard {shard_index}/{shard_total}: {lanes} lane(s) finished with exit codes {codes}.",
+        flush=True,
+    )
+    if failed:
+        print(f"Failed lane(s): {failed}.", flush=True)
+        return 1
+    return 0
+
+
+def _run_subprocess_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     output = sys.stdout.buffer
     output_lock = threading.Lock()
     processes = [
@@ -84,6 +506,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Failed lane(s): {failed}.", flush=True)
         return 1
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(argv if argv is not None else sys.argv[1:])
+    if len(args) != 3 or any(not value.isdigit() for value in args):
+        print("Usage: ci_unit_test_lanes.py SHARD_INDEX SHARD_TOTAL LANES", file=sys.stderr)
+        return 2
+    shard_index, shard_total, lanes = (int(value) for value in args)
+    if shard_total < 1 or lanes < 1 or shard_index >= shard_total:
+        print("Shard index must be less than a positive shard total, with at least one lane.", file=sys.stderr)
+        return 2
+
+    if _should_use_prefork():
+        return _run_prefork_lanes(shard_index, shard_total, lanes)
+    return _run_subprocess_lanes(shard_index, shard_total, lanes)
 
 
 if __name__ == "__main__":

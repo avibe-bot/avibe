@@ -257,14 +257,14 @@ def validate_plan(plan: object) -> dict:
     return plan
 
 
-# Two-lane Linux unit shards per Python version:
-# - MASTER_FULL runs both 3.12 and 3.15 at 16 shards each (32 runners, 32 lanes/Python).
-# - PR runs the single release-default Python 3.12 at 16 shards (16 runners, 32 lanes).
-# 16 shards is the smallest post-device shard count that keeps slowest hosted
-# execution under 600s with practical slow-host margin across held-out and LOO
-# replays of both Python 3.12 and 3.15 while reducing total runner-seconds.
-MASTER_UNIT_SHARD_COUNT = 16
-PR_UNIT_SHARD_COUNT = 16
+# Four-lane prefork Linux unit shards per Python version:
+# - MASTER_FULL runs both 3.12 and 3.15 at 8 shards each (16 runners, 32 lanes/Python).
+# - PR runs the single release-default Python 3.12 at 6 shards (6 runners, 24 lanes).
+# Four prefork workers per 4-vCPU runner with dynamic LPT scheduling eliminate
+# per-file cold import overhead and keep slowest hosted execution well under 600s
+# while cutting PR runner slot demand by 10 runners.
+MASTER_UNIT_SHARD_COUNT = 8
+PR_UNIT_SHARD_COUNT = 6
 
 
 def unit_shards(portfolio: bool = False, *, mode: str | None = None) -> list[int]:
@@ -470,11 +470,16 @@ def main() -> int:
         desktop_bootstrap = desktop_bootstrap_route(
             mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )
+        if portfolio and not plan['docs_only'] and desktop_bootstrap == 'run':
+            dispatch = {**dispatch, 'ui-checks': 'run'}
+        from scripts.ci_fast_pr import browser_smoke_routes
+        main_flow_smoke, u1_update_check = browser_smoke_routes(mode, scope, plan['docs_only'])
         shards = unit_shards(portfolio, mode=mode)
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
+                stream.write(f"main_flow_smoke={main_flow_smoke}\nu1_update_check={u1_update_check}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")

@@ -209,11 +209,11 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 16
-    assert matrix_size(job, mode='MASTER_FULL') == 32
+    assert matrix_size(job, mode='PR') == 6
+    assert matrix_size(job, mode='MASTER_FULL') == 16
 
 
-def test_master_unit_shards_route_16_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
+def test_master_unit_shards_route_8_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
     output = tmp_path / "output"
     env = {
         **os.environ,
@@ -233,34 +233,34 @@ def test_master_unit_shards_route_16_per_python_and_rollups_reject_missing_or_du
     assert routed["mode"] == "MASTER_FULL"
     assert routed["portfolio"] == "false"
     assert json.loads(routed["unit_python"]) == ["3.12", "3.15"]
-    assert json.loads(routed["unit_shards"]) == list(range(16))
-    assert json.loads(routed["unit_total"]) == [16]
+    assert json.loads(routed["unit_shards"]) == list(range(8))
+    assert json.loads(routed["unit_total"]) == [8]
 
     for gate in ("unit-tests", "master-full-backstop"):
         _, needs = fixture("MASTER_FULL", gate)
         kwargs = {"event_name": "push", "ref": "refs/heads/master"}
         assert check_gate(gate, needs, **kwargs) == []
 
-        # Missing shard (15 shards instead of 16)
+        # Missing shard (7 shards instead of 8)
         missing = copy.deepcopy(needs)
-        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(15)))
+        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(7)))
         assert any("missing shard" in problem for problem in check_gate(gate, missing, **kwargs))
 
-        # Duplicate shard (same count 16, shard 0 repeated and shard 15 omitted)
+        # Duplicate shard (same count 8, shard 0 repeated and shard 7 omitted)
         dup = copy.deepcopy(needs)
-        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(15)])
+        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(7)])
         problems = check_gate(gate, dup, **kwargs)
         assert any("duplicate shard" in problem for problem in problems)
         assert any("missing shard" in problem for problem in problems)
 
-        # Extra shard (17 shards)
+        # Extra shard (9 shards)
         extra = copy.deepcopy(needs)
-        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(17)))
+        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(9)))
         assert any("unexpected shard" in problem for problem in check_gate(gate, extra, **kwargs))
 
         # Mismatched unit_total
         bad_total = copy.deepcopy(needs)
-        bad_total["changes"]["outputs"]["unit_total"] = json.dumps([15])
+        bad_total["changes"]["outputs"]["unit_total"] = json.dumps([7])
         assert any("unit_total" in problem for problem in check_gate(gate, bad_total, **kwargs))
 
         # Dropped Python 3.15 on master
@@ -465,15 +465,21 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     extras = {
         "storage/alembic/env.py": {"install-upgrade-shards"},
         "scripts/ci_scope.py": {"manifest-consistency"},
-        "ui/src/App.tsx": set(),  # The Linux floor builds and type-checks the mobile bundle.
+        "ui/src/App.tsx": set(),  # UI domain runs ui-checks, ui-tests, and build-linux-artifacts (mobile bundle).
         "ios/Avibe/NavigationPolicy.swift": set(),  # iOS simulator runs only via trusted manual ios-gate.yml.
     }.get(path, set())
-    expected_dispatch = set() if docs else LINUX | extras
+    expected_linux = {
+        "ui/src/App.tsx": {"ui-checks", "ui-tests", "build-linux-artifacts"},
+        "ios/Avibe/NavigationPolicy.swift": {"unit-test-shards"},
+        "tests/fixtures/device_channel_wire/redeem.json": {"ruff", "unit-test-shards"},
+        "storage/alembic/env.py": {"ruff", "unit-test-shards", "migration-release-guard", "build-linux-artifacts"},
+    }.get(path, LINUX)
+    expected_dispatch = set() if docs else expected_linux | extras
     assert routed["portfolio"] == "true" and routed["sensitive"] == str(bool(extras)).lower()
     assert routed["docs_only"] == str(docs).lower()
     assert {k for k, v in json.loads(routed["dispatch_jobs"]).items() if v == "run"} == expected_dispatch
-    assert json.loads(routed["unit_shards"]) == list(range(16))
-    assert json.loads(routed["unit_total"]) == [16]
+    assert json.loads(routed["unit_shards"]) == list(range(6))
+    assert json.loads(routed["unit_total"]) == [6]
     assert json.loads(routed["unit_python"]) == ["3.12"]
     assert "advisory_ios" not in routed
     assert "ios_fast_native" not in routed
@@ -513,8 +519,9 @@ def test_ios_gate_and_nightly_browser_workflow_changes_trigger_manifest_consiste
         "scripts/testflight_source_gate.py",
     ):
         assert selected(scope(path)) == ({"shared"}, LINUX | {"manifest-consistency"}), path
-    # Pure iOS Swift edits no longer dispatch a PR simulator job; Linux floor still runs.
-    assert selected(scope("ios/Avibe/NavigationPolicy.swift")) == (set(), LINUX)
+    # Pure iOS Swift edits no longer dispatch a PR simulator job; Python iOS contract tests still run.
+    groups, jobs = selected(scope("ios/Avibe/NavigationPolicy.swift"))
+    assert groups == set() and jobs == {"unit-test-shards"}
 
 
 @pytest.mark.parametrize("path", ["vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"])
@@ -539,7 +546,9 @@ def test_listener_consumers_alone_do_not_trigger_install_regressions(path):
 def test_desktop_directory_requires_desktop_shell_only_beyond_linux(paths, expected_groups, expected_extra):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(*paths)) == (expected_groups, LINUX | expected_extra)
+    groups, jobs = selected(scope(*paths))
+    assert groups == expected_groups
+    assert jobs - LINUX == expected_extra
     assert 'desktop-shell' in workflow()['jobs']['sensitive-proof']['needs']
 
 
@@ -597,8 +606,11 @@ def test_interactive_admission_path_alone_requires_both_identity_producers(path)
 
     service_start_overlap = {'vibe/ui_server.py', 'storage/db.py'}
     expected_groups = {'identity', 'windows-service-start'} if path in service_start_overlap else {'identity'}
-    expected_jobs = LINUX | IDENTITY_PRODUCERS | ({'windows-model-hub'} if path in service_start_overlap else set())
-    assert selected(scope(path)) == (expected_groups, expected_jobs)
+    expected_extra = IDENTITY_PRODUCERS | ({'windows-model-hub'} if path in service_start_overlap else set())
+    groups, jobs = selected(scope(path))
+    assert groups == expected_groups
+    assert jobs - LINUX == expected_extra
+    assert {'ruff', 'unit-test-shards', 'build-linux-artifacts'} <= jobs
 
 
 @pytest.mark.parametrize('path', [
@@ -607,7 +619,10 @@ def test_interactive_admission_path_alone_requires_both_identity_producers(path)
 def test_unrelated_paths_do_not_admit_identity_by_name(path):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(path)) == (set(), LINUX)
+    groups, jobs = selected(scope(path))
+    assert groups == set()
+    assert jobs - LINUX == set()
+    assert 'unit-test-shards' in jobs
 
 
 @pytest.mark.parametrize('paths', [
@@ -620,7 +635,10 @@ def test_unrelated_paths_do_not_admit_identity_by_name(path):
 def test_manifest_guard_inputs_run_the_named_manifest_job_only(paths):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(*paths)) == ({'shared'}, LINUX | {'manifest-consistency'})
+    groups, jobs = selected(scope(*paths))
+    assert groups == {'shared'}
+    assert jobs - LINUX == {'manifest-consistency'}
+    assert 'unit-test-shards' in jobs
     assert 'manifest-consistency' in workflow()['jobs']['sensitive-proof']['needs']
 
 
@@ -633,13 +651,15 @@ def test_text_fixtures_beside_desktop_gate_do_not_run_the_manifest_job():
 def test_admission_unions_with_other_named_proofs():
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope('vibe/account_signout_worker.py', 'storage/device_health_owner_checks.py')) == (
-        {'identity'}, LINUX | IDENTITY_PRODUCERS,
-    )
-    assert selected(scope('storage/db.py', 'storage/alembic/env.py', 'desktop/src-tauri/src/lib.rs')) == (
-        {'identity', 'migration', 'desktop', 'windows-service-start'},
-        LINUX | IDENTITY_PRODUCERS | {'install-upgrade-shards', 'desktop-shell', 'windows-model-hub'},
-    )
+    groups_a, jobs_a = selected(scope('vibe/account_signout_worker.py', 'storage/device_health_owner_checks.py'))
+    assert groups_a == {'identity'}
+    assert jobs_a - LINUX == IDENTITY_PRODUCERS
+    assert {'ruff', 'unit-test-shards', 'migration-release-guard', 'build-linux-artifacts'} <= jobs_a
+
+    groups_b, jobs_b = selected(scope('storage/db.py', 'storage/alembic/env.py', 'desktop/src-tauri/src/lib.rs'))
+    assert groups_b == {'identity', 'migration', 'desktop', 'windows-service-start'}
+    assert jobs_b - LINUX == IDENTITY_PRODUCERS | {'install-upgrade-shards', 'desktop-shell', 'windows-model-hub'}
+    assert {'ruff', 'unit-test-shards', 'migration-release-guard', 'build-linux-artifacts'} <= jobs_b
 
 
 def test_4608_merge_paths_require_real_identity_results_without_marker(tmp_path):
@@ -672,7 +692,9 @@ def test_4608_merge_paths_require_real_identity_results_without_marker(tmp_path)
     assert outputs['portfolio'] == outputs['sensitive'] == 'true'
     dispatch = json.loads(outputs['dispatch_jobs'])
     snapshot_producers = IDENTITY_PRODUCERS | {'windows-model-hub'}  # config/v2_config.py
-    assert {job for job, route in dispatch.items() if route == 'run'} == LINUX | snapshot_producers
+    ran = {job for job, route in dispatch.items() if route == 'run'}
+    assert ran - LINUX == snapshot_producers
+    assert {'ruff', 'unit-test-shards', 'migration-release-guard', 'build-linux-artifacts'} <= ran
 
     gate = workflow()['jobs']['sensitive-proof']
     assert gate['if'] == (
@@ -707,19 +729,21 @@ def test_named_files_and_manual_request_select_real_proofs():
         for path in paths:
             assert (ROOT / path).is_file()
             assert selected(scope(path))[1] - LINUX, path
-    assert selected(scope('vibe/model_hub_runtime/cliproxyapi_manifest.json')) == (
-        {'engine-wire'}, LINUX | {'model-hub-hosted-wire'},
-    )
-    assert selected(scope('ui/src/components/update/versions.ts'))[1] == LINUX | {'desktop-shell'}
+    g, j = selected(scope('vibe/model_hub_runtime/cliproxyapi_manifest.json'))
+    assert g == {'engine-wire'} and j - LINUX == {'model-hub-hosted-wire'} and {'ruff', 'unit-test-shards'} <= j
+    assert selected(scope('ui/src/components/update/versions.ts'))[1] - LINUX == {'desktop-shell'}
     assert selected(scope('patches/model-hub-engine-channel.json')) == ({'shared'}, LINUX | {'manifest-consistency'})
-    assert selected(scope('storage/alembic/versions/new_revision.py'))[1] == LINUX | {'install-upgrade-shards', 'windows-model-hub'}
+    assert selected(scope('storage/alembic/versions/new_revision.py'))[1] - LINUX == {'install-upgrade-shards', 'windows-model-hub'}
     assert selected(scope('ios/AvibeTests/MobileOnboardingTests.swift', 'ui/thread_bootstrap.ts'))[1] == LINUX
     marker = '.github/request-sensitive-checks.md'
     assert selected(scope(marker))[1] == LINUX | EXTRA
     assert selected(scope(marker, 'config/v2_config.py'))[1] == LINUX | EXTRA | {'windows-model-hub'}
-    assert selected(scope('config/v2_config.py')) == ({'identity', 'windows-config'}, LINUX | IDENTITY_PRODUCERS | {'windows-model-hub'})
-    assert selected(scope('core/live_database_files.py')) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
-    assert selected(scope('tests/test_config_snapshots.py')) == ({'windows-config'}, LINUX | {'windows-model-hub'})
+    g_cfg, j_cfg = selected(scope('config/v2_config.py'))
+    assert g_cfg == {'identity', 'windows-config'} and j_cfg - LINUX == IDENTITY_PRODUCERS | {'windows-model-hub'}
+    g_db, j_db = selected(scope('core/live_database_files.py'))
+    assert g_db == {'windows-file-kinds'} and j_db - LINUX == {'windows-agent'}
+    g_snap, j_snap = selected(scope('tests/test_config_snapshots.py'))
+    assert g_snap == {'windows-config'} and j_snap - LINUX == {'windows-model-hub'}
 
 
 @pytest.mark.parametrize('path', [
@@ -759,10 +783,12 @@ def test_file_tools_and_browser_paths_select_windows_agent_additively():
         'tests/test_file_browser_backend.py',
         'tests/test_file_browser_database_reads.py',
     )
-    assert selected(scope(*pr_4663_paths)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+    g_4663, j_4663 = selected(scope(*pr_4663_paths))
+    assert g_4663 == {'windows-file-kinds'} and j_4663 - LINUX == {'windows-agent'} and {'ruff', 'unit-test-shards'} <= j_4663
     # Job retention and recovery can fail on Windows even when the POSIX suite passes.
     for path in ('core/agent_core/tools/jobs.py', 'tests/agent_core/tools/test_jobs_retention.py'):
-        assert selected(scope(path)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+        g_j, j_j = selected(scope(path))
+        assert g_j == {'windows-file-kinds'} and j_j - LINUX == {'windows-agent'}
     for path in ('core/process_isolation.py', 'modules/agents/acp/child_owner.py',
                  'modules/agents/acp/client.py', 'tests/test_configured_child_owner.py'):
         assert 'windows-agent' in selected(scope(path))[1], path
@@ -773,9 +799,8 @@ def test_file_tools_and_browser_paths_select_windows_agent_additively():
         and 'tests/agent_core/tools/test_jobs_retention.py' in step.get('run', '')
         for step in host_steps
     )
-    assert selected(scope('core/agent_core/tools/windows_files.py')) == (
-        {'identity', 'windows-file-kinds'}, LINUX | IDENTITY_PRODUCERS | {'windows-agent'},
-    )
+    g_wf, j_wf = selected(scope('core/agent_core/tools/windows_files.py'))
+    assert g_wf == {'identity', 'windows-file-kinds'} and j_wf - LINUX == IDENTITY_PRODUCERS | {'windows-agent'}
     marker = '.github/request-sensitive-checks.md'
     assert selected(scope(marker, 'core/agent_core/tools/write.py')) == (
         set(PROOFS) | {'windows-file-kinds'}, set(LINUX | EXTRA | {'windows-agent'}),
@@ -790,26 +815,28 @@ def test_upgrade_and_restart_paths_select_install_and_windows_smoke_additively()
     for path in BOUNDARIES['upgrade-runtime']:
         assert (ROOT / path).is_file(), path
         groups, jobs = selected(scope(path))
-        assert 'install' in groups and install_producers <= jobs, path
+        assert 'install' in groups and install_producers <= jobs and 'build-linux-artifacts' in jobs, path
         plan = make_plan('PR', scope(path))['jobs']
         assert all(plan[job] == 'run' for job in install_producers), path
-    assert selected(scope('vibe/runtime.py')) == (
-        {'identity', 'install', 'windows-service-start'},
-        LINUX | IDENTITY_PRODUCERS | install_producers | {'windows-model-hub'},
-    )
+    g_rt, j_rt = selected(scope('vibe/runtime.py'))
+    assert g_rt == {'identity', 'install', 'windows-service-start'}
+    assert j_rt - LINUX == IDENTITY_PRODUCERS | install_producers | {'windows-model-hub'}
     for path in ('vibe/restart_supervisor.py', 'vibe/upgrade.py'):
-        assert selected(scope(path)) == (
-            {'install', 'windows-service-start'}, LINUX | install_producers | {'windows-model-hub'},
-        ), path
+        g_u, j_u = selected(scope(path))
+        assert g_u == {'install', 'windows-service-start'}
+        assert j_u - LINUX == install_producers | {'windows-model-hub'}, path
     for path in ('vibe/restart_state.py', 'core/install_integrity.py',
                  'scripts/python315_install_regression.py', 'scripts/windows_launcher_upgrade_regression.py',
                  'tests/test_restart_supervisor.py', 'tests/test_python315_install_regression.py'):
-        assert selected(scope(path)) == ({'install'}, LINUX | install_producers), path
+        g_i, j_i = selected(scope(path))
+        assert g_i == {'install'} and j_i - LINUX == install_producers, path
     # vibe/cli.py stays off install-upgrade/windows-install-smoke-runners while
     # still requiring the Windows installed-service acceptance check.
-    assert selected(scope('vibe/cli.py')) == ({'windows-service-start'}, LINUX | {'windows-model-hub'})
+    g_cli, j_cli = selected(scope('vibe/cli.py'))
+    assert g_cli == {'windows-service-start'} and j_cli - LINUX == {'windows-model-hub'}
     # Broad API entrypoint stays off the heavy PR matrix; master's full run covers it.
-    assert selected(scope('vibe/api.py')) == (set(), LINUX)
+    g_api, j_api = selected(scope('vibe/api.py'))
+    assert g_api == set() and j_api - LINUX == set() and {'ruff', 'unit-test-shards'} <= j_api
 
 
 def test_sensitive_request_markers_match_legacy_and_single_level_directory_additively():
@@ -850,10 +877,10 @@ def test_sensitive_request_markers_match_legacy_and_single_level_directory_addit
 def test_non_matching_or_nested_sensitive_request_paths_do_not_select_all_proofs(path):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(path)) == (set(), LINUX)
-    assert selected(scope(path, 'tests/test_config_snapshots.py')) == (
-        {'windows-config'}, LINUX | {'windows-model-hub'},
-    )
+    g, j = selected(scope(path))
+    assert g == set() and j - LINUX == set() and j <= LINUX
+    g_w, j_w = selected(scope(path, 'tests/test_config_snapshots.py'))
+    assert g_w == {'windows-config'} and j_w - LINUX == {'windows-model-hub'}
 
 
 def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_files_merge_cleanly(tmp_path):
@@ -885,14 +912,15 @@ def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_file
     event_ordinary, sha_ordinary = synthetic_pr(repo_ordinary, writes('core/unrelated.py'))
     out_ordinary, jobs_ordinary = run_scope(repo_ordinary, event_ordinary, sha_ordinary, 'ordinary')
     assert out_ordinary['portfolio'] == 'true' and out_ordinary['sensitive'] == 'false'
-    assert jobs_ordinary == LINUX
+    assert jobs_ordinary == {'ruff', 'unit-test-shards'}
 
     # Windows-config PR: selects only its own additive windows-config proof, not all EXTRA.
     repo_win, _ = make_base_repo(tmp_path / 'win-config')
     event_win, sha_win = synthetic_pr(repo_win, writes('tests/test_config_snapshots.py'))
     out_win, jobs_win = run_scope(repo_win, event_win, sha_win, 'win-config')
     assert out_win['portfolio'] == 'true' and out_win['sensitive'] == 'true'
-    assert jobs_win == LINUX | {'windows-model-hub'}
+    assert jobs_win - LINUX == {'windows-model-hub'}
+    assert {'ruff', 'unit-test-shards', 'build-linux-artifacts'} <= jobs_win
 
     # Per-PR request file added in this PR's diff selects the full sensitive portfolio.
     repo_req, _ = make_base_repo(tmp_path / 'requested')
@@ -935,7 +963,10 @@ def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_file
 def test_ios_paths_use_linux_floor_and_manifest_guard_without_pr_simulator(path, expected_groups, expected_extra):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(path)) == (expected_groups, LINUX | expected_extra)
+    groups, jobs = selected(scope(path))
+    assert groups == expected_groups
+    assert jobs - LINUX == expected_extra
+    assert jobs & LINUX
     assert 'ios-shell' not in workflow()['jobs']['sensitive-proof']['needs']
 
 
@@ -946,7 +977,9 @@ def test_ios_paths_use_linux_floor_and_manifest_guard_without_pr_simulator(path,
 def test_ui_bundle_inputs_are_built_on_linux_without_the_simulator(path):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(path)) == (set(), LINUX)
+    groups, jobs = selected(scope(path))
+    assert groups == set() and jobs - LINUX == set()
+    assert {'ui-checks', 'ui-tests', 'build-linux-artifacts'} <= jobs
     job = workflow()['jobs']['build-linux-artifacts']
     assert 'build-linux-artifacts' in LINUX and job['runs-on'] == 'ubuntu-latest'
     assert any('npm run build:mobile' in s.get('run', '') for s in job['steps'])
@@ -981,9 +1014,9 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
         verify(gate, {k: v for k, v in needs.items() if k != min(jobs)})
     if gate == 'fast-gate':
         for key, bad_value in (
-            ('unit_shards', json.dumps(list(range(15)))),
-            ('unit_shards', json.dumps([0, *range(15)])),
-            ('unit_total', json.dumps([15])),
+            ('unit_shards', json.dumps(list(range(5)))),
+            ('unit_shards', json.dumps([0, *range(5)])),
+            ('unit_total', json.dumps([5])),
             ('unit_python', json.dumps(['3.15'])),
         ):
             mutated = copy.deepcopy(needs)
@@ -1253,12 +1286,14 @@ def test_desktop_bootstrap_mixed_diffs_keep_all_existing_checks_and_deduplicate(
     # Mixed: desktop account UI + desktop Rust native -> desktop-shell runs Mac+Win; Linux desktop_bootstrap skips (no dup).
     groups, jobs, bootstrap = route_fast_pr(scope("ui/src/desktop/AccountApp.tsx", "desktop/src-tauri/src/lib.rs"))
     assert bootstrap == "skip"
-    assert (groups, jobs) == ({"desktop"}, LINUX | {"desktop-shell"})
+    assert groups == {"desktop"} and jobs - LINUX == {"desktop-shell"}
+    assert {"ui-checks", "ui-tests", "build-linux-artifacts", "unit-test-shards"} <= jobs
 
     # Mixed: updater-ui already dispatches desktop-shell -> no duplicate Linux bootstrap build.
     groups, jobs, bootstrap = route_fast_pr(scope("ui/src/components/update/versions.ts"))
     assert bootstrap == "skip"
-    assert (groups, jobs) == ({"desktop"}, LINUX | {"desktop-shell"})
+    assert groups == {"desktop"} and jobs - LINUX == {"desktop-shell"}
+    assert {"ui-checks", "ui-tests", "build-linux-artifacts"} <= jobs
 
     # Mixed: sensitive-request marker already dispatches desktop-shell -> no duplicate Linux bootstrap build.
     groups, jobs, bootstrap = route_fast_pr(scope(".github/sensitive-requests/pr-123.md"))
@@ -1272,7 +1307,7 @@ def test_desktop_bootstrap_mixed_diffs_keep_all_existing_checks_and_deduplicate(
     # Mixed: desktop UI + unrelated UI -> desktop_bootstrap runs, no Mac/Win dispatch.
     groups, jobs, bootstrap = route_fast_pr(scope("ui/src/desktop/bootstrap.css", "ui/src/App.tsx"))
     assert bootstrap == "run"
-    assert (groups, jobs) == (set(), LINUX)
+    assert groups == set() and jobs == {"ui-checks", "ui-tests", "build-linux-artifacts"}
 
     # Rename diff counts both old (deleted) and new (added) paths.
     rename_out = scope_of([("D", "100644", "000000", "ui/src/desktop/AccountApp.tsx"), ("A", "000000", "100644", "ui/src/unrelated.tsx")], True)
@@ -1365,9 +1400,14 @@ def test_w3_pr_4513_docs_only_preserves_skip_under_portfolio_and_real_required_g
     changes_job = smoke["jobs"]["changes"]
     assert changes_job["outputs"]["mode"] == "${{ steps.scope.outputs.mode }}"
     assert changes_job["outputs"]["docs_only"] == "${{ steps.scope.outputs.docs_only }}"
+    assert changes_job["outputs"]["main_flow_smoke"] == "${{ steps.scope.outputs.main_flow_smoke }}"
+    assert changes_job["outputs"]["u1_update_check"] == "${{ steps.scope.outputs.u1_update_check }}"
     assert any("scripts/ci_scope.py" in step.get("run", "") for step in changes_job["steps"])
-    expected_if = "needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'"
-    for job_id in ("main-flow-smoke", "update-check-contract-u1"):
+    expected_ifs = {
+        "main-flow-smoke": "needs.changes.outputs.mode != 'PR' || needs.changes.outputs.main_flow_smoke == 'run'",
+        "update-check-contract-u1": "needs.changes.outputs.mode != 'PR' || needs.changes.outputs.u1_update_check == 'run'",
+    }
+    for job_id, expected_if in expected_ifs.items():
         assert smoke["jobs"][job_id]["needs"] == "changes"
         assert smoke["jobs"][job_id]["if"] == expected_if
 
@@ -1448,7 +1488,7 @@ def test_w3_pr_4789_and_4794_ci_edits_require_manifest_consistency_and_applicabl
         "tests/test_workflow_runner_isolation.py",
     ):
         groups, jobs = selected(scope(ci_path))
-        assert "shared" in groups and "manifest-consistency" in jobs and LINUX <= jobs, ci_path
+        assert "shared" in groups and "manifest-consistency" in jobs and "unit-test-shards" in jobs, ci_path
 
     # Workflow/CI edits and ios/ci/ manifests trigger Linux manifest-consistency (sensitive-proof) without PR iOS simulators.
     assert selected(scope(".github/workflows/ios-gate.yml")) == ({"shared"}, LINUX | {"manifest-consistency"})
@@ -1461,7 +1501,7 @@ def test_w3_pr_4789_and_4794_ci_edits_require_manifest_consistency_and_applicabl
         "ios/ci/test-owners.tsv",
     ):
         groups, jobs = selected(scope(ios_ci_path))
-        assert "manifest-consistency" in jobs and LINUX <= jobs, ios_ci_path
+        assert "manifest-consistency" in jobs and "unit-test-shards" in jobs, ios_ci_path
         assert "ios-shell" not in jobs, ios_ci_path
 
 
@@ -1506,7 +1546,8 @@ def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclass
     ):
         plan = make_plan("PR", scope(protected))
         assert plan["docs_only"] is False, protected
-        assert selected(scope(protected)) == (set(), LINUX), protected
+        g_p, j_p = selected(scope(protected))
+        assert g_p == set() and "unit-test-shards" in j_p and j_p <= LINUX, protected
 
     # Mixed diffs: narrative doc + protected doc / CI / migration / admission / unknown.
     assert make_plan("PR", scope("docs/release.md", "docs/CLI.md"))["docs_only"] is False
@@ -1522,14 +1563,14 @@ def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclass
     assert selected(scope("docs/release.md", "unknown/new_area.py")) == (set(), LINUX)
 
     # Real Git rename & delete diffs keep both sides protected.
-    # Rename test-read doc -> narrative path still runs full LINUX.
+    # Rename test-read doc -> narrative path still runs Python contract tests (never docs_only).
     r_cli = make_repo(tmp_path / "r-cli")
     write(r_cli, "docs/CLI.md", "# cli\n")
     commit(r_cli)
     ev, sha = synthetic_pr(r_cli, moves("docs/CLI.md", "docs/renamed_guide.md"))
     rc, out = run_pr_scope(r_cli, ev, sha)
     assert rc == 0 and out["docs_only"] == "false"
-    assert {k for k, v in json.loads(out["dispatch_jobs"]).items() if v == "run"} == LINUX
+    assert {k for k, v in json.loads(out["dispatch_jobs"]).items() if v == "run"} == {"unit-test-shards"}
 
     # Rename workflow -> narrative path still runs LINUX + manifest-consistency.
     r_wf = make_repo(tmp_path / "r-wf")
@@ -1586,7 +1627,7 @@ def test_linux_pr_runs_ios_inventory_drift_check_for_tests_manifests_and_checker
     assert "tests/test_ci_native_pr_tests.py" in unit_files
     assert "unit-test-shards" in LINUX
 
-    # Touching either iOS test directory runs the Linux floor (unit-test-shards -> test_ios_method_gate.py),
+    # Touching either iOS test directory runs Python contract tests (unit-test-shards -> test_ios_method_gate.py),
     # never docs-only skip and never reviving PR Mac simulator jobs.
     for swift_test_path in (
         "ios/AvibeTests/DirectPathControllerTests.swift",
@@ -1594,10 +1635,10 @@ def test_linux_pr_runs_ios_inventory_drift_check_for_tests_manifests_and_checker
     ):
         assert not narrative_path(swift_test_path)
         groups, jobs = selected(scope(swift_test_path))
-        assert groups == set() and jobs == LINUX, (swift_test_path, groups, jobs)
+        assert groups == set() and jobs == {"unit-test-shards"}, (swift_test_path, groups, jobs)
         assert "ios-shell" not in jobs
 
-    # Touching any ios/ci TSV or the checker/tests runs BOTH unit-test-shards (LINUX) and manifest-consistency.
+    # Touching any ios/ci TSV or the checker/tests runs BOTH unit-test-shards and manifest-consistency.
     for guarded_path in (
         "ios/ci/test-owners.tsv",
         "ios/ci/rc-candidate-set.tsv",
@@ -1609,7 +1650,7 @@ def test_linux_pr_runs_ios_inventory_drift_check_for_tests_manifests_and_checker
         "tests/test_ci_native_pr_tests.py",
     ):
         groups, jobs = selected(scope(guarded_path))
-        assert "shared" in groups and "manifest-consistency" in jobs and LINUX <= jobs, (guarded_path, groups, jobs)
+        assert "shared" in groups and "manifest-consistency" in jobs and "unit-test-shards" in jobs, (guarded_path, groups, jobs)
         assert "ios-shell" not in jobs
 
     mc_run = "\n".join(s.get("run", "") for s in workflow()["jobs"]["manifest-consistency"]["steps"])
@@ -1669,7 +1710,9 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
     assert set(device_start_paths).isdisjoint(WINDOWS_SERVICE_START_PATHS)
     for path in device_start_paths:
         assert (ROOT / path).is_file(), path
-        assert selected(scope(path)) == ({"windows-device-start"}, LINUX | {"windows-model-hub"}), path
+        g_ds, j_ds = selected(scope(path))
+        assert g_ds == {"windows-device-start"} and j_ds - LINUX == {"windows-model-hub"}, path
+        assert {"ruff", "unit-test-shards", "build-linux-artifacts"} <= j_ds, path
         assert make_plan("PR", scope(path))["jobs"]["windows-model-hub"] == "run", path
 
     # 3. Every complementary named startup/restart/lock/handoff/shared path exists and selects
@@ -1731,20 +1774,23 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
     assert set(pure_service_start) | set(overlapping_service_start) == set(WINDOWS_SERVICE_START_PATHS)
     for path in pure_service_start:
         assert (ROOT / path).is_file(), path
-        assert selected(scope(path)) == ({"windows-service-start"}, LINUX | {"windows-model-hub"}), path
+        g_ps, j_ps = selected(scope(path))
+        assert g_ps == {"windows-service-start"} and j_ps - LINUX == {"windows-model-hub"}, path
+        assert {"ruff", "unit-test-shards", "build-linux-artifacts"} <= j_ps, path
         assert make_plan("PR", scope(path))["jobs"]["windows-model-hub"] == "run", path
-    for path, expected in overlapping_service_start.items():
+    for path, (exp_groups, exp_jobs) in overlapping_service_start.items():
         assert (ROOT / path).is_file(), path
-        assert selected(scope(path)) == expected, path
+        g_ov, j_ov = selected(scope(path))
+        assert g_ov == exp_groups and j_ov - LINUX == exp_jobs - LINUX, path
+        assert {"ruff", "unit-test-shards", "build-linux-artifacts"} <= j_ov, path
         assert make_plan("PR", scope(path))["jobs"]["windows-model-hub"] == "run", path
 
     # Bounded Alembic revisions pattern: storage/alembic/versions/**.
-    assert selected(scope("storage/alembic/versions/20261201_0107_device_storage_cut.py")) == (
-        {"migration", "windows-service-start"}, LINUX | {"install-upgrade-shards", "windows-model-hub"},
-    )
-    assert selected(scope("storage/alembic/versions/nested/helper.py")) == (
-        {"windows-service-start"}, LINUX | {"windows-model-hub"},
-    )
+    g_al, j_al = selected(scope("storage/alembic/versions/20261201_0107_device_storage_cut.py"))
+    assert g_al == {"migration", "windows-service-start"} and j_al - LINUX == {"install-upgrade-shards", "windows-model-hub"}
+    assert {"ruff", "unit-test-shards", "migration-release-guard", "build-linux-artifacts"} <= j_al
+    g_aln, j_aln = selected(scope("storage/alembic/versions/nested/helper.py"))
+    assert g_aln == {"windows-service-start"} and j_aln - LINUX == {"windows-model-hub"}
 
     # 4. End-to-end PR routing and final gate blocking for both #4861's touchpoint
     #    (storage/device_verified_image.py) and a complementary entrypoint (main.py) alone.
@@ -1771,7 +1817,7 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
             "GITHUB_OUTPUT": str(output),
         }
 
-        # Portfolio PR mode (FAST_PR_ENABLED=true): dispatches ONLY LINUX + windows-model-hub,
+        # Portfolio PR mode (FAST_PR_ENABLED=true): dispatches domain Linux jobs + windows-model-hub,
         # and sensitive-proof blocks on failure/cancelled/skipped/missing.
         subprocess.run(
             [sys.executable, str(ROOT / "scripts/ci_scope.py")],
@@ -1780,7 +1826,9 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
         outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
         dispatch = json.loads(outputs["dispatch_jobs"])
         assert outputs["portfolio"] == "true" and outputs["sensitive"] == "true" and outputs["docs_only"] == "false"
-        assert {job for job, route in dispatch.items() if route == "run"} == LINUX | {"windows-model-hub"}
+        ran = {job for job, route in dispatch.items() if route == "run"}
+        assert ran - LINUX == {"windows-model-hub"}
+        assert {"ruff", "unit-test-shards", "migration-release-guard", "build-linux-artifacts"} <= ran
 
         sens_needs = {job: {"result": "success" if dispatch.get(job) == "run" else "skipped"} for job in sens_gate["needs"]}
         sens_needs["changes"] = {"result": "success", "outputs": outputs}
@@ -1859,11 +1907,12 @@ def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(
         "docs/storage/device_verified_image.py",
         "docs/main.py",
     ):
-        assert selected(scope(unrelated)) == (set(), LINUX), unrelated
+        g_un, j_un = selected(scope(unrelated))
+        assert g_un == set() and j_un - LINUX == set() and j_un <= LINUX and j_un, unrelated
 
     # Non-startup sensitive boundaries (notably storage/device_registry.py) keep their exact existing
     # portfolios without windows-device-start, windows-service-start, or windows-model-hub.
-    for path, expected in (
+    for path, (exp_groups, exp_jobs) in (
         ("storage/device_registry.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
         ("storage/device_account_signout.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
         ("storage/device_activity.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
@@ -1876,29 +1925,21 @@ def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(
         ("scripts/ci_fast_pr.py", ({"shared"}, LINUX | {"manifest-consistency"})),
         ("tests/test_ci_scope.py", ({"shared"}, LINUX | {"manifest-consistency"})),
     ):
-        assert selected(scope(path)) == expected, path
+        g_ns, j_ns = selected(scope(path))
+        assert g_ns == exp_groups and j_ns - LINUX == exp_jobs - LINUX, path
     assert make_plan("PR", scope("docs/guide.md"))["docs_only"] is True
 
     # Mixed diffs union cleanly without dropping or over-expanding existing proofs.
-    assert selected(scope("storage/device_verified_image.py", "core/controller.py", "docs/guide.md")) == (
-        {"windows-device-start"}, LINUX | {"windows-model-hub"},
-    )
-    assert selected(scope("storage/device_verified_image.py", "main.py")) == (
-        {"windows-device-start", "windows-service-start"}, LINUX | {"windows-model-hub"},
-    )
-    assert selected(scope("main.py", "desktop/src-tauri/src/lib.rs")) == (
-        {"desktop", "windows-service-start"}, LINUX | {"desktop-shell", "windows-model-hub"},
-    )
-    assert selected(scope("vibe/cli.py", "vibe/binding_admission.py")) == (
-        {"identity", "windows-service-start"}, LINUX | IDENTITY_PRODUCERS | {"windows-model-hub"},
-    )
-    assert selected(scope("config/paths.py", "core/live_database_files.py")) == (
-        {"windows-service-start", "windows-file-kinds"}, LINUX | {"windows-model-hub", "windows-agent"},
-    )
-    assert selected(scope("main.py", "config/v2_config.py")) == (
-        {"identity", "windows-config", "windows-service-start"},
-        LINUX | IDENTITY_PRODUCERS | {"windows-model-hub"},
-    )
+    for paths, exp_groups, exp_extra in (
+        (("storage/device_verified_image.py", "core/controller.py", "docs/guide.md"), {"windows-device-start"}, {"windows-model-hub"}),
+        (("storage/device_verified_image.py", "main.py"), {"windows-device-start", "windows-service-start"}, {"windows-model-hub"}),
+        (("main.py", "desktop/src-tauri/src/lib.rs"), {"desktop", "windows-service-start"}, {"desktop-shell", "windows-model-hub"}),
+        (("vibe/cli.py", "vibe/binding_admission.py"), {"identity", "windows-service-start"}, IDENTITY_PRODUCERS | {"windows-model-hub"}),
+        (("config/paths.py", "core/live_database_files.py"), {"windows-service-start", "windows-file-kinds"}, {"windows-model-hub", "windows-agent"}),
+        (("main.py", "config/v2_config.py"), {"identity", "windows-config", "windows-service-start"}, IDENTITY_PRODUCERS | {"windows-model-hub"}),
+    ):
+        g_m, j_m = selected(scope(*paths))
+        assert g_m == exp_groups and j_m - LINUX == exp_extra, paths
     assert selected(scope(".github/sensitive-requests/pr-123.md", "main.py")) == (
         set(PROOFS) | {"windows-service-start"}, set(LINUX | EXTRA | {"windows-model-hub"}),
     )
@@ -1945,7 +1986,9 @@ def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(
         ev, sha = synthetic_pr(repo, mutation)
         outputs, dispatch = run_pr(repo, ev, sha)
         assert outputs["docs_only"] == "false" and outputs["sensitive"] == "true", name
-        assert {job for job, route in dispatch.items() if route == "run"} == expected_run, name
+        ran = {job for job, route in dispatch.items() if route == "run"}
+        assert ran - LINUX == expected_run - LINUX, name
+        assert {"ruff", "unit-test-shards", "migration-release-guard", "build-linux-artifacts"} <= ran, name
         sens_needs = {job: {"result": "success" if dispatch[job] == "run" else "skipped"} for job in sens_jobs}
         sens_needs.update({gate: {"result": "skipped"} for gate in GATES})
         sens_needs["changes"] = {"result": "success", "outputs": outputs}
@@ -2371,7 +2414,8 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
         ("ui/src/i18n/en.json", "ui/src/i18n/zh.json"),
     ):
         sc = scope(*shared_paths)
-        assert selected(sc) == (set(), LINUX), shared_paths
+        g_s, j_s = selected(sc)
+        assert g_s == set() and j_s == {"ui-checks", "ui-tests", "build-linux-artifacts", "unit-test-shards"}, shared_paths
         assert desktop_bootstrap_route("PR", sc, desktop_shell_dispatched="skip") == "run", shared_paths
 
     # Shared en/zh mixed with unrelated sensitive boundaries keeps those proofs
@@ -2383,7 +2427,8 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
         (("ui/src/i18n/en.json", "scripts/ci_scope.py"), {"shared"}, {"manifest-consistency"}),
     ):
         groups, jobs = selected(scope(*paths))
-        assert (groups, jobs) == (expected_groups, LINUX | expected_extra), paths
+        assert groups == expected_groups and jobs - LINUX == expected_extra, paths
+        assert {"ui-checks", "ui-tests", "build-linux-artifacts", "unit-test-shards"} <= jobs, paths
         assert "desktop-shell" not in jobs, paths
 
     # Shared en/zh mixed with real desktop inputs or explicit full-sensitive
@@ -2407,11 +2452,13 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
         "ui/src/i18n/desktop/index.ts",
     ):
         sc = scope(i18n_path)
-        assert selected(sc) == ({"desktop"}, LINUX | {"desktop-shell"}), i18n_path
+        g_d, j_d = selected(sc)
+        assert g_d == {"desktop"} and j_d - LINUX == {"desktop-shell"}, i18n_path
+        assert {"ui-checks", "ui-tests", "build-linux-artifacts", "unit-test-shards"} <= j_d, i18n_path
         assert desktop_bootstrap_route("PR", sc, desktop_shell_dispatched="run") == "skip"
         mixed_groups, mixed_jobs = selected(scope(i18n_path, "vibe/binding_admission.py"))
         assert {"desktop", "identity"} <= mixed_groups, i18n_path
-        assert (LINUX | IDENTITY_PRODUCERS | {"desktop-shell"}) <= mixed_jobs, i18n_path
+        assert (IDENTITY_PRODUCERS | {"desktop-shell", "ui-checks", "ui-tests", "build-linux-artifacts", "unit-test-shards", "ruff"}) <= mixed_jobs, i18n_path
 
     # Existing fast Linux `changes` job runs `scripts/ci_desktop_i18n_contract.py`
     # unconditionally on all PRs (including docs-only), merge groups, and master.
@@ -2480,7 +2527,7 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
         (("ui/src/i18n/tsconfig.guard.json", "vibe/binding_admission.py"), {"identity", "shared"}, IDENTITY_PRODUCERS | {"manifest-consistency"}),
     ):
         groups, jobs = selected(scope(*paths))
-        assert (groups, jobs) == (expected_groups, LINUX | expected_extra), paths
+        assert groups == expected_groups and jobs - LINUX == expected_extra, paths
         assert "desktop-shell" not in jobs, paths
 
     # 4. Explicit full-sensitive markers, malformed paths, and MASTER_FULL fail closed.
@@ -2547,3 +2594,72 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
     ev_mob, sha_mob = synthetic_pr(repo_mob, rename_mobile)
     out_mob = run_scope_cli(repo_mob, ev_mob, sha_mob, "rename-mobile")
     assert json.loads(out_mob["dispatch_jobs"])["desktop-shell"] == "skip"
+
+
+def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
+    """Domain-isolated PR routing skips provably-unaffected domains and never drops artifact producers."""
+    from scripts.ci_fast_pr import (
+        ARTIFACT_CONSUMING_EXTRAS,
+        LINUX,
+        browser_smoke_routes,
+        selected,
+        verify,
+    )
+
+    # 1. Every producer job in lint.yml that needs build-linux-artifacts must be in ARTIFACT_CONSUMING_EXTRAS.
+    wf_jobs = workflow()["jobs"]
+    gates = {"fast-gate", "sensitive-proof", "master-full-backstop", "unit-tests", "install-upgrade-regression", "windows-install-smoke"}
+    consumers = {
+        name for name, job in wf_jobs.items()
+        if name not in gates and "build-linux-artifacts" in (
+            [job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", [])
+        )
+    }
+    assert consumers <= ARTIFACT_CONSUMING_EXTRAS, f"Missing artifact consumers: {consumers - ARTIFACT_CONSUMING_EXTRAS}"
+
+    # 2. Pure UI PR skips Python shards, ruff, migration-release-guard, show-router, npm-wrapper.
+    assert selected(scope("ui/src/App.tsx")) == (set(), {"ui-checks", "ui-tests", "build-linux-artifacts"})
+    assert browser_smoke_routes("PR", scope("ui/src/App.tsx"), False) == ("run", "run")
+
+    # 3. UI file read by Python unit tests keeps unit-test-shards.
+    assert "unit-test-shards" in selected(scope("ui/src/context/ApiContext.tsx"))[1]
+    assert "unit-test-shards" in selected(scope("ui/src/lib/hostedActivity.fixture.json"))[1]
+
+    # 4. Pure Desktop Rust PR skips all 8 Linux jobs and browser smoke; runs desktop-shell only.
+    assert selected(scope("desktop/src-tauri/src/computer_use.rs")) == ({"desktop"}, {"desktop-shell"})
+    assert browser_smoke_routes("PR", scope("desktop/src-tauri/src/computer_use.rs"), False) == ("skip", "skip")
+
+    # 5. Desktop file read by Python unit tests keeps unit-test-shards alongside desktop-shell.
+    assert selected(scope("desktop/src-tauri/src/updater.rs")) == ({"desktop"}, {"desktop-shell", "unit-test-shards"})
+
+    # 6. Pure Python backend PR skips UI checks/tests, migration-release-guard, show-router, npm-wrapper, build-artifacts, U1.
+    assert selected(scope("core/handlers/model_hub/gateway.py")) == (set(), {"ruff", "unit-test-shards"})
+    assert browser_smoke_routes("PR", scope("core/handlers/model_hub/gateway.py"), False) == ("run", "skip")
+
+    # 7. Storage/migration PR runs migration-release-guard; Show PR runs show-router-integration; npm PR runs npm-wrapper.
+    assert "migration-release-guard" in selected(scope("storage/migrations.py"))[1]
+    assert "show-router-integration" in selected(scope("vibe/show_runtime.py"))[1]
+    assert "npm-wrapper" in selected(scope("npm/avibe/index.js"))[1]
+
+    # 8. Pure iOS PR runs unit-test-shards only and skips browser smoke.
+    assert selected(scope("ios/Avibe/NavigationPolicy.swift")) == (set(), {"unit-test-shards"})
+    assert browser_smoke_routes("PR", scope("ios/Avibe/NavigationPolicy.swift"), False) == ("skip", "skip")
+
+    # 9. Shared/unknown/non-portable/non-PR diffs fail closed to full LINUX and full smoke.
+    assert selected(scope("pyproject.toml"))[1] >= LINUX
+    assert selected(scope("unknown/file.txt")) == (set(), LINUX)
+    assert browser_smoke_routes("PR", scope("pyproject.toml"), False) == ("run", "run")
+    assert browser_smoke_routes("MASTER_FULL", None, False) == ("run", "run")
+    assert browser_smoke_routes("PR", scope("docs/guide.md"), True) == ("skip", "skip")
+
+    # 10. fast-gate accepts valid domain-isolated skips, but rejects forged all-skip non-docs PRs.
+    ui_dispatch = {job: ("run" if job in {"ui-checks", "ui-tests", "build-linux-artifacts"} else "skip") for job in FAST | PR_TESTS | HEAVY}
+    ui_needs = {job: {"result": "success" if ui_dispatch[job] == "run" else "skipped"} for job in LINUX}
+    ui_needs["changes"] = {"result": "success", "outputs": {"portfolio": "true", "docs_only": "false", "dispatch_jobs": json.dumps(ui_dispatch)}}
+    verify("fast-gate", ui_needs)
+
+    all_skip = dict.fromkeys(FAST | PR_TESTS | HEAVY, "skip")
+    forged_needs = {job: {"result": "skipped"} for job in LINUX}
+    forged_needs["changes"] = {"result": "success", "outputs": {"portfolio": "true", "docs_only": "false", "dispatch_jobs": json.dumps(all_skip)}}
+    with pytest.raises(ValueError, match="at least one producer"):
+        verify("fast-gate", forged_needs)

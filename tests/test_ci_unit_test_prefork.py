@@ -1,0 +1,173 @@
+"""Focused contract tests for the prefork dynamic-queue unit-test lane launcher."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run_prefork(
+    tmp_path: Path,
+    sources: dict[str, str],
+    *,
+    lanes: int = 2,
+    timeout: str = "15",
+    timings: dict[str, float] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+    for name, source in sources.items():
+        (tmp_path / "tests" / name).write_text(source, encoding="utf-8")
+    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", tmp_path / "scripts/ci_unit_test_shards.py")
+    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", tmp_path / "scripts/ci_pytest_metrics.py")
+    if timings is not None:
+        (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
+            json.dumps({"durations_seconds": timings}),
+            encoding="utf-8",
+        )
+    env = {
+        **os.environ,
+        "PYTHON": sys.executable,
+        "CI_UNIT_TEST_PREFORK": "1",
+        "CI_TEST_FILE_TIMEOUT_SECONDS": timeout,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+        **(extra_env or {}),
+    }
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", str(lanes)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+
+
+def _metrics(result: subprocess.CompletedProcess[str]) -> list[dict]:
+    prefix = "CI_TEST_METRICS "
+    return [
+        json.loads(line.removeprefix(prefix))
+        for line in result.stderr.splitlines()
+        if line.startswith(prefix)
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_isolates_sys_modules_and_pids_across_files(tmp_path: Path) -> None:
+    """Every test file executes in its own forked PID with isolated sys.modules."""
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_pollute_a.py": (
+                f"import os, pathlib, sys, types\n"
+                f"sys.modules['fake_stub_only_in_a'] = types.ModuleType('fake_stub_only_in_a')\n"
+                f"def test_a():\n"
+                f"    pathlib.Path({str(pid_dir)!r}, 'a').write_text(str(os.getpid()))\n"
+                f"    assert 'fake_stub_only_in_a' in sys.modules\n"
+                f"    assert 'core' not in sys.modules\n"
+            ),
+            "test_clean_b.py": (
+                f"import os, pathlib, sys\n"
+                f"def test_b():\n"
+                f"    pathlib.Path({str(pid_dir)!r}, 'b').write_text(str(os.getpid()))\n"
+                f"    assert 'fake_stub_only_in_a' not in sys.modules\n"
+                f"    assert 'core' not in sys.modules\n"
+            ),
+            "test_integration_only.py": (
+                "import pytest\n"
+                "@pytest.mark.integration\n"
+                "def test_skipped_integration():\n"
+                "    assert False\n"
+            ),
+        },
+        lanes=2,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (pid_dir / "a").read_text() != (pid_dir / "b").read_text()
+    assert "No unit tests collected (skipped):" in result.stdout
+    assert "  tests/test_integration_only.py" in result.stdout
+    records = {row["file"]: row["exit_code"] for row in _metrics(result)}
+    assert records == {
+        "tests/test_pollute_a.py": 0,
+        "tests/test_clean_b.py": 0,
+        "tests/test_integration_only.py": 5,
+    }
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_runs_four_lanes_concurrently_with_default_sigint(tmp_path: Path) -> None:
+    """Four prefork slots execute concurrently and preserve default SIGINT."""
+    barrier_dir = tmp_path / "barrier4"
+    barrier_dir.mkdir()
+    template = (
+        "import pathlib, signal, time\n"
+        f"ROOT = pathlib.Path({str(barrier_dir)!r})\n"
+        "def test_four_way():\n"
+        "    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler\n"
+        "    (ROOT / '{me}').touch()\n"
+        "    deadline = time.monotonic() + 10\n"
+        "    while len(list(ROOT.iterdir())) < 4:\n"
+        "        assert time.monotonic() < deadline, 'expected 4 concurrent lanes'\n"
+        "        time.sleep(0.02)\n"
+    )
+    result = _run_prefork(
+        tmp_path,
+        {f"test_w{i}.py": template.format(me=f"w{i}") for i in range(4)},
+        lanes=4,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("test_four_way PASSED") == 4
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+@pytest.mark.parametrize("phase", ["test", "shutdown"])
+def test_prefork_watchdog_catches_hung_test_and_leaked_thread(tmp_path: Path, phase: str) -> None:
+    """Per-file watchdog catches both hung tests and non-daemon thread leaks."""
+    hung = (
+        "import time\ndef test_hang():\n    time.sleep(3600)\n"
+        if phase == "test"
+        else "import threading\ndef test_leak():\n    threading.Thread(target=threading.Event().wait).start()\n"
+    )
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_a_hung.py": hung,
+            "test_b_ok.py": "def test_ok():\n    pass\n",
+        },
+        lanes=2,
+        timeout="3",
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Timeout (0:00:03)!" in result.stderr
+    assert "test_ok PASSED" in result.stdout
+    assert "FAILED files:" in result.stdout
+    assert "  tests/test_a_hung.py" in result.stdout
+    assert "hit its 3s watchdog." in result.stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_planner_failure_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/ci_unit_test_shards.py").write_text("raise SystemExit(7)\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "6", "4"],
+        cwd=tmp_path,
+        env={**os.environ, "CI_UNIT_TEST_PREFORK": "1"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode != 0
+    assert "All unit test files passed" not in result.stdout

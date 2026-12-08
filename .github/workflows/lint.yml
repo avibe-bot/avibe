@@ -649,10 +649,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each Python version runs the full suite over two timing-balanced lanes
-        # per runner: 16 shards per Python on master (3.12 + 3.15 = 32 runners,
-        # 32 lanes/Python) and 16 shards on PRs (release-default 3.12 = 16
-        # runners, 32 lanes), under the same 20-minute job deadline.
+        # Each Python version runs the full suite over four prefork dynamic-queue
+        # lanes per 4-vCPU runner: 8 shards per Python on master (3.12 + 3.15 = 16
+        # runners, 32 lanes/Python) and 6 shards on PRs (release-default 3.12 = 6
+        # runners, 24 lanes), under the same 20-minute job deadline.
         # Forward compatibility runs on master, not PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
@@ -722,12 +722,12 @@ jobs:
 
       # Only the tests run with loopback alone, so no process a test starts can
       # reach past it; installing dependencies above still needs the network.
-      # The single-threaded per-file suite left three of the runner's four vCPUs
-      # idle; two planned lanes keep two file processes in flight per runner.
+      # Four prefork dynamic-queue lanes use all four vCPUs on the hosted runner
+      # while preserving one isolated OS process per test file.
       - name: Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}
         env:
           CI_UNIT_SHARD_WEIGHTS: "true"
-        run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 2
+        run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 4
 
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
