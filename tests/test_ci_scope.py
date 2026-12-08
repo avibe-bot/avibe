@@ -2869,6 +2869,10 @@ def test_cross_domain_file_reads_have_no_routing_drift():
                 if resolved:
                     mg_inputs.add(resolved)
 
+    # The historical writer probe is executed by path, not imported by the guard test.
+    for path in ("tests/release_vault_measurement.py", "tests/fixtures/vault_measurement_writer.py"):
+        assert "migration-release-guard" in fast_selected(scope(path))[1], path
+
     missing_mg_inputs = sorted(
         f for f in mg_inputs
         if "migration-release-guard" not in fast_selected(scope(f))[1]
