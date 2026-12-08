@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Lock, Mic, MicOff, PenLine, X } from 'lucide-react';
+import { Lock, MicOff, PenLine, Send, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
@@ -13,7 +13,7 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds
  *  - Viewport edge glow while locked (mint; gold in last 30s) or interrupted (gold)
  *  - Preview card positioned cleanly above the arc
  *  - Dashed arc connecting Lock (up-left), Cancel (straight up), Edit (up-right)
- *  - Three 68 px discs: slide targets while holding, tap buttons + pulsing recording sign once locked
+ *  - Three 68 px discs: slide targets while holding; once locked, Lock becomes Send (with pulsing ring), Cancel and Edit become tap buttons
  *  - One hint line pill between the arc and the thumb/box */
 export function VoiceArcOverlay({
   geo,
@@ -25,6 +25,7 @@ export function VoiceArcOverlay({
   interruptReason,
   card,
   extraAboveArc,
+  onSend,
   onCancel,
   onEdit,
   dialogLabel,
@@ -43,6 +44,7 @@ export function VoiceArcOverlay({
   card: ReactNode;
   /** Optional pill above the arc (e.g. staged composer attachments). */
   extraAboveArc?: ReactNode;
+  onSend?: () => void;
   onCancel?: () => void;
   onEdit?: () => void;
   dialogLabel?: string;
@@ -151,37 +153,55 @@ export function VoiceArcOverlay({
 
             {targets.map(({ key, icon, label }) => {
               const point = geo.t[key];
-              if (key === 'lock' && isTapMode) {
+              if (key === 'lock' && locked) {
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    data-voice-target="send"
+                    data-voice-warn={nearCap ? 'true' : undefined}
+                    aria-label={t('voice.send')}
+                    onClick={onSend}
+                    className="pointer-events-auto absolute isolate -mb-[34px] -ml-[34px] size-[68px] cursor-pointer rounded-full touch-manipulation active:scale-92 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    style={{ left: point.x, bottom: point.b }}
+                  >
+                    <span className="voice-target-halo" aria-hidden="true" />
+                    <span
+                      className={clsx(
+                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 bg-primary text-primary-foreground leading-none font-bold transition duration-150',
+                        nearCap
+                          ? 'border-gold shadow-glow-md-gold'
+                          : 'border-transparent shadow-glow-md-mint',
+                      )}
+                    >
+                      <span
+                        className={clsx(
+                          'voice-ring-ping pointer-events-none absolute -inset-0.5 rounded-full border-2',
+                          nearCap ? 'border-gold' : 'border-mint',
+                        )}
+                        aria-hidden="true"
+                      />
+                      <Send className="size-5 -translate-x-px translate-y-px" />
+                      <span className="font-mono text-xs font-bold tabular-nums">{clock(seconds)}</span>
+                    </span>
+                  </button>
+                );
+              }
+
+              if (key === 'lock' && interrupted) {
                 return (
                   <div
                     key={key}
                     data-voice-target="rec"
-                    data-voice-warn={nearCap ? 'true' : undefined}
                     className="pointer-events-none absolute isolate -mb-[34px] -ml-[34px] size-[68px]"
                     style={{ left: point.x, bottom: point.b }}
                     role="status"
-                    aria-label={interrupted ? t('voice.cutOff') : t('voice.lockedChip')}
+                    aria-label={t('voice.cutOff')}
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
-                    <div
-                      className={clsx(
-                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 leading-none font-bold',
-                        interrupted || nearCap
-                          ? 'border-gold bg-gold-soft text-gold-ink shadow-glow-md-gold'
-                          : 'border-mint bg-mint-soft text-mint-ink shadow-glow-md-mint',
-                      )}
-                    >
-                      {locked && (
-                        <span
-                          className={clsx(
-                            'voice-ring-ping pointer-events-none absolute -inset-0.5 rounded-full border-2',
-                            nearCap ? 'border-gold' : 'border-mint',
-                          )}
-                          aria-hidden="true"
-                        />
-                      )}
-                      {interrupted ? <MicOff className="size-5" /> : <Mic className="size-5" />}
-                      <span className="font-mono text-xs font-bold">{clock(seconds)}</span>
+                    <div className="voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 border-gold bg-gold-soft text-gold-ink leading-none font-bold shadow-glow-md-gold">
+                      <MicOff className="size-5" />
+                      <span className="font-mono text-xs font-bold tabular-nums">{clock(seconds)}</span>
                     </div>
                   </div>
                 );

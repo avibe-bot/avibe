@@ -162,6 +162,7 @@ export function ComposerHoldCard({
         interruptReason={hold.interruptReason}
         card={cardNode}
         extraAboveArc={attachmentBadge}
+        onSend={hold.sendLocked ?? hold.sendInterrupted}
         onCancel={hold.cancelLocked ?? hold.discard}
         onEdit={hold.editLocked ?? onEditFirst}
         dialogLabel={label}

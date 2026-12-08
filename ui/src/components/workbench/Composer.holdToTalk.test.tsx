@@ -229,12 +229,13 @@ describe('the gesture', () => {
     expect(hookMock.options!.context!()).toBe(context);
   });
 
-  it('measures leave-to-cancel against the whole box', async () => {
+  it('measures leave-to-cancel against the whole box and anchors the desktop arc to the press X', async () => {
     renderComposer();
     await asrAvailable();
     const rect = new DOMRect(10, 20, 300, 90);
     box().getBoundingClientRect = () => rect;
     expect(hookMock.options!.bounds!()).toBe(rect);
+    expect(hookMock.options!.arcFollowsPressX).toBe(true);
   });
 
   it('never takes a press on one of the box’s controls', async () => {
@@ -419,14 +420,35 @@ describe('what the composer shows', () => {
     expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
   });
 
-  it('shows locked tap buttons, Send in the bar, and undo toast after cancelling a locked take', async () => {
+  it('shows locked tap buttons (Send in the Lock slot + bar Send), Tap-to-send hint, and undo toast after cancelling', async () => {
     hookMock.state = { phase: 'locked', text: 'Keep talking hands-free', seconds: 8 };
-    const { rerender } = renderComposer();
+    const { container, rerender } = renderComposer();
     expect(screen.getByText(en.voice.hintLocked)).toBeTruthy();
+    expect(en.voice.hintLocked).toBe('Tap to send');
+
+    // Lock slot becomes the primary Send button with the running clock and VoiceOver "Send" label.
+    const arcSend = container.querySelector<HTMLButtonElement>('[data-voice-target="send"]');
+    expect(arcSend).not.toBeNull();
+    expect(arcSend!.getAttribute('aria-label')).toBe(en.voice.send);
+    expect(arcSend!.textContent).toContain('0:08');
+    fireEvent.click(arcSend!);
+    expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
+
+    // Existing composer-bar Send button keeps working too.
+    const sendButtons = screen.getAllByRole('button', { name: en.voice.send });
+    expect(sendButtons).toHaveLength(2);
+    const barSend = sendButtons.find((btn) => btn !== arcSend)!;
+    fireEvent.click(barSend);
+    expect(hookMock.sendLocked).toHaveBeenCalledTimes(2);
+
     fireEvent.click(screen.getByRole('button', { name: en.voice.cancel }));
     expect(hookMock.cancelLocked).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button', { name: en.voice.send }));
-    expect(hookMock.sendLocked).toHaveBeenCalledTimes(1);
+
+    // Near 5-minute cap keeps the Send button with warning state and near-cap hint.
+    hookMock.state = { phase: 'locked', text: 'Almost at five minutes', seconds: 280 };
+    rerender(view());
+    expect(screen.getByText(en.voice.hintLockedNearCap)).toBeTruthy();
+    expect(container.querySelector('[data-voice-target="send"]')?.getAttribute('data-voice-warn')).toBe('true');
 
     hookMock.state = { phase: 'idle', outcome: 'cancelled', canUndoCancel: true };
     rerender(view());
