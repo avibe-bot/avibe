@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-import { isOwnerOnlyPath, SETTINGS_LANDING_PATH } from './adminNavigation';
+import { isInstanceOwnerOnlyPath, isOwnerOnlyPath, SETTINGS_LANDING_PATH } from './adminNavigation';
 import { isApplicationRouteHref } from './applicationRoutes';
 
 /**
@@ -74,6 +74,7 @@ export function writeLastSettingsSection(path: string, storage?: SectionStorage)
 export function settingsResumePath(
   canManageInstance: boolean,
   storage?: SectionStorage,
+  isInstanceOwner = canManageInstance,
 ): string {
   const remembered = readLastSettingsSection(storage);
   if (!remembered || !remembered.startsWith('/settings/')) return SETTINGS_LANDING_PATH;
@@ -88,6 +89,7 @@ export function settingsResumePath(
   if (!isApplicationRouteHref(remembered)) return SETTINGS_LANDING_PATH;
   // A remembered page can outlive the capability that made it readable.
   if (!canManageInstance && isOwnerOnlyPath(remembered)) return SETTINGS_LANDING_PATH;
+  if (!isInstanceOwner && isInstanceOwnerOnlyPath(remembered)) return SETTINGS_LANDING_PATH;
   return remembered;
 }
 
@@ -111,12 +113,15 @@ function subscribeToLastSettingsSection(listener: () => void): () => void {
  * tabs, and the one that is not in Settings has to follow the one that is, or
  * it keeps offering — and showing in its href — a section the rail left.
  */
-export function useSettingsResumePath(canManageInstance: boolean): string {
+export function useSettingsResumePath(
+  canManageInstance: boolean,
+  isInstanceOwner = canManageInstance,
+): string {
   // The snapshot is a plain string, so identity comparison is value comparison
   // and no caching layer is needed between reads.
   return useSyncExternalStore(
     subscribeToLastSettingsSection,
-    () => settingsResumePath(canManageInstance),
+    () => settingsResumePath(canManageInstance, undefined, isInstanceOwner),
     () => SETTINGS_LANDING_PATH,
   );
 }

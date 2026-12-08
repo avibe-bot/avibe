@@ -98,7 +98,7 @@ function renderPage(
       can_manage_access_members: false,
       is_instance_owner: false,
     },
-  instanceRole: 'owner' | 'member' | 'editor' | 'viewer' = canManage ? 'owner' : 'viewer',
+  instanceRole: 'owner' | 'member' | 'viewer' = canManage ? 'owner' : 'viewer',
 ) {
   return render(
     <InstanceAuthorizationContext.Provider value={{
@@ -495,7 +495,7 @@ describe('PermissionsPage state model', () => {
         ok: true,
         instance_id: 'inst-123',
         authorization_revision: 5,
-        entries: [{ kind: 'email', value: 'viewer@example.com', role: 'editor' }],
+        entries: [{ kind: 'email', value: 'viewer@example.com', role: 'member' }],
       })
       .mockResolvedValueOnce({
         ok: true,
@@ -509,15 +509,15 @@ describe('PermissionsPage state model', () => {
     expect(api.getPermissions).toHaveBeenCalledTimes(2);
 
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.editAccess' }));
-    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     await act(async () => { await Promise.resolve(); });
     expect(api.replaceAuthorizedUsers).toHaveBeenCalledWith(
-      [{ kind: 'email', value: 'viewer@example.com', role: 'editor' }],
+      [{ kind: 'email', value: 'viewer@example.com', role: 'member' }],
       4,
       'inst-123',
     );
-    expect(screen.getByText('permissions.roles.editor')).toBeTruthy();
+    expect(screen.getByText('permissions.roles.member')).toBeTruthy();
 
     await act(async () => {
       resolvePoll(stale);
@@ -525,7 +525,7 @@ describe('PermissionsPage state model', () => {
     });
 
     expect(screen.getByText('permissions.states.applyingTitle')).toBeTruthy();
-    expect(screen.getByText('permissions.roles.editor')).toBeTruthy();
+    expect(screen.getByText('permissions.roles.member')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.removeAccess' }));
     const dialog = screen.getByRole('dialog');
     fireEvent.click(within(dialog).getByRole('button', {
@@ -613,13 +613,13 @@ describe('PermissionsPage state model', () => {
         ok: true,
         instance_id: 'inst-123',
         authorization_revision: 6,
-        entries: [{ kind: 'email', value: 'viewer@example.com', role: 'editor' }],
+        entries: [{ kind: 'email', value: 'viewer@example.com', role: 'member' }],
       });
 
     renderPage();
     await act(async () => { await Promise.resolve(); });
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.editAccess' }));
-    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     await act(async () => { await Promise.resolve(); });
     expect(api.getPermissions).toHaveBeenCalledTimes(2);
@@ -637,7 +637,7 @@ describe('PermissionsPage state model', () => {
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.retrySave' }));
     await act(async () => { await Promise.resolve(); });
     expect(api.replaceAuthorizedUsers.mock.calls[1]).toEqual([
-      [{ kind: 'email', value: 'viewer@example.com', role: 'editor' }],
+      [{ kind: 'email', value: 'viewer@example.com', role: 'member' }],
       5,
       'inst-123',
     ]);
@@ -693,7 +693,7 @@ describe('PermissionsPage state model', () => {
 
     if (flow === 'access edit') {
       fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.editAccess' }));
-      fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+      fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
       fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     } else if (flow === 'Project edit') {
       fireEvent.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
@@ -732,7 +732,7 @@ describe('PermissionsPage state model', () => {
           entries: flow === 'access edit' ? [{
             kind: 'email',
             value: 'instance-a@example.com',
-            role: 'editor',
+            role: 'member',
           }] : [],
         });
       }
@@ -833,7 +833,7 @@ describe('PermissionsPage state model', () => {
       entries: [{
         kind: 'email',
         value: 'viewer@example.com',
-        role: 'editor',
+        role: 'member',
       }],
     });
     const user = userEvent.setup();
@@ -842,12 +842,12 @@ describe('PermissionsPage state model', () => {
     await user.click(await screen.findByRole('button', {
       name: 'permissions.actions.editAccess',
     }));
-    await user.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    await user.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByText('permissions.roles.viewer')).toBeTruthy();
-    expect(screen.queryByText('permissions.roles.editor')).toBeNull();
+    expect(screen.queryByText('permissions.roles.member')).toBeNull();
   });
 
   it('installs an offline fallback before stopping an applying-policy refresh', async () => {
@@ -1007,23 +1007,23 @@ describe('PermissionsPage state model', () => {
       ok: true,
       instance_id: 'inst-123',
       authorization_revision: 5,
-      entries: [{ kind: 'email', value: 'viewer@example.com', role: 'editor' }],
+      entries: [{ kind: 'email', value: 'viewer@example.com', role: 'member' }],
     });
 
     renderPage();
     await act(async () => { await Promise.resolve(); });
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.editAccess' }));
-    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     await act(async () => { await Promise.resolve(); });
 
-    expect(screen.getByText('permissions.roles.editor')).toBeTruthy();
+    expect(screen.getByText('permissions.roles.member')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
 
     expect(api.getPermissions).toHaveBeenCalledTimes(2);
     expect(screen.getByText('permissions.states.offlineTitle')).toBeTruthy();
     expect(screen.queryByText('permissions.states.applyingTitle')).toBeNull();
-    expect(screen.getByText('permissions.roles.editor')).toBeTruthy();
+    expect(screen.getByText('permissions.roles.member')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'permissions.actions.editAccess' })).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(api.getPermissions).toHaveBeenCalledTimes(2);
@@ -1080,7 +1080,7 @@ describe('PermissionsPage state model', () => {
     nextApplying.projection.access.entries = [{
       kind: 'email',
       value: 'viewer@example.com',
-      role: 'editor',
+      role: 'member',
     }];
     api.getPermissions.mockResolvedValue(nextApplying);
     api.replaceAuthorizedUsers.mockResolvedValueOnce({
@@ -1091,12 +1091,12 @@ describe('PermissionsPage state model', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.editAccess' }));
-    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     await act(async () => { await Promise.resolve(); });
 
     expect(api.replaceAuthorizedUsers).toHaveBeenCalledWith(
-      [{ kind: 'email', value: 'viewer@example.com', role: 'editor' }],
+      [{ kind: 'email', value: 'viewer@example.com', role: 'member' }],
       4,
       'inst-123',
     );
@@ -1242,7 +1242,7 @@ describe('PermissionsPage conflict handling', () => {
     }, {
       kind: 'email',
       value: 'member@example.com',
-      role: 'editor',
+      role: 'viewer',
     })).toBe(true);
     expect(requiresAccessNarrowing({
       kind: 'email',
@@ -1252,6 +1252,15 @@ describe('PermissionsPage conflict handling', () => {
       kind: 'email',
       value: 'editor@example.com',
       role: 'member',
+    })).toBe(false);
+    expect(requiresAccessNarrowing({
+      kind: 'email',
+      value: 'member@example.com',
+      role: 'member',
+    }, {
+      kind: 'email',
+      value: 'member@example.com',
+      role: 'editor',
     })).toBe(false);
   });
 
@@ -1280,7 +1289,7 @@ describe('PermissionsPage conflict handling', () => {
         instance_id: 'inst-123',
         authorization_revision: 6,
         entries: [
-          { kind: 'email', value: 'beta@example.com', role: 'editor' },
+          { kind: 'email', value: 'beta@example.com', role: 'member' },
           { kind: 'email', value: 'alpha@example.com', role: 'viewer' },
         ],
       });
@@ -1289,7 +1298,7 @@ describe('PermissionsPage conflict handling', () => {
 
     const editButtons = await screen.findAllByRole('button', { name: 'permissions.actions.editAccess' });
     await user.click(editButtons[1]!);
-    await user.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    await user.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
     expect(await screen.findByText('permissions.states.conflictTitle')).toBeTruthy();
@@ -1298,7 +1307,7 @@ describe('PermissionsPage conflict handling', () => {
     await waitFor(() => expect(api.replaceAuthorizedUsers).toHaveBeenCalledTimes(2));
     expect(api.replaceAuthorizedUsers.mock.calls[1]).toEqual([
       [
-        { kind: 'email', value: 'beta@example.com', role: 'editor' },
+        { kind: 'email', value: 'beta@example.com', role: 'member' },
         { kind: 'email', value: 'alpha@example.com', role: 'viewer' },
       ],
       5,
@@ -1333,8 +1342,8 @@ describe('PermissionsPage conflict handling', () => {
   });
 
   it.each([
-    { draftRole: 'editor' as const, concurrentRole: 'viewer' as const, narrows: false },
-    { draftRole: 'viewer' as const, concurrentRole: 'editor' as const, narrows: true },
+    { draftRole: 'member' as const, concurrentRole: 'viewer' as const, narrows: false },
+    { draftRole: 'viewer' as const, concurrentRole: 'member' as const, narrows: true },
   ])('rebases an access addition onto a concurrently created matching principal', async ({
     draftRole,
     concurrentRole,
@@ -1365,8 +1374,8 @@ describe('PermissionsPage conflict handling', () => {
 
     await user.click(await screen.findByRole('button', { name: 'permissions.actions.addAccess' }));
     await user.type(screen.getByLabelText('permissions.fields.principal'), 'concurrent@example.com');
-    if (draftRole === 'editor') {
-      await user.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    if (draftRole === 'member') {
+      await user.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     }
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
@@ -1425,8 +1434,8 @@ describe('PermissionsPage conflict handling', () => {
   });
 
   it.each([
-    { draftRole: 'editor' as const, concurrentRole: 'viewer' as const },
-    { draftRole: 'viewer' as const, concurrentRole: 'editor' as const },
+    { draftRole: 'member' as const, concurrentRole: 'viewer' as const },
+    { draftRole: 'viewer' as const, concurrentRole: 'member' as const },
   ])('rebases a principal replacement collision without duplicating the candidate', async ({
     draftRole,
     concurrentRole,
@@ -1461,8 +1470,8 @@ describe('PermissionsPage conflict handling', () => {
     await user.click(await screen.findByRole('button', { name: 'permissions.actions.editAccess' }));
     await user.clear(screen.getByLabelText('permissions.fields.principal'));
     await user.type(screen.getByLabelText('permissions.fields.principal'), 'replacement@example.com');
-    if (draftRole === 'editor') {
-      await user.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    if (draftRole === 'member') {
+      await user.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     }
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     const firstNarrowing = (await screen.findByText('permissions.access.narrowTitle')).closest('[role="dialog"]');
@@ -1504,13 +1513,13 @@ describe('PermissionsPage conflict handling', () => {
     renderPage();
 
     await user.click(await screen.findByRole('button', { name: 'permissions.actions.editAccess' }));
-    await user.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    await user.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
     expect(await screen.findByText('permissions.states.conflictRefreshBody')).toBeTruthy();
     expect(screen.getByText('permissions.errors.permissions_refresh_failed')).toBeTruthy();
     expect(screen.getByRole('radio', {
-      name: 'permissions.roles.editor',
+      name: 'permissions.roles.member',
     }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getByText('owner@example.com')).toBeTruthy();
     expect(api.replaceAuthorizedUsers).toHaveBeenCalledOnce();
@@ -1643,7 +1652,7 @@ describe('PermissionsPage conflict handling', () => {
     await user.click(await screen.findByRole('button', {
       name: 'permissions.actions.editAccess',
     }));
-    await user.click(screen.getByRole('radio', { name: 'permissions.roles.editor' }));
+    await user.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
     const dialog = screen.getByRole('dialog');
@@ -1658,7 +1667,7 @@ describe('PermissionsPage conflict handling', () => {
         ok: true,
         instance_id: 'inst-123',
         authorization_revision: 5,
-        entries: [{ kind: 'email', value: 'viewer@example.com', role: 'editor' }],
+        entries: [{ kind: 'email', value: 'viewer@example.com', role: 'member' }],
       });
       await Promise.resolve();
     });
@@ -1824,5 +1833,48 @@ describe('PermissionsPage conflict handling', () => {
     );
     expect(screen.getByText('Launch Plan')).toBeTruthy();
     expect(api.updateProjectAccess).toHaveBeenCalledOnce();
+  });
+
+  it('omits editor from the instance picker, displays legacy editor rows as member, saves them as member, and keeps Project editor/viewer', async () => {
+    const initial = response();
+    initial.projection.access.entries = [
+      { kind: 'email', value: 'legacy@example.com', role: 'editor' },
+    ];
+    api.getPermissions.mockResolvedValueOnce(initial);
+    api.replaceAuthorizedUsers.mockResolvedValueOnce({
+      ok: true,
+      instance_id: 'inst-123',
+      authorization_revision: 5,
+      entries: [{ kind: 'email', value: 'legacy@example.com', role: 'member' }],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    // Legacy editor row renders with the member label, never the removed editor label.
+    expect(await screen.findByText('legacy@example.com')).toBeTruthy();
+    expect(screen.getByText('permissions.roles.member')).toBeTruthy();
+    expect(screen.queryByText('permissions.roles.editor')).toBeNull();
+
+    // Opening the edit dialog selects member and offers only viewer/member.
+    await user.click(screen.getByRole('button', { name: 'permissions.actions.editAccess' }));
+    expect(screen.queryByRole('radio', { name: 'permissions.roles.editor' })).toBeNull();
+    expect(screen.getByRole('radio', { name: 'permissions.roles.viewer' })).toBeTruthy();
+    expect(screen.getByRole('radio', { name: 'permissions.roles.member' }).getAttribute('aria-checked')).toBe('true');
+
+    // Saving stores member directly without triggering narrowing confirmation.
+    await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
+    await waitFor(() => expect(api.replaceAuthorizedUsers).toHaveBeenCalledOnce());
+    expect(screen.queryByText('permissions.access.narrowTitle')).toBeNull();
+    expect(api.replaceAuthorizedUsers).toHaveBeenCalledWith(
+      [{ kind: 'email', value: 'legacy@example.com', role: 'member' }],
+      4,
+      'inst-123',
+    );
+
+    // Project binding picker keeps editor and viewer untouched.
+    await user.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
+    await user.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
+    const projectRoleSelect = screen.getByLabelText('permissions.fields.role') as HTMLSelectElement;
+    expect([...projectRoleSelect.options].map((option) => option.value)).toEqual(['viewer', 'editor']);
   });
 });

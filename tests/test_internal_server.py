@@ -205,7 +205,7 @@ def _authorized_remote_message_metadata() -> dict:
         AuthorizationContext(
             subject="remote-user",
             email="remote-user@example.com",
-            instance_role="editor",
+            instance_role="member",
             instance_access_source="organization_group",
             organization_id="org-1",
             organization_member_id="member-remote-user",

@@ -25,7 +25,7 @@ export function RemoteAccessDestination() {
 
 createRoot(document.getElementById('root')!).render(
   <I18nextProvider i18n={language}><ToastProvider><ApiProvider>
-    <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: owner ? 'owner' : 'editor',
+    <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: owner ? 'owner' : 'member',
       capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_manage_instance: owner } }}>
       <BrowserRouter><SettingsOverlayNavigationBoundary desktop={false}>
         <SettingsOverlayRouteSurface fallbackElement={<div>Unknown fixture route</div>}>

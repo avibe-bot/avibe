@@ -224,7 +224,7 @@ describe('hosted tool cards', () => {
     cleanup();
 
     // A reader who cannot manage the instance is told who can clear it, not sent to a page they cannot open.
-    renderGroup(['proxy_fallback'], 'zh', 'editor');
+    renderGroup(['proxy_fallback'], 'zh', 'viewer');
     within(row('call_w7')).getByText('之后自动沿用，实例管理员可在 模型 › 工具 中清除');
     cleanup();
 

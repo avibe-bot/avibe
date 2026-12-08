@@ -16,7 +16,7 @@ import pytest
 from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
-from core.vibe_agents import VibeAgentAccessError, VibeAgentStore, ensure_session_agent_access
+from core.vibe_agents import VibeAgentStore, ensure_session_agent_access
 from storage import (
     project_access_service,
     projects_service,
@@ -26,7 +26,7 @@ from storage import (
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import scope_settings, scopes, state_meta
-from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
+from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, context_from_session_payload
 
 
 @pytest.fixture
@@ -139,12 +139,11 @@ def test_project_reorder_rejects_stale_view_without_changing_saved_order(engine,
         assert [p["id"] for p in projects_service.list_projects(conn, navigation_order=True)] == saved
 
 
-@pytest.mark.parametrize("role", ["viewer", "editor"])
-def test_project_reorder_requires_project_management(engine, tmp_path, role):
+def test_project_reorder_requires_project_management(engine, tmp_path):
     with engine.begin() as conn:
         ids = [row["id"] for row in _ordered_projects(conn, tmp_path)]
         with pytest.raises(InstanceAuthorizationError):
-            projects_service.reorder_projects(conn, ids[::-1], expected_order=ids, authorization_context=_remote_context(role))
+            projects_service.reorder_projects(conn, ids[::-1], expected_order=ids, authorization_context=_remote_context("viewer"))
         assert [p["id"] for p in projects_service.list_projects(conn, navigation_order=True)] == ids
 
 
@@ -243,7 +242,11 @@ def test_remote_project_order_invalidation_reaches_the_real_event_stream(role):
 
     async def collect():
         with ui_server.app.test_request_context("/api/events"):
-            g.authorization_context = _remote_context(role)
+            g.authorization_context = context_from_session_payload({
+                "sub": f"{role}-subject",
+                "vibe_instance_role": role,
+                "vibe_instance_access_source": "email",
+            })
             response = await ui_server.workbench_events()
             iterator = response.body_iterator.__aiter__()
             try:
@@ -260,7 +263,7 @@ def test_remote_project_order_invalidation_reaches_the_real_event_stream(role):
         frame = frame.decode("utf-8")
     assert "event: projects.changed\n" in frame
     data = next(line.removeprefix("data: ") for line in frame.splitlines() if line.startswith("data: "))
-    assert json.loads(data)["data"] == ({"project_ids": ["hidden-project"]} if role == "member" else {})
+    assert json.loads(data)["data"] == ({"project_ids": ["hidden-project"]} if role in {"member", "editor"} else {})
 
 
 def _remote_context(role: str) -> AuthorizationContext:
@@ -273,7 +276,7 @@ def _remote_context(role: str) -> AuthorizationContext:
 
 
 def test_project_crud_follows_can_manage_projects(engine, tmp_path):
-    """Every existing role: member/owner mutate; editor/viewer stay denied."""
+    """Member and Owner mutate Projects; Viewer stays denied."""
 
     created_folder = tmp_path / "member-proj"
     created_folder.mkdir()
@@ -312,29 +315,15 @@ def test_project_crud_follows_can_manage_projects(engine, tmp_path):
         assert created["id"] in listed
         assert owner_created["id"] not in listed
 
-    for role in ("viewer", "editor"):
-        denied_folder = tmp_path / f"{role}-proj"
-        denied_folder.mkdir()
-        with engine.begin() as conn:
-            with pytest.raises(InstanceAuthorizationError):
-                projects_service.create_project(
-                    conn,
-                    str(denied_folder),
-                    authorization_context=_remote_context(role),
-                )
-            with pytest.raises(InstanceAuthorizationError):
-                projects_service.update_project(
-                    conn,
-                    created["id"],
-                    display_name="Denied",
-                    authorization_context=_remote_context(role),
-                )
-            with pytest.raises(InstanceAuthorizationError):
-                projects_service.archive_project(
-                    conn,
-                    created["id"],
-                    authorization_context=_remote_context(role),
-                )
+    denied_folder = tmp_path / "viewer-proj"
+    denied_folder.mkdir()
+    with engine.begin() as conn:
+        with pytest.raises(InstanceAuthorizationError):
+            projects_service.create_project(conn, str(denied_folder), authorization_context=_remote_context("viewer"))
+        with pytest.raises(InstanceAuthorizationError):
+            projects_service.update_project(conn, created["id"], display_name="Denied", authorization_context=_remote_context("viewer"))
+        with pytest.raises(InstanceAuthorizationError):
+            projects_service.archive_project(conn, created["id"], authorization_context=_remote_context("viewer"))
 
 
 def _acl_context(
@@ -396,7 +385,7 @@ def test_project_resolver_filters_inaccessible_duplicate_names(engine, tmp_path)
             )
 
 
-@pytest.mark.parametrize("role", ["member", "owner", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["member", "owner", "viewer"])
 def test_project_mutations_follow_instance_operations_and_lower_role_acl(engine, tmp_path, role):
     """Instance managers operate restricted Projects; lower roles retain ACLs."""
     folder = tmp_path / "restricted"
@@ -458,9 +447,8 @@ _PROJECT_ENTRY_POINTS = {
 }
 
 
-@pytest.mark.parametrize("role", ["editor", "viewer"])
 @pytest.mark.parametrize("entry_point", sorted(_PROJECT_ENTRY_POINTS))
-def test_restricted_project_is_unreachable_through_every_entry_point(engine, tmp_path, role, entry_point):
+def test_restricted_project_is_unreachable_through_every_entry_point(engine, tmp_path, entry_point):
     """An excluded lower-role caller cannot reach a restricted Project by any door.
 
     Breaks if one entry point resolves the Project without the ACL that
@@ -473,8 +461,8 @@ def test_restricted_project_is_unreachable_through_every_entry_point(engine, tmp
 
     folder = tmp_path / "restricted"
     folder.mkdir()
-    excluded = _acl_context(role, email="outsider@example.com")
-    included = _acl_context(role, email="insider@example.com")
+    excluded = _acl_context("viewer", email="outsider@example.com")
+    included = _acl_context("viewer", email="insider@example.com")
     call = _PROJECT_ENTRY_POINTS[entry_point]
     with engine.begin() as conn:
         project = projects_service.create_project(conn, str(folder), display_name="Restricted")
@@ -489,7 +477,7 @@ def test_restricted_project_is_unreachable_through_every_entry_point(engine, tmp
         assert payload["archived"] is False
 
 
-@pytest.mark.parametrize("role", ["member", "owner", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["member", "owner", "viewer"])
 def test_project_folder_reuse_and_restore_follow_instance_operations(engine, tmp_path, role):
     """Managers reuse/restore restricted folders without changing their ACL."""
     folder = tmp_path / "restricted"
@@ -1118,26 +1106,11 @@ def _stored_project_default(engine, scope_id: str) -> str | None:
         ).scalar_one()
 
 
-def test_project_default_agent_is_advisory_and_degrades_at_use_time(engine, tmp_path):
-    """A project default is a hint; the ACL is enforced against whoever resolves it.
-
-    Validating the assignment against the default's policy *shape* was tried and
-    removed: no predicate over {public, scope, private, absent} is both sound and
-    usable (see the note above ``core.vibe_agents.resolve_usable_default_agent``).
-    So a member may point the project at any Agent they can manage, however they
-    name it — by stable id or by public name — including one narrower than the
-    project's audience.
-
-    What that costs is paid at use time instead of at bind time. Another member
-    who cannot use the default still starts a normal unpinned session: the hint
-    degrades and dispatch follows an Agent they can use, rather than one narrow
-    default locking everyone else out of the project. The restricted set is
-    derived, not listed, so a future access level is covered without editing
-    this test.
-    """
+def test_member_project_default_can_reference_an_agent_with_any_policy(engine, tmp_path):
+    """Members can set and use a default without changing the Agent's ACL."""
 
     member = _organization_context("member-1", instance_role="member")
-    other = _organization_context("member-2", instance_role="editor")
+    other = _organization_context("member-2", instance_role="member")
     shared_id = _agent_with_policy(
         engine, name="team-shared", access_level="public", owner_user_id="member-1"
     )
@@ -1185,11 +1158,7 @@ def test_project_default_agent_is_advisory_and_degrades_at_use_time(engine, tmp_
             assert bound["default_agent"]["agent_id"] == agent_id
             assert _stored_project_default(engine, project["scope_id"]) == f"member-{level}"
 
-            # ``member-2`` shares neither the private owner nor the scoped group,
-            # so the default is unusable for them. The session is still created;
-            # it drops the project's hint and falls back to an Agent this caller
-            # may actually use, which is written into the row so dispatch runs it
-            # rather than re-deriving the hint without a principal.
+            # The other Member can use the default even without a matching ACL grant.
             with engine.begin() as conn:
                 session = workbench_sessions_service.create_session(
                     conn,
@@ -1197,24 +1166,13 @@ def test_project_default_agent_is_advisory_and_degrades_at_use_time(engine, tmp_
                     agent_backend="",
                     user_context=other,
                 )
-            assert session["agent_id"] != agent_id
-            assert session["agent_name"] != f"member-{level}"
+            assert session["agent_id"] == agent_id
+            assert session["agent_name"] == f"member-{level}"
             with engine.connect() as conn:
-                assert (
-                    ensure_session_agent_access(conn, session, user_context=other) is not None
-                )
-
-            # Degrading applies to the advisory hint only. Naming the same Agent
-            # explicitly is a stated intent and still fails closed.
-            with engine.begin() as conn:
-                with pytest.raises(VibeAgentAccessError):
-                    workbench_sessions_service.create_session(
-                        conn,
-                        scope_id=project["scope_id"],
-                        agent_backend="codex",
-                        agent_id=agent_id,
-                        user_context=other,
-                    )
+                assert ensure_session_agent_access(conn, session, user_context=other) is not None
+                policy = resource_access_service.get_resource_policy("agent", agent_id, connection=conn)
+                assert policy["access_level"] == level
+                assert policy["owner_user_id"] == "member-1"
 
 
 def test_owner_project_default_accepts_every_policy_shape(engine, tmp_path):

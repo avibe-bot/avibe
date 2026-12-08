@@ -382,7 +382,7 @@ def _decompress_cas_blob(data: bytes) -> bytes:
 
 
 class _XCResultCASParser:
-    """Strict recursive-descent parser for Apple XCResult3 fileBacked2 CAS objects."""
+    """Recursive-descent parser for Apple XCResult3 fileBacked2 CAS objects."""
 
     def __init__(self, data: bytes) -> None:
         self.data = data
@@ -391,7 +391,8 @@ class _XCResultCASParser:
 
     def _read_len_str(self) -> str:
         colon = self.data.index(b":", self.pos)
-        length = int(self.data[self.pos:colon])
+        digits = self.data[self.pos:colon]
+        length = int(digits)
         if length < 0 or colon + 1 + length > self.n:
             raise ValueError(f"Invalid CAS length {length} at {self.pos}")
         start = colon + 1

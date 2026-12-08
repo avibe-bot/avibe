@@ -326,7 +326,7 @@ def test_archived_main_session_is_terminal_and_cannot_be_reopened(state):
             workbench_sessions_service.archive_session(conn, first["id"])
 
 
-@pytest.mark.parametrize("role", ["member", "editor"])
+@pytest.mark.parametrize("role", ["member", "viewer"])
 def test_main_session_is_owner_only(state, role):
     from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
     from storage.db import create_sqlite_engine
@@ -421,10 +421,10 @@ def test_main_route_returns_the_stable_session_and_can_chat_without_a_project(st
     assert body["capabilities"] == {"can_chat": True}
 
 
-def test_route_is_an_editor_write():
+def test_route_is_a_member_write():
     from vibe.authorization import required_instance_role
 
-    assert required_instance_role("POST", "/api/desktop-mini/session") == "editor"
+    assert required_instance_role("POST", "/api/desktop-mini/session") == "member"
 
 
 def test_client_metadata_cannot_claim_someone_elses_conversation(state):
@@ -466,9 +466,9 @@ def test_owner_comes_from_the_authorization_context():
     from storage.workbench_sessions_service import desktop_mini_owner_key
 
     assert desktop_mini_owner_key(instance_owner_context()) == "local"
-    assert desktop_mini_owner_key(AuthorizationContext(instance_role="editor", is_remote=True, subject="u1")) == "remote:u1"
+    assert desktop_mini_owner_key(AuthorizationContext(instance_role="member", is_remote=True, subject="u1")) == "remote:u1"
     # A remote caller without a subject is nobody, never the local owner.
-    assert desktop_mini_owner_key(AuthorizationContext(instance_role="editor", is_remote=True)) is None
+    assert desktop_mini_owner_key(AuthorizationContext(instance_role="member", is_remote=True)) is None
 
 
 def test_a_remote_caller_without_a_subject_is_refused(state):

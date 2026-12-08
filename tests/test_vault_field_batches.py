@@ -308,7 +308,7 @@ def test_api_batch_management_acl_applies_before_custody(vault, monkeypatch):
         api.update_vault_secret_fields("LOGIN", {
             "expected_updated_at": meta["updated_at"],
             "values": [{"field": "value", "record": "LOGIN", "blind_box": {"ct": "opaque"}}],
-        }, user_context=ResourceUserContext(subject="editor", organization_id="org", organization_role="member", instance_role="editor", is_remote=True))
+        }, user_context=ResourceUserContext(subject="viewer", organization_id="org", organization_role="member", instance_role="viewer", is_remote=True))
     assert exc.value.status == 403
     seal.assert_not_called()
 

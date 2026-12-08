@@ -32,7 +32,7 @@ const api = vi.hoisted(() => {
   };
 });
 const authorization = vi.hoisted(() => ({
-  capabilities: { can_manage_instance: true, can_read_instance: true },
+  capabilities: { can_manage_instance: true, can_read_instance: true, is_instance_owner: true },
 }));
 const media = vi.hoisted(() => ({
   matches: false,
@@ -222,20 +222,23 @@ describe('SettingsLayout', () => {
 
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true, configurable: true });
     try {
-      for (const canManage of [true, false]) {
-        authorization.capabilities.can_manage_instance = canManage;
-        const shellView = renderLayout('/settings/shortcuts');
-        const link = screen.getByRole('link', { name: 'settings.sections.computerUse' });
-        expect(link.getAttribute('href')).toBe('/settings/computer-use');
-        const systemRows = screen.getAllByRole('link').map((row) => row.getAttribute('href'));
-        expect(systemRows.indexOf('/settings/microphone')).toBe(
-          systemRows.indexOf('/settings/shortcuts') + 1,
-        );
-        expect(systemRows.indexOf('/settings/computer-use')).toBe(
-          systemRows.indexOf('/settings/microphone') + 1,
-        );
-        shellView.unmount();
-      }
+      authorization.capabilities.can_manage_instance = true;
+      const shellView = renderLayout('/settings/shortcuts');
+      const link = screen.getByRole('link', { name: 'settings.sections.computerUse' });
+      expect(link.getAttribute('href')).toBe('/settings/computer-use');
+      const systemRows = screen.getAllByRole('link').map((row) => row.getAttribute('href'));
+      expect(systemRows.indexOf('/settings/microphone')).toBe(
+        systemRows.indexOf('/settings/shortcuts') + 1,
+      );
+      expect(systemRows.indexOf('/settings/computer-use')).toBe(
+        systemRows.indexOf('/settings/microphone') + 1,
+      );
+      shellView.unmount();
+
+      authorization.capabilities.can_manage_instance = false;
+      const viewerView = renderLayout('/settings/shortcuts');
+      expect(screen.queryByRole('link', { name: 'settings.sections.computerUse' })).toBeNull();
+      viewerView.unmount();
     } finally {
       Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
     }
@@ -752,5 +755,33 @@ describe('SettingsLayout', () => {
     const frame = screen.getByText('messages-body').parentElement;
     expect(frame?.className).toContain('slide-in-from-right-4');
     expect(frame?.className).toContain('md:animate-none');
+  });
+
+  it('hides Experimental from a Member (can_manage_instance without is_instance_owner) and shows it to the Owner', () => {
+    authorization.capabilities = { can_manage_instance: true, can_read_instance: true, is_instance_owner: false };
+    renderLayout('/settings');
+    expect(screen.queryByRole('link', { name: 'settings.sections.experimental' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'settings.sections.service' })).toBeTruthy();
+
+    cleanup();
+    authorization.capabilities = { can_manage_instance: true, can_read_instance: true, is_instance_owner: true };
+    renderLayout('/settings');
+    expect(screen.getByRole('link', { name: 'settings.sections.experimental' })).toBeTruthy();
+  });
+
+  it('hides Computer Use from lower roles even inside the desktop shell, while keeping it for instance managers', () => {
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true, configurable: true });
+    try {
+      authorization.capabilities = { can_manage_instance: false, can_read_instance: true, is_instance_owner: false };
+      renderLayout('/settings');
+      expect(screen.queryByRole('link', { name: 'settings.sections.computerUse' })).toBeNull();
+
+      cleanup();
+      authorization.capabilities = { can_manage_instance: true, can_read_instance: true, is_instance_owner: false };
+      renderLayout('/settings');
+      expect(screen.getByRole('link', { name: 'settings.sections.computerUse' })).toBeTruthy();
+    } finally {
+      Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+    }
   });
 });
