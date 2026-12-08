@@ -30,11 +30,45 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private enum OpenLanding: String {
         case workbench
+        case workbenchMember = "workbench_member"
         case signInPage = "sign_in_page"
         case consentPage = "consent_page"
         case welcomeOrList = "welcome_or_list"
         case other
         case unread
+
+        var isWorkbench: Bool {
+            self == .workbench || self == .workbenchMember
+        }
+    }
+
+    private enum NavKind: String {
+        case inbox
+        case workbench
+        case capabilities
+        case apps
+    }
+
+    private struct LandingFingerprint {
+        let barKinds: [KnownBarKind]
+        let navKinds: [NavKind]
+        let composerExists: Bool
+        let keyboardUp: Bool
+        let listenerFailure: Bool
+        let openTimeout: Bool
+        let webError: Bool
+
+        var suffix: String {
+            let barToken = barKinds.isEmpty ? "none" : barKinds.prefix(15).map(\.rawValue).joined(separator: ",")
+            let navToken = navKinds.isEmpty ? "none" : navKinds.map(\.rawValue).joined(separator: ",")
+            return " bar_kinds=\(barToken)"
+                + " nav_kinds=\(navToken)"
+                + " composer_exists=\(composerExists ? "true" : "false")"
+                + " keyboard_up=\(keyboardUp ? "true" : "false")"
+                + " listener_failure=\(listenerFailure ? "true" : "false")"
+                + " open_timeout=\(openTimeout ? "true" : "false")"
+                + " web_error=\(webError ? "true" : "false")"
+        }
     }
 
     private enum AccountSignedIn: String {
@@ -96,6 +130,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let landing: OpenLanding?
         let accountSignedIn: AccountSignedIn?
         let observation: ObservationStatus?
+        let fingerprint: LandingFingerprint?
 
         var suffix: String {
             var parts = " issue_phase=\(issuePhase.rawValue) issue_type=\(issueType.rawValue)"
@@ -106,11 +141,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             guard let landing else { return parts }
             parts += " landing=\(landing.rawValue)"
-            if landing != .workbench, let accountSignedIn {
+            if !landing.isWorkbench, let accountSignedIn {
                 parts += " account_signed_in=\(accountSignedIn.rawValue)"
             }
             if let observation {
                 parts += " observation=\(observation.rawValue)"
+                if let fingerprint {
+                    parts += fingerprint.suffix
+                }
             }
             return parts
         }
@@ -120,6 +158,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let host = "demo-app.avibe.bot"
     private static let done = "Done"
     private static let launchLanguage = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+    // `MobileNavLink` renders badge before label (`<span badge>1</span><span>Inbox</span>`),
+    // while some AX flattenings place the count after `Inbox`. Match both closed shapes only.
+    private static let inboxTabLabelPredicate = NSPredicate(
+        format: "label == %@ OR label MATCHES %@",
+        "Inbox",
+        "^(?:Inbox\\s+[0-9]+\\+?|[0-9]+\\+?\\s+Inbox)$"
+    )
     // Public XCTest predicate query against XCElementSnapshot's keyboard-focus attribute
     // (no private selector or KVC call). If focus cannot be proven, typing is skipped.
     private static let keyboardFocusPredicate = NSPredicate(format: "hasKeyboardFocus == true")
@@ -247,37 +292,42 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     landingReads: nil,
                     landing: nil,
                     accountSignedIn: nil,
-                    observation: nil
+                    observation: nil,
+                    fingerprint: nil
                 )
                 return hadIssue ? (.failed, .testIssue) : (.failed, .notHittable)
             }
 
             var enteredLandingProbe = false
-            let reachedWorkbench: Bool
+            let settledWorkbench: OpenLanding?
             if issueCount == beforeTapIssues {
                 activeOpenIssuePhase = .landingProbe
                 enteredLandingProbe = true
-                reachedWorkbench = waitForWorkbench(app, allowOAuthConsent: true, consent: &consent)
+                settledWorkbench = waitForOpenInstanceWorkbench(app, consent: &consent)
             } else {
-                reachedWorkbench = false
+                settledWorkbench = nil
             }
             activeOpenIssuePhase = nil
 
-            if reachedWorkbench && issueCount == beforeTapIssues {
+            if let settledWorkbench, issueCount == beforeTapIssues {
                 let consentOutcome = consent.outcome(reachedStableWorkbench: true)
                 if consentOutcome == .notPassed {
                     // OAuth consent was observed without tapping Continue, yet Workbench
                     // later stabilized on its own: fail closed without reading Account or
                     // tapping anything further, while truthfully reporting stable Workbench.
+                    let fpRead = runDiagnosticObservation(fallback: Optional<LandingFingerprint>.none) { flag in
+                        readLandingFingerprint(in: app, web: web, issueFlag: flag)
+                    }
                     openObservation = OpenInstanceObservation(
                         issuePhase: .none,
                         issueType: .none,
                         consentTapped: consent.tapped,
                         consentOutcome: .notPassed,
                         landingReads: nil,
-                        landing: .workbench,
+                        landing: settledWorkbench,
                         accountSignedIn: nil,
-                        observation: .valid
+                        observation: .valid,
+                        fingerprint: fpRead.hadIssue ? nil : fpRead.value
                     )
                     return (.failed, .wrongLanding)
                 }
@@ -287,9 +337,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     consentTapped: consent.tapped,
                     consentOutcome: consentOutcome,
                     landingReads: nil,
-                    landing: .workbench,
+                    landing: settledWorkbench,
                     accountSignedIn: nil,
-                    observation: nil
+                    observation: nil,
+                    fingerprint: nil
                 )
                 return (.passed, .ok)
             }
@@ -307,12 +358,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             let landing: OpenLanding
             let signedIn: AccountSignedIn?
             let observation: ObservationStatus
+            let fingerprint: LandingFingerprint?
             if hadIssue && phase == .landingProbe {
                 let multi = observeLandingProbePostIssue(in: app, web: web, consent: &consent)
                 landingReads = multi.reads
                 landing = multi.landing
                 signedIn = multi.signedIn
                 observation = multi.observation
+                fingerprint = multi.fingerprint
             } else {
                 var readState = PostIssueReadState()
                 let single = observePostFailureOnce(
@@ -328,6 +381,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 landing = single.landing
                 signedIn = single.signedIn
                 observation = single.observation
+                fingerprint = single.fingerprint
             }
             openObservation = OpenInstanceObservation(
                 issuePhase: phase,
@@ -337,7 +391,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 landingReads: landingReads,
                 landing: landing,
                 accountSignedIn: signedIn,
-                observation: observation
+                observation: observation,
+                fingerprint: fingerprint
             )
             return hadIssue ? (.failed, .testIssue) : (.failed, .wrongLanding)
         }
@@ -528,23 +583,39 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return row
     }
 
-    private func waitForWorkbench(_ app: XCUIApplication) -> Bool {
-        var ignored = OAuthConsentTrace()
-        return waitForWorkbench(app, allowOAuthConsent: false, consent: &ignored)
+    private enum OpenScreenState {
+        case error
+        case consent
+        case signIn
+        case welcomeOrList
+        case workbenchMember
+        case workbench
+        case other
     }
 
-    private func waitForWorkbench(
-        _ app: XCUIApplication,
-        allowOAuthConsent: Bool,
-        consent: inout OAuthConsentTrace
-    ) -> Bool {
+    private func classifyOpenInstanceScreen(in app: XCUIApplication, web: XCUIElement) -> OpenScreenState {
+        // Priority: native failure -> web error -> OAuth consent -> sign-in/welcome/list ->
+        // member tab-bar workbench (even when a MemberHome composer is also present) -> legacy
+        // composer workbench.
+        if shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
+            return .error
+        }
+        guard web.exists else { return .other }
+        if hasWebOpenError(in: web) { return .error }
+        if hasOAuthConsentMarker(in: web) { return .consent }
+        if isWebLoginPage(in: web) { return .signIn }
+        if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
+        if hasOtherSignInControls(in: web) { return .signIn }
+        if memberTabBarCenterNewButton(in: web) != nil { return .workbenchMember }
+        if workbenchComposer(in: web) != nil { return .workbench }
+        return .other
+    }
+
+    private func waitForWorkbench(_ app: XCUIApplication) -> Bool {
         var stableSince: TimeInterval?
         var signInSince: TimeInterval?
-        var consentTappedAt: TimeInterval?
-        var leftConsentAfterTap = false
         var terminal = false
         var workbench = false
-        let web = app.webViews.firstMatch
         let beforeIssues = issueCount
         _ = awaitCondition(60) {
             let screen = classifyRehearsalScreen(in: app)
@@ -553,12 +624,47 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             if screen == .error || shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
                 terminal = true
             } else if screen == .consent {
+                terminal = true
+            } else {
+                let awaiting = shows("runtime-open-awaiting-user", in: app)
+                signInSince = awaiting || screen == .signIn ? signInSince ?? now : nil
+                terminal = signInSince.map { now - $0 >= GateEvidence.awaitingUserSeconds } ?? false
+                let loading = ["runtime-open-progress", "listener-recovery-progress", "held-retry-progress", "runtime-skeleton"]
+                    .contains { shows($0, in: app) }
+                stableSince = screen == .workbench && !loading && !awaiting ? stableSince ?? now : nil
+                workbench = stableSince.map { now - $0 >= GateEvidence.stableWorkbenchSeconds } ?? false
+            }
+            return terminal || workbench
+        }
+        return workbench && issueCount == beforeIssues
+    }
+
+    private func waitForOpenInstanceWorkbench(
+        _ app: XCUIApplication,
+        consent: inout OAuthConsentTrace
+    ) -> OpenLanding? {
+        var stableLanding: OpenLanding?
+        var stableSince: TimeInterval?
+        var signInSince: TimeInterval?
+        var consentTappedAt: TimeInterval?
+        var leftConsentAfterTap = false
+        var terminal = false
+        var settledWorkbench: OpenLanding?
+        let web = app.webViews.firstMatch
+        let beforeIssues = issueCount
+        _ = awaitCondition(60) {
+            let screen = classifyOpenInstanceScreen(in: app, web: web)
+            guard issueCount == beforeIssues else { return false }
+            let now = ProcessInfo.processInfo.systemUptime
+            switch screen {
+            case .error:
+                stableLanding = nil
+                stableSince = nil
+                terminal = true
+            case .consent:
+                stableLanding = nil
                 stableSince = nil
                 signInSince = nil
-                guard allowOAuthConsent else {
-                    terminal = true
-                    return true
-                }
                 consent.shown = true
                 if let tappedAt = consentTappedAt {
                     // Still there after the tap, or back again: Continue did not get through.
@@ -598,19 +704,38 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                         }
                     }
                 }
-            } else {
+            case .signIn, .welcomeOrList, .workbenchMember, .workbench, .other:
                 if consentTappedAt != nil { leftConsentAfterTap = true }
                 let awaiting = shows("runtime-open-awaiting-user", in: app)
                 signInSince = awaiting || screen == .signIn ? signInSince ?? now : nil
                 terminal = signInSince.map { now - $0 >= GateEvidence.awaitingUserSeconds } ?? false
                 let loading = ["runtime-open-progress", "listener-recovery-progress", "held-retry-progress", "runtime-skeleton"]
                     .contains { shows($0, in: app) }
-                stableSince = screen == .workbench && !loading && !awaiting ? stableSince ?? now : nil
-                workbench = stableSince.map { now - $0 >= GateEvidence.stableWorkbenchSeconds } ?? false
+                let observedWorkbench: OpenLanding?
+                switch screen {
+                case .workbenchMember: observedWorkbench = .workbenchMember
+                case .workbench: observedWorkbench = .workbench
+                default: observedWorkbench = nil
+                }
+                if let observedWorkbench, !loading, !awaiting {
+                    // Switching between `workbench_member` and `workbench` resets the 3s timer.
+                    if stableLanding != observedWorkbench {
+                        stableLanding = observedWorkbench
+                        stableSince = now
+                    } else if stableSince == nil {
+                        stableSince = now
+                    }
+                    if let since = stableSince, now - since >= GateEvidence.stableWorkbenchSeconds {
+                        settledWorkbench = observedWorkbench
+                    }
+                } else {
+                    stableLanding = nil
+                    stableSince = nil
+                }
             }
-            return terminal || workbench
+            return terminal || settledWorkbench != nil
         }
-        return workbench && issueCount == beforeIssues
+        return issueCount == beforeIssues ? settledWorkbench : nil
     }
 
     private func classifyRehearsalScreen(in app: XCUIApplication) -> GateScreen {
@@ -646,6 +771,19 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             && web.buttons["Continue with email"].firstMatch.exists
     }
 
+    private func hasWebOpenError(in web: XCUIElement) -> Bool {
+        // Matches `RealInstanceGateUITests.classifyGateScreen`'s `.error` web marker.
+        web.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Couldn’t open")
+        ).firstMatch.exists
+    }
+
+    private func hasOtherSignInControls(in web: XCUIElement) -> Bool {
+        web.buttons["Continue with email"].firstMatch.exists
+            || web.buttons["Sign in with password"].firstMatch.exists
+            || web.secureTextFields.firstMatch.exists
+    }
+
     private func hasOAuthConsentMarker(in web: XCUIElement) -> Bool {
         // Matches `RealInstanceGateUITests.consentShown(in:)` via `GateEvidence.consentMarker`.
         web.staticTexts.matching(
@@ -668,24 +806,95 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         web: XCUIElement,
         allowWorkbench: Bool = false
     ) -> OpenLanding {
-        if web.exists {
-            if allowWorkbench, workbenchComposer(in: web) != nil { return .workbench }
-            // Do not infer `sign_in_page` from `runtime-open-awaiting-user` alone: `AppModel` enters
-            // `.awaitingUser` for any `.authentication` finish (including OIDC consent). Use actual
-            // login/consent markers and `classifyRehearsalScreen`.
-            if isWebLoginPage(in: web) { return .signInPage }
-            if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
-            let screen = classifyRehearsalScreen(in: app)
-            if allowWorkbench, screen == .workbench { return .workbench }
-            if screen == .consent { return .consentPage }
-            if screen == .signIn { return .signInPage }
-            if screen == .error { return .other }
-            if hasReadableWebContent(in: web) { return .other }
-        }
         if shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
             return .other
         }
-        return .unread
+        guard web.exists else { return .unread }
+        if hasWebOpenError(in: web) { return .other }
+        if hasOAuthConsentMarker(in: web) { return .consentPage }
+        // Do not infer `sign_in_page` from `runtime-open-awaiting-user` alone: `AppModel` enters
+        // `.awaitingUser` for any `.authentication` finish (including OIDC consent). Use actual
+        // login/consent markers and positive page checks.
+        if isWebLoginPage(in: web) { return .signInPage }
+        if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
+        if hasOtherSignInControls(in: web) { return .signInPage }
+        if allowWorkbench {
+            if memberTabBarCenterNewButton(in: web) != nil { return .workbenchMember }
+            if workbenchComposer(in: web) != nil { return .workbench }
+        }
+        return hasReadableWebContent(in: web) ? .other : .unread
+    }
+
+    /// Existence-only diagnostic fingerprint read in its own non-strict `XCTExpectFailure` scope.
+    /// Any AX issue inside this read returns `nil` so the whole group is omitted rather than
+    /// misreporting `false`/`none` or corrupting an already confirmed `landing`/`account_signed_in`.
+    private func readLandingFingerprint(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        issueFlag: IssueFlag
+    ) -> LandingFingerprint? {
+        let keyboardUp = app.keyboards.firstMatch.exists
+        guard !issueFlag.raised else { return nil }
+        let listenerFailure = shows("listener-recovery-failure", in: app)
+        guard !issueFlag.raised else { return nil }
+        let openTimeout = shows("runtime-open-timeout-notice", in: app)
+        guard !issueFlag.raised else { return nil }
+
+        guard web.exists else {
+            return issueFlag.raised ? nil : LandingFingerprint(
+                barKinds: [],
+                navKinds: [],
+                composerExists: false,
+                keyboardUp: keyboardUp,
+                listenerFailure: listenerFailure,
+                openTimeout: openTimeout,
+                webError: false
+            )
+        }
+        guard !issueFlag.raised else { return nil }
+
+        let barCount = web.buttons.count
+        guard !issueFlag.raised else { return nil }
+        var barKinds: [KnownBarKind] = []
+        if barCount > 0 {
+            for (kind, predicate) in knownBarControls {
+                if web.buttons.matching(predicate).firstMatch.exists {
+                    barKinds.append(kind)
+                }
+                guard !issueFlag.raised else { return nil }
+            }
+        }
+
+        let navPredicates: [(NavKind, NSPredicate)] = [
+            (.inbox, Self.inboxTabLabelPredicate),
+            (.workbench, NSPredicate(format: "label == %@", "Workbench")),
+            (.capabilities, NSPredicate(format: "label == %@", "Capabilities")),
+            (.apps, NSPredicate(format: "label == %@", "Apps")),
+        ]
+        var navKinds: [NavKind] = []
+        for (kind, predicate) in navPredicates {
+            let exists = web.links.matching(predicate).firstMatch.exists
+                || web.buttons.matching(predicate).firstMatch.exists
+            guard !issueFlag.raised else { return nil }
+            if exists {
+                navKinds.append(kind)
+            }
+        }
+
+        let composerExists = workbenchComposer(in: web) != nil
+        guard !issueFlag.raised else { return nil }
+        let webError = hasWebOpenError(in: web)
+        guard !issueFlag.raised else { return nil }
+
+        return LandingFingerprint(
+            barKinds: Array(barKinds.prefix(15)),
+            navKinds: navKinds,
+            composerExists: composerExists,
+            keyboardUp: keyboardUp,
+            listenerFailure: listenerFailure,
+            openTimeout: openTimeout,
+            webError: webError
+        )
     }
 
     private func hasAuthorizedInstanceList(in web: XCUIElement) -> Bool {
@@ -741,27 +950,39 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         deadline: TimeInterval,
         deferCancelWhileUnread: Bool,
         state: inout PostIssueReadState,
-        lockedLanding: OpenLanding? = nil
-    ) -> (landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus) {
+        lockedLanding: OpenLanding? = nil,
+        lockedFingerprint: LandingFingerprint? = nil
+    ) -> (landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus, fingerprint: LandingFingerprint?) {
         let landing: OpenLanding
         let landingHadIssue: Bool
+        let fingerprint: LandingFingerprint?
         if let lockedLanding {
             landing = lockedLanding
             landingHadIssue = false
+            fingerprint = lockedFingerprint
         } else {
             let landingRead = runDiagnosticObservation(fallback: OpenLanding.unread) { _ in
                 classifyFailedOpenLanding(in: app, web: web, allowWorkbench: allowWorkbench)
             }
             landing = landingRead.value
             landingHadIssue = landingRead.hadIssue
+            // Freeze the failure fingerprint on the original landing before any Account navigation.
+            if !landingHadIssue, ProcessInfo.processInfo.systemUptime < deadline {
+                let fpRead = runDiagnosticObservation(fallback: Optional<LandingFingerprint>.none) { flag in
+                    readLandingFingerprint(in: app, web: web, issueFlag: flag)
+                }
+                fingerprint = fpRead.hadIssue ? nil : fpRead.value
+            } else {
+                fingerprint = nil
+            }
         }
 
-        if landing == .workbench {
-            return (.workbench, nil, .valid)
+        if landing.isWorkbench {
+            return (landing, nil, .valid, fingerprint)
         }
 
         guard ProcessInfo.processInfo.systemUptime < deadline else {
-            return (landing, .unknown, landingHadIssue ? .axIssue : .valid)
+            return (landing, .unknown, landingHadIssue ? .axIssue : .valid, fingerprint)
         }
 
         let allowNavigation = !deferCancelWhileUnread || landing != .unread
@@ -776,22 +997,23 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             )
         }
         let observation: ObservationStatus = (landingHadIssue || accountRead.hadIssue) ? .axIssue : .valid
-        return (landing, accountRead.value, observation)
+        return (landing, accountRead.value, observation, fingerprint)
     }
 
     private func observeLandingProbePostIssue(
         in app: XCUIApplication,
         web: XCUIElement,
         consent: inout OAuthConsentTrace
-    ) -> (reads: Int, landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus) {
+    ) -> (reads: Int, landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus, fingerprint: LandingFingerprint?) {
         let maxRounds = 3
         let pollInterval: TimeInterval = 2
         let deadline = ProcessInfo.processInfo.systemUptime + 12
         var state = PostIssueReadState()
         var lockedLanding: OpenLanding?
+        var lockedFingerprint: LandingFingerprint?
         var reads = 0
-        var lastResult: (landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus) =
-            (.unread, .unknown, .axIssue)
+        var lastResult: (landing: OpenLanding, signedIn: AccountSignedIn?, observation: ObservationStatus, fingerprint: LandingFingerprint?) =
+            (.unread, .unknown, .axIssue, nil)
 
         for round in 1...maxRounds {
             reads = round
@@ -804,18 +1026,20 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 deadline: deadline,
                 deferCancelWhileUnread: hasAnotherRound,
                 state: &state,
-                lockedLanding: lockedLanding
+                lockedLanding: lockedLanding,
+                lockedFingerprint: lockedFingerprint
             )
             if result.landing == .consentPage { consent.shown = true }
             if state.navigatedByObservation, lockedLanding == nil {
                 lockedLanding = result.landing
+                lockedFingerprint = result.fingerprint
             }
             lastResult = result
 
-            let landingSettled = result.landing == .workbench
+            let landingSettled = result.landing.isWorkbench
                 || (result.landing != .other && result.landing != .unread)
                 || state.navigatedByObservation
-            let accountSettled = result.landing == .workbench
+            let accountSettled = result.landing.isWorkbench
                 || (result.signedIn != nil && result.signedIn != .unknown)
             if result.observation == .valid && landingSettled && accountSettled {
                 break
@@ -826,7 +1050,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             Thread.sleep(forTimeInterval: pollInterval)
         }
-        return (reads, lastResult.landing, lastResult.signedIn, lastResult.observation)
+        return (reads, lastResult.landing, lastResult.signedIn, lastResult.observation, lastResult.fingerprint)
     }
 
     /// Scoped lookup for the native `RuntimeOpenAwaitingUserBanner` Cancel button.
@@ -988,8 +1212,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         // Directly locate the member account's center `+` ("New") button in the bottom tab bar
         // (`WorkbenchMobileTabBar` -> `NewSessionCenter`) on the Workbench landing page without
         // touching Inbox, existing conversations, or any owner/Main Bot fallback.
-        let inboxTabs = [web.links["Inbox"].firstMatch, web.buttons["Inbox"].firstMatch]
-        if !inboxTabs.contains(where: hittable) {
+        if !hittable(web.links.matching(Self.inboxTabLabelPredicate).firstMatch),
+           !hittable(web.buttons.matching(Self.inboxTabLabelPredicate).firstMatch) {
             _ = tap(web.buttons["Back"].firstMatch, within: 5)
         }
         if text("No projects yet — add one before starting a chat", in: web).exists {
@@ -998,7 +1222,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var tappedCenter = false
         _ = awaitCondition(15) {
             guard !text("No projects yet — add one before starting a chat", in: web).exists,
-                  let center = centerNewTabButton(in: web, inboxTabs: inboxTabs) else { return false }
+                  let center = centerNewTabButton(in: web) else { return false }
             center.tap()
             tappedCenter = true
             return true
@@ -1016,16 +1240,59 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return sheetReady ? (.passed, .ok) : (.failed, .newConversationUnavailable)
     }
 
-    private func centerNewTabButton(in web: XCUIElement, inboxTabs: [XCUIElement]) -> XCUIElement? {
-        // Disambiguate the bottom tab bar's `+` ("New") from ProjectPicker's "New" project chip
-        // (which shares the label "New" when project creation is allowed) by requiring vertical
-        // alignment with the bottom tab bar's Inbox item and an exact match count of 1.
-        guard let inboxTab = inboxTabs.first(where: hittable) else { return nil }
-        let barFrame = inboxTab.frame
+    private func centerNewTabButton(in web: XCUIElement) -> XCUIElement? {
+        memberTabBarCenterNewButton(in: web)
+    }
+
+    /// Positive member-Workbench bottom tab bar proof (`AppShell` + `WorkbenchMobileTabBar` +
+    /// `MobileChrome.MobileTabBar` -> `NewSessionCenter`): requires Inbox (with optional unread
+    /// badge), the `Workbench` navigation link, and a unique hittable `New` button in the same
+    /// tab bar (never ProjectPicker's `New` chip or global labels). Prefers a semantic `<nav>`
+    /// container and falls back to the tight horizontal Inbox band only when WKWebView does not
+    /// expose one.
+    private func memberTabBarCenterNewButton(in web: XCUIElement) -> XCUIElement? {
+        let workbenchPredicate = NSPredicate(format: "label == %@", "Workbench")
+        let newPredicate = NSPredicate(format: "label == %@", "New")
+
+        // 1. Preferred: semantic `<nav>` container exposing Inbox + Workbench link + unique New.
+        let navContainers = web.descendants(matching: .navigationBar).allElementsBoundByIndex
+        var semanticMatches: [XCUIElement] = []
+        for nav in navContainers {
+            let inboxLinks = nav.links.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+            let inboxItems = inboxLinks.isEmpty
+                ? nav.buttons.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+                : inboxLinks
+            guard inboxItems.count == 1 else { continue }
+            let workbenchLinks = nav.links.matching(workbenchPredicate).allElementsBoundByIndex.filter(hittable)
+            guard workbenchLinks.count == 1 else { continue }
+            let newButtons = nav.buttons.matching(newPredicate).allElementsBoundByIndex.filter(hittable)
+            guard newButtons.count == 1 else { continue }
+            semanticMatches.append(newButtons[0])
+        }
+        if semanticMatches.count == 1 { return semanticMatches[0] }
+        if semanticMatches.count > 1 { return nil }
+
+        // 2. Fallback when WKWebView flattens `<nav>`: require unique hittable Inbox, exact
+        // `Workbench` nav link, and unique hittable `New` button all in the same bottom band.
+        let inboxLinks = web.links.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+        let inboxItems = inboxLinks.isEmpty
+            ? web.buttons.matching(Self.inboxTabLabelPredicate).allElementsBoundByIndex.filter(hittable)
+            : inboxLinks
+        guard inboxItems.count == 1 else { return nil }
+        let barFrame = inboxItems[0].frame
         guard validFrame(barFrame) else { return nil }
         let bandMinY = barFrame.minY - 24
         let bandMaxY = barFrame.maxY + 24
-        let candidates = web.buttons.matching(NSPredicate(format: "label == %@", "New"))
+
+        let workbenchLinks = web.links.matching(workbenchPredicate)
+            .allElementsBoundByIndex.filter { link in
+                guard hittable(link) else { return false }
+                let frame = link.frame
+                return validFrame(frame) && frame.midY >= bandMinY && frame.midY <= bandMaxY
+            }
+        guard workbenchLinks.count == 1 else { return nil }
+
+        let candidates = web.buttons.matching(newPredicate)
             .allElementsBoundByIndex.filter { button in
                 guard hittable(button) else { return false }
                 let frame = button.frame
