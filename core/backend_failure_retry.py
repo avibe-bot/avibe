@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import Connection
@@ -220,6 +220,7 @@ def reserve_retry(
     session_id: str,
     notice_id: str,
     envelope: InputEnvelope,
+    allow_retained_input: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Resolve duplicate clicks or reserve one canonical, draft-independent input.
 
@@ -229,6 +230,12 @@ def reserve_retry(
     notice = _notice(conn, session_id, notice_id)
     existing = existing_retry(conn, session_id, notice_id, notice=notice)
     if existing is not None:
+        if allow_retained_input is not None:
+            binding = retry_binding(existing) or {}
+            for delivery_id in binding.get("delivery_ids") or [existing["id"]]:
+                row = deliveries.get_delivery(conn, delivery_id)
+                if row is None or not allow_retained_input(row):
+                    raise RetryUnavailable("retry_not_available")
         return existing
 
     source_turn = deliveries.get_turn(conn, str(notice["metadata"]["turn_id"]))
@@ -240,6 +247,8 @@ def reserve_retry(
         and source_turn["terminal_outcome"] == "not_written"
         else []
     )
+    if allow_retained_input is not None and any(not allow_retained_input(row) for row in original):
+        raise RetryUnavailable("retry_not_available")
     backend = conn.execute(
         select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id)
     ).scalar_one_or_none()

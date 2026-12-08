@@ -25,6 +25,7 @@ from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
+    visible_bot_session_ids,
 )
 from core.notification_categories import (
     CATEGORY_BOT,
@@ -490,6 +491,15 @@ def build_snippet(content_text: str, query: str) -> dict[str, str]:
     return {"prefix": prefix, "match": match, "suffix": suffix}
 
 
+def _readable_session_filter(conn, scope_ids, include_visible_bots):
+    if scope_ids is None:
+        return None
+    in_scope = agent_sessions.c.scope_id.in_(set(scope_ids))
+    if include_visible_bots:
+        return or_(in_scope, agent_sessions.c.id.in_(visible_bot_session_ids(conn)))
+    return in_scope
+
+
 def search_messages(
     conn: Connection,
     *,
@@ -499,6 +509,7 @@ def search_messages(
     limit: int = 50,
     include_archived: bool = False,
     scope_ids: Optional[Iterable[str]] = None,
+    include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """Global message-content search, grouped by session.
@@ -536,9 +547,7 @@ def search_messages(
     cleaned = (query or "").strip()
     if not cleaned:
         return {"sessions": [], "total": 0, "session_count": 0}
-    allowed_scope_ids = list(dict.fromkeys(scope_ids)) if scope_ids is not None else None
-    if allowed_scope_ids == []:
-        return {"sessions": [], "total": 0, "session_count": 0}
+    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
 
     like = escape_sql_like(cleaned)
     type_list = list(types if types is not None else types_with("searchable"))
@@ -594,8 +603,8 @@ def search_messages(
                 .order_by(transcript_order_value(message_rows).desc(), message_rows.c.id.desc())
                 .limit(effective_limit)
             )
-            if allowed_scope_ids is not None:
-                stmt = stmt.where(agent_sessions.c.scope_id.in_(allowed_scope_ids))
+            if readable_sessions is not None:
+                stmt = stmt.where(readable_sessions)
             hidden = _hidden_ids(hidden_session_ids)
             if hidden:
                 stmt = stmt.where(message_rows.c.session_id.not_in(hidden))
@@ -1609,6 +1618,7 @@ def unread_counts_by_session(
     *,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
+    include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
 ) -> dict[str, int]:
@@ -1619,10 +1629,7 @@ def unread_counts_by_session(
     Session and are skipped. The predicate matches each Inbox card's count.
     """
 
-    allowed_scope_ids = list(dict.fromkeys(scope_ids)) if scope_ids is not None else None
-    if allowed_scope_ids == []:
-        return {}
-
+    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
     query = (
         select(messages.c.session_id, func.count())
         .where(messages.c.session_id.is_not(None), _session_not_excluded(), _unread_platform_filter(platform))
@@ -1630,12 +1637,8 @@ def unread_counts_by_session(
     )
     if only_session:
         query = query.where(messages.c.session_id == only_session)
-    if allowed_scope_ids is not None:
-        query = query.where(
-            messages.c.session_id.in_(select(agent_sessions.c.id).where(
-                agent_sessions.c.scope_id.in_(allowed_scope_ids),
-            ))
-        )
+    if readable_sessions is not None:
+        query = query.where(messages.c.session_id.in_(select(agent_sessions.c.id).where(readable_sessions)))
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
@@ -1702,6 +1705,7 @@ def list_inbox_sessions(
     before: Optional[str] = None,
     only_session: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
+    include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     category: Optional[str] = None,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
@@ -1725,9 +1729,7 @@ def list_inbox_sessions(
     cursor returned as ``next_cursor``, only when a further row exists).
     """
 
-    allowed_scope_ids = list(dict.fromkeys(scope_ids)) if scope_ids is not None else None
-    if allowed_scope_ids == []:
-        return {"sessions": [], "next_cursor": None}
+    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
 
     normalized_category = normalize_category(category)
     bot_session_predicate = current_bot_session_predicate(agent_sessions.c.id)
@@ -1831,8 +1833,8 @@ def list_inbox_sessions(
     )
     if only_session:
         session_rows = session_rows.where(agent_sessions.c.id == only_session)
-    if allowed_scope_ids is not None:
-        session_rows = session_rows.where(agent_sessions.c.scope_id.in_(allowed_scope_ids))
+    if readable_sessions is not None:
+        session_rows = session_rows.where(readable_sessions)
     if normalized_category == CATEGORY_BOT:
         session_rows = session_rows.where(bot_session_predicate)
     elif normalized_category == CATEGORY_SESSION:
