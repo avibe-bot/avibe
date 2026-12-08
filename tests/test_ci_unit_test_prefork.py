@@ -319,6 +319,16 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
                 "        logging.getLogger('diag.scoped').info('SCOPED_ALLOWED_INFO')\n"
                 "        logging.getLogger('diag.unrelated').info('UNRELATED_INFO_MUST_NOT_LEAK')\n"
                 "    assert [r.getMessage() for r in caplog.records] == ['SCOPED_ALLOWED_INFO']\n"
+                "def test_caplog_captures_explicitly_enabled_named_logger_without_set_level(caplog):\n"
+                "    named = logging.getLogger('diag.named_explicit')\n"
+                "    old = named.level\n"
+                "    named.setLevel(logging.INFO)\n"
+                "    try:\n"
+                "        named.info('NAMED_EXPLICIT_INFO')\n"
+                "        logging.getLogger('diag.still_notset').info('STILL_NOTSET_INFO')\n"
+                "    finally:\n"
+                "        named.setLevel(old)\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['NAMED_EXPLICIT_INFO']\n"
             ),
             "test_failing_fixture_info.py": (
                 "import logging, os, pathlib, pytest\n"
@@ -365,6 +375,7 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
     assert "test_caplog_fixture_opt_in_still_captures_info PASSED" in result.stdout
     assert "test_caplog_keeps_default_warning_threshold PASSED" in result.stdout
     assert "test_caplog_logger_scoped_info_ignores_unrelated_loggers PASSED" in result.stdout
+    assert "test_caplog_captures_explicitly_enabled_named_logger_without_set_level PASSED" in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stderr
     assert "CAPLOG_OPTIN_INFO" not in result.stdout
@@ -373,6 +384,8 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
     assert "CAPLOG_UNREQUESTED_INFO" not in result.stderr
     assert "SCOPED_ALLOWED_INFO" not in result.stdout
     assert "UNRELATED_INFO_MUST_NOT_LEAK" not in result.stdout
+    assert "NAMED_EXPLICIT_INFO" not in result.stdout
+    assert "STILL_NOTSET_INFO" not in result.stdout
 
     # Final FAILED files summary names slot, file, and worker pid.
     fail_slot = dispatches["tests/test_failing_fixture_info.py"]["slot"]

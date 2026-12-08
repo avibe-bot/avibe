@@ -452,7 +452,6 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
     class _FailureInfoLogPlugin:
         def __init__(self) -> None:
             self._handler = _BoundedFailureLogHandler(max_lines=max_lines)
-            self._item_clamped: dict[logging.Handler, tuple[int, int]] = {}
             self._item_saved_root_level: int | None = None
             self._item_explicit_root_level: int | None = None
 
@@ -461,12 +460,10 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
             root = logging.getLogger()
             if is_setup:
                 self._handler.reset()
-                self._item_clamped.clear()
                 self._item_saved_root_level = None
                 self._item_explicit_root_level = None
 
             orig_root_level = root.level
-            phase_clamped: list[tuple[logging.Handler, int, int]] = []
             phase_filtered: list[tuple[logging.Handler, logging.Filter]] = []
             lowered_root = False
             orig_instance_set_level = _missing
@@ -483,10 +480,6 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
                 for existing in root.handlers:
                     if existing is self._handler:
                         continue
-                    if existing.level == logging.NOTSET:
-                        existing.setLevel(orig_root_level)
-                        phase_clamped.append((existing, logging.NOTSET, orig_root_level))
-                        self._item_clamped.setdefault(existing, (logging.NOTSET, orig_root_level))
                     existing.addFilter(restoring_filter)
                     phase_filtered.append((existing, restoring_filter))
 
@@ -522,14 +515,7 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
                     existing.removeFilter(restoring_filter)
                 if lowered_root and root.level == logging.INFO:
                     root.setLevel(orig_root_level)
-                for existing, prev_level, clamped_level in phase_clamped:
-                    if existing.level == clamped_level:
-                        existing.setLevel(prev_level)
                 if is_teardown:
-                    for existing, (prev_level, clamped_level) in list(self._item_clamped.items()):
-                        if existing.level == clamped_level:
-                            existing.setLevel(prev_level)
-                    self._item_clamped.clear()
                     if self._item_saved_root_level is not None and root.level == logging.INFO:
                         root.setLevel(self._item_saved_root_level)
                     self._item_saved_root_level = None
