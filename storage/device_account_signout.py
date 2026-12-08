@@ -15,6 +15,8 @@ from storage.models import (
     remote_signout_receipt_roles as receipt_roles, state_meta,
 )
 
+from vibe.authorization import normalize_instance_role
+
 RECEIPT_TTL = 7 * 86400
 # A session the owner's own "sign out this device" ended, for one later sign-in to finish:
 # see ``device_registry.record_session``. Kept beside the tombstone, never in it.
@@ -95,11 +97,12 @@ def receipt_group(viewer_subject, subject, login_role):
     account or was written before the role was recorded. Never from a name or a kind.
     """
 
-    if not subject or not login_role:
+    role = normalize_instance_role(login_role)
+    if not subject or role is None:
         return None
     if viewer_subject:
         return 'mine' if subject == viewer_subject else 'others'
-    return 'mine' if login_role == 'owner' else 'others'
+    return 'mine' if role == 'owner' else 'others'
 
 
 def stage(conn, *, binding, actor, delegate, caller, keeper_device, target, selection, push_devices, now, receipt_scope=None):
@@ -139,9 +142,9 @@ def stage(conn, *, binding, actor, delegate, caller, keeper_device, target, sele
         if key not in outcomes:
             labels[key] = row.kind, row.display_name
         # Newest first, as the list orders them.
-        newest.setdefault(key, row.login_role)
+        newest.setdefault(key, normalize_instance_role(row.login_role))
         if row.listed:
-            shown.setdefault(key, row.login_role)
+            shown.setdefault(key, normalize_instance_role(row.login_role))
         if row.digest and row.digest in seen[key]:
             continue
         seen[key].add(row.digest)

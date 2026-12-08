@@ -78,24 +78,34 @@ const dock = vi.hoisted(() => ({
   undock: vi.fn(),
 }));
 
+const authState = vi.hoisted(() => ({
+  capabilities: { can_use_show_pages: true, can_manage_instance: true, can_chat: true },
+}));
+const inventoryState = vi.hoisted(() => ({
+  pages: [] as Array<Record<string, unknown>>,
+  mergePage: vi.fn(),
+  removePage: vi.fn(),
+  reload: vi.fn(),
+}));
+
 vi.mock('../../context/DockContext', () => ({ useDock: () => dock }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { can_use_show_pages: true, can_manage_instance: true, can_chat: true } }),
+  useInstanceAuthorization: () => authState,
 }));
 
 const toast = vi.hoisted(() => vi.fn());
 vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast: toast }) }));
 
 vi.mock('../useShowPages', () => ({
-  useShowPageInventory: () => ({
-    pages: [],
-    mergePage: vi.fn(),
-    removePage: vi.fn(),
-    reload: vi.fn(),
-  }),
+  useShowPageInventory: () => inventoryState,
 }));
 
 beforeEach(() => {
+  authState.capabilities = { can_use_show_pages: true, can_manage_instance: true, can_chat: true };
+  inventoryState.pages = [];
+  inventoryState.mergePage.mockReset();
+  inventoryState.removePage.mockReset();
+  inventoryState.reload.mockReset();
   permissionsApi.getPermissions.mockReset();
   permissionsApi.getResourceAccess.mockReset();
   permissionsApi.updateResourceAccess.mockReset();
@@ -1010,6 +1020,38 @@ describe('PERMISSIONS-021 ShowPageShareControl Dock pin authority', () => {
 
     await waitFor(() => expect(api.getShowPageAccess).toHaveBeenCalled());
     expect(screen.queryByRole('switch', { name: 'Pin to Dock' })).toBeNull();
+    expect(api.getShowPage).not.toHaveBeenCalled();
+  });
+
+  it('does not call the editor-only detail endpoint for a Viewer or read-only session caller, reading the link from inventory instead', async () => {
+    authState.capabilities = { can_use_show_pages: true, can_manage_instance: false, can_chat: false };
+    inventoryState.pages = [page];
+    const access = showPageAccess({ can_use: true, can_manage: false, can_publish_public: false });
+    api.getShowPageAccess.mockResolvedValue(access);
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <ShowPageShareControl sessionId="ses-1" canPinToDock={false} />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+
+    await waitFor(() => expect(api.getShowPageAccess).toHaveBeenCalledWith('ses-1'));
+    expect((await screen.findByDisplayValue(/\/show\/ses-1\//) as HTMLInputElement).value).toContain('/show/ses-1/');
+    expect(api.getShowPage).not.toHaveBeenCalled();
+
+    // Also when instance has can_chat but session-level edit is denied (canReadDetail=false).
+    cleanup();
+    api.getShowPageAccess.mockClear();
+    authState.capabilities = { can_use_show_pages: true, can_manage_instance: false, can_chat: true };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <ShowPageShareControl sessionId="ses-1" initialAccess={access} canReadDetail={false} canPinToDock={false} />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await waitFor(() => expect(api.getShowPageAccess).toHaveBeenCalledWith('ses-1'));
+    expect((await screen.findByDisplayValue(/\/show\/ses-1\//) as HTMLInputElement).value).toContain('/show/ses-1/');
     expect(api.getShowPage).not.toHaveBeenCalled();
   });
 });

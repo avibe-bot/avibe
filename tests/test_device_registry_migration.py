@@ -103,3 +103,60 @@ def test_registry_upgrade_and_downgrade_preserve_live_activity_and_subscription(
     assert snapshot(registry, True) == before
     command.downgrade(migrations.alembic_config(path), previous)
     assert snapshot(previous, False) == before
+
+
+def test_persisted_legacy_editor_device_role_snapshots_read_as_member(tmp_path):
+    from storage import device_account_signout, device_registry
+    from storage.models import metadata, remote_device_push_links, remote_device_sessions
+
+    engine = create_sqlite_engine(tmp_path / "device_roles.sqlite")
+    try:
+        metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                remote_device_sessions.insert(),
+                [
+                    dict(
+                        session_id="sid-editor", binding="binding", subject="person-a",
+                        email="a@example.invalid", login_role="editor", device_id="dev-editor",
+                        identity_source="session", kind="browser", signed_in_at=10,
+                        last_active_at=20, cookie_exp=500, expires_at=500,
+                    ),
+                    dict(
+                        session_id="sid-unknown", binding="binding", subject="person-b",
+                        email="b@example.invalid", login_role="unknown-role", device_id="dev-unknown",
+                        identity_source="session", kind="browser", signed_in_at=10,
+                        last_active_at=20, cookie_exp=500, expires_at=500,
+                    ),
+                ],
+            )
+            sub = web_push_service.upsert_subscription(
+                conn,
+                user_key="remote:person-c",
+                device_id="push-c",
+                payload={
+                    "endpoint": "https://example.invalid/push/c",
+                    "keys": {"p256dh": "fixture", "auth": "fixture"},
+                },
+            )
+            conn.execute(
+                remote_device_push_links.insert().values(
+                    subscription_id=sub["id"], binding="binding", subject="person-c",
+                    email="c@example.invalid", login_role="editor", push_id="push-c",
+                    session_id="sid-expired", device_id="dev-push-editor",
+                )
+            )
+            listed = {
+                row["id"]: row
+                for row in device_registry.list_devices(
+                    "binding", "person-a", owner=True, caller="sid-editor", now=100, conn=conn
+                )
+            }
+        assert listed["dev-editor"]["account"]["login_role"] == "member"
+        assert listed["dev-push-editor"]["account"]["login_role"] == "member"
+        assert listed["dev-unknown"]["account"]["login_role"] is None
+        assert device_account_signout.receipt_group(None, "person-a", "editor") == "others"
+        assert device_account_signout.receipt_group(None, "person-a", "owner") == "mine"
+        assert device_account_signout.receipt_group(None, "person-a", "unknown-role") is None
+    finally:
+        engine.dispose()

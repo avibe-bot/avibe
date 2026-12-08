@@ -3260,7 +3260,7 @@ def enforce_project_role_capabilities():
         if minimum_instance_role is not None
         else required_instance_role(request.method, request.path)
     )
-    if minimum_instance_role not in {"viewer", "editor", "member"}:
+    if minimum_instance_role not in {"viewer", "member"}:
         return None
     # Lower roles retain Project ACL floors. Member management was already
     # admitted above; this fallback keeps route and resource policy distinct.
@@ -4726,7 +4726,7 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
                 _websocket_normalized_host(websocket),
             )
             remote_payload = fence.resolution.payload
-            if not _websocket_context_authorized(context_from_session_payload(remote_payload), minimum_role="editor"):
+            if not _websocket_context_authorized(context_from_session_payload(remote_payload), minimum_role="member"):
                 await websocket.close(code=1008)
                 return
             await fence.check()
@@ -4894,7 +4894,9 @@ def _project_session_access_allowed(context: Any, session_id: str, minimum_role:
         return False
     if _has_runtime_management_access(context):
         return True
-    if not context.has_role(minimum_role):
+    # Project access keeps its own editor tier; it is not an instance floor.
+    instance_floor = "member" if minimum_role == "editor" else minimum_role
+    if not context.has_role(instance_floor):
         return False
     engine = _projects_engine()
     with engine.connect() as conn:
@@ -4935,9 +4937,9 @@ def _show_page_resource_access_allowed(context: Any, session_id: str) -> bool:
 
 
 def _show_page_mutation_allowed(context: Any) -> bool:
-    """§3.2 mutation boundary: only an Instance Editor/owner may drive ``/show``."""
+    """§3.2 mutation boundary: only an Instance Member/Owner may drive ``/show``."""
 
-    return context is not None and context.has_role("editor")
+    return context is not None and context.has_role("member")
 
 
 def _show_runtime_hmr_origin_allowed(websocket: Any) -> bool:
@@ -7721,7 +7723,7 @@ def _show_page_payload_for_connection(payload: dict, context: Any, conn: Any) ->
     # Legacy and IM-scoped pages have no project role. §3.2 makes the Instance
     # Editor role their authority for the page owner/editor, but it must not
     # override an effective project Viewer downgrade on project-attached sessions.
-    if project_id is None and context.has_role("editor"):
+    if project_id is None and context.has_role("member"):
         return payload
     return {key: value for key, value in payload.items() if key != "path"}
 
@@ -10791,7 +10793,7 @@ async def device_list():
             if storage_state.state == 'ready':
                 storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/health/clear'}
             elif (storage_state.state == 'unusable' and 'next' in storage_fields['device_storage']
-                  and context.has_role('editor')):
+                  and context.has_role('member')):
                 storage_fields['device_clear_action'] = {'method': 'POST', 'path': '/api/devices/storage/clear'}
     return jsonify({**groups, **fields, **storage_fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
@@ -10815,12 +10817,12 @@ async def device_storage_clear(starlette_request: FastAPIRequest):
         original = _request_authorization_context()
 
         def clear():
-            if not device_channel_release.SHIPS_V1 or not original or not original.has_role('editor'):
+            if not device_channel_release.SHIPS_V1 or not original or not original.has_role('member'):
                 raise DeviceError('device_access_forbidden', 403)
             sampled = current_state()
             with binding.admitted('pairing'), ExitStack() as operation:
                 with _device_health_access(viewer, clearing=True) as (live, reg, _), admitted_health_command(live):
-                    if not live.has_role('editor'):
+                    if not live.has_role('member'):
                         raise DeviceError('device_access_forbidden', 403)
                     if sampled.state != 'unusable':
                         raise DeviceError('device_storage_not_unusable', 409)
@@ -14208,7 +14210,7 @@ def _session_runtime_projection(
         pending_output_count = 0
         if not authorization_context.can_chat:
             pending_input_count = 0
-    elif authorization_context is not None and not authorization_context.has_role("editor"):
+    elif authorization_context is not None and not authorization_context.has_role("member"):
         activities = [
             item for item in activities if item.get("item_kind") == "backend_activity"
         ]
@@ -19998,7 +20000,7 @@ def _show_public_editor_context():
         session = _resolved_remote_session_payload(config)
         context = context_from_session_payload(session) if session is not None else None
         if context is not None:
-            return context if context.has_role("editor") else None
+            return context if context.has_role("member") else None
         if config.remote_access.vibe_cloud.enabled:
             return None
     if not (_is_local_request(config) or (binding_state(config) is BindingState.UNBOUND and _is_loopback_origin_proxy_request())):
@@ -20088,7 +20090,7 @@ def _show_request_author() -> dict[str, str] | None:
 
     context = getattr(g, "authorization_context", None)
     if context is not None:
-        if not context.has_role("editor"):
+        if not context.has_role("member"):
             return None
         if context.is_remote:
             return {"kind": "user", "email": context.email} if context.email else None
@@ -20104,7 +20106,7 @@ def _show_request_author() -> dict[str, str] | None:
         )
         if context is not None:
             email = str(session.get("email", "")).strip()
-            if email and context.has_role("editor"):
+            if email and context.has_role("member"):
                 return {"kind": "user", "email": email}
             return None
 

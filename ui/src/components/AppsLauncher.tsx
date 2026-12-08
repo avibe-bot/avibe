@@ -7,6 +7,7 @@ import clsx from 'clsx';
 import { Dock } from './apps/Dock';
 import { ContextMenu, ContextMenuItem } from './ui/context-menu';
 import { useAppLaunch } from '../apps/useAppLaunch';
+import { useOptionalDock } from '../context/DockContext';
 import { useShowPageDrag } from '../context/showPageDrag';
 import { useRouteSurfaceActive } from '../lib/routeSurfaceActivity';
 
@@ -33,6 +34,7 @@ const LauncherPresentation = ({ pinned, setPinned }: {
 }) => {
   const { t } = useTranslation();
   const launchApp = useAppLaunch('apps-launcher');
+  const canEditDock = useOptionalDock()?.canEdit !== false;
   const showPageDrag = useShowPageDrag();
   const [hovering, setHovering] = useState(false);
   const [dragHovering, setDragHovering] = useState(false);
@@ -46,7 +48,7 @@ const LauncherPresentation = ({ pinned, setPinned }: {
   // cleared once the cursor actually leaves the trigger+panel.
   const suppressHover = useRef(false);
 
-  const visible = pinned || hovering || (showPageDrag.active && dragHovering);
+  const visible = pinned || hovering || (canEditDock && showPageDrag.active && dragHovering);
 
   useLayoutEffect(() => {
     const slot = slotRef.current;
@@ -130,12 +132,12 @@ const LauncherPresentation = ({ pinned, setPinned }: {
       onMouseEnter={openHover}
       onMouseLeave={queueClose}
       onDragEnter={(event) => {
-        if (!showPageDrag.active) return;
+        if (!canEditDock || !showPageDrag.active) return;
         event.preventDefault();
         setDragHovering(true);
       }}
       onDragOver={(event) => {
-        if (!showPageDrag.active) return;
+        if (!canEditDock || !showPageDrag.active) return;
         event.preventDefault();
         event.dataTransfer.dropEffect = 'copy';
         setDragHovering(true);
@@ -146,7 +148,7 @@ const LauncherPresentation = ({ pinned, setPinned }: {
         setDragHovering(false);
       }}
       onDrop={(event) => {
-        if (!showPageDrag.active) return;
+        if (!canEditDock || !showPageDrag.active) return;
         event.preventDefault();
         event.stopPropagation();
         setDragHovering(false);

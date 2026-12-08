@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { APP_REGISTRY } from '../apps/registry';
+import { APP_REGISTRY, type AppId } from '../apps/registry';
 import { registerNativeWindowCloseConfirmation } from '../apps/nativeWindowCloseGuard';
 import {
   WINDOW_RESTORE_PARAM,
@@ -56,15 +56,19 @@ export const WindowManagerProvider: React.FC<{
   children: React.ReactNode;
   standalone?: boolean;
   onWindowForeground?: () => void;
+  /** Optional capability predicate; disallowed apps are dropped on restore, live changes, and openApp. */
+  isAppAllowed?: (appId: AppId) => boolean;
 }> = ({
   children,
   standalone = false,
   onWindowForeground,
+  isAppAllowed,
 }) => {
   // Through a ref: `focus` and `openApp` are part of the context value every window
   // consumes, so their identity must not change each time the shell recomputes its
   // exit route.
   const foregroundRef = useLatestRef(onWindowForeground);
+  const isAppAllowedRef = useLatestRef(isAppAllowed);
   const idSeq = useRef(0);
   const zSeq = useRef(0);
   const openCount = useRef(0);
@@ -74,8 +78,9 @@ export const WindowManagerProvider: React.FC<{
 
   // Load the persisted layout and seed the id/z/open sequences past the restored maxima (idempotent)
   // so new windows don't collide with, or open behind, restored ones.
-  const loadAndSeed = (): WindowInstance[] => {
-    const restored = loadWorkbenchWindows();
+  const loadAndSeed = (allow?: (appId: AppId) => boolean): WindowInstance[] => {
+    const allRestored = loadWorkbenchWindows();
+    const restored = allow ? allRestored.filter((w) => allow(w.appId)) : allRestored;
     for (const w of restored) {
       const n = Number.parseInt(w.id.slice(4), 10); // strip the validated "win-" prefix
       if (Number.isFinite(n)) idSeq.current = Math.max(idSeq.current, n);
@@ -103,7 +108,7 @@ export const WindowManagerProvider: React.FC<{
       return [];
     }
     restoredRef.current = true;
-    return loadAndSeed();
+    return loadAndSeed(isAppAllowed);
   });
   const [focusedId, setFocusedId] = useState<string | null>(() => {
     const visible = windows.filter((window) => !window.minimized);
@@ -155,9 +160,10 @@ export const WindowManagerProvider: React.FC<{
   // Snapshot every window plus its body's state (from its provider). A provider that throws
   // contributes no appState rather than failing the whole save. Drop the injected restore payload
   // from params so a re-save keeps only original launch params (no nested stale snapshots).
-  const buildSnapshot = useCallback((): PersistedWindow[] =>
-    windowsRef.current
-      .filter((w) => !closingIds.current.has(w.id))
+  const buildSnapshot = useCallback((): PersistedWindow[] => {
+    const allow = isAppAllowedRef.current;
+    return windowsRef.current
+      .filter((w) => !closingIds.current.has(w.id) && (!allow || allow(w.appId)))
       .map((w) => {
         let appState: unknown;
         try {
@@ -170,7 +176,8 @@ export const WindowManagerProvider: React.FC<{
         // gap doesn't drop the very state we're persisting for.
         if (appState === undefined) appState = w.params?.[WINDOW_RESTORE_PARAM];
         return { ...w, params: stripRestoreParam(w.params), appState };
-      }), []);
+      });
+  }, [isAppAllowedRef, windowsRef]);
 
   // Debounced persistence: coalesce bursts of geometry/z/open-close changes into one write.
   const saveTimer = useRef<number | null>(null);
@@ -239,6 +246,7 @@ export const WindowManagerProvider: React.FC<{
   }, [launchLifetime]);
 
   const openApp = useCallback<WindowManagerValue['openApp']>((appId, opts) => {
+    if (isAppAllowedRef.current && !isAppAllowedRef.current(appId)) return '';
     if (opts?.reuse) {
       const existing = windowsRef.current
         .filter((win) => win.appId === appId && (appId !== 'showpage' || win.params?.sessionId === opts.params?.sessionId) && !closingIds.current.has(win.id))
@@ -280,7 +288,7 @@ export const WindowManagerProvider: React.FC<{
     setWindows((current) => [...current, opened]);
     setFocusedId(id);
     return id;
-  }, [windowsRef]);
+  }, [isAppAllowedRef, windowsRef]);
 
   const close = useCallback((id: string) => {
     closeGuards.current.delete(id);
@@ -349,7 +357,7 @@ export const WindowManagerProvider: React.FC<{
     const restoreOnce = () => {
       if (restoredRef.current || !mql.matches) return;
       restoredRef.current = true;
-      const restored = loadAndSeed();
+      const restored = loadAndSeed(isAppAllowedRef.current);
       setWindows((cur) => (cur.length ? cur : restored));
       setFocusedId((current) => {
         if (current) return current;
@@ -362,7 +370,7 @@ export const WindowManagerProvider: React.FC<{
     restoreOnce(); // may have crossed to desktop between the initial render and this effect
     mql.addEventListener('change', restoreOnce);
     return () => mql.removeEventListener('change', restoreOnce);
-  }, []);
+  }, [isAppAllowedRef]);
 
   // Persist on any window-list change (open/close, geometry, z, min/max, title). Body-only state
   // (Editor tabs, Terminal titles) that doesn't touch the window list is captured by the same
@@ -387,10 +395,48 @@ export const WindowManagerProvider: React.FC<{
   // that arms the per-window iframe shield during a gesture (§7.1i).
   const [gestureActive, setGestureActive] = useState(false);
 
+  // Filter live windows synchronously so a role downgrade never renders a
+  // newly-forbidden window body even for a single commit, then prune the
+  // underlying state and close-guard/state-provider maps.
+  const visibleWindows = useMemo(
+    () => (isAppAllowed ? windows.filter((w) => isAppAllowed(w.appId)) : windows),
+    [windows, isAppAllowed],
+  );
+  const visibleFocusedId = useMemo(
+    () =>
+      focusedId === null
+        ? null
+        : visibleWindows.some((w) => w.id === focusedId)
+          ? focusedId
+          : highestVisibleWindow(visibleWindows)?.id ?? null,
+    [focusedId, visibleWindows],
+  );
+
+  useEffect(() => {
+    if (!isAppAllowed) return;
+    const removed = windowsRef.current.filter((w) => !isAppAllowed(w.appId));
+    if (removed.length === 0) return;
+    for (const w of removed) {
+      closeGuards.current.delete(w.id);
+      stateProviders.current.delete(w.id);
+      closingIds.current.delete(w.id);
+    }
+    const next = windowsRef.current.filter((w) => isAppAllowed(w.appId));
+    windowsRef.current = next;
+    setWindows(next);
+    setFocusedId((current) =>
+      current === null
+        ? null
+        : next.some((w) => w.id === current)
+          ? current
+          : highestVisibleWindow(next)?.id ?? null,
+    );
+  }, [isAppAllowed, windows, windowsRef]);
+
   const value = useMemo<WindowManagerValue>(
     () => ({
-      windows,
-      focusedId,
+      windows: visibleWindows,
+      focusedId: visibleFocusedId,
       announceForeground,
       openApp,
       close,
@@ -409,7 +455,7 @@ export const WindowManagerProvider: React.FC<{
       gestureActive,
       setGestureActive,
     }),
-    [windows, focusedId, announceForeground, openApp, close, focus, focusCanvas, minimize, restore, toggleMaximize, setBounds, setTitle, setParams, setCloseGuard, setStateProvider, markClosing, confirmClose, gestureActive],
+    [visibleWindows, visibleFocusedId, announceForeground, openApp, close, focus, focusCanvas, minimize, restore, toggleMaximize, setBounds, setTitle, setParams, setCloseGuard, setStateProvider, markClosing, confirmClose, gestureActive],
   );
 
   return <WindowLaunchLifetimeContext.Provider value={launchLifetime}><WindowManagerContext.Provider value={value}>{children}</WindowManagerContext.Provider></WindowLaunchLifetimeContext.Provider>;

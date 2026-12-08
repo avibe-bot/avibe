@@ -18,7 +18,7 @@ from core.inbox_events import (
 )
 
 
-INSTANCE_ROLES = frozenset({"owner", "member", "editor", "viewer"})
+INSTANCE_ROLES = frozenset({"owner", "member", "viewer"})
 INSTANCE_ACCESS_SOURCES = frozenset(
     {
         "owner",
@@ -30,7 +30,19 @@ INSTANCE_ACCESS_SOURCES = frozenset(
 )
 ORGANIZATION_ROLES = frozenset({"owner", "admin", "member"})
 INSTANCE_KINDS = frozenset({"personal", "organization"})
-_ROLE_RANK = {"viewer": 1, "editor": 2, "member": 3, "owner": 4}
+_ROLE_RANK = {"viewer": 1, "member": 2, "owner": 3}
+
+
+def normalize_instance_role(value: object) -> str | None:
+    """Read an instance claim or snapshot from an already trusted source.
+
+    This is not authentication and must not be used for Project bindings.
+    """
+    if not isinstance(value, str):
+        return None
+    if value == "editor":
+        return "member"
+    return value if value in INSTANCE_ROLES else None
 
 
 def recognized_instance_kind(value: object) -> str | None:
@@ -59,9 +71,9 @@ def instance_kind_is_unsupported(value: object) -> bool:
 
 
 _RESOURCE_USE_MINIMUM_ROLES = {
-    "agent": "editor",
-    "skill": "editor",
-    "vault_secret": "editor",
+    "agent": "member",
+    "skill": "member",
+    "vault_secret": "member",
 }
 
 _VIEWER_WORKBENCH_EVENTS = frozenset(
@@ -85,11 +97,10 @@ _VIEWER_WORKBENCH_EVENTS = frozenset(
     }
 )
 #: Change notifications whose consumers refetch an instance-scoped endpoint
-#: rather than read the frame. Harness and Vault are editor HTTP namespaces —
+#: rather than read the frame. Harness and Vault are Member HTTP namespaces —
 #: ``/api/harness/*`` applies no resource ACL and ``vault_service.list_requests``
-#: / ``list_grants`` give an editor the full runtime read — so a notification
-#: admitted at a higher role than the endpoint it announces leaves an editor's
-#: Harness and Vault pages on a stream that never wakes them.
+#: / ``list_grants`` give Members the full runtime read. Keep admission aligned
+#: so these pages receive their refetch signals.
 #:
 #: One set, two owners: this is both the role tier below and the projection rule
 #: in ``ui_server._workbench_event_payload_for_context``, which reduces the frame
@@ -106,10 +117,7 @@ INSTANCE_SCOPED_REFETCH_EVENTS = frozenset(
 )
 #: ``voice.consent.updated`` reaches only the account whose answer changed
 #: (``ui_server._workbench_event_visible_to_context``), at the role of the voice routes.
-_EDITOR_WORKBENCH_EVENTS = frozenset({"queue.updated", "voice.consent.updated"}) | INSTANCE_SCOPED_REFETCH_EVENTS
-#: Remote-access link quality describes the instance's own connection, which is
-#: instance management, and stays member-only.
-_PRIVILEGED_RUNTIME_WORKBENCH_EVENTS = frozenset({"remote_access.quality.changed"})
+_MEMBER_WORKBENCH_EVENTS = frozenset({"queue.updated", "voice.consent.updated", "remote_access.quality.changed"}) | INSTANCE_SCOPED_REFETCH_EVENTS
 
 @dataclass(frozen=True)
 class HttpAuthorizationPolicy:
@@ -165,11 +173,11 @@ class AuthorizationContext:
 
     @property
     def can_chat(self) -> bool:
-        return self.has_role("editor")
+        return self.has_role("member")
 
     @property
     def can_use_cloud_asr(self) -> bool:
-        return self.has_role("editor")
+        return self.has_role("member")
 
     @property
     def can_manage_projects(self) -> bool:
@@ -193,7 +201,7 @@ class AuthorizationContext:
         Effective resource access is checked by the resource service: managers
         operate instance-wide, while lower roles retain their resource ACLs.
         Unknown kinds fail closed so adding a resource type never makes it
-        editor-visible by accident.
+        accessible by accident.
         """
 
         minimum_role = _RESOURCE_USE_MINIMUM_ROLES.get(resource_kind)
@@ -201,15 +209,15 @@ class AuthorizationContext:
 
     @property
     def can_use_terminal_files(self) -> bool:
-        return self.has_role("editor")
+        return self.has_role("member")
 
     @property
     def can_use_terminal(self) -> bool:
-        return self.has_role("editor")
+        return self.has_role("member")
 
     @property
     def can_use_files(self) -> bool:
-        return self.has_role("editor")
+        return self.has_role("member")
 
     @property
     def can_use_system(self) -> bool:
@@ -268,8 +276,10 @@ def _optional_nonnegative_int(value: Any) -> int | None:
 
 
 def context_from_session_payload(payload: Mapping[str, Any]) -> AuthorizationContext:
-    role = _optional_string(payload.get("vibe_instance_role", payload.get("instance_role")))
-    if role not in INSTANCE_ROLES:
+    role = normalize_instance_role(
+        _optional_string(payload.get("vibe_instance_role", payload.get("instance_role")))
+    )
+    if role is None:
         return AuthorizationContext(is_remote=True)
     access_source = _optional_string(
         payload.get("vibe_instance_access_source", payload.get("instance_access_source"))
@@ -432,14 +442,12 @@ def required_workbench_event_role(event_type: str) -> str:
     """Return the minimum role for a browser workbench event.
 
     Unknown events default to owner so newly published management events are
-    not exposed to remote editors or viewers before their policy is defined.
+    not exposed to remote Members or Viewers before their policy is defined.
     """
 
     if event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
-    if event_type in _EDITOR_WORKBENCH_EVENTS:
-        return "editor"
-    if event_type in _PRIVILEGED_RUNTIME_WORKBENCH_EVENTS:
+    if event_type in _MEMBER_WORKBENCH_EVENTS:
         return "member"
     return "owner"
 
@@ -491,11 +499,11 @@ _VIEWER_HTTP_RULES = tuple(
     )
 )
 
-# Advertised Editor/Viewer surfaces are admitted by namespace so a newly
+# Advertised Member surfaces are admitted by namespace so a newly
 # added Skills, Vault, Harness, Files, Dock, Terminal, or Web Push route
 # inherits the same Instance role as the rest of that capability. Remaining
 # unknown APIs fail closed to Owner; see _MEMBER_HTTP_RULES.
-_EDITOR_HTTP_NAMESPACES = (
+_MEMBER_HTTP_NAMESPACES = (
     "/api/skills",
     "/api/vault",
     "/api/files",
@@ -552,7 +560,7 @@ _MEMBER_HTTP_RULES = tuple(
         ("POST", r"^/api/agents/default$"),
         # Model Hub management. Keep this method/path allow-list aligned with
         # its registered API contract; unknown siblings remain Owner-only.
-        # GET /agents/<backend>/models stays in the Editor model-picker rules.
+        # GET /agents/<backend>/models stays in the Workbench model-picker rules.
         ("GET", r"^/api/models/sources$"),
         ("POST", r"^/api/models/sources$"),
         ("POST", r"^/api/models/sources/observe$"),
@@ -685,7 +693,7 @@ _MEMBER_HTTP_RULES = tuple(
     )
 )
 
-_EDITOR_HTTP_RULES = tuple(
+_MEMBER_WORKBENCH_HTTP_RULES = tuple(
     (method, re.compile(pattern))
     for method, pattern in (
         # Whole-device erasure includes schedule operations. Health-only clear stays Viewer.
@@ -697,20 +705,9 @@ _EDITOR_HTTP_RULES = tuple(
         ("GET", r"^/api/mcp/[^/]+$"),
         ("GET", r"^/api/agents-graph$"),
         ("GET", r"^/api/agent-backends$"),
-        # Read-only model catalogs. Chat's route picker is an editor surface and
-        # the Agents detail panel is a member one, so the catalog they share is
-        # editor-tier and member inherits it. Both routes are snapshot reads of a
-        # shared model catalog: no provider configuration, no backend contact.
-        # Listed one route at a time rather than as a namespace, so neither
-        # `/api/claude/*` nor `/api/codex/*` grows an editor-visible mutation by
-        # accident.
-        #
-        # OpenCode's native live catalog has no editor-visible endpoint. The only
-        # live endpoint is `/api/backend/opencode/providers`, a Settings surface --
-        # base URLs, masked API keys, active auth type, tool-call permission
-        # state -- and reaching it runs `ensure_running()`, which can install a
-        # plugin, restart, or launch the daemon. This stays Member; the Editor model
-        # picker treats the refusal as "no catalog" instead.
+        # Snapshot catalogs shared by Chat and Agents: no backend contact or
+        # provider configuration. Exact routes keep unknown siblings Owner-only.
+        # The separate OpenCode live Settings endpoint can launch the daemon.
         ("GET", r"^/api/models/agents/[^/]+/models$"),
         ("GET", r"^/api/claude/models$"),
         ("GET", r"^/api/codex/models$"),
@@ -787,8 +784,8 @@ def http_authorization_policy(
         for rule_method, pattern in _VIEWER_HTTP_MUTATION_RULES
     ):
         return HttpAuthorizationPolicy("viewer")
-    if _path_in_namespaces(path, _EDITOR_HTTP_NAMESPACES):
-        return HttpAuthorizationPolicy("editor")
+    if _path_in_namespaces(path, _MEMBER_HTTP_NAMESPACES):
+        return HttpAuthorizationPolicy("member")
     if _path_in_namespaces(path, (_REMOTE_ACCESS_HTTP_NAMESPACE,)):
         if _http_rule_matches(normalized_method, path, _REMOTE_ACCESS_MEMBER_HTTP_RULES):
             return HttpAuthorizationPolicy("member")
@@ -804,31 +801,24 @@ def http_authorization_policy(
 
     if normalized_method in {"GET", "HEAD", "OPTIONS"} and path == "/api/sessions/main":
         return HttpAuthorizationPolicy("owner")
-    # Default deny: an unclassified /api route is Owner-only, so adding the
-    # member rank cannot widen a route nobody listed. See _MEMBER_HTTP_RULES.
-    minimum_role = "owner"
-    for rule_method, pattern in _EDITOR_HTTP_RULES:
-        if normalized_method == rule_method and pattern.fullmatch(path):
-            minimum_role = "editor"
-            break
-    else:
-        if normalized_method in {"GET", "HEAD", "OPTIONS"} and any(
-            pattern.fullmatch(path) for pattern in _VIEWER_HTTP_RULES
-        ):
-            minimum_role = "viewer"
-
-    return HttpAuthorizationPolicy(minimum_role)
+    # Default deny: an unclassified /api route is Owner-only.
+    if _http_rule_matches(normalized_method, path, _MEMBER_WORKBENCH_HTTP_RULES):
+        return HttpAuthorizationPolicy("member")
+    if normalized_method in {"GET", "HEAD", "OPTIONS"} and any(
+        pattern.fullmatch(path) for pattern in _VIEWER_HTTP_RULES
+    ):
+        return HttpAuthorizationPolicy("viewer")
+    return HttpAuthorizationPolicy("owner")
 
 
 def required_instance_role(method: str, path: str) -> str | None:
     """Return the minimum role for a remote HTTP request.
 
     Non-API page/static reads are handled by the authenticated shell. Unknown
-    API routes deliberately default to owner, so a newly added management route
-    is never reachable by a role that predates it. The member rank widens only
-    the routes listed in ``_MEMBER_HTTP_RULES`` plus the explicit tunnel operations under
-    ``/api/remote-access``. Access administration, ACL writes, pairing, WeChat
-    login/binding and bulk Agent ownership migration remain Owner by default.
+    API routes deliberately default to owner. Member admission is limited to
+    the explicitly declared namespaces and rules. Access administration, ACL
+    writes, pairing, WeChat login/binding and bulk Agent ownership migration
+    remain Owner by default.
     """
 
     return http_authorization_policy(method, path).minimum_role

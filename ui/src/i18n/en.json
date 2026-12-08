@@ -7158,6 +7158,7 @@
       "collapse_other": "Collapse {{count}} pending requests",
       "reviewTitle": "Review request",
       "review": "Review",
+      "provideAction": "Provide",
       "reviewInBrowser": "Review in browser",
       "waiting": "Waiting for approval",
       "waitingForValue": "Waiting for value",

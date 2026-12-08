@@ -2306,6 +2306,7 @@ class SessionTurnManager:
             from storage import remote_access_authorization_service
             from storage.agent_session_rows import visible_bot_session_agent_id
             from vibe import remote_access
+            from vibe.authorization import normalize_instance_role
 
             if visible_bot_session_agent_id(conn, delivery["session_id"]) is None:
                 return "remote_chat_access_forbidden"
@@ -2343,7 +2344,7 @@ class SessionTurnManager:
                 revision_key = "vibe_instance_authorization_revision"
                 current = (
                     bool(record) and record["authorization_state"] == "current"
-                    and claims.get("vibe_instance_role") == context.instance_role
+                    and normalize_instance_role(claims.get("vibe_instance_role")) == context.instance_role
                     and claims.get(revision_key) == context.authorization_revision
                     and (revision == "current" or (
                         revision == "not_configured"

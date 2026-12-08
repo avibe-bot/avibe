@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
+    ensureShowPage: vi.fn(),
     getCachedSessionDraft: vi.fn(),
     getSession: vi.fn(),
     getSessionActivity: vi.fn(),
@@ -58,6 +59,7 @@ const mocks = vi.hoisted(() => ({
   composerMounts: 0,
   busyHistory: [] as boolean[],
   sessionActionsWritable: [] as boolean[],
+  shareControlCanReadDetail: [] as Array<boolean | undefined>,
   routePicker: null as null | { onChange: (changes: Record<string, unknown>) => void },
   events: null as null | {
     onConnected: () => void;
@@ -132,7 +134,16 @@ vi.mock('./useSessionActions', () => ({
 }));
 
 vi.mock('./ShowPageLaunchControl', () => ({
-  ShowPageLaunchControl: () => <button type="button" data-testid="show-page-launch">show page</button>,
+  ShowPageLaunchControl: ({ onToggle }: { onToggle?: () => void }) => (
+    <button type="button" data-testid="show-page-launch" onClick={onToggle}>show page</button>
+  ),
+}));
+
+vi.mock('./ShowPageShareControl', () => ({
+  ShowPageShareControl: ({ canReadDetail }: { canReadDetail?: boolean }) => {
+    mocks.shareControlCanReadDetail.push(canReadDetail);
+    return <button type="button" data-testid="show-page-share">share</button>;
+  },
 }));
 
 vi.mock('./AgentRoutePicker', () => ({
@@ -1464,6 +1475,64 @@ describe('ChatPage history this device saved', () => {
       await act(async () => around.resolve({ messages: [] }));
       await screen.findByText('history 100');
       expect(screen.queryByText('history 30')).toBeNull();
+    });
+  });
+
+  describe('Show Page read-only capability gating', () => {
+    it.each([
+      { label: 'Viewer (can_chat: false)', instanceCanChat: false },
+      { label: 'Project-Viewer-bound caller (session can_chat: false)', instanceCanChat: true },
+    ])('hides Visualize when no Show Page exists and opens an existing Show Page directly without calling ensureShowPage ($label)', async ({ instanceCanChat }) => {
+      mocks.capabilities.can_chat = instanceCanChat;
+      mocks.capabilities.can_use_show_pages = true;
+      mocks.capabilities.can_manage_instance = false;
+      mocks.api.ensureShowPage.mockReset();
+      mocks.shareControlCanReadDetail.length = 0;
+
+      // Case 1: no existing Show Page (/access -> 404 denied) => Visualize hidden.
+      mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
+      mocks.api.getSessionBootstrap.mockResolvedValue(
+        bootstrap([message('m1', 'hello')], { canChat: false }),
+      );
+      mount();
+      await screen.findByText('hello');
+      expect(screen.queryByTestId('show-page-launch')).toBeNull();
+      expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
+
+      // Case 2: existing Show Page (/access -> granted can_use) => Visualize opens /show/<sid>/ without /ensure.
+      cleanup();
+      mocks.api.probeShowPageAccess.mockResolvedValue({
+        status: 'granted',
+        access: {
+          ok: true,
+          mode: 'personal',
+          ownership_status: 'unchanged',
+          instance_id: 'inst_1',
+          organization_id: null,
+          policy_organization_id: null,
+          access_level: 'private',
+          group_ids: [],
+          policy_revision: null,
+          last_applied_control_plane_revision: null,
+          can_use: true,
+          can_manage: instanceCanChat,
+          can_publish_public: instanceCanChat,
+        },
+      });
+      mount();
+      await screen.findByText('hello');
+      const launch = await screen.findByTestId('show-page-launch');
+      fireEvent.click(launch);
+      await waitFor(() => {
+        const frame = document.querySelector<HTMLIFrameElement>(`iframe[data-avibe-show-session="${SESSION}"]`);
+        expect(frame?.getAttribute('src')).toBe(`/show/${SESSION}/?vibe-embed=1`);
+      });
+      expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
+      if (instanceCanChat) {
+        expect(mocks.shareControlCanReadDetail).toContain(false);
+      } else {
+        expect(screen.queryByTestId('show-page-share')).toBeNull();
+      }
     });
   });
 });

@@ -255,7 +255,7 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
     assert [row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]] == [owner_id]
 
 
-@pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed", "record_revoked", "downgraded", "expired"])
+@pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed", "record_revoked", "downgraded", "expired", "legacy_editor"])
 def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypatch, reason):
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries
@@ -277,20 +277,24 @@ def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypa
         metadata = json.loads(snapshot["metadata_json"])
         metadata["resource_user_context"][message_deliveries.WEB_BOT_CONVERSATION]["exp"] = 1
         delivery["snapshot_json"] = json.dumps({**snapshot, "metadata_json": json.dumps(metadata)})
-    elif reason in {"record_revoked", "downgraded"}:
+    elif reason in {"record_revoked", "downgraded", "legacy_editor"}:
         from storage.models import remote_access_authorizations
 
         table = remote_access_authorizations
         with create_sqlite_engine().begin() as conn:
+            subject = table.c.subject == "member"
+            claims = json.loads(conn.execute(select(table.c.claims_json).where(subject)).scalar_one())
+            claims["vibe_instance_role"] = "editor" if reason == "legacy_editor" else "viewer"
             values = (
                 {"authorization_state": "revoked"} if reason == "record_revoked"
-                else {"claims_json": json.dumps({"vibe_instance_role": "viewer"})}
+                else {"claims_json": json.dumps(claims)}
             )
-            assert conn.execute(update(table).where(table.c.subject == "member").values(**values)).rowcount == 1
+            assert conn.execute(update(table).where(subject).values(**values)).rowcount == 1
     else:
         monkeypatch.setattr(remote_access, "session_authorization_revision_state", lambda *_args, **_kwargs: "mismatch")
     with create_sqlite_engine().connect() as conn:
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) == "remote_chat_access_forbidden"
+        expected = None if reason == "legacy_editor" else "remote_chat_access_forbidden"
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) == expected
 
 
 @pytest.mark.parametrize("not_written", [True, False])

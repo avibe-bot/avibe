@@ -388,19 +388,23 @@ function BotCard({
         <BotAvatar avatar={bot.avatar} name={name} size={40} inList />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <span className="min-w-0 truncate text-sm font-semibold text-foreground">{name}</span>
+            <span title={name} className="min-w-0 truncate text-sm font-semibold text-foreground">{name}</span>
             {bot.builtin && (
-              <Badge variant="success" className="max-w-full shrink-0 px-1.5 py-0">
+              <Badge variant="success" title={t('bots.mainBadge')} className="max-w-full shrink-0 px-1.5 py-0">
                 <span className="truncate">{t('bots.mainBadge')}</span>
               </Badge>
             )}
           </span>
-          {role && <span className="truncate text-xs text-muted">{role}</span>}
+          {role && <span title={role} className="truncate text-xs text-muted">{role}</span>}
         </span>
       </span>
       {modelMissing && (
-        <Badge variant="warning" className="max-w-full shrink-0">
-          <span className="truncate">{t('settings.models.gateway.agentIssues.modelMissing')}</span>
+        <Badge
+          variant="warning"
+          title={t('settings.models.gateway.agentIssues.modelMissing')}
+          className="max-w-full shrink-0 whitespace-normal break-words text-left leading-snug"
+        >
+          {t('settings.models.gateway.agentIssues.modelMissing')}
         </Badge>
       )}
     </button>

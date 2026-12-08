@@ -62,7 +62,8 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
   const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
-  const { unpin } = useDock();
+  const { unpin, canEdit: dockCanEdit } = useDock();
+  const canEditDock = dockCanEdit !== false;
   const { capabilities } = useInstanceAuthorization();
 
   const [state, setState] = useState<'loading' | 'ready' | 'missing'>(sessionId ? 'loading' : 'missing');
@@ -128,13 +129,15 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
         <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-foreground">{label}</span>
         {state === 'ready' && (
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            <ShowPageAnnotateControl
-              state={annotationState}
-              onEnable={enableAnnotation}
-              onDisable={disableAnnotation}
-              onSetMode={setAnnotationMode}
-              onPopoverOpenChange={setAnnotateOpen}
-            />
+            {capabilities.can_chat && (
+              <ShowPageAnnotateControl
+                state={annotationState}
+                onEnable={enableAnnotation}
+                onDisable={disableAnnotation}
+                onSetMode={setAnnotationMode}
+                onPopoverOpenChange={setAnnotateOpen}
+              />
+            )}
             <ShowPageLaunchControl
               sessionId={sessionId}
               title={title || null}
@@ -143,13 +146,15 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
               onToggle={() => navigate(sessionChatPath(sessionId, { showChat: true }))}
               onPrepareLaunch={async () => true}
             />
-            <ShowPageShareControl
-              sessionId={sessionId}
-              showRoute={showPagePrivatePath(sessionId)}
-              canManageInstance={capabilities.can_manage_instance}
-              canPinToDock={capabilities.can_chat}
-              onOpenChange={setShareOpen}
-            />
+            {capabilities.can_use_show_pages && (
+              <ShowPageShareControl
+                sessionId={sessionId}
+                showRoute={showPagePrivatePath(sessionId)}
+                canManageInstance={capabilities.can_manage_instance}
+                canPinToDock={capabilities.can_chat}
+                onOpenChange={setShareOpen}
+              />
+            )}
           </div>
         )}
       </header>
@@ -164,7 +169,7 @@ const MobileShowPage: React.FC<{ sessionId: string }> = ({ sessionId }) => {
               <div className="text-[14px] font-semibold text-foreground">{t('apps.showPage.missingTitle')}</div>
               <p className="text-[12.5px] leading-relaxed text-muted">{t('apps.showPage.missingBody')}</p>
             </div>
-            {sessionId && (
+            {sessionId && canEditDock && (
               <button
                 type="button"
                 onClick={() => {

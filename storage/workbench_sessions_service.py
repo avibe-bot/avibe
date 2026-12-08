@@ -221,7 +221,7 @@ def _has_runtime_management_access(context: AuthorizationContext) -> bool:
 
 
 def _include_local_details(context: AuthorizationContext) -> bool:
-    return context.has_role("editor")
+    return context.has_role("member")
 
 
 def list_sessions(
@@ -430,7 +430,7 @@ def require_session_chat_access(
     cannot chat in the Project should not learn the session exists.
     """
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     payload = get_active_session(conn, session_id, authorization_context=context)
     if not _has_runtime_management_access(context):
         if not project_access_service.can_chat_session(conn, context, session_id):
@@ -465,7 +465,7 @@ def require_session_turn_authority(
     ``VibeAgentAccessError`` for the Agent, so callers keep their own vocabulary.
     """
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     payload = require_session_chat_access(conn, session_id, authorization_context=context)
 
     from core.vibe_agents import ensure_agent_selection_access
@@ -688,7 +688,7 @@ def create_session(
     Codex fill it on their first turn.
     """
 
-    authorization = require_instance_role(authorization_context, "editor")
+    authorization = require_instance_role(authorization_context, "member")
     if not _has_runtime_management_access(authorization):
         project_id = project_access_service.project_id_from_scope_id(scope_id)
         if project_id is None or not project_access_service.can_chat_project(
@@ -779,7 +779,7 @@ def create_session(
             model = None
             reasoning_effort = None
     if not agent_name and not agent_id:
-        if agent_backend and not resource_context.has_role("editor"):
+        if agent_backend and not resource_context.has_role("member"):
             raise VibeAgentAccessError("Agent access is not permitted.")
         if not agent_backend and not resource_context.is_instance_owner:
             # Resolve the effective global default *for this caller*. An empty
@@ -1141,7 +1141,7 @@ def ensure_desktop_mini_session(
     to it.
     """
 
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     owner_key = desktop_mini_owner_key(context)
     if owner_key is None:
         raise ProjectAccessDeniedError
@@ -1286,7 +1286,7 @@ def update_session(
     is_bot_session_row = is_bot_session(conn, session_id)
     authorization = require_instance_role(
         authorization_context,
-        "owner" if is_bot_session_row else "editor",
+        "owner" if is_bot_session_row else "member",
     )
     requested_fields = {
         name
@@ -1407,7 +1407,7 @@ def update_session(
                 derived_backend = True
 
     if (
-        not resource_context.has_role("editor")
+        not resource_context.has_role("member")
         and agent_backend is not _UNSET
         and bool(str(agent_backend or "").strip())
         and selected_agent is None
@@ -2296,7 +2296,7 @@ def archive_session(
     """
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID or is_reserved_bot_session(conn, session_id):
         raise ReservedSessionError(str(session_id))
-    context = require_instance_role(authorization_context, "editor")
+    context = require_instance_role(authorization_context, "member")
     if not context.is_instance_owner and is_bot_session(conn, session_id):
         # Archiving a Bot's retained conversation remains owner-only.
         raise LookupError(f"Session not found: {session_id}")

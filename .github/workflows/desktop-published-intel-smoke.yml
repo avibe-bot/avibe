@@ -1,0 +1,40 @@
+name: Published Intel Desktop smoke
+
+# Dispatch on master after Desktop Stage 2 completes and before announcing stable.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published release tag (vX.Y.Z; v3.2.11 is the pinned rehearsal)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: published-intel-desktop-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master'
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify, install and launch the published app
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 scripts/smoke_published_intel_desktop.py
+      - name: Upload only the closed-field smoke verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: published-intel-desktop-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/published-intel-desktop-smoke.json
+          if-no-files-found: error
+          retention-days: 7
