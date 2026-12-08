@@ -29,8 +29,12 @@ const broken = { 'a.spec.ts': "export const count: number = 'one';\n", 'tsconfig
 
 const TEST_TIMEOUT_MS = 30_000;
 
-function check(root) {
-  const result = spawnSync(process.execPath, [CHECKER, root], { encoding: 'utf8', timeout: 60000 });
+function check(root, env = {}) {
+  const result = spawnSync(process.execPath, [CHECKER, root], {
+    encoding: 'utf8',
+    timeout: 60000,
+    env: { ...process.env, ...env },
+  });
   if (result.error) throw result.error;
   return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
 }
@@ -253,5 +257,66 @@ describe('the e2e type check', () => {
     expect(result.status).not.toBe(0);
     expect(result.output).toMatch(/ok {4}.*good/);
     expect(result.output).toMatch(/FAIL {2}.*empty/);
+  }, TEST_TIMEOUT_MS);
+
+  it('preserves strict affectsGlobalScope isolation across concurrent cluster fan-out', () => {
+    const domTsconfig = (spec, extraOptions = {}) => JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, types: [], lib: ['ES2022', 'DOM'], moduleDetection: 'force', ...extraOptions },
+      files: [spec],
+    });
+    const root = tree('parallel-global-isolation', {
+      support: {
+        'shared.ts': 'export const sharedValue = 42;\n',
+        'global-only.ts': 'export const flag = 1;\ndeclare global { interface Window { parallelOnlyFlag: boolean; } }\n',
+      },
+      alpha: {
+        'a.spec.ts': "import { sharedValue } from '../support/shared';\nimport { flag } from '../support/global-only';\nexport const ok = sharedValue + flag + Number(window.parallelOnlyFlag);\n",
+        'tsconfig.json': domTsconfig('a.spec.ts'),
+      },
+      beta: {
+        'b.spec.ts': "import { sharedValue } from '../support/shared';\nexport const ok: number = sharedValue;\n",
+        'tsconfig.json': domTsconfig('b.spec.ts'),
+      },
+      gamma: {
+        'c.spec.ts': "import { sharedValue } from '../support/shared';\nexport const leak = sharedValue && window.parallelOnlyFlag;\n",
+        'tsconfig.json': domTsconfig('c.spec.ts'),
+      },
+      delta: {
+        'd.spec.ts': "import { sharedValue } from '../support/shared';\nexport const ok: number = sharedValue + 1;\n",
+        'tsconfig.json': domTsconfig('d.spec.ts'),
+      },
+      'other-cluster': {
+        'e.spec.ts': "import { sharedValue } from '../support/shared';\nexport const ok: number = sharedValue + 2;\n",
+        'tsconfig.json': domTsconfig('e.spec.ts', { resolveJsonModule: true }),
+      },
+    });
+    const result = check(root, { AVIBE_E2E_TYPECHECK_CONCURRENCY: '4' });
+    expect(result.status).not.toBe(0);
+    expect(result.output).toMatch(/ok {4}.*alpha/);
+    expect(result.output).toMatch(/ok {4}.*beta/);
+    expect(result.output).toMatch(/ok {4}.*delta/);
+    expect(result.output).toMatch(/ok {4}.*other-cluster/);
+    expect(result.output).toMatch(/FAIL {2}.*gamma/);
+    expect(result.output).toContain("Property 'parallelOnlyFlag' does not exist");
+    expect(fs.readdirSync(root).sort()).toEqual(['alpha', 'beta', 'delta', 'gamma', 'other-cluster', 'support']);
+  }, TEST_TIMEOUT_MS);
+
+  it('reports multiple concurrent suite failures in deterministic sorted order', () => {
+    const root = tree('deterministic-failures', {
+      'z-broken': broken,
+      'm-clean': clean,
+      'a-broken': broken,
+      'b-broken': broken,
+    });
+    const result = check(root, { AVIBE_E2E_TYPECHECK_CONCURRENCY: '4' });
+    expect(result.status).not.toBe(0);
+    expect(result.output).toMatch(/ok {4}.*m-clean/);
+    const idxA = result.output.search(/FAIL {2}.*a-broken/);
+    const idxB = result.output.search(/FAIL {2}.*b-broken/);
+    const idxZ = result.output.search(/FAIL {2}.*z-broken/);
+    expect(idxA).toBeGreaterThan(-1);
+    expect(idxB).toBeGreaterThan(idxA);
+    expect(idxZ).toBeGreaterThan(idxB);
+    expect(result.output).toContain('3 of 4 e2e suites failed their type check');
   }, TEST_TIMEOUT_MS);
 });

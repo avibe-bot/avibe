@@ -15,13 +15,13 @@
 // Every suite runs its own isolated `tsc -p <tsconfig> --noEmit` invocation.
 // To avoid re-checking the entire shared ui/src/ graph from scratch 25 times,
 // suites run with `--incremental --tsBuildInfoFile <private temp copy>` seeded
-// from a previously passing suite's `.tsbuildinfo` whose `compilerOptions`
-// match and whose `affectsGlobalScope` files (as recorded by TypeScript itself
-// in `.tsbuildinfo`) are all present in the target suite's program. Requiring
-// `seed.globalScopeFiles ⊆ target.fileSet` avoids TypeScript 7.0.2's
-// incremental invalidation gap when a global-scope-affecting file is removed
-// from a seeded buildinfo while letting TypeScript natively reuse cached
-// diagnostics for shared modules.
+// from a previously passing suite's immutable `.tsbuildinfo` whose
+// `compilerOptions` match and whose `affectsGlobalScope` files (as recorded by
+// TypeScript itself in `.tsbuildinfo`) are all present in the target suite's
+// program. Requiring `seed.globalScopeFiles ⊆ target.fileSet` avoids
+// TypeScript 7.0.2's incremental invalidation gap when a global-scope-affecting
+// file is removed from a seeded buildinfo while letting TypeScript natively
+// reuse cached diagnostics for shared modules.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -30,13 +30,25 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const TSC = path.join(path.dirname(require.resolve('typescript/package.json')), 'bin/tsc');
-const INSPECT_CONCURRENCY = Math.max(1, Math.min(4, os.availableParallelism()));
-// Native tsc (TS 7) is itself multi-threaded and uses ~1.5-2 GB RAM on a cold
-// full-UI check; capping concurrent checks at 2 avoids CPU/cache/memory
-// thrashing on 4-vCPU CI runners.
-const CHECK_CONCURRENCY = Math.max(1, Math.min(2, os.availableParallelism()));
+const AVAILABLE_CPUS = Math.max(1, os.availableParallelism());
+
+function parsePositiveInt(value) {
+  if (!value) return null;
+  const parsed = Number.parseInt(String(value), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+const MAX_WORKERS = parsePositiveInt(process.env.AVIBE_E2E_TYPECHECK_CONCURRENCY)
+  ?? Math.max(1, Math.min(4, AVAILABLE_CPUS));
+const INSPECT_CONCURRENCY = Math.max(1, Math.min(4, AVAILABLE_CPUS));
+const CALLER_GOMAXPROCS = parsePositiveInt(process.env.GOMAXPROCS);
+const TOTAL_THREAD_BUDGET = CALLER_GOMAXPROCS
+  ? Math.min(AVAILABLE_CPUS, CALLER_GOMAXPROCS)
+  : AVAILABLE_CPUS;
+
 const DECLARATION_FILE_RE = /\.d\.[cm]?ts$/i;
 const DEFAULT_LIB_FILE_RE = /(?:^|[/\\])lib(?:\.[^/\\]+)?\.d\.ts$/i;
+const AMBIENT_OR_AUGMENT_RE = /\bdeclare\s+(?:module|global)\b/;
 
 const root = path.resolve(process.argv[2] ?? 'e2e');
 const label = (file) => path.relative(process.cwd(), file) || '.';
@@ -48,6 +60,7 @@ const canonicalPath = (file) => {
   try { return normalizeCase(fs.realpathSync.native(resolved)); } catch { return normalizeCase(resolved); }
 };
 
+const activeChildren = new Set();
 const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'avibe-typecheck-e2e-')));
 function cleanupTmpDir() {
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
@@ -55,6 +68,9 @@ function cleanupTmpDir() {
 process.on('exit', cleanupTmpDir);
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
+    for (const child of activeChildren) {
+      try { child.kill(signal); } catch { /* ignore already exited child */ }
+    }
     cleanupTmpDir();
     process.exit(128 + (signal === 'SIGINT' ? 2 : 15));
   });
@@ -65,15 +81,23 @@ function runTsc(args, { threads } = {}) {
     const started = performance.now();
     const env = threads ? { ...process.env, GOMAXPROCS: String(threads) } : process.env;
     const child = spawn(process.execPath, [TSC, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env });
+    activeChildren.add(child);
     let stdout = '';
     let stderr = '';
+    let settled = false;
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('error', (error) => {
+      activeChildren.delete(child);
+      if (settled) return;
+      settled = true;
       resolve({ code: 1, stdout, stderr: `${stderr}${error.message}\n`, seconds: (performance.now() - started) / 1000 });
     });
-    child.on('close', (code) => {
-      resolve({ code: code ?? 1, stdout, stderr, seconds: (performance.now() - started) / 1000 });
+    child.on('close', (code, signal) => {
+      activeChildren.delete(child);
+      if (settled) return;
+      settled = true;
+      resolve({ code: signal ? 1 : (code ?? 1), stdout, stderr, seconds: (performance.now() - started) / 1000 });
     });
   });
 }
@@ -92,23 +116,71 @@ async function runPool(items, concurrency, worker) {
   return results;
 }
 
+const augDtsCache = new Map();
+function isAugmentingDts(filePath) {
+  const cached = augDtsCache.get(filePath);
+  if (cached !== undefined) return cached;
+  let result = false;
+  if (!filePath.startsWith('bundled:///')) {
+    try {
+      result = AMBIENT_OR_AUGMENT_RE.test(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      result = false;
+    }
+  }
+  augDtsCache.set(filePath, result);
+  return result;
+}
+
+function setOverlap(a, b) {
+  let overlap = 0;
+  const [smaller, larger] = a.size < b.size ? [a, b] : [b, a];
+  for (const item of smaller) if (larger.has(item)) overlap += 1;
+  return overlap;
+}
+
+function isStrictSubset(smaller, larger) {
+  if (smaller.size >= larger.size) return false;
+  for (const item of smaller) if (!larger.has(item)) return false;
+  return true;
+}
+
 // Inspect each suite's resolved options and file list to schedule cache-similar
 // suites together and pick a sound `.tsbuildinfo` seed.
 async function inspectSuite(tsconfig) {
   const [shown, listed] = await Promise.all([
-    runTsc(['-p', tsconfig, '--showConfig']),
-    runTsc(['-p', tsconfig, '--noEmit', '--listFilesOnly']),
+    runTsc(['-p', tsconfig, '--showConfig'], { threads: 1 }),
+    runTsc(['-p', tsconfig, '--noEmit', '--listFilesOnly'], { threads: 1 }),
   ]);
   if (shown.code !== 0 || listed.code !== 0) {
-    return { tsconfig, canSeed: false, optsKey: tsconfig, dtsKey: '', dtsSet: new Set(), fileSet: new Set() };
+    return {
+      tsconfig,
+      canSeed: false,
+      optsKey: tsconfig,
+      augKey: '',
+      augDtsSet: new Set(),
+      dtsSet: new Set(),
+      fileSet: new Set(),
+      libBasenames: new Set(),
+    };
   }
 
   let config;
   try { config = JSON.parse(shown.stdout); } catch {
-    return { tsconfig, canSeed: false, optsKey: tsconfig, dtsKey: '', dtsSet: new Set(), fileSet: new Set() };
+    return {
+      tsconfig,
+      canSeed: false,
+      optsKey: tsconfig,
+      augKey: '',
+      augDtsSet: new Set(),
+      dtsSet: new Set(),
+      fileSet: new Set(),
+      libBasenames: new Set(),
+    };
   }
   const compilerOptions = config.compilerOptions ?? {};
-  const files = listed.stdout.trim().split(/\r?\n/u).filter(Boolean).map(canonicalPath);
+  const rawFiles = listed.stdout.trim().split(/\r?\n/u).filter(Boolean);
+  const files = rawFiles.map(canonicalPath);
   if (
     compilerOptions.composite ||
     compilerOptions.noResolve ||
@@ -116,7 +188,16 @@ async function inspectSuite(tsconfig) {
     config.files.length === 0 ||
     files.length === 0
   ) {
-    return { tsconfig, canSeed: false, optsKey: tsconfig, dtsKey: '', dtsSet: new Set(), fileSet: new Set() };
+    return {
+      tsconfig,
+      canSeed: false,
+      optsKey: tsconfig,
+      augKey: '',
+      augDtsSet: new Set(),
+      dtsSet: new Set(),
+      fileSet: new Set(),
+      libBasenames: new Set(),
+    };
   }
 
   const normalizedOpts = Object.fromEntries(
@@ -127,12 +208,21 @@ async function inspectSuite(tsconfig) {
   );
   const optsKey = JSON.stringify(normalizedOpts);
   const fileSet = new Set(files);
-  const dtsFiles = files.filter((file) => DECLARATION_FILE_RE.test(file)).sort();
+  const dtsFiles = [];
+  const augDtsFiles = [];
+  for (let i = 0; i < rawFiles.length; i += 1) {
+    const canon = files[i];
+    if (!DECLARATION_FILE_RE.test(canon)) continue;
+    dtsFiles.push(canon);
+    if (isAugmentingDts(rawFiles[i])) augDtsFiles.push(canon);
+  }
+  dtsFiles.sort();
+  augDtsFiles.sort();
   const libBasenames = new Set(
     dtsFiles.filter((file) => DEFAULT_LIB_FILE_RE.test(file)).map((file) => normalizeCase(path.basename(file))),
   );
   // Pure scheduling hint: prefer suites whose own root files do not contain
-  // `declare global` as bucket leaders so their `.tsbuildinfo` can seed siblings.
+  // `declare global` as cluster seeds so their `.tsbuildinfo` can seed siblings.
   const suiteDir = path.dirname(tsconfig);
   const hasOwnGlobal = config.files.some((file) => {
     try { return fs.readFileSync(path.resolve(suiteDir, file), 'utf8').includes('declare global'); } catch { return false; }
@@ -142,7 +232,8 @@ async function inspectSuite(tsconfig) {
     canSeed: true,
     hasOwnGlobal,
     optsKey,
-    dtsKey: JSON.stringify(dtsFiles),
+    augKey: JSON.stringify(augDtsFiles),
+    augDtsSet: new Set(augDtsFiles),
     dtsSet: new Set(dtsFiles),
     fileSet,
     libBasenames,
@@ -181,6 +272,8 @@ function readGlobalScopeFiles(infoPath) {
 
 function pickBestSeed(suite, completed) {
   let best = null;
+  let bestAddedAug = Infinity;
+  let bestRemovedAug = Infinity;
   let bestDtsDiff = Infinity;
   let bestFileOverlap = -1;
   for (const candidate of completed) {
@@ -205,23 +298,150 @@ function pickBestSeed(suite, completed) {
     }
     if (removesGlobal) continue;
 
-    let dtsOverlap = 0;
-    for (const file of suite.dtsSet) if (candidate.dtsSet.has(file)) dtsOverlap += 1;
-    const dtsDiff = suite.dtsSet.size + candidate.dtsSet.size - 2 * dtsOverlap;
+    const fileOverlap = setOverlap(suite.fileSet, candidate.fileSet);
+    // Avoid seeding a large program from a tiny unrelated program (e.g. 300
+    // files into 1250 files): invalidating and rewriting buildinfo on a near-
+    // total miss is slower than running unseeded.
+    if (fileOverlap * 2 < suite.fileSet.size) continue;
 
-    let fileOverlap = 0;
-    const [smaller, larger] = suite.fileSet.size < candidate.fileSet.size
-      ? [suite.fileSet, candidate.fileSet]
-      : [candidate.fileSet, suite.fileSet];
-    for (const file of smaller) if (larger.has(file)) fileOverlap += 1;
+    let augOverlap = 0;
+    for (const file of suite.augDtsSet) if (candidate.augDtsSet.has(file)) augOverlap += 1;
+    // Adding a module/global-augmenting `.d.ts` invalidates all importers of
+    // the augmented module, whereas removing a non-global `.d.ts` keeps cached
+    // diagnostics valid; strongly prefer seeds with zero added augmentations.
+    const addedAug = suite.augDtsSet.size - augOverlap;
+    const removedAug = candidate.augDtsSet.size - augOverlap;
+    const dtsDiff = suite.dtsSet.size + candidate.dtsSet.size - 2 * setOverlap(suite.dtsSet, candidate.dtsSet);
+    // Avoid seeding across incompatible module-augmentation boundaries:
+    // invalidating the whole shared graph and rewriting `.tsbuildinfo` on a
+    // near-total miss is slower than checking cold.
+    if (addedAug > 1 || (removedAug > 0 && dtsDiff > 1)) continue;
 
-    if (dtsDiff < bestDtsDiff || (dtsDiff === bestDtsDiff && fileOverlap > bestFileOverlap)) {
+    const better =
+      addedAug < bestAddedAug ||
+      (addedAug === bestAddedAug && removedAug < bestRemovedAug) ||
+      (addedAug === bestAddedAug && removedAug === bestRemovedAug && dtsDiff < bestDtsDiff) ||
+      (addedAug === bestAddedAug && removedAug === bestRemovedAug && dtsDiff === bestDtsDiff && fileOverlap > bestFileOverlap);
+    if (better) {
+      bestAddedAug = addedAug;
+      bestRemovedAug = removedAug;
       bestDtsDiff = dtsDiff;
       bestFileOverlap = fileOverlap;
       best = candidate;
     }
   }
   return best;
+}
+
+// Partition suites into cache-compatible clusters and build an acyclic seed
+// dependency DAG so cluster seeds run concurrently up front and unlock their
+// followers immediately without a global idle barrier.
+function buildSchedule(inspectedSuites) {
+  const clusterMap = new Map();
+  for (const suite of inspectedSuites) {
+    const key = suite.canSeed ? `${suite.optsKey}\0${suite.augKey}` : `isolated:${suite.tsconfig}`;
+    if (!clusterMap.has(key)) clusterMap.set(key, []);
+    clusterMap.get(key).push(suite);
+  }
+
+  const clusters = [];
+  for (const members of clusterMap.values()) {
+    members.sort((a, b) =>
+      Number(Boolean(a.hasOwnGlobal)) - Number(Boolean(b.hasOwnGlobal)) ||
+      a.fileSet.size - b.fileSet.size ||
+      a.tsconfig.localeCompare(b.tsconfig),
+    );
+    const seed = members[0];
+    const followers = members.slice(1).sort((a, b) => b.fileSet.size - a.fileSet.size || a.tsconfig.localeCompare(b.tsconfig));
+    clusters.push({
+      seed,
+      followers,
+      size: members.length,
+      parent: null,
+      children: [],
+      downstreamCount: followers.length,
+    });
+  }
+
+  const multiMemberClusters = clusters.filter((c) => c.seed.canSeed && c.size >= 2);
+
+  // Rule A: attach cluster C to a multi-member cluster P with the same optsKey
+  // whose augmentation set strictly contains C's by exactly one declaration
+  // file and whose overall `.d.ts` set differs by only that file (zero added
+  // augmentations when P seeds C, without pulling in an extra subsystem).
+  // Strictly increasing |augDtsSet| among multi-member clusters guarantees
+  // acyclicity.
+  for (const cluster of clusters) {
+    if (!cluster.seed.canSeed) continue;
+    let bestParent = null;
+    let bestOverlap = -1;
+    for (const candidate of multiMemberClusters) {
+      if (candidate === cluster || candidate.seed.optsKey !== cluster.seed.optsKey) continue;
+      if (!isStrictSubset(cluster.seed.augDtsSet, candidate.seed.augDtsSet)) continue;
+      const extraAug = candidate.seed.augDtsSet.size - cluster.seed.augDtsSet.size;
+      if (extraAug !== 1) continue;
+      const dtsDiff = cluster.seed.dtsSet.size + candidate.seed.dtsSet.size
+        - 2 * setOverlap(cluster.seed.dtsSet, candidate.seed.dtsSet);
+      if (dtsDiff !== 1) continue;
+      const overlap = setOverlap(cluster.seed.fileSet, candidate.seed.fileSet);
+      const extraFiles = candidate.seed.fileSet.size - overlap;
+      if (extraFiles > 25 || overlap * 5 < cluster.seed.fileSet.size * 4) continue;
+      if (
+        overlap > bestOverlap ||
+        (overlap === bestOverlap && candidate.seed.tsconfig < bestParent.seed.tsconfig)
+      ) {
+        bestParent = candidate;
+        bestOverlap = overlap;
+      }
+    }
+    if (bestParent) {
+      cluster.parent = bestParent;
+      bestParent.children.push(cluster);
+    }
+  }
+
+  // Rule B: attach remaining singleton clusters to the closest multi-member
+  // subset cluster so heavy singletons (e.g. suites adding one extra .d.ts)
+  // reuse a warm buildinfo instead of racing cold. Singletons never have
+  // dependents, preserving acyclicity.
+  for (const cluster of clusters) {
+    if (cluster.parent || !cluster.seed.canSeed || cluster.size !== 1) continue;
+    let bestParent = null;
+    let bestAugSize = -1;
+    let bestOverlap = -1;
+    for (const candidate of multiMemberClusters) {
+      if (candidate.seed.optsKey !== cluster.seed.optsKey) continue;
+      if (!isStrictSubset(candidate.seed.augDtsSet, cluster.seed.augDtsSet)) continue;
+      const overlap = setOverlap(cluster.seed.fileSet, candidate.seed.fileSet);
+      if (overlap * 2 < cluster.seed.fileSet.size) continue;
+      const augSize = candidate.seed.augDtsSet.size;
+      if (
+        augSize > bestAugSize ||
+        (augSize === bestAugSize && overlap > bestOverlap) ||
+        (augSize === bestAugSize && overlap === bestOverlap && candidate.seed.tsconfig < bestParent.seed.tsconfig)
+      ) {
+        bestParent = candidate;
+        bestAugSize = augSize;
+        bestOverlap = overlap;
+      }
+    }
+    if (bestParent) {
+      cluster.parent = bestParent;
+      bestParent.children.push(cluster);
+    }
+  }
+
+  function countDownstream(cluster) {
+    let total = cluster.followers.length;
+    for (const child of cluster.children) total += 1 + countDownstream(child);
+    cluster.downstreamCount = total;
+    return total;
+  }
+  for (const cluster of clusters) {
+    if (!cluster.parent) countDownstream(cluster);
+  }
+
+  return clusters;
 }
 
 const suites = [];
@@ -238,34 +458,10 @@ suites.sort();
 missing.sort();
 
 const inspected = await runPool(suites, INSPECT_CONCURRENCY, inspectSuite);
-
-// Group suites by `(compilerOptions, .d.ts set)` for cache locality: run each
-// bucket's smallest program first (most likely to have a subset of global-scope
-// files so it can seed larger siblings), then run the remaining suites in that
-// bucket against the warm cache.
-const buckets = new Map();
-for (const suite of inspected) {
-  const bucketKey = suite.canSeed ? `${suite.optsKey}\0${suite.dtsKey}` : `isolated:${suite.tsconfig}`;
-  if (!buckets.has(bucketKey)) buckets.set(bucketKey, []);
-  buckets.get(bucketKey).push(suite);
-}
-const leaders = [];
-const followers = [];
-for (const bucket of buckets.values()) {
-  bucket.sort((a, b) =>
-    Number(Boolean(a.hasOwnGlobal)) - Number(Boolean(b.hasOwnGlobal)) ||
-    a.fileSet.size - b.fileSet.size ||
-    a.tsconfig.localeCompare(b.tsconfig),
-  );
-  leaders.push(bucket[0]);
-  for (const follower of bucket.slice(1)) followers.push(follower);
-}
-// Sort leaders smallest-first so programs with fewer `affectsGlobalScope` files
-// finish first and can seed larger supersets under `seed.globalScopeFiles ⊆ target`.
-leaders.sort((a, b) => a.fileSet.size - b.fileSet.size || a.tsconfig.localeCompare(b.tsconfig));
-followers.sort((a, b) => b.fileSet.size - a.fileSet.size || a.tsconfig.localeCompare(b.tsconfig));
+const clusters = buildSchedule(inspected);
 
 const completed = [];
+const failures = [];
 let runCounter = 0;
 
 async function checkSuite(suite, threads) {
@@ -295,33 +491,130 @@ async function checkSuite(suite, threads) {
     console.log(`ok    ${label(suite.tsconfig)} (${seconds} s)`);
     return true;
   }
-  console.error(`FAIL  ${label(suite.tsconfig)} (${seconds} s)\n${result.stdout}${result.stderr}`);
+  failures.push({
+    tsconfig: suite.tsconfig,
+    seconds,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  });
   return false;
 }
 
-const activeWorkers = Math.min(CHECK_CONCURRENCY, Math.max(leaders.length, followers.length));
-const threadsPerWorker = activeWorkers > 1
-  ? Math.max(1, Math.floor(os.availableParallelism() / activeWorkers))
-  : undefined;
+// Run the cluster DAG in one shared bounded worker pool: root cluster seeds
+// execute immediately and unlock their followers and child clusters as soon as
+// each seed finishes (even on failure, so every remaining suite still runs).
+// Cold (unseeded) TS 7 checks each use ~1.3 GB RAM and 33M+ instantiations,
+// so at most 2 cold checks run concurrently to prevent L3 cache/memory
+// thrashing, while warm (seeded) followers fan out across all `maxWorkers`.
+async function runClusterDag(allClusters, maxWorkers) {
+  const ready = [];
+  for (const cluster of allClusters) {
+    if (!cluster.parent) {
+      ready.push({ suite: cluster.seed, cluster, downstream: cluster.downstreamCount });
+    }
+  }
+  const sortReady = () => {
+    ready.sort((a, b) =>
+      Number(b.downstream > 0) - Number(a.downstream > 0) ||
+      b.downstream - a.downstream ||
+      b.suite.fileSet.size - a.suite.fileSet.size ||
+      a.suite.tsconfig.localeCompare(b.suite.tsconfig),
+    );
+  };
+  sortReady();
+
+  const totalTasks = allClusters.reduce((sum, c) => sum + 1 + c.followers.length, 0);
+  if (totalTasks === 0) return [];
+  const workerCount = Math.min(maxWorkers, totalTasks);
+  const maxColdWorkers = Math.min(2, workerCount);
+  const coldThreads = maxColdWorkers > 1
+    ? Math.max(1, Math.floor(TOTAL_THREAD_BUDGET / maxColdWorkers))
+    : CALLER_GOMAXPROCS ?? undefined;
+  const warmThreads = workerCount > 1
+    ? Math.max(1, Math.floor(TOTAL_THREAD_BUDGET / workerCount))
+    : CALLER_GOMAXPROCS ?? undefined;
+
+  let finished = 0;
+  let activeCold = 0;
+  const results = [];
+  const waiters = [];
+  const wakeAll = () => {
+    while (waiters.length) waiters.shift()();
+  };
+
+  const isHeavyTask = (task) => {
+    if (!task.suite.canSeed) return true;
+    const seed = pickBestSeed(task.suite, completed);
+    if (!seed) return true;
+    const dtsDiff = task.suite.dtsSet.size + seed.dtsSet.size - 2 * setOverlap(task.suite.dtsSet, seed.dtsSet);
+    return dtsDiff > 10;
+  };
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (finished < totalTasks) {
+        let taskIndex = -1;
+        if (ready.length) {
+          if (activeCold < maxColdWorkers) {
+            taskIndex = 0;
+          } else {
+            taskIndex = ready.findIndex((candidate) => !isHeavyTask(candidate));
+          }
+        }
+        if (taskIndex === -1) {
+          await new Promise((resolve) => waiters.push(resolve));
+          continue;
+        }
+        const [task] = ready.splice(taskIndex, 1);
+        const heavy = isHeavyTask(task);
+        if (heavy) activeCold += 1;
+        let passed;
+        try {
+          passed = await checkSuite(task.suite, heavy ? coldThreads : warmThreads);
+        } finally {
+          if (heavy) activeCold -= 1;
+        }
+        results.push(passed);
+        finished += 1;
+        if (task.cluster) {
+          for (const follower of task.cluster.followers) {
+            ready.push({ suite: follower, cluster: null, downstream: 0 });
+          }
+          for (const child of task.cluster.children) {
+            ready.push({ suite: child.seed, cluster: child, downstream: child.downstreamCount });
+          }
+          sortReady();
+        }
+        wakeAll();
+      }
+    }),
+  );
+  return results;
+}
 
 let results;
 try {
-  const leaderResults = await runPool(leaders, CHECK_CONCURRENCY, (suite) => checkSuite(suite, threadsPerWorker));
-  const followerResults = await runPool(followers, CHECK_CONCURRENCY, (suite) => checkSuite(suite, threadsPerWorker));
-  results = [...leaderResults, ...followerResults];
+  results = await runClusterDag(clusters, MAX_WORKERS);
 } finally {
   cleanupTmpDir();
 }
 
+failures.sort((a, b) => label(a.tsconfig).localeCompare(label(b.tsconfig)));
+for (const failure of failures) {
+  console.error(`FAIL  ${label(failure.tsconfig)} (${failure.seconds} s)\n${failure.stdout}${failure.stderr}`);
+}
 for (const directory of missing) {
   console.error(`FAIL  ${label(directory)} has browser specs but no tsconfig.json, so nothing type-checks them`);
 }
-const failed = results.filter((passed) => !passed).length + missing.length;
+const failed = failures.length + missing.length;
 if (suites.length + missing.length === 0) {
   console.error(`No e2e suite found under ${label(root)}`);
   process.exitCode = 1;
 } else if (failed) {
   console.error(`${failed} of ${suites.length + missing.length} e2e suites failed their type check`);
+  process.exitCode = 1;
+} else if (results.length !== suites.length) {
+  console.error(`Expected ${suites.length} e2e suite results, got ${results.length}`);
   process.exitCode = 1;
 } else {
   console.log(`${suites.length} e2e suites type-check`);

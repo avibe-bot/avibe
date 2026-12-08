@@ -348,12 +348,7 @@ jobs:
         working-directory: ui
         run: |
           npm ci
-          npm run validate:theme
-          npm run lint
-          npm run typecheck:tests
-          npm run typecheck:design
-          npm run typecheck:e2e
-          npm run test:dev-event-proxy
+          npm run check:static
       - name: Validate desktop bootstrap build
         if: needs.changes.outputs.desktop_bootstrap == 'run'
         working-directory: desktop

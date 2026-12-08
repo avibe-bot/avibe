@@ -484,14 +484,28 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     check_commands = shared + test_commands
     build_commands = "\n".join(step["run"] for step in build_steps).splitlines()
     for command in (
-        "npm run validate:theme", "npm run lint", "npm run typecheck:tests",
-        "npm run typecheck:design", "npm run typecheck:e2e", "npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}",
+        "npm run check:static",
+        "npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}",
     ):
         assert check_commands.count(command) == 1
         assert command not in build_commands
-    # Suites no browser lane runs are type-checked only through this script.
+    for static_command in (
+        "npm run validate:theme", "npm run lint", "npm run typecheck:tests",
+        "npm run typecheck:design", "npm run typecheck:e2e", "npm run test:dev-event-proxy",
+    ):
+        assert static_command not in build_commands
+    # Suites no browser lane runs are type-checked only through this script,
+    # and ui-checks runs all six static contracts through check:static.
     ui_scripts = json.loads((ROOT / "ui/package.json").read_text(encoding="utf-8"))["scripts"]
     assert ui_scripts["typecheck:e2e"] == "node scripts/typecheck-e2e.mjs"
+    assert ui_scripts["check:static"] == "node scripts/ui-static-checks.mjs"
+    static_runner = (ROOT / "ui/scripts/ui-static-checks.mjs").read_text(encoding="utf-8")
+    for script_name in (
+        "validate:theme", "lint", "typecheck:tests",
+        "typecheck:design", "typecheck:e2e", "test:dev-event-proxy",
+    ):
+        assert script_name in ui_scripts
+        assert f"script: '{script_name}'" in static_runner
     assert build_commands.count("npm run build") == 1
     assert "npm ci" in build_commands
     python_fallback_if = "fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'"
