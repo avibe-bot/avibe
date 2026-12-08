@@ -471,7 +471,11 @@ def _configured_show_page_instance() -> tuple[str, str] | None | object:
     return instance_id, cloud.instance_kind
 
 
-def _configured_resource_state(*, recover: bool = True) -> ConfiguredResourceState:
+def _configured_resource_state(
+    *,
+    recover: bool = True,
+    allow_missing_config: bool = False,
+) -> ConfiguredResourceState:
     """Return one typed, fail-closed read of the configured pairing state.
 
     ``UNAVAILABLE`` is intentionally distinct from a successfully read
@@ -525,9 +529,16 @@ def _configured_resource_state(*, recover: bool = True) -> ConfiguredResourceSta
         credentials = cloud.runtime_credentials()
     except FileNotFoundError:
         # The writer treats missing config as an unpaired install so pair()
-        # can redeem. Admission requires a successful read before waiving a copy.
+        # can redeem. Upgrade copy-waiver admission requires a successful read
+        # before waiving a copy; current-schema startup probing may match the
+        # writer's missing-config semantics while still refusing unreadable or
+        # corrupt config without recovery writes.
         return ConfiguredResourceState(
-            status=RESOURCE_BINDING_STATE_UNPAIRED if recover else RESOURCE_BINDING_STATE_UNAVAILABLE,
+            status=(
+                RESOURCE_BINDING_STATE_UNPAIRED
+                if (recover or allow_missing_config)
+                else RESOURCE_BINDING_STATE_UNAVAILABLE
+            ),
             instance_id=None,
             instance_kind=None,
             runtime_ready=False,
@@ -736,14 +747,22 @@ def _has_unbound_deferred_snapshots(connection: Connection | sqlite3.Connection)
     return False
 
 
-def unpaired_deferred_import_is_noop(connection: sqlite3.Connection, db_path: Path) -> bool:
+def unpaired_deferred_import_is_noop(
+    connection: sqlite3.Connection,
+    db_path: Path,
+    *,
+    allow_missing_config: bool = False,
+) -> bool:
     """An absent receipt is safe to leave absent for this startup, not a seal."""
     from config import paths
 
     try:
         return (
             db_path.resolve() == paths.get_sqlite_state_path().resolve()
-            and _configured_resource_state(recover=False).status == RESOURCE_BINDING_STATE_UNPAIRED
+            and _configured_resource_state(
+                recover=False,
+                allow_missing_config=allow_missing_config,
+            ).status == RESOURCE_BINDING_STATE_UNPAIRED
             and not _has_unbound_deferred_snapshots(connection)
         )
     except Exception:
