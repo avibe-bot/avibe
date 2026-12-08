@@ -18,7 +18,8 @@ from modules.agents.vibey.agent import VibeyAgent, _Run
 from modules.agents.vibey.native_search_recovery import should_switch, turn_recovery_facts
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import (  # noqa: F401 -- shared real-store/Delivery harness and fixtures
-    SESSION, _Harness, _NATIVE_SEARCH, _canonical_tool_steps, continuation_policy, engine, published, session,
+    SESSION, _Harness, _NATIVE_SEARCH, _canonical_tool_steps, continuation_policy, engine,
+    historical_compact_writer, published, session,
 )
 
 
@@ -127,7 +128,7 @@ def test_proxy_candidate_read_uses_the_turns_frozen_enabled_executor_list(enable
 
 @pytest.mark.parametrize("platform,language", [("avibe", "en"), ("telegram", "zh")])
 @pytest.mark.parametrize("budget,failures", [("normal", 4), ("elapsed", 3), ("long-call", 2), ("cap", 1)])
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_actual_continuations_switch_keep_proxy_for_later_hops_and_reset_next_turn(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, budget, failures, platform, language,
 ):

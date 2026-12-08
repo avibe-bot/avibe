@@ -22,7 +22,7 @@ from storage.models import agent_events, agent_sessions, messages
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from tests.agent_core.fakes import FakeTool, assistant
 from tests.test_vibey_agent import (  # noqa: F401 -- shared isolated real-store/Delivery harness
-    SESSION, _Harness, _insert_session, engine, published, session,
+    SESSION, _Harness, _insert_session, engine, historical_compact_writer, published, session,
 )
 
 
@@ -323,7 +323,7 @@ async def test_real_adapter_links_compatibility_writes_and_publishes_canonical_s
         assert not live
 
 
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_queued_tool_events_keep_their_response_when_the_producer_reuses_ids(engine, session, tmp_path, published, monkeypatch):
     """The producer can commit a retry while the event consumer is still showing its predecessor.
 

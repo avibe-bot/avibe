@@ -876,6 +876,12 @@ def test_vibey_open_tail_candidates_include_unfinished_agent_run_and_skip_histor
 
     assert run_session in found
     assert history_only not in found
+@pytest.fixture
+def historical_compact_writer(monkeypatch):
+    """Choose the historical writer without making registry shape grant authority."""
+    monkeypatch.setattr('storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH', 3)
+
+
 def _canonical_tool_steps(conn, response_ids: tuple[str, ...]) -> list[dict]:
     """Read marked Vibey calls from their response projection, not physical traces."""
     from storage import tool_activity_service
@@ -1755,7 +1761,7 @@ async def test_a_transient_failure_continues_from_the_same_transcript_without_a_
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("language", ["en", "zh"])
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_interrupted_native_search_emits_immediately_and_only_web_projects_a_proven_retry(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, platform, language,
 ):
@@ -4904,7 +4910,7 @@ async def test_anthropic_deferred_search_shows_only_its_completion_live_and_on_r
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("background", [False, True], ids=["foreground", "background"])
 @pytest.mark.parametrize("deferred", [False, True], ids=["ordinary", "deferred"])
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_native_search_card_survives_the_delivery_policy(
     engine, session, tmp_path, published, monkeypatch, platform, background, deferred
 ):
@@ -5241,7 +5247,7 @@ async def test_a_proxied_hosted_call_runs_on_the_turns_executor_chain_and_keeps_
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("executor", ["local", "exa", "jina", "policy"])
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_web_fetch_survives_the_real_agent_commit_delivery_and_next_turn_replay(
     engine, session, tmp_path, published, monkeypatch, platform, executor
 ):
@@ -7061,7 +7067,7 @@ def _cited_search_turn() -> list:
     return [[Done(message)]]
 
 
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_a_native_hosted_call_reaches_im_as_one_line_with_its_cited_answer(
     engine, session, tmp_path, published
 ) -> None:
@@ -7208,7 +7214,7 @@ async def test_unannotated_citation_markers_degrade_before_delivery_and_reload(
     assert "citations" not in (reloaded["content"] or {})
 
 
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_a_native_hosted_call_reaches_the_workbench_as_a_card_and_cited_answer(
     engine, session, tmp_path, published
 ) -> None:
@@ -7236,7 +7242,7 @@ async def test_a_native_hosted_call_reaches_the_workbench_as_a_card_and_cited_an
 
 
 @pytest.mark.parametrize("platform", ["telegram", "avibe"])
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('precut_registry', 'historical_compact_writer')
 async def test_a_fallback_names_a_source_that_existed_before_the_service_started(
     engine, session, tmp_path, published, platform
 ) -> None:

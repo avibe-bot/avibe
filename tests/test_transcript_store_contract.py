@@ -223,13 +223,16 @@ async def test_each_append_returns_the_entry_load_reads_back_in_commit_order(bac
     assert times == sorted(times)
 
 
-async def test_cache_facts_round_trip_and_latest_audits_restore_without_entering_context(backend, precut_registry):
+async def test_cache_facts_round_trip_and_latest_audits_restore_without_entering_context(backend, precut_registry, monkeypatch):
     from dataclasses import replace
     from core.agent_core.ai.provider import ModelRequest
     from core.agent_core.harness.cache_metrics import CacheTracker
     from core.agent_core.harness.projection import project
     from tests.agent_core.fakes import ENDPOINT
 
+    # Exercise compact representation as a historical mechanism, independently
+    # of what the current candidate is authorized to write.
+    monkeypatch.setattr('storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH', 3)
     store = backend.store
     await _started(backend)
     tracker = CacheTracker()

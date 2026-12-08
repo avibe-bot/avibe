@@ -150,10 +150,15 @@ def test_predecessor_download_replaces_partial_file_but_never_retries_contract(f
         {"stdout": json.dumps([[release]])},
         {"code": 1, "stderr": "read tcp: connection reset by peer", "asset": "partial"},
         {"asset": content.decode()},
+        {"asset": content.decode()},
         {"stdout": json.dumps([[final]])},
     )
-    real_run = contract._run
-    monkeypatch.setattr(contract, "_run", lambda *args, **kwargs: real_run(*args, **kwargs) if args[0] == "gh" else "")
+    history = {**release, 'tag_name': 'v3.2.11', 'assets': [
+        {'name': 'avibe_os-3.2.11-py3-none-any.whl', 'digest': f'sha256:{digest}'}]}
+    monkeypatch.setattr(contract, '_stable_release', lambda *_args: history)
+    monkeypatch.setattr(contract, '_install_wheel', lambda _wheel, venv: venv / 'bin/python')
+    monkeypatch.setattr(contract, '_build_candidate', lambda work: work / 'candidate/bin/python')
+    monkeypatch.setattr(contract, '_verify_pre_cut', lambda *_args: 3)
     verified = []
 
     real_verify = contract.verify_predecessor
@@ -179,12 +184,12 @@ def test_predecessor_download_replaces_partial_file_but_never_retries_contract(f
     if failure:
         with pytest.raises(RuntimeError, match={"digest": "checksum mismatch", "reader": "reader contract mismatch",
                                                "changed": "changed during verification", "candidate": "candidate fixture unavailable",
-                                               "unproved_migration": "enables no-copy", "unproved_compact": "enables compact writes"}[failure]):
-            contract.main(["--repo", "test/repo", "--activate"])
+                                               "unproved_migration": "enables head no-copy", "unproved_compact": "enables compact writes"}[failure]):
+            contract.main(['--repo', 'test/repo', '--release-tag', 'v3.2.6', '--activate'])
     else:
         assert contract.main(["--repo", "test/repo"]) == 0
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
-    assert len(recorded) == (3 if failure in ("digest", "reader", "candidate") else 4)
+    assert len(recorded) == (3 if failure == 'digest' else 4 if failure in ('reader', 'candidate') else 5)
     assert len(verified) == (0 if failure == "digest" else 1)
     assert recorded[1] == recorded[2] and "--clobber" in recorded[1]
     assert retry_clock.sleeps == [1.5]

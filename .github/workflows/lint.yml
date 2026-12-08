@@ -1042,7 +1042,10 @@ jobs:
       - name: Exercise the immediately previous published SQLite reader and writer
         env:
           GH_TOKEN: ${{ github.token }}
-        run: time python scripts/sqlite_predecessor_contract.py --repo "$GITHUB_REPOSITORY"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/prepare_local_show_runtime_manifest.py
+          time python scripts/sqlite_predecessor_contract.py --repo "$GITHUB_REPOSITORY"
 
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
