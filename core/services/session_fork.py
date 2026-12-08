@@ -221,7 +221,7 @@ def reserve_forked_session(
     from sqlalchemy import select
 
     from core.vibe_agents import VibeAgentStore
-    from storage.agent_session_rows import create_agent_session_row, reserve_write_lock, utc_now_iso
+    from storage.agent_session_rows import create_agent_session_row, is_bot_session, reserve_write_lock, utc_now_iso
     from storage.db import create_sqlite_engine
     from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
     from storage.models import agent_sessions
@@ -239,7 +239,7 @@ def reserve_forked_session(
             if not context.is_instance_owner:
                 from storage import project_access_service
 
-                if not project_access_service.role_allows(
+                if is_bot_session(conn, source_session_id) or not project_access_service.role_allows(
                     project_access_service.get_effective_session_role(
                         conn,
                         context,

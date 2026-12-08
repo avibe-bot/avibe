@@ -220,6 +220,11 @@ export type VaultSecret = {
   use_count: number;
   created_at: string;
   updated_at: string;
+  /** True for a temporary secret created from `vibe vault request --temp`: always Standard tier,
+   *  immutable, and automatically deleted at `expires_at`. Absent on ordinary secrets. */
+  temporary?: boolean;
+  /** UTC ISO-8601 deletion deadline for a temporary secret, measured from save. Absent on ordinary secrets. */
+  expires_at?: string | null;
 };
 
 /** Who generated one field's current value. `session_title` is the title when it was generated;
@@ -282,6 +287,10 @@ export type VaultRequest = {
   /** On a proof-free summary row only (`card: null`): the key's tier, `protected` or null. Its
    *  `secret_name` may be null too when the whole name would not fit the summary. */
   protection?: 'protected' | null;
+  /** True for a temporary provision request (`--temp`); absent on ordinary requests. */
+  temporary?: boolean;
+  /** Requested lifetime in minutes (5–1440, default 15) from save; absent on ordinary requests. */
+  temporary_minutes?: number;
 };
 
 export type VaultRequestSession = {
@@ -5828,7 +5837,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     listBots: async (params) => {
       const payload = params?.cache === false
-        ? await getJson('/api/bots', { handleError: false })
+        ? await botRequest('/api/bots', { method: 'GET' })
         : await getCachedJson('/api/bots', 1500, { handleError: false });
       if (!payload || payload.ok === false || !Array.isArray(payload.bots)) {
         const parsed = payload ? selectApiErrorFields(payload, 'Request failed: /api/bots') : null;

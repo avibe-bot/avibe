@@ -81,6 +81,7 @@ const botSession: WorkbenchSession = {
 };
 
 const botsContextValue: BotsContextValue = {
+  canManage: true,
   bots: [mainBot, securityBot],
   listed: true,
   limit: { count: 1, max: 5 },

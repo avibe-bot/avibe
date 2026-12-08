@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from sqlalchemy import Connection, func, select, update
+from sqlalchemy import Connection, and_, func, or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from config import paths
@@ -315,28 +315,58 @@ def bot_session_ids(conn: Connection) -> set[str]:
     }
 
 
-def hidden_bot_session_ids(conn: Connection, *, owner: bool) -> set[str]:
-    """Bots' Sessions a reader may not see: every one for a non-Owner, those of removed Bots for the Owner.
+SYSTEM_BOT_HANDLES = frozenset({"memory", "ops"})
+MAIN_SESSION_METADATA_KEY = "kind"
+MAIN_SESSION_METADATA_VALUE = "main"
+BOT_SESSION_METADATA_VALUE = "bot"
 
-    Bots are the Owner's (``docs/plans/bots.md`` D1), and removing the Bot role keeps its Session, hidden.
-    """
 
+def _visible_bot_sessions():
+    """The canonical public Bot: an enabled Bot Agent and its active foreground conversation."""
     from storage.models import agents
 
+    handle = _bot_handle_column()
+    kind = func.json_extract(agent_sessions.c.metadata_json, f"$.{MAIN_SESSION_METADATA_KEY}")
+    main = agent_sessions.c.id == MAIN_BOT_SESSION_ID
+    return (
+        select(agent_sessions.c.id, agents.c.id.label("bot_agent_id"))
+        .select_from(agent_sessions.join(agents, agents.c.id == agent_sessions.c.agent_id))
+        .where(
+            agent_sessions.c.id == BOT_SESSION_ID_PREFIX + handle,
+            handle != "",
+            handle.not_in(SYSTEM_BOT_HANDLES),
+            agent_sessions.c.scope_id.is_(None),
+            agent_sessions.c.status == "active",
+            agent_sessions.c.visibility == "foreground",
+            agent_sessions.c.agent_backend == "vibey",
+            agents.c.backend == "vibey",
+            agents.c.enabled.is_(True),
+            agents.c.archived_at.is_(None),
+            func.json_extract(agents.c.metadata_json, "$.bot.removed_at").is_(None),
+            or_(
+                and_(main, kind == MAIN_SESSION_METADATA_VALUE, agents.c.source == "builtin",
+                     func.json_extract(agents.c.metadata_json, "$.builtin_bot") == "main"),
+                and_(~main, kind == BOT_SESSION_METADATA_VALUE),
+            ),
+        )
+    )
+
+
+def visible_bot_session_ids(conn: Connection) -> set[str]:
+    return set(conn.execute(_visible_bot_sessions()).scalars())
+
+
+def visible_bot_session_agent_id(conn: Connection, session_id: Any) -> str | None:
+    if not is_bot_session_id(session_id):
+        return None
+    row = conn.execute(_visible_bot_sessions().where(agent_sessions.c.id == session_id)).first()
+    return row.bot_agent_id if row else None
+
+
+def hidden_bot_session_ids(conn: Connection, *, can_read: bool) -> set[str]:
+    """Retained/reserved Bot sessions that must not appear in conversation projections."""
     every = bot_session_ids(conn)
-    if not owner:
-        return every
-    removed = func.json_extract(agents.c.metadata_json, "$.bot.removed_at")
-    active = {MAIN_BOT_SESSION_ID} | {
-        f"{BOT_SESSION_ID_PREFIX}{handle}"
-        for handle in conn.execute(
-            select(_bot_handle_column())
-            .select_from(agents)
-            .where(_bot_handle_column().is_not(None), removed.is_(None), agents.c.archived_at.is_(None))
-        ).scalars()
-        if isinstance(handle, str) and handle
-    }
-    return every - active
+    return every - visible_bot_session_ids(conn) if can_read else every
 
 
 def is_bot_session(conn: Connection, session_id: Any) -> bool:

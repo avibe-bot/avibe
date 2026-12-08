@@ -677,7 +677,7 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path, reset_web_app):
         response = guest.post(path, json=caller, headers=csrf_headers(guest, base_url=url),
                               base_url=url, environ_base=remote_peer())
         assert response.status_code == 401
-    for role, code in (("viewer", 403), ("member", 404), ("owner", 200)):
+    for role, code in (("viewer", 403), ("member", 403), ("owner", 200)):
         remote = app.test_client()
         remote.set_cookie(remote_access.SESSION_COOKIE_NAME, remote_session_cookie(
             config, f"{role}@example.com", f"{role}-1", role=role,

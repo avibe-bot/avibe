@@ -195,6 +195,7 @@ const STRIP_BOTS = [
 ];
 const stripBots: BotsState = {
   enabled: true,
+  canManage: true,
   bots: STRIP_BOTS,
   loaded: true,
   listed: true,

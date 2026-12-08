@@ -52,6 +52,7 @@ const mentionBot = {
 
 const mentionBotsState: BotsState = {
   enabled: true,
+  canManage: false,
   bots: [mentionBot],
   loaded: true,
   listed: true,

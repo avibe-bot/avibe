@@ -164,14 +164,13 @@ _RETAINED_OWNER_ROUTES = {
     ("DELETE", "/api/bind-codes/{code}"),
     ("GET", "/api/setup/first-bind-code"),
     # Bots are the instance Owner's (docs/plans/bots.md D1, "Web API (owner-only)").
-    ("GET", "/api/bots"),
+    ("GET", "/api/sessions/main"),
     ("POST", "/api/bots"),
     ("POST", "/api/bots/set"),
     ("POST", "/api/bots/handle-suggestion"),
     ("PATCH", "/api/bots/{handle}"),
     ("DELETE", "/api/bots/{handle}"),
     ("PUT", "/api/bots/{handle}/avatar"),
-    ("GET", "/api/bots/{handle}/avatar"),
     # Browser policy stays Owner-only. Exact device routes use the independent
     # bearer/code boundary, covered by test_mobile_health.py.
     # Native channel: the browser-policy fallback is Owner. No role substitutes
@@ -400,7 +399,11 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles = json.loads(
         (Path(__file__).parent / "fixtures/member_management_existing_read_roles.json").read_text()
     )
+    # Main's initializer stays owner-only; the read-only Bot roster supplies its Session ID.
+    baseline_read_roles.pop("GET /api/sessions/main")
     baseline_read_roles.update({
+        "GET /api/bots": "viewer",
+        "GET /api/bots/example/avatar": "viewer",
         "GET /api/antigravity/models": "editor",
         # Viewer reaches these handlers, not the operation: link checks the caller's
         # current installation SID, subject and binding; approval also checks the
