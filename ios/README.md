@@ -1776,14 +1776,17 @@ Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 min
 of builds.
 
 `.github/workflows/ios-send-probe.yml` uses the same dispatch and account guards.
-It checks the pinned iOS 27.2 simulator inventory and tries a fresh iPhone 17e,
-iPhone 18 Pro Max, and iPad (A16), in that order. The first is the smallest
-preinstalled phone (390 × 844 points; no SE in the image). The App stays
-`UIDeviceFamily = [1]`, so the iPad attempt is in iPhone compatibility mode.
+It checks the pinned iOS 27.2 simulator inventory and resets the existing iPhone 17e,
+iPhone 18 Pro Max, and iPad (A16) slots in that order; all three are required. The first
+is the smallest preinstalled phone (390 × 844 points). The App supports iOS 17.4, so
+physical iPhone SE (2nd/3rd generation, 375 × 667 points) is smaller. The App stays
+`UIDeviceFamily = [1]`, so the iPad attempt is in iPhone compatibility mode. The
+report includes the App window size in portrait points; it is SE-size layout evidence
+only if the iPad App window measures 375 × 667.
 It signs in and opens the demo instance, then navigates to the Main Bot's
 conversation rather than sending from Home. A pass requires that the software
-keyboard is up, a normal Send tap works, and an empty editor and an additional
-matching bubble are observed after a cold reopen. The test never dismisses the
+keyboard is up, a normal Send tap works, and an empty editor and that attempt's
+matching user-side bubble are observed after a cold reopen. The test never dismisses the
 keyboard to recover. A safe coordinate tap is diagnostic only and still fails.
 The public report contains one closed line per device and `all_reachable`; a
 blocked stage, absent simulator, or unsuccessful measurement makes the job red.

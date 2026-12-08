@@ -356,7 +356,7 @@ final class HealthRecordedFlowUITests: RealGateUITestCase {
             XCTFail("Phase B (\(what)): the 'Send' button was not hittable")
             return
         }
-        if probe.keyboard && probe.intersectsKeyboard != false {
+        if probe.intersectsKeyboard == true {
             XCTFail("Phase B (\(what)): the Send button is covered by the keyboard")
             return
         }

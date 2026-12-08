@@ -43,9 +43,10 @@ extension RealGateUITestCase {
         return nil
     }
 
-    func probeSend(in webView: XCUIElement, app: XCUIApplication, hittable: XCUIElement?) -> SendControlProbe {
-        let matches = sendMatches(in: webView).filter { $0.exists }
-        let chosen = hittable ?? matches.first(where: { $0.isEnabled }) ?? matches.first
+    func probeSend(in webView: XCUIElement, app: XCUIApplication, hittable: XCUIElement?,
+                   preferEnabled: Bool = false) -> SendControlProbe {
+        let matches = sendMatches(in: webView)
+        let chosen = hittable ?? (preferEnabled ? matches.first(where: { $0.isEnabled }) : nil) ?? matches.first
         let sendFrame = chosen?.frame ?? .zero
         let keyboard = app.keyboards.firstMatch
         let keyboardExists = keyboard.exists
@@ -77,17 +78,30 @@ final class SendProbeUITests: RealGateUITestCase {
 
     private enum Device: String { case iphone17e = "iphone-17e", proMax = "iphone-18-pro-max", ipad = "ipad-a16" }
     private enum Stage: String {
-        case config, signIn = "sign-in", openInstance = "open-instance", conversation, composer, keyboard, send, confirmation
+        case config, geometry, signIn = "sign-in", openInstance = "open-instance", conversation, composer, keyboard, send, confirmation
     }
     private enum Tap: String { case hittable, coordinate, none }
     private enum Verdict: String { case reachable, covered, notFound = "not_found", blocked }
 
-    // The editor is identified by its existing accessible name; comparisons of the fixed draft
-    // and bubble are predicates evaluated by XCTest, never reads of value/label/text properties.
-    private let message = "Keyboard probe."
+    /// Only the probe sends a message; the general gate's substring lookup is not enough.
+    /// In the owner's available-instance row, the host is the final field of its accessible name.
+    /// Require the entire field and a single matching button; never print the label or host.
+    override func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
+        let exactHost = NSRegularExpression.escapedPattern(for: host)
+        let row = webView.buttons.matching(NSPredicate(format: "label MATCHES[c] %@",
+                                                       "(?s)(?:.*\\s)?\(exactHost)\\s*"))
+        guard row.count == 1 else { return nil }
+        return row.firstMatch
+    }
+
+    // The editor is identified by its existing accessible name. Matching the probe text is a
+    // predicate evaluated by XCTest, not a read of the element's value/label/text properties.
+    private let message = "Probe " + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
     private var device: Device?
     private var stage: Stage = .config
     private var app: XCUIApplication?
+    // (0, 0) is reserved for geometry not observed; no origins or physical pixel sizes are emitted.
+    private var screen = (w: 0, h: 0)
     private var keyboard = false
     private var control: SendControlProbe?
     private var tap: Tap = .none
@@ -102,7 +116,7 @@ final class SendProbeUITests: RealGateUITestCase {
                 "send_found=\((control?.sendMatches ?? 0) > 0) send_enabled=\(control?.enabled ?? false) " +
                 "send_hittable=\(control?.hittable ?? false) intersects_keyboard=\(flag(control?.intersectsKeyboard)) " +
                 "inside_viewport=\(flag(control?.insideViewport)) tap=\(tap.rawValue) sent=\(flag(sent)) " +
-                "verdict=\(verdict.rawValue)\(blocked)")
+                "screen_w=\(screen.w) screen_h=\(screen.h) verdict=\(verdict.rawValue)\(blocked)")
         }
         if let app, app.state != .notRunning { app.terminate() }
         super.tearDown()
@@ -117,12 +131,13 @@ final class SendProbeUITests: RealGateUITestCase {
         self.device = device
         let config = loadConfigOrFail()
         let deadline = Date().addingTimeInterval(8 * 60)
-        stage = .signIn
+        stage = .geometry
         let app = XCUIApplication(bundleIdentifier: avibeBundleID)
         self.app = app
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        guard app.wait(for: .runningForeground, timeout: 30) else { return }
+        guard app.wait(for: .runningForeground, timeout: 30), measureScreen(in: app) else { return }
+        stage = .signIn
         let signIn = runPasswordSignInStage(in: app, config: config, deadline: deadline)
         guard (signIn["ok"] as? Bool) == true, (signIn["alreadySignedIn"] as? Bool) == false else { return }
 
@@ -143,8 +158,7 @@ final class SendProbeUITests: RealGateUITestCase {
         let editor = views.firstMatch.exists && views.firstMatch.isHittable ? views : fields
         let empty = NSPredicate(format: "value == nil OR value == %@ OR value == placeholderValue", "")
         guard editor.matching(empty).firstMatch.exists else { return }
-        let bubble = webView.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", message, message))
-        let baseline = bubble.count
+        guard matchingUserBubbles(in: webView) == 0 else { return }
         let softwareKeyboard = app.keyboards.firstMatch
         editor.firstMatch.tap()
         stage = .keyboard
@@ -157,7 +171,7 @@ final class SendProbeUITests: RealGateUITestCase {
         guard editor.matching(draft).firstMatch.exists else { return }
         stage = .send
         let hit = hittableSendButton(in: webView, within: 6, dismissAlerts: false, requireEnabled: true)
-        let probe = probeSend(in: webView, app: app, hittable: hit)
+        let probe = probeSend(in: webView, app: app, hittable: hit, preferEnabled: true)
         control = probe
         keyboard = probe.keyboard
         guard keyboard else { stage = .keyboard; return }
@@ -183,7 +197,7 @@ final class SendProbeUITests: RealGateUITestCase {
         // The web client clears the draft and adds a bubble optimistically. The same proof must
         // survive a cold reopen, which discards the in-memory optimistic row.
         func hasSendEvidence() -> Bool {
-            conversation.exists && editor.matching(empty).firstMatch.exists && bubble.count > baseline
+            conversation.exists && editor.matching(empty).firstMatch.exists && matchingUserBubbles(in: webView) == 1
         }
         let appeared = wait(until: 35, for: hasSendEvidence)
         if appeared {
@@ -200,6 +214,36 @@ final class SendProbeUITests: RealGateUITestCase {
         }
         if tap == .coordinate { verdict = .covered }
         else if sent == true { verdict = .reachable }
+    }
+
+    /// The Workbench renders user bubbles on the trailing (right, in this en-US run) side
+    /// and agent messages on the left. WebKit does not expose data-message-id or the bubble's
+    /// CSS classes in AX; admit just the exact attempt text on the user side of the open chat.
+    /// The short single-line marker fits in less than half the available width. Fail closed if
+    /// the presentation changes or if there is no usable frame. Never read the bubble text.
+    private func matchingUserBubbles(in webView: XCUIElement) -> Int {
+        let viewport = webView.frame
+        guard !viewport.isEmpty else { return 0 }
+        let match = NSPredicate(format: "label == %@ OR value == %@", message, message)
+        return webView.staticTexts.matching(match).allElementsBoundByIndex.filter {
+            let frame = $0.frame
+            return !frame.isEmpty && viewport.contains(frame) && frame.minX > viewport.midX
+        }.count
+    }
+
+    /// Use the App's own window, not the iPad panel or the test runner's screen. XCTest's
+    /// accessibility frame reports screen coordinates in points; sample with no keyboard down
+    /// over the window, so it measures the full portrait compatibility window on iPad.
+    private func measureScreen(in app: XCUIApplication) -> Bool {
+        let window = app.windows.firstMatch
+        return wait(until: 10) {
+            guard window.exists else { return false }
+            let size = window.frame.size
+            let w = size.width.rounded(), h = size.height.rounded()
+            guard w.isFinite, h.isFinite, (1...4096).contains(w), (1...4096).contains(h), w < h else { return false }
+            screen = (Int(w), Int(h))
+            return true
+        }
     }
 
     private var editorName: NSPredicate {

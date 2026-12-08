@@ -78,9 +78,12 @@ jobs:
               sys.exit(1)
           if host.startswith((".", "-")) or host.endswith((".", "-")) or ".." in host:
               sys.exit(1)
-          port = parsed.port
+          # Match the origin syntax of first-open rounds, but send only to approved CI demos.
+          approved = {"health-demo-app.avibe.bot", "demo-app.avibe.bot"}
+          if host not in approved or parsed.port is not None:
+              sys.exit(1)
           work = Path(sys.argv[1])
-          (work / "origin").write_text(f"https://{host}:{port}" if port else f"https://{host}", encoding="ascii")
+          (work / "origin").write_text(f"https://{host}", encoding="ascii")
           (work / "sha").write_text(sha, encoding="ascii")
           VALIDATE
           sha="$(< "$work/sha")"
@@ -128,8 +131,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
-          cache: "npm"
-          cache-dependency-path: ui/package-lock.json
+          package-manager-cache: false
 
       - name: Build bundled mobile UI
         working-directory: ui
@@ -263,6 +265,7 @@ jobs:
           /usr/bin/python3 -I - "$work" >/dev/null 2>&1 <<'PREPARE'
           import json
           import plistlib
+          import re
           import sys
           from pathlib import Path
 
@@ -273,8 +276,11 @@ jobs:
           allowlist = {"iphone-17e": "iPhone 17e", "iphone-18-pro-max": "iPhone 18 Pro Max", "ipad-a16": "iPad (A16)"}
           for token, name in allowlist.items():
               identifiers = {kind["identifier"] for kind in types if kind["name"] == name}
-              if any(d.get("isAvailable") and d.get("deviceTypeIdentifier") in identifiers for d in devices):
-                  (work / (token + ".available")).touch()
+              candidates = sorted(d["udid"] for d in devices if d.get("name") == name and d.get("isAvailable")
+                                  and d.get("deviceTypeIdentifier") in identifiers)
+              uuid = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+              if candidates and re.fullmatch(uuid, candidates[0]):
+                  (work / (token + ".target")).write_text(candidates[0], encoding="ascii")
 
           products = work / "Debug/Build/Products"
           app_info = products / "Debug-iphonesimulator/Avibe.app/Info.plist"
@@ -314,9 +320,8 @@ jobs:
           spec="$(< "$work/spec")"
           raw="$work/raw.log"
           bundle="$work/Probe.xcresult"
-          runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-2
           uuid_pattern='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
-          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|sign-in|open-instance|conversation|composer|keyboard|send|confirmation))'
+          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3}) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|conversation|composer|keyboard|send|confirmation))'
 
           run_bounded() {
             /usr/bin/python3 -I - "$@" <<'BOUNDED'
@@ -338,13 +343,13 @@ jobs:
           }
 
           blocked() {
-            printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown verdict=blocked stage=%s\n' "$device" "$1" > "$work/$device.record"
+            printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=0 screen_h=0 verdict=blocked stage=%s\n' "$device" "$1" > "$work/$device.record"
           }
           clean_device() {
             rm -rf "$raw" "$bundle"
             if [[ "$sim" =~ $uuid_pattern ]]; then
               run_bounded 20 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-              if run_bounded 30 /usr/bin/xcrun simctl delete "$sim" >/dev/null 2>&1; then
+              if run_bounded 40 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1; then
                 rm -f "$work/$device.sim"
               fi
             fi
@@ -355,12 +360,9 @@ jobs:
           trap clean_device EXIT
           trap 'exit 1' INT TERM
           for device in iphone-17e iphone-18-pro-max ipad-a16; do
-            case "$device" in
-              iphone-17e) type='iPhone 17e' ;;
-              iphone-18-pro-max) type='iPhone 18 Pro Max' ;;
-              ipad-a16) type='iPad (A16)' ;;
-            esac
-            if [[ ! -f "$work/$device.available" ]]; then
+            # All three pinned devices are mandatory. Use only existing devices on this hosted
+            # runner; never create or silently substitute another model.
+            if [[ ! -s "$work/$device.target" ]]; then
               blocked unavailable
               continue
             fi
@@ -368,13 +370,16 @@ jobs:
               blocked config
               continue
             fi
-            sim="$(run_bounded 45 /usr/bin/xcrun simctl create "send-probe-$device" "$type" "$runtime" 2>/dev/null)" || sim=""
+            sim="$(< "$work/$device.target")"
             if ! [[ "$sim" =~ $uuid_pattern ]]; then
               blocked simulator
+              sim=""
               continue
             fi
             printf '%s\n' "$sim" > "$work/$device.sim"
-            if ! run_bounded 150 /usr/bin/xcrun simctl bootstatus "$sim" -b >/dev/null 2>&1; then
+            run_bounded 20 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+            if ! run_bounded 40 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1 ||
+               ! run_bounded 150 /usr/bin/xcrun simctl bootstatus "$sim" -b >/dev/null 2>&1; then
               blocked simulator
               clean_device
               continue
@@ -413,7 +418,7 @@ jobs:
           else
             # Checkout or dispatch guards prevented even loading the trusted report script.
             for device in iphone-17e iphone-18-pro-max ipad-a16; do
-              printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown verdict=blocked stage=setup\n' "$device"
+              printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=0 screen_h=0 verdict=blocked stage=setup\n' "$device"
             done
             echo '[send-probe] all_reachable=false'
             exit 1
@@ -424,13 +429,52 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/ios-send-probe"
-          for device in iphone-17e iphone-18-pro-max ipad-a16; do
-            [[ -f "$work/$device.sim" ]] || continue
-            sim="$(< "$work/$device.sim")"
-            if [[ "$sim" =~ ^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$ ]]; then
-              xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-              xcrun simctl delete "$sim" >/dev/null 2>&1
-            fi
-          done
-          rm -rf "$work"
+          /usr/bin/python3 -I - "$RUNNER_TEMP/ios-send-probe" <<'CLEANUP'
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          leftovers = {}
+          errors = False
+          for device in ("iphone-17e", "iphone-18-pro-max", "ipad-a16"):
+              try:
+                  with (work / (device + ".sim")).open("rb") as source:
+                      leftovers[device] = source.read(40).decode("ascii").removesuffix("\n")
+              except FileNotFoundError:
+                  continue
+              except (OSError, UnicodeError):
+                  print(f"[send-probe-cleanup] device={device} status=invalid", flush=True)
+                  errors = True
+
+          # Do not leave raw logs, results, or the origin waiting for a simulator tool.
+          try:
+              shutil.rmtree(work)
+          except FileNotFoundError:
+              pass
+          except OSError:
+              print("[send-probe-cleanup] private_files=failed", flush=True)
+              errors = True
+
+          def simctl(args, timeout):
+              try:
+                  result = subprocess.run(["/usr/bin/xcrun", "simctl", *args], timeout=timeout,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, check=False)
+                  return result.returncode == 0
+              except (OSError, subprocess.TimeoutExpired):
+                  return False
+
+          for device, sim in leftovers.items():
+              if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", sim):
+                  print(f"[send-probe-cleanup] device={device} status=invalid", flush=True)
+                  errors = True
+                  continue
+              simctl(["shutdown", sim], 20)
+              if not simctl(["erase", sim], 40):
+                  print(f"[send-probe-cleanup] device={device} status=erase_failed", flush=True)
+                  errors = True
+          sys.exit(int(errors))
+          CLEANUP

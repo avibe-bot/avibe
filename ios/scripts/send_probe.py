@@ -9,7 +9,7 @@ from pathlib import Path
 
 DEVICES = ("iphone-17e", "iphone-18-pro-max", "ipad-a16")
 STAGES = (
-    "setup", "unavailable", "simulator", "timeout", "test", "invalid", "config",
+    "setup", "unavailable", "simulator", "timeout", "test", "invalid", "config", "geometry",
     "sign-in", "open-instance", "conversation", "composer", "keyboard", "send", "confirmation",
 )
 PREFIX = "[send-probe] "
@@ -21,6 +21,7 @@ RECORD = re.compile(
     rf"send_enabled=(?P<enabled>{BOOL}) send_hittable=(?P<hittable>{BOOL}) "
     rf"intersects_keyboard=(?P<intersects>{MAYBE}) inside_viewport=(?P<inside>{MAYBE}) "
     rf"tap=(?P<tap>hittable|coordinate|none) sent=(?P<sent>{MAYBE}) "
+    r"screen_w=(?P<screen_w>0|[1-9][0-9]{0,3}) screen_h=(?P<screen_h>0|[1-9][0-9]{0,3}) "
     r"verdict=(?P<verdict>reachable|covered|not_found|blocked)"
     rf"(?: stage=(?P<stage>{'|'.join(STAGES)}))?",
     re.ASCII,
@@ -30,7 +31,8 @@ RECORD = re.compile(
 def blocked(device: str, stage: str) -> str:
     return (
         f"{PREFIX}device={device} keyboard=false send_found=false send_enabled=false send_hittable=false "
-        f"intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown verdict=blocked stage={stage}"
+        f"intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown "
+        f"screen_w=0 screen_h=0 verdict=blocked stage={stage}"
     )
 
 
@@ -41,6 +43,14 @@ def validate(line: str, device: str) -> re.Match[str] | None:
     verdict, tap, sent = (record[key] for key in ("verdict", "tap", "sent"))
     found, enabled, hittable, keyboard = (record[key] == "true" for key in ("found", "enabled", "hittable", "keyboard"))
     if (verdict == "blocked") != bool(record["stage"]):
+        return None
+    width, height = int(record["screen_w"]), int(record["screen_h"])
+    if (width, height) == (0, 0):
+        if verdict != "blocked" or record["stage"] not in {
+            "setup", "unavailable", "simulator", "timeout", "test", "invalid", "config", "geometry",
+        }:
+            return None
+    elif not 0 < width < height <= 4096:
         return None
     if not found and (enabled or hittable or record["inside"] != "unknown" or record["intersects"] != "unknown"):
         return None
