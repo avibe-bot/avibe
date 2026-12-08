@@ -26,8 +26,8 @@ from tests.test_vault_audit_snapshots import _member, _secret_snapshot
 
 
 @pytest.fixture
-def db(tmp_path, monkeypatch, precut_registry):
-    path = precut_registry(tmp_path / "writers.sqlite")
+def db(tmp_path, monkeypatch, historical_parent_writer):
+    path = historical_parent_writer(tmp_path / "writers.sqlite")
     engine = create_sqlite_engine(path)
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     yield engine
@@ -35,7 +35,7 @@ def db(tmp_path, monkeypatch, precut_registry):
 
 
 @pytest.fixture
-async def cache_backend(monkeypatch, precut_registry):
+async def cache_backend(monkeypatch, historical_parent_writer):
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     backend = _SQLite(adapter=False)
     await _started(backend)
@@ -309,7 +309,7 @@ def crash(conn, cursor, statement, parameters, context, executemany):
     if sys.argv[2] == 'before' and statement.startswith('UPDATE alembic_version SET') and '20261114_0089' in statement:
         os._exit(71)
 event.listen(Engine, 'after_cursor_execute', crash)
-migrations.run_migrations(Path(sys.argv[1]))
+migrations.run_migrations(Path(sys.argv[1]), revision='20261114_0089')
 os._exit(72)
 """, str(path), crash], check=False, capture_output=True, text=True)
     assert result.returncode == (71 if crash == "before" else 72), result.stderr

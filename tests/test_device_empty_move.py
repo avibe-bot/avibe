@@ -12,6 +12,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut, device_empty_move, migrations, system_schedule_service
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
 from tests.test_device_legacy_cut import released_home
@@ -104,7 +105,7 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
         with closing(SQLiteSessionsService(registry)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
             assert cut._phase(db)['phase'] == 'uninspected'
             assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
         if layout == 'empty':
@@ -244,9 +245,7 @@ def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained, t
     config = V2Config.default()
     config.save()
     registry = paths.get_sqlite_state_path()
-    with monkeypatch.context() as released:
-        released.setattr(device_channel_release, 'SHIPS_V1', False)
-        ensure_sqlite_state()
+    seed_empty_predecessor(registry, test_root=tmp_path)
     # The late file was initialized by the tagged writer, never by the candidate.
     staged = tmp_path / 'prior' / 'mobile.sqlite3'
     copy_released_empty_file(tagged_device_seed, staged, tmp_path)
@@ -521,7 +520,7 @@ def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, un
     config = V2Config.default()
     config.save()
     registry = paths.get_sqlite_state_path()
-    ensure_sqlite_state()
+    seed_empty_predecessor(registry, test_root=tmp_path)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     probe_log = tmp_path / 'probe-log'
     raise_line = (
@@ -550,7 +549,7 @@ def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, un
                 graph = tmp_path / 'successor-graph'
                 shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns('__pycache__'))
                 (graph / 'versions' / 'successor.py').write_text(
-                    "from alembic import op\nrevision = '20991231_9999'\ndown_revision = '20261201_0107'\n"
+                    f"from alembic import op\nrevision = '20991231_9999'\ndown_revision = {installed_head()!r}\n"
                     "MIGRATION_COMPATIBILITY = 'additive'\ndef upgrade():\n"
                     "    op.execute('CREATE TABLE fallback_successor(value INTEGER)')\n", encoding='utf-8')
                 patched.setattr(migrations, 'alembic_dir', lambda: graph)
@@ -594,7 +593,7 @@ def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, un
                     else:
                         assert prepare.device_storage.state == 'waiting'
                         assert not getattr(prepare, 'device_staged_generation', None)
-                        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+                        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
                         assert read_compatibility_epoch(db) == 4
                         assert cut._phase(db)['phase'] == 'uninspected'
                         assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
@@ -762,7 +761,7 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
             assert prepare.device_storage.state == 'unusable'
             assert not getattr(prepare, 'device_staged_generation', None)
             with closing(sqlite3.connect(selected.as_uri() + '?mode=ro', uri=True)) as db:
-                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
                 assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
             if protected:
                 assert private.read_bytes() == contents
@@ -837,7 +836,7 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
         with closing(sqlite3.connect(registry)) as db:
             from storage.compatibility import read_compatibility_epoch
             assert read_compatibility_epoch(db) == 4
-            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
             assert cut._phase(db)['phase'] == 'uninspected'
             assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
         assert not restarts
@@ -1001,7 +1000,7 @@ def test_lazy_ensure_on_existing_parent_stays_until_service_moves_empty_home(tmp
     monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: alias)
     try:
         with factory.get_cached_sqlite_engine().connect() as conn:
-            assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == '20261201_0107'
+            assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == installed_head()
         with factory.try_admitted_sqlite_writer() as conn:
             assert conn.exec_driver_sql('PRAGMA busy_timeout').scalar_one() == 0
     finally:

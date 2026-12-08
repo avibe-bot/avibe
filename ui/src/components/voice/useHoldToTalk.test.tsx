@@ -64,6 +64,7 @@ const native = vi.hoisted(() => ({
   permission: vi.fn(),
   capture: vi.fn(() => false),
   prepare: vi.fn(async () => true),
+  keepAwake: vi.fn(async (_enabled: boolean) => true),
   /** The App recognises holds itself (`voiceHold`), what it answers to a list of surfaces, the
    *  takes the page refused, and what listens to its word about a press. */
   hold: vi.fn(() => false),
@@ -143,6 +144,7 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   nativeVoicePermission: native.permission,
   hasNativeVoiceCapture: native.capture,
   nativeVoiceCapturePrepare: native.prepare,
+  nativeVoiceCaptureKeepAwake: native.keepAwake,
   hasNativeVoiceHold: native.hold,
   nativeVoiceHoldSurfaces: native.surfaces,
   nativeVoiceHoldReject: native.reject,
@@ -2254,9 +2256,11 @@ describe('a hold the iOS App recognises', () => {
     await speak('不要了');
     // The cue itself was the App's.
     expect(native.impact).not.toHaveBeenCalled();
-    move(el, 500 - 81);
+    // Move onto the Cancel target directly above the surface center, then back home.
+    const cancelTarget = hold.geo!.t.cancel;
+    move(el, hold.geo!.rootBottom - cancelTarget.b, hold.geo!.rootLeft + cancelTarget.x);
     expect(hold.phase).toBe('armed');
-    move(el, 500 - 59);
+    move(el, 500, 150);
     expect(hold.phase).toBe('recording');
     expect(native.impact.mock.calls.map(([style]) => style)).toEqual(['rigid', 'soft']);
     expect(native.selection).not.toHaveBeenCalled();
@@ -2395,5 +2399,682 @@ describe('App Lock cancels held voice rather than preserving an interruption', (
       up(el); await act(async () => pipeline.takes.at(-1)!.resolve('fresh words'));
       expect(send).toHaveBeenCalledWith('fresh words', expect.anything());
     } finally { Reflect.deleteProperty(window, '__AVIBE_VOICE_LOCK__'); }
+  });
+});
+
+describe('slide-to-Edit and slide-to-Lock arc', () => {
+  const PHONE_BOX = new DOMRect(16, 768, 358, 60);
+  const pointOf = (target: 'cancel' | 'lock' | 'edit') => {
+    const g = hold.geo!;
+    const pt = g.t[target];
+    return { x: g.rootLeft + pt.x, y: g.rootBottom - pt.b };
+  };
+  const mountArc = async (options: Partial<HoldToTalkOptions> = {}) => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    return mount({
+      arcAnchor: () => PHONE_BOX,
+      bounds: () => PHONE_BOX,
+      ...options,
+    });
+  };
+
+  const startArcHold = async (el: HTMLElement, pointerType: 'touch' | 'mouse' = 'touch') => {
+    down(el, 798, pointerType);
+    await elapse(pointerType === 'mouse' ? 350 : 200);
+    await flush();
+    await elapse(0);
+    await flush();
+  };
+
+  beforeEach(() => {
+    native.keepAwake.mockClear();
+  });
+
+  it('tracks holding over Cancel, Lock, and Edit with hysteresis, and a released slide onto Cancel is not undoable', async () => {
+    const el = await mountArc();
+    await startArcHold(el, 'touch');
+    await speak('测试一下');
+    expect(hold.phase).toBe('recording');
+    expect(hold.over).toBe('home');
+
+    // Slide onto Lock (up-left): phase stays recording (not armed), over is lock.
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    expect(hold.over).toBe('lock');
+    expect(hold.phase).toBe('recording');
+
+    // Hysteresis: moving 50 px away from Lock (< 58 px leave radius) keeps Lock active; 62 px leaves it.
+    move(el, lock.y + 50, lock.x);
+    expect(hold.over).toBe('lock');
+    move(el, lock.y + 62, lock.x);
+    expect(hold.over).toBe('home');
+
+    // Slide onto Edit (up-right): phase stays recording, over is edit.
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    expect(hold.over).toBe('edit');
+    expect(hold.phase).toBe('recording');
+
+    // Slide onto Cancel (straight up): arms cancel, release cancels with NO undo.
+    const cancel = pointOf('cancel');
+    move(el, cancel.y, cancel.x);
+    expect(hold.over).toBe('cancel');
+    expect(hold.phase).toBe('armed');
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: cancel.x, clientY: cancel.y });
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('cancelled');
+    expect(hold.canUndoCancel).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('locks on release over Lock, keeps screen awake, and sends on tap Send', async () => {
+    const releaseWakeLock = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: vi.fn(async () => ({ release: releaseWakeLock })) },
+    });
+    try {
+      const el = await mountArc();
+      await startArcHold(el, 'touch');
+      await speak('继续说话');
+      const lock = pointOf('lock');
+      move(el, lock.y, lock.x);
+      fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+
+      expect(hold.phase).toBe('locked');
+      expect(hold.over).toBe('home');
+      expect(native.keepAwake).toHaveBeenCalledWith(true);
+      await flush();
+
+      // Still recording hands-free; tap Send finishes and sends.
+      await elapse(1_000);
+      act(() => hold.sendLocked());
+      expect(hold.phase).toBe('settling');
+      expect(pipeline.takes[0].finish).toHaveBeenCalledTimes(1);
+      await act(async () => pipeline.takes[0].resolve('继续说话，整理好了'));
+      await flush();
+
+      expect(send).toHaveBeenCalledWith('继续说话，整理好了', { input: 'voice' });
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('sent');
+      expect(native.keepAwake).toHaveBeenCalledWith(false);
+      expect(releaseWakeLock).toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(navigator, 'wakeLock');
+    }
+  });
+
+  it('cancels a locked take at once with 5 s Undo that brings it back locked, and drops it after 5 s', async () => {
+    const el = await mountArc();
+    await startArcHold(el, 'touch');
+    await speak('第一句');
+    await elapse(4_000);
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+    expect(hold.seconds).toBe(4);
+
+    // Tap Cancel while locked: stops mic immediately, shows undoable cancelled state.
+    act(() => hold.cancelLocked());
+    expect(pipeline.takes[0].abort).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('cancelled');
+    expect(hold.canUndoCancel).toBe(true);
+
+    // Undo within 5 s: restores locked phase with prior words and clock, resumes recording.
+    await elapse(2_000);
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('locked');
+    expect(hold.canUndoCancel).toBe(false);
+    expect(hold.text).toBe('第一句');
+    expect(hold.seconds).toBe(4);
+    expect(pipeline.takes).toHaveLength(2);
+
+    // Speaking more appends to the prior words and sends combined text.
+    await act(async () => pipeline.takes[1].input.onPreviewParts?.({ text: '第二句', stash: '' }));
+    expect(hold.text).toBe('第一句第二句');
+    act(() => hold.sendLocked());
+    await act(async () => pipeline.takes[1].resolve('第二句。'));
+    await flush();
+    expect(send).toHaveBeenCalledWith('第一句第二句。', { input: 'voice' });
+
+    // Cancel again and let the 5 s window expire: undo is gone and outcome clears.
+    await startArcHold(el, 'touch');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    expect(hold.canUndoCancel).toBe(true);
+    await elapse(5_000);
+    expect(hold.canUndoCancel).toBe(false);
+    expect(hold.outcome).toBeNull();
+  });
+
+  it('edits from the composer: fires onEditStart on release, tidies via the same pass, lands in draft without sending, and falls back to raw on tidy failure', async () => {
+    const onEditStart = vi.fn();
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEditStart, onEdit });
+    await startArcHold(el, 'touch');
+    await speak('嗯那个明天三点开会');
+    await elapse(600);
+
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+
+    // Focus callback fired synchronously inside pointerup; settling for edit.
+    expect(onEditStart).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('settling');
+    expect(hold.settleFor).toBe('edit');
+    expect(pipeline.takes[0].finish).toHaveBeenCalledTimes(1);
+
+    await act(async () => pipeline.takes[0].resolve('明天三点开会。'));
+    await flush();
+    expect(onEdit).toHaveBeenCalledWith('明天三点开会。');
+    expect(send).not.toHaveBeenCalled();
+    expect(hold.phase).toBe('idle');
+
+    // Tidy failure falls back to the raw words already heard.
+    onEdit.mockClear();
+    await startArcHold(el, 'touch');
+    await speak('原始转写内容');
+    await elapse(600);
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+    await act(async () => pipeline.takes[1].reject(new VoiceTranscriptionError('unavailable')));
+    await flush();
+    expect(onEdit).toHaveBeenCalledWith('原始转写内容');
+    expect(hold.phase).toBe('idle');
+  });
+
+  it('edits from the avatar in place: settles into editing phase with tidied editText and sends with voice metadata', async () => {
+    const onEditStart = vi.fn();
+    const el = await mountArc({ inlineEdit: true, onEditStart });
+    await startArcHold(el, 'touch');
+    await speak('帮我查一下航班');
+    await elapse(600);
+
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+    expect(onEditStart).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('settling');
+    expect(hold.settleFor).toBe('edit');
+
+    await act(async () => pipeline.takes[0].resolve('帮我查一下明早的航班。'));
+    await flush();
+    expect(hold.phase).toBe('editing');
+    expect(hold.editText).toBe('帮我查一下明早的航班。');
+
+    act(() => hold.setEditText('帮我查一下明早 9:40 的航班。'));
+    await act(async () => hold.sendEdited());
+    await flush();
+    expect(send).toHaveBeenCalledWith('帮我查一下明早 9:40 的航班。', { input: 'voice' });
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('sent');
+  });
+
+  it('keeps words on locked interruption (backgrounding / touch blur), while desktop locked survives window blur', async () => {
+    // Touch locked: window blur (screen lock / Control Center) interrupts keeping words.
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    await speak('被打断前说的话');
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    act(() => window.dispatchEvent(new Event('blur')));
+    expect(pipeline.takes[0].finish).toHaveBeenCalledTimes(1);
+    await act(async () => pipeline.takes[0].resolve('被打断前说的话'));
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.interruptReason).toBe('system');
+    expect(hold.text).toBe('被打断前说的话');
+
+    // Cancel while interrupted is also undoable for 5 s.
+    act(() => hold.cancelLocked());
+    expect(hold.phase).toBe('idle');
+    expect(hold.canUndoCancel).toBe(true);
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.text).toBe('被打断前说的话');
+    act(() => hold.discard());
+    cleanup();
+
+    // Desktop mouse locked: window blur does NOT interrupt (user can switch windows while dictating).
+    const desktopEl = await mountArc({
+      gesture: (p) => (p === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+      inlineEdit: true,
+    });
+    await startArcHold(desktopEl, 'mouse');
+    await speak('桌面切换窗口继续录');
+    const deskLock = pointOf('lock');
+    move(desktopEl, deskLock.y, deskLock.x);
+    fireEvent.pointerUp(desktopEl, { pointerId: 1, clientX: deskLock.x, clientY: deskLock.y });
+    expect(hold.phase).toBe('locked');
+
+    act(() => window.dispatchEvent(new Event('blur')));
+    expect(hold.phase).toBe('locked');
+
+    // Moving mouse outside both box and arc while holding sets over='away' and arms cancel.
+    act(() => hold.discard());
+    await startArcHold(desktopEl, 'mouse');
+    move(desktopEl, 10, 10);
+    expect(hold.over).toBe('away');
+    expect(hold.phase).toBe('armed');
+    fireEvent.pointerUp(desktopEl, { pointerId: 1, clientX: 10, clientY: 10 });
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('cancelled');
+  });
+
+  it('caps a locked take at 5 minutes (300 s), keeping the words in interrupted state', async () => {
+    const el = await mountArc();
+    await startArcHold(el, 'touch');
+    await speak('说了很长一段话');
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    // Advance 299 s: still locked (in the last-30s warning window).
+    await elapse(299_000);
+    expect(hold.phase).toBe('locked');
+    expect(hold.seconds).toBe(299);
+
+    // Reaching 300 s ends the take automatically, keeping the words.
+    await elapse(1_000);
+    expect(pipeline.takes[0].finish).toHaveBeenCalledTimes(1);
+    await act(async () => pipeline.takes[0].resolve('说了很长一段话。'));
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.interruptReason).toBe('cap');
+    expect(hold.text).toBe('说了很长一段话。');
+  });
+
+  it('starts directly in locked mode via startLocked (VoiceOver accessibility action)', async () => {
+    await mountArc();
+    await act(async () => { await hold.startLocked(); });
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('locked');
+    expect(pipeline.takes).toHaveLength(1);
+    expect(native.keepAwake).toHaveBeenCalledWith(true);
+  });
+
+  it('recovers pending prior words when an undo-resumed non-live take finishes silently', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    // Simulate live recognition unavailable so no interim text is present before cancel.
+    await act(async () => { pipeline.takes[0].input.onLiveChange?.(false); });
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    act(() => hold.cancelLocked());
+    expect(hold.canUndoCancel).toBe(true);
+    // Undo resumes a fresh take while take[0] is still transcribing in the background.
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('locked');
+    expect(pipeline.takes).toHaveLength(2);
+
+    // User says nothing new and taps Send; take[1] rejects with empty, take[0] finishes with words.
+    act(() => hold.sendLocked());
+    await act(async () => {
+      pipeline.takes[1].reject(new VoiceTranscriptionError('empty', 'nothing heard'));
+      pipeline.takes[0].resolve('刚才那段没有丢');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('刚才那段没有丢', { input: 'voice' });
+    expect(hold.outcome).toBe('sent');
+  });
+
+  it('keeps kept recordings on empty interrupted sendLocked, keeps edit-send in edit card, and ignores IME Esc', async () => {
+    let resolveSend!: (ok: boolean) => void;
+    send.mockImplementation(() => new Promise<boolean>((r) => { resolveSend = r; }));
+
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    // Drop with no words -> interrupted empty.
+    await act(async () => { pipeline.takes[0].reject(new VoiceTranscriptionError('failed', 'offline')); });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.text).toBe('');
+    // Tapping sendLocked while empty must NOT abort the kept recording.
+    act(() => hold.sendLocked());
+    expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
+    expect(hold.phase).toBe('interrupted');
+
+    // Esc on interrupted routes through cancelLocked (5s undo) instead of immediate permanent abort.
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(hold.phase).toBe('idle');
+    expect(hold.canUndoCancel).toBe(true);
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('interrupted');
+    act(() => hold.discard());
+
+    // Edit-send stays in edit-send settling state until send completes, and ignores IME composing Esc.
+    await startArcHold(el, 'touch');
+    await speak('需要修改的句子');
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+    await act(async () => pipeline.takes[1].resolve('需要修改的句子'));
+    await flush();
+    expect(hold.phase).toBe('editing');
+
+    // IME composing Esc must NOT cancel editing.
+    const imeEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true });
+    Object.defineProperty(imeEsc, 'isComposing', { value: true });
+    act(() => { window.dispatchEvent(imeEsc); });
+    expect(hold.phase).toBe('editing');
+
+    act(() => hold.setEditText('改好了的句子'));
+    act(() => hold.sendEdited());
+    expect(hold.phase).toBe('settling');
+    expect(hold.settleFor).toBe('edit-send');
+    expect(hold.editText).toBe('改好了的句子');
+
+    await act(async () => { resolveSend(true); });
+    await flush();
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('sent');
+  });
+
+  it('preserves earlier non-live prior promises across repeated Cancel/Undo and combines prior words on retry', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    await act(async () => { pipeline.takes[0].input.onLiveChange?.(false); });
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    // First Cancel → Undo (non-live take[0] finalizing in background).
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    expect(pipeline.takes).toHaveLength(2);
+    await act(async () => { pipeline.takes[1].input.onLiveChange?.(false); });
+
+    // Second Cancel → Undo (composes take[0] + take[1] promises).
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    expect(pipeline.takes).toHaveLength(3);
+
+    // Send on take[2]: all three segments combine in order and both prior takes are marked landed.
+    act(() => hold.sendLocked());
+    await act(async () => {
+      pipeline.takes[0].resolve('第一段');
+      pipeline.takes[1].resolve('第二段');
+      pipeline.takes[2].resolve('第三段');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('第一段第二段第三段', { input: 'voice' });
+    expect(pipeline.takes[0].landed).toHaveBeenCalledTimes(1);
+    expect(pipeline.takes[1].landed).toHaveBeenCalledTimes(1);
+    expect(pipeline.takes[2].landed).toHaveBeenCalledTimes(1);
+
+    // Retry after an undo-resumed take fails combines prior words with the retried words.
+    send.mockClear();
+    await startArcHold(el, 'touch');
+    await speak('前半句');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const resumed = pipeline.takes[pipeline.takes.length - 1];
+    resumed.retry.mockResolvedValue('后半句');
+    await act(async () => { resumed.reject(new VoiceTranscriptionError('failed', 'offline')); });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+
+    await act(async () => { hold.retry(); });
+    await flush();
+    expect(send).toHaveBeenCalledWith('前半句后半句', { input: 'voice' });
+  });
+
+  it('preserves restored words if Send arrives before replacement mic startup, and sets aside retained prior takes on cancelSettling', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    await speak('撤销前已经说完');
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+
+    // Delay replacement mic startup so Send arrives while !current.started.
+    pipeline.startMs = 200;
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('locked');
+    act(() => hold.sendLocked());
+    await flush();
+    expect(send).toHaveBeenCalledWith('撤销前已经说完', { input: 'voice' });
+    expect(hold.outcome).toBe('sent');
+    await elapse(250);
+    await flush();
+    pipeline.startMs = 0;
+
+    // Non-live Cancel → Undo → Send → cancelSettling releases both replacement and retained prior take.
+    send.mockClear();
+    pipeline.keepOnSetAside = true;
+    await startArcHold(el, 'touch');
+    const priorTake = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorTake.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const replacement = pipeline.takes[pipeline.takes.length - 1];
+    act(() => hold.sendLocked());
+    expect(hold.phase).toBe('settling');
+
+    await act(async () => { hold.cancelSettling?.(); });
+    await flush();
+    expect(replacement.setAside).toHaveBeenCalledTimes(1);
+    expect(priorTake.setAside).toHaveBeenCalledTimes(1);
+    expect(hold.outcome).toBe('kept');
+  });
+
+  it('combines mixed non-live/live Cancel/Undo segments, detaches prior takes on unmount, and preserves Edit intent on retry', async () => {
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEdit });
+
+    // Non-live take[0] -> Cancel -> Undo -> live take[1] -> Cancel -> Undo -> take[2] -> Send.
+    await startArcHold(el, 'touch');
+    const lock = pointOf('lock');
+    await act(async () => { pipeline.takes[0].input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    await speak('第二段');
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    act(() => hold.sendLocked());
+    await act(async () => {
+      pipeline.takes[0].resolve('第一段');
+      pipeline.takes[2].resolve('第三段');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('第一段第二段第三段', { input: 'voice' });
+
+    // Edit on a non-live take fails transcription -> Retry lands in onEdit instead of sending.
+    send.mockClear();
+    await startArcHold(el, 'touch');
+    await elapse(600);
+    const editTake = pipeline.takes[pipeline.takes.length - 1];
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+    editTake.retry.mockResolvedValue('重试后的编辑文字');
+    await act(async () => { editTake.reject(new VoiceTranscriptionError('failed', 'offline')); });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    await act(async () => { hold.retry(); });
+    await flush();
+    expect(onEdit).toHaveBeenCalledWith('重试后的编辑文字');
+    expect(send).not.toHaveBeenCalled();
+
+    // Unmounting while a non-live Cancel -> Undo take is live detaches both replacement and priorTake.
+    await startArcHold(el, 'touch');
+    const priorForUnmount = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorForUnmount.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const replacementForUnmount = pipeline.takes[pipeline.takes.length - 1];
+    cleanup();
+    expect(priorForUnmount.detach).toHaveBeenCalledTimes(1);
+    expect(replacementForUnmount.detach).toHaveBeenCalledTimes(1);
+  });
+
+  it('detaches a failed non-live prior segment on send and aborts interrupted nested priorTakes when undo expires', async () => {
+    const el = await mountArc({ inlineEdit: true });
+    await startArcHold(el, 'touch');
+    const lock = pointOf('lock');
+    const failedPrior = pipeline.takes[0];
+    await act(async () => { failedPrior.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const secondTake = pipeline.takes[1];
+    act(() => hold.sendLocked());
+    await act(async () => {
+      failedPrior.reject(new VoiceTranscriptionError('failed', 'offline'));
+      secondTake.resolve('后半段成功了');
+    });
+    await flush();
+    expect(send).toHaveBeenCalledWith('后半段成功了', { input: 'voice' });
+    // Failed prior segment is detached for pending-voice recovery instead of deleted by landed().
+    expect(failedPrior.detach).toHaveBeenCalledTimes(1);
+    expect(failedPrior.landed).not.toHaveBeenCalled();
+
+    // Non-live Cancel -> Undo -> interrupted -> Cancel -> undo expires aborts nested priorTake too.
+    await startArcHold(el, 'touch');
+    const nestedPrior = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { nestedPrior.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    const interruptedResumed = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => {
+      nestedPrior.resolve('前段');
+      interruptedResumed.reject(new VoiceTranscriptionError('failed', 'offline'));
+    });
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+
+    act(() => hold.cancelLocked());
+    await elapse(5_000);
+    expect(nestedPrior.abort).toHaveBeenCalledTimes(1);
+    expect(interruptedResumed.abort).toHaveBeenCalledTimes(1);
+  });
+
+  it('awaits pending non-live prior transcription before landing Send or Edit after interrupted Undo fallback', async () => {
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEdit });
+
+    // 1) Send path: non-live seg 1 -> Cancel -> Undo -> live seg 2 -> Cancel -> competing mic -> Undo -> immediate Send.
+    await startArcHold(el, 'touch');
+    const lock = pointOf('lock');
+    const priorForSend = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorForSend.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    await speak('第二段');
+    act(() => hold.cancelLocked());
+
+    pipeline.captureActive = true;
+    try {
+      act(() => hold.undoCancel());
+      expect(hold.phase).toBe('interrupted');
+      expect(hold.text).toBe('第二段');
+
+      // Tap Send before segment 1's background HTTP transcription finishes: must wait in settling.
+      act(() => hold.sendLocked());
+      expect(hold.phase).toBe('settling');
+      expect(send).not.toHaveBeenCalled();
+      expect(priorForSend.landed).not.toHaveBeenCalled();
+
+      await act(async () => { priorForSend.resolve('第一段'); });
+      await flush();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith('第一段第二段', { input: 'voice' });
+      expect(priorForSend.landed).toHaveBeenCalledTimes(1);
+      expect(hold.outcome).toBe('sent');
+    } finally {
+      pipeline.captureActive = false;
+    }
+
+    // 2) Edit path: same sequence, immediate Edit before segment 1 finishes; also survives another Cancel -> Undo.
+    send.mockClear();
+    onEdit.mockClear();
+    await startArcHold(el, 'touch');
+    const priorForEdit = pipeline.takes[pipeline.takes.length - 1];
+    await act(async () => { priorForEdit.input.onLiveChange?.(false); });
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    await speak('后半句');
+    act(() => hold.cancelLocked());
+
+    pipeline.captureActive = true;
+    try {
+      act(() => hold.undoCancel());
+      expect(hold.phase).toBe('interrupted');
+      // Another Cancel -> Undo while interrupted keeps awaiting the pending prior promise.
+      act(() => hold.cancelLocked());
+      act(() => hold.undoCancel());
+      expect(hold.phase).toBe('interrupted');
+
+      act(() => hold.editLocked());
+      expect(hold.phase).toBe('settling');
+      expect(hold.settleFor).toBe('edit');
+      expect(onEdit).not.toHaveBeenCalled();
+      expect(priorForEdit.landed).not.toHaveBeenCalled();
+
+      await act(async () => { priorForEdit.resolve('前半句'); });
+      await flush();
+      expect(onEdit).toHaveBeenCalledTimes(1);
+      expect(onEdit).toHaveBeenCalledWith('前半句后半句');
+      expect(send).not.toHaveBeenCalled();
+      expect(priorForEdit.landed).toHaveBeenCalledTimes(1);
+    } finally {
+      pipeline.captureActive = false;
+    }
   });
 });

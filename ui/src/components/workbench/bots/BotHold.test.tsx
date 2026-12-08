@@ -16,6 +16,7 @@ import { MOUSE_HOLD_GESTURE } from '../../voice/useHoldToTalk';
 const hold = vi.hoisted(() => ({
   phase: 'idle' as string,
   discard: vi.fn(),
+  sendLocked: vi.fn(),
   options: null as null | {
     context?: () => unknown;
     gesture?: ((pointerType: string) => unknown) | unknown;
@@ -33,7 +34,7 @@ vi.mock('../../voice/useHoldToTalk', async (importOriginal) => ({
       onPointerDown: () => {}, onPointerMove: () => {}, onPointerUp: () => {}, onPointerCancel: () => {},
       onLostPointerCapture: () => {}, onClick: () => {}, onContextMenu: () => {},
     },
-    sendInterrupted: () => {}, retry: () => {}, discard: hold.discard, dismiss: () => {},
+    sendInterrupted: () => {}, sendLocked: hold.sendLocked, retry: () => {}, discard: hold.discard, dismiss: () => {},
   }),
 }));
 vi.mock('../../../context/ApiContext', async (importOriginal) => ({
@@ -108,6 +109,7 @@ describe('the hold every Bot avatar shares', () => {
     cleanup();
     hold.phase = 'idle';
     hold.discard.mockReset();
+    hold.sendLocked.mockReset();
     hold.listSessionMessages.mockReset();
   });
 
@@ -145,5 +147,16 @@ describe('the hold every Bot avatar shares', () => {
     const gesture = hold.options?.gesture as (pointerType: string) => unknown;
     expect(gesture('mouse')).toEqual(MOUSE_HOLD_GESTURE);
     expect(gesture('touch')).toEqual({});
+  });
+
+  it('renders a clickable Send avatar above the z-40 shield while a strip take is locked', () => {
+    const { getByText, getByRole, rerender } = render(view([pm, cso]));
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
+    hold.phase = 'locked';
+    rerender(view([pm, cso]));
+    const sendBtn = getByRole('button', { name: 'voice.send' });
+    expect(sendBtn.className).toContain('z-50');
+    fireEvent.click(sendBtn);
+    expect(hold.sendLocked).toHaveBeenCalledTimes(1);
   });
 });

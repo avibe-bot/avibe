@@ -27,6 +27,16 @@ class MobileError(Exception):
         super().__init__(code)
 
 
+class PairedSourceLocked(MobileError):
+    """The live private seal read hit SQLite BUSY/LOCKED, not an identity failure."""
+    def __init__(self):
+        super().__init__('private_storage_unavailable', 503)
+
+
+class HeldPollStillLocked(PairedSourceLocked):
+    """Only a held claim which exhausted its contention allowance gets a short retry floor."""
+
+
 class ChannelRegistryUnavailable(MobileError):
     """The enabled channel's registry query failed, not a Health authorization decision."""
     def __init__(self):

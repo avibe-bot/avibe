@@ -75,10 +75,16 @@ def test_shared_contract_vectors_cover_closed_shapes_and_terminal_receipts():
 
 
 @pytest.fixture()
-def isolated_state(monkeypatch, tmp_path, precut_registry):
+def isolated_state(monkeypatch, tmp_path, historical_parent_writer):
+    from config import paths
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    historical_parent_writer(paths.get_sqlite_state_path())
     ensure_sqlite_state()
-    engine = create_sqlite_engine()
+    _seed_schedule_session(create_sqlite_engine())
+    return tmp_path
+
+
+def _seed_schedule_session(engine):
     with engine.begin() as conn:
         conn.execute(
             agent_sessions.insert().values(
@@ -106,7 +112,6 @@ def isolated_state(monkeypatch, tmp_path, precut_registry):
                 last_active_at="2026-11-16T14:00:00Z",
             )
         )
-    return tmp_path
 
 
 def _create(*, operation_id: str = "wake-up", now: datetime = NOW, expires_in: int = 300):
@@ -187,6 +192,7 @@ def test_first_schedule_claim_requires_originating_session_read_access(isolated_
     assert allowed["request"]["operationId"] == "wake-up"
 
 
+@pytest.mark.parametrize('registry_shape', ['installed', 'table', 'column'], indirect=True)
 def test_create_is_canonical_session_bound_idempotent_and_conflict_safe(isolated_state):
     created = _create()
     retried = _create()

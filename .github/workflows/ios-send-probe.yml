@@ -1,0 +1,481 @@
+name: ios-send-probe
+run-name: ios-send-probe
+
+# Release lead only. Build a master-ancestor App and UI test before exposing the demo
+# credentials. No raw output, screen capture, or artifacts from the signed-in phase.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Exact 40-character lowercase commit SHA (must be an ancestor of origin/master)"
+        required: true
+        type: string
+      instance_url:
+        description: "Public HTTPS origin of the CI demo instance"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-send-probe
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  send-probe:
+    if: github.ref == 'refs/heads/master'
+    runs-on: xcode-27
+    environment: ios-real-pairing
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify master dispatch, exact source_sha ancestor, inputs, and toolchain
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/master" ]
+          umask 077
+          work="$RUNNER_TEMP/ios-send-probe"
+          mkdir "$work"
+          # Use the workflow revision for the public-output boundary, not the App source SHA.
+          git show "$GITHUB_SHA:ios/scripts/send_probe.py" > "$work/send_probe.py"
+          # Same origin policy as first-open-rounds. Read dispatch inputs privately
+          # rather than exposing unvalidated values in the step's printed env metadata.
+          if ! /usr/bin/python3 -I - "$work" >/dev/null 2>&1 <<'VALIDATE'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+          sha = inputs["source_sha"]
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              sys.exit(1)
+          raw_url = inputs["instance_url"]
+          if not raw_url or raw_url != raw_url.strip() or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw_url):
+              sys.exit(1)
+          parsed = urlparse(raw_url)
+          if parsed.scheme != "https" or parsed.username is not None or parsed.password is not None:
+              sys.exit(1)
+          if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+              sys.exit(1)
+          host = parsed.hostname or ""
+          if not host or "." not in host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              sys.exit(1)
+          if host.startswith((".", "-")) or host.endswith((".", "-")) or ".." in host:
+              sys.exit(1)
+          # Match the origin syntax of first-open rounds, but send only to approved CI demos.
+          approved = {"health-demo-app.avibe.bot", "demo-app.avibe.bot"}
+          if host not in approved or parsed.port is not None:
+              sys.exit(1)
+          work = Path(sys.argv[1])
+          (work / "origin").write_text(f"https://{host}", encoding="ascii")
+          (work / "sha").write_text(sha, encoding="ascii")
+          VALIDATE
+          then
+            echo "::error::Expected an exact lowercase source SHA and a clean public HTTPS origin."
+            exit 1
+          fi
+          sha="$(< "$work/sha")"
+          git merge-base --is-ancestor "$sha" origin/master 2>/dev/null
+          git checkout --detach "$sha" >/dev/null 2>&1
+          [ "$(git rev-parse HEAD)" = "$sha" ]
+          grep -qF 'testSendWithKeyboardUp' ios/AvibeRealGateUITests/SendProbeUITests.swift 2>/dev/null
+          grep -qF 'AvibeDirectBindDelayMs' ios/Avibe/DirectPathController.swift
+          grep -qF 'AvibeDirectPathMode' ios/Avibe/DirectPathController.swift
+          for hook in AvibeCookieProbes "Cookie probe:" "Sign-in guard:"; do
+            grep -qF "$hook" ios/Avibe/AwaitingUserDiagnostics.swift
+          done
+          [ -d "$DEVELOPER_DIR" ]
+          [ "$(xcodebuild -version 2>/dev/null | head -n 1)" = "Xcode 27.2" ]
+          [ "$(xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null)" = "27.2" ]
+
+      - name: Flip DeviceChannelRelease.shipsV1 to true (job-only patch)
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("ios/Avibe/DeviceLink.swift")
+          text = path.read_text(encoding="utf-8")
+          off = "    static let shipsV1 = false"
+          on = "    static let shipsV1 = true"
+          counts = (text.count(off), text.count(on))
+          if counts == (1, 0):
+              path.write_text(text.replace(off, on, 1), encoding="utf-8")
+          elif counts == (0, 1):
+              print("DeviceChannelRelease.shipsV1 already on")
+          else:
+              raise SystemExit(f"Expected exactly one shipsV1 declaration, found false={counts[0]} true={counts[1]}")
+          PY
+
+      - name: Verify DeviceChannelRelease.shipsV1 is true
+        run: |
+          set -euo pipefail
+          [ "$(grep -cE '^[[:space:]]*static let shipsV1 = true$' ios/Avibe/DeviceLink.swift)" = 1 ]
+          ! grep -qE '^[[:space:]]*static let shipsV1 = false$' ios/Avibe/DeviceLink.swift
+
+      - name: Prepare published iroh App artifact
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib > /dev/null 2>&1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          package-manager-cache: false
+
+      - name: Build bundled mobile UI
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          npm ci > /dev/null 2>&1
+          npm run build:mobile > /dev/null 2>&1
+
+      - name: Generate license notices and verify mobile bundle
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip > /dev/null 2>&1
+          ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp > /dev/null 2>&1
+
+      - name: Build the Debug App and AvibeRealGateUITests
+        id: debug-build
+        run: |
+          set -euo pipefail
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
+          work="$RUNNER_TEMP/ios-send-probe"
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$work/Debug" \
+            -parallel-testing-enabled NO \
+            ARCHS=arm64 \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build-for-testing > /dev/null 2>&1
+          ios/scripts/verify_iroh_app_product.sh \
+            ios/Avibe/IrohLib \
+            "$work/Debug/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
+            "$work/Debug/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" \
+            YES > /dev/null 2>&1
+          # Positive control for the Release check below: the Debug App carries every hook.
+          debug_app="$work/Debug/Build/Products/Debug-iphonesimulator/Avibe.app"
+          carries=true
+          for hook in "${DEBUG_ONLY_HOOKS[@]}"; do
+            grep -r -a -F -l "$hook" "$debug_app" >/dev/null || carries=false
+          done
+          echo "[release-proof] debug build carries the hooks=$carries"
+          if [ "$carries" != true ]; then
+            echo "::error::The Debug App does not contain every DEBUG-only hook; the Release check below would prove nothing"
+            exit 1
+          fi
+
+      - name: Build the Release App (unsigned) and prove it excludes the hooks
+        run: |
+          set -euo pipefail
+          # The retired cookie experiment is gone from every tracked file, tests and docs included.
+          # Each string is spelled in two pieces here, so this file does not carry it either.
+          RETIRED=("_flush""CookiesToDiskWithCompletionHandler" "AvibeCookie""FlushBeforeSignedIn"
+            "AvibeSession""Probe" "Cookie"" flush:" "Session"" probe:")
+          retired_found=0
+          for retired in "${RETIRED[@]}"; do
+            code=0
+            git grep -a -q -F -e "$retired" -- . || code=$?
+            if [ "$code" = 0 ]; then
+              retired_found=1
+            elif [ "$code" != 1 ]; then
+              echo "::error::The tree could not be searched for the retired experiment"
+              exit 1
+            fi
+          done
+          if [ "$retired_found" = 1 ]; then
+            echo "[release-proof] tree excludes the retired experiment=false"
+            echo "::error::A tracked file still carries the retired cookie experiment"
+            exit 1
+          fi
+          echo "[release-proof] tree excludes the retired experiment=true"
+          DEBUG_ONLY_HOOKS=(AvibeDirectBindDelayMs AvibeDirectPathMode AvibeCookieProbes "Cookie probe:")
+          work="$RUNNER_TEMP/ios-send-probe"
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme Avibe \
+            -configuration Release \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$work/Release" \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build > /dev/null 2>&1 || {
+              echo "::error::The unsigned Release simulator build failed"
+              exit 1
+            }
+          app="$work/Release/Build/Products/Release-iphonesimulator/Avibe.app"
+          [ -f "$app/Avibe" ]
+          # Each search on its own, by exit status: 0 found, 1 not found, anything else is an error
+          # (an unreadable file must not read as "not found").
+          strings -a "$app/Avibe" > "$work/release-strings.txt"
+          # Every search for every hook must say "not found" (1); a 0 is a hook, anything else an error.
+          found=0
+          unreadable=0
+          for hook in "${DEBUG_ONLY_HOOKS[@]}"; do
+            binary=0
+            grep -F -q "$hook" "$work/release-strings.txt" || binary=$?
+            bundle=0
+            grep -r -a -F -l "$hook" "$app" > /dev/null || bundle=$?
+            for code in "$binary" "$bundle"; do
+              if [ "$code" = 0 ]; then
+                found=1
+              elif [ "$code" != 1 ]; then
+                unreadable=1
+              fi
+            done
+          done
+          rm -f "$work/release-strings.txt"
+          if [ "$found" = 1 ]; then
+            echo "[release-proof] release build excludes the hooks=false"
+            echo "::error::The Release App contains a DEBUG-only hook or the probes' log text"
+            exit 1
+          elif [ "$unreadable" = 1 ]; then
+            echo "::error::The Release App could not be searched for the hooks"
+            exit 1
+          else
+            echo "[release-proof] release build excludes the hooks=true"
+          fi
+
+      - name: Check the pinned runtime's inventory and prepare the prebuilt test
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ios-send-probe"
+          xcrun simctl list devicetypes --json > "$work/types.json" 2>/dev/null
+          xcrun simctl list devices available --json > "$work/devices.json" 2>/dev/null
+          /usr/bin/python3 -I - "$work" >/dev/null 2>&1 <<'PREPARE'
+          import json
+          import plistlib
+          import re
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          types = json.loads((work / "types.json").read_text())["devicetypes"]
+          devices = json.loads((work / "devices.json").read_text())["devices"][runtime]
+          allowlist = {"iphone-17e": "iPhone 17e", "iphone-18-pro-max": "iPhone 18 Pro Max", "ipad-a16": "iPad (A16)"}
+          for token, name in allowlist.items():
+              identifiers = {kind["identifier"] for kind in types if kind["name"] == name}
+              candidates = sorted(d["udid"] for d in devices if d.get("name") == name and d.get("isAvailable")
+                                  and d.get("deviceTypeIdentifier") in identifiers)
+              uuid = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+              if candidates and re.fullmatch(uuid, candidates[0]):
+                  (work / (token + ".target")).write_text(candidates[0], encoding="ascii")
+
+          products = work / "Debug/Build/Products"
+          app_info = products / "Debug-iphonesimulator/Avibe.app/Info.plist"
+          if plistlib.loads(app_info.read_bytes())["UIDeviceFamily"] != [1]:
+              sys.exit(1)
+          spec, = products.glob("AvibeRealGate*.xctestrun")
+          config = plistlib.loads(spec.read_bytes())
+          targets = [target for cfg in config.get("TestConfigurations", []) for target in cfg["TestTargets"]]
+          if not targets:
+              targets = [config["AvibeRealGateUITests"]]
+          ui_targets = [t for t in targets if t.get("BlueprintName") == "AvibeRealGateUITests" and t.get("UITargetAppPath")]
+          if len(ui_targets) != 1:
+              sys.exit(1)
+          # The result bundle is private and deleted. Do not retain automatic or custom attachments.
+          ui_targets[0].update(SystemAttachmentLifetime="keepNever", UserAttachmentLifetime="keepNever",
+                               PreferredScreenCaptureFormat="screenshot")
+          spec.write_bytes(plistlib.dumps(config))
+          (work / "spec").write_text(str(spec))
+          PREPARE
+          # Hosted runner only. The test still independently checks the on-screen keyboard.
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO >/dev/null 2>&1
+
+      - name: Sign in and run the prebuilt Send probe sequentially
+        id: probe
+        timeout-minutes: 44
+        env:
+          TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
+          TEST_RUNNER_GATE_PASSWORD: ${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/ios-send-probe"
+          [ -s "$work/spec" ] && [ -s "$work/origin" ]
+          # Only this step gets credentials. No checkout script is executed here; the only code
+          # from the source SHA that sees credentials is the already built UI test runner.
+          export TEST_RUNNER_GATE_INSTANCE_URL="$(< "$work/origin")"
+          spec="$(< "$work/spec")"
+          raw="$work/raw.log"
+          bundle="$work/Probe.xcresult"
+          uuid_pattern='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
+          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3}) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|conversation|composer|keyboard|send|confirmation))'
+
+          run_bounded() {
+            /usr/bin/python3 -I - "$@" <<'BOUNDED'
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          with subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, start_new_session=True) as child:
+              try:
+                  sys.exit(child.wait(timeout=int(sys.argv[1])))
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(child.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  sys.exit(124)
+          BOUNDED
+          }
+
+          blocked() {
+            printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=0 screen_h=0 verdict=blocked stage=%s\n' "$device" "$1" > "$work/$device.record"
+          }
+          clean_device() {
+            rm -rf "$raw" "$bundle"
+            if [[ "$sim" =~ $uuid_pattern ]]; then
+              run_bounded 20 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+              if run_bounded 40 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1; then
+                rm -f "$work/$device.sim"
+              fi
+            fi
+            sim=""
+          }
+
+          sim=""
+          trap clean_device EXIT
+          trap 'exit 1' INT TERM
+          for device in iphone-17e iphone-18-pro-max ipad-a16; do
+            # All three pinned devices are mandatory. Use only existing devices on this hosted
+            # runner; never create or silently substitute another model.
+            if [[ ! -s "$work/$device.target" ]]; then
+              blocked unavailable
+              continue
+            fi
+            if [[ -z "${TEST_RUNNER_GATE_EMAIL:-}" || -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]]; then
+              blocked config
+              continue
+            fi
+            sim="$(< "$work/$device.target")"
+            if ! [[ "$sim" =~ $uuid_pattern ]]; then
+              blocked simulator
+              sim=""
+              continue
+            fi
+            printf '%s\n' "$sim" > "$work/$device.sim"
+            run_bounded 20 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+            if ! run_bounded 40 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1 ||
+               ! run_bounded 150 /usr/bin/xcrun simctl bootstatus "$sim" -b >/dev/null 2>&1; then
+              blocked simulator
+              clean_device
+              continue
+            fi
+
+            status=0
+            TEST_RUNNER_SEND_PROBE_DEVICE="$device" run_bounded 540 /usr/bin/xcodebuild \
+              -xctestrun "$spec" -destination "platform=iOS Simulator,id=$sim" \
+              -parallel-testing-enabled NO -collect-test-diagnostics never \
+              -only-testing:AvibeRealGateUITests/SendProbeUITests/testSendWithKeyboardUp \
+              -resultBundlePath "$bundle" test-without-building > "$raw" 2>&1 || status=$?
+            # Full lines only. Never print xcodebuild/XCTest output, even on a crash or a timeout.
+            if [[ "$status" == 124 ]]; then
+              blocked timeout
+            else
+              line="$(LC_ALL=C grep -aEx "\[send-probe\] device=$device $fields" "$raw" || true)"
+              if [[ -z "$line" || "$line" == *$'\n'* ]]; then
+                blocked test
+              elif [[ "$status" == 0 || "$line" == *' verdict=blocked stage='* ]]; then
+                printf '%s\n' "$line" > "$work/$device.record"
+              else
+                blocked test
+              fi
+            fi
+            clean_device
+          done
+
+      - name: Report each device and then enforce the gate
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ios-send-probe"
+          if [[ -s "$work/send_probe.py" ]]; then
+            /usr/bin/python3 -I "$work/send_probe.py" "$work"
+          else
+            # Checkout or dispatch guards prevented even loading the trusted report script.
+            for device in iphone-17e iphone-18-pro-max ipad-a16; do
+              printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=0 screen_h=0 verdict=blocked stage=setup\n' "$device"
+            done
+            echo '[send-probe] all_reachable=false'
+            exit 1
+          fi
+
+      - name: Clean up private files and any remaining probe simulators
+        if: ${{ always() }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I - "$RUNNER_TEMP/ios-send-probe" <<'CLEANUP'
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          leftovers = {}
+          errors = False
+          for device in ("iphone-17e", "iphone-18-pro-max", "ipad-a16"):
+              try:
+                  with (work / (device + ".sim")).open("rb") as source:
+                      leftovers[device] = source.read(40).decode("ascii").removesuffix("\n")
+              except FileNotFoundError:
+                  continue
+              except (OSError, UnicodeError):
+                  print(f"[send-probe-cleanup] device={device} status=invalid", flush=True)
+                  errors = True
+
+          # Do not leave raw logs, results, or the origin waiting for a simulator tool.
+          try:
+              shutil.rmtree(work)
+          except FileNotFoundError:
+              pass
+          except OSError:
+              print("[send-probe-cleanup] private_files=failed", flush=True)
+              errors = True
+
+          def simctl(args, timeout):
+              try:
+                  result = subprocess.run(["/usr/bin/xcrun", "simctl", *args], timeout=timeout,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, check=False)
+                  return result.returncode == 0
+              except (OSError, subprocess.TimeoutExpired):
+                  return False
+
+          for device, sim in leftovers.items():
+              if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", sim):
+                  print(f"[send-probe-cleanup] device={device} status=invalid", flush=True)
+                  errors = True
+                  continue
+              simctl(["shutdown", sim], 20)
+              if not simctl(["erase", sim], 40):
+                  print(f"[send-probe-cleanup] device={device} status=erase_failed", flush=True)
+                  errors = True
+          sys.exit(int(errors))
+          CLEANUP

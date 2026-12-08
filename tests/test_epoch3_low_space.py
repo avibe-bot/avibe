@@ -191,7 +191,8 @@ def test_low_space_released_home_reaches_cut_after_required_parent_backup(releas
     from vibe import runtime
 
     path = released_3210_home
-    boundary = device_boundary(ScriptDirectory.from_config(migrations.alembic_config(path)))
+    graph = ScriptDirectory.from_config(migrations.alembic_config(path))
+    boundary = device_boundary(graph)
     capacity(monkeypatch, 1)
     if request.node.callspec.params['released_3210_home'] == 'v3.2.9':
         # This positive case models a released home whose ordinary data
@@ -237,7 +238,7 @@ def test_low_space_released_home_reaches_cut_after_required_parent_backup(releas
     finally:
         runtime.release_service_instance_lock()
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.revision,)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(graph.get_current_head(),)]
         assert migrations.read_compatibility_epoch(db) == 4
         assert json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])['phase'] == 'uninspected'
     assert not list((path.parent / 'mobile').glob('baseline-*'))

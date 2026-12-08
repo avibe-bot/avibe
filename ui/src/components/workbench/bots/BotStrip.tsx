@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Loader2, MessageCircle, Mic, Pencil, Plus, UserMinus } from 'lucide-react';
+import { Loader2, MessageCircle, Mic, Pencil, Plus, Send, UserMinus, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useApi } from '../../../context/ApiContext';
@@ -295,9 +295,13 @@ const holdFaceClass = (held: HeldBot) => {
       return held.pointer === 'touch' && held.progress > 0 ? 'scale-95' : undefined;
     case 'listening':
     case 'recording':
-      return 'shadow-glow-md-mint ring-2 ring-mint';
+      return held.over && held.over !== 'home' ? 'opacity-70 ring-2 ring-border-strong' : 'shadow-glow-md-mint ring-2 ring-mint';
     case 'armed':
-      return 'opacity-70 ring-2 ring-destructive/70';
+      return held.over === 'away' ? 'opacity-70 ring-2 ring-destructive/70' : 'opacity-70 ring-2 ring-border-strong';
+    case 'locked':
+      return 'voice-avatar-breathe shadow-glow-md-mint ring-2 ring-mint';
+    case 'interrupted':
+      return 'ring-2 ring-gold';
     case 'settling':
       return 'ring-2 ring-mint';
     default:
@@ -306,7 +310,7 @@ const holdFaceClass = (held: HeldBot) => {
 };
 
 /** What sits on the held avatar: a mouse's press ring while it fills, then the microphone, red when
- *  a release would cancel, and the spinner while the take is sent. */
+ *  a mouse moved away to cancel, Send once locked or interrupted, and the spinner while settling. */
 function HoldMark({ held }: { held: HeldBot }) {
   if (held.phase === 'pressing') {
     if (held.pointer !== 'mouse' || held.progress <= 0) return null;
@@ -323,20 +327,29 @@ function HoldMark({ held }: { held: HeldBot }) {
       </span>
     );
   }
+  if (held.phase === 'locked' || held.phase === 'interrupted') {
+    return (
+      <span className="absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full bg-mint text-primary-foreground" aria-hidden="true">
+        <Send className="size-2.5" />
+      </span>
+    );
+  }
   if (!holdIsLive(held.phase)) return null;
+  if (held.over && held.over !== 'home' && held.over !== 'away') return null;
+  const awayMouse = held.phase === 'armed' && held.over === 'away';
   return (
     <>
-      {held.phase !== 'armed' && (
+      {!awayMouse && (
         <span className="pointer-events-none absolute inset-0.5 animate-ping rounded-full border-2 border-mint/50 motion-reduce:animate-none" aria-hidden="true" />
       )}
       <span
         className={clsx(
           'absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full text-primary-foreground',
-          held.phase === 'armed' ? 'bg-destructive' : 'bg-mint',
+          awayMouse ? 'bg-destructive text-destructive-foreground' : 'bg-mint',
         )}
         aria-hidden="true"
       >
-        <Mic className="size-2.5" />
+        {awayMouse ? <X className="size-2.5" /> : <Mic className="size-2.5" />}
       </span>
     </>
   );
@@ -483,6 +496,8 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
           <button
             type="button"
             data-bot-hold-anchor={bot.handle}
+            tabIndex={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? -1 : undefined}
+            aria-hidden={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? true : undefined}
             onPointerMove={hold?.onPointerMove}
             onPointerUp={hold?.onPointerUp}
             onPointerCancel={hold?.onPointerCancel}

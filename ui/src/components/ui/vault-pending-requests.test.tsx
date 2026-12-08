@@ -228,7 +228,7 @@ it('degrades to each surface default when storage is corrupt or throws', () => {
 
 it.each([
   ['an approval', request('vrq_use', 'access'), 'vaults.requests.review', 'approve:vrq_use'],
-  ['a value to provide', request('vrq_new', 'provision'), 'vaults.request.provide', 'provide:vrq_new'],
+  ['a value to provide', request('vrq_new', 'provision'), 'vaults.requests.provideAction', 'provide:vrq_new'],
 ])('keeps %s open after its request leaves the list', (_label, pending, button, dialog) => {
   const { rerender } = render(section('vaults', [pending]));
   fireEvent.click(screen.getByRole('button', { name: button }));

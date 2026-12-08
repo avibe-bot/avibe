@@ -22,7 +22,7 @@ from storage.backups import (
 from storage.background import SQLiteBackgroundTaskStore
 from storage.importer import _backup_json_state, ensure_sqlite_state
 from storage.migrations import run_migrations
-
+from tests.fixtures.post_cut_graph import NEXT, successor  # noqa: F401 -- pytest fixture
 
 def _legacy_json_backup(backups_dir: Path, timestamp: str) -> Path:
     path = backups_dir / f"sqlite-state-migration-{timestamp}"
@@ -1046,7 +1046,9 @@ def test_a_copy_written_before_the_counter_existed_is_never_offered(tmp_path: Pa
 
 
 @pytest.mark.parametrize('live_state', ['corrupt', 'newer'])
-def test_restore_real_epoch_three_parent_over_unusable_live_main(restore_state_dir, live_state):
+@pytest.mark.parametrize('shape', [None, 'table', 'column'], ids=['installed', 'table', 'column'])
+def test_restore_real_epoch_three_parent_over_unusable_live_main(restore_state_dir, live_state, shape, successor,
+                                                                tmp_path, monkeypatch):
     from contextlib import closing
     from storage import migrations
     from storage.device_migration_target import device_boundary
@@ -1059,6 +1061,8 @@ def test_restore_real_epoch_three_parent_over_unusable_live_main(restore_state_d
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(parent,)]
         assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
     point = create_sqlite_migration_backup(db)
+    if shape:
+        successor(shape)
     if live_state == 'corrupt':
         damaged = b'unreadable live registry, preserve for recovery'
         db.write_bytes(damaged)
@@ -1076,6 +1080,46 @@ def test_restore_real_epoch_three_parent_over_unusable_live_main(restore_state_d
         with closing(sqlite3.connect(image)) as conn:
             assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(parent,)]
             assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
+    if (shape, live_state) == ('table', 'corrupt'):
+        from config.v2_config import V2Config
+        from tests.fixtures.device_fresh_paired import started_pair
+        with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path):
+            with closing(sqlite3.connect(db)) as conn:
+                assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(NEXT,)]
+                assert conn.execute("SELECT name FROM sqlite_schema WHERE name='opener_fixture'").fetchone()
+
+
+@pytest.mark.parametrize('evidence', ['staged', 'live', 'private'])
+def test_successor_restore_still_refuses_cut_evidence(restore_state_dir, successor, evidence):
+    from contextlib import closing
+    from storage import migrations
+    from storage.device_cutover import PHASE_KEY, PRIVATE_SEAL
+
+    db = restore_state_dir / 'vibe.sqlite'
+    run_migrations(db, revision='20261201_0106')
+
+    def mark_cut():
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute('INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)',
+                         (PHASE_KEY, '{}'))
+
+    if evidence == 'staged':
+        mark_cut()
+    point = create_sqlite_migration_backup(db)
+    if evidence == 'live':
+        mark_cut()
+    if evidence == 'private':
+        private = db.parent / 'mobile' / 'mobile.sqlite3'
+        private.parent.mkdir()
+        with closing(sqlite3.connect(private)) as conn:
+            conn.execute(f'CREATE TABLE {PRIVATE_SEAL}(id INTEGER)')
+    before = db.read_bytes()
+    successor('column')
+    reason = 'cannot confirm' if evidence == 'staged' else 'device update has already begun'
+    with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match=reason):
+        backups.restore_sqlite_backup(point, db)
+    assert db.read_bytes() == before
+    assert not (point / backups.REPLACED_DATABASE_NAME).exists()
 
 
 @pytest.mark.parametrize('sealed_evidence', [False, True])
