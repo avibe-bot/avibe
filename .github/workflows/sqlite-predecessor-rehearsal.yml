@@ -7,6 +7,7 @@ on:
       - '.github/workflows/sqlite-predecessor-rehearsal.yml'
       - 'scripts/run_sqlite_predecessor_contract.sh'
       - 'scripts/sqlite_predecessor_contract.py'
+      - 'scripts/sqlite_compact_roundtrip.py'
       - 'scripts/sqlite_cut_release_probe.py'
       - 'scripts/sqlite_device_v1_oracle.py'
       - 'scripts/sqlite_epoch3_probe.py'
