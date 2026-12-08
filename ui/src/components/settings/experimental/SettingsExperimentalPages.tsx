@@ -173,9 +173,9 @@ export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
   const botReplies = useBotRepliesSetting();
-  // Voice hardware is the instance Owner's alone; the parent route's own admission is unchanged.
-  const { instanceRole, provisional } = useInstanceAuthorization();
-  const owner = instanceRole === 'owner' && !provisional;
+  // Voice hardware is the instance Owner's alone; gate on capability, never role name.
+  const { capabilities, provisional } = useInstanceAuthorization();
+  const owner = capabilities.is_instance_owner && !provisional;
   return (
     <SettingsPageShell
       activeTab="experimental"

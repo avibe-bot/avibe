@@ -184,8 +184,8 @@ def test_first_schedule_claim_requires_originating_session_read_access(isolated_
     from vibe.authorization import AuthorizationContext
 
     _create()
-    # The standalone Session is not in a Project this remote editor can read.
-    denied = AuthorizationContext(instance_role="editor", subject="guest", is_remote=True)
+    # The standalone Session is not in a Project this remote Viewer can read.
+    denied = AuthorizationContext(instance_role="viewer", subject="guest", is_remote=True)
     owner = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
     assert claim_next(instance_id="instance-a", device_id="guest-phone", claimant=denied, now=NOW) is None
     allowed = claim_next(instance_id="instance-a", device_id="owner-phone", claimant=owner, now=NOW)

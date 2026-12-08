@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import pytest
 
+CI_WORKFLOW_IDS = {"CI": 101, "Security": 102, "Security Scan": 102}
+
 
 @contextmanager
 def _advance_on_sleep(module):
@@ -35,6 +37,9 @@ def _load_module():
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
     spec.loader.exec_module(module)
+    module.resolve_workflow_ids = lambda repo, token, *, workflows, cache: (
+        {name: CI_WORKFLOW_IDS[name] for name in workflows if name in CI_WORKFLOW_IDS}, 1
+    )
     module.github_graphql = lambda *_args, **_kwargs: {
         "repository": {
             "pullRequest": {
@@ -1102,7 +1107,8 @@ def test_combined_pr_waiter_reports_ci_completion(tmp_path) -> None:
         assert kwargs["ci_workflows"] == ["CI"]
         action = {
             "id": 7,
-            "name": "CI",
+            "workflow_id": 101,
+            "name": "Example PR title",
             "head_sha": "abc123",
             "head_branch": "feature",
             "status": "in_progress" if fetch_calls == 1 else "completed",
@@ -1166,7 +1172,8 @@ def test_dynamic_combined_waiter_follows_the_current_pr_head(tmp_path) -> None:
         state["actions"] = [
             {
                 "id": fetch_calls,
-                "name": "CI",
+                "workflow_id": 101,
+                "name": "Example PR title",
                 "head_sha": head_sha,
                 "head_branch": "feature",
                 "status": "in_progress" if fetch_calls == 1 else "completed",
@@ -1221,7 +1228,8 @@ def test_combined_settle_does_not_report_a_stale_ci_success_after_a_rerun_starts
         if fetch_calls == 1:
             action = {
                 "id": 7,
-                "name": "CI",
+                "workflow_id": 101,
+                "name": "Example PR title",
                 "head_sha": "abc123",
                 "head_branch": "feature",
                 "status": "completed",
@@ -1231,7 +1239,8 @@ def test_combined_settle_does_not_report_a_stale_ci_success_after_a_rerun_starts
         elif fetch_calls == 2:
             action = {
                 "id": 7,
-                "name": "CI",
+                "workflow_id": 101,
+                "name": "Example PR title",
                 "head_sha": "abc123",
                 "head_branch": "feature",
                 "status": "completed",
@@ -1242,7 +1251,8 @@ def test_combined_settle_does_not_report_a_stale_ci_success_after_a_rerun_starts
         else:
             action = {
                 "id": 7,
-                "name": "CI",
+                "workflow_id": 101,
+                "name": "Example PR title",
                 "head_sha": "abc123",
                 "head_branch": "feature",
                 "status": "in_progress",
@@ -1991,6 +2001,7 @@ def _pr_state(
         "issue_comments": issue_comments or [],
         "reactions": reactions or [],
         "review_threads": review_threads or [],
+        "workflow_ids": CI_WORKFLOW_IDS,
     }
 
 
@@ -2099,7 +2110,8 @@ def test_fetch_state_includes_combined_actions_and_request_count() -> None:
         cache=fetch_actions.call_args.kwargs["cache"],
     )
     assert state["actions"][0]["id"] == 7
-    assert request_count == 2 + 6 + 2
+    assert request_count == 2 + 6 + 1 + 2
+    assert state["workflow_ids"] == {"CI": 101}
     assert fetch_pr.call_count == 2
 
 
@@ -4256,7 +4268,8 @@ def test_dynamic_combined_cycles_report_activity_that_lands_during_the_follow_up
     baseline["pull_request"]["head"] = {"sha": "head-1"}
     in_progress = {
         "id": 7,
-        "name": "CI",
+        "workflow_id": 101,
+        "name": "Example PR title",
         "head_sha": "head-1",
         "head_branch": "feature",
         "status": "in_progress",
@@ -4330,7 +4343,8 @@ def test_dynamic_combined_cycles_report_activity_that_lands_during_the_follow_up
 def _ci_run(run_id=7, *, attempt=1, workflow="CI", head="head-1", status="completed", conclusion="success"):
     return {
         "id": run_id,
-        "name": workflow,
+        "workflow_id": CI_WORKFLOW_IDS[workflow],
+        "name": "Example PR title",
         "head_sha": head,
         "head_branch": "feature",
         "status": status,
@@ -4355,7 +4369,10 @@ def _seed_ci_state(module, path, *runs, workflows=("CI",), head="head-1", owner=
         owner,
         **_complete_pr_baseline_fields(module, state),
         actions=module.normalize_selected_runs(
-            module.select_matching_runs(list(runs), workflows=list(workflows), branch="feature", head_sha=head)
+            module.select_matching_runs(
+                list(runs), workflows=list(workflows), workflow_ids=CI_WORKFLOW_IDS,
+                branch="feature", head_sha=head,
+            )
         ),
     )
 
@@ -4691,7 +4708,9 @@ def test_coalesced_ci_failure_reports_before_other_workflows_and_is_not_repeated
     initial = (pending, security) if other == "missing-known-run" else (pending,)
     _seed_ci_state(module, path, *initial, workflows=workflows, head=COALESCED_HEAD)
     failure = _ci_run(head=COALESCED_HEAD, conclusion="failure")
-    runs = (failure, security) if other == "running" else (failure,)
+    # Another workflow can use a run title equal to the required workflow's name.
+    substitute = {**security, "id": 9, "workflow_id": 103, "name": "CI", "status": "completed", "conclusion": "success"}
+    runs = (failure, security, substitute) if other == "running" else (failure, substitute)
     options = ("--coalesce-success",)
 
     rc, output, _ = _ci_cycle(
@@ -4700,6 +4719,7 @@ def test_coalesced_ci_failure_reports_before_other_workflows_and_is_not_repeated
     assert rc == 0
     assert "GitHub Actions failure" in output
     assert "Still waiting for workflow(s): Security" in output
+    assert "actions/runs/9" not in output
 
     # Another workflow finishing is not a new failure or a combined success.
     complete = _success_state(failure, {**security, "status": "completed", "conclusion": "success"})

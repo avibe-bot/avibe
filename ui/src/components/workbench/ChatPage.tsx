@@ -433,13 +433,14 @@ export const ChatPage: React.FC = () => {
   const botConversation = isBotSessionId(sessionId);
   const [sessionCanChat, setSessionCanChat] = useState(false);
   const canChat = capabilities.can_chat && sessionCanChat;
-  const canManageShowPageAsInstance = capabilities.can_use_show_pages;
+  const canUseShowPages = capabilities.can_use_show_pages;
+  const canCreateShowPage = canUseShowPages && canChat;
   const [showPageAccessResult, setShowPageAccessResult] = useState<{
     sessionId: string;
     probe: ShowPageAccessProbe;
   } | null>(null);
   const showPageAccessProbeGenerationRef = useRef(0);
-  const currentShowPageAccessProbe = canManageShowPageAsInstance
+  const currentShowPageAccessProbe = canUseShowPages
     && showPageAccessResult?.sessionId === sessionId
     ? showPageAccessResult?.probe ?? null
     : null;
@@ -447,11 +448,11 @@ export const ChatPage: React.FC = () => {
     ? currentShowPageAccessProbe.access
     : null;
   const showPageRestoreAccess = showPageRestoreAccessDecision(
-    canManageShowPageAsInstance,
+    canCreateShowPage,
     currentShowPageAccessProbe,
   );
   const { canOpen: canOpenShowPage, canManage: canManageShowPage } = showPageHeaderAccess(
-    canManageShowPageAsInstance,
+    canCreateShowPage,
     showPageAccess,
   );
   // This session's own unread state, plus the mark-read write. Neither needs the
@@ -600,12 +601,12 @@ export const ChatPage: React.FC = () => {
     }
   }, [api]);
   useEffect(() => {
-    if (!sessionId || !canManageShowPageAsInstance) return undefined;
+    if (!sessionId || !canUseShowPages) return undefined;
     void probeShowPageAccess(sessionId);
     return () => {
       showPageAccessProbeGenerationRef.current += 1;
     };
-  }, [canManageShowPageAsInstance, probeShowPageAccess, sessionId]);
+  }, [canUseShowPages, probeShowPageAccess, sessionId]);
   // The mounted Show Page frame, so parent-level chords can also be bound inside
   // its document (see the ⌘⇧D effect). Stable callback + ref, never state: a ref
   // callback that set state would re-create itself on every commit and re-attach
@@ -3111,6 +3112,18 @@ export const ChatPage: React.FC = () => {
   const performShowPageAction = useCallback(
     async (sid: string, target: 'inline' | 'prepare'): Promise<boolean> => {
       if (!canOpenShowPage || readOnly) return false;
+      // Read-only readers (Viewers, or callers without session-level edit
+      // access) cannot call `/ensure`, which requires both instance and
+      // project edit authority. When `/access` confirmed an existing page they
+      // may view, open the authenticated `/show/<sid>/` surface directly.
+      if (!canCreateShowPage) {
+        if (target === 'inline') {
+          setShowPageUrl(showPageEmbeddedPath(showPagePrivatePath(sid)));
+          setShowPageMode(true);
+          writeChatViewMode(sid, 'show-page');
+        }
+        return true;
+      }
       const request = ++showPageRequestRef.current;
       setShowPageBusy(true);
       try {
@@ -3158,7 +3171,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canOpenShowPage, readOnly, api, sendMessage, t],
+    [canCreateShowPage, canOpenShowPage, readOnly, api, sendMessage, t],
   );
 
   const openShowPage = useCallback(
@@ -4148,6 +4161,7 @@ export const ChatPage: React.FC = () => {
           showPageAccess={showPageAccess}
           canOpenShowPage={canOpenShowPage}
           canManageShowPage={canManageShowPage}
+          canReadShowPageDetail={canCreateShowPage}
           canManageInstance={capabilities.can_manage_instance}
           canPinToDock={capabilities.can_chat}
           sessionActions={sessionActions}
@@ -5223,6 +5237,7 @@ interface ChatHeaderBarProps {
   showPageAccess?: ShowPageAccess | null;
   canOpenShowPage?: boolean;
   canManageShowPage?: boolean;
+  canReadShowPageDetail?: boolean;
   canManageInstance?: boolean;
   canPinToDock?: boolean;
   // Shared session actions, rendered behind a ⋯ beside the title on desktop and
@@ -5240,7 +5255,7 @@ interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onResetConversation, titleFieldRef }) => {
+export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onResetConversation, titleFieldRef }) => {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -5433,6 +5448,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
                 sessionId={session.id}
                 showRoute={showPagePrivatePath(session.id)}
                 initialAccess={showPageAccess}
+                canReadDetail={canReadShowPageDetail}
                 canManageInstance={canManageInstance}
                 canPinToDock={canPinToDock}
                 onPayloadChange={onShowPageVisibilityChange}

@@ -1,4 +1,4 @@
-export type InstanceRole = 'owner' | 'member' | 'editor' | 'viewer';
+export type InstanceRole = 'owner' | 'member' | 'viewer';
 
 export type InstanceCapabilities = {
   is_instance_owner: boolean;
@@ -139,15 +139,16 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
   const capabilities = rawCapabilities
     ? normalizeCapabilities(rawCapabilities)
     : OWNER_INSTANCE_CAPABILITIES;
-  const instanceRole =
+  const instanceRole: InstanceRole =
     value.instance_role === 'owner' ||
     value.instance_role === 'member' ||
-    value.instance_role === 'editor' ||
     value.instance_role === 'viewer'
       ? value.instance_role
-      : rawCapabilities && !capabilities.is_instance_owner
-        ? 'viewer'
-        : 'owner';
+      : value.instance_role === 'editor'
+        ? 'member'
+        : rawCapabilities && !capabilities.is_instance_owner
+          ? 'viewer'
+          : 'owner';
 
   return {
     remote: true,

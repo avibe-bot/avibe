@@ -204,7 +204,7 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
     with get_cached_sqlite_engine().begin() as db:
         project = projects_service.create_project(db, str(tmp_path))['id']
         db.execute(agent_sessions.update().values(scope_id=acl.project_scope_id(project)))
-    ctx = service.Invocation(origin.session_id, AuthorizationContext(instance_role='editor', subject='editor',
+    ctx = service.Invocation(origin.session_id, AuthorizationContext(instance_role='member', subject='editor',
         email='editor@example.invalid', instance_access_source='email', instance_id='instance', organization_id='org',
         instance_kind='organization', is_remote=True))
     remote = create(ctx)['id']
@@ -220,9 +220,8 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
     assert states()[remote] == ('expired', 'pending', a) and states()[local] == ('expired', 'sent', b)
     assert set(runs()) == {b}
     if denied:
-        from tests.test_projects_service import _restrict_project_to
         with get_cached_sqlite_engine().begin() as db:
-            _restrict_project_to(db, project, 'other@example.invalid')
+            db.execute(agent_sessions.update().where(agent_sessions.c.id == origin.session_id).values(status='archived'))
     assert binding.complete_instance_binding_transition(instance_id='instance', instance_kind='organization', generation=generation)
     assert recovery.recover(store)[1] is not denied
     if denied:

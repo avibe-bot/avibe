@@ -42,7 +42,7 @@ def post(client, action="check", payload=None, **kwargs):
 @pytest.mark.parametrize("action,payload", [
     ("check", {}), ("prereleases", {"enabled": True}), ("auto-update", {"enabled": False}),
 ])
-@pytest.mark.parametrize("role,expected", [("owner", 409), ("member", 409), ("editor", 403), ("viewer", 403)])
+@pytest.mark.parametrize("role,expected", [("owner", 409), ("member", 409), ("editor", 409), ("viewer", 403)])
 def test_controls_keep_the_existing_instance_manager_role(monkeypatch, tmp_path, action, payload, role, expected):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")

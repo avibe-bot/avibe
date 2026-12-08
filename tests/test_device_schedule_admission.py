@@ -76,69 +76,69 @@ def test_unusable_activity_preserves_native_work(flow, bad_seen):
         assert not db.execute('SELECT id FROM channel_items').fetchone()
 
 
-def test_schedule_cli_editor_floor_not_device_owner(flow):
+def test_schedule_cli_member_floor_not_device_owner(flow):
     _, _, _, _ = flow
     def caller(role, subject, instance):
         return service.Invocation(None, AuthorizationContext(instance_role=role, subject=subject,
                                   instance_id=instance, is_remote=True))
-    editor = caller('editor','another-person','instance')
-    req = create(editor)
+    member = caller('member', 'another-person', 'instance')
+    req = create(member)
     assert req['device_id'] == 'phone'
-    assert devices.list_items(editor, 'alarm')['items'][0]['id'] == req['id']
-    for bad in (caller('viewer','another-person','instance'), caller('editor',None,'instance'),
-                caller('editor','another-person','elsewhere')):
+    assert devices.list_items(member, 'alarm')['items'][0]['id'] == req['id']
+    for bad in (caller('viewer', 'another-person', 'instance'), caller('member', None, 'instance'),
+                caller('member', 'another-person', 'elsewhere')):
         with pytest.raises(MobileError, match='instance_access_forbidden'):
             devices.list_items(bad, 'alarm')
-    assert devices.cancel_item(editor,'alarm',req['id'])['request']['state'] == 'canceled'
+    assert devices.cancel_item(member, 'alarm', req['id'])['request']['state'] == 'canceled'
 
 
 @pytest.mark.parametrize('deny_callback', [False, True])
-def test_instance_items_do_not_upgrade_callback_authority(flow, tmp_path, deny_callback):
+def test_instance_items_do_not_upgrade_callback_authority(flow, deny_callback):
     from core import scheduled_tasks
-    from storage import project_access_service as acl, projects_service, resource_access_service as access
-    from tests.test_projects_service import _restrict_project_to
+    from storage import resource_access_service as access
+    from storage.models import agents
 
     origin, _, _, _ = flow
-    editor = service.Invocation('editor-session', AuthorizationContext(instance_role='editor', instance_id='instance',
-        organization_id='org', instance_access_source='email', subject='editor', email='editor@example.invalid', is_remote=True))
+    bot_origin = service.Invocation('ses_main', origin.authority)
+    member = service.Invocation('ses_own', AuthorizationContext(instance_role='member', instance_id='instance',
+        organization_id='org', instance_access_source='email', subject='member', email='member@example.invalid', is_remote=True))
     engine = get_cached_sqlite_engine()
     with engine.begin() as db:
-        folders = [tmp_path / name for name in ('origin-project', 'editor-project')]
-        for folder in folders:
-            folder.mkdir()
-        other, own = [projects_service.create_project(db, str(folder))['id'] for folder in folders]
-        _restrict_project_to(db, other, 'other@example.invalid')
         source = dict(db.execute(agent_sessions.select().where(agent_sessions.c.id == origin.session_id)).mappings().one())
-        db.execute(agent_sessions.update().where(agent_sessions.c.id == origin.session_id).values(scope_id=acl.project_scope_id(other)))
-        db.execute(agent_sessions.insert().values({**source, 'id': editor.session_id, 'session_anchor': editor.session_id,
-            'native_session_id': editor.session_id, 'scope_id': acl.project_scope_id(own)}))
-        service._session(db, editor.session_id, editor.authority, edit=True)
+        for sid in (bot_origin.session_id, member.session_id):
+            db.execute(agent_sessions.insert().values({**source, 'id': sid, 'session_anchor': sid,
+                'native_session_id': sid, 'scope_id': None}))
+        service._session(db, member.session_id, member.authority, edit=True)
         with pytest.raises(MobileError, match='session_not_found'):
-            service._session(db, origin.session_id, editor.authority, edit=True)
-    foreign = create(origin)
-    assert devices.list_items(editor, 'alarm')['items'][0]['id'] == foreign['id']
-    assert devices.show_request(editor, foreign['id'])['request']['title'] == 'Wake up'
-    assert devices.cancel_item(editor, 'alarm', foreign['id'])['request']['state'] == 'canceled'
-    own_request = create(editor)
+            service._session(db, bot_origin.session_id, member.authority, edit=True)
+    foreign = create(bot_origin)
+    assert devices.list_items(member, 'alarm')['items'][0]['id'] == foreign['id']
+    assert devices.show_request(member, foreign['id'])['request']['title'] == 'Wake up'
+    assert devices.cancel_item(member, 'alarm', foreign['id'])['request']['state'] == 'canceled'
+    own_request = create(member)
     with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (own_request['id'],))
         snapshot = json.loads(db.execute('SELECT invocation_metadata FROM channel_requests WHERE id=?', (own_request['id'],)).fetchone()[0])
     if deny_callback:
         with engine.begin() as db:
-            _restrict_project_to(db, own, 'other@example.invalid')
+            db.execute(agents.insert().values(
+                id='bot-own', name='own', normalized_name='own', backend='vibey', enabled=1,
+                source='user', metadata_json='{"bot": {"handle": "own"}}',
+                created_at=source['created_at'], updated_at=source['updated_at'],
+            ))
     recovery.recover(scheduled_tasks.TaskExecutionStore())
     with engine.connect() as db:
         callbacks = {r.source_actor: r for r in db.execute(agent_runs.select())}
     key = access.RESOURCE_USER_CONTEXT_METADATA_KEY
     local = callbacks['device:' + foreign['id']]
-    assert local.session_id == origin.session_id and key not in json.loads(local.metadata_json)
+    assert local.session_id == bot_origin.session_id and key not in json.loads(local.metadata_json)
     remote = callbacks.get('device:' + own_request['id'])
     if deny_callback:
         assert remote is None
     else:
-        assert remote.session_id == editor.session_id
+        assert remote.session_id == member.session_id
         saved = json.loads(remote.metadata_json)[key]
-        assert saved == snapshot[key] and (saved['sub'], saved['vibe_instance_role']) == ('editor', 'editor')
+        assert saved == snapshot[key] and (saved['sub'], saved['vibe_instance_role']) == ('member', 'member')
 
 
 @pytest.mark.parametrize('damage', [{'last_seen': 'unreadable'}, {'epoch': 'unreadable'}])

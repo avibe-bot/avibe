@@ -7,7 +7,14 @@ import userEvent from '@testing-library/user-event';
 import { useDock } from './DockContext';
 import { DockProvider } from './DockProvider';
 
-const authState = {
+const authState: {
+  capabilities: {
+    can_manage_instance: boolean;
+    can_use_files?: boolean;
+    can_use_terminal?: boolean;
+    can_use_show_pages?: boolean;
+  };
+} = {
   capabilities: { can_manage_instance: true },
 };
 let modelHubEnabled: boolean | null = true;
@@ -30,11 +37,12 @@ vi.mock('@/components/settings/models/useModelHubCapability', () => ({
 }));
 
 const Probe: React.FC = () => {
-  const { order, builtinIds, dock, undock, setOrder, unpin } = useDock();
+  const { order, builtinIds, canEdit, dock, undock, setOrder, unpin } = useDock();
   return (
     <div>
       <div data-testid="order">{order.join(',')}</div>
       <div data-testid="builtins">{(builtinIds ?? []).join(',')}</div>
+      <div data-testid="can-edit">{String(canEdit)}</div>
       <button type="button" onClick={() => void dock('models')}>
         dock-models
       </button>
@@ -231,5 +239,25 @@ describe('DockProvider Model Hub gating and pinning', () => {
     });
     await waitFor(() => expect(apiMock.unpinDockShowPage).toHaveBeenCalledWith('ses_1'));
     expect(screen.getByTestId('order').textContent).toBe('terminal,files,editor,library');
+  });
+
+  it('exposes only the read-only Library entry without calling /api/dock when disabled for a Viewer', () => {
+    authState.capabilities = {
+      can_manage_instance: false,
+      can_use_files: false,
+      can_use_terminal: false,
+      can_use_show_pages: true,
+    };
+
+    render(
+      <DockProvider enabled={false}>
+        <Probe />
+      </DockProvider>,
+    );
+
+    expect(screen.getByTestId('order').textContent).toBe('library');
+    expect(screen.getByTestId('builtins').textContent).toBe('library');
+    expect(screen.getByTestId('can-edit').textContent).toBe('false');
+    expect(apiMock.getDock).not.toHaveBeenCalled();
   });
 });

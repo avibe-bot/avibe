@@ -2026,7 +2026,8 @@ def test_organization_remote_session_recovers_and_revokes_without_oauth(
         ).get_json()
         assert session["authenticated"] is True
         assert session["authorization_state"] == "current"
-        assert session["instance_role"] == "editor"
+        # Legacy wire "editor" claims normalize to "member".
+        assert session["instance_role"] == "member"
 
     def enforce_confirmed_revocation(current):
         mode.update(value="revoked", revision=3)

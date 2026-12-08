@@ -100,7 +100,7 @@ def _seed_show_pages() -> ShowPageStore:
     return store
 
 
-@pytest.mark.parametrize("instance_role", ["viewer", "editor", "owner"])
+@pytest.mark.parametrize("instance_role", ["viewer", "member", "owner"])
 def test_show_require_access_follows_instance_role_alone(
     monkeypatch, tmp_path, instance_role
 ) -> None:
@@ -299,7 +299,7 @@ def test_availability_mutation_is_editor_gated_and_returns_payload(monkeypatch, 
     store = _seed_show_pages()
     store.close()
     viewer = _organization_context("member-1", instance_role="viewer")
-    editor = _organization_context("editor-1", instance_role="editor")
+    editor = _organization_context("editor-1", instance_role="member")
 
     monkeypatch.setattr(
         resource_access_service,
@@ -328,7 +328,7 @@ def test_availability_mutation_is_editor_gated_and_returns_payload(monkeypatch, 
 def test_remote_show_page_editor_can_control_sharing_without_instance_owner_role(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     store = _seed_show_pages()
-    page_owner = _organization_context("owner-1", instance_role="editor")
+    page_owner = _organization_context("owner-1", instance_role="member")
     try:
         published = store.update_visibility("ses-private", "public", user_context=page_owner)
         closed = store.update_visibility("ses-private", "private", user_context=page_owner)
@@ -491,7 +491,7 @@ def test_show_page_access_api_follows_instance_role(
             lambda: _ownership("organization", organization_id="org-1"),
         )
 
-        instance_editor = _organization_context("editor-1", instance_role="editor")
+        instance_editor = _organization_context("editor-1", instance_role="member")
         response = api.get_show_page_access(
             "ses-access-meta",
             user_context=instance_editor,
@@ -1131,11 +1131,11 @@ def test_remote_member_can_manage_models_dock_tile(monkeypatch, tmp_path) -> Non
     assert undocked["dock"]["order"] == ["files", "terminal", "editor", "library"]
 
 
-def test_remote_editor_cannot_see_or_drop_models_dock_tile(monkeypatch, tmp_path) -> None:
+def test_remote_viewer_cannot_see_or_drop_models_dock_tile(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     owner = _organization_context("owner-1", instance_role="owner")
-    editor = _organization_context("editor-1", instance_role="editor")
+    viewer = _organization_context("viewer-1", instance_role="viewer")
 
     api.set_dock_order(
         ["files", "models", "terminal", "editor", "library"],
@@ -1143,22 +1143,22 @@ def test_remote_editor_cannot_see_or_drop_models_dock_tile(monkeypatch, tmp_path
         user_context=owner,
     )
 
-    editor_res = api.get_dock(user_context=editor)
-    assert editor_res["dock"]["order"] == ["files", "terminal", "editor", "library"]
-    assert editor_res["builtins"] == ["files", "terminal", "editor", "library"]
+    viewer_res = api.get_dock(user_context=viewer)
+    assert viewer_res["dock"]["order"] == ["files", "terminal", "editor", "library"]
+    assert viewer_res["builtins"] == ["files", "terminal", "editor", "library"]
 
     with pytest.raises(DockError) as excinfo:
         api.set_dock_order(
             ["files", "models"],
             known=["files", "terminal", "editor", "library"],
-            user_context=editor,
+            user_context=viewer,
         )
     assert excinfo.value.code == "invalid_order"
 
     updated = api.set_dock_order(
         ["terminal", "files", "editor", "library"],
         known=["files", "terminal", "editor", "library"],
-        user_context=editor,
+        user_context=viewer,
     )["dock"]
     assert updated["order"] == ["terminal", "files", "editor", "library"]
 

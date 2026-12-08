@@ -257,24 +257,26 @@ def test_run_approval_wait_does_not_use_a_replacement_temporary_name(vault, monk
 def test_expiry_tombstone_requires_live_equivalent_use_authority(vault, monkeypatch, permitted):
     secret = _request_and_save(vault)
     name = secret["name"]
-    editor = AuthorizationContext(is_remote=True, instance_role="editor", subject="fixture-editor",
-                                  instance_kind="personal" if permitted else "organization")
+    caller = AuthorizationContext(
+        is_remote=True, instance_role="member" if permitted else "viewer",
+        subject="fixture-caller", instance_kind="personal",
+    )
     with vault.connect() as conn:
         if permitted:
-            assert vs.get_secret_record_meta(conn, name, user_context=editor, delivery_mode="fetch")["temporary"]
+            assert vs.get_secret_record_meta(conn, name, user_context=caller, delivery_mode="fetch")["temporary"]
         else:
             with pytest.raises(vs.VaultSecretAccessError):
-                vs.get_secret_record_meta(conn, name, user_context=editor, delivery_mode="fetch")
+                vs.get_secret_record_meta(conn, name, user_context=caller, delivery_mode="fetch")
     _clock(monkeypatch, datetime.fromisoformat(secret["expires_at"]))
     assert vs.sweep_temporary_secrets(vault) == 1
     with vault.begin() as conn:
         error = vs.SecretExpiredError if permitted else vs.SecretNotFoundError
         with pytest.raises(error):
-            vs.get_secret_record_meta(conn, name, user_context=editor, delivery_mode="fetch")
+            vs.get_secret_record_meta(conn, name, user_context=caller, delivery_mode="fetch")
         vs.create_secret(conn, name=name, sealed=_sealed("replacement"))
     if permitted:
         with vault.connect() as conn:
-            assert not vs.get_secret_record_meta(conn, name, user_context=editor, delivery_mode="fetch").get("temporary")
+            assert not vs.get_secret_record_meta(conn, name, user_context=caller, delivery_mode="fetch").get("temporary")
 
 
 def test_late_confirmed_use_reconciles_only_its_deleted_record(vault):
@@ -329,13 +331,15 @@ def test_release_uses_vault_use_authority_not_session_and_refuses_ordinary(vault
     with vault.begin() as conn:
         vs.create_secret(conn, name="ORDINARY", sealed=_sealed("ORDINARY"))
     assert cli.cmd_vault_release(_parse("release", "ORDINARY")) == 1
-    denied = AuthorizationContext(is_remote=True, instance_role="editor", subject="denied", instance_kind="organization")
+    # Call the handler directly: the Viewer must be denied by Vault's use check,
+    # independently of the CLI command's own instance-role floor.
+    denied = AuthorizationContext(is_remote=True, instance_role="viewer", subject="denied", instance_kind="personal")
     with invocation_authority(denied):
         assert cli.cmd_vault_release(_parse("release", "TEMP_TEST")) == 1
     with vault.connect() as conn:
         assert vs.get_secret_record_meta(conn, "TEMP_TEST", delivery_mode="run")["temporary"]
     monkeypatch.delenv("AVIBE_SESSION_ID")
-    permitted = AuthorizationContext(is_remote=True, instance_role="editor", subject="permitted", instance_kind="personal")
+    permitted = AuthorizationContext(is_remote=True, instance_role="member", subject="permitted", instance_kind="personal")
     with invocation_authority(permitted):
         assert cli.cmd_vault_release(_parse("release", "TEMP_TEST")) == 0
     assert api.delete_vault_secret("OWNER_DELETE")["ok"] is True

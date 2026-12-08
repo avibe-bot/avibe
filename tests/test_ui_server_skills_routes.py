@@ -66,7 +66,7 @@ def test_skills_guarded_redacts_missing_project_path(monkeypatch, tmp_path):
 
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: _Engine())
     monkeypatch.setattr(project_access_service, "get_effective_project_role", lambda *_args: "viewer")
-    context = AuthorizationContext(instance_role="editor", subject="viewer", is_remote=True)
+    context = AuthorizationContext(instance_role="member", subject="viewer", is_remote=True)
     result = asyncio.run(
         api._skills_guarded(fail, user_context=context, project_id="proj-viewer")
     )
@@ -102,7 +102,7 @@ def test_skills_guarded_preserves_missing_project_path_for_effective_editor(monk
 
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: _Engine())
     monkeypatch.setattr(project_access_service, "get_effective_project_role", lambda *_args: "editor")
-    context = AuthorizationContext(instance_role="editor", subject="editor", is_remote=True)
+    context = AuthorizationContext(instance_role="member", subject="editor", is_remote=True)
     result = asyncio.run(
         api._skills_guarded(fail, user_context=context, project_id="proj-editor")
     )
@@ -190,7 +190,7 @@ def test_resolve_project_dir_uses_request_authorization_context(monkeypatch):
 
     monkeypatch.setattr(ui_server, "_projects_engine", lambda: _Engine())
     monkeypatch.setattr("storage.projects_service.get_project_workdir", fake_get_project_workdir)
-    remote_context = AuthorizationContext(instance_role="editor", is_remote=True, subject="user-1")
+    remote_context = AuthorizationContext(instance_role="member", is_remote=True, subject="user-1")
 
     with app.test_request_context("/api/skills?project_id=proj-restricted"):
         g.authorization_context = remote_context

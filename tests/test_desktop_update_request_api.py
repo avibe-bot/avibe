@@ -68,7 +68,7 @@ def _acknowledged(
 
 @pytest.mark.parametrize(
     ("role", "expected"),
-    [("owner", 409), ("member", 409), ("editor", 403), ("viewer", 403)],
+    [("owner", 409), ("member", 409), ("editor", 409), ("viewer", 403)],
 )
 def test_desktop_update_request_role_matrix(monkeypatch, tmp_path, role, expected) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))

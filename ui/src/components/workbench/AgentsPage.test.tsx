@@ -12,7 +12,7 @@ import type { VibeAgentBrief, WorkbenchEventHandlers, WorkbenchProject } from '.
 import type { InstanceCapabilities, InstanceRole } from '../../lib/sessionInfo';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
-import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { modelsApi } from '../settings/models/modelsApi';
 import type { AgentSupply } from '../settings/models/types';
 import { AgentsPage } from './AgentsPage';
@@ -3189,13 +3189,13 @@ describe('AgentsPage reconnect reconciliation', () => {
 // is management. These render the capabilities the server projects for each
 // role and follow the click through to the API call it should reach.
 describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition management', () => {
-  const roleTree = (role: InstanceRole) => (
+  const roleTree = (role: InstanceRole, capabilities: InstanceCapabilities = capabilitiesFor(role)) => (
     <InstanceAuthorizationContext.Provider
       value={{
         remote: true,
         instanceKind: 'organization',
         instanceRole: role,
-        capabilities: capabilitiesFor(role),
+        capabilities,
       }}
     >
       <MemoryRouter initialEntries={['/agents']}>
@@ -3204,9 +3204,9 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
     </InstanceAuthorizationContext.Provider>
   );
 
-  const renderAsRole = (api: FakeApi, role: InstanceRole) => {
+  const renderAsRole = (api: FakeApi, role: InstanceRole, capabilities?: InstanceCapabilities) => {
     apiRef.current = api;
-    return render(roleTree(role));
+    return render(roleTree(role, capabilities));
   };
 
   const agentApi = (agent = brief('agent-a', 'A')) =>
@@ -3218,7 +3218,7 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
     api.listProjects.mockResolvedValue({
       projects: [project('chat-ok', true), project('read-only', false)],
     });
-    renderAsRole(api, 'editor');
+    renderAsRole(api, 'member', USE_WITHOUT_MANAGE_CAPABILITIES);
 
     await waitFor(() => expect(screen.getByText('agents.detail.run')).toBeTruthy());
     // Management stays denied on the same render that offers Run.
@@ -3274,7 +3274,7 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
     const api = agentApi();
     api.listProjects.mockResolvedValue({ projects: [project('chat-ok', true)] });
     apiRef.current = api;
-    const view = render(roleTree('editor'));
+    const view = render(roleTree('member', USE_WITHOUT_MANAGE_CAPABILITIES));
 
     await waitFor(() => expect(screen.getByText('agents.detail.run')).toBeTruthy());
     fireEvent.click(screen.getByText('agents.detail.run').closest('button')!);
@@ -3288,7 +3288,7 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
   it('cannot launch when no Project admits this editor', async () => {
     const api = agentApi();
     api.listProjects.mockResolvedValue({ projects: [project('read-only', false)] });
-    renderAsRole(api, 'editor');
+    renderAsRole(api, 'member', USE_WITHOUT_MANAGE_CAPABILITIES);
 
     await waitFor(() => expect(screen.getByText('agents.detail.run')).toBeTruthy());
     fireEvent.click(screen.getByText('agents.detail.run').closest('button')!);

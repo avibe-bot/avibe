@@ -321,10 +321,13 @@ def test_cache_view_requires_member_access_for_audit_union(state_db: Path) -> No
     with sqlite3.connect(state_db) as conn:
         _session(conn)
         conn.commit()
-    editor = AuthorizationContext(instance_role="editor")
+    viewer = AuthorizationContext(instance_role="viewer")
+    member = AuthorizationContext(instance_role="member")
     for view in ('cache_requests', 'request_uploads'):
+        query = f"select * from {view}"
         with pytest.raises(ReadOnlyQueryError, match="agent_events"):
-            run_read_only_query(f"select * from {view}", db_path=state_db, page_request=PageRequest(), user_context=editor)
+            run_read_only_query(query, db_path=state_db, page_request=PageRequest(), user_context=viewer)
+        assert run_read_only_query(query, db_path=state_db, page_request=PageRequest(), user_context=member).columns
 
 
 def test_cache_attempt_recovery_uses_the_session_type_index_without_sorting_history(state_db: Path) -> None:

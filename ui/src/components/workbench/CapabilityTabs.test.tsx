@@ -36,7 +36,7 @@ describe('CapabilityTabs', () => {
     const remoteOwner: InstanceAuthorizationValue = {
       ...localOwner,
       remote: true,
-      instanceRole: 'editor',
+      instanceRole: 'member',
       capabilities: {
         ...OWNER_INSTANCE_CAPABILITIES,
         can_manage_instance: false,

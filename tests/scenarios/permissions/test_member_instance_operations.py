@@ -31,7 +31,7 @@ from tests.ui_server_test_helpers import (
     remote_session_cookie,
 )
 from vibe import internal_client, remote_access, ui_server
-from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS, AuthorizationContext
+from vibe.authorization import AuthorizationContext
 from vibe.sse_broker import broker
 from vibe.ui_compat import g
 
@@ -252,13 +252,8 @@ def test_permissions_014_resource_policy_shapes_preserve_rows(operations, shape)
                 )
     before = _policies(state)
     assert state.store.require_accessible(state.agent.name, user_context=state.context()).id == state.agent.id
-    for role in ("editor", "viewer"):
-        context = state.context(role)
-        if role == "editor" and state.kind == "personal":
-            assert state.store.require_accessible(state.agent.name, user_context=context)
-        else:
-            with pytest.raises(VibeAgentAccessError):
-                state.store.require_accessible(state.agent.name, user_context=context)
+    with pytest.raises(VibeAgentAccessError):
+        state.store.require_accessible(state.agent.name, user_context=state.context("viewer"))
     assert _policies(state) == before
 
 
@@ -287,7 +282,7 @@ def test_permissions_015_access_administration_and_missing_resources(operations,
     assert _policies(state) == before
 
 
-@pytest.mark.parametrize("role", ["member", "owner", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["member", "owner", "viewer"])
 def test_permissions_016_real_sse_management_and_session_delivery(operations, role):
     """PERMISSIONS-016: publisher payloads traverse both stream gates."""
     state = operations
@@ -339,18 +334,6 @@ def test_permissions_016_real_sse_management_and_session_delivery(operations, ro
     if role in {"member", "owner"}:
         assert [(frame["type"], frame["data"]) for frame in delivered[: len(events)]] == events
         assert len(delivered) == len(events) + (role == "owner")
-    elif role == "editor":
-        # An Editor uses Harness, Vault and Runs, so the instance-wide
-        # invalidations reach them as bare signals they refetch under their own
-        # authority. Empty data is the assertion that no publisher identifier —
-        # secret name or session id — rides along. Everything else is unchanged:
-        # link quality stays management, the unknown event stays Owner-only, and
-        # session frames still follow the Project ACL.
-        invalidations = [
-            (event_type, {}) for event_type, _ in events if event_type in INSTANCE_SCOPED_REFETCH_EVENTS
-        ]
-        reachable_sessions = [events[-1]] if state.kind == "personal" else []
-        assert [(frame["type"], frame["data"]) for frame in delivered] == [*invalidations, *reachable_sessions]
     else:
         assert delivered == []
 
@@ -496,8 +479,8 @@ def test_permissions_014_member_restores_archived_project_and_deferred_authority
     assert project_id not in {row["id"] for row in call("GET", "/api/projects").get_json()["projects"]}
     assert project_id in {row["id"] for row in call("GET", "/api/projects?include_archived=1").get_json()["projects"]}
     assert call("GET", f"/api/projects/{project_id}").status_code == 200
-    for role in ("viewer", "editor"):
-        assert state.client(role, subject=role)("GET", f"/api/projects/{project_id}").status_code == 404
+    assert state.client("viewer", subject="viewer")("GET", f"/api/projects/{project_id}").status_code == 404
+    assert state.client("editor", subject="legacy-editor")("GET", f"/api/projects/{project_id}").status_code == 200
     with state.engine.connect() as conn:
         assert project_access_service.get_effective_project_role(conn, state.context(), project_id) == "member"
         assert project_access_service.can_manage_project(conn, state.context(), project_id)
