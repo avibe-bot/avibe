@@ -2803,3 +2803,18 @@ def test_cross_domain_file_reads_have_no_routing_drift():
     assert not missing_py_contracts, (
         f"tests/ references ui/ or desktop/ files not routed to unit-test-shards: {sorted(missing_py_contracts)}"
     )
+
+    # Show-router integration script reads shared repo fixtures directly; guard against drift.
+    from scripts.ci_fast_pr import selected as fast_selected
+
+    show_script = ROOT / "scripts/check_show_router.mjs"
+    show_src = strip_js_comments(show_script.read_text(encoding="utf-8", errors="ignore"))
+    missing_show_inputs: set[str] = set()
+    for match in re.finditer(r"""['"`]([a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)+)['"`]""", show_src):
+        cand = match.group(1)
+        if (ROOT / cand).is_file():
+            if "show-router-integration" not in fast_selected(scope(cand))[1]:
+                missing_show_inputs.add(cand)
+    assert not missing_show_inputs, (
+        f"scripts/check_show_router.mjs references repo files not routed to show-router-integration: {sorted(missing_show_inputs)}"
+    )

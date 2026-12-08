@@ -160,6 +160,7 @@ SHOW_ROUTER_PREFIXES = (
     'vibe/show_',
     'ui/src/apps/show',
     'tests/test_show_',
+    'tests/fixtures/show_pages/',
 )
 SHOW_ROUTER_FILES = frozenset({
     'scripts/check_show_router.mjs',
