@@ -103,9 +103,11 @@ def test_all_three_normal_taps_must_be_proved_and_exit_green(capsys, tmp_path):
     PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation_marker"),
     MARKER_DIAG_BLOCK,
     MARKER_DIAG_BLOCK.replace("bar_buttons=4 bar_kinds=back,actions,attach,voice", "bar_buttons=0 bar_kinds=none"),
+    MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=none"),
+    MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=back,attach"),
     MARKER_DIAG_BLOCK.replace(
         "main_bot_buttons=0 bar_buttons=4 bar_kinds=back,actions,attach,voice",
-        "main_bot_buttons=9 bar_buttons=99 bar_kinds=" + ",".join(["capabilities"] * 9),
+        "main_bot_buttons=9 bar_buttons=99 bar_kinds=" + ",".join(probe.BAR_KINDS[:9]),
     ),
     COMPOSER_DIAG_BLOCK,
     COMPOSER_DIAG_BLOCK.replace("conversation_marker=true", "conversation_marker=false")
@@ -191,17 +193,19 @@ def test_every_printed_field_rejects_poison(original, poison, capsys, tmp_path):
     MARKER_DIAG_BLOCK.replace(" bar_kinds=back,actions,attach,voice composer_exists=false keyboard_up=false", ""),
     MARKER_DIAG_BLOCK.replace(" main_bot_buttons=0 bar_buttons=4", ""),
     MARKER_DIAG_BLOCK.replace("bar_buttons=4", "bar_buttons=0"),
-    MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=none"),
-    MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=back,send"),
+    MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=attach,back"),
+    MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=back,back"),
+    MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=back,other"),
     MARKER_DIAG_BLOCK.replace("bar_buttons=4 bar_kinds=back,actions,attach,voice",
-                              "bar_buttons=10 bar_kinds=" + ",".join(["other"] * 10)),
+                              "bar_buttons=10 bar_kinds=" + ",".join(probe.BAR_KINDS[:10])),
     MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=none,back,attach,voice"),
     MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=back,unknown,attach,voice"),
     MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=Back,actions,attach,voice"),
     MARKER_DIAG_BLOCK.removesuffix(" keyboard_up=false"),
     COMPOSER_DIAG_BLOCK.replace("stage=composer", "stage=composer main_bot_buttons=0 bar_buttons=4"),
+    COMPOSER_DIAG_BLOCK.replace("bar_kinds=back,switch-bot,attach,voice", "bar_kinds=voice,back"),
     COMPOSER_DIAG_BLOCK.replace("bar_kinds=back,switch-bot,attach,voice", "bar_kinds=back,not-allowed"),
-    COMPOSER_DIAG_BLOCK.replace("bar_kinds=back,switch-bot,attach,voice", "bar_kinds=" + ",".join(["other"] * 10)),
+    COMPOSER_DIAG_BLOCK.replace("bar_kinds=back,switch-bot,attach,voice", "bar_kinds=" + ",".join(probe.BAR_KINDS[:10])),
     COMPOSER_DIAG_BLOCK.removesuffix(" keyboard_up=false"),
     PASS.replace("verdict=reachable", "verdict=covered"), PASS.replace("screen_w=390", "screen_w=0"),
     PASS.replace("screen_w=390 screen_h=844", "screen_w=0 screen_h=0"),
@@ -236,7 +240,7 @@ def test_dispatch_and_credential_boundary():
     for token in (
         "testSendWithKeyboardUp", "main_bot_tab", "conversation_marker",
         "main_bot_buttons=", "bar_buttons=", "conversation_marker=",
-        "bar_kinds=", "composer_exists=", "keyboard_up=",
+        "bar_kinds=", "composer_exists=", "keyboard_up=", "SEND_PROBE_HEARTBEAT",
     ):
         assert token in guard
     assert "source_sha predates the Send-button probe diagnostic contract." in guard
@@ -311,7 +315,7 @@ def test_allowlist_and_secret_step_regex_match_report_contract():
         MARKER_DIAG_BLOCK.replace("bar_buttons=4 bar_kinds=back,actions,attach,voice", "bar_buttons=0 bar_kinds=none"),
         MARKER_DIAG_BLOCK.replace(
             "main_bot_buttons=0 bar_buttons=4 bar_kinds=back,actions,attach,voice",
-            "main_bot_buttons=9 bar_buttons=99 bar_kinds=" + ",".join(["capabilities"] * 9),
+            "main_bot_buttons=9 bar_buttons=99 bar_kinds=" + ",".join(probe.BAR_KINDS[:9]),
         ),
         COMPOSER_DIAG_BLOCK,
         PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=composer"),
@@ -326,9 +330,11 @@ def test_allowlist_and_secret_step_regex_match_report_contract():
         CONVERSATION_BLOCK.removesuffix(" bar_buttons=12"),
         CONVERSATION_BLOCK.replace("stage=main_bot_tab", "stage=conversation"),
         CONVERSATION_BLOCK + " bar_kinds=none composer_exists=false keyboard_up=false",
+        MARKER_DIAG_BLOCK.replace("conversation_marker=false", "conversation_marker=true"),
         MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=back,evil,attach,voice"),
+        MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=back,other"),
         MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=none,back"),
-        MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=" + ",".join(["other"] * 10)),
+        MARKER_DIAG_BLOCK.replace("bar_kinds=back,actions,attach,voice", "bar_kinds=" + ",".join(probe.BAR_KINDS[:10])),
         MARKER_DIAG_BLOCK.replace(" bar_kinds=back,actions,attach,voice composer_exists=false keyboard_up=false", ""),
         MARKER_DIAG_BLOCK.removesuffix(" keyboard_up=false"),
         COMPOSER_DIAG_BLOCK.replace("bar_kinds=back,switch-bot,attach,voice", "bar_kinds=secret"),
@@ -362,9 +368,12 @@ def test_allowlist_and_secret_step_regex_match_report_contract():
     swift_source = SWIFT_TEST.read_text(encoding="utf-8")
     for token in (
         "main_bot_tab", "conversation_marker", "main_bot_buttons=", "bar_buttons=",
-        "conversation_marker=", "bar_kinds=", "composer_exists=", "keyboard_up=", "6 * 60",
+        "conversation_marker=", "bar_kinds=", "composer_exists=", "keyboard_up=",
+        "6 * 60", "SEND_PROBE_HEARTBEAT", "isOnConversationPage", "knownBarControls",
     ):
         assert token in swift_source
+    # Existence predicates only: never read raw button.label in SendProbeUITests.
+    assert ".label." not in swift_source and "button.label" not in swift_source
 
 
 def workflow_python(delimiter: str) -> str:
@@ -773,6 +782,63 @@ sys.exit(0)
     xcrun_calls = log.read_text(encoding="utf-8").splitlines()
     assert not any(sim2 in call for call in xcrun_calls)
     assert not any(sim3 in call for call in xcrun_calls)
+
+
+def test_probe_shell_timeout_preserves_flushed_line_or_heartbeat_and_rejects_poison(tmp_path, capsys):
+    sim1 = "00000001-1234-4321-ABCD-0123456789AB"
+    sim2 = "00000002-1234-4321-ABCD-0123456789AB"
+    sim3 = "00000003-1234-4321-ABCD-0123456789AB"
+    xcrun_body = f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+if args[:4] == ["simctl", "list", "devices", "--json"]:
+    print(json.dumps({{"devices": {{"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+        {{"udid": {sim1!r}, "state": "Shutdown"}},
+        {{"udid": {sim2!r}, "state": "Shutdown"}},
+        {{"udid": {sim3!r}, "state": "Shutdown"}},
+    ]}}}}))
+sys.exit(0)
+"""
+    # All three xcodebuild invocations exit 124 (simulated 540s timeout):
+    # - iphone-17e already flushed a blocked line to stdout (raw.log) -> preserved over timeout.
+    # - iphone-18-pro-max flushed nothing, but its 480s timer wrote a closed blocked line to heartbeat -> preserved.
+    # - ipad-a16 printed a reachable line (not trusted on 124) and wrote poisoned data to heartbeat -> stage=timeout.
+    xcodebuild_body = f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+dev = os.environ["TEST_RUNNER_SEND_PROBE_DEVICE"]
+hb = Path(os.environ["TEST_RUNNER_SEND_PROBE_HEARTBEAT"])
+if dev == "iphone-17e":
+    print("[send-probe] device=iphone-17e keyboard=false send_found=false send_enabled=false send_hittable=false "
+          "intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=390 screen_h=844 "
+          "conversation_marker=false verdict=blocked stage=open-instance")
+elif dev == "iphone-18-pro-max":
+    hb.write_text(
+        "[send-probe] device=iphone-18-pro-max keyboard=false send_found=false send_enabled=false send_hittable=false "
+        "intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=440 screen_h=956 "
+        "conversation_marker=false verdict=blocked stage=sign-in\\n",
+        encoding="utf-8",
+    )
+elif dev == "ipad-a16":
+    print("[send-probe] device=ipad-a16 keyboard=true send_found=true send_enabled=true send_hittable=true "
+          "intersects_keyboard=false inside_viewport=true tap=hittable sent=true screen_w=375 screen_h=667 "
+          "conversation_marker=false verdict=reachable")
+    hb.write_text("::error::private@example.test\\n", encoding="utf-8")
+sys.exit(124)
+"""
+    work, result = _run_probe_shell_scenario(
+        tmp_path,
+        {"iphone-17e": sim1, "iphone-18-pro-max": sim2, "ipad-a16": sim3},
+        xcrun_body,
+        xcodebuild_body,
+    )
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    assert not (work / "heartbeat.record").exists()
+    lines = check_report(capsys, work, expected=1)
+    assert lines[0].endswith("screen_w=390 screen_h=844 conversation_marker=false verdict=blocked stage=open-instance")
+    assert lines[1].endswith("screen_w=440 screen_h=956 conversation_marker=false verdict=blocked stage=sign-in")
+    assert lines[2].endswith("screen_w=0 screen_h=0 verdict=blocked stage=timeout")
 
 
 def test_existing_ipad_is_required_and_report_preserves_observed_size(tmp_path, capsys):

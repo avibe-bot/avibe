@@ -14,10 +14,10 @@ SIMULATOR_STAGES = (
 CONVERSATION_STAGES = ("main_bot_tab", "conversation_marker")
 PAGE_DIAG_STAGES = ("conversation_marker", "composer")
 BAR_KINDS = (
-    "back", "new", "inbox", "workbench", "projects", "capabilities", "apps", "more",
-    "settings", "search", "account", "main-bot", "switch-bot", "actions", "attach",
-    "voice", "send", "other",
+    "back", "switch-bot", "actions", "attach", "voice", "send",
+    "main-bot", "new", "inbox", "workbench", "projects", "capabilities", "apps", "settings", "account",
 )
+BAR_KIND_ORDER = {kind: idx for idx, kind in enumerate(BAR_KINDS)}
 STAGES = (
     "setup", "unavailable", *SIMULATOR_STAGES, "timeout", "test", "invalid", "config", "geometry",
     "sign-in", "open-instance", *CONVERSATION_STAGES, "composer", "keyboard", "send", "confirmation",
@@ -74,13 +74,14 @@ def validate(line: str, device: str) -> re.Match[str] | None:
         return None
     if stage == "conversation_marker" and has_conversation_counts != has_page_diag:
         return None
-    if has_conversation_counts and has_page_diag:
-        bar_buttons = int(record["bar_buttons"])
+    if has_page_diag:
         bar_kinds = record["bar_kinds"]
-        if bar_buttons == 0:
-            if bar_kinds != "none":
+        if bar_kinds != "none":
+            tokens = bar_kinds.split(",")
+            order = [BAR_KIND_ORDER[token] for token in tokens]
+            if order != sorted(order) or len(order) != len(set(order)):
                 return None
-        elif bar_kinds == "none" or len(bar_kinds.split(",")) != min(bar_buttons, 9):
+        if has_conversation_counts and int(record["bar_buttons"]) == 0 and bar_kinds != "none":
             return None
     width, height = int(record["screen_w"]), int(record["screen_h"])
     if (width, height) == (0, 0):

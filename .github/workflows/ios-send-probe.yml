@@ -91,7 +91,7 @@ jobs:
           git merge-base --is-ancestor "$sha" origin/master 2>/dev/null
           git checkout --detach "$sha" >/dev/null 2>&1
           [ "$(git rev-parse HEAD)" = "$sha" ]
-          for token in testSendWithKeyboardUp main_bot_tab conversation_marker main_bot_buttons= bar_buttons= conversation_marker= bar_kinds= composer_exists= keyboard_up=; do
+          for token in testSendWithKeyboardUp main_bot_tab conversation_marker main_bot_buttons= bar_buttons= conversation_marker= bar_kinds= composer_exists= keyboard_up= SEND_PROBE_HEARTBEAT; do
             if ! grep -qF "$token" ios/AvibeRealGateUITests/SendProbeUITests.swift 2>/dev/null; then
               echo "::error::source_sha predates the Send-button probe diagnostic contract."
               exit 1
@@ -326,11 +326,12 @@ jobs:
           spec="$(< "$work/spec")"
           raw="$work/raw.log"
           bundle="$work/Probe.xcresult"
+          heartbeat="$work/heartbeat.record"
           uuid_pattern='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
-          bar_kind='(back|new|inbox|workbench|projects|capabilities|apps|more|settings|search|account|main-bot|switch-bot|actions|attach|voice|send|other)'
+          bar_kind='(back|switch-bot|actions|attach|voice|send|main-bot|new|inbox|workbench|projects|capabilities|apps|settings|account)'
           bar_kinds="(none|${bar_kind}(,${bar_kind}){0,8})"
           page_diag=" bar_kinds=${bar_kinds} composer_exists=(true|false) keyboard_up=(true|false)"
-          fields="keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3})( conversation_marker=(true|false))? (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|keyboard|send|confirmation)|verdict=blocked stage=main_bot_tab( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?))?|verdict=blocked stage=conversation_marker( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?)${page_diag})?|verdict=blocked stage=composer(${page_diag})?)"
+          fields="keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3})(( conversation_marker=(true|false))? (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|keyboard|send|confirmation)|verdict=blocked stage=main_bot_tab( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?))?|verdict=blocked stage=composer(${page_diag})?)|( conversation_marker=false)? verdict=blocked stage=conversation_marker( main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?)${page_diag})?)"
 
           run_bounded() {
             /usr/bin/python3 -I - "$@" <<'BOUNDED'
@@ -432,7 +433,7 @@ jobs:
             printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=0 screen_h=0 verdict=blocked stage=%s\n' "$device" "$1" > "$work/$device.record"
           }
           clean_device() {
-            rm -rf "$raw" "$bundle"
+            rm -rf "$raw" "$bundle" "$heartbeat"
             if [[ "$active_sim" =~ $uuid_pattern ]]; then
               prev_sim="$active_sim"
               run_bounded 60 /usr/bin/xcrun simctl shutdown "$active_sim" >/dev/null 2>&1 || true
@@ -497,21 +498,35 @@ jobs:
               continue
             fi
 
+            rm -f "$heartbeat"
             status=0
-            TEST_RUNNER_SEND_PROBE_DEVICE="$device" run_bounded 540 /usr/bin/xcodebuild \
+            TEST_RUNNER_SEND_PROBE_DEVICE="$device" TEST_RUNNER_SEND_PROBE_HEARTBEAT="$heartbeat" \
+              run_bounded 540 /usr/bin/xcodebuild \
               -xctestrun "$spec" -destination "platform=iOS Simulator,id=$active_sim" \
               -parallel-testing-enabled NO -collect-test-diagnostics never \
               -only-testing:AvibeRealGateUITests/SendProbeUITests/testSendWithKeyboardUp \
               -resultBundlePath "$bundle" test-without-building > "$raw" 2>&1 || status=$?
-            # Full lines only. Never print xcodebuild/XCTest output, even on a crash or a timeout.
+            # Full lines only. Never print xcodebuild/XCTest output or the private heartbeat file.
+            raw_lines="$(LC_ALL=C grep -aEx "\[send-probe\] device=$device $fields" "$raw" || true)"
             if [[ "$status" == 124 ]]; then
-              blocked timeout
+              last_raw="${raw_lines##*$'\n'}"
+              hb_lines=""
+              if [[ -s "$heartbeat" ]]; then
+                hb_lines="$(LC_ALL=C grep -aEx "\[send-probe\] device=$device $fields" "$heartbeat" || true)"
+              fi
+              last_hb="${hb_lines##*$'\n'}"
+              if [[ -n "$last_raw" && "$last_raw" == *' verdict=blocked stage='* ]]; then
+                printf '%s\n' "$last_raw" > "$work/$device.record"
+              elif [[ -n "$last_hb" && "$last_hb" == *' verdict=blocked stage='* ]]; then
+                printf '%s\n' "$last_hb" > "$work/$device.record"
+              else
+                blocked timeout
+              fi
             else
-              line="$(LC_ALL=C grep -aEx "\[send-probe\] device=$device $fields" "$raw" || true)"
-              if [[ -z "$line" || "$line" == *$'\n'* ]]; then
+              if [[ -z "$raw_lines" || "$raw_lines" == *$'\n'* ]]; then
                 blocked test
-              elif [[ "$status" == 0 || "$line" == *' verdict=blocked stage='* ]]; then
-                printf '%s\n' "$line" > "$work/$device.record"
+              elif [[ "$status" == 0 || "$raw_lines" == *' verdict=blocked stage='* ]]; then
+                printf '%s\n' "$raw_lines" > "$work/$device.record"
               else
                 blocked test
               fi
