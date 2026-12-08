@@ -284,15 +284,40 @@ try {
     $again = Start-Desktop
     if ($again.Id -in @($old.Id, $new.Id) -or ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne $data.target) { throw 'deliberate_relaunch_identity_unproven' }
     $origin = Wait-Runtime $again $data.runtime $data.target
-    Enter-Phase 'relaunch_gui'
-    $null = Open-Panel $again $data.runtime $data.target
+    # A deliberate relaunch must reopen the native main window, not navigate
+    # to Account/Updates a second time. This check does not use CDP.
+    Enter-Phase 'relaunch_window'
+    $deadline = (Get-Date).AddSeconds(25)
+    do {
+        $again.Refresh()
+        $windows = @([LiveUpdateWindow]::TopLevelWindows($again.Id))
+        $main = @($windows | Where-Object { $_.desktop_main })
+        $reason = if ($again.HasExited) { 'relaunch_desktop_exited' }
+            elseif ($main.Count -eq 0) { 'relaunch_main_window_missing' }
+            elseif ($main.Count -gt 1) { 'relaunch_main_window_ambiguous' }
+            elseif ($main[0].minimized) { 'relaunch_main_window_minimized' }
+            elseif (!$main[0].visible -or $main[0].cloaked -eq $true) { 'relaunch_main_window_hidden' }
+            elseif ($main[0].on_screen -eq $false) { 'relaunch_main_window_off_screen' }
+            elseif ($null -eq $main[0].on_screen -or $null -eq $main[0].cloaked) { 'relaunch_main_window_state_unavailable' }
+            else { $null }
+        # Neither a screen nor a window capture has a verified personal-text
+        # mask. Persist only the PID-scoped window list; never capture pixels.
+        $report.observations.relaunch_window = @{
+            pid = $again.Id; ok = ($null -eq $reason); reason = $reason
+            windows = $windows; screenshot = 'omitted_no_verified_personal_text_mask'
+        }
+        Save-Journey
+        if (!$reason -or $again.HasExited) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    if ($reason) { throw $reason }
     $report.verdict = 'PASS'; $report.phase = 'complete'
 } catch {
     $message = $_.Exception.Message
     $report.reason = if ($message -cmatch '^[a-z][a-z0-9_]{2,79}$') { $message } else { $_.Exception.GetType().Name }
     $report.error_line = $_.InvocationInfo.ScriptLineNumber
     if ($report.phase -eq 'native_handoff') { try { $null = Observe-Handoff } catch { } }
-    if ($report.phase -in 'gui_preflight', 'target_gui', 'relaunch_gui', 'ordinary_user' -or
+    if ($report.phase -in 'gui_preflight', 'target_gui', 'ordinary_user' -or
         $report.reason -in 'update_target_not_discoverable', 'update_offer_changed_before_click', 'update_check_failed', 'target_installed_but_handoff_evidence_missing' -or
         ($report.phase -eq 'live_offer_and_click' -and $report.reason -ne 'exact_offer_click_unproven')) {
         $report.verdict = 'NOT RUN'
