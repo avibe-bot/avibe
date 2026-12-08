@@ -1789,6 +1789,15 @@ class SlackConfig(BaseIMConfig):
     # Seeds newly enabled channels; runtime None/False remains unrestricted.
     require_bind: bool = False
     disable_link_unfurl: bool = False
+    bot_token_ref: Optional[str] = None
+    bot_token_generation: Optional[str] = None
+    bot_token_masked: Optional[str] = None
+    app_token_ref: Optional[str] = None
+    app_token_generation: Optional[str] = None
+    app_token_masked: Optional[str] = None
+    signing_secret_ref: Optional[str] = None
+    signing_secret_generation: Optional[str] = None
+    signing_secret_masked: Optional[str] = None
 
     def validate(self) -> None:
         # Allow empty token for initial setup
@@ -1814,6 +1823,9 @@ class DiscordConfig(BaseIMConfig):
     # Defaults to 10080 (7d) to match Discord's longest native inactivity window
     # rather than aggressively archiving idle sessions after 1 hour.
     thread_auto_archive_minutes: int = 10080
+    bot_token_ref: Optional[str] = None
+    bot_token_generation: Optional[str] = None
+    bot_token_masked: Optional[str] = None
 
     def validate(self) -> None:
         # Allow empty token for initial setup
@@ -1840,6 +1852,12 @@ class TelegramConfig(BaseIMConfig):
     webhook_secret_token: Optional[str] = None
     allowed_chat_ids: Optional[List[str]] = None
     allowed_user_ids: Optional[List[str]] = None
+    bot_token_ref: Optional[str] = None
+    bot_token_generation: Optional[str] = None
+    bot_token_masked: Optional[str] = None
+    webhook_secret_token_ref: Optional[str] = None
+    webhook_secret_token_generation: Optional[str] = None
+    webhook_secret_token_masked: Optional[str] = None
 
     def validate(self) -> None:
         # Allow empty token for initial setup
@@ -1855,6 +1873,9 @@ class LarkConfig(BaseIMConfig):
     # Global default for the per-channel require_bind gate (allowed users).
     require_bind: bool = False
     domain: str = "feishu"  # "feishu" for domestic (open.feishu.cn), "lark" for international (open.larksuite.com)
+    app_secret_ref: Optional[str] = None
+    app_secret_generation: Optional[str] = None
+    app_secret_masked: Optional[str] = None
 
     def validate(self) -> None:
         if self.domain not in ("feishu", "lark"):
@@ -1875,6 +1896,9 @@ class WeChatConfig(BaseIMConfig):
     cdn_base_url: str = "https://novac2c.cdn.weixin.qq.com/c2c"
     require_mention: bool = False  # unused for WeChat DM-only, kept for interface compat
     require_bind: bool = False  # unused for WeChat DM-only, kept for interface compat
+    bot_token_ref: Optional[str] = None
+    bot_token_generation: Optional[str] = None
+    bot_token_masked: Optional[str] = None
 
     def validate(self) -> None:
         # bot_token can be empty during setup wizard (filled after QR login)
@@ -1903,6 +1927,12 @@ class GatewayConfig:
     client_id: Optional[str] = None
     client_secret: Optional[str] = None
     last_connected_at: Optional[str] = None
+    workspace_token_ref: Optional[str] = None
+    workspace_token_generation: Optional[str] = None
+    workspace_token_masked: Optional[str] = None
+    client_secret_ref: Optional[str] = None
+    client_secret_generation: Optional[str] = None
+    client_secret_masked: Optional[str] = None
 
 
 @dataclass
@@ -2077,6 +2107,9 @@ class ClaudeConfig:
     # ``auth_mode == "oauth"`` default is indistinguishable between
     # "explicit OAuth pick" and "user has never opened Settings".
     auth_mode_set: bool = False
+    api_key_ref: Optional[str] = None
+    api_key_generation: Optional[str] = None
+    api_key_masked: Optional[str] = None
 
 
 @dataclass
@@ -2103,6 +2136,9 @@ class CodexConfig:
     # configs load with ``None`` (unknown JSON keys are filtered), so
     # the field degrades safely across releases.
     oauth_relay_marker: Optional[dict] = None
+    api_key_ref: Optional[str] = None
+    api_key_generation: Optional[str] = None
+    api_key_masked: Optional[str] = None
 
 
 @dataclass
@@ -2116,6 +2152,9 @@ class AntigravityConfig:
     base_url: Optional[str] = None
     gcp_project: Optional[str] = None
     gcp_location: Optional[str] = None
+    api_key_ref: Optional[str] = None
+    api_key_generation: Optional[str] = None
+    api_key_masked: Optional[str] = None
 
 
 @dataclass
@@ -3998,6 +4037,15 @@ class VibeCloudRemoteAccessConfig:
     public_relay_trial: bool = False
     direct_choice: str = "default"
     public_relay_choice: str = "default"
+    tunnel_token_ref: Optional[str] = None
+    tunnel_token_generation: Optional[str] = None
+    tunnel_token_masked: Optional[str] = None
+    instance_secret_ref: Optional[str] = None
+    instance_secret_generation: Optional[str] = None
+    instance_secret_masked: Optional[str] = None
+    session_secret_ref: Optional[str] = None
+    session_secret_generation: Optional[str] = None
+    session_secret_masked: Optional[str] = None
 
     def set_path_choice(self, key: str, enabled: bool) -> bool:
         """Record explicit intent even when it matches the default; return whether it changed."""
@@ -4072,8 +4120,11 @@ class VibeCloudRemoteAccessConfig:
         return backend_url, instance_id, instance_secret
 
     def is_runtime_paired(self) -> bool:
-        """Whether cloud-backed features can run against this pairing."""
-        return self.runtime_credentials() is not None
+        """Configuration presence only; do not contact custody on passive reads."""
+        from config.credential_fields import has_credential
+
+        return bool(self.enabled and self.backend_url.strip().rstrip("/") and self.instance_id.strip()
+                    and has_credential(self, "instance_secret", "remote.vibe_cloud"))
 
 
 @dataclass

@@ -989,7 +989,21 @@ def _strip_preserved_config_secrets(payload: dict) -> dict:
     """
     if not isinstance(payload, dict):
         return payload
+    # Reference metadata is store-owned. A submitted settings projection must
+    # not select a generation, redirect another field, or supply a display hint.
+    from config.credential_fields import FIELDS
+
     cleaned = dict(payload)
+    for item in FIELDS:
+        node = cleaned
+        for part in item.section.split("."):
+            child = node.get(part)
+            if not isinstance(child, dict):
+                break
+            node[part] = node = dict(child)
+        else:
+            for suffix in ("_ref", "_generation", "_masked"):
+                node.pop(item.field + suffix, None)
     for config_key, fields in _PLATFORM_SECRET_FIELDS.items():
         section = cleaned.get(config_key)
         if not isinstance(section, dict):
@@ -1091,7 +1105,9 @@ def _validate_enabled_platform_runtime_credentials(
             continue
         descriptor = get_platform_descriptor(platform)
         platform_config = descriptor.get_config(config)
-        missing = [field for field in required_fields if not getattr(platform_config, field, None)]
+        from config.credential_fields import has_credential
+
+        missing = [field for field in required_fields if not has_credential(platform_config, field, f"im.{descriptor.config_key}")]
         if missing:
             fields_text = "', '".join(f"{descriptor.config_key}.{field}" for field in missing)
             raise ValueError(f"Config '{fields_text}' must be provided when {platform} is enabled")
@@ -1436,10 +1452,7 @@ def _vibe_cloud_payload(config: V2Config, include_secrets: bool) -> dict:
     payload.pop("direct_choice", None)
     payload.pop("public_relay_choice", None)
     payload["paired"] = vibe_cloud.is_runtime_paired()
-    if not include_secrets:
-        for key in ("tunnel_token", "instance_secret", "session_secret"):
-            payload.pop(key, None)
-    return payload
+    return _project_secret_fields(payload, ("tunnel_token", "instance_secret", "session_secret"), include_secrets=include_secrets)
 
 
 def _agent_payload(raw: dict, *, include_secrets: bool) -> dict:
@@ -1450,14 +1463,7 @@ def _agent_payload(raw: dict, *, include_secrets: bool) -> dict:
     secrets-included path (used by the setup wizard's "load existing
     config" flow) sees the raw value.
     """
-    payload = dict(raw)
-    api_key = payload.get("api_key")
-    if isinstance(api_key, str):
-        payload["api_key_length"] = len(api_key)
-        payload["has_api_key"] = bool(api_key)
-    else:
-        payload["api_key_length"] = 0
-        payload["has_api_key"] = False
+    payload = _project_secret_fields(raw, ("api_key",), include_secrets=include_secrets)
     if not include_secrets:
         payload["api_key"] = None
     return payload
@@ -1466,17 +1472,20 @@ def _agent_payload(raw: dict, *, include_secrets: bool) -> dict:
 def _project_secret_fields(payload: dict | None, fields: tuple[str, ...], *, include_secrets: bool) -> dict | None:
     if payload is None:
         return None
+    from config.credential_fields import mask_secret_value, valid_generation
+
     projected = dict(payload)
     for field in fields:
         value = projected.get(field)
-        if isinstance(value, str):
-            projected[f"has_{field}"] = bool(value)
-            projected[f"{field}_length"] = len(value)
-        else:
-            projected[f"has_{field}"] = False
-            projected[f"{field}_length"] = 0
+        stored = bool(projected.get(field + "_ref") and valid_generation(projected.get(field + "_generation")))
+        projected[f"has_{field}"] = bool(value or stored)
+        projected[f"{field}_length"] = len(value) if isinstance(value, str) else 0
         if not include_secrets:
             projected.pop(field, None)
+            projected.pop(field + "_ref", None)
+            projected.pop(field + "_generation", None)
+            if isinstance(value, str) and value:
+                projected[field + "_masked"] = mask_secret_value(value)
     return projected
 
 
