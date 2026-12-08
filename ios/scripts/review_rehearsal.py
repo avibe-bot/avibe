@@ -3,16 +3,22 @@
 
 from __future__ import annotations
 
+import base64
+from datetime import datetime
+from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import secrets
 import shutil
 import stat
 import sys
-from typing import BinaryIO, Iterator
+from typing import BinaryIO, Iterator, NamedTuple
+from xml.parsers.expat import ExpatError
 import zlib
 
 try:
@@ -200,7 +206,33 @@ FILE_LIMIT = 64 * 1024 * 1024
 BUNDLE_LIMIT = 512 * 1024 * 1024
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 UNSUPPORTED_ARCHIVES = (b"PK\x03\x04", b"PK\x05\x06", b"BZh", b"\xfd7zXZ\0", b"\x04\x22\x4d\x18", b"bvx2")
-OBJECT_HASH = re.compile(r"0~[a-zA-Z0-9_=-]{1,128}")
+OBJECT_HASH = re.compile(r"0~[a-zA-Z0-9_-]{86}==")
+# Structured types understood by this reader. Unknown types stop the gate
+# rather than silently treating a new object grammar as an exported file.
+CAS_TYPES = frozenset("""
+ActionAbstractTestSummary ActionDeviceRecord ActionPlatformRecord ActionRecord ActionResult
+ActionRunDestinationRecord ActionSDKRecord ActionTestSummaryIdentifiableObject Array IssueSummary
+ActionTestActivitySummary ActionTestAttachment ActionTestFailureSummary ActionTestIssueSummary ActionTestMetadata
+ActionTestPlanRunSummaries ActionTestPlanRunSummary ActionTestSummary ActionTestSummaryGroup ActionTestableSummary
+ActionsInvocationMetadata ActionsInvocationRecord ActivityLogCommandInvocationSection ActivityLogMajorSection
+ActivityLogMessage ActivityLogSection ActivityLogUnitTestSection Bool CodeCoverageInfo Date DocumentLocation Double
+EntityIdentifier Int Reference ResultIssueSummaries ResultMetrics SourceCodeContext SourceCodeFrame
+SourceCodeLocation SourceCodeSymbolInfo String TestFailureIssueSummary TestIssueSummary TypeDefinition
+""".split())
+# Xcode exports these untyped references as the indicated CAS entry kind, not as
+# arbitrary structured objects. Directory manifests describe their own children.
+EXPORT_FIELDS = {
+    ("CodeCoverageInfo", "archiveRef"): "directory",
+    ("CodeCoverageInfo", "reportRef"): "file",
+    ("ActionResult", "diagnosticsRef"): "directory",
+    ("ActionTestAttachment", "payloadRef"): "file",
+}
+TYPED_FIELDS = {
+    ("ActionsInvocationRecord", "metadataRef"): "ActionsInvocationMetadata",
+    ("ActionResult", "logRef"): "ActivityLogSection",
+    ("ActionResult", "testsRef"): "ActionTestPlanRunSummaries",
+    ("ActionTestMetadata", "summaryRef"): "ActionTestSummary",
+}
 
 
 def compression_kind(data: bytes) -> str | None:
@@ -241,37 +273,53 @@ def decompressed(data: bytes, kind: str, budget: list[int]) -> bytes:
     return bytes(chunks)
 
 
-def scan_bytes(data, secret, patterns, budget, depth=0, *, object_data=False) -> bool:
-    if any(pattern in data for pattern in patterns):
-        return True
-    kind = compression_kind(data)
-    if kind is not None:
+def unpack_and_scan(data, secret, patterns, budget):
+    """Return the innermost bytes, or None on a hit at any layer."""
+    for depth in range(4):
+        if any(pattern in data for pattern in patterns):
+            return None
+        kind = compression_kind(data)
+        if kind is None:
+            return None if scan_decoded_strings(data, secret) else data
         if depth == 3:
-            raise ValueError
-        # Once the known frame is decoded, its contents may be a binary
-        # XCTest object, a serialized log, or attachment data, not just JSON.
-        return scan_bytes(decompressed(data, kind, budget), secret, patterns, budget, depth + 1)
+            raise ValueError("Too many compression layers")
+        data = decompressed(data, kind, budget)
+    raise ValueError("Unreachable compression depth")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate serialized field")
+    return fields
+
+
+class UniquePlistFields(dict):
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError("Duplicate plist field")
+        super().__setitem__(key, value)
+
+
+def scan_decoded_strings(data, secret) -> bool:
     stripped = data.lstrip()
-    if stripped.startswith((b"{", b"[")):
+    if stripped.startswith((b"{", b"[")) and not stripped.startswith((b"[S", b"[T")):
+        # Use the ordinary parser only for detection; the manifest below has
+        # its own strict validation. JSON exports can contain escaped secrets.
         try:
-            value = json.loads(data)
-        except (ValueError, UnicodeError):
-            if object_data:
-                raise
+            value = json.loads(data, object_pairs_hook=unique_fields)
+        except json.JSONDecodeError:
+            pass  # A raw text export may start with a bracket; its bytes were scanned.
         else:
             return any(secret in item for item in json_strings(value))
     elif data.startswith(b"bplist00") or stripped.startswith(b"<?xml"):
         try:
-            value = plistlib.loads(data)
+            value = plistlib.loads(data, dict_type=UniquePlistFields)
         except plistlib.InvalidFileException:
-            if object_data or data.startswith(b"bplist00") or b"<plist" in stripped[:256]:
+            if data.startswith(b"bplist00") or b"<plist" in stripped[:256]:
                 raise
         else:
             return any(secret in item for item in json_strings(value))
-    elif object_data:
-        # Xcode fileBacked2 Data objects are JSON or compressed (bundles with
-        # other layouts are not evidence that we inspected all result objects).
-        raise ValueError
     return False
 
 
@@ -300,28 +348,183 @@ def result_paths(bundle: Path) -> list[Path]:
     return paths
 
 
-def check_layout(bundle, paths, metadata):
+@lru_cache(maxsize=1)
+def cas_parsers():
+    # The workflow copies this stdlib-only helper from its own trusted Git
+    # revision. Use a fixed sibling path even under Python's isolated mode.
+    try:
+        module = runpy.run_path(str(Path(__file__).with_name("xctest_stall_retry.py")))
+        return module["parse_xcresult_cas_object"], module["parse_xcresult_cas_refs"]
+    except (ImportError, KeyError, SyntaxError) as error:
+        raise ValueError("Unavailable CAS reader") from error
+
+
+def object_id(value) -> str:
+    if not isinstance(value, str) or not OBJECT_HASH.fullmatch(value):
+        raise ValueError("Unknown CAS ID format")
+    if base64.urlsafe_b64encode(base64.urlsafe_b64decode(value[2:])).decode("ascii") != value[2:]:
+        raise ValueError("Noncanonical CAS ID")
+    return value
+
+
+def index_root(metadata) -> str:
     if (not isinstance(metadata, dict) or not isinstance(metadata.get("rootId"), dict)
+            or set(metadata["rootId"]) != {"hash"} or metadata.get("version") != {"major": 3, "minor": 60}
             or metadata.get("storage") != {"backend": "fileBacked2", "compression": "standard"}
             or metadata.get("externalLocations") != []):
-        raise ValueError
-    root = metadata["rootId"].get("hash")
-    if not isinstance(root, str) or not OBJECT_HASH.fullmatch(root):
-        raise ValueError
-    data, refs = set(), set()
-    for path in paths:
-        if not path.is_relative_to(bundle / "Data"):
-            continue
-        prefix, _, suffix = path.name.partition(".")
-        if path.parent != bundle / "Data" or prefix not in {"data", "refs"} or not OBJECT_HASH.fullmatch(suffix):
-            raise ValueError
-        (data if prefix == "data" else refs).add(suffix)
-    if root not in data or data != refs:
-        raise ValueError
+        raise ValueError("Unsupported xcresult store")
+    return object_id(metadata["rootId"]["hash"])
+
+
+def tagged(node, kind: str) -> bool:
+    return isinstance(node, dict) and node.get("_type") == kind
+
+
+def cas_string(node) -> str:
+    if not tagged(node, "String") or set(node) != {"_type", "_v"} or not isinstance(node["_v"], str):
+        raise ValueError("Invalid CAS string")
+    return node["_v"]
+
+
+def type_definition(node) -> str:
+    if not tagged(node, "TypeDefinition") or set(node) - {"_type", "name", "supertype"}:
+        raise ValueError("Invalid reference target type")
+    kind = cas_string(node.get("name"))
+    if kind not in CAS_TYPES:
+        raise ValueError("Unknown reference target type")
+    if "supertype" in node:
+        type_definition(node["supertype"])
+    return kind
+
+
+def check_scalar(node, kind) -> None:
+    if set(node) != {"_type", "_v"} or not isinstance(node["_v"], str):
+        raise ValueError("Invalid CAS scalar")
+    value = node["_v"]
+    if kind == "Bool" and value not in {"true", "false"}:
+        raise ValueError("Invalid CAS Bool")
+    if kind == "Int" and not re.fullmatch(r"-?[0-9]+", value):
+        raise ValueError("Invalid CAS Int")
+    if kind == "Double" and not math.isfinite(float(value)):
+        raise ValueError("Invalid CAS Double")
+    if kind == "Date" and datetime.fromisoformat(value).tzinfo is None:
+        raise ValueError("Invalid CAS Date")
+
+
+def inline_edges(node, parent="", field=""):
+    if isinstance(node, list):
+        for item in node:
+            yield from inline_edges(item, parent, field)
+    elif isinstance(node, dict):
+        kind = node["_type"]
+        slot = (parent, field)
+        if kind == "Reference":
+            if set(node) - {"_type", "id", "targetType"}:
+                raise ValueError("Unknown reference fields")
+            if "targetType" in node:
+                target = type_definition(node["targetType"])
+                if slot in EXPORT_FIELDS or TYPED_FIELDS.get(slot, target) != target:
+                    raise ValueError("Unexpected reference target type")
+            else:
+                target = EXPORT_FIELDS.get(slot)
+                if target is None:
+                    raise ValueError("Unknown untyped reference")
+            yield object_id(cas_string(node.get("id"))), target
+        else:
+            if kind in {"String", "Bool", "Int", "Double", "Date"}:
+                check_scalar(node, kind)
+            elif kind == "TypeDefinition":
+                type_definition(node)
+            for key, value in node.items():
+                if (kind, key) in TYPED_FIELDS or (kind, key) in EXPORT_FIELDS:
+                    if not tagged(value, "Reference"):
+                        raise ValueError("Expected CAS reference")
+                yield from inline_edges(value, kind, key)
+
+
+class CASObject(NamedTuple):
+    kind: str
+    edges: tuple[tuple[str, str], ...] = ()
+    entries: tuple[str, ...] = ()
+
+
+def checked_object(data, parse_object) -> CASObject:
+    if data.startswith((b"[T", b"[S")):
+        node = parse_object(data, known_types=CAS_TYPES)
+        if not isinstance(node, dict):
+            raise ValueError("Unexpected top-level CAS array")
+        kind = node["_type"]
+        if kind == "ActionsInvocationRecord":
+            # A completed test run must describe both its tests and activity.
+            actions = node.get("actions")
+            if not tagged(node.get("metadataRef"), "Reference") or not isinstance(actions, list) or not actions:
+                raise ValueError("Missing invocation records")
+            for action in actions:
+                if not tagged(action, "ActionRecord") or not tagged(action.get("actionResult"), "ActionResult"):
+                    raise ValueError("Invalid action record")
+                if not all(tagged(action["actionResult"].get(field), "Reference") for field in ("logRef", "testsRef")):
+                    raise ValueError("Missing test result references")
+        return CASObject(kind, tuple(inline_edges(node)))
+    if data.lstrip().startswith(b"["):
+        # An export directory has an ordered manifest, paired with refs (the
+        # IDs aren't repeated inline). It never contains an inline subtree.
+        manifest = json.loads(data, object_pairs_hook=unique_fields)
+        entries = []
+        names = set()
+        for item in manifest:
+            if (not isinstance(item, dict) or set(item) != {"type", "name"} or type(item["type"]) is not int
+                    or item["type"] not in (1, 2) or not isinstance(item["name"], str)
+                    or item["name"] in {"", ".", ".."} or "/" in item["name"] or "\0" in item["name"]
+                    or item["name"] in names):
+                raise ValueError("Invalid xcresult directory entry")
+            names.add(item["name"])
+            entries.append("file" if item["type"] == 1 else "directory")
+        return CASObject("directory", entries=tuple(entries))
+    # Raw export payloads have no CAS syntax. They are only allowed when an
+    # actual typed parent or directory declares a file, with no outbound refs.
+    return CASObject("file")
+
+
+def check_closure(root, objects, sidecars) -> None:
+    if set(objects) != set(sidecars):
+        raise ValueError("Missing CAS data or refs")
+    visited, active = set(), set()
+
+    def visit(ident, expected):
+        node = objects.get(ident)
+        if node is None or node.kind != expected:
+            raise ValueError("Missing CAS object or mismatched target kind")
+        if ident in active:
+            raise ValueError("CAS reference cycle")
+        if ident in visited:
+            return
+        active.add(ident)
+        refs = sidecars[ident]
+        if node.kind == "directory":
+            if len(refs) != len(node.entries):
+                raise ValueError("Directory refs do not match its manifest")
+            edges = zip(refs, node.entries)
+        else:
+            expected = {child for child, _ in node.edges}
+            if len(refs) != len(expected) or set(refs) != expected:
+                raise ValueError("Inline refs do not match the sidecar")
+            edges = node.edges
+        for child, kind in edges:
+            visit(child, kind)
+        active.remove(ident)
+        visited.add(ident)
+
+    visit(root, "ActionsInvocationRecord")
+    if visited != set(objects):
+        raise ValueError("Unreachable CAS objects")
+
+
+SCAN_ERRORS = (OSError, ValueError, RecursionError, RuntimeError, EOFError,
+               plistlib.InvalidFileException, ExpatError, zlib.error)
 
 
 def scan_results(bundle: Path, secret: str, *extra: Path) -> str:
-    """Only the closed verdict may leave this process. No decoder writes its output to disk."""
+    """Return a closed verdict; no hit is clean only for a fully checked, supported store."""
     if not secret or len(secret) > 4096:
         return "unknown"
     budget = [BUNDLE_LIMIT]
@@ -329,23 +532,31 @@ def scan_results(bundle: Path, secret: str, *extra: Path) -> str:
     try:
         patterns = password_patterns(secret)
         paths = result_paths(bundle)
+        parse_object, parse_refs = cas_parsers()
         index = bundle / "Info.plist"
-        metadata = None
+        store = bundle / "Data"
+        root = None
+        objects, sidecars = {}, {}
         for path in (*extra, *paths):
             try:
-                data = read_for_scan(path, budget)
-                if scan_bytes(data, secret, patterns, budget, object_data=(
-                    path.parent == bundle / "Data" and path.name.startswith("data.")
-                )):
+                data = unpack_and_scan(read_for_scan(path, budget), secret, patterns, budget)
+                if data is None:
                     return "true"
                 if path == index:
-                    metadata = plistlib.loads(data)
-                if path.parent == bundle / "Data" and not data:
-                    incomplete = True
-            except (OSError, ValueError, RecursionError, RuntimeError, EOFError, plistlib.InvalidFileException, zlib.error):
+                    root = index_root(plistlib.loads(data, dict_type=UniquePlistFields))
+                elif path.is_relative_to(store):
+                    prefix, _, ident = path.name.partition(".")
+                    if path.parent != store or prefix not in {"data", "refs"}:
+                        raise ValueError("Unexpected CAS path")
+                    ident = object_id(ident)
+                    if prefix == "refs":
+                        sidecars[ident] = parse_refs(data)
+                    else:
+                        objects[ident] = checked_object(data, parse_object)
+            except SCAN_ERRORS:
                 incomplete = True
-        check_layout(bundle, paths, metadata)
-    except (OSError, ValueError, RecursionError, RuntimeError, EOFError, plistlib.InvalidFileException, zlib.error):
+        check_closure(root, objects, sidecars)
+    except SCAN_ERRORS:
         return "unknown"
     return "unknown" if incomplete else "false"
 

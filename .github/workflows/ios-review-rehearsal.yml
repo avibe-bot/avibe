@@ -83,6 +83,7 @@ jobs:
           mkdir "$PRIVATE_DIR"
           # Use trusted workflow-revision scripts, not scripts from the selected source.
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
+          git show "$GITHUB_SHA:ios/scripts/xctest_stall_retry.py" > "$PRIVATE_DIR/xctest_stall_retry.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
           # The tested credential driver and fixture must match the reviewed workflow revision.

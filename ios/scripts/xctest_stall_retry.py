@@ -63,6 +63,7 @@ its attempt.
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -384,20 +385,25 @@ def _decompress_cas_blob(data: bytes) -> bytes:
 class _XCResultCASParser:
     """Strict recursive-descent parser for Apple XCResult3 fileBacked2 CAS objects."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, *, strict: bool = False, known_types: frozenset[str] | None = None) -> None:
         self.data = data
+        self.strict = strict
+        self.known_types = known_types
         self.pos = 0
         self.n = len(data)
 
     def _read_len_str(self) -> str:
         colon = self.data.index(b":", self.pos)
-        length = int(self.data[self.pos:colon])
+        digits = self.data[self.pos:colon]
+        if self.strict and (not digits.isdigit() or len(digits) > 9):
+            raise ValueError("Invalid CAS length")
+        length = int(digits)
         if length < 0 or colon + 1 + length > self.n:
             raise ValueError(f"Invalid CAS length {length} at {self.pos}")
         start = colon + 1
         end = start + length
         self.pos = end
-        return self.data[start:end].decode("utf-8", errors="replace")
+        return self.data[start:end].decode("utf-8", errors="strict" if self.strict else "replace")
 
     def _parse_type_desc(self) -> dict[str, Any]:
         if self.pos >= self.n or self.data[self.pos:self.pos + 1] != b"[":
@@ -409,6 +415,8 @@ class _XCResultCASParser:
                 raise ValueError(f"Expected 'K' in CAS type descriptor at {self.pos}")
             self.pos += 1
             key = self._read_len_str()
+            if self.strict and key in desc:
+                raise ValueError("Duplicate CAS descriptor field")
             val_ch = self.data[self.pos:self.pos + 1]
             if val_ch == b"V":
                 self.pos += 1
@@ -420,7 +428,16 @@ class _XCResultCASParser:
         if self.pos >= self.n or self.data[self.pos:self.pos + 1] != b"]":
             raise ValueError("Unterminated CAS type descriptor")
         self.pos += 1
+        if self.strict and (set(desc) - {"_n", "_s"} or not isinstance(desc.get("_n"), str)
+                            or ("_s" in desc and not isinstance(desc["_s"], dict))):
+            raise ValueError("Invalid CAS type descriptor")
+        self._check_type(desc.get("_n"))
         return desc
+
+    def _check_type(self, name: Any) -> None:
+        if self.strict and (not isinstance(name, str) or not name
+                            or (self.known_types is not None and name not in self.known_types)):
+            raise ValueError("Unknown CAS type")
 
     def parse(self) -> Any:
         if self.pos >= self.n or self.data[self.pos:self.pos + 1] != b"[":
@@ -435,6 +452,7 @@ class _XCResultCASParser:
             type_name = self._read_len_str()
         else:
             raise ValueError(f"Unexpected CAS tag {tag!r} at {self.pos}")
+        self._check_type(type_name)
         if type_name == "Array":
             items: list[Any] = []
             while self.pos < self.n and self.data[self.pos:self.pos + 1] != b"]":
@@ -449,6 +467,8 @@ class _XCResultCASParser:
                 raise ValueError(f"Expected 'K' at {self.pos}")
             self.pos += 1
             key = self._read_len_str()
+            if self.strict and key in obj:
+                raise ValueError("Duplicate CAS object field")
             val_ch = self.data[self.pos:self.pos + 1]
             if val_ch == b"V":
                 self.pos += 1
@@ -461,6 +481,36 @@ class _XCResultCASParser:
             raise ValueError("Unterminated CAS object")
         self.pos += 1
         return obj
+
+
+def parse_xcresult_cas_object(data: bytes, *, known_types: frozenset[str] | None = None) -> Any:
+    """Read one complete structured CAS object without accepting replacement text or trailing bytes."""
+    parser = _XCResultCASParser(data, strict=True, known_types=known_types)
+    node = parser.parse()
+    if parser.pos != parser.n:
+        raise ValueError("Trailing CAS data")
+    return node
+
+
+def parse_xcresult_cas_refs(data: bytes) -> tuple[str, ...]:
+    """Read the observed fileBacked2 refs encodings and their ordered 0~ IDs."""
+    # Counts up to 127 occupy one byte. The pinned format also uses a
+    # one-byte length prefix (0x81) followed by the full unsigned count byte.
+    # Reject other prefixes rather than guessing future/larger encodings.
+    if data and data[0] < 0x80:
+        start, count = 1, data[0]
+    elif len(data) >= 2 and data[0] == 0x81 and data[1] >= 0x80:
+        start, count = 2, data[1]
+    else:
+        raise ValueError("Invalid CAS refs count")
+    if len(data) != start + count * 66:
+        raise ValueError("Invalid CAS refs length")
+    refs = []
+    for offset in range(start, len(data), 66):
+        if data[offset:offset + 2] != b"\x41\x00":
+            raise ValueError("Unknown CAS ref encoding")
+        refs.append("0~" + base64.urlsafe_b64encode(data[offset + 2:offset + 66]).decode("ascii"))
+    return tuple(refs)
 
 
 def _cas_val(node: Any) -> Any:

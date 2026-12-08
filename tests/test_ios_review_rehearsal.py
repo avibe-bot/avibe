@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -210,15 +211,63 @@ def test_prebuilt_run_applies_private_output_settings_to_only_its_target(tmp_pat
     assert plistlib.loads(original.read_bytes())["TestConfigurations"][0]["TestTargets"] == [target]
 
 
-def result_bundle(directory, name="Preflight.xcresult"):
+CAS_IDS = {name: "0~" + base64.urlsafe_b64encode(bytes([i]) * 64).decode("ascii")
+           for i, name in enumerate(("root", "log", "tests", "metadata", "directory", "leaf", "missing"), start=1)}
+ROOT_DATA = f"Data/data.{CAS_IDS['root']}"
+
+
+def cas_text(value):
+    raw = value.encode("utf-8")
+    return str(len(raw)).encode("ascii") + b":" + raw
+
+
+def cas_object(kind, *, descriptor=False, **fields):
+    header = b"[T[K2:_nV" + cas_text(kind) + b"]" if descriptor else b"[S" + cas_text(kind)
+    return header + b"".join(b"K" + cas_text(name) + value for name, value in fields.items()) + b"]"
+
+
+def cas_string(value):
+    return cas_object("String", _v=b"V" + cas_text(value))
+
+
+def cas_ref(name, target=None):
+    fields = {"id": cas_string(CAS_IDS[name])}
+    if target:
+        fields["targetType"] = cas_object("TypeDefinition", name=cas_string(target))
+    return cas_object("Reference", **fields)
+
+
+def cas_refs(*names):
+    count = bytes([len(names)]) if len(names) < 128 else bytes([0x81, len(names)])
+    return count + b"".join(b"\x41\0" + base64.urlsafe_b64decode(CAS_IDS[name][2:]) for name in names)
+
+
+def result_bundle(directory, name="Preflight.xcresult", *, encode=bytes, log="synthetic test activity"):
+    """Synthetic content in pinned Xcode's fileBacked2 CAS wire format."""
     bundle = directory / name
-    data = bundle / "Data" / "data.0~root"
-    data.parent.mkdir(parents=True)
-    data.write_bytes(b'{"testObject":[] }')
-    data.with_name("refs.0~root").write_bytes(b"\0")
+    store = bundle / "Data"
+    store.mkdir(parents=True)
+    result = cas_object("ActionResult", diagnosticsRef=cas_ref("directory"),
+                        logRef=cas_ref("log", "ActivityLogSection"),
+                        testsRef=cas_ref("tests", "ActionTestPlanRunSummaries"))
+    action = cas_object("ActionRecord", actionResult=result)
+    root = cas_object("ActionsInvocationRecord", descriptor=True, actions=b"[S5:Array" + action + b"]",
+                      metadataRef=cas_ref("metadata", "ActionsInvocationMetadata"))
+    nodes = {
+        "root": (root, ("directory", "log", "tests", "metadata")),
+        "log": (cas_object("ActivityLogSection", descriptor=True, title=cas_string(log)), ()),
+        "tests": (cas_object("ActionTestPlanRunSummaries", descriptor=True, summaries=b"[S5:Array]"), ()),
+        "metadata": (cas_object("ActionsInvocationMetadata", descriptor=True), ()),
+        "directory": (b'[{"type":1,"name":"test.log"}]', ("leaf",)),
+        "leaf": (b"synthetic exported log\n", ()),
+    }
+    for entry, (payload, children) in nodes.items():
+        ident = CAS_IDS[entry]
+        (store / f"data.{ident}").write_bytes(encode(payload))
+        (store / f"refs.{ident}").write_bytes(cas_refs(*children))
     (bundle / "Info.plist").write_bytes(plistlib.dumps({
-        "version": {"major": 3}, "rootId": {"hash": "0~root"}, "externalLocations": [],
-        "storage": {"backend": "fileBacked2", "compression": "standard"},
+        "version": {"major": 3, "minor": 60}, "rootId": {"hash": CAS_IDS["root"]}, "externalLocations": [],
+        "storage": {"backend": "fileBacked2", "compression": "standard"}, "directoryImportMode": "concurrent",
     }))
     return bundle
 
@@ -250,7 +299,7 @@ def test_preflight_requires_complete_synthetic_run(preflight_files):
 
 @pytest.mark.parametrize(("file", "encoding"), [
     ("preflight.log", "ascii"), ("preflight-activities.json", "ascii"),
-    ("Preflight.xcresult/Data/data.0~root", "ascii"), ("Preflight.xcresult/Data/data.0~root", "utf-16-le"),
+    (f"Preflight.xcresult/{ROOT_DATA}", "ascii"), (f"Preflight.xcresult/{ROOT_DATA}", "utf-16-le"),
     ("Preflight.xcresult/Info.plist", "utf-16-be"),
 ])
 def test_preflight_blocks_marker_in_raw_export_or_binary_bundle(preflight_files, file, encoding):
@@ -259,7 +308,7 @@ def test_preflight_blocks_marker_in_raw_export_or_binary_bundle(preflight_files,
     assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "marker_found"
 
 
-@pytest.mark.parametrize("file", ["preflight.log", "preflight-activities.json", "Preflight.xcresult/Data/data.0~root"])
+@pytest.mark.parametrize("file", ["preflight.log", "preflight-activities.json", f"Preflight.xcresult/{ROOT_DATA}"])
 def test_preflight_blocks_missing_evidence_and_unreadable_files(preflight_files, file):
     path = preflight_files / file
     path.unlink()
@@ -290,7 +339,7 @@ def test_preflight_scans_decoded_json_strings(preflight_files):
     assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "marker_found"
 
 
-@pytest.mark.parametrize("file", ["Preflight.xcresult/Info.plist", "Preflight.xcresult/Data/data.0~root"])
+@pytest.mark.parametrize("file", ["Preflight.xcresult/Info.plist", f"Preflight.xcresult/{ROOT_DATA}"])
 def test_preflight_rejects_empty_bundle_evidence(preflight_files, file):
     (preflight_files / file).write_bytes(b"")
     assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "incomplete"
@@ -308,7 +357,7 @@ def test_expected_failure_preflight_needs_both_exact_receipts(preflight_files):
 @pytest.mark.parametrize("wbits", [15, 31])
 def test_scan_decodes_nested_compressed_binary_results(preflight_files, encoding, wbits):
     bundle = preflight_files / "Preflight.xcresult"
-    target = bundle / "Data" / "data.0~root"
+    target = bundle / ROOT_DATA
     compressed = zlib.compress(b"\0" + MARKER.encode(encoding), wbits=wbits)
     original = zlib.compress(compressed, wbits=31)
     assert MARKER.encode(encoding) not in original
@@ -320,7 +369,7 @@ def test_scan_decodes_zstd_and_checks_nested_gzip(tmp_path):
     if rehearsal.zstd is None:
         pytest.skip("Python interpreter has no standard-library Zstandard")
     bundle = result_bundle(tmp_path)
-    path = bundle / "Data" / "data.0~root"
+    path = bundle / ROOT_DATA
     path.write_bytes(rehearsal.zstd.compress(zlib.compress(MARKER.encode("utf-16-le"), wbits=31)))
     assert rehearsal.scan_results(bundle, MARKER) == "true"
     path.write_bytes(path.read_bytes()[:-2])
@@ -345,11 +394,11 @@ def test_positive_control_requires_decompression_and_leaves_no_files(tmp_path, m
 @pytest.mark.parametrize("kind", ["missing_refs", "bad_refs", "symbolic_link", "wrong_layout", "unsupported", "truncated"])
 def test_scan_incomplete_result_is_unknown(preflight_files, kind):
     bundle = preflight_files / "Preflight.xcresult"
-    path = bundle / "Data" / "data.0~root"
+    path = bundle / ROOT_DATA
     if kind == "missing_refs":
-        path.with_name("refs.0~root").unlink()
+        path.with_name(f"refs.{CAS_IDS['root']}").unlink()
     elif kind == "bad_refs":
-        path.with_name("refs.0~root").write_bytes(b"")
+        path.with_name(f"refs.{CAS_IDS['root']}").write_bytes(b"")
     elif kind == "symbolic_link":
         path.unlink()
         path.symlink_to(bundle / "Info.plist")
@@ -360,6 +409,151 @@ def test_scan_incomplete_result_is_unknown(preflight_files, kind):
     else:
         path.write_bytes(zlib.compress(b"A" * 100, wbits=31)[:-2])
     assert rehearsal.scan_results(bundle, MARKER) == "unknown"
+
+
+@pytest.fixture(params=["bare", "zstd"])
+def cas_encoding(request, monkeypatch):
+    if request.param == "zstd":
+        if rehearsal.zstd is None:
+            pytest.skip("Python interpreter has no standard-library Zstandard")
+        return rehearsal.zstd.compress, rehearsal.zstd.decompress
+    if rehearsal.zstd is None:
+        monkeypatch.setattr(rehearsal, "zstd", object())
+    return bytes, bytes
+
+
+def test_closed_cas_graph_and_marker_in_a_reachable_object(tmp_path, cas_encoding):
+    encode, _ = cas_encoding
+    clean = result_bundle(tmp_path, encode=encode)
+    positive = result_bundle(tmp_path, "Positive.xcresult", encode=encode, log=MARKER + " " + MARKER)
+    assert rehearsal.scan_results(clean, MARKER) == "false"
+    assert rehearsal.scan_results(positive, MARKER) == "true"
+
+
+@pytest.mark.parametrize("problem", [
+    "missing_child", "dangling_inline", "dangling_directory", "sidecar_only", "inline_only",
+    "bad_refs_count", "bad_refs_tag", "duplicate_refs", "corrupt_object", "trailing_bytes", "bad_utf8",
+    "unknown_type", "unknown_nested_type", "malformed_scalar", "wrong_target_type", "raw_typed_object",
+    "malformed_directory",
+    "unknown_directory_entry", "directory_to_file", "cycle", "orphan", "missing_test_edges",
+])
+def test_cas_incomplete_graph_is_unknown(tmp_path, cas_encoding, problem):
+    encode, decode = cas_encoding
+    bundle = result_bundle(tmp_path, encode=encode)
+    store = bundle / "Data"
+    root = store / f"data.{CAS_IDS['root']}"
+    root_refs = store / f"refs.{CAS_IDS['root']}"
+    log = store / f"data.{CAS_IDS['log']}"
+    directory = store / f"data.{CAS_IDS['directory']}"
+    directory_refs = store / f"refs.{CAS_IDS['directory']}"
+    closure = ("directory", "log", "tests", "metadata")
+    if problem == "missing_child":
+        log.unlink()
+        log.with_name(f"refs.{CAS_IDS['log']}").unlink()
+    elif problem in {"dangling_inline", "inline_only"}:
+        root.write_bytes(encode(decode(root.read_bytes()).replace(CAS_IDS["log"].encode(), CAS_IDS["missing"].encode())))
+        if problem == "dangling_inline":
+            root_refs.write_bytes(cas_refs("directory", "missing", "tests", "metadata"))
+            log.unlink()
+            log.with_name(f"refs.{CAS_IDS['log']}").unlink()
+    elif problem == "dangling_directory":
+        directory_refs.write_bytes(cas_refs("missing"))
+        (store / f"data.{CAS_IDS['leaf']}").unlink()
+        (store / f"refs.{CAS_IDS['leaf']}").unlink()
+    elif problem == "sidecar_only":
+        root_refs.write_bytes(cas_refs(*closure, "missing"))
+    elif problem == "bad_refs_count":
+        root_refs.write_bytes(b"\x03" + cas_refs(*closure)[1:])
+    elif problem == "bad_refs_tag":
+        root_refs.write_bytes(b"\x04\x41\x01" + cas_refs(*closure)[3:])
+    elif problem == "duplicate_refs":
+        root_refs.write_bytes(cas_refs(*closure, "log"))
+    elif problem == "corrupt_object":
+        log.write_bytes(encode(decode(log.read_bytes())[:-1]))
+    elif problem == "trailing_bytes":
+        log.write_bytes(encode(decode(log.read_bytes()) + b"trailing bytes"))
+    elif problem == "bad_utf8":
+        log.write_bytes(encode(cas_object("ActivityLogSection", descriptor=True,
+                                          title=b"[S6:StringK2:_vV1:\xff]")))
+    elif problem == "unknown_type":
+        log.write_bytes(encode(cas_object("NotAnXcodeType", descriptor=True)))
+    elif problem == "unknown_nested_type":
+        log.write_bytes(encode(cas_object("ActivityLogSection", descriptor=True,
+                                          title=cas_object("NotAnXcodeType"))))
+    elif problem == "malformed_scalar":
+        log.write_bytes(encode(cas_object("ActivityLogSection", descriptor=True,
+                                          duration=cas_object("Double", _v=b"V8:not-fp64"))))
+    elif problem == "wrong_target_type":
+        log.write_bytes(encode(cas_object("ActionsInvocationMetadata", descriptor=True)))
+    elif problem == "raw_typed_object":
+        log.write_bytes(encode(b'{"stand_in_for_activity_log": []}'))
+    elif problem == "malformed_directory":
+        directory.write_bytes(encode(b'[{"type":1,"name":"test.log"}'))
+    elif problem == "unknown_directory_entry":
+        directory.write_bytes(encode(b'[{"type":3,"name":"test.log"}]'))
+    elif problem == "directory_to_file":
+        directory.write_bytes(encode(b'[{"type":2,"name":"test.log"}]'))
+    elif problem == "cycle":
+        directory.write_bytes(encode(b'[{"type":1,"name":"test.log"},{"type":2,"name":"cycle"}]'))
+        directory_refs.write_bytes(cas_refs("leaf", "directory"))
+    elif problem == "orphan":
+        (store / f"data.{CAS_IDS['missing']}").write_bytes(encode(b"unused export"))
+        (store / f"refs.{CAS_IDS['missing']}").write_bytes(cas_refs())
+    elif problem == "missing_test_edges":
+        root.write_bytes(encode(cas_object("ActionsInvocationRecord", descriptor=True, actions=b"[S5:Array]")))
+        root_refs.write_bytes(cas_refs())
+        for child in (*closure, "leaf"):
+            for prefix in ("data", "refs"):
+                (store / f"{prefix}.{CAS_IDS[child]}").unlink()
+    assert rehearsal.scan_results(bundle, MARKER) == "unknown"
+
+
+def test_cas_directory_can_repeat_one_leaf_across_multiple_names(tmp_path, cas_encoding):
+    encode, _ = cas_encoding
+    bundle = result_bundle(tmp_path, encode=encode)
+    store = bundle / "Data"
+    names = [f"log-{i}.txt" for i in range(216)]
+    (store / f"data.{CAS_IDS['directory']}").write_bytes(
+        encode(json.dumps([{"type": 1, "name": name} for name in names]).encode("ascii"))
+    )
+    (store / f"refs.{CAS_IDS['directory']}").write_bytes(cas_refs(*(["leaf"] * len(names))))
+    assert rehearsal.scan_results(bundle, MARKER) == "false"
+
+
+def test_cas_scan_can_find_a_marker_even_if_another_object_is_missing(tmp_path, cas_encoding):
+    encode, _ = cas_encoding
+    bundle = result_bundle(tmp_path, encode=encode, log=MARKER)
+    (bundle / "Data" / f"data.{CAS_IDS['tests']}").unlink()
+    assert rehearsal.scan_results(bundle, MARKER) == "true"
+
+
+def test_cas_scan_fails_closed_when_decoded_data_exceeds_budget(tmp_path, cas_encoding, monkeypatch):
+    encode, _ = cas_encoding
+    bundle = result_bundle(tmp_path, encode=encode, log="x" * 2048)
+    monkeypatch.setattr(rehearsal, "FILE_LIMIT", 1024)
+    assert rehearsal.scan_results(bundle, MARKER) == "unknown"
+
+
+@pytest.mark.parametrize("closed_graph", [True, False])
+def test_workflow_revision_cas_helper_loads_in_isolated_mode(tmp_path, closed_graph):
+    bundle = result_bundle(tmp_path, name="Rehearsal.xcresult")
+    if not closed_graph:
+        store = bundle / "Data"
+        (store / f"refs.{CAS_IDS['directory']}").write_bytes(cas_refs("missing"))
+        for prefix in ("data", "refs"):
+            (store / f"{prefix}.{CAS_IDS['leaf']}").unlink()
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES))
+    helper = SCRIPT.with_name("xctest_stall_retry.py")
+    (tmp_path / "report.py").write_bytes(SCRIPT.read_bytes())
+    (tmp_path / helper.name).write_bytes(helper.read_bytes())
+    run = subprocess.run(
+        [sys.executable, "-I", str(tmp_path / "report.py"), "scan-password", str(tmp_path)],
+        env={"TEST_RUNNER_REHEARSAL_PASSWORD": MARKER}, capture_output=True, check=False,
+    )
+    clean = closed_graph and rehearsal.zstd is not None
+    expected = (0, b"false\n", b"") if clean else (1, b"unknown\n", b"")
+    assert (run.returncode, run.stdout, run.stderr) == expected
+    assert (tmp_path / "safe-rehearsal.log").exists() == clean
 
 
 def test_missing_decoder_is_not_clean(preflight_files, monkeypatch):
@@ -390,6 +584,7 @@ def test_private_post_scan_never_releases_raw_log(tmp_path, monkeypatch, capsys,
 
 def test_workflow_secret_environment_and_no_media_or_upload():
     text = WORKFLOW.read_text(encoding="utf-8")
+    assert 'git show "$GITHUB_SHA:ios/scripts/xctest_stall_retry.py" > "$PRIVATE_DIR/xctest_stall_retry.py"' in text
     assert not re.search(r"upload-artifact|screenshot|attach|recordVideo", text, re.I)
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
     assert list(workflow["on"]) == ["workflow_dispatch"]
