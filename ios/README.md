@@ -1775,6 +1775,25 @@ log text, and if any tracked file still carries the retired cookie experiment.
 Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes
 of builds.
 
+`.github/workflows/ios-send-probe.yml` uses the same dispatch and account guards.
+It checks the pinned iOS 27.2 simulator inventory and resets the existing iPhone 17e,
+iPhone 18 Pro Max, and iPad (A16) slots in that order; all three are required. The first
+is the smallest preinstalled phone (390 × 844 points). The App supports iOS 17.4, so
+physical iPhone SE (2nd/3rd generation, 375 × 667 points) is smaller. The App stays
+`UIDeviceFamily = [1]`, so the iPad attempt is in iPhone compatibility mode. The
+report includes the App window size in portrait points; it is SE-size layout evidence
+only if the iPad App window measures 375 × 667.
+It signs in and opens the demo instance, then navigates to the Main Bot's
+conversation rather than sending from Home. A pass requires that the software
+keyboard is up, a normal Send tap works, and an empty editor and that attempt's
+matching user-side bubble are observed after leaving and reopening the Main Bot route without
+restarting the App. The test never dismisses the
+keyboard to recover. A safe coordinate tap is diagnostic only and still fails.
+The public report contains one closed line per device and `all_reachable`; a
+blocked stage, absent simulator, or unsuccessful measurement makes the job red.
+No raw log or result bundle is published. The workflow does not test physical
+devices, hardware keyboards, or the App Store archive.
+
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not
 auto-run, deleted, or faked as passing.
