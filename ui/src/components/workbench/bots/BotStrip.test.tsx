@@ -331,4 +331,28 @@ describe('BotStrip', () => {
     const { container } = renderStrip(state({ canManage: false, bots: [], mainBot: null, limit: null }));
     expect(container.firstChild).toBeNull();
   });
+
+  it('attaches ResizeObserver and touchmove listener once a non-owner roster arrives asynchronously', () => {
+    const observed: Element[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      observe(target: Element) { observed.push(target); }
+      unobserve() {}
+      disconnect() {}
+    });
+    const addListener = vi.spyOn(HTMLElement.prototype, 'addEventListener');
+    const view = renderStrip(state({ canManage: false, bots: [], mainBot: null, limit: null }));
+    expect(observed).toHaveLength(0);
+
+    view.rerender(
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
+        <BotsContext.Provider value={state({ canManage: false, bots, mainBot: bots[0], limit: null })}>
+          <MemoryRouter>
+            <BotStrip unreadBySession={{}} />
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+    expect(observed.some((el) => el.hasAttribute('data-bot-strip-row'))).toBe(true);
+    expect(addListener.mock.calls.some(([type, , opts]) => type === 'touchmove' && typeof opts === 'object' && opts?.passive === false)).toBe(true);
+  });
 });

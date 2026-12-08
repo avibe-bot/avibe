@@ -306,4 +306,18 @@ describe('WorkbenchMobileTabBar', () => {
     await expect(hold.options!.send('Status update', { input: 'voice' })).resolves.toBe(true);
     expect(api.sendSessionMessage).toHaveBeenCalledWith('ses_main', { text: 'Status update', metadata: { input: 'voice' } });
   });
+
+  it('keeps the new-session ＋ for a non-owner chatter when the main Bot is not in the roster', () => {
+    const onNewSession = vi.fn();
+    renderBar(
+      bots({ enabled: true, canManage: false, bots: [], mainBot: null }),
+      {},
+      onNewSession,
+      capabilitiesFor('editor'),
+    );
+
+    expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'appShell.newSession' }));
+    expect(onNewSession).toHaveBeenCalledTimes(1);
+  });
 });

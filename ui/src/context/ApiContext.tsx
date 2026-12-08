@@ -5828,7 +5828,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     listBots: async (params) => {
       const payload = params?.cache === false
-        ? await getJson('/api/bots', { handleError: false })
+        ? await botRequest('/api/bots', { method: 'GET' })
         : await getCachedJson('/api/bots', 1500, { handleError: false });
       if (!payload || payload.ok === false || !Array.isArray(payload.bots)) {
         const parsed = payload ? selectApiErrorFields(payload, 'Request failed: /api/bots') : null;

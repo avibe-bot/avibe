@@ -430,6 +430,18 @@ describe('publishing the Bot list to the Inbox', () => {
       expect(latestRef.current?.profileRequest).toEqual({ kind: 'edit', handle: 'cso' });
       expect(api.listBots).toHaveBeenCalledTimes(1);
     });
+
+    it('degrades cleanly on 403 for a non-owner (older backend): keeps enabled false and publishes known empty BotRoster', async () => {
+      const { api, published, latestRef } = mountWithCapabilities(capabilitiesFor('editor'));
+      api.listBots.mockRejectedValueOnce(new ApiError('Forbidden', 403, 'forbidden'));
+      await flush();
+
+      expect(latestRef.current?.enabled).toBe(false);
+      expect(latestRef.current?.listed).toBe(false);
+      expect(latestRef.current?.bots).toEqual([]);
+      expect(published.at(-1)).toMatchObject({ known: true });
+      expect(published.at(-1)?.sessionIds.size).toBe(0);
+    });
   });
 });
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { useApi } from './ApiContext';
+import { ApiError, useApi } from './ApiContext';
 import { BotsContext, type BotProfileRequest, type BotRuntimeStatus, type BotsState } from './BotsContext';
 import { UNKNOWN_BOT_ROSTER, useBotRoster } from './BotRosterContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
@@ -27,6 +27,9 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   const [loaded, setLoaded] = useState(false);
   // A list the server returned, as opposed to a first read that merely ended.
   const [listed, setListed] = useState(false);
+  // A non-owner read explicitly refused (403 on an older server before non-owner Bots):
+  // degrade cleanly to no-Bots so the phone tab bar keeps `+` and Inbox badges still sync.
+  const [denied, setDenied] = useState(false);
   const [statuses, setStatusBySession] = useState<Record<string, BotRuntimeStatus>>({});
   // The order a held list keeps (handles), while any hold is open.
   const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
@@ -65,6 +68,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       setBots(next);
       orderRef.current = next.map((bot) => bot.handle);
       setLimit(canManage ? limit : null);
+      setDenied(false);
       setListed(true);
       const known = sessionIdsRef.current;
       const refreshStatuses = options?.refreshStatuses === true;
@@ -94,8 +98,15 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       sessionIdsRef.current = new Set(next.map((bot) => bot.session_id));
       if (!refreshStatuses && needsFetch.length > 0) void readStatuses(needsFetch);
       return needsFetch;
-    } catch {
-      // Keep the last list: a failed refetch is not "no Bots".
+    } catch (err) {
+      if (!canManage && err instanceof ApiError && err.status === 403) {
+        setBots([]);
+        orderRef.current = [];
+        sessionIdsRef.current = new Set();
+        setListed(false);
+        setDenied(true);
+      }
+      // Keep the last list on transient errors: a failed refetch is not "no Bots".
       return [] as string[];
     } finally {
       if (read === readRef.current) setLoaded(true);
@@ -110,9 +121,11 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
       sessionIdsRef.current = new Set();
       return;
     }
-    // The first read does not wait for the stream: a stream that never connects
-    // must not leave the reader without Bots.
-    queueMicrotask(() => void refresh());
+    // Reset any prior server refusal when authorization changes, then read.
+    queueMicrotask(() => {
+      setDenied(false);
+      void refresh();
+    });
     const disconnect = api.connectWorkbenchEvents({
       onConnectionState: (state) => {
         streamLiveRef.current = state === 'connected';
@@ -161,6 +174,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
     ownerLimit,
     loaded,
     listed,
+    denied,
     statuses,
     heldOrder,
     streamLiveRef,
@@ -244,9 +258,12 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
   });
 
   const mainDefault = t('bots.mainDefaultName');
+  // The Owner sees Bots from first paint; a non-owner waits for GET /api/bots to confirm
+  // the backend serves non-owner Bots (so a 403 on an older server degrades cleanly).
+  const enabled = canManage || (canRead && roster.listed && !roster.denied);
   const value = useMemo<BotsState>(() => {
-    const bots = !canRead ? [] : roster.heldOrder ? keepBotOrder(roster.rawBots, roster.heldOrder) : roster.rawBots;
-    const statusBySession = canRead ? roster.statuses : {};
+    const bots = !enabled ? [] : roster.heldOrder ? keepBotOrder(roster.rawBots, roster.heldOrder) : roster.rawBots;
+    const statusBySession = enabled ? roster.statuses : {};
     const limit = canManage ? roster.ownerLimit : null;
     const bySession = new Map(bots.map((bot) => [bot.session_id, bot]));
     const byAgent = new Map(
@@ -256,11 +273,11 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     );
     const byHandle = new Map(bots.map((bot) => [bot.handle, bot]));
     return {
-      enabled: canRead,
+      enabled,
       canManage,
       bots,
       loaded: canRead && roster.loaded,
-      listed: canRead && roster.listed,
+      listed: enabled && roster.listed,
       mainBot: bots.find((bot) => bot.builtin) ?? null,
       limit,
       atLimit: canManage ? botLimitReached(limit) : false,
@@ -277,6 +294,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       closeProfile: management.closeProfile,
     };
   }, [
+    enabled,
     canRead,
     canManage,
     roster.rawBots,
@@ -295,11 +313,11 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
   ]);
 
   // The Inbox above the router splits its counts by this list (BotRosterContext).
-  // A reader who cannot read the instance has none to wait for; any readable
-  // session's roster is known once the server has returned it, since a failed
-  // read is not "no Bots".
+  // A reader who cannot read the instance, or whose non-owner roster request was
+  // refused (403 on an older server), has no Bots to wait for; otherwise the roster
+  // is known once the server has returned it, since a transient read error is not "no Bots".
   const { publish } = useBotRoster();
-  const rosterKnown = !canRead || roster.listed;
+  const rosterKnown = !canRead || roster.listed || (!canManage && roster.denied);
   useEffect(() => {
     publish({ known: rosterKnown, sessionIds: new Set(value.bots.map((bot) => bot.session_id)) });
   }, [publish, rosterKnown, value.bots]);

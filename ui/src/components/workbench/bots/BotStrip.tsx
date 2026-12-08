@@ -89,6 +89,7 @@ export const BotStrip: React.FC<{
 }> = ({ unreadBySession, placement = 'sidebar' }) => {
   const { t } = useTranslation();
   const { enabled, canManage, bots, atLimit, statusBySession, displayName, openProfile } = useBots();
+  const visible = enabled && (canManage || bots.length > 0);
   const navigate = useNavigate();
   const location = useLocation();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
@@ -146,7 +147,7 @@ export const BotStrip: React.FC<{
     };
     section.addEventListener('touchmove', onTouchMove, { passive: false });
     return () => section.removeEventListener('touchmove', onTouchMove);
-  }, [enabled]);
+  }, [visible]);
   useSlideOnReorder(scrollerRef, bots.map((bot) => bot.handle).join(' '));
   // Scrolling takes the hover card away at once, and no card opens again until
   // the pointer itself moves onto an avatar: a scroll slides avatars under a
@@ -185,7 +186,7 @@ export const BotStrip: React.FC<{
     const observer = new ResizeObserver(measure);
     observer.observe(row);
     return () => observer.disconnect();
-  }, [enabled]);
+  }, [visible]);
 
   // Inline while every avatar and "Add" (owner-only) fit; pinned "Add" once they do not.
   const showAdd = canManage && !atLimit;
@@ -201,7 +202,7 @@ export const BotStrip: React.FC<{
     updateFade();
   }, [updateFade, bots.length, inline, rowWidth]);
 
-  if (!enabled || (!canManage && bots.length === 0)) return null;
+  if (!visible) return null;
 
   const slotProps = (bot: Bot, index: number) => ({
     bot,
