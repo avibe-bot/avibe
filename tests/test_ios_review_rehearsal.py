@@ -169,6 +169,7 @@ INSTANCE_ISSUE = " issue_phase=landing_probe issue_type=system consent_tapped=fa
     ("passed", "ok", NO_ISSUE + " landing=workbench account_signed_in=true"),
     ("passed", "ok", NO_ISSUE + " landing=consent_page"),
     ("passed", "ok", NO_ISSUE.replace("not_shown", "passed") + " landing=workbench"),
+    ("passed", "ok", NO_ISSUE.replace("not_shown", "not_passed") + " landing=workbench"),
     ("failed", "wrong_landing", NO_ISSUE + " landing=consent_page account_signed_in=unknown observation=valid"),
     ("failed", "wrong_landing", NO_ISSUE + " landing=workbench observation=valid"),
     ("failed", "test_issue", NO_ISSUE + " landing=unread account_signed_in=unknown observation=ax_issue"),
@@ -200,6 +201,7 @@ def test_instance_observation_rejects_fields_on_other_steps(tmp_path, suffix):
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=unknown observation=ax_issue"),
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=true observation=ax_issue"),
     ("landing_probe", "timeout", " landing_reads=2 landing=sign_in_page account_signed_in=unknown observation=valid"),
+    ("landing_probe", "assertion", " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"),
     ("landing_probe", "other", " landing_reads=3 landing=unread account_signed_in=unknown observation=valid"),
 ])
 def test_open_instance_preserves_test_issue_and_observation(tmp_path, phase, kind, observation):
@@ -208,6 +210,15 @@ def test_open_instance_preserves_test_issue_and_observation(tmp_path, phase, kin
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + row.encode() + b"\n", "failed")
     assert rc == 1 and lines[OPEN_INSTANCE] == row
     assert all(line.endswith("detail=after_failure") for line in lines[OPEN_INSTANCE+1:-1])
+
+
+def test_unapproved_consent_cannot_pass_on_stable_workbench(tmp_path):
+    row = ("[rehearsal] step=open_instance result=failed ms=42 detail=wrong_landing"
+           + NO_ISSUE.replace("not_shown", "not_passed") + " landing=workbench observation=valid")
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + row.encode() + b"\n")
+    assert rc == 1 and lines[OPEN_INSTANCE] == row
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=open_instance"
+    assert all(line.endswith("detail=after_failure") for line in lines[OPEN_INSTANCE + 1:-1])
 
 
 def test_landed_after_authorized_consent(tmp_path):

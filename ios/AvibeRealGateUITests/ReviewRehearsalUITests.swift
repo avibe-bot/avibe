@@ -264,11 +264,28 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             activeOpenIssuePhase = nil
 
             if reachedWorkbench && issueCount == beforeTapIssues {
+                let consentOutcome = consent.outcome(reachedStableWorkbench: true)
+                if consentOutcome == .notPassed {
+                    // OAuth consent was observed without tapping Continue, yet Workbench
+                    // later stabilized on its own: fail closed without reading Account or
+                    // tapping anything further, while truthfully reporting stable Workbench.
+                    openObservation = OpenInstanceObservation(
+                        issuePhase: .none,
+                        issueType: .none,
+                        consentTapped: consent.tapped,
+                        consentOutcome: .notPassed,
+                        landingReads: nil,
+                        landing: .workbench,
+                        accountSignedIn: nil,
+                        observation: .valid
+                    )
+                    return (.failed, .wrongLanding)
+                }
                 openObservation = OpenInstanceObservation(
                     issuePhase: .none,
                     issueType: .none,
                     consentTapped: consent.tapped,
-                    consentOutcome: consent.outcome(reachedStableWorkbench: true),
+                    consentOutcome: consentOutcome,
                     landingReads: nil,
                     landing: .workbench,
                     accountSignedIn: nil,

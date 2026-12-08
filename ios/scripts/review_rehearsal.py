@@ -102,7 +102,9 @@ def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tap
     if phase == "tap" and tapped == "true":
         return False  # A failed instance-row tap is observed, never followed by a consent tap.
     if landing == "workbench":
-        return detail == "test_issue" and not account and observation == "valid"
+        return not account and observation == "valid" and (
+            detail == "test_issue" or (detail, tapped, consent) == ("wrong_landing", "false", "not_passed")
+        )
     # An AX issue in the landing read yields unread; its independently completed
     # Account read can still be definitive. An issue in Account yields unknown.
     return bool(landing and account and observation) and (
