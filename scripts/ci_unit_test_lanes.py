@@ -16,7 +16,14 @@ single-threaded prefork coordinator that:
   unimported;
 - freezes GC generations for Copy-on-Write sharing and forks one fresh OS
   process per test file across up to ``LANES`` concurrent dynamic-queue slots
-  (longest-file-first).
+  (longest-file-first);
+- on Linux, places each forked child's ephemeral ``TMPDIR`` / ``--basetemp`` on
+  RAM-backed ``/dev/shm`` (when writable, executable, with at least 2 GiB free,
+  and not disabled via ``CI_UNIT_TEST_NO_TMPFS=1``) and removes each child's
+  temp dir immediately on reap so SQLite WAL/``fsync()`` I/O stays off virtual
+  disk while bounding memory use; files depending on disk filesystem semantics
+  (``user.*`` extended attributes or ext4 ``relatime`` ``st_atime_ns``) stay on
+  the default disk ``TMPDIR``.
 
 Every test file still executes in its own isolated OS process with its own
 ``sys.modules``, per-file ``faulthandler`` watchdog, ``FileMetrics``, JUnit XML
@@ -36,13 +43,21 @@ import os
 from pathlib import Path
 import random
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 LANE_RUNNER = Path(__file__).with_name("ci_unit_tests.sh")
+DEFAULT_TMPFS_DIR = "/dev/shm"
+MIN_TMPFS_FREE_BYTES = 2 * 1024**3
+# Test files that depend on default disk filesystem semantics (user.* xattr
+# support and ext4 relatime st_atime_ns preservation; Linux 6.x /dev/shm tmpfs
+# alters st_atime_ns on reads even when user.* xattrs are supported).
+DISK_TMP_REQUIRED_TEST_FILES = frozenset({"tests/test_mobile_health.py"})
 
 # Verified stub-free third-party packages pre-imported once before os.fork().
 # Repository modules (core, modules, vibe, storage, config, tests) and optional
@@ -77,6 +92,7 @@ class _RunningChild:
     started_at: float
     stdout_fd: int
     stderr_fd: int
+    tmp_dir: Path | None = None
     stdout_buf: bytearray = field(default_factory=bytearray)
     stderr_buf: bytearray = field(default_factory=bytearray)
 
@@ -179,6 +195,124 @@ def _should_use_prefork() -> bool:
     return sys.platform.startswith("linux")
 
 
+def _select_tmpfs_base_dir() -> Path | None:
+    """Return a writable, executable tmpfs base dir with >= 2 GiB free, or None to use default TMPDIR."""
+    if os.environ.get("CI_UNIT_TEST_NO_TMPFS") == "1":
+        return None
+    override = os.environ.get("CI_UNIT_TEST_TMPFS_DIR", "").strip()
+    if override:
+        candidate = Path(override)
+    else:
+        if not sys.platform.startswith("linux"):
+            return None
+        candidate = Path(DEFAULT_TMPFS_DIR)
+    try:
+        resolved = candidate.resolve()
+        if not resolved.is_dir() or not os.access(resolved, os.W_OK | os.X_OK):
+            return None
+        st_noexec = getattr(os, "ST_NOEXEC", 0)
+        if st_noexec and hasattr(os, "statvfs"):
+            if os.statvfs(resolved).f_flag & st_noexec:
+                return None
+        if shutil.disk_usage(resolved).free < MIN_TMPFS_FREE_BYTES:
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _supports_exec(directory: Path) -> bool:
+    """Probe whether executable files inside ``directory`` can actually execute."""
+    probe = directory / f".exec-probe-{os.getpid()}.sh"
+    try:
+        probe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        probe.chmod(0o700)
+        result = subprocess.run(
+            [str(probe)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
+def _create_tmpfs_root(prefix: str) -> Path | None:
+    base = _select_tmpfs_base_dir()
+    if base is None:
+        return None
+    try:
+        root = Path(tempfile.mkdtemp(prefix=f"{prefix}-{os.getpid()}-", dir=str(base)))
+    except OSError:
+        return None
+    if not _supports_exec(root):
+        _rmtree_best_effort(root)
+        return None
+    return root
+
+
+def _normalize_test_relpath(path: str) -> str:
+    return Path(path).as_posix().removeprefix("./")
+
+
+def _use_tmpfs_for_file(path: str, *, tmpfs_root: Path | None) -> bool:
+    if tmpfs_root is None:
+        return False
+    return _normalize_test_relpath(path) not in DISK_TMP_REQUIRED_TEST_FILES
+
+
+def _rmtree_best_effort(path: Path) -> None:
+    """Remove a temporary directory tree, making owned read-only entries writable if needed."""
+    root = os.path.abspath(path)
+
+    def _make_writable(target: str) -> bool:
+        try:
+            if not os.path.islink(target):
+                mode = os.stat(target).st_mode
+                if (mode & 0o700) != 0o700:
+                    os.chmod(target, mode | 0o700)
+                    return True
+        except OSError:
+            pass
+        return False
+
+    for _ in range(8):
+        if not path.exists():
+            return
+        repaired = False
+
+        def _handle_exc(_func, target: str, exc: BaseException) -> None:
+            nonlocal repaired
+            if not isinstance(exc, PermissionError):
+                return
+            abs_target = os.path.abspath(target)
+            parent = os.path.dirname(abs_target)
+            if parent and (parent == root or parent.startswith(root + os.sep)):
+                repaired = _make_writable(parent) or repaired
+            if abs_target == root or abs_target.startswith(root + os.sep):
+                repaired = _make_writable(abs_target) or repaired
+
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_handle_exc)
+            else:
+                shutil.rmtree(path, onerror=lambda f, t, ei: _handle_exc(f, t, ei[1]))
+        except OSError:
+            pass
+        if not repaired:
+            break
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _preimport_safe_modules() -> bool:
     """Import stub-free dependencies once before forking.
 
@@ -207,7 +341,14 @@ def _preimport_safe_modules() -> bool:
     return True
 
 
-def _run_child_test_file(item: _PlannedFile, stdout_w: int, stderr_w: int, close_fds: list[int]) -> None:
+def _run_child_test_file(
+    item: _PlannedFile,
+    stdout_w: int,
+    stderr_w: int,
+    close_fds: list[int],
+    *,
+    child_tmp: Path | None = None,
+) -> None:
     """Execute one test file inside a freshly forked OS process and exit."""
     for fd in close_fds:
         try:
@@ -229,6 +370,13 @@ def _run_child_test_file(item: _PlannedFile, stdout_w: int, stderr_w: int, close
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     random.seed()
 
+    if child_tmp is not None:
+        child_tmp_str = str(child_tmp)
+        os.environ["TMPDIR"] = child_tmp_str
+        os.environ["TEMP"] = child_tmp_str
+        os.environ["TMP"] = child_tmp_str
+        tempfile.tempdir = None
+
     started_at = time.perf_counter()
     diagnostics = os.fdopen(os.dup(2), "w", encoding="utf-8", errors="replace")
     faulthandler.enable(file=diagnostics)
@@ -245,6 +393,8 @@ def _run_child_test_file(item: _PlannedFile, stdout_w: int, stderr_w: int, close
         "-o", "addopts=",
         "-v",
     ]
+    if child_tmp is not None:
+        argv.append(f"--basetemp={child_tmp / 'pytest'}")
     sys.argv = ["pytest", *argv]
     metrics = FileMetrics(item.path, started_at)
     exit_code = int(pytest.main(argv, plugins=[metrics]))
@@ -364,7 +514,15 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 child.stdout_fd = -1
         return eof
 
+    coordinator_pid = os.getpid()
+    tmpfs_root: Path | None = None
     try:
+        tmpfs_root = _create_tmpfs_root("avibe-ci-unit")
+        if tmpfs_root is not None:
+            print(
+                f"Using tmpfs TMPDIR root {tmpfs_root} ({len(DISK_TMP_REQUIRED_TEST_FILES)} file(s) pinned to default disk TMPDIR).",
+                flush=True,
+            )
         while (not cancelled_signal and pending) or active:
             while not cancelled_signal and free_slots and pending:
                 slot = free_slots.popleft()
@@ -375,6 +533,16 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 else:
                     start_msg = f"Starting {item.path} (timeout {item.budget}s).\n"
                 _write_lane_line(out_buf, slot, start_msg.encode())
+
+                child_tmp: Path | None = None
+                if _use_tmpfs_for_file(item.path, tmpfs_root=tmpfs_root):
+                    assert tmpfs_root is not None
+                    candidate_tmp = tmpfs_root / f"slot-{slot}-{selected}"
+                    try:
+                        candidate_tmp.mkdir(mode=0o700)
+                        child_tmp = candidate_tmp
+                    except OSError:
+                        child_tmp = None
 
                 stdout_r, stdout_w = os.pipe()
                 stderr_r, stderr_w = os.pipe()
@@ -390,7 +558,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 started_at = time.monotonic()
                 pid = os.fork()
                 if pid == 0:
-                    _run_child_test_file(item, stdout_w, stderr_w, other_fds)
+                    _run_child_test_file(item, stdout_w, stderr_w, other_fds, child_tmp=child_tmp)
                     os._exit(1)
 
                 os.close(stdout_w)
@@ -404,6 +572,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                     started_at=started_at,
                     stdout_fd=stdout_r,
                     stderr_fd=stderr_r,
+                    tmp_dir=child_tmp,
                 )
                 active[pid] = child
                 selector.register(stdout_r, selectors.EVENT_READ, (child, False))
@@ -501,6 +670,8 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                         child.slot,
                         b"    The traceback above is where the main thread stood when the budget expired, not necessarily where it stalled.\n",
                     )
+                if child.tmp_dir is not None:
+                    _rmtree_best_effort(child.tmp_dir)
                 if rc == 0:
                     slot_passed[child.slot] += 1
                 elif rc == 5:
@@ -509,7 +680,10 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                     slot_failed[child.slot].append(child.item.path)
                 free_slots.append(child.slot)
     finally:
-        selector.close()
+        if os.getpid() == coordinator_pid:
+            selector.close()
+            if tmpfs_root is not None:
+                _rmtree_best_effort(tmpfs_root)
 
     if cancelled_signal is not None:
         print(
