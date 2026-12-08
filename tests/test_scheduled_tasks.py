@@ -24,6 +24,11 @@ from modules.agents.catalog import AGENT_BACKENDS
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import core.scheduled_tasks as scheduled_tasks
+from tests._fast_sqlite_fixture import (
+    memoize_migration_policy,
+    memoize_ready_background_schema,
+    sqlite_busy_timeout_ms,
+)
 from tests.cli_control_support import lent
 from core import command_runner
 from config import paths
@@ -114,6 +119,12 @@ from storage.pagination import PageRequest
 from storage.session_activities import SQLiteSessionActivityStore
 from storage.agent_session_rows import create_agent_session_row
 from storage.settings_service import upsert_scope
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoize_migration_policy():
+    with memoize_migration_policy(), memoize_ready_background_schema():
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -17228,7 +17239,8 @@ def test_a_locked_database_that_refuses_release_and_record_still_recovers_the_or
         ScheduledTaskStore, "record_orphaned_reservations", _record_under_fault
     )
 
-    asyncio.run(service._execute_task(reloaded, execution_id="exec-1", disable_one_shot=False))
+    with sqlite_busy_timeout_ms(50):
+        asyncio.run(service._execute_task(reloaded, execution_id="exec-1", disable_one_shot=False))
 
     assert fault["release_calls"] == 1, (
         f"the fault was never armed around a release ({fault!r}), so nothing below "
@@ -20170,11 +20182,11 @@ def test_a_worker_that_survives_the_reap_is_kept_for_the_next_start(
 
 
 _SUPERVISOR_KILLED_MID_COMMAND = (
-    "import os, subprocess, sys, time\n"
+    "import os, subprocess, sys\n"
     "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3600)'])\n"
     "sys.stdout.write(f'{child.pid}\\n')\n"
     "sys.stdout.flush()\n"
-    "time.sleep(0.5)\n"
+    "sys.stdin.read(1)\n"
     "os._exit(0)\n"
 )
 
@@ -20213,6 +20225,7 @@ def test_a_restart_reaps_the_group_a_dead_supervisor_left_behind(
     marker = process_isolation.new_process_identity_marker()
     leader = subprocess.Popen(  # noqa: S603 - fixed argv, test-owned
         [os.path.abspath(sys.executable), "-c", _SUPERVISOR_KILLED_MID_COMMAND],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
         env=process_isolation.process_identity_subprocess_env(marker),
@@ -20224,6 +20237,8 @@ def test_a_restart_reaps_the_group_a_dead_supervisor_left_behind(
         assert identity is not None
         assert leader.stdout is not None
         child_pid = int(leader.stdout.readline().strip())
+        if leader.stdin is not None:
+            leader.stdin.close()
         assert leader.wait(timeout=15) == 0, "the supervisor did not die on its own"
         assert process_isolation.probe_process_liveness(leader.pid) == "gone"
         assert os.getpgid(child_pid) == leader.pid, (
@@ -20244,8 +20259,8 @@ def test_a_restart_reaps_the_group_a_dead_supervisor_left_behind(
 
         deadline = 15.0
         while deadline > 0 and process_isolation.probe_process_liveness(child_pid) != "gone":
-            time.sleep(0.1)
-            deadline -= 0.1
+            time.sleep(0.01)
+            deadline -= 0.01
         assert process_isolation.probe_process_liveness(child_pid) == "gone", (
             "the restart read the dead supervisor as a reaped tree and left the "
             "command running, unowned, with nothing on disk naming it"
@@ -20264,6 +20279,8 @@ def test_a_restart_reaps_the_group_a_dead_supervisor_left_behind(
             leader.kill()
         with suppress(Exception):
             leader.wait(timeout=5)
+        if leader.stdin is not None:
+            leader.stdin.close()
         if leader.stdout is not None:
             leader.stdout.close()
 
@@ -22032,19 +22049,23 @@ def test_terminal_transaction_retries_past_sqlite_timeout_off_loop(
     thread.start()
     assert locked.wait(5)
     beats: list[float] = []
+    # Windows has ~15.6ms timer resolution, so keep the 5s busy_timeout there
+    # to guarantee >100 heartbeat ticks; on POSIX 500ms at 1ms tick is ample.
+    busy_timeout_ms = 5000 if os.name == "nt" else 500
+    tick_seconds = 0.02 if os.name == "nt" else 0.001
 
     async def run():
         async def heartbeat():
             while not release.is_set():
                 beats.append(time.monotonic())
-                await asyncio.sleep(0.02)
+                await asyncio.sleep(tick_seconds)
 
         pulse = asyncio.create_task(heartbeat())
         work = asyncio.create_task(asyncio.to_thread(operation))
         try:
             assert await asyncio.to_thread(first_write.wait, 5), statements
             # Keep the independent writer until SQLite actually returns BUSY:
-            # its 5000ms handler budget need not expire at exactly 5s wall time.
+            # its busy_timeout handler budget need not expire at exact wall time.
             assert await asyncio.to_thread(first_busy.wait, 12), statements
             release.set()
             assert await work
@@ -22053,7 +22074,8 @@ def test_terminal_transaction_retries_past_sqlite_timeout_off_loop(
             await pulse
 
     try:
-        asyncio.run(run())
+        with sqlite_busy_timeout_ms(busy_timeout_ms, engine=backend.engine):
+            asyncio.run(run())
     finally:
         release.set()
         thread.join(5)

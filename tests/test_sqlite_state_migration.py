@@ -14,6 +14,7 @@ from types import MappingProxyType
 
 import pytest
 from alembic import command
+from tests._fast_sqlite_fixture import RevisionSnapshotCache, memoize_migration_policy
 from tests.migration_helpers import downgrade_legacy_schema, latest_migration_revision
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -43,6 +44,29 @@ from vibe.message_types import build_partial_index_predicate
 
 
 pytestmark = pytest.mark.no_sqlite_template
+
+_REVISION_CACHE: RevisionSnapshotCache | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _migration_module_fast_cache(tmp_path_factory):
+    """Cache pure AST migration-policy checks and empty-DB historical snapshots."""
+    global _REVISION_CACHE
+    with memoize_migration_policy():
+        _REVISION_CACHE = RevisionSnapshotCache(tmp_path_factory.mktemp("migration-snapshots"))
+        try:
+            yield
+        finally:
+            _REVISION_CACHE = None
+
+
+def _seed_revision(db_path: Path, revision: str) -> Path:
+    """Seed an isolated empty DB at a historical revision for test setup."""
+    assert not db_path.exists(), f"expected empty setup path, found existing {db_path}"
+    if _REVISION_CACHE is not None:
+        return _REVISION_CACHE.seed_run_migrations(db_path, revision=revision)
+    run_migrations(db_path, revision=revision)
+    return db_path
 
 
 HEAD_REVISION = latest_migration_revision()
@@ -78,7 +102,7 @@ def test_local_show_access_migration_round_trip_preserves_pages_and_fails_closed
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260815_0054")
+    _seed_revision(db_path, "20260815_0054")
     legacy_rows = [
         ("private-null", "private", None, None),
         ("private-stable", "private", "private-link", None),
@@ -257,7 +281,7 @@ def test_show_page_access_entry_migration_moves_every_email_row_and_narrows_on_d
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260819_0057")
+    _seed_revision(db_path, "20260819_0057")
     # One row of every audience shape 20260819_0057 can hold: a page with
     # several addresses, a page with one, and a page with none.
     seeded_emails = [
@@ -334,7 +358,7 @@ def test_show_page_access_entry_migration_replay_neither_duplicates_nor_overwrit
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20261107_0075")
+    _seed_revision(db_path, "20261107_0075")
     already_migrated = [
         ("replayed", "email", "kept@example.com", None, "2026-08-20T00:00:00Z"),
         ("replayed", "group", "group-7", "org-1", "2026-08-20T00:00:00Z"),
@@ -377,7 +401,7 @@ def test_show_page_access_entry_migration_replay_neither_duplicates_nor_overwrit
 
 def test_show_page_access_entry_constraints_hold_for_every_kind(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path)
+    _seed_revision(db_path, "head")
     insert = "insert into show_page_access_entries values (?, ?, ?, ?, '2026-08-20T00:00:00Z')"
     accepted = [
         ("page", "email", "guest@example.com", None),
@@ -434,7 +458,7 @@ def test_remote_authorization_context_migration_preserves_legacy_rows_both_direc
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260812_0053")
+    _seed_revision(db_path, "20260812_0053")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -547,7 +571,7 @@ def test_accepted_steer_receipt_migration_preserves_upgrade_and_downgrade_invari
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260809_0049")
+    _seed_revision(db_path, "20260809_0049")
     engine = create_sqlite_engine(db_path)
     now = "2026-08-11T00:00:00Z"
     with engine.begin() as conn:
@@ -697,7 +721,7 @@ def test_callback_terminal_turn_identity_migration_preserves_rows_and_scope(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260811_0050")
+    _seed_revision(db_path, "20260811_0050")
     command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
     now = "2026-08-11T00:00:00Z"
 
@@ -777,7 +801,7 @@ def test_agent_lifecycle_message_index_migration_upgrades_and_downgrades(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260806_0047")
+    _seed_revision(db_path, "20260806_0047")
 
     with sqlite3.connect(db_path) as conn:
         previous_activity = _index_sql(conn, "ix_messages_inbox_activity")
@@ -881,6 +905,8 @@ def _schema_of(db_path: Path) -> set[tuple[str, str, str]]:
 
 
 def _upgraded_db(db_path: Path, revision: str) -> Path:
+    if _REVISION_CACHE is not None and not db_path.exists():
+        return _REVISION_CACHE.seed_command_upgrade(db_path, revision)
     command.upgrade(migrations.alembic_config(db_path), revision)
     return db_path
 
@@ -1132,7 +1158,7 @@ def test_message_transcript_order_upgrade_normalizes_and_indexes_exact_time(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260802_0045")
+    _seed_revision(db_path, "20260802_0045")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -1189,7 +1215,7 @@ def test_session_queue_hold_removal_is_schema_complete_and_reversible(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260804_0046")
+    _seed_revision(db_path, "20260804_0046")
     with sqlite3.connect(db_path) as conn:
         _insert_scope(conn, "scope_queue_hold")
         _insert_agent_session(
@@ -1297,7 +1323,7 @@ def test_no_table_rebuild_can_corrupt_a_column_default(tmp_path: Path, schema: s
         finally:
             engine.dispose()
     else:
-        run_migrations(db_path)
+        _seed_revision(db_path, "head")
 
     with sqlite3.connect(db_path) as conn:
         before = _column_defaults(conn)
@@ -1325,7 +1351,7 @@ def test_head_column_defaults_satisfy_their_own_table_constraints(tmp_path: Path
     that relied on it.
     """
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path)
+    _seed_revision(db_path, "head")
 
     with sqlite3.connect(db_path) as conn:
         _insert_scope(conn, "scope_defaults")
@@ -1365,7 +1391,7 @@ def test_delivery_history_default_repair_preserves_rows_and_reverses(tmp_path: P
     revision did not cause.
     """
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260819_0056")
+    _seed_revision(db_path, "20260819_0056")
 
     history = json.dumps({"version": 1, "events": [{"kind": "queued"}]})
     with sqlite3.connect(db_path) as conn:
@@ -1529,7 +1555,7 @@ def test_scoped_native_message_identity_upgrade_and_safe_downgrade(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260801_0044")
+    _seed_revision(db_path, "20260801_0044")
     engine = create_sqlite_engine(db_path)
     with engine.begin() as conn:
         now = messages_service._utc_now_iso()
@@ -1599,7 +1625,7 @@ def test_scoped_native_message_identity_upgrade_preserves_accepted_delivery(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260801_0044")
+    _seed_revision(db_path, "20260801_0044")
     engine = create_sqlite_engine(db_path)
     now = "2026-08-02T00:00:00Z"
     with engine.begin() as conn:
@@ -1707,7 +1733,7 @@ def test_session_delivery_fsm_upgrade_and_downgrade_preserve_existing_rows(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260729_0042")
+    _seed_revision(db_path, "20260729_0042")
     now = "2026-07-31T00:00:00Z"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -1912,7 +1938,7 @@ def test_session_delivery_migration_uses_live_dedupe_for_harness_provenance(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260729_0042")
+    _seed_revision(db_path, "20260729_0042")
     now = "2026-07-31T00:00:00Z"
     cases = [
         (
@@ -2034,7 +2060,7 @@ def test_session_delivery_migration_binds_each_live_scheduled_run(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260729_0042")
+    _seed_revision(db_path, "20260729_0042")
     now = "2026-07-31T00:00:00Z"
     cases = (
         ("task", "scheduled", "queued"),
@@ -2136,7 +2162,7 @@ def test_session_delivery_migration_dedupes_and_avoids_legacy_event_id_collision
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260729_0042")
+    _seed_revision(db_path, "20260729_0042")
     now = "2026-07-31T00:00:00Z"
     tool_message_id = "msg_tool_collision"
     silent_message_id = "msg_silent_existing"
@@ -2322,7 +2348,7 @@ def test_session_delivery_migration_refuses_preexisting_operational_tables(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260731_0043")
+    _seed_revision(db_path, "20260731_0043")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table message_deliveries (id text primary key)")
         conn.execute("create table session_turns (id text primary key)")
@@ -2342,7 +2368,7 @@ def test_session_delivery_migration_completes_precreated_operational_tables(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260731_0043")
+    _seed_revision(db_path, "20260731_0043")
     now = "2026-07-31T00:00:00Z"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -2408,7 +2434,7 @@ def test_session_delivery_migration_resolves_legacy_pending_by_its_real_owner(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260729_0042")
+    _seed_revision(db_path, "20260729_0042")
     now = "2026-07-31T00:00:00Z"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -2517,7 +2543,7 @@ def test_upgrade_keeps_historical_conflated_callback_rows_sent(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260726_0037")
+    _seed_revision(db_path, "20260726_0037")
     now = "2026-07-30T00:00:00Z"
 
     with sqlite3.connect(db_path) as conn:
@@ -2741,7 +2767,7 @@ def test_show_dispatch_state_removal_migration_preserves_existing_events(
     monkeypatch,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260726_0036")
+    _seed_revision(db_path, "20260726_0036")
     now = "2026-07-26T00:00:00Z"
 
     with sqlite3.connect(db_path) as conn:
@@ -2974,7 +3000,7 @@ def test_show_dispatch_state_removal_migration_preserves_existing_events(
 @pytest.mark.usefixtures('historical_parent_graph')
 def test_retirement_marker_migration_is_forward_only(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260726_0035")
+    _seed_revision(db_path, "20260726_0035")
 
     with sqlite3.connect(db_path) as conn:
         assert "retired_at" not in {
@@ -3017,7 +3043,7 @@ def test_retirement_reason_migration_preserves_legacy_unknowns(tmp_path: Path) -
     """0053 adds no inferred reason from clocks, edits, or run history."""
 
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260811_0052")
+    _seed_revision(db_path, "20260811_0052")
     with sqlite3.connect(db_path) as conn:
         conn.executemany(
             """
@@ -3062,7 +3088,7 @@ def test_retirement_reason_migration_preserves_legacy_unknowns(tmp_path: Path) -
 def test_orphaned_owner_task_migration_marks_unbound_definitions(tmp_path: Path) -> None:
     """0052 blocks every resumable orphan and stops the ones still enabled."""
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260811_0051")
+    _seed_revision(db_path, "20260811_0051")
 
     with sqlite3.connect(db_path) as conn:
         _insert_scope(conn, "sc1")
@@ -3179,7 +3205,7 @@ def test_show_annotation_migration_changes_only_the_user_send_index(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260726_0037")
+    _seed_revision(db_path, "20260726_0037")
     now = "2026-07-27T00:00:00.000000Z"
     legacy_payloads = [
         ("agent", "assistant", "assistant.mark.created")
@@ -3281,7 +3307,7 @@ def test_show_annotation_migration_changes_only_the_user_send_index(
 @pytest.mark.usefixtures('historical_parent_graph')
 def test_session_pinning_migration_preserves_existing_sessions_as_unpinned(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260723_0033")
+    _seed_revision(db_path, "20260723_0033")
     now = "2026-07-24T00:00:00Z"
 
     with sqlite3.connect(db_path) as conn:
@@ -3331,7 +3357,7 @@ def test_session_pinning_migration_preserves_existing_sessions_as_unpinned(tmp_p
 
 def test_session_visibility_migration_reparents_legacy_runs_and_self_anchors(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260721_0031")
+    _seed_revision(db_path, "20260721_0031")
     now = "2026-07-23T00:00:00Z"
 
     with sqlite3.connect(db_path) as conn:
@@ -3578,7 +3604,7 @@ def test_scope_id_nullability_repair_preserves_rows_and_references(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision=PREVIOUS_HEAD_REVISION)
+    _seed_revision(db_path, PREVIOUS_HEAD_REVISION)
     engine = create_sqlite_engine(db_path)
     now = "2026-10-16T00:00:00Z"
     with engine.begin() as conn:
@@ -3789,7 +3815,7 @@ def test_scope_id_nullability_repair_is_noop_on_correct_schema(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision=PREVIOUS_HEAD_REVISION)
+    _seed_revision(db_path, PREVIOUS_HEAD_REVISION)
     with sqlite3.connect(db_path) as conn:
         before = conn.execute(
             "select type, name, tbl_name, sql, rootpage from sqlite_schema "
@@ -4515,7 +4541,7 @@ def test_background_store_repairs_indexes_on_an_already_ready_schema(tmp_path: P
 def test_run_migrations_adds_agent_events_from_previous_head(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
-    run_migrations(db_path, revision="20260606_0019")
+    _seed_revision(db_path, "20260606_0019")
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("select name from sqlite_master where name = 'agent_events'").fetchone() is None
         version = conn.execute("select version_num from alembic_version").fetchone()
@@ -4542,7 +4568,7 @@ def test_run_migrations_adds_agent_events_from_previous_head(tmp_path: Path) -> 
 def test_run_migrations_rebuilds_inbox_indexes_for_harness_inputs(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
-    run_migrations(db_path, revision="20260610_0022")
+    _seed_revision(db_path, "20260610_0022")
     with sqlite3.connect(db_path) as conn:
         assert "harness_dedupe" not in _index_sql(conn, "ix_messages_inbox_activity")
         assert "harness_dedupe" not in _index_sql(conn, "ix_messages_inbox_user_send")
@@ -4560,7 +4586,7 @@ def test_run_migrations_rebuilds_inbox_indexes_for_harness_inputs(tmp_path: Path
 def test_run_migrations_backfills_legacy_harness_prompt_identity(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
-    run_migrations(db_path, revision="20260707_0029")
+    _seed_revision(db_path, "20260707_0029")
     with sqlite3.connect(db_path) as conn:
         _insert_scope(conn, "scope_harness")
         _insert_agent_session(
@@ -4599,7 +4625,7 @@ def test_run_migrations_backfills_legacy_harness_prompt_identity(tmp_path: Path)
 def test_run_migrations_strips_vault_secret_preview_metadata(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
-    run_migrations(db_path, revision="20260621_0023")
+    _seed_revision(db_path, "20260621_0023")
     with sqlite3.connect(db_path) as conn:
         version = conn.execute("select version_num from alembic_version").fetchone()
         assert version == ("20260621_0023",)
@@ -4645,7 +4671,7 @@ def test_run_migrations_strips_vault_secret_preview_metadata(tmp_path: Path) -> 
 def test_vault_snapshot_uses_final_grant_id_readiness_model(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
-    run_migrations(db_path, revision="20260621_0023")
+    _seed_revision(db_path, "20260621_0023")
     with sqlite3.connect(db_path) as conn:
         version = conn.execute("select version_num from alembic_version").fetchone()
         columns = {row[1] for row in conn.execute('pragma table_info("vault_grants")')}
@@ -4681,7 +4707,7 @@ def test_vault_snapshot_uses_final_grant_id_readiness_model(tmp_path: Path) -> N
 
 def test_vault_links_are_preserved_as_skill_tags_before_drop(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260627_0025")
+    _seed_revision(db_path, "20260627_0025")
 
     with sqlite3.connect(db_path) as conn:
         conn.executemany(
@@ -4739,7 +4765,7 @@ def test_vault_links_are_preserved_as_skill_tags_before_drop(tmp_path: Path) -> 
 
 def test_run_migrations_expires_legacy_pending_access_cards(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260627_0025")
+    _seed_revision(db_path, "20260627_0025")
 
     now = "2026-07-03T00:00:00+00:00"
     legacy_delivery = json.dumps(
@@ -4796,7 +4822,7 @@ def test_run_migrations_expires_legacy_pending_access_cards(tmp_path: Path) -> N
 
 def test_run_migrations_adds_case_folded_vault_secret_name_index(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260703_0026")
+    _seed_revision(db_path, "20260703_0026")
 
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -4868,7 +4894,7 @@ def test_run_migrations_adds_case_folded_vault_secret_name_index(tmp_path: Path)
 
 def test_scope_agent_backfill_migrates_explicit_agent_routes(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260526_0006")
+    _seed_revision(db_path, "20260526_0006")
 
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -4936,7 +4962,7 @@ def test_scope_agent_backfill_migrates_explicit_agent_routes(tmp_path: Path) -> 
 
 def test_scope_agent_backfill_ignores_backend_only_routes(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260526_0006")
+    _seed_revision(db_path, "20260526_0006")
 
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -4992,7 +5018,7 @@ def test_scope_agent_backfill_ignores_backend_only_routes(tmp_path: Path) -> Non
 def test_run_migrations_deletes_historical_message_tool_calls(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
-    run_migrations(db_path, revision="20260608_0020")
+    _seed_revision(db_path, "20260608_0020")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -5070,7 +5096,7 @@ def test_run_migrations_deletes_historical_message_tool_calls(tmp_path: Path) ->
 
 def test_run_migrations_deletes_tool_calls_when_stamping_unversioned_head_schema(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260729_0042")
+    _seed_revision(db_path, "20260729_0042")
 
     with sqlite3.connect(db_path) as conn:
         conn.execute("drop table alembic_version")
@@ -5351,7 +5377,7 @@ def test_background_tables_ready_requires_messages_type(tmp_path: Path) -> None:
     must report NOT ready so SQLiteBackgroundTaskStore triggers the migration;
     otherwise messages_service.append would write a column that doesn't exist."""
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260530_0009")
+    _seed_revision(db_path, "20260530_0009")
 
     with sqlite3.connect(db_path) as conn:
         assert "type" not in {row[1] for row in conn.execute("pragma table_info(messages)")}
@@ -6183,7 +6209,7 @@ def test_run_migrations_session_anchor_unique_strips_dedups_and_reattaches(tmp_p
     # anchors are PRESERVED, duplicate (scope, anchor) rows dedup to the most
     # recent, and the loser's transcript is reattached to the survivor first.
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260531_0010")
+    _seed_revision(db_path, "20260531_0010")
 
     with sqlite3.connect(db_path) as conn:
         _insert_scope(conn, "sc1")
@@ -6470,7 +6496,7 @@ def test_ensure_sqlite_state_import_skips_agent_name_conflict(tmp_path: Path) ->
     state_dir.mkdir()
     db_path = state_dir / "vibe.sqlite"
     _write_current_settings(state_dir / "settings.json")
-    run_migrations(db_path)
+    _seed_revision(db_path, "head")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -6527,7 +6553,7 @@ def test_a_stored_route_with_retired_aliases_loads_canonical_and_saves_without_t
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     db_path = state_dir / "vibe.sqlite"
-    run_migrations(db_path)
+    _seed_revision(db_path, "head")
 
     service = SQLiteSettingsService(db_path)
     try:
@@ -6860,7 +6886,7 @@ def test_malformed_discovered_chats_structure_does_not_block_core_state_migratio
 @pytest.mark.parametrize("prime_before_write", [False, True], ids=["cold", "warm"])
 def test_data_version_probe_detects_external_write(tmp_path: Path, prime_before_write: bool) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path)
+    _seed_revision(db_path, "head")
     engine = create_sqlite_engine(db_path)
     try:
         with SqliteInvalidationProbe(engine) as probe:
@@ -7038,7 +7064,7 @@ def test_media_reference_migration_derives_no_rows_from_existing_data(tmp_path: 
     minted it either way.
     """
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260725_0035")
+    _seed_revision(db_path, "20260725_0035")
     now = "2026-07-25T00:00:00Z"
 
     with sqlite3.connect(db_path) as conn:
@@ -7108,7 +7134,7 @@ def test_media_reference_migration_derives_no_rows_from_existing_data(tmp_path: 
 
 def test_background_tables_ready_requires_project_acl_and_media_references(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20260725_0035")
+    _seed_revision(db_path, "20260725_0035")
 
     assert background_tables_ready(db_path) is False
 
@@ -7120,7 +7146,7 @@ def test_background_tables_ready_requires_project_acl_and_media_references(tmp_p
 def test_run_migrations_upgrades_released_0030_to_acl_head(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
 
-    run_migrations(db_path, revision="20260707_0029")
+    _seed_revision(db_path, "20260707_0029")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             "update messages set author = 'harness', type = 'harness' "
@@ -7305,7 +7331,7 @@ def test_system_schedule_operations_migration_is_additive_and_reversible(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
-    run_migrations(db_path, revision="20261114_0089")
+    _seed_revision(db_path, "20261114_0089")
     with sqlite3.connect(db_path) as conn:
         assert conn.execute(
             "select name from sqlite_master where type = 'table' and name = 'system_schedule_operations'"
