@@ -11,6 +11,49 @@ DEFAULT_SUCCESS_CONCLUSIONS = {"success", "skipped", "neutral"}
 TERMINAL_STATUS = "completed"
 
 
+def resolve_workflow_ids(
+    repo: str,
+    token: str | None,
+    *,
+    workflows: list[str],
+    cache: Any = None,
+) -> tuple[dict[str, int], int]:
+    """Resolve legacy names using workflow definitions, not mutable run titles."""
+
+    resolved: dict[str, int] = {}
+    names: dict[str, set[int]] = {}
+    for selector in workflows:
+        workflow_id = selector.removeprefix("id:")
+        if selector.startswith("id:") and workflow_id.isascii() and workflow_id.isdecimal():
+            resolved[selector] = int(workflow_id)
+        else:
+            names[selector] = set()
+    if not names:
+        return resolved, 0
+
+    encoded_repo = urllib.parse.quote(repo, safe="/")
+    page = 0
+    while True:
+        page += 1
+        url = f"https://api.github.com/repos/{encoded_repo}/actions/workflows?per_page=100&page={page}"
+        payload = github_get(url, token, cache=cache)
+        definitions = payload.get("workflows") if isinstance(payload, dict) else None
+        if not isinstance(definitions, list):
+            raise RuntimeError(f"Expected workflows list from {url}")
+        for definition in definitions:
+            name, definition_id = definition.get("name"), definition.get("id")
+            if not isinstance(name, str) or type(definition_id) is not int:
+                raise RuntimeError(f"Expected workflow name and ID from {url}")
+            if name in names:
+                names[name].add(definition_id)
+        if len(definitions) < 100:
+            break
+
+    # Never let one of two same-named workflows stand in for the other.
+    resolved.update({name: next(iter(ids)) for name, ids in names.items() if len(ids) == 1})
+    return resolved, page
+
+
 def fetch_workflow_runs(
     repo: str,
     token: str | None,
@@ -45,46 +88,50 @@ def fetch_workflow_runs(
     return runs, request_count
 
 
-def workflow_name(run: dict[str, Any]) -> str:
-    return str(run.get("name") or run.get("workflowName") or "")
-
-
 def _run_sort_key(run: dict[str, Any]) -> tuple[str, int]:
     timestamp = str(run.get("run_started_at") or run.get("created_at") or "")
     run_id = int(run["id"]) if isinstance(run.get("id"), int) else 0
     return timestamp, run_id
 
 
+def _run_attempt(run: dict[str, Any]) -> int:
+    value = run.get("run_attempt")
+    return value if type(value) is int else 0
+
+
 def select_matching_runs(
     runs: list[dict[str, Any]],
     *,
     workflows: list[str],
+    workflow_ids: dict[str, int],
     branch: str | None,
     head_sha: str,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Return every distinct matching run, including older reruns."""
+    """Keep every distinct run ID and the latest attempt observed for each."""
 
-    workflow_set = set(workflows)
-    result: dict[str, list[dict[str, Any]]] = {workflow: [] for workflow in workflows}
-    seen_ids: dict[str, set[int]] = {workflow: set() for workflow in workflows}
+    by_workflow: dict[int, dict[int, dict[str, Any]]] = {
+        workflow_id: {} for workflow_id in workflow_ids.values()
+    }
     normalized_sha = head_sha.casefold()
 
-    for run in sorted(runs, key=_run_sort_key):
-        name = workflow_name(run)
-        if name not in workflow_set:
+    for run in runs:
+        workflow_id = run.get("workflow_id")
+        run_id = run.get("id")
+        if type(workflow_id) is not int or workflow_id not in by_workflow or type(run_id) is not int:
             continue
         if str(run.get("head_sha") or "").casefold() != normalized_sha:
             continue
         if branch and str(run.get("head_branch") or "") != branch:
             continue
-        run_id = run.get("id")
-        if isinstance(run_id, int) and run_id in seen_ids[name]:
-            continue
-        if isinstance(run_id, int):
-            seen_ids[name].add(run_id)
-        result[name].append(run)
 
-    return result
+        matching = by_workflow[workflow_id]
+        if run_id not in matching or _run_attempt(run) > _run_attempt(matching[run_id]):
+            matching[run_id] = run
+
+    return {
+        workflow: sorted(by_workflow.get(workflow_ids.get(workflow), {}).values(), key=_run_sort_key)
+        for workflow in workflows
+    }
 
 
 def normalize_selected_runs(selected: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
@@ -108,14 +155,13 @@ def normalize_selected_runs(selected: dict[str, list[dict[str, Any]]]) -> dict[s
     }
 
 
-def format_run(run: dict[str, Any]) -> str:
-    name = workflow_name(run) or "unknown"
+def format_run(workflow: str, run: dict[str, Any]) -> str:
     status = str(run.get("status") or "unknown")
     conclusion = str(run.get("conclusion") or "none")
     url = str(run.get("html_url") or run.get("url") or "")
-    title = str(run.get("display_title") or "")
-    details = f" - {title}" if title else ""
-    return f"- {name}: status={status} conclusion={conclusion}{details}\n  {url}"
+    title = str(run.get("display_title") or run.get("name") or "")
+    details = f" - {title}" if title and title != workflow else ""
+    return f"- {workflow}: status={status} conclusion={conclusion}{details}\n  {url}"
 
 
 def render_actions_result(
@@ -151,7 +197,7 @@ def render_actions_result(
     lines = [f"GitHub Actions {result} for {repo}@{short_sha}{branch_label}"]
     for workflow in selected:
         for run in selected[workflow]:
-            lines.append(format_run(run))
+            lines.append(format_run(workflow, run))
     if failed:
         lines.append(f"Failed workflow(s): {', '.join(failed)}")
     if missing or running:

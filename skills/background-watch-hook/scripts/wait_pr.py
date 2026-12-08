@@ -56,6 +56,7 @@ from _github_actions_wait import (  # noqa: E402
     fetch_workflow_runs,
     normalize_selected_runs,
     render_actions_result,
+    resolve_workflow_ids,
     select_matching_runs,
 )
 
@@ -1182,7 +1183,7 @@ def _fetch_state(
     ci_branch: str | None = None,
     ci_workflows: list[str] | None = None,
     ci_max_pages: int = 3,
-) -> tuple[dict[str, list[dict[str, Any]]], int]:
+) -> tuple[dict[str, Any], int]:
     encoded_repo = urllib.parse.quote(repo, safe="/")
     base_url = f"https://api.github.com/repos/{encoded_repo}"
     pull_request = github_get(f"{base_url}/pulls/{pr_number}", token, cache=cache)
@@ -1219,6 +1220,8 @@ def _fetch_state(
     review_threads, review_thread_requests = _fetch_review_threads(repo, pr_number, token)
     merge_queue_events, merge_queue_requests = _fetch_merge_queue_events(repo, pr_number, token)
     actions: list[dict[str, Any]] = []
+    workflow_ids: dict[str, int] = {}
+    identity_requests = 0
     action_requests = 0
     selected_ci_sha = ci_sha or (_current_pr_head_sha(pull_request) if ci_workflows else None)
     if ci_workflows and not selected_ci_sha:
@@ -1226,6 +1229,7 @@ def _fetch_state(
             "GitHub PR response has no head SHA for current-head CI monitoring"
         )
     if selected_ci_sha and ci_workflows:
+        workflow_ids, identity_requests = resolve_workflow_ids(repo, token, workflows=ci_workflows, cache=cache)
         actions, action_requests = fetch_workflow_runs(
             repo,
             token,
@@ -1259,6 +1263,7 @@ def _fetch_state(
             "review_threads": review_threads,
             "merge_queue_events": merge_queue_events,
             "actions": actions,
+            "workflow_ids": workflow_ids,
         },
         (
             1
@@ -1268,6 +1273,7 @@ def _fetch_state(
             + reaction_requests
             + review_thread_requests
             + merge_queue_requests
+            + identity_requests
             + action_requests
             + requests_after_actions
         ),
@@ -2612,8 +2618,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--workflow",
         action="append",
         help=(
-            "Actions workflow name to monitor at --sha, or at the PR's current head when --sha is "
-            "omitted; repeatable and enables combined CI mode"
+            "Exact Actions workflow name or id:<workflow-id> to monitor at --sha, or at the PR's "
+            "current head when --sha is omitted; repeatable and enables combined CI mode"
         ),
     )
     parser.add_argument(
@@ -2835,6 +2841,7 @@ def main() -> int:
         selected_actions = select_matching_runs(
             state.get("actions", []),
             workflows=args.workflow or [],
+            workflow_ids=state.get("workflow_ids", {}),
             branch=args.branch,
             head_sha=selected_ci_sha,
         )
@@ -3145,7 +3152,7 @@ def main() -> int:
                     if run.get("status") == "completed" and run.get("conclusion") not in success_conclusions:
                         payload = by_id.get(run["id"], {})
                         by_id[run["id"]] = {
-                            **payload, **run, "name": workflow,
+                            **payload, **run,
                             "html_url": payload.get("html_url") or f"https://github.com/{args.repo}/actions/runs/{run['id']}",
                         }
                 active[workflow] = list(by_id.values())
@@ -3315,6 +3322,7 @@ def main() -> int:
                 selected_actions = select_matching_runs(
                     state.get("actions", []),
                     workflows=args.workflow or [],
+                    workflow_ids=state.get("workflow_ids", {}),
                     branch=args.branch,
                     head_sha=_active_ci_head_sha(),
                 )
