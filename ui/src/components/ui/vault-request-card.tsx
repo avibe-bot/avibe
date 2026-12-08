@@ -141,7 +141,7 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
 
   const meta =
     type === 'provision'
-      ? { icon: <KeyRound className="size-4" />, tint: 'bg-accent/15 text-accent-ink', title: t('vaults.request.title'), action: t('vaults.request.provide') }
+      ? { icon: <KeyRound className="size-4" />, tint: 'bg-accent/15 text-accent-ink', title: t('vaults.request.title'), action: t('vaults.requests.provideAction') }
       : type === 'sign'
         ? { icon: <PenTool className="size-4" />, tint: 'bg-violet/15 text-violet-ink', title: t('vaults.approval.signTitle'), action: t('vaults.requests.review') }
         : type === 'delete'

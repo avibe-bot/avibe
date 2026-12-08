@@ -7158,6 +7158,7 @@
       "collapse_other": "收起 {{count}} 个待处理请求",
       "reviewTitle": "审阅请求",
       "review": "审阅",
+      "provideAction": "填写",
       "reviewInBrowser": "在浏览器中审阅",
       "waiting": "等待批准",
       "waitingForValue": "等待填写",
