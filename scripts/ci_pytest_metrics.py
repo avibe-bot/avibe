@@ -119,6 +119,43 @@ def wait_observation(before: dict, after: dict) -> dict:
     }
 
 
+_EXCLUDED_MODULE_PARTS = frozenset({
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".git",
+    "_tmp",
+})
+
+
+def loaded_repo_modules(repo_root: Path | None = None) -> list[str]:
+    """Return sorted repo-relative `.py` paths for modules currently in `sys.modules`.
+
+    Excludes virtualenvs, caches, and `tests/e2e/`. Fast enough (< 1ms) for
+    end-of-file telemetry on full master runs.
+    """
+    root = (repo_root if repo_root is not None else Path(__file__).resolve().parents[1]).resolve()
+    root_str = str(root)
+    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    found: set[str] = set()
+    for module in list(sys.modules.values()):
+        mod_file = getattr(module, "__file__", None)
+        if not isinstance(mod_file, str) or not mod_file.endswith(".py"):
+            continue
+        candidate = mod_file if mod_file.startswith(root_prefix) and ".." not in mod_file else os.path.realpath(mod_file)
+        if not candidate.startswith(root_prefix):
+            continue
+        rel = Path(candidate[len(root_prefix) :]).as_posix()
+        if rel.startswith("tests/e2e/"):
+            continue
+        parts = rel.split("/")
+        if any(part in _EXCLUDED_MODULE_PARTS for part in parts):
+            continue
+        found.add(rel)
+    return sorted(found)
+
+
 class FileMetrics:
     def __init__(self, test_file: str, started_at: float):
         self.test_file = test_file
@@ -207,4 +244,6 @@ class FileMetrics:
                 for duration, phase, nodeid in sorted(self.slowest, reverse=True)
             ],
         }
+        if os.environ.get("CI_TEST_METRICS_MODULES") == "1":
+            payload["loaded_repo_modules"] = loaded_repo_modules()
         print("CI_TEST_METRICS " + json.dumps(payload, sort_keys=True), file=stream, flush=True)
