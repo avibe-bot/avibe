@@ -726,9 +726,11 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     if protected:
-        from tests.fixtures.registry_positions import ordinary_parent_open
-        with ordinary_parent_open(selected, unchanged=(selected, physical, private)):
+        from tests.fixtures.registry_positions import ordinary_parent_open, sqlite_file_snapshot
+        private_before = sqlite_file_snapshot(private)
+        with ordinary_parent_open(selected, unchanged=(selected, physical), first_open=True):
             migrations.run_migrations(selected, move_empty=True)
+        assert sqlite_file_snapshot(private) == private_before  # not opened, even for inspection
         assert private.read_bytes() == contents
         with closing(sqlite3.connect(selected.as_uri() + '?mode=ro', uri=True)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
@@ -991,7 +993,7 @@ def test_lazy_ensure_on_existing_parent_stays_until_service_moves_empty_home(tmp
     registry = paths.get_sqlite_state_path()
     migrations.run_migrations(registry, revision='20261201_0106')
     from tests.fixtures.registry_positions import ordinary_parent_open
-    with ordinary_parent_open(registry, unchanged=(registry,)):
+    with ordinary_parent_open(registry, unchanged=(registry,), first_open=True):
         ensure_sqlite_state()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     with ordinary_parent_open(registry, unchanged=(registry,)):
