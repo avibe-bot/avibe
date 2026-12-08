@@ -1,4 +1,4 @@
-"""Tests for trusted master-only Cargo debug artifact lookup, verification, and staging."""
+"""Tests for trusted master-produced Cargo debug artifact lookup, verification, and staging."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -158,6 +159,7 @@ def test_desktop_shell_artifact_wiring_and_permissions_contract():
     by_id = {s['id']: s for s in steps if 'id' in s}
 
     key_inputs = by_id['cargo-key']['env']['BUILD_INPUTS']
+    assert by_id['cargo-key']['env']['MATRIX_OS'] == '${{ matrix.os }}'
     for required in (
         'desktop/Cargo.lock',
         'desktop/**/Cargo.toml',
@@ -170,11 +172,28 @@ def test_desktop_shell_artifact_wiring_and_permissions_contract():
         assert required in key_inputs
 
     master_only = "github.event_name == 'push' && github.ref == 'refs/heads/master'"
-    for step_id in ('trusted-artifact', 'artifact-read', 'artifact-unpack', 'cargo-artifact-save'):
+    pr_or_master = "github.event_name == 'pull_request'"
+    for step_id in ('trusted-artifact', 'artifact-read', 'artifact-unpack'):
         step = by_id[step_id]
-        assert master_only in step['if'], step_id
+        assert pr_or_master in step['if'], step_id
+        assert master_only in step['if'] or "github.event_name == 'push' && github.ref == 'refs/heads/master'" in step['if'], step_id
+        assert "matrix.os != 'xcode-27'" not in step['if'], step_id
         assert step['continue-on-error'] is True, step_id
         assert 'timeout-minutes' in step, step_id
+    assert by_id['trusted-artifact']['env']['MATRIX_OS'] == '${{ matrix.os }}'
+    assert "steps.trusted-artifact.outputs.found == 'true'" in by_id['artifact-read']['if']
+    assert "steps.trusted-artifact.outputs.fresh == 'true'" in by_id['artifact-read']['if']
+
+    upload = by_id['cargo-artifact-save']
+    assert master_only in upload['if']
+    assert pr_or_master not in upload['if']
+    assert upload['continue-on-error'] is True
+    assert 'timeout-minutes' in upload
+
+    limit_match = re.search(r'\bartifact_limit=(\d+)\b', by_id['cargo-size']['run'])
+    assert limit_match is not None
+    assert int(limit_match.group(1)) == mod.ARCHIVE_MAX_BYTES
+    assert 0 < mod.ARCHIVE_MAX_BYTES < mod.ARTIFACT_MAX_BYTES
 
     download = by_id['artifact-read']
     assert download['uses'] == 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -189,7 +208,6 @@ def test_desktop_shell_artifact_wiring_and_permissions_contract():
     }
     assert 'name' not in download['with']
 
-    upload = by_id['cargo-artifact-save']
     assert upload['name'] == mod.UPLOAD_STEP_NAME
     assert upload['uses'] == 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
     assert upload['with'] == {
@@ -200,6 +218,55 @@ def test_desktop_shell_artifact_wiring_and_permissions_contract():
         'if-no-files-found': 'error',
         'overwrite': False,
     }
+
+
+@pytest.mark.parametrize('matrix_os,runner_os,runner_arch,expected_prefix', [
+    ('macos-26', 'macOS', 'ARM64', 'desktop-pr-debug-v1-macOS-ARM64-'),
+    ('xcode-27', 'macOS', 'ARM64', 'desktop-pr-debug-v1-macOS-ARM64-xcode-27-'),
+    ('windows-latest', 'Windows', 'X64', 'desktop-pr-debug-v1-Windows-X64-'),
+    ('unknown-os', 'macOS', 'ARM64', None),
+])
+def test_cargo_key_step_isolates_xcode27_from_macos26_and_rejects_unknown_matrix(
+    tmp_path, matrix_os, runner_os, runner_arch, expected_prefix,
+):
+    shell = yaml.safe_load((ROOT / '.github/workflows/desktop-shell.yml').read_text(encoding='utf-8'))
+    step = next(s for s in shell['jobs']['shell']['steps'] if s.get('id') == 'cargo-key')
+    fake_bin = tmp_path / 'bin'
+    fake_bin.mkdir()
+    for tool in ('rustc', 'cargo', 'clippy-driver', 'xcodebuild', 'xcrun'):
+        stub = fake_bin / tool
+        stub.write_text(f'#!/bin/sh\necho "{tool}-1.0"\n', encoding='utf-8')
+        stub.chmod(0o755)
+    out_file = tmp_path / 'github-output'
+    env = {
+        **os.environ,
+        'PATH': f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        'FIXTURE_PYTHON': sys.executable,
+        'MATRIX_OS': matrix_os,
+        'RUNNER_OS': runner_os,
+        'RUNNER_ARCH': runner_arch,
+        'ImageOS': matrix_os,
+        'ImageVersion': '20261208.1',
+        'BUILD_INPUTS': 'abc123',
+        'SDKROOT': '/Applications/Xcode.app/SDK',
+        'GITHUB_OUTPUT': str(out_file),
+    }
+    script = 'python() { "$FIXTURE_PYTHON" "$@"; }\n' + step['run']
+    res = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
+    if expected_prefix is None:
+        assert res.returncode != 0
+        assert 'Unsupported matrix.os' in res.stderr
+        assert not out_file.exists()
+        return
+    assert res.returncode == 0, res.stderr
+    lines = out_file.read_text(encoding='utf-8').splitlines()
+    assert len(lines) == 1 and lines[0].startswith('key=' + expected_prefix)
+    key = lines[0].split('=', 1)[1]
+    resolved_host = mod.resolve_artifact_host(runner_os, runner_arch, matrix_os)
+    assert mod.key_pattern_for_host(resolved_host).fullmatch(key)
+    for other_host in mod.PRODUCER_JOBS:
+        if other_host != resolved_host:
+            assert not mod.key_pattern_for_host(other_host).fullmatch(key)
 
 
 @pytest.mark.parametrize('host', sorted(mod.PRODUCER_JOBS))
@@ -438,12 +505,14 @@ def test_lookup_caps_run_checks_and_survives_pr_name_flooding_and_api_errors():
 
 
 @pytest.mark.parametrize('event,ref', [
-    ('pull_request', 'refs/pull/12/merge'),
     ('workflow_dispatch', 'refs/heads/master'),
+    ('schedule', 'refs/heads/master'),
+    ('pull_request_target', 'refs/heads/master'),
+    ('merge_group', 'refs/heads/gh-readonly-queue/master/pr-1'),
     ('push', 'refs/heads/other'),
     ('push', 'refs/tags/master'),
 ])
-def test_cli_refuses_non_master_push_events(monkeypatch, event, ref):
+def test_cli_refuses_disallowed_events(monkeypatch, event, ref):
     monkeypatch.setenv('GITHUB_EVENT_NAME', event)
     monkeypatch.setenv('GITHUB_REF', ref)
     with pytest.raises(SystemExit):
@@ -454,6 +523,121 @@ def test_cli_refuses_non_master_push_events(monkeypatch, event, ref):
         mod.main(['cache-budget', '--prepack'])
     with pytest.raises(SystemExit):
         mod.main(['cache-budget', '--bytes', '100'])
+
+
+@pytest.mark.parametrize('age_hours,expect_master_hit,expect_pr_fresh', [
+    (2.0, True, 'true'),
+    (30.0, False, 'false'),
+])
+def test_pull_request_cli_reads_verified_master_xcode27_artifact_and_refuses_cache_budget(
+    tmp_path, monkeypatch, age_hours, expect_master_hit, expect_pr_fresh,
+):
+    host = 'macOS-ARM64-xcode-27'
+    art = _make_artifact(host=host, art_id=5270, run_id=9270, age_hours=age_hours, expires_in_hours=18.0)
+    run = _make_run(run_id=9270)
+    job = _make_job(host=host, run_id=9270, age_hours=age_hours)
+
+    def api_get(endpoint: str):
+        parsed = urlsplit(endpoint)
+        if parsed.path.endswith('/actions/artifacts'):
+            return {'total_count': 1, 'artifacts': [art]}, NOW
+        if parsed.path.endswith('/actions/runs/9270'):
+            return run, NOW
+        if parsed.path.endswith('/actions/runs/9270/jobs'):
+            return {'total_count': 1, 'jobs': [job]}, NOW
+        raise AssertionError(f'Unexpected endpoint: {endpoint}')
+
+    # Master push requires <24h freshness so it refreshes before 48h expiry.
+    master_res = mod.lookup_trusted_artifact(
+        repo=REPO, host=host, exact_key=_key(host), current_run_id=9999,
+        require_fresh=True, api_get=api_get, clock=lambda: NOW,
+    )
+    assert (master_res.status == 'hit') is expect_master_hit
+
+    # Cross-host isolation: xcode-27 lookup must reject a macos-26 producer job.
+    wrong_job = _make_job(host='macOS-ARM64', run_id=9270, age_hours=age_hours)
+    wrong_host_res = mod.lookup_trusted_artifact(
+        repo=REPO, host=host, exact_key=_key(host), current_run_id=9999,
+        require_fresh=False,
+        api_get=lambda ep: ({'total_count': 1, 'jobs': [wrong_job]}, NOW) if urlsplit(ep).path.endswith('/jobs') else api_get(ep),
+        clock=lambda: NOW,
+    )
+    assert wrong_host_res.status == 'miss' and wrong_host_res.selected is None
+
+    # CLI pull_request lookup accepts any non-expired verified master push artifact.
+    out_file = tmp_path / 'pr-output'
+    summary_file = tmp_path / 'pr-summary'
+
+    def fake_gh(cmd, **kwargs):
+        assert cmd[:2] == ['gh', 'api']
+        payload, _ = api_get(cmd[-1])
+        return 'HTTP/2.0 200 OK\r\nDate: Fri, 04 Dec 2026 12:00:00 GMT\r\n\r\n' + json.dumps(payload)
+
+    monkeypatch.setattr(mod.subprocess, 'check_output', fake_gh)
+    for k, v in {
+        'GITHUB_EVENT_NAME': 'pull_request',
+        'GITHUB_REF': 'refs/pull/42/merge',
+        'GITHUB_REPOSITORY': REPO,
+        'GITHUB_RUN_ID': '9999',
+        'RUNNER_OS': 'macOS',
+        'RUNNER_ARCH': 'ARM64',
+        'MATRIX_OS': 'xcode-27',
+        'EXACT_KEY': _key(host),
+        'GITHUB_OUTPUT': str(out_file),
+        'GITHUB_STEP_SUMMARY': str(summary_file),
+    }.items():
+        monkeypatch.setenv(k, v)
+    assert mod.main(['lookup']) == 0
+    outputs = dict(line.split('=', 1) for line in out_file.read_text(encoding='utf-8').splitlines())
+    assert outputs == {
+        'status': 'hit',
+        'found': 'true',
+        'fresh': expect_pr_fresh,
+        'artifact_id': '5270',
+        'run_id': '9270',
+        'digest': ART_DIGEST,
+        'size_in_bytes': '21000000',
+    }
+    assert 'macOS-ARM64-xcode-27' in summary_file.read_text(encoding='utf-8')
+
+    # CLI pull_request unpack succeeds for verified download.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        info = tarfile.TarInfo('debug/deps/liba.rlib')
+        info.size = 8
+        tar.addfile(info, io.BytesIO(b'!<arch>\n'))
+    dl_dir, digest, size = _build_real_zip(tmp_path, buf.getvalue())
+    unpack_out = tmp_path / 'unpack-output'
+    staged = tmp_path / 'staged.tar.gz'
+    monkeypatch.setenv('DOWNLOAD_DIR', str(dl_dir))
+    monkeypatch.setenv('OUTPUT_ARCHIVE', str(staged))
+    monkeypatch.setenv('EXPECTED_DIGEST', digest)
+    monkeypatch.setenv('EXPECTED_SIZE', str(size))
+    monkeypatch.setenv('GITHUB_OUTPUT', str(unpack_out))
+    assert mod.main(['unpack']) == 0
+    assert staged.is_file()
+    assert 'ready=true' in unpack_out.read_text(encoding='utf-8').splitlines()
+
+    # PRs must STILL be refused from cache-budget (master push only).
+    with pytest.raises(SystemExit):
+        mod.main(['cache-budget', '--prepack'])
+    with pytest.raises(SystemExit):
+        mod.main(['cache-budget', '--bytes', '100'])
+
+
+def test_resolve_artifact_host_rejects_mismatched_or_unknown_hosts():
+    assert mod.resolve_artifact_host('macOS', 'ARM64', 'macos-26') == 'macOS-ARM64'
+    assert mod.resolve_artifact_host('macOS', 'ARM64', 'xcode-27') == 'macOS-ARM64-xcode-27'
+    assert mod.resolve_artifact_host('Windows', 'X64', 'windows-latest') == 'Windows-X64'
+    assert mod.resolve_artifact_host('macOS', 'ARM64', None) == 'macOS-ARM64'
+    with pytest.raises(ValueError):
+        mod.resolve_artifact_host('macOS', 'X64', 'xcode-27')
+    with pytest.raises(ValueError):
+        mod.resolve_artifact_host('Windows', 'X64', 'xcode-27')
+    with pytest.raises(ValueError):
+        mod.resolve_artifact_host('Linux', 'X64', 'ubuntu-latest')
+    with pytest.raises(ValueError):
+        mod.evaluate_cache_budget([], host='macOS-ARM64-xcode-27', archive_bytes=0)
 
 
 def _build_real_zip(tmp_path: Path, tar_bytes: bytes, *, zip_members: dict[str, bytes] | None = None, symlink_member: bool = False) -> tuple[Path, str, int]:
@@ -1035,3 +1219,20 @@ def test_cargo_size_prepack_and_fallback_branches(tmp_path, case):
         assert obs['archive_exists']
         assert obs['gh_calls'] == []
         assert obs['outputs'] == ['artifact_fits=true']
+
+
+def test_xcode27_cargo_size_produces_artifact_without_touching_actions_cache(tmp_path):
+    res, obs = _run_cargo_size_branch(
+        tmp_path,
+        runner_os='macOS',
+        runner_arch='ARM64',
+        artifact_needed=True,
+        check_actions_cache=False,
+        inventory_responses=['ERROR_502'],
+    )
+    assert res.returncode == 0, res.stderr
+    assert len(obs['cargo_calls']) == 1
+    assert obs['archive_exists']
+    assert obs['gh_calls'] == []
+    assert obs['outputs'] == ['artifact_fits=true']
+    assert f'artifact_limit={mod.ARCHIVE_MAX_BYTES}' in obs['summary']
