@@ -9,12 +9,15 @@ import en from '../i18n/en.json';
 import type { ShowPage } from '../lib/showPagesStore';
 import { ShowPagesView } from './ShowPagesPage';
 
+const dockState = vi.hoisted(() => ({
+  canEdit: true as boolean | undefined,
+  isPinned: () => false,
+  pin: vi.fn(),
+  unpin: vi.fn(),
+}));
+
 vi.mock('../context/DockContext', () => ({
-  useDock: () => ({
-    isPinned: () => false,
-    pin: vi.fn(),
-    unpin: vi.fn(),
-  }),
+  useDock: () => dockState,
 }));
 
 vi.mock('../context/WindowManagerContext', async (importOriginal) => ({
@@ -78,7 +81,12 @@ const renderView = (offline: boolean, setOffline: ReturnType<typeof vi.fn>) => r
   </MemoryRouter>,
 );
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  dockState.canEdit = true;
+  dockState.pin.mockReset();
+  dockState.unpin.mockReset();
+});
 
 describe('ShowPagesView availability control', () => {
   it('treats an enabled switch as online and turning it off as going offline', () => {
@@ -140,5 +148,41 @@ describe('ShowPagesView availability control', () => {
     );
     expect(screen.getByText(/旧版代码助手/)).toBeTruthy();
     expect(screen.getByText(/Removed assistant/)).toBeTruthy();
+  });
+
+  it('renders Show Pages read-only when Dock editing and page management are unavailable', () => {
+    dockState.canEdit = false;
+    const readOnlyPage: ShowPage = {
+      ...page(false),
+      can_manage: false,
+      can_publish_public: false,
+    };
+    render(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ShowPagesView
+            pages={[readOnlyPage]}
+            loading={false}
+            loaded
+            busyId={null}
+            setOffline={vi.fn()}
+            rename={vi.fn()}
+            uploadIcon={vi.fn()}
+            reload={vi.fn()}
+          />
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText('Demo page')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Add to App/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+    expect(screen.queryByRole('button', { name: 'Rename' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Upload icon/i })).toBeNull();
+    expect(screen.queryByRole('switch', { name: 'Page online' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Open' })).toBeTruthy();
+    expect(screen.getByText('ses-1')).toBeTruthy();
   });
 });

@@ -52,7 +52,7 @@ def invocation(*, open_source=None):
 
 def _caller(ctx):
     active = current_invocation_authority()
-    if not isinstance(ctx, Invocation) or (active is not None and active != ctx.authority) or not ctx.authority.has_role('editor'):
+    if not isinstance(ctx, Invocation) or (active is not None and active != ctx.authority) or not ctx.authority.has_role('member'):
         raise MobileError('instance_access_forbidden', 403)
     if ctx.authority.is_remote and not (ctx.authority.subject and ctx.authority.instance_id):
         raise MobileError('instance_access_forbidden', 403)

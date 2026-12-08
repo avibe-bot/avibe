@@ -9,12 +9,15 @@ export type BotProfileRequest =
 
 export type BotRuntimeStatus = 'idle' | 'running' | 'failed';
 
-// The Owner's Bots (docs/plans/bots.md D1, D5) and the live state the avatar strip
-// draws from. `BotsProvider.tsx` owns the read, the SSE subscription and the
-// writes; this module is the component-free handle consumers import.
+// The instance's visible Bots (docs/plans/bots.md D1, D5) and the live state
+// the avatar strip draws from. `BotsProvider.tsx` splits the readable roster
+// (everyone who can read the instance) from owner-only management state; this
+// module is the component-free handle consumers import.
 export interface BotsState {
-  /** Bots are the instance Owner's: everyone else gets an empty, inert state. */
+  /** Readable Bot roster is enabled for this reader (`can_read_instance`). */
   enabled: boolean;
+  /** Owner-only Bot management (add, edit profile, remove, reset, hide details, limit). */
+  canManage: boolean;
   /** In display order, the server's (docs/plans/bots.md D13): the main Bot first, then by
    *  when the user last wrote to each. While a list is held (`holdOrder`) it keeps the order
    *  it had, with every Bot's latest details. */
@@ -61,6 +64,7 @@ export interface BotsState {
 
 const EMPTY: BotsState = {
   enabled: false,
+  canManage: false,
   bots: [],
   loaded: false,
   listed: false,
@@ -82,7 +86,7 @@ const EMPTY: BotsState = {
 
 export const BotsContext = createContext<BotsState>(EMPTY);
 
-/** The Owner's Bots. Outside a `BotsProvider` (a Show Page, a test harness) this is
+/** The instance's visible Bots. Outside a `BotsProvider` (a Show Page, a test harness) this is
  *  the empty state, so a surface that merely decorates with Bot identity — a
  *  mention chip, an Inbox row — degrades to its plain rendering. */
 export const useBots = (): BotsState => useContext(BotsContext);

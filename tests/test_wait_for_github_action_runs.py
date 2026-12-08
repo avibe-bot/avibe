@@ -2,10 +2,26 @@ from __future__ import annotations
 
 import io
 import importlib.util
+import sys
 import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _workflow_catalog(monkeypatch):
+    """Stub definitions separately from run payloads."""
+    _load_module()
+    monkeypatch.setattr(
+        sys.modules["_github_actions_wait"], "github_get",
+        lambda url, token, **kwargs: {"workflows": [
+            {"id": 101, "name": "CI"},
+            {"id": 102, "name": "Security Scan"},
+        ]} if "/actions/workflows?" in url else pytest.fail(f"Unexpected GitHub request: {url}"),
+    )
 
 
 def _load_module():
@@ -28,7 +44,8 @@ def test_select_runs_by_workflow_keeps_every_matching_rerun() -> None:
     runs = [
         {
             "id": 1,
-            "name": "CI",
+            "workflow_id": 101,
+            "name": "Example PR title",
             "head_sha": "abc123",
             "head_branch": "main",
             "status": "completed",
@@ -37,7 +54,8 @@ def test_select_runs_by_workflow_keeps_every_matching_rerun() -> None:
         },
         {
             "id": 2,
-            "name": "CI",
+            "workflow_id": 101,
+            "name": "Example PR title",
             "head_sha": "abc123",
             "head_branch": "main",
             "status": "completed",
@@ -46,7 +64,8 @@ def test_select_runs_by_workflow_keeps_every_matching_rerun() -> None:
         },
         {
             "id": 3,
-            "name": "Security Scan",
+            "workflow_id": 102,
+            "name": "Example PR title",
             "head_sha": "other",
             "head_branch": "main",
             "status": "completed",
@@ -55,15 +74,72 @@ def test_select_runs_by_workflow_keeps_every_matching_rerun() -> None:
         },
     ]
 
-    selected = module._select_latest_runs_by_workflow(
+    selected = module.select_matching_runs(
         runs,
         workflows=["CI", "Security Scan"],
+        workflow_ids={"CI": 101, "Security Scan": 102},
         branch="main",
         head_sha="abc123",
     )
 
     assert [run["id"] for run in selected["CI"]] == [1, 2]
     assert selected["Security Scan"] == []
+
+
+def test_same_named_workflows_cannot_substitute_for_the_required_id() -> None:
+    module = _load_module()
+    catalog = sys.modules["_github_actions_wait"]
+    pages = [
+        [{"id": 101, "name": "CI"}, *[{"id": i, "name": str(i)} for i in range(200, 299)]],
+        [{"id": 103, "name": "CI"}, {"id": 102, "name": "Security Scan"}],
+    ]
+    with patch.object(catalog, "github_get", side_effect=[{"workflows": page} for page in pages]) as get:
+        resolved, count = module.resolve_workflow_ids(
+            "example/repo", "token", workflows=["CI", "Security Scan", "id:101", "200"],
+        )
+    assert [call.args[0].split("&page=")[-1] for call in get.call_args_list] == ["1", "2"]
+    assert count == 2
+    assert resolved == {"id:101": 101, "Security Scan": 102, "200": 200}
+
+    runs = [
+        {"id": 7, "workflow_id": 103, "head_sha": "new", "name": "CI", "status": "completed", "conclusion": "success"},
+        {"id": 8, "workflow_id": 101, "head_sha": "old", "name": "CI", "status": "completed", "conclusion": "success"},
+        {"id": 9, "head_sha": "new", "name": "CI", "status": "completed", "conclusion": "success"},
+    ]
+    selected = module.select_matching_runs(
+        runs, workflows=["CI", "id:101"], workflow_ids=resolved, branch=None, head_sha="new",
+    )
+    assert selected == {"CI": [], "id:101": []}
+    assert module._render_actions_result(
+        repo="example/repo", branch=None, head_sha="new", selected=selected, success_conclusions={"success"},
+    ) == (None, False)
+
+
+def test_workflow_id_does_not_require_workflow_catalog_access() -> None:
+    module = _load_module()
+    with patch.object(sys.modules["_github_actions_wait"], "github_get") as get:
+        assert module.resolve_workflow_ids("example/repo", "token", workflows=["id:101"]) == ({"id:101": 101}, 0)
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize("new_status,new_conclusion", [("queued", None), ("completed", "failure")])
+def test_duplicate_run_rows_cannot_hide_a_newer_attempt(new_status, new_conclusion) -> None:
+    module = _load_module()
+    run = {"id": 1, "workflow_id": 101, "name": "PR title", "head_sha": "abc123"}
+    old = {**run, "run_attempt": 1, "status": "completed", "conclusion": "success"}
+    latest = {**run, "run_attempt": 2, "status": new_status, "conclusion": new_conclusion}
+    for rows in ([old, latest, latest], [latest, old, latest]):
+        selected = module.select_matching_runs(
+            rows, workflows=["id:101"], workflow_ids={"id:101": 101}, branch=None, head_sha="abc123",
+        )
+        assert selected == {"id:101": [latest]}
+        output, failed = module._render_actions_result(
+            repo="example/repo", branch=None, head_sha="abc123", selected=selected, success_conclusions={"success"},
+        )
+        if new_conclusion is None:
+            assert (output, failed) == (None, False)
+        else:
+            assert failed and "GitHub Actions failure" in output
 
 
 def test_render_actions_result_waits_for_missing_or_running_runs() -> None:
@@ -76,7 +152,8 @@ def test_render_actions_result_waits_for_missing_or_running_runs() -> None:
             "CI": [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "status": "in_progress",
                     "conclusion": None,
                 }
@@ -135,7 +212,8 @@ def test_render_actions_result_reports_success() -> None:
             "CI": [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "status": "completed",
                     "conclusion": "success",
                     "html_url": "https://github.com/example/actions/runs/1",
@@ -144,7 +222,8 @@ def test_render_actions_result_reports_success() -> None:
             "Security Scan": [
                 {
                     "id": 2,
-                    "name": "Security Scan",
+                    "workflow_id": 102,
+                    "name": "Example PR title",
                     "status": "completed",
                     "conclusion": "skipped",
                     "html_url": "https://github.com/example/actions/runs/2",
@@ -171,14 +250,16 @@ def test_render_actions_result_keeps_an_older_failed_rerun_visible() -> None:
             "CI": [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "status": "completed",
                     "conclusion": "failure",
                     "html_url": "https://github.com/example/actions/runs/1",
                 },
                 {
                     "id": 2,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "status": "completed",
                     "conclusion": "success",
                     "html_url": "https://github.com/example/actions/runs/2",
@@ -205,7 +286,8 @@ def test_render_actions_result_reports_failure_but_is_an_event() -> None:
             "CI": [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "status": "completed",
                     "conclusion": "failure",
                     "html_url": "https://github.com/example/actions/runs/1",
@@ -236,7 +318,8 @@ def test_main_waits_until_target_runs_complete() -> None:
                 [
                     {
                         "id": 1,
-                        "name": "CI",
+                        "workflow_id": 101,
+                        "name": "Example PR title",
                         "head_sha": "abc123",
                         "head_branch": "main",
                         "status": "in_progress",
@@ -249,7 +332,8 @@ def test_main_waits_until_target_runs_complete() -> None:
             [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "head_sha": "abc123",
                     "head_branch": "main",
                     "status": "completed",
@@ -283,7 +367,8 @@ def test_main_returns_zero_for_completed_failed_workflow() -> None:
             [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "head_sha": "abc123",
                     "head_branch": "main",
                     "status": "completed",
@@ -332,7 +417,8 @@ def test_main_uses_real_request_count_for_unauthenticated_interval() -> None:
                 [
                     {
                         "id": 1,
-                        "name": "CI",
+                        "workflow_id": 101,
+                        "name": "Example PR title",
                         "head_sha": "abc123",
                         "head_branch": "main",
                         "status": "in_progress",
@@ -345,7 +431,8 @@ def test_main_uses_real_request_count_for_unauthenticated_interval() -> None:
             [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "head_sha": "abc123",
                     "head_branch": "main",
                     "status": "completed",
@@ -387,7 +474,8 @@ def test_main_uses_real_request_count_for_unauthenticated_interval() -> None:
         rc = module.main()
 
     assert rc == 0
-    min_interval.assert_any_call(3, bootstrap_requests=3)
+    min_interval.assert_any_call(4, bootstrap_requests=4)
+    min_interval.assert_any_call(4, bootstrap_requests=0)
     assert sleep_intervals == [240.0]
     assert "GitHub Actions success" in stdout.getvalue()
 
@@ -404,7 +492,8 @@ def test_main_retries_retryable_startup_http_error_inside_one_shot() -> None:
     completed = [
         {
             "id": 1,
-            "name": "CI",
+            "workflow_id": 101,
+            "name": "Example PR title",
             "head_sha": "abc123",
             "status": "completed",
             "conclusion": "success",
@@ -454,7 +543,8 @@ def test_main_stops_on_a_terminal_polling_http_error() -> None:
     runs = [
         {
             "id": 1,
-            "name": "CI",
+            "workflow_id": 101,
+            "name": "Example PR title",
             "head_sha": "abc123",
             "head_branch": "main",
             "status": "in_progress",
@@ -492,7 +582,8 @@ def test_main_recovers_from_retryable_actions_polling_failure() -> None:
     running = [
         {
             "id": 1,
-            "name": "CI",
+            "workflow_id": 101,
+            "name": "Example PR title",
             "head_sha": "abc123",
             "status": "in_progress",
             "conclusion": None,
@@ -501,7 +592,8 @@ def test_main_recovers_from_retryable_actions_polling_failure() -> None:
     completed = [
         {
             "id": 1,
-            "name": "CI",
+            "workflow_id": 101,
+            "name": "Example PR title",
             "head_sha": "abc123",
             "status": "completed",
             "conclusion": "success",
@@ -547,7 +639,8 @@ def test_main_only_on_failure_skips_agent_turn_for_green_run() -> None:
             [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "head_sha": "abc123",
                     "head_branch": "main",
                     "status": "completed",
@@ -600,7 +693,8 @@ def test_main_only_on_failure_still_reports_failed_run() -> None:
             [
                 {
                     "id": 1,
-                    "name": "CI",
+                    "workflow_id": 101,
+                    "name": "Example PR title",
                     "head_sha": "abc123",
                     "head_branch": "main",
                     "status": "completed",

@@ -6,7 +6,11 @@ from storage import project_access_service, projects_service
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import project_access_bindings, project_access_policies
-from vibe.authorization import AuthorizationContext, instance_owner_context
+from vibe.authorization import (
+    AuthorizationContext,
+    context_from_session_payload,
+    instance_owner_context,
+)
 
 
 def _context(
@@ -67,19 +71,22 @@ def test_migration_creates_project_policy_schema(tmp_path) -> None:
 
 def test_missing_and_inherit_policies_preserve_instance_role(tmp_path) -> None:
     engine, project = _engine_with_project(tmp_path)
-    editor = _context("editor")
+    viewer = _context("viewer")
+    member = _context("member")
 
     with engine.begin() as conn:
-        assert project_access_service.get_effective_project_role(conn, editor, project["id"]) == "editor"
+        assert project_access_service.get_effective_project_role(conn, viewer, project["id"]) == "viewer"
+        assert project_access_service.get_effective_project_role(conn, member, project["id"]) == "member"
         result = project_access_service.apply_project_access_intent(
             conn,
             _intent(project["id"], 1, mode="inherit"),
         )
         assert result.outcome == "applied"
-        assert project_access_service.get_effective_project_role(conn, editor, project["id"]) == "editor"
+        assert project_access_service.get_effective_project_role(conn, viewer, project["id"]) == "viewer"
+        assert project_access_service.get_effective_project_role(conn, member, project["id"]) == "member"
         assert project_access_service.get_effective_project_role(
-            conn, _context("member"), project["id"]
-        ) == "member"
+            conn, instance_owner_context(), project["id"]
+        ) == "owner"
 
 
 def test_restricted_policy_matches_email_domain_and_group(tmp_path) -> None:
@@ -107,33 +114,64 @@ def test_restricted_policy_matches_email_domain_and_group(tmp_path) -> None:
     )
     with engine.begin() as conn:
         assert project_access_service.apply_project_access_intent(conn, intent).outcome == "applied"
+        policy = project_access_service.get_project_policy(conn, project["id"])
+        assert policy is not None
+        assert {
+            (binding["principal_kind"], binding["principal_value"]): binding["access_role"]
+            for binding in policy["bindings"]
+        } == {
+            ("email", "viewer@example.com"): "viewer",
+            ("email_domain", "example.com"): "editor",
+            ("organization_group", "grp_engineering"): "editor",
+        }
+        email_and_domain_viewer = _context("viewer", email="viewer@example.com")
+        group_viewer = _context("viewer", email="guest@elsewhere.net", group_ids=("grp_engineering",))
+        unmatched_viewer = _context("viewer", email="guest@elsewhere.net")
         assert (
-            project_access_service.get_effective_project_role(
-                conn,
-                _context("editor", email="viewer@example.com"),
-                project["id"],
+            project_access_service._matching_binding_role(
+                email_and_domain_viewer, policy, policy["bindings"]
+            )
+            == "editor"
+        )
+        assert (
+            project_access_service._matching_binding_role(
+                group_viewer, policy, policy["bindings"]
             )
             == "editor"
         )
         assert (
             project_access_service.get_effective_project_role(
-                conn,
-                _context("editor", email="guest@elsewhere.net", group_ids=("grp_engineering",)),
-                project["id"],
+                conn, email_and_domain_viewer, project["id"]
             )
-            == "editor"
+            == "viewer"
         )
+        assert project_access_service.can_read_project(conn, email_and_domain_viewer, project["id"]) is True
+        assert project_access_service.can_chat_project(conn, email_and_domain_viewer, project["id"]) is False
         assert (
             project_access_service.get_effective_project_role(
-                conn,
-                _context("editor", email="guest@elsewhere.net"),
-                project["id"],
+                conn, group_viewer, project["id"]
+            )
+            == "viewer"
+        )
+        assert project_access_service.can_read_project(conn, group_viewer, project["id"]) is True
+        assert project_access_service.can_chat_project(conn, group_viewer, project["id"]) is False
+        assert (
+            project_access_service.get_effective_project_role(
+                conn, unmatched_viewer, project["id"]
             )
             is None
         )
+        assert (
+            project_access_service.get_effective_project_role(
+                conn, _context("member", email="guest@elsewhere.net"), project["id"]
+            )
+            == "member"
+        )
 
 
-def test_personal_editor_ignores_project_organization_acl(tmp_path) -> None:
+def test_member_and_legacy_editor_alias_manage_restricted_projects_while_viewer_follows_acl(
+    tmp_path,
+) -> None:
     engine, project = _engine_with_project(tmp_path)
     intent = _intent(
         project["id"],
@@ -146,28 +184,52 @@ def test_personal_editor_ignores_project_organization_acl(tmp_path) -> None:
             }
         ],
     )
-    personal_editor = _context(
-        "editor",
+    personal_member = _context(
+        "member",
         email="personal@example.com",
         instance_kind="personal",
+    )
+    organization_member = _context(
+        "member",
+        email="organization@example.com",
+        instance_kind="organization",
+    )
+    legacy_wire_editor = context_from_session_payload(
+        {
+            "vibe_instance_role": "editor",
+            "vibe_instance_access_source": "email",
+            "email": "legacy@example.com",
+            "vibe_instance_kind": "personal",
+        }
     )
     personal_viewer = _context(
         "viewer",
         email="personal@example.com",
         instance_kind="personal",
     )
-    organization_editor = _context("editor", email="organization@example.com")
+    organization_viewer = _context(
+        "viewer",
+        email="organization@example.com",
+        instance_kind="organization",
+    )
 
+    assert legacy_wire_editor.instance_role == "member"
     with engine.begin() as conn:
         assert project_access_service.apply_project_access_intent(conn, intent).outcome == "applied"
         assert project_access_service.get_effective_project_role(
-            conn, personal_editor, project["id"]
-        ) == "editor"
+            conn, personal_member, project["id"]
+        ) == "member"
+        assert project_access_service.get_effective_project_role(
+            conn, organization_member, project["id"]
+        ) == "member"
+        assert project_access_service.get_effective_project_role(
+            conn, legacy_wire_editor, project["id"]
+        ) == "member"
         assert project_access_service.get_effective_project_role(
             conn, personal_viewer, project["id"]
         ) is None
         assert project_access_service.get_effective_project_role(
-            conn, organization_editor, project["id"]
+            conn, organization_viewer, project["id"]
         ) is None
 
 
@@ -187,19 +249,40 @@ def test_highest_match_is_capped_by_instance_role(tmp_path) -> None:
                 "principal_value": "example.com",
                 "access_role": "editor",
             },
+            {
+                "principal_kind": "email",
+                "principal_value": "editor-bound@other.test",
+                "access_role": "editor",
+            },
         ],
     )
     with engine.begin() as conn:
         project_access_service.apply_project_access_intent(conn, intent)
-        assert project_access_service.get_effective_project_role(
-            conn, _context("viewer"), project["id"]
-        ) == "viewer"
-        assert project_access_service.get_effective_project_role(
-            conn, _context("editor"), project["id"]
-        ) == "editor"
+        policy = project_access_service.get_project_policy(conn, project["id"])
+        assert policy is not None
+        viewer = _context("viewer")
+        editor_bound_viewer = _context("viewer", email="editor-bound@other.test")
+        assert project_access_service._matching_binding_role(viewer, policy, policy["bindings"]) == "editor"
+        assert (
+            project_access_service._matching_binding_role(
+                editor_bound_viewer, policy, policy["bindings"]
+            )
+            == "editor"
+        )
+        assert project_access_service.get_effective_project_role(conn, viewer, project["id"]) == "viewer"
+        assert project_access_service.can_chat_project(conn, viewer, project["id"]) is False
+        assert (
+            project_access_service.get_effective_project_role(
+                conn, editor_bound_viewer, project["id"]
+            )
+            == "viewer"
+        )
+        assert project_access_service.can_read_project(conn, editor_bound_viewer, project["id"]) is True
+        assert project_access_service.can_chat_project(conn, editor_bound_viewer, project["id"]) is False
         assert project_access_service.get_effective_project_role(
             conn, _context("member"), project["id"]
         ) == "member"
+        assert project_access_service.can_chat_project(conn, _context("member"), project["id"]) is True
 
 
 def test_project_binding_rejects_member_access_role(tmp_path) -> None:
@@ -226,14 +309,17 @@ def test_project_binding_rejects_member_access_role(tmp_path) -> None:
     assert policy is None
 
 
-def test_restricted_empty_bindings_is_owner_only(tmp_path) -> None:
+def test_restricted_empty_bindings_denies_viewer_and_keeps_managers(tmp_path) -> None:
     engine, project = _engine_with_project(tmp_path)
     with engine.begin() as conn:
         project_access_service.apply_project_access_intent(
             conn,
             _intent(project["id"], 1),
         )
-        assert project_access_service.can_read_project(conn, _context("editor"), project["id"]) is False
+        assert project_access_service.can_read_project(conn, _context("viewer"), project["id"]) is False
+        assert project_access_service.can_chat_project(conn, _context("viewer"), project["id"]) is False
+        assert project_access_service.can_read_project(conn, _context("member"), project["id"]) is True
+        assert project_access_service.can_manage_project(conn, _context("member"), project["id"]) is True
         assert project_access_service.can_read_project(conn, instance_owner_context(), project["id"]) is True
         assert project_access_service.can_manage_project(conn, _context("owner"), project["id"]) is True
 
@@ -256,24 +342,34 @@ def test_organization_binding_respects_policy_organization(tmp_path) -> None:
     }
     with engine.begin() as conn:
         project_access_service.apply_project_access_intent(conn, intent)
-        assert project_access_service.can_chat_project(
-            conn,
-            _context(
-                "editor",
-                organization_id="org_expected",
-                group_ids=("grp_engineering",),
-            ),
-            project["id"],
-        ) is True
-        assert project_access_service.can_read_project(
-            conn,
-            _context(
-                "editor",
-                organization_id="org_other",
-                group_ids=("grp_engineering",),
-            ),
-            project["id"],
-        ) is False
+        policy = project_access_service.get_project_policy(conn, project["id"])
+        assert policy is not None
+        expected_viewer = _context(
+            "viewer",
+            organization_id="org_expected",
+            group_ids=("grp_engineering",),
+        )
+        other_viewer = _context(
+            "viewer",
+            organization_id="org_other",
+            group_ids=("grp_engineering",),
+        )
+        assert (
+            project_access_service._matching_binding_role(
+                expected_viewer, policy, policy["bindings"]
+            )
+            == "editor"
+        )
+        assert (
+            project_access_service._matching_binding_role(
+                other_viewer, policy, policy["bindings"]
+            )
+            is None
+        )
+        assert project_access_service.get_effective_project_role(conn, expected_viewer, project["id"]) == "viewer"
+        assert project_access_service.can_read_project(conn, expected_viewer, project["id"]) is True
+        assert project_access_service.can_chat_project(conn, expected_viewer, project["id"]) is False
+        assert project_access_service.can_read_project(conn, other_viewer, project["id"]) is False
 
 
 def test_newer_duplicate_and_stale_intents_are_idempotent(tmp_path) -> None:
@@ -349,24 +445,30 @@ def test_archived_or_missing_project_intent_is_rejected(tmp_path) -> None:
 
 def test_archived_project_denies_lower_role_effective_roles(tmp_path) -> None:
     engine, project = _engine_with_project(tmp_path)
-    editor = _context("editor")
+    viewer = _context("viewer")
+    member = _context("member")
     with engine.begin() as conn:
         assert project_access_service.get_effective_project_role(
             conn,
-            editor,
+            viewer,
             project["id"],
-        ) == "editor"
+        ) == "viewer"
         projects_service.archive_project(conn, project["id"])
         assert project_access_service.get_effective_project_role(
             conn,
-            editor,
+            viewer,
             project["id"],
         ) is None
         assert project_access_service.can_read_project(
             conn,
-            editor,
+            viewer,
             project["id"],
         ) is False
+        assert project_access_service.get_effective_project_role(
+            conn,
+            member,
+            project["id"],
+        ) == "member"
         assert project_access_service.get_effective_project_role(
             conn,
             instance_owner_context(),

@@ -592,9 +592,9 @@ async def test_caller_context_session_stable_reuse_replacement_and_sibling_isola
         assert "turn-1" in h.controller.events("result")[0][1]
 
         h.controller.emitted.clear()
-        await h.agent.handle_message(make_request(message="recall", workdir=h.workdir, platform="avibe", user_id="remote:sub-alice", message_id="M4", platform_specific={"message_metadata": {"resource_user_context": {"sub": "sub-alice", "role": "editor"}}}))
+        await h.agent.handle_message(make_request(message="recall", workdir=h.workdir, platform="avibe", user_id="remote:sub-alice", message_id="M4", platform_specific={"message_metadata": {"resource_user_context": {"sub": "sub-alice", "role": "member"}}}))
         pid4 = h.agent._sessions[req1.composite_session_id].client._process.pid
-        assert pid4 != pid3 and json.loads(h.launches()[-1]["env"][AVIBE_CALLER_RESOURCE_CONTEXT_ENV]) == {"role": "editor", "sub": "sub-alice"}
+        assert pid4 != pid3 and json.loads(h.launches()[-1]["env"][AVIBE_CALLER_RESOURCE_CONTEXT_ENV]) == {"role": "member", "sub": "sub-alice"}
 
         assert h.agent._sessions[req_b.composite_session_id].client._process.pid == sib_pid and h.agent._sessions[req_b.composite_session_id].client.is_alive
         h.controller.emitted.clear()

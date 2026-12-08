@@ -799,7 +799,7 @@ describe('DevicesPage · devices', () => {
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(screen.queryByText('连接方式')).toBeNull();
     expect(screen.queryByText('其他人的设备')).toBeNull();
-    expect(api.activity).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.activity).toHaveBeenCalled());
     expect(api.address).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: /优化线路/ }));
@@ -853,7 +853,7 @@ describe('DevicesPage · devices', () => {
     expect(screen.queryByRole('switch', { name: '远程访问' })).toBeNull();
     expect(screen.queryByText('连接方式')).toBeNull();
     expect(api.status).not.toHaveBeenCalled();
-    expect(api.activity).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.activity).toHaveBeenCalled());
     expect(api.address).not.toHaveBeenCalled();
   });
 
@@ -911,11 +911,29 @@ describe('DevicesPage · devices', () => {
 });
 
 describe('DevicesPage · the full activity list', () => {
-  it('is the owner\'s: a member opening its address is shown the page', async () => {
-    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
-    mount('/settings/remote-access/activity', 'member');
-    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/settings/remote-access'));
-    expect(api.activity).not.toHaveBeenCalled();
+  it.each(['member', 'guest'] as const)('shows a %s their own devices activity on the page and at the direct activity route', async (viewer) => {
+    const entry = {
+      id: 'e1',
+      deviceId: 'chrome',
+      at: new Date(Date.now() - 10 * 60_000).toISOString(),
+      device: 'Chrome',
+      event: { kind: 'signedIn' as const },
+    };
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([{ ...chrome, self: true }]));
+    if (viewer === 'member') vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    vi.spyOn(devicesApi, 'activity').mockResolvedValue({ items: [entry], nextCursor: null });
+
+    mount('/settings/remote-access', viewer);
+    const recent = (await screen.findByText('最近活动')).closest('section') ?? document.body;
+    expect(recent.textContent).toContain('Chrome 登录');
+    expect(screen.getByRole('button', { name: '全部' })).toBeTruthy();
+    expect(api.address).not.toHaveBeenCalled();
+
+    cleanup();
+    mount('/settings/remote-access/activity', viewer);
+    expect(await screen.findByText('Chrome 登录')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '返回设备' })).toBeTruthy();
+    expect(api.address).not.toHaveBeenCalled();
   });
 });
 

@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { VaultAgentBindingsBatchResult, VaultRequest, VaultRevealContextResult, VaultSecret, VaultSignedOperationContext } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
-import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
+import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '@/lib/testing/instanceRoleCapabilities';
 import { VaultApprovalCard } from '@/components/ui/vault-approval-card';
 import { VaultRequestCard } from '@/components/ui/vault-request-card';
 import { VaultSecretForm } from '@/components/ui/vault-secret-form';
@@ -222,7 +222,7 @@ const cases: Array<{
   full?: VaultRequest[];
   secrets?: VaultSecret[];
   vaultStatus?: string;
-  role?: 'editor' | 'member';
+  role?: 'useOnly' | 'member';
   resumed: () => Promise<void>;
   /** In a shell that runs passkey steps itself: the clicks to the step, and the ceremony they start. */
   inApp: { clicks: Click[]; ceremony: (typeof ceremonies)[number] };
@@ -358,10 +358,13 @@ const fixtureContext = (purpose: 'agent-deliver' | 'reveal', name: string): Vaul
   signature: { alg: 'ed25519', keyId: 'inert-fixture', value: 'not-a-signature' },
 });
 
-function renderAt(path: string, ui: ReactElement, role: 'editor' | 'member' = 'editor', Authorization = InstanceAuthorizationContext) {
+function renderAt(path: string, ui: ReactElement, role: 'useOnly' | 'member' = 'useOnly', Authorization = InstanceAuthorizationContext) {
   return render(
     <Authorization.Provider value={{
-      remote: true, instanceKind: 'organization', instanceRole: role, capabilities: capabilitiesFor(role),
+      remote: true,
+      instanceKind: 'organization',
+      instanceRole: 'member',
+      capabilities: role === 'member' ? capabilitiesFor('member') : USE_WITHOUT_MANAGE_CAPABILITIES,
     }}>
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>
@@ -697,7 +700,7 @@ describe('desktop shell that runs protected-vault passkey steps in the app', () 
     enterDesktopShell(true);
     page.record(new page.VaultSandboxError('authorization_popup_blocked', 'sandbox failure'));
     expect(page.handoff()).toBe('fallback');
-    renderAt('/vaults', <page.ui.VaultApprovalCard request={standardAccess} onResolved={vi.fn()} onCancel={vi.fn()} />, 'editor', page.Authorization);
+    renderAt('/vaults', <page.ui.VaultApprovalCard request={standardAccess} onResolved={vi.fn()} onCancel={vi.fn()} />, 'useOnly', page.Authorization);
     await press(user, { role: 'button', name: /^approve$/i });
     expect(await screen.findByText('grant refused')).toBeTruthy();
   });

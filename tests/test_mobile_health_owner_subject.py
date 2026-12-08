@@ -310,10 +310,8 @@ def _signed_owner_on_moved_store(prepare, monkeypatch, *, email):
     from tests.test_remote_access_vibe_cloud import _config
 
     config = _config()
-    def configure():
-        pair_health_install(config, monkeypatch)
-        return config
-    source = prepare('empty-file', configure=configure)
+    source = prepare('empty-file', configure=lambda: config)
+    pair_health_install(config, monkeypatch)
     _live_owner(monkeypatch, config, 'owner', email)
     env = signed_phones(config)
     phone, browser = env.add('subject-phone')
@@ -710,12 +708,9 @@ def test_unproven_owner_blocks_consumers_and_status_hides_metadata(prepare_moved
     from tests.fixtures.device_serving_origin import paired_http_client
 
     old = json.loads((tagged_device_seed('pair-signed-null').parent / 'phone.json').read_text())
-    def configure():
-        cfg = V2Config.load()
-        pair_health_install(cfg, monkeypatch)
-        return cfg
-    source = prepare_moved_device('pair-signed-null', configure=configure)
+    source = prepare_moved_device('pair-signed-null')
     store, config = source.mobile_store(), V2Config.load()
+    pair_health_install(config, monkeypatch)
     mid = old['device_id']
     with store.transaction(read_only=True) as db:
         before = evidence(db, mid)
@@ -887,9 +882,9 @@ def test_unswept_expired_legacy_request_does_not_block_subject_status(prepare_mo
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
             assert db.execute("UPDATE requests SET created_at='2000-01-01T00:00:00+00:00', "
                               "expires_at='2000-01-02T00:00:00+00:00' WHERE state='queued'").rowcount == 1
-        pair_health_install(config, monkeypatch)
         return config
     source = prepare_moved_device('callback-request', configure=configure)
+    pair_health_install(config, monkeypatch)
     _live_owner(monkeypatch, config, 'owner', None)
     with devices._live_transaction() as (_, owner, _, _):
         assert owner.subject == 'owner'

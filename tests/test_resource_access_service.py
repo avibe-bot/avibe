@@ -23,7 +23,7 @@ def _context(
     organization_id: str | None = "org-1",
     group_ids: frozenset[str] | None = frozenset(),
     role: str | None = "member",
-    instance_role: str = "editor",
+    instance_role: str = "member",
     access_source: str = "organization_group",
     instance_kind: str | None = None,
 ) -> resource_access_service.ResourceUserContext:
@@ -68,7 +68,7 @@ def _seed_policies(connection) -> None:
     )
 
 
-def test_resource_acl_is_enforced_for_editors_and_unknown_kinds_fail_closed(tmp_path, sqlite_schema_db_factory) -> None:
+def test_member_uses_supported_resources_and_viewer_and_unknown_kinds_fail_closed(tmp_path, sqlite_schema_db_factory) -> None:
     db = tmp_path / "vibe.sqlite"
     sqlite_schema_db_factory(db)
     engine = create_sqlite_engine(db)
@@ -81,13 +81,16 @@ def test_resource_acl_is_enforced_for_editors_and_unknown_kinds_fail_closed(tmp_
             member_without_groups = _context("member-3", group_ids=None)
             member_other_group = _context("member-4", group_ids=frozenset({"group-sales"}))
             outside_org = _context("member-5", organization_id="org-2", group_ids=frozenset({"group-engineering"}))
+            viewer = _context("viewer-1", instance_role="viewer", group_ids=frozenset({"group-engineering"}))
 
             assert resource_access_service.can_use_resource(owner, "agent", "private-agent", connection=connection)
             assert resource_access_service.can_use_resource(owner, "agent", "public-agent", connection=connection) is True
             assert resource_access_service.can_use_resource(engineering_member, "agent", "scoped-agent", connection=connection)
-            assert not resource_access_service.can_use_resource(member_without_groups, "agent", "scoped-agent", connection=connection)
-            assert not resource_access_service.can_use_resource(member_other_group, "agent", "scoped-agent", connection=connection)
-            assert not resource_access_service.can_use_resource(outside_org, "agent", "public-agent", connection=connection)
+            assert resource_access_service.can_use_resource(member_without_groups, "agent", "scoped-agent", connection=connection)
+            assert resource_access_service.can_use_resource(member_other_group, "agent", "scoped-agent", connection=connection)
+            assert resource_access_service.can_use_resource(outside_org, "agent", "public-agent", connection=connection)
+            assert not resource_access_service.can_use_resource(viewer, "agent", "public-agent", connection=connection)
+            assert not resource_access_service.can_use_resource(viewer, "agent", "scoped-agent", connection=connection)
             with pytest.raises(resource_access_service.ResourceAccessError, match="invalid_resource_kind"):
                 resource_access_service.can_use_resource(
                     engineering_member, "future_resource", "future-1", connection=connection
@@ -96,36 +99,41 @@ def test_resource_acl_is_enforced_for_editors_and_unknown_kinds_fail_closed(tmp_
         engine.dispose()
 
 
-def test_personal_editor_uses_all_agents_without_organization_acl(tmp_path, sqlite_schema_db_factory) -> None:
+def test_personal_and_org_member_use_all_agents_without_organization_acl(tmp_path, sqlite_schema_db_factory) -> None:
     db = tmp_path / "vibe.sqlite"
     sqlite_schema_db_factory(db)
     engine = create_sqlite_engine(db)
     try:
         with engine.begin() as connection:
             _seed_policies(connection)
-            personal_editor = _context(
+            personal_member = _context(
                 "personal-user",
                 organization_id=None,
                 role=None,
                 access_source="owner",
                 instance_kind="personal",
             )
-            organization_editor = _context(
+            organization_member = _context(
                 "organization-user",
+                instance_kind="organization",
+            )
+            organization_viewer = _context(
+                "organization-viewer",
+                instance_role="viewer",
                 instance_kind="organization",
             )
 
             assert resource_access_service.can_use_resource(
-                personal_editor, "agent", "private-agent", connection=connection
+                personal_member, "agent", "private-agent", connection=connection
             )
             assert resource_access_service.can_use_resource(
-                personal_editor, "agent", "scoped-agent", connection=connection
+                personal_member, "agent", "scoped-agent", connection=connection
             )
             assert resource_access_service.can_use_resource(
-                personal_editor, "agent", "unmanaged-agent", connection=connection
+                personal_member, "agent", "unmanaged-agent", connection=connection
             )
             assert resource_access_service.filter_accessible_resources(
-                personal_editor,
+                personal_member,
                 "agent",
                 [
                     {"id": "private-agent"},
@@ -138,8 +146,11 @@ def test_personal_editor_uses_all_agents_without_organization_acl(tmp_path, sqli
                 {"id": "scoped-agent"},
                 {"id": "unmanaged-agent"},
             ]
+            assert resource_access_service.can_use_resource(
+                organization_member, "agent", "private-agent", connection=connection
+            )
             assert not resource_access_service.can_use_resource(
-                organization_editor, "agent", "private-agent", connection=connection
+                organization_viewer, "agent", "private-agent", connection=connection
             )
     finally:
         engine.dispose()
@@ -338,7 +349,7 @@ def test_active_org_members_can_use_legacy_resources_without_forging_local_ident
             )
             local = resource_access_service.instance_owner_context()
 
-            assert not resource_access_service.can_use_resource(member, "agent", "legacy-agent", connection=connection)
+            assert resource_access_service.can_use_resource(member, "agent", "legacy-agent", connection=connection)
             assert resource_access_service.can_use_resource(owner, "agent", "legacy-agent", connection=connection)
             assert not resource_access_service.can_use_resource(
                 diagnostic_owner, "agent", "legacy-agent", connection=connection
@@ -506,7 +517,7 @@ def test_deferred_personal_context_keeps_instance_kind(monkeypatch, tmp_path) ->
     context = resource_access_service.ResourceUserContext(
         subject="personal-user",
         instance_id="personal-instance",
-        instance_role="editor",
+        instance_role="member",
         instance_access_source="owner",
         instance_kind="personal",
         is_remote=True,
@@ -531,7 +542,7 @@ def test_deferred_context_from_previous_pairing_is_rejected(monkeypatch, tmp_pat
     stale_context = resource_access_service.ResourceUserContext(
         subject="personal-user",
         instance_id="previous-instance",
-        instance_role="editor",
+        instance_role="member",
         instance_access_source="owner",
         instance_kind="personal",
         is_remote=True,
@@ -568,7 +579,7 @@ def test_deferred_context_does_not_project_personal_bypass_while_reconciling(
     personal_context = resource_access_service.ResourceUserContext(
         subject="personal-user",
         instance_id="current-instance",
-        instance_role="editor",
+        instance_role="member",
         instance_access_source="owner",
         instance_kind="personal",
         is_remote=True,
@@ -601,7 +612,7 @@ def test_explicit_deferred_context_requires_current_pairing(
     context = resource_access_service.ResourceUserContext(
         subject="personal-user",
         instance_id="personal-instance",
-        instance_role="editor",
+        instance_role="member",
         instance_access_source="owner",
         instance_kind="personal",
         is_remote=True,
@@ -845,7 +856,7 @@ def test_migrate_legacy_deferred_contexts_binds_definitions_and_queued_deliverie
                     generation=started["generation"],
                 )
                 restored = resource_access_service.resource_user_context_from_metadata(metadata)
-                assert restored is not None and restored.instance_role == instance_role
+                assert restored is not None and restored.instance_role == "member"
                 assert restored.subject == "legacy-user α"
                 assert resource_access_service.metadata_allows_harness_runtime(metadata)
 
@@ -1916,25 +1927,26 @@ def test_member_resource_user_context_snapshot_round_trips() -> None:
     assert restored.instance_role == "member"
     assert restored.can_manage_instance
     assert not restored.can_manage_access_members
-    assert restored.has_role("editor")
+    assert restored.has_role("member")
 
 
-def test_pre_member_resource_user_context_snapshot_keeps_editor_role() -> None:
-    context = resource_access_service.ResourceUserContext(
-        subject="editor-1",
-        organization_id="org-1",
-        organization_member_id="organization-member-1",
-        organization_role="member",
-        instance_role="editor",
-        instance_access_source="email",
-        claims_issued_at=1_700_000_000,
-        is_remote=True,
-    )
-    metadata = resource_access_service.metadata_with_resource_user_context({}, context)
-    restored = resource_access_service.resource_user_context_from_metadata(metadata)
+def test_legacy_editor_resource_user_context_snapshot_aliases_member() -> None:
+    legacy_metadata = {
+        resource_access_service.RESOURCE_USER_CONTEXT_METADATA_KEY: {
+            "sub": "editor-1",
+            "vibe_organization_id": "org-1",
+            "vibe_organization_member_id": "organization-member-1",
+            "vibe_organization_role": "member",
+            "vibe_instance_role": "editor",
+            "vibe_instance_access_source": "email",
+            "claims_issued_at": 1_700_000_000,
+        }
+    }
+    restored = resource_access_service.resource_user_context_from_metadata(legacy_metadata)
     assert restored is not None
-    assert restored.instance_role == "editor"
-    assert not restored.can_manage_instance
+    assert restored.instance_role == "member"
+    assert restored.can_manage_instance
+    assert not restored.can_manage_access_members
 
 
 def test_deferred_snapshot_carries_the_signed_email_and_ignores_supplied_metadata() -> None:
@@ -1951,7 +1963,7 @@ def test_deferred_snapshot_carries_the_signed_email_and_ignores_supplied_metadat
         organization_id="org-1",
         organization_member_id="organization-member-1",
         organization_role="member",
-        instance_role="editor",
+        instance_role="member",
         instance_access_source="email",
         claims_issued_at=1_700_000_000,
         is_remote=True,
@@ -1969,7 +1981,7 @@ def test_deferred_snapshot_carries_the_signed_email_and_ignores_supplied_metadat
     assert restored is not None
     assert restored.email == "editor@example.com"
     assert restored.subject == "editor-1"
-    assert restored.instance_role == "editor"
+    assert restored.instance_role == "member"
 
 
 def test_historical_snapshot_without_an_email_is_not_given_one() -> None:
@@ -1987,7 +1999,7 @@ def test_historical_snapshot_without_an_email_is_not_given_one() -> None:
     restored = resource_access_service.resource_user_context_from_metadata(legacy)
     assert restored is not None
     assert restored.email is None
-    assert restored.has_role("editor")
+    assert restored.has_role("member")
 
 
 def test_instance_member_operates_resources_without_rewriting_acl(tmp_path, sqlite_schema_db_factory) -> None:
@@ -2332,7 +2344,7 @@ def test_absent_binding_fails_closed_for_deferred_personal_context(
     context = resource_access_service.ResourceUserContext(
         subject="personal-user",
         instance_id="personal-instance",
-        instance_role="editor",
+        instance_role="member",
         instance_access_source="owner",
         instance_kind="personal",
         is_remote=True,
@@ -2467,7 +2479,7 @@ def test_kindless_deferred_snapshot_fails_closed_when_pairing_is_unpaired(
     config.save()
     restored = resource_access_service.resource_user_context_from_metadata(metadata)
     assert restored is not None
-    assert restored.instance_role == "editor"
+    assert restored.instance_role == "member"
     assert restored.instance_kind is None
 
 

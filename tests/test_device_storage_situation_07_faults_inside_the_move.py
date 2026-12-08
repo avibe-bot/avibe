@@ -11,8 +11,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.control_files import complete
 from tests.fixtures.device_test_helpers import assert_boundary_within_budget, record_boundary_timing
@@ -208,9 +207,7 @@ def test_faults_inside_the_guarded_move_start_service_and_leave_devices_waiting(
     assert registry.resolve().is_relative_to(tmp_path.resolve())
 
     cfg = V2Config.default()
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(registry, test_root=tmp_path)
     released_device_data()
 
     with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:

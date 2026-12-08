@@ -2617,20 +2617,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <>
             {/* Sending while a turn runs is allowed — the backend enqueues it
                 (202) instead of refusing (Enter does this too). Surface a visible
-                affordance for it, but only when there's something to send: a cyan
+                affordance for it, but only when there's something to send (or when
+                Stop is unavailable, so the action slot keeps a Send control): a cyan
                 "queue" button left of Stop. Paper-plane + a small clock badge
                 reads as "send, but later / into the queue". */}
-            {!voiceCaptureActive && canSubmitNow && (
+            {!voiceCaptureActive && (canSubmitNow || !onStop) && (
               <Button
                 key="queue-send"
                 type="button"
-                variant="accent"
+                variant={onStop ? 'accent' : 'default'}
                 size="icon"
                 onClick={submit}
+                disabled={!canSubmitNow}
                 aria-label={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
                 title={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
                 // It comes with text to send, beside Stop, the way Stop came.
-                className="motion-morph-in size-9 shrink-0"
+                className={clsx('size-9 shrink-0', onStop ? 'motion-morph-in' : tradedControl)}
               >
                 <span className="relative inline-flex">
                   <Send className="size-4" />
@@ -2643,18 +2645,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </span>
               </Button>
             )}
-            <Button
-              key="stop"
-              type="button"
-              variant="destructive-soft"
-              size="icon"
-              onClick={onStop}
-              disabled={!stopArmed}
-              aria-label={t('chat.compose.stop')}
-              className={clsx('size-9 shrink-0', tradedControl)}
-            >
-              <Square className="size-4" />
-            </Button>
+            {onStop && (
+              <Button
+                key="stop"
+                type="button"
+                variant="destructive-soft"
+                size="icon"
+                onClick={onStop}
+                disabled={!stopArmed}
+                aria-label={t('chat.compose.stop')}
+                className={clsx('size-9 shrink-0', tradedControl)}
+              >
+                <Square className="size-4" />
+              </Button>
+            )}
           </>
         ) : !voiceCaptureActive && hold.phase !== 'locked' && hold.phase !== 'interrupted' ? (
           <Button

@@ -2612,10 +2612,11 @@ esac
              AVIBE_TEST_GRACEFUL_DAEMON_CHILD=1 \\\n\
              AVIBE_TEST_GRACEFUL_DAEMON_SOCKET={} \\\n\
              AVIBE_TEST_GRACEFUL_DAEMON_REQUEST={} \\\n\
-             exec {} --exact computer_use::tests::intentional_stop_daemon_child --nocapture\n",
+             exec {} --exact computer_use::tests::intentional_stop_daemon_child --nocapture 2>{}\n",
             shell_quote(socket),
             shell_quote(request_path),
             shell_quote(&executable),
+            shell_quote(&root.join("child.stderr")),
         );
         std::fs::write(&path, body).expect("fake graceful driver");
         let mut permissions = std::fs::metadata(&path)
@@ -2751,21 +2752,42 @@ esac
         }
         let socket = PathBuf::from(std::env::var_os("AVIBE_TEST_GRACEFUL_DAEMON_SOCKET").expect("socket path"));
         let request_path = PathBuf::from(std::env::var_os("AVIBE_TEST_GRACEFUL_DAEMON_REQUEST").expect("request path"));
+        eprintln!("stage: bind listener");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind fake daemon");
+        std::os::unix::net::UnixDatagram::unbound()
+            .expect("create readiness sender")
+            .send_to(&std::process::id().to_ne_bytes(), socket.with_file_name("ready"))
+            .expect("signal listening pid");
+        eprintln!("stage: accept shutdown request");
         let (stream, _) = listener.accept().await.expect("accept shutdown request");
+        eprintln!("stage: read shutdown request");
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
         let mut line = String::new();
         assert_ne!(reader.read_line(&mut line).await.expect("read shutdown request"), 0);
         let request: Value = serde_json::from_str(&line).expect("parse shutdown request");
         assert_eq!(request.get("method").and_then(Value::as_str), Some("shutdown_if_pid"));
+        // Probe the actual parent-liveness pipe before acknowledging the request. An
+        // empty, open pipe yields WouldBlock; an already closed writer yields EOF.
+        use std::os::fd::AsFd as _;
+        let fd = std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("duplicate liveness stdin");
+        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(fd).expect("make liveness stdin nonblocking");
+        let probe = std::io::stdin().read(&mut [0]);
+        assert!(
+            matches!(&probe, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "liveness before response: {probe:?}"
+        );
         std::fs::write(&request_path, &line).expect("record shutdown request");
         let (response, should_shutdown) = pinned_shutdown_response(&request, std::process::id());
+        eprintln!("stage: write shutdown response (accepted={should_shutdown})");
         write_json_line(&mut writer, &response)
             .await
             .expect("write pinned shutdown response");
         if !should_shutdown {
-            let mut stdin = std::io::stdin();
+            let mut stdin = std::fs::File::from(pipe.into_blocking_fd().expect("restore blocking liveness stdin"));
             let mut byte = [0_u8; 1];
             let _ = stdin.read(&mut byte);
         }
@@ -2778,27 +2800,67 @@ esac
         let request_path = temporary.path().join("shutdown-request.json");
         let policy = temporary.path().join("policy.yaml");
         std::fs::write(&policy, "version: 1\n").expect("policy fixture");
+        let ready = tokio::net::UnixDatagram::bind(temporary.path().join("ready")).expect("bind readiness receiver");
         let driver = write_graceful_daemon_driver(temporary.path(), &socket, &request_path);
         let mut daemon =
             spawn_daemon(&driver, &socket, "bot.avibe.desktop.test", &policy).expect("spawn graceful daemon fixture");
         let daemon_pid = daemon.child.id().expect("spawned daemon pid");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !socket.exists() {
-            assert!(Instant::now() < deadline, "timed out waiting for fake daemon socket");
-            sleep(Duration::from_millis(20)).await;
+        let details = || {
+            // Only the two test-owned logs, and only when an assertion fails.
+            let read = |name| {
+                let mut text = String::new();
+                if let Ok(file) = std::fs::File::open(temporary.path().join(name)) {
+                    let _ = Read::take(file, 4096).read_to_string(&mut text);
+                }
+                text
+            };
+            format!(
+                "child stderr: {}\nstop log: {}",
+                read("child.stderr"),
+                read(BOOTSTRAP_LOG_NAME)
+            )
+        };
+        let mut message = [0; 5]; // one extra byte to reject oversized datagrams
+        let received = tokio::time::timeout(Duration::from_secs(5), ready.recv(&mut message)).await;
+        if !matches!(received, Ok(Ok(4))) || message[..4] != daemon_pid.to_ne_bytes() {
+            // Do not wait on a live child: Child::wait closes its stdin. Only reap
+            // after explicitly terminating a fixture which missed the handshake.
+            let status = match daemon.child.try_wait().expect("check fixture status") {
+                Some(status) => status,
+                None => {
+                    daemon.child.start_kill().expect("terminate unready fixture");
+                    daemon.child.wait().await.expect("reap unready fixture")
+                }
+            };
+            panic!(
+                "readiness: {received:?}, message={message:?}, exit={status}; {}",
+                details()
+            );
         }
 
         let diagnostics = BootstrapLog::at(temporary.path().join(BOOTSTRAP_LOG_NAME));
         daemon.stop_failures = 2;
         for _ in 0..2 {
             assert!(!stop_daemon_retaining(&mut daemon, &socket, &diagnostics, Duration::from_secs(3)).await);
+            let status = daemon.child.try_wait().expect("check retained fixture");
+            assert!(
+                status.is_none(),
+                "fixture exited during injected stop: {status:?}; {}",
+                details()
+            );
             assert_eq!(daemon.child.id(), Some(daemon_pid));
-            assert!(daemon.child.try_wait().unwrap().is_none());
         }
-        assert!(stop_daemon_process(daemon, &socket, &diagnostics, Duration::from_secs(3)).await);
+        let stopped = stop_daemon_retaining(&mut daemon, &socket, &diagnostics, Duration::from_secs(3)).await;
+        let status = daemon.child.try_wait().expect("check graceful shutdown exit");
+        assert!(
+            stopped && status.is_some_and(|s| s.success()),
+            "stop={stopped}, exit={status:?}; {}",
+            details()
+        );
 
-        let request: Value = serde_json::from_slice(&std::fs::read(&request_path).expect("graceful shutdown request"))
-            .expect("recorded request");
+        let recorded = std::fs::read(&request_path)
+            .unwrap_or_else(|e| panic!("read shutdown request: {e}; exit={status:?}; {}", details()));
+        let request: Value = serde_json::from_slice(&recorded).expect("recorded request");
         assert_eq!(request.get("method").and_then(Value::as_str), Some("shutdown_if_pid"));
         assert_eq!(
             request.pointer("/args/expected_pid").and_then(Value::as_u64),

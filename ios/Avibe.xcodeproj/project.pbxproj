@@ -216,6 +216,7 @@
 		F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000012 /* HealthRecordingUITests.swift */; };
 		F30000000000000000000023 /* FirstOpenRoundUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000013 /* FirstOpenRoundUITests.swift */; };
 		A0D05E000000000000000024 /* SendProbeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D05E000000000000000014 /* SendProbeUITests.swift */; };
+		A0D0AA000000000000000002 /* ReviewRehearsalUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D0AA000000000000000001 /* ReviewRehearsalUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -457,6 +458,7 @@
 		F30000000000000000000012 /* HealthRecordingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthRecordingUITests.swift; sourceTree = "<group>"; };
 		F30000000000000000000013 /* FirstOpenRoundUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstOpenRoundUITests.swift; sourceTree = "<group>"; };
 		A0D05E000000000000000014 /* SendProbeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendProbeUITests.swift; sourceTree = "<group>"; };
+		A0D0AA000000000000000001 /* ReviewRehearsalUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewRehearsalUITests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -815,6 +817,7 @@
 				A0D05E000000000000000014 /* SendProbeUITests.swift */,
 				F30000000000000000000012 /* HealthRecordingUITests.swift */,
 				F30000000000000000000011 /* RealInstanceGateUITests.swift */,
+				A0D0AA000000000000000001 /* ReviewRehearsalUITests.swift */,
 			);
 			path = AvibeRealGateUITests;
 			sourceTree = "<group>";
@@ -1495,6 +1498,7 @@
 				A0D05E000000000000000024 /* SendProbeUITests.swift in Sources */,
 				F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */,
 				F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */,
+				A0D0AA000000000000000002 /* ReviewRehearsalUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -50,7 +50,7 @@ def _organization_context(
     *,
     group_ids: frozenset[str] | None = frozenset({"group-engineering"}),
     role: str = "member",
-    instance_role: str = "editor",
+    instance_role: str = "member",
 ) -> resource_access_service.ResourceUserContext:
     return resource_access_service.ResourceUserContext(
         subject=subject,
@@ -584,7 +584,7 @@ def test_active_org_members_list_project_skills_without_project_acl(monkeypatch,
         engine.dispose()
 
 
-def test_effective_project_viewer_gets_safe_skill_payload_and_cannot_mutate(monkeypatch, tmp_path) -> None:
+def test_instance_viewer_with_project_binding_cannot_use_skills(monkeypatch, tmp_path) -> None:
     engine = _skills_engine(monkeypatch, tmp_path)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
@@ -641,28 +641,18 @@ def test_effective_project_viewer_gets_safe_skill_payload_and_cannot_mutate(monk
 
         recorder = _Recorder(listing)
         monkeypatch.setattr(skills, "_run_askill", recorder)
-        viewer = _organization_context("member-1")
-        safe = _run(
-            skills.list_skills(
-                "askill",
-                scope="project",
-                project_dir=str(project_dir),
-                project_id=project["id"],
-                user_context=viewer,
-            )
-        )
-        assert safe["skills"][0]["path"] == "/global/skills/global-skill"
-        assert safe["skills"][1]["path"] == ""
-        checked = _run(
-            skills.check(
-                "askill",
-                scope="project",
-                project_dir=str(project_dir),
-                project_id=project["id"],
-                user_context=viewer,
-            )
-        )
-        assert checked["summary"] == {"total": 2, "updateAvailable": 1, "upToDate": 0, "uncheckable": 0}
+        viewer = _organization_context("member-1", instance_role="viewer")
+        for operation in (skills.list_skills, skills.check):
+            with pytest.raises(skills.SkillAccessError):
+                _run(
+                    operation(
+                        "askill",
+                        scope="project",
+                        project_dir=str(project_dir),
+                        project_id=project["id"],
+                        user_context=viewer,
+                    )
+                )
 
         with pytest.raises(skills.SkillAccessError):
             _run(
@@ -685,7 +675,7 @@ def test_effective_project_viewer_gets_safe_skill_payload_and_cannot_mutate(monk
                     user_context=viewer,
                 )
             )
-        assert len(recorder.calls) == 2
+        assert recorder.calls == []
     finally:
         engine.dispose()
 
@@ -775,8 +765,8 @@ def test_active_org_members_mutate_skills_without_owner_preflight(monkeypatch, t
         with engine.begin() as connection:
             _seed_skill_policy(connection, "private-skill", access_level="private")
 
-        admin_editor_recorder = _Recorder({"ok": True})
-        monkeypatch.setattr(skills, "_run_askill", admin_editor_recorder)
+        admin_member_recorder = _Recorder({"ok": True})
+        monkeypatch.setattr(skills, "_run_askill", admin_member_recorder)
         assert _run(
             skills.update(
                 "askill",
@@ -785,7 +775,7 @@ def test_active_org_members_mutate_skills_without_owner_preflight(monkeypatch, t
                 user_context=_organization_context("member-2", role="admin"),
             )
         ) == {"ok": True}
-        assert [call["args"] for call in admin_editor_recorder.calls] == [
+        assert [call["args"] for call in admin_member_recorder.calls] == [
             ["update", "private-skill", "-g", "-y"]
         ]
 
@@ -1046,7 +1036,7 @@ def test_instance_owner_skill_add_does_not_require_organization_membership(
     ]
 
 
-def test_active_org_editor_can_upload_skill_zip(monkeypatch, tmp_path) -> None:
+def test_active_org_member_can_upload_skill_zip(monkeypatch, tmp_path) -> None:
     import base64
     import io
     import tempfile

@@ -163,9 +163,9 @@ scenarios:
     kind: authorization
     layer: scenario
     test: tests/scenarios/permissions/test_member_instance_operations.py::test_permissions_016_real_sse_management_and_session_delivery
-    given: The real broker has Member Owner Editor and Viewer subscribers
+    given: The real broker has Member Owner and Viewer subscribers
     when: Publisher-shaped management and session events are emitted
-    then: Member and Owner receive operations, an Editor receives instance-scoped invalidations as bare signals their pages refetch from, lower roles stay scoped and unknown events remain Owner-only
+    then: Member and Owner receive operations, Viewers stay scoped to permitted sessions, and unknown events remain Owner-only
     related_tests:
       - ui/src/lib/useVaultRequestRefresh.test.ts::stops polling once the bridge is healthy and refetches on the event alone
       - ui/src/components/workbench/VaultsPage.test.tsx::refetches pending requests from the signal alone
@@ -240,19 +240,16 @@ scenarios:
     layer: scenario
     # Every case named for this row.
     test:
-      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_editor_reserves_only_a_project_and_agent_it_may_use
-      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_reservation_requires_agent_selection_authority
+      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_member_and_legacy_editor_reserve_projects_and_agents
       - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_unauthorized_callers_never_reserve
-      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_standalone_reservation_keeps_runtime_management_boundary
+      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_standalone_reservation_keeps_member_boundary
       - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_local_callers_keep_owner_reservation_semantics
-      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_fork_of_a_permitted_source_and_agent_succeeds
-      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_fork_inherited_agent_needs_selection_authority
-      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_fork_override_agent_needs_selection_authority
-      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_fork_checks_source_and_destination_independently
+      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_fork_of_member_and_legacy_editor_succeeds
+      - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_fork_refuses_viewer_even_with_editor_project_binding
       - tests/scenarios/permissions/test_editor_reservation_and_fork.py::test_permissions_023_fork_preserves_existing_source_answers
-    given: An Editor holds Project and Agent selection authority for only part of the instance
-    when: The caller reserves a Session and forks an existing one with inherited or overridden Agents
-    then: Source and destination are checked independently, unauthorized callers never reserve, and local callers keep Owner semantics
+    given: Member (including verified legacy wire editor) and Viewer (even with an editor Project binding) callers reserve and fork Sessions
+    when: Each caller reserves a Session or forks an existing one across projects, standalone sessions and agents
+    then: Member and legacy wire editor succeed, Viewer and malformed snapshots fail closed before any row or workspace is written, and local callers keep Owner semantics
 
   - id: PERMISSIONS-024
     name: A deferred Vault request keeps the authority that created it
@@ -299,7 +296,7 @@ scenarios:
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_authority_comes_from_the_caller_env
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_declared_remote_caller_without_provenance_fails_closed
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_personal_pairing_admits_a_snapshot_without_organization_claims
-      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_unbound_background_editor_cannot_become_local_owner
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_unbound_background_viewer_cannot_become_local_owner
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_snapshot_from_another_pairing_is_anonymous_remote
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_stale_snapshot_is_refused_and_writes_nothing
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_stale_snapshot_cannot_reach_a_command_that_forwards_it
@@ -349,20 +346,19 @@ scenarios:
     layer: scenario
     # Every case named for this row.
     test:
-      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_the_open_project_binds_the_signed_editor
+      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_the_open_project_binds_the_signed_viewer
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_every_producer_refuses_an_unreachable_target
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_the_callers_own_session_is_an_effective_target
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_deprecated_callback_flags_never_add_a_destination
-      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_forbidden_project_target_is_refused
-      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_an_unusable_agent_refuses_the_turn
-      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_permitted_editor_still_queues_the_turn
+      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_member_and_legacy_editor_reach_project_and_policyless_agent_while_viewer_is_refused
+      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_permitted_member_still_queues_the_turn
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_runtime_management_and_local_callers_are_unchanged
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_an_update_reauthorizes_its_effective_target
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_an_inherited_update_target_is_checked_too
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_permitted_destination_still_takes_the_work
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_per_run_work_with_no_scope_is_a_stream_of_standalone_sessions
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_replacement_target_is_the_one_that_is_admitted
-      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_replacement_cannot_land_where_the_caller_cannot_chat
+      - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_replacement_refuses_viewer_and_admits_member
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_per_run_work_admits_the_agent_every_fire_will_use
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_an_admitted_per_run_target_keeps_the_agent_it_resolved
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_a_bound_session_still_keeps_the_agents_authority
@@ -370,6 +366,6 @@ scenarios:
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_clearing_the_agent_on_per_run_work_resolves_one
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_the_callers_that_could_still_retarget_per_run_work
       - tests/scenarios/permissions/test_effective_target_preflight.py::test_permissions_028_saved_control_keeps_the_definitions_own_authority
-    given: A signed caller names a Session it may not drive, by Session id or by defaulting to its own, or repoints a stored definition at a destination it may or may not use
+    given: A signed caller names a Session it may not drive (such as a Bot session for a Member or any Session for a Viewer), by Session id or by defaulting to its own, or repoints a stored definition at a destination it may or may not use
     when: A Run and a Task or Watch definition are produced or retargeted through the real CLI, including a deprecated callback flag naming an inaccessible Session
-    then: Deprecated callback flags add no destination and cannot bypass actual target admission. Each producer refuses before writing, leaving Run definition Session and Scope counts and the stored row unchanged, an edit that replaces its Session is judged on the destination it chooses rather than the one it abandons, work that becomes per-run admits the Agent each future fire will select with its follow-the-Session marker read from the edit's final policy, and permitted Editors Member Owner and local callers keep the reach they had while saved automation control keeps the definition's own authority
+    then: Deprecated callback flags add no destination and cannot bypass actual target admission. Each producer refuses before writing, leaving Run definition Session and Scope counts and the stored row unchanged, an edit that replaces its Session is judged on the destination it chooses rather than the one it abandons, work that becomes per-run resolves the Agent each future fire will select with its follow-the-Session marker read from the edit's final policy, and Member (including verified legacy wire editor), Owner and local callers keep their reach while Viewers are refused and saved automation control keeps the definition's own authority

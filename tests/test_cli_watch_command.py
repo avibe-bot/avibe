@@ -437,7 +437,7 @@ def test_remote_editor_watch_add_starts_and_persists_authorization_context(
     from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
 
     # Admitted as every command is: a real pairing, and a target Session in a
-    # Project this Editor may chat in.
+    # Project this Member may chat in.
     _pair_instance()
     ensure_sqlite_state()
     engine = storage.db.create_sqlite_engine()
@@ -452,7 +452,7 @@ def test_remote_editor_watch_add_starts_and_persists_authorization_context(
                     "mode": "restricted",
                     "organization_id": "org-1",
                     "bindings": [
-                        {"principal_kind": "email", "principal_value": "editor@example.com", "access_role": "editor"}
+                        {"principal_kind": "email", "principal_value": "member@example.com", "access_role": "editor"}
                     ],
                 },
             )
@@ -478,7 +478,7 @@ def test_remote_editor_watch_add_starts_and_persists_authorization_context(
         "AVIBE_CALLER_BACKEND": "opencode",
         "AVIBE_NATIVE_SESSION_ID": "native-opencode-1",
         "AVIBE_CALLER_REMOTE": "1",
-        "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps(_snapshot("editor")),
+        "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps(_snapshot("member")),
         "AVIBE_CALLER_PLATFORM": "",
         "AVIBE_CALLER_USER_ID": "",
         "AVIBE_CALLER_CHANNEL_ID": "",
@@ -508,7 +508,7 @@ def test_remote_editor_watch_add_starts_and_persists_authorization_context(
     assert "resource_user_context" not in payload["definition"]["metadata"]
     stored = ManagedWatchStore(store_path).list_watches()
     assert len(stored) == 1
-    assert stored[0].metadata["resource_user_context"]["vibe_instance_role"] == "editor"
+    assert stored[0].metadata["resource_user_context"]["vibe_instance_role"] == "member"
     assert len(startup_calls) == 1
 
 

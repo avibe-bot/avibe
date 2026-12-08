@@ -18,7 +18,7 @@ from storage.models import (
 )
 from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import install  # noqa: F401
-from tests.test_system_schedule_service import _create, isolated_state  # noqa: F401
+from tests.test_system_schedule_service import _create, _seed_schedule_session
 from vibe.authorization import AuthorizationContext
 
 
@@ -29,21 +29,23 @@ def enrollment():
     return (row['binding'], row['subject'], True, sid), mid, key, row['signed_in_at']
 
 
-def test_scoped_page_title_label_and_retention(isolated_state, install, monkeypatch, prepare_moved_device):
-    with get_cached_sqlite_engine().connect() as conn:
-        session = dict(conn.execute(select(agent_sessions).where(agent_sessions.c.id == 'ses-schedule')).mappings().one())
+def test_scoped_page_title_label_and_retention(tmp_path, install, monkeypatch, prepare_moved_device):
+    from config import paths
+    from storage.migrations import run_migrations
+    from tests.fixtures.registry_positions import PARENT, parent_writer_context
 
     def with_alarm():
-        # Create the alarm before its table becomes the immutable released ledger.
-        engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
-            conn.execute(agent_sessions.insert().values(session))
-        _create()
-        _, _, _, signed_in = enrollment()
-        at = datetime.fromtimestamp(signed_in - 2, timezone.utc)
-        with engine.begin() as conn:
-            conn.execute(ops.update().where(ops.c.operation_id == 'wake-up').values(
-                created_at=at.isoformat(timespec='milliseconds').replace('+00:00', 'Z')))
+        # Write before the seal, then restore the installed graph/model before the real move.
+        with parent_writer_context(monkeypatch, tmp_path):
+            run_migrations(paths.get_sqlite_state_path(), revision=PARENT)
+            engine = get_cached_sqlite_engine()
+            _seed_schedule_session(engine)
+            _create()
+            _, _, _, signed_in = enrollment()
+            at = datetime.fromtimestamp(signed_in - 2, timezone.utc)
+            with engine.begin() as conn:
+                conn.execute(ops.update().where(ops.c.operation_id == 'wake-up').values(
+                    created_at=at.isoformat(timespec='milliseconds').replace('+00:00', 'Z')))
         return install
 
     store = prepare_moved_device('clear-enrollment', configure=with_alarm).mobile_store()
@@ -73,7 +75,7 @@ def test_scoped_page_title_label_and_retention(isolated_state, install, monkeypa
             (at.isoformat(), "agent", "ses-schedule", "health.read", '["steps"]', "2026-01-01", "2026-01-01", mid),
         )
     owner = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
-    denied = AuthorizationContext(instance_role="editor", subject="other", is_remote=True)
+    denied = AuthorizationContext(instance_role="viewer", subject="other", is_remote=True)
     loopback = (viewer[0], None, True, None)
 
     def page(v=viewer, ctx=owner, email=identity['owner'], cursor=None, size=100, health_scope=identity):

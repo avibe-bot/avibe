@@ -179,13 +179,17 @@ def test_create_policy_omitted_or_false_preserves_direct_signing(custody, extra)
     assert rows(vault_requests) == []
 
 
-def test_create_policy_creator_may_raise_initial_policy_but_not_edit_existing(custody):
-    editor = resource_access_service.ResourceUserContext(instance_role="editor", subject="creator", is_remote=True)
-    assert not editor.can_manage_instance
-    result = api.create_vault_secret({**copy.deepcopy(CREATE), "account0_always_ask": True}, user_context=editor)
+def test_create_policy_member_may_raise_initial_policy_and_edit_while_viewer_is_denied(custody):
+    member = resource_access_service.ResourceUserContext(instance_role="member", subject="creator", is_remote=True)
+    assert member.can_manage_instance
+    result = api.create_vault_secret({**copy.deepcopy(CREATE), "account0_always_ask": True}, user_context=member)
     assert result["secret"]["accounts"][0]["always_ask"] is True
+    updated = api.update_vault_hd_account(CREATE["name"], {"name": "Changed"}, account=0, user_context=member)
+    assert updated["secret"]["accounts"][0]["name"] == "Changed"
+    assert meta()["accounts"][0]["always_ask"] is True
+    viewer = resource_access_service.ResourceUserContext(instance_role="viewer", subject="creator", is_remote=True)
     with pytest.raises(api.VaultApiError) as error:
-        api.update_vault_hd_account(CREATE["name"], {"name": "Changed"}, account=0, user_context=editor)
+        api.update_vault_hd_account(CREATE["name"], {"name": "Denied"}, account=0, user_context=viewer)
     assert error.value.status == 403
     assert meta()["accounts"][0]["always_ask"] is True
 

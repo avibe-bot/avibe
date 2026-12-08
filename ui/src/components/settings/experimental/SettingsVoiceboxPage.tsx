@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { CopyButton } from '@/components/ui/copy-button';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { SETTINGS_LANDING_PATH } from '@/lib/adminNavigation';
 import { CompactSelect, SettingsPanel, SettingsRow } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
 import { VoiceboxApiError, voiceboxApi, type VoiceboxBot, type VoiceboxStatus } from './voiceboxApi';
@@ -418,10 +419,10 @@ function ResetPanel({ status, busy, run }: {
 }
 
 export const SettingsVoiceboxPage: React.FC = () => {
-  const { instanceRole, provisional } = useInstanceAuthorization();
-  if (provisional) return null;  // Wait for the settled role; never decide on a replayed one.
-  // A direct URL obeys the same rule as the row. The server enforces it independently.
-  if (instanceRole !== 'owner') return <Navigate to={EXPERIMENTAL_PATH} replace />;
+  const { capabilities, provisional } = useInstanceAuthorization();
+  if (provisional) return null;  // Wait for the settled capabilities; never decide on replayed ones.
+  // A direct URL obeys the same capability rule as the Experimental section.
+  if (!capabilities.is_instance_owner) return <Navigate to={SETTINGS_LANDING_PATH} replace />;
   return <VoiceboxOwnerPage />;
 };
 

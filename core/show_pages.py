@@ -659,11 +659,11 @@ def require_show_page_management(
     *,
     user_context: Any = None,
 ) -> None:
-    """Require Instance Editor authority to change the page."""
+    """Require Instance Member authority to change the page."""
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_editor_or_owner(context):
+    if not _instance_member_or_owner(context):
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
@@ -673,11 +673,11 @@ def require_show_page_sharing_control(
     *,
     user_context: Any = None,
 ) -> None:
-    """Require Instance Editor authority to widen anonymous sharing."""
+    """Require Instance Member authority to widen anonymous sharing."""
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_editor_or_owner(context):
+    if not _instance_member_or_owner(context):
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
@@ -687,18 +687,18 @@ def require_show_page_access_management(
     *,
     user_context: Any = None,
 ) -> None:
-    """Require Instance Editor authority to manage the audience or narrow sharing."""
+    """Require Instance Member authority to manage the audience or narrow sharing."""
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_editor_or_owner(context):
+    if not _instance_member_or_owner(context):
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
-def _instance_editor_or_owner(context: Any) -> bool:
-    """The /show Workbench management capability is the Instance Editor role."""
+def _instance_member_or_owner(context: Any) -> bool:
+    """The /show Workbench management capability is the Instance Member role."""
 
-    return bool(context is not None and context.has_role("editor"))
+    return bool(context is not None and context.has_role("member"))
 
 
 def private_url(session_id: str, *, config: V2Config | None = None) -> str | None:
@@ -1059,7 +1059,7 @@ class ShowPageStore:
             return _page_from_row(row) if row else None
 
     def require_access(self, session_id: str, *, user_context: Any = None) -> ShowPage:
-        """Return a Show Page only to an Instance Viewer (owner/editor/viewer).
+        """Return a Show Page only to an Instance Viewer (owner/member/viewer).
 
         ``/show`` admission is the Instance role alone, independent of the
         sharing list and of Resource ACL (§3.2): any Viewer enters the Workbench.
@@ -1178,7 +1178,7 @@ class ShowPageStore:
 
     @staticmethod
     def _require_create_access(user_context: Any) -> None:
-        if user_context.has_role("editor"):
+        if user_context.has_role("member"):
             return
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
@@ -1189,8 +1189,9 @@ class ShowPageStore:
         if user_context.is_instance_owner:
             return
         from storage import project_access_service
+        from storage.agent_session_rows import is_bot_session
 
-        if not project_access_service.role_allows(
+        if is_bot_session(connection, session_id) or not project_access_service.role_allows(
             project_access_service.get_effective_session_role(connection, user_context, session_id),
             "editor",
         ):

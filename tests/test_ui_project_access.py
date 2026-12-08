@@ -197,7 +197,7 @@ def test_mark_read_badge_change_schedules_best_effort_owner_reconciliation(
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, ids = _setup_state(tmp_path)
-    client = _remote_client(config, role="editor", email="alice@example.com")
+    client = _remote_client(config, role="viewer", email="alice@example.com")
     calls = []
 
     def fail_after_schedule(user_key, context):
@@ -222,9 +222,9 @@ def test_mark_read_badge_change_schedules_best_effort_owner_reconciliation(
     assert response.get_json()["updated"] == 1
     assert response.get_json()["badge_total"] == 0
     assert len(calls) == 1
-    assert calls[0][0] == "remote:user-editor-alice@example.com"
+    assert calls[0][0] == "remote:user-viewer-alice@example.com"
     assert calls[0][1] is not None
-    assert calls[0][1].subject == "user-editor-alice@example.com"
+    assert calls[0][1].subject == "user-viewer-alice@example.com"
 
 
 @pytest.mark.asyncio
@@ -308,8 +308,8 @@ def test_mark_read_without_badge_change_does_not_schedule_reconciliation(
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, ids = _setup_state(tmp_path)
-    client = _remote_client(config, role="editor", email="alice@example.com")
-    user_key = "remote:user-editor-alice@example.com"
+    client = _remote_client(config, role="viewer", email="alice@example.com")
+    user_key = "remote:user-viewer-alice@example.com"
     set_notification_preferences(user_key, {"enabled": False})
     calls = []
     monkeypatch.setattr(
@@ -332,7 +332,10 @@ def test_mark_read_without_badge_change_does_not_schedule_reconciliation(
     assert calls == []
 
 
-def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("wire_role", ["member", "editor"])
+def test_active_org_member_can_use_every_project_runtime_surface(
+    monkeypatch, tmp_path, wire_role
+) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, ids = _setup_state(tmp_path)
     engine = create_sqlite_engine()
@@ -342,7 +345,7 @@ def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tm
             .where(scopes.c.native_id == ids["project_a"])
             .values(metadata_json=json.dumps({"host_path_hint": "/private/host"}))
         )
-    client = _remote_client(config, role="editor", email="alice@example.com")
+    client = _remote_client(config, role=wire_role, email="alice@example.com")
     monkeypatch.setattr(
         api,
         "list_show_pages",
@@ -357,8 +360,11 @@ def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tm
         },
     )
 
+    session_info = _get(client, "/api/session").get_json()
+    assert session_info["instance_role"] == "member"
+
     project_rows = _get(client, "/api/projects").get_json()["projects"]
-    assert {row["id"] for row in project_rows} == {ids["project_a"]}
+    assert {row["id"] for row in project_rows} == {ids["project_a"], ids["project_b"]}
     project_a = next(row for row in project_rows if row["id"] == ids["project_a"])
     assert project_a["folder_path"] == str((tmp_path / "project-a").resolve())
     assert project_a["metadata"] == {"host_path_hint": "/private/host"}
@@ -366,6 +372,8 @@ def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tm
     sessions = _get(client, "/api/sessions?status=active").get_json()["sessions"]
     assert {row["id"] for row in sessions} == {
         ids["session_a"],
+        ids["session_b"],
+        ids["unscoped"],
     }
     sessions_by_id = {row["id"]: row for row in sessions}
     local_sessions = app.test_client().get(
@@ -373,34 +381,33 @@ def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tm
         base_url="http://localhost",
     ).get_json()["sessions"]
     local_sessions_by_id = {row["id"]: row for row in local_sessions}
-    for session_id in (ids["session_a"],):
+    for session_id in (ids["session_a"], ids["session_b"], ids["unscoped"]):
         assert sessions_by_id[session_id]["workdir"] == local_sessions_by_id[session_id]["workdir"]
         assert sessions_by_id[session_id]["metadata"] == local_sessions_by_id[session_id]["metadata"]
     assert _get(client, f"/api/projects/{ids['project_a']}").status_code == 200
-    assert _get(client, f"/api/projects/{ids['project_b']}").status_code == 404
+    assert _get(client, f"/api/projects/{ids['project_b']}").status_code == 200
     session = _get(client, f"/api/sessions/{ids['session_a']}").get_json()
     assert session["workdir"] == str((tmp_path / "project-a").resolve())
     assert session["metadata"] == {"created_via": "workbench"}
     assert session["capabilities"] == {"can_chat": True}
     assert _get(client, f"/api/sessions/{ids['session_a']}/messages").status_code == 200
-    assert _get(client, f"/api/sessions/{ids['session_b']}/messages").status_code == 404
+    assert _get(client, f"/api/sessions/{ids['session_b']}/messages").status_code == 200
     assert _get(client, f"/api/sessions/{ids['session_a']}/messages/find?q=needle").status_code == 200
-    assert _get(client, f"/api/sessions/{ids['session_b']}/messages/find?q=needle").status_code == 404
-    assert _get(client, f"/api/sessions/{ids['unscoped']}").status_code == 404
+    assert _get(client, f"/api/sessions/{ids['session_b']}/messages/find?q=needle").status_code == 200
+    assert _get(client, f"/api/sessions/{ids['unscoped']}").status_code == 200
 
     search = _get(client, "/api/search/messages?q=needle").get_json()
     assert {row["session_id"] for row in search["sessions"]} == {
         ids["session_a"],
+        ids["session_b"],
     }
     inbox = _get(client, "/api/inbox").get_json()
-    assert {row["session_id"] for row in inbox["sessions"]} == {
-        ids["session_a"],
-    }
-    assert set(inbox["unread_by_session"]) == {ids["session_a"]}
+    assert {ids["session_a"], ids["session_b"]} <= {row["session_id"] for row in inbox["sessions"]}
+    assert set(inbox["unread_by_session"]) == {ids["session_a"], ids["session_b"]}
     media_response = _get(client, f"/api/media/{ids['media_a']}")
     assert media_response.status_code == 200
     assert media_response.headers["Cache-Control"] == "private, no-store"
-    assert _get(client, f"/api/media/{ids['media_b']}").status_code == 404
+    assert _get(client, f"/api/media/{ids['media_b']}").status_code == 200
     show_pages = _get(client, "/api/show-pages").get_json()
     assert {page["session_id"] for page in show_pages["pages"]} == {
         ids["session_a"],
@@ -428,7 +435,7 @@ def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tm
         headers=headers,
         json={},
     )
-    hidden_action = client.post(
+    other_action = client.post(
         f"/api/sessions/{ids['session_b']}/attachments",
         base_url=REMOTE_ORIGIN,
         environ_base=REMOTE_PEER,
@@ -438,7 +445,34 @@ def test_active_org_member_can_use_every_project_runtime_surface(monkeypatch, tm
     # Empty JSON is rejected by the upload parser, but the request must reach
     # the endpoint rather than being stopped by the remote execution gate.
     assert allowed_action.status_code != 403 or allowed_action.get_json().get("code") != "remote_execution_disabled"
-    assert hidden_action.status_code != 403 or hidden_action.get_json().get("code") != "remote_execution_disabled"
+    assert other_action.status_code != 403 or other_action.get_json().get("code") != "remote_execution_disabled"
+
+    # Control: a Viewer with an Editor project binding stays capped at Viewer
+    # and strictly scoped to the bound project.
+    viewer = _remote_client(config, role="viewer", email="alice@example.com")
+    viewer_projects = _get(viewer, "/api/projects").get_json()["projects"]
+    assert {row["id"] for row in viewer_projects} == {ids["project_a"]}
+    assert viewer_projects[0]["folder_path"] == ""
+    assert viewer_projects[0]["metadata"] == {}
+    assert viewer_projects[0]["capabilities"] == {"can_chat": False, "has_folder": True}
+    assert {row["id"] for row in _get(viewer, "/api/sessions?status=active").get_json()["sessions"]} == {
+        ids["session_a"]
+    }
+    assert _get(viewer, f"/api/projects/{ids['project_b']}").status_code == 404
+    assert _get(viewer, f"/api/sessions/{ids['session_b']}/messages").status_code == 404
+    assert _get(viewer, f"/api/sessions/{ids['unscoped']}").status_code == 404
+    assert _get(viewer, f"/api/media/{ids['media_a']}").status_code == 200
+    assert _get(viewer, f"/api/media/{ids['media_b']}").status_code == 404
+    assert (
+        viewer.post(
+            f"/api/sessions/{ids['session_a']}/attachments",
+            base_url=REMOTE_ORIGIN,
+            environ_base=REMOTE_PEER,
+            headers=csrf_headers(viewer, REMOTE_ORIGIN),
+            json={},
+        ).status_code
+        == 403
+    )
 
 
 def test_member_operates_restricted_projects_by_id_and_folder(monkeypatch, tmp_path) -> None:
@@ -514,70 +548,74 @@ def test_session_bootstrap_uses_effective_project_chat_role(monkeypatch, tmp_pat
         api,
         "get_vibe_agents",
         lambda **kwargs: {
-            "agents": [{"name": "editor-agent", "backend": "codex", "enabled": True}],
-            "default_agent_name": "editor-agent",
+            "agents": [{"name": "member-agent", "backend": "codex", "enabled": True}],
+            "default_agent_name": "member-agent",
         },
     )
-    client = _remote_client(config, role="editor", email="alice@example.com")
+    viewer = _remote_client(config, role="viewer", email="alice@example.com")
 
-    viewer_project = _get(client, f"/api/projects/{ids['project_a']}").get_json()
-    assert viewer_project["capabilities"] == {"can_chat": False, "has_folder": True}
-    assert viewer_project["folder_path"] == ""
-    assert viewer_project["metadata"] == {}
+    def _assert_viewer_read_only() -> None:
+        viewer_project = _get(viewer, f"/api/projects/{ids['project_a']}").get_json()
+        assert viewer_project["capabilities"] == {"can_chat": False, "has_folder": True}
+        assert viewer_project["folder_path"] == ""
+        assert viewer_project["metadata"] == {}
 
-    viewer_session = _get(client, f"/api/sessions/{ids['session_a']}")
-    assert viewer_session.status_code == 200
-    assert viewer_session.get_json()["capabilities"] == {"can_chat": False}
-    assert viewer_session.get_json()["id"] == ids["session_a"]
+        viewer_session = _get(viewer, f"/api/sessions/{ids['session_a']}")
+        assert viewer_session.status_code == 200
+        assert viewer_session.get_json()["capabilities"] == {"can_chat": False}
+        assert viewer_session.get_json()["id"] == ids["session_a"]
 
-    viewer_bootstrap = _get(client, f"/api/sessions/{ids['session_a']}/bootstrap")
+        viewer_bootstrap = _get(viewer, f"/api/sessions/{ids['session_a']}/bootstrap")
+        assert viewer_bootstrap.status_code == 200
+        assert _get(viewer, f"/api/sessions/{ids['session_a']}/messages/find?q=needle").status_code == 200
+        assert _get(viewer, f"/api/sessions/{ids['session_b']}/messages/find?q=needle").status_code == 404
+        viewer_payload = viewer_bootstrap.get_json()
+        assert viewer_payload["capabilities"] == {"can_chat": False}
+        assert viewer_payload["agents"] == []
+        assert viewer_payload["default_agent_name"] is None
+        assert viewer_payload["queued"] == []
+        assert viewer_payload["draft"] == {"text": ""}
+        assert [message["text"] for message in viewer_payload["messages"]] == ["shared needle"]
+        assert viewer_payload["session"]["workdir"] is None
+        assert viewer_payload["session"]["metadata"] == {}
+        # Viewers receive the non-sensitive runtime UI projection; Owner/Member
+        # management data stays absent, and cloud pairing appears only as a boolean.
+        assert viewer_payload["config"]["ui"]["chat_message_font_size"]
+        assert set(viewer_payload["config"]) == set(api._EDITOR_CONFIG_WRITE_FIELDS) | set(
+            api._NON_OWNER_CONFIG_CONTEXT_FIELDS
+        )
+        assert viewer_payload["config"]["remote_access"] == {"vibe_cloud": {"paired": False}}
+        assert _get(viewer, f"/api/sessions/{ids['session_a']}/draft").status_code == 403
 
-    assert viewer_bootstrap.status_code == 200
-    assert _get(client, f"/api/sessions/{ids['session_a']}/messages/find?q=needle").status_code == 200
-    assert _get(client, f"/api/sessions/{ids['session_b']}/messages/find?q=needle").status_code == 404
-    viewer_payload = viewer_bootstrap.get_json()
-    assert viewer_payload["capabilities"] == {"can_chat": False}
-    assert viewer_payload["agents"] == []
-    assert viewer_payload["default_agent_name"] is None
-    assert viewer_payload["queued"] == []
-    assert viewer_payload["draft"] == {"text": ""}
-    assert [message["text"] for message in viewer_payload["messages"]] == ["shared needle"]
-    assert viewer_payload["session"]["workdir"] == str((tmp_path / "project-a").resolve())
-    assert viewer_payload["session"]["metadata"] == {"created_via": "workbench"}
+    _assert_viewer_read_only()
 
+    # Upgrading the Project binding to "editor" must still cap an Instance Viewer at Viewer.
     with engine.begin() as conn:
         project_access_service.apply_project_access_intent(
             conn,
             {
-                **_intent(ids["project_a"], "alice@example.com"),
+                **_intent(ids["project_a"], "alice@example.com", role="editor"),
                 "revision": 3,
             },
         )
+    _assert_viewer_read_only()
 
-    editor_session = _get(client, f"/api/sessions/{ids['session_a']}")
-    assert editor_session.status_code == 200
-    assert editor_session.get_json()["capabilities"] == {"can_chat": True}
+    member = _remote_client(config, role="member", email="alice@example.com")
+    member_session = _get(member, f"/api/sessions/{ids['session_a']}")
+    assert member_session.status_code == 200
+    assert member_session.get_json()["capabilities"] == {"can_chat": True}
 
-    editor_bootstrap = _get(client, f"/api/sessions/{ids['session_a']}/bootstrap")
-
-    assert editor_bootstrap.status_code == 200
-    editor_payload = editor_bootstrap.get_json()
-    assert editor_payload["capabilities"] == {"can_chat": True}
-    assert editor_payload["agents"][0]["name"] == "editor-agent"
-    assert editor_payload["default_agent_name"] == "editor-agent"
-    assert editor_payload["queued"][0]["text"] == "editor-only queued prompt"
-    assert editor_payload["draft"] == expected_draft
-    # Editors receive the non-sensitive runtime UI projection used by ChatPage;
-    # Owner-only management data remains available only to the Owner payload.
-    # Asserted as the declared key set rather than as named exclusions: any
-    # block that starts reaching non-owners fails here even if nobody thought
-    # to forbid it, and cloud pairing appears only as a readiness boolean —
-    # never as an endpoint, identifier, or secret.
-    assert editor_payload["config"]["ui"]["chat_message_font_size"]
-    assert set(editor_payload["config"]) == set(api._EDITOR_CONFIG_WRITE_FIELDS) | set(
-        api._NON_OWNER_CONFIG_CONTEXT_FIELDS
-    )
-    assert editor_payload["config"]["remote_access"] == {"vibe_cloud": {"paired": False}}
+    member_bootstrap = _get(member, f"/api/sessions/{ids['session_a']}/bootstrap")
+    assert member_bootstrap.status_code == 200
+    member_payload = member_bootstrap.get_json()
+    assert member_payload["capabilities"] == {"can_chat": True}
+    assert member_payload["agents"][0]["name"] == "member-agent"
+    assert member_payload["default_agent_name"] == "member-agent"
+    assert member_payload["queued"][0]["text"] == "editor-only queued prompt"
+    assert member_payload["draft"] == expected_draft
+    assert member_payload["config"]["runtime"]["default_cwd"] == "."
+    assert "agents" in member_payload["config"]
+    assert "memory" not in member_payload["config"]
 
     owner = _remote_client(config, role="owner", email="owner@example.com")
     owner_payload = _get(owner, f"/api/sessions/{ids['session_a']}/bootstrap").get_json()
@@ -592,12 +630,12 @@ def test_session_bootstrap_uses_effective_project_chat_role(monkeypatch, tmp_pat
     ).get_json()
     assert local_payload["config"]["runtime"]["default_cwd"] == "."
 
-    draft_get = _get(client, f"/api/sessions/{ids['session_a']}/draft")
-    draft_put = client.put(
+    draft_get = _get(member, f"/api/sessions/{ids['session_a']}/draft")
+    draft_put = member.put(
         f"/api/sessions/{ids['session_a']}/draft",
         base_url=REMOTE_ORIGIN,
         environ_base=REMOTE_PEER,
-        headers=csrf_headers(client, REMOTE_ORIGIN),
+        headers=csrf_headers(member, REMOTE_ORIGIN),
         json={
             "text": "remote overwrite",
             "expected_updated_at": expected_draft["updated_at"],
@@ -608,120 +646,58 @@ def test_session_bootstrap_uses_effective_project_chat_role(monkeypatch, tmp_pat
     assert draft_put.status_code == 200
     with engine.connect() as conn:
         assert message_deliveries.get_draft(conn, ids["session_a"])["text"] == "remote overwrite"
-    editor_project = _get(client, f"/api/projects/{ids['project_a']}").get_json()
-    assert editor_project["capabilities"] == {"can_chat": True, "has_folder": True}
+    member_project = _get(member, f"/api/projects/{ids['project_a']}").get_json()
+    assert member_project["capabilities"] == {"can_chat": True, "has_folder": True}
 
 
-def test_editor_config_write_always_answers_with_a_renderable_code(monkeypatch, tmp_path) -> None:
-    """Every rejected Editor config write leaves the API as a client-renderable code.
-
-    Stated over the ways an Editor write can fail rather than over the one
-    message a review happened to name: a field outside the write allowlist is
-    refused up front, and an allowlisted field carrying a bad value is refused
-    much later inside ``V2Config.from_payload``. Both leave through the same
-    chokepoint, so a non-English client never has to render a raw English
-    validation sentence. The accepted write is asserted alongside them so the
-    codes cannot be produced by an endpoint that refuses everything.
-    """
+def test_viewer_cannot_write_config_while_member_and_legacy_editor_save_valid_patches(
+    monkeypatch, tmp_path
+) -> None:
+    """Viewers are refused at the HTTP role gate; Members validate and save patches."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, _ids = _setup_state(tmp_path)
-    client = _remote_client(config, role="editor", email="alice@example.com")
 
-    def _post(payload: dict):
-        return client.post(
+    viewer = _remote_client(config, role="viewer", email="viewer@example.com")
+    viewer_headers = csrf_headers(viewer, REMOTE_ORIGIN)
+    for payload in (
+        {"ack_mode": "reaction"},
+        {"slack": {"bot_token": "stolen-credential"}},
+        {"runtime": {"default_cwd": "/tmp/viewer-should-not-write"}},
+    ):
+        refused = viewer.post(
             "/api/config",
             base_url=REMOTE_ORIGIN,
             environ_base=REMOTE_PEER,
-            headers=csrf_headers(client, REMOTE_ORIGIN),
+            headers=viewer_headers,
             json=payload,
         )
-
-    forbidden = _post({"runtime": {"default_cwd": "/tmp/editor-should-not-write"}, "memory": {"enabled": True}})
-    assert forbidden.status_code == 400
-    assert forbidden.get_json()["error"] == {
-        "code": "editor_config_write_forbidden",
-        "message": "editor_config_write_forbidden",
-    }
-
-    invalid = _post({"ack_mode": "not-a-mode"})
-    assert invalid.status_code == 400
-    assert invalid.get_json()["error"] == {
-        "code": "editor_config_write_invalid",
-        "message": "editor_config_write_invalid",
-    }
-
-    accepted = _post({"ack_mode": "reaction", "memory": {"enabled": {"malformed": True}}})
-    assert accepted.status_code == 200
-    assert V2Config.load().ack_mode == "reaction"
-    assert not hasattr(V2Config.load(), "memory")
+        assert refused.status_code == 403
+        assert refused.get_json()["error"] == "instance_access_forbidden"
+    assert V2Config.load().ack_mode == "typing"
+    assert V2Config.load().slack.bot_token == ""
     assert V2Config.load().runtime.default_cwd == "."
 
-
-def test_editor_cannot_persist_a_credential_through_the_config_write(monkeypatch, tmp_path) -> None:
-    """Editor keeps its preference-only schema across all credential sections.
-
-    The field registry independently enumerates credential-bearing sections;
-    Member management is covered by the signed remote management scenarios.
-    """
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config, _ids = _setup_state(tmp_path)
-
-    secret_sections = {
-        section: fields for section, fields in api._PLATFORM_SECRET_FIELDS.items()
-    }
-    secret_sections["remote_access"] = ("provider",)
-    secret_sections["gateway"] = api._GATEWAY_SECRET_FIELDS
-    assert set(secret_sections) & api._EDITOR_CONFIG_WRITE_FIELDS == set()
-
-    def _stored_secrets() -> dict:
-        loaded = V2Config.load()
-        state = {
-            f"{section}.{field}": getattr(getattr(loaded, section, None), field, None)
-            for section, fields in secret_sections.items()
-            if section != "remote_access"
-            for field in fields
-        }
-        cloud = loaded.remote_access.vibe_cloud
-        state["remote_access.instance_id"] = cloud.instance_id
-        state["remote_access.client_id"] = cloud.client_id
-        state["remote_access.session_secret"] = cloud.session_secret
-        return state
-
-    baseline = _stored_secrets()
-    assert baseline["slack.bot_token"] == ""
-    assert baseline["remote_access.instance_id"] == "inst_123"
-
-    for role in ("editor",):
-        client = _remote_client(config, role=role, email=f"{role}@example.com")
+    for wire_role in ("member", "editor"):
+        client = _remote_client(config, role=wire_role, email=f"{wire_role}@example.com")
         headers = csrf_headers(client, REMOTE_ORIGIN)
-        for section, fields in secret_sections.items():
-            for field in fields:
-                response = client.post(
-                    "/api/config",
-                    base_url=REMOTE_ORIGIN,
-                    environ_base=REMOTE_PEER,
-                    headers=headers,
-                    json={section: {field: "stolen-credential"}},
-                )
-                assert response.status_code == 400, (role, section, field)
-                assert response.get_json()["error"] == {
-                    "code": "editor_config_write_forbidden",
-                    "message": "editor_config_write_forbidden",
-                }, (role, section, field)
-
-        # Refused, not merely unpersisted: the allowlisted preference still
-        # saves, so the refusals above are the schema and not a dead endpoint.
+        invalid = client.post(
+            "/api/config",
+            base_url=REMOTE_ORIGIN,
+            environ_base=REMOTE_PEER,
+            headers=headers,
+            json={"ack_mode": "not-a-mode"},
+        )
+        assert invalid.status_code == 400
         accepted = client.post(
             "/api/config",
             base_url=REMOTE_ORIGIN,
             environ_base=REMOTE_PEER,
             headers=headers,
-            json={"ack_mode": "reaction"},
+            json={"ack_mode": "reaction", "memory": {"enabled": {"malformed": True}}},
         )
-        assert accepted.status_code == 200, role
-
-    assert _stored_secrets() == baseline
-    assert V2Config.load().ack_mode == "reaction"
+        assert accepted.status_code == 200
+        assert V2Config.load().ack_mode == "reaction"
+        assert not hasattr(V2Config.load(), "memory")
 
 
 def test_config_write_requires_an_object_body_whatever_the_role(monkeypatch, tmp_path) -> None:
@@ -731,25 +707,25 @@ def test_config_write_requires_an_object_body_whatever_the_role(monkeypatch, tmp
     happened to name: the route decoded the body with the usual ``request.json
     or {}``, which turned every falsy value — including a missing body — into
     an empty patch, so a malformed write persisted nothing and still answered
-    200. Truthy non-objects were refused only because they survived that
-    coercion, which is why an enumeration would have missed exactly the half
-    that was broken. Both roles are asserted because the rule belongs to the
-    route, not to the Editor allowlist that happened to cover one side of it.
+    200. Member (and legacy wire editor) and Owner share the same object-body
+    contract; Viewer is refused before parsing.
     """
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, _ids = _setup_state(tmp_path)
-    editor = _remote_client(config, role="editor", email="alice@example.com")
+    member = _remote_client(config, role="member", email="alice@example.com")
+    viewer = _remote_client(config, role="viewer", email="viewer@example.com")
     owner = app.test_client()
-    editor_headers = {**csrf_headers(editor, REMOTE_ORIGIN), "Content-Type": "application/json"}
+    member_headers = {**csrf_headers(member, REMOTE_ORIGIN), "Content-Type": "application/json"}
+    viewer_headers = {**csrf_headers(viewer, REMOTE_ORIGIN), "Content-Type": "application/json"}
     owner_headers = {**csrf_headers(owner, "http://localhost"), "Content-Type": "application/json"}
 
     def _post_body(body):
         return (
-            editor.post(
+            member.post(
                 "/api/config",
                 base_url=REMOTE_ORIGIN,
                 environ_base=REMOTE_PEER,
-                headers=editor_headers,
+                headers=member_headers,
                 content=json.dumps(body),
             ),
             owner.post(
@@ -761,21 +737,27 @@ def test_config_write_requires_an_object_body_whatever_the_role(monkeypatch, tmp
         )
 
     for body in (None, [], [1], "", "text", 0, 1, False, True):
-        editor_response, owner_response = _post_body(body)
-        assert editor_response.status_code == 400, body
-        assert editor_response.get_json()["error"] == {
-            "code": "editor_config_write_invalid",
-            "message": "editor_config_write_invalid",
-        }, body
-        # The Owner keeps the descriptive message its Settings pages render.
+        member_response, owner_response = _post_body(body)
+        assert member_response.status_code == 400, body
+        assert member_response.get_json()["error"] == "Config payload must be an object", body
         assert owner_response.status_code == 400, body
         assert owner_response.get_json()["error"] == "Config payload must be an object", body
 
     # An empty object is a valid no-op patch, so the refusals above cannot be
     # produced by a route that has started refusing every body.
-    editor_response, owner_response = _post_body({})
-    assert editor_response.status_code == 200
+    member_response, owner_response = _post_body({})
+    assert member_response.status_code == 200
     assert owner_response.status_code == 200
+    assert (
+        viewer.post(
+            "/api/config",
+            base_url=REMOTE_ORIGIN,
+            environ_base=REMOTE_PEER,
+            headers=viewer_headers,
+            content=json.dumps({}),
+        ).status_code
+        == 403
+    )
     assert V2Config.load().ack_mode == "typing"
 
 
@@ -809,7 +791,7 @@ def test_archived_project_invalidates_retained_remote_urls(monkeypatch, tmp_path
             "pages": [{"session_id": ids["session_a"]}],
         },
     )
-    client = _remote_client(config, role="editor", email="alice@example.com")
+    client = _remote_client(config, role="viewer", email="alice@example.com")
 
     assert _get(client, "/api/projects").get_json()["projects"] == []
     archived_project = _get(client, f"/api/projects/{ids['project_a']}")
@@ -827,7 +809,13 @@ def test_archived_project_invalidates_retained_remote_urls(monkeypatch, tmp_path
         headers=csrf_headers(client, REMOTE_ORIGIN),
         json={},
     )
-    assert response.status_code != 403 or response.get_json().get("code") != "remote_execution_disabled"
+    assert response.status_code == 403
+
+    member = _remote_client(config, role="member", email="alice@example.com")
+    assert {row["id"] for row in _get(member, "/api/projects").get_json()["projects"]} == {
+        ids["project_b"]
+    }
+    assert _get(member, f"/api/projects/{ids['project_a']}").status_code == 200
 
 
 def test_legacy_media_token_uses_all_migrated_session_references(monkeypatch, tmp_path) -> None:
@@ -855,15 +843,15 @@ def test_legacy_media_token_uses_all_migrated_session_references(monkeypatch, tm
             ],
         )
 
-    alice = _remote_client(config, role="editor", email="alice@example.com")
-    beta = _remote_client(config, role="editor", email="beta@example.com")
+    alice = _remote_client(config, role="viewer", email="alice@example.com")
+    beta = _remote_client(config, role="viewer", email="beta@example.com")
     beta.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
         remote_session_cookie(
             config,
             "beta@example.com",
             "user-beta",
-            role="editor",
+            role="viewer",
             organization_id="org_beta",
             organization_member_id="member_beta",
             organization_role="member",
@@ -871,29 +859,34 @@ def test_legacy_media_token_uses_all_migrated_session_references(monkeypatch, tm
         ),
         domain="alex.avibe.bot",
     )
+    unmatched = _remote_client(config, role="viewer", email="guest@example.net")
 
     assert _get(alice, f"/api/media/{token}").status_code == 200
     assert _get(beta, f"/api/media/{token}").status_code == 200
+    assert _get(unmatched, f"/api/media/{token}").status_code == 404
 
 
-def test_remote_editor_message_persists_authoritative_identity_and_dispatches(
+@pytest.mark.parametrize("wire_role", ["member", "editor"])
+def test_remote_member_message_persists_authoritative_identity_and_dispatches(
     monkeypatch,
     tmp_path,
+    wire_role,
 ) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, ids = _setup_state(tmp_path)
     engine = create_sqlite_engine()
-    client = _remote_client(config, role="editor", email="alice@example.com")
+    client = _remote_client(config, role=wire_role, email="alice@example.com")
+    expected_subject = f"user-{wire_role}-alice@example.com"
     store = VibeAgentStore()
     try:
-        agent = store.create(name="remote-editor-agent", backend="codex")
+        agent = store.create(name="remote-member-agent", backend="codex")
         with store.engine.begin() as conn:
             resource_access_service.ensure_resource_policy(
                 conn,
                 resource_kind="agent",
                 resource_id=agent.id,
                 organization_id=None,
-                owner_user_id="user-editor-alice@example.com",
+                owner_user_id=expected_subject,
                 access_level="private",
             )
     finally:
@@ -957,11 +950,9 @@ def test_remote_editor_message_persists_authoritative_identity_and_dispatches(
         }
     assert stored is not None
     stored_metadata = message_deliveries.delivery_payload(stored)["metadata"]
-    assert stored_metadata["resource_user_context"]["sub"] == "user-editor-alice@example.com"
-    assert stored_metadata["resource_user_context"]["vibe_instance_role"] == "editor"
-    assert stored_metadata["_web_push_authorization_contexts"][0]["sub"] == (
-        "user-editor-alice@example.com"
-    )
+    assert stored_metadata["resource_user_context"]["sub"] == expected_subject
+    assert stored_metadata["resource_user_context"]["vibe_instance_role"] == "member"
+    assert stored_metadata["_web_push_authorization_contexts"][0]["sub"] == expected_subject
     assert "spoofed" not in json.dumps(stored_metadata)
     assert after_ids == before_ids
 
@@ -972,7 +963,7 @@ def test_lsync_023_session_access_digest_changes_when_the_reader_loses_a_project
     tab closed, or its stream down) still notices it at its next session check."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, ids = _setup_state(tmp_path)
-    alice = _remote_client(config, role="editor", email="alice@example.com")
+    alice = _remote_client(config, role="viewer", email="alice@example.com")
     first = _get(alice, "/api/session").get_json()["access_digest"]
     assert first
     assert _get(alice, "/api/session").get_json()["access_digest"] == first
@@ -1050,7 +1041,7 @@ def test_viewer_no_match_owner_and_local_matrix(monkeypatch, tmp_path) -> None:
 
     no_match = _remote_client(
         config,
-        role="editor",
+        role="viewer",
         email="guest@example.net",
         active_org=False,
     )
@@ -1068,14 +1059,14 @@ def test_viewer_no_match_owner_and_local_matrix(monkeypatch, tmp_path) -> None:
     )
     assert denied.status_code == 403
 
-    organization_member = app.test_client()
-    organization_member.set_cookie(
+    organization_viewer = app.test_client()
+    organization_viewer.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
         remote_session_cookie(
             config,
-            "member@example.net",
-            "user-org-member",
-            role="editor",
+            "viewer@example.net",
+            "user-org-viewer",
+            role="viewer",
             access_source="organization_group",
             organization_id="org_beta",
             organization_member_id="member_beta",
@@ -1084,11 +1075,41 @@ def test_viewer_no_match_owner_and_local_matrix(monkeypatch, tmp_path) -> None:
         ),
         domain="alex.avibe.bot",
     )
-    assert {row["id"] for row in _get(organization_member, "/api/projects").get_json()["projects"]} == {ids["project_b"]}
+    assert {row["id"] for row in _get(organization_viewer, "/api/projects").get_json()["projects"]} == {
+        ids["project_b"]
+    }
+    assert _get(organization_viewer, f"/api/sessions/{ids['session_b']}").status_code == 200
+    assert _get(organization_viewer, f"/api/sessions/{ids['session_b']}").get_json()["capabilities"] == {
+        "can_chat": False
+    }
+    assert _get(organization_viewer, f"/api/sessions/{ids['session_a']}").status_code == 404
+    assert _get(organization_viewer, f"/api/media/{ids['media_b']}").status_code == 200
+    assert _get(organization_viewer, f"/api/media/{ids['media_a']}").status_code == 404
+
+    organization_member = app.test_client()
+    organization_member.set_cookie(
+        remote_access.SESSION_COOKIE_NAME,
+        remote_session_cookie(
+            config,
+            "member@example.net",
+            "user-org-member",
+            role="member",
+            access_source="organization_group",
+            organization_id="org_beta",
+            organization_member_id="member_beta",
+            organization_role="member",
+            group_ids=["grp_beta"],
+        ),
+        domain="alex.avibe.bot",
+    )
+    assert {row["id"] for row in _get(organization_member, "/api/projects").get_json()["projects"]} == {
+        ids["project_a"],
+        ids["project_b"],
+    }
     assert _get(organization_member, f"/api/sessions/{ids['session_b']}").status_code == 200
-    assert _get(organization_member, f"/api/sessions/{ids['session_a']}").status_code == 404
+    assert _get(organization_member, f"/api/sessions/{ids['session_a']}").status_code == 200
     assert _get(organization_member, f"/api/media/{ids['media_b']}").status_code == 200
-    assert _get(organization_member, f"/api/media/{ids['media_a']}").status_code == 404
+    assert _get(organization_member, f"/api/media/{ids['media_a']}").status_code == 200
 
     owner = _remote_client(config, role="owner", email="owner@example.com")
     owner_projects = _get(owner, "/api/projects").get_json()["projects"]
@@ -1158,9 +1179,25 @@ def test_show_page_payload_redacts_path_for_viewers(monkeypatch, tmp_path) -> No
     viewer_page = _get(viewer, "/api/show-pages").get_json()["pages"][0]
     assert "path" not in viewer_page
 
-    editor = _remote_client(config, role="editor", email="alice@example.com")
-    editor_page = _get(editor, "/api/show-pages").get_json()["pages"][0]
-    assert "path" not in editor_page
+    # Even with an editor project binding, an Instance Viewer stays capped at Viewer.
+    with engine.begin() as conn:
+        project_access_service.apply_project_access_intent(
+            conn,
+            {
+                **_intent(ids["project_a"], "alice@example.com", role="editor"),
+                "revision": 3,
+            },
+        )
+    viewer_page_with_editor_binding = _get(viewer, "/api/show-pages").get_json()["pages"][0]
+    assert "path" not in viewer_page_with_editor_binding
+
+    member = _remote_client(config, role="member", email="alice@example.com")
+    member_page = _get(member, "/api/show-pages").get_json()["pages"][0]
+    assert member_page["path"] == "/private/show-page"
+
+    legacy_editor = _remote_client(config, role="editor", email="alice@example.com")
+    legacy_editor_page = _get(legacy_editor, "/api/show-pages").get_json()["pages"][0]
+    assert legacy_editor_page["path"] == "/private/show-page"
 
     owner = _remote_client(config, role="owner", email="owner@example.com")
     owner_page = _get(owner, "/api/show-pages").get_json()["pages"][0]
@@ -1169,9 +1206,9 @@ def test_show_page_payload_redacts_path_for_viewers(monkeypatch, tmp_path) -> No
 
 def test_show_page_mutation_payload_redacts_direct_and_nested_pages(monkeypatch) -> None:
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="viewer",
         email="alice@example.com",
-        subject="user-editor",
+        subject="user-viewer",
         is_remote=True,
     )
 
@@ -1222,9 +1259,9 @@ def test_show_page_mutation_payload_redacts_direct_and_nested_pages(monkeypatch)
 
 def test_show_page_payload_preserves_path_for_non_project_page_owner(monkeypatch) -> None:
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="member",
         email="alice@example.com",
-        subject="user-editor",
+        subject="user-member",
         is_remote=True,
     )
 
@@ -1265,11 +1302,19 @@ def test_show_page_payload_preserves_path_for_non_project_page_owner(monkeypatch
     assert payload["path"] == "/private/page"
 
 
-def test_show_page_payload_project_viewer_downgrade_wins_over_instance_editor(monkeypatch) -> None:
-    context = AuthorizationContext(
-        instance_role="editor",
+def test_show_page_payload_project_viewer_redacts_path_at_connection_and_request_boundaries(
+    monkeypatch,
+) -> None:
+    viewer_context = AuthorizationContext(
+        instance_role="viewer",
         email="alice@example.com",
-        subject="user-editor",
+        subject="user-viewer",
+        is_remote=True,
+    )
+    member_context = AuthorizationContext(
+        instance_role="member",
+        email="alice@example.com",
+        subject="user-member",
         is_remote=True,
     )
 
@@ -1297,19 +1342,33 @@ def test_show_page_payload_project_viewer_downgrade_wins_over_instance_editor(mo
     )
     monkeypatch.setattr(project_access_service, "session_exists", lambda _conn, _session_id: True)
 
-    payload = ui_server._show_page_response_for_request(
+    viewer_payload = ui_server._show_page_response_for_request(
         {"ok": True, "session_id": "project-session", "path": "/private/page"},
-        context,
+        viewer_context,
     )
+    assert "path" not in viewer_payload
 
-    assert "path" not in payload
+    # Direct connection-level check ensures a project-attached session never falls
+    # through to the unscoped `project_id is None` branch.
+    connection_payload = ui_server._show_page_payload_for_connection(
+        {"ok": True, "session_id": "project-session", "path": "/private/page"},
+        member_context,
+        _Connection(),
+    )
+    assert "path" not in connection_payload
 
 
 def test_show_page_payload_does_not_treat_inaccessible_project_as_unscoped(monkeypatch) -> None:
-    context = AuthorizationContext(
-        instance_role="editor",
+    viewer_context = AuthorizationContext(
+        instance_role="viewer",
         email="alice@example.com",
-        subject="user-editor",
+        subject="user-viewer",
+        is_remote=True,
+    )
+    member_context = AuthorizationContext(
+        instance_role="member",
+        email="alice@example.com",
+        subject="user-member",
         is_remote=True,
     )
 
@@ -1339,17 +1398,23 @@ def test_show_page_payload_does_not_treat_inaccessible_project_as_unscoped(monke
 
     payload = ui_server._show_page_response_for_request(
         {"ok": True, "session_id": "project-session", "path": "/private/page"},
-        context,
+        viewer_context,
     )
-
     assert "path" not in payload
+
+    connection_payload = ui_server._show_page_payload_for_connection(
+        {"ok": True, "session_id": "project-session", "path": "/private/page"},
+        member_context,
+        _Connection(),
+    )
+    assert "path" not in connection_payload
 
 
 def test_show_page_payload_redacts_path_when_session_is_missing(monkeypatch) -> None:
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="viewer",
         email="alice@example.com",
-        subject="user-editor",
+        subject="user-viewer",
         is_remote=True,
     )
 
@@ -1375,8 +1440,7 @@ def test_show_page_payload_redacts_path_when_session_is_missing(monkeypatch) -> 
     assert "path" not in payload
 
 
-@pytest.mark.parametrize("role", ["viewer", "editor"])
-def test_retry_notice_update_stream_keeps_remote_session_acl(monkeypatch, tmp_path, role) -> None:
+def test_retry_notice_update_stream_keeps_remote_session_acl(monkeypatch, tmp_path) -> None:
     import asyncio
 
     from vibe.sse_broker import broker
@@ -1385,9 +1449,9 @@ def test_retry_notice_update_stream_keeps_remote_session_acl(monkeypatch, tmp_pa
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _config, ids = _setup_state(tmp_path)
     context = AuthorizationContext(
-        instance_role=role,
+        instance_role="viewer",
         email="alice@example.com",
-        subject="user-editor",
+        subject="user-viewer",
         instance_access_source="organization_group",
         organization_id="org-1",
         organization_member_id="member-1",
@@ -1427,9 +1491,9 @@ def test_project_access_filters_sse_and_show_websocket(monkeypatch, tmp_path) ->
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, ids = _setup_state(tmp_path)
     context = AuthorizationContext(
-        instance_role="editor",
+        instance_role="viewer",
         email="alice@example.com",
-        subject="user-editor",
+        subject="user-viewer",
         instance_access_source="organization_group",
         organization_id="org-1",
         organization_member_id="member-1",
@@ -1446,11 +1510,23 @@ def test_project_access_filters_sse_and_show_websocket(monkeypatch, tmp_path) ->
         json.dumps({"type": "authorization.changed", "data": {"project_ids": []}}),
     ) is True
 
+    member_context = AuthorizationContext(
+        instance_role="member",
+        email="alice@example.com",
+        subject="user-member",
+        instance_access_source="organization_group",
+        organization_id="org-1",
+        organization_member_id="member-1",
+        organization_role="member",
+        is_remote=True,
+    )
+    assert ui_server._workbench_event_visible_to_context(member_context, "session.status", hidden_payload) is True
+
     cookie = remote_session_cookie(
         config,
         "alice@example.com",
-        "user-editor",
-        role="editor",
+        "user-viewer",
+        role="viewer",
         access_source="organization_group",
         organization_id="org-1",
         organization_member_id="member-1",
@@ -1478,7 +1554,7 @@ def test_project_access_filters_sse_and_show_websocket(monkeypatch, tmp_path) ->
     ) is True
 
 
-def test_terminal_websocket_requires_editor_role_without_a_project(monkeypatch, tmp_path) -> None:
+def test_terminal_websocket_requires_member_role_without_a_project(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config, _ids = _setup_state(tmp_path)
     viewer_cookie = remote_session_cookie(
@@ -1492,14 +1568,25 @@ def test_terminal_websocket_requires_editor_role_without_a_project(monkeypatch, 
         organization_role="member",
         group_ids=["grp_beta"],
     )
-    editor_cookie = remote_session_cookie(
+    member_cookie = remote_session_cookie(
         config,
         "alice@example.com",
-        "user-editor",
-        role="editor",
+        "user-member",
+        role="member",
         access_source="organization_group",
         organization_id="org-1",
         organization_member_id="member-1",
+        organization_role="member",
+        group_ids=["grp_beta"],
+    )
+    legacy_editor_cookie = remote_session_cookie(
+        config,
+        "legacy@example.com",
+        "user-legacy-editor",
+        role="editor",
+        access_source="organization_group",
+        organization_id="org-1",
+        organization_member_id="member-legacy",
         organization_role="member",
         group_ids=["grp_beta"],
     )
@@ -1509,17 +1596,27 @@ def test_terminal_websocket_requires_editor_role_without_a_project(monkeypatch, 
         cookies={remote_access.SESSION_COOKIE_NAME: viewer_cookie},
         url=SimpleNamespace(scheme="wss"),
     )
-    editor_socket = SimpleNamespace(
+    member_socket = SimpleNamespace(
         client=SimpleNamespace(host="203.0.113.10"),
         headers={"host": "alex.avibe.bot"},
-        cookies={remote_access.SESSION_COOKIE_NAME: editor_cookie},
+        cookies={remote_access.SESSION_COOKIE_NAME: member_cookie},
+        url=SimpleNamespace(scheme="wss"),
+    )
+    legacy_editor_socket = SimpleNamespace(
+        client=SimpleNamespace(host="203.0.113.10"),
+        headers={"host": "alex.avibe.bot"},
+        cookies={remote_access.SESSION_COOKIE_NAME: legacy_editor_cookie},
         url=SimpleNamespace(scheme="wss"),
     )
     assert ui_server._show_runtime_websocket_authorized(
         viewer_socket,
-        minimum_role="editor",
+        minimum_role="member",
     ) is False
     assert ui_server._show_runtime_websocket_authorized(
-        editor_socket,
-        minimum_role="editor",
+        member_socket,
+        minimum_role="member",
+    ) is True
+    assert ui_server._show_runtime_websocket_authorized(
+        legacy_editor_socket,
+        minimum_role="member",
     ) is True
