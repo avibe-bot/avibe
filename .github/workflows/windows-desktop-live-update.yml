@@ -1,0 +1,74 @@
+name: Windows Desktop live update
+
+on:
+  # A new workflow cannot be dispatched until registered on master. The label
+  # admits only the pinned rehearsal, never dispatch inputs from a PR.
+  pull_request:
+    types: [labeled]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      previous_url:
+        description: Canonical public GitHub Windows 3.2.11 installer URL
+        required: true
+        type: string
+      previous_sha256:
+        description: SHA-256 of the signed predecessor installer
+        required: true
+        type: string
+      target_tag:
+        description: Exact public release tag (gh-vX.Y.ZrcN)
+        required: true
+        type: string
+      target_url:
+        description: Canonical public GitHub Windows RC installer URL
+        required: true
+        type: string
+      target_sha256:
+        description: SHA-256 of the signed target installer
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-desktop-live-update
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: >-
+      github.repository == 'avibe-bot/avibe' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') ||
+       (github.event_name == 'pull_request' &&
+        github.event.label.name == 'windows-live-update-rehearsal' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    name: ${{ (github.event_name == 'pull_request' || inputs.target_tag == 'gh-v3.2.12rc8') && 'REHEARSAL' || 'CANDIDATE PROOF' }} / signed Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.23.4'
+      - name: Observe the installed app's native self-update and relaunch
+        shell: pwsh
+        env:
+          LIVE_MODE: ${{ (github.event_name == 'pull_request' || inputs.target_tag == 'gh-v3.2.12rc8') && 'REHEARSAL' || 'CANDIDATE PROOF' }}
+          LIVE_PREVIOUS_URL: ${{ github.event_name == 'pull_request' && 'https://github.com/avibe-bot/avibe/releases/download/v3.2.11/Avibe_3.2.11_x86_64-pc-windows-msvc.exe' || inputs.previous_url }}
+          LIVE_PREVIOUS_SHA256: ${{ github.event_name == 'pull_request' && 'f52468f7fbac672f4e676e2b19015ccfaceb16ea8d747cf287a68f1b67a9eae9' || inputs.previous_sha256 }}
+          LIVE_TARGET_TAG: ${{ github.event_name == 'pull_request' && 'gh-v3.2.12rc8' || inputs.target_tag }}
+          LIVE_TARGET_URL: ${{ github.event_name == 'pull_request' && 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.12rc8/Avibe_3.2.12-rc.8_x86_64-pc-windows-msvc.exe' || inputs.target_url }}
+          LIVE_TARGET_SHA256: ${{ github.event_name == 'pull_request' && '0ac16fe69aa37428538a849f7623ae5a59a9104e575fe231156f7390b8c4c20d' || inputs.target_sha256 }}
+        run: ./desktop/scripts/windows-live-update/run.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: windows-live-update-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-live-update-evidence/*.json
+          if-no-files-found: error
+          retention-days: 7
