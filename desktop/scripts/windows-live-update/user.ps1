@@ -50,7 +50,7 @@ function Start-Desktop {
 }
 function Loopback-Origin([string] $DesktopVersion) {
     $manifest = Get-Content -LiteralPath (Join-Path $install 'runtime\runtime-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
-    if ($manifest.archive_sha256 -notmatch '^[a-f0-9]{64}$' -or $manifest.runtime_version -notmatch '^3\.\d+\.\d+(?:rc\d+)?$' -or
+    if ($manifest.archive_sha256 -notmatch '^[a-f0-9]{64}$' -or $manifest.runtime_version -notmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:rc[1-9][0-9]{0,3})?$' -or
         $manifest.python_entrypoint -ne 'python/python.exe') { throw 'installed_runtime_manifest_unexpected' }
     $slot = Join-Path $runtimeRoot (Join-Path $manifest.runtime_version $manifest.archive_sha256.Substring(0, 16))
     $python = Join-Path $slot $manifest.python_entrypoint
@@ -227,6 +227,11 @@ try {
     $before = Open-Panel $old '3.2.11' '3.2.11'
     Enter-Phase 'live_offer_and_click'
     if ($before.prereleases -ne $false -or $before.auto_update -ne $false) { throw 'update_fresh_preferences_unproven' }
+    if ($data.mode -ceq 'stable' -and $data.check_action -ceq 'stable_explicit_check') {
+        Enter-Phase 'stable_explicit_check'
+        throw 'stable_explicit_check_not_implemented'
+    }
+    if ($data.mode -cne 'rc' -or $data.check_action -cne 'prerelease_opt_in') { throw 'invalid_update_check_path' }
     # The shipped native channel menu persists Test and immediately checks
     # interactively. Allow second-resolution check receipts to differ.
     Start-Sleep -Milliseconds 1100
@@ -317,7 +322,7 @@ try {
     $report.reason = if ($message -cmatch '^[a-z][a-z0-9_]{2,79}$') { $message } else { $_.Exception.GetType().Name }
     $report.error_line = $_.InvocationInfo.ScriptLineNumber
     if ($report.phase -eq 'native_handoff') { try { $null = Observe-Handoff } catch { } }
-    if ($report.phase -in 'gui_preflight', 'target_gui', 'ordinary_user' -or
+    if ($report.phase -in 'gui_preflight', 'stable_explicit_check', 'target_gui', 'ordinary_user' -or
         $report.reason -in 'update_target_not_discoverable', 'update_offer_changed_before_click', 'update_check_failed', 'target_installed_but_handoff_evidence_missing' -or
         ($report.phase -eq 'live_offer_and_click' -and $report.reason -ne 'exact_offer_click_unproven')) {
         $report.verdict = 'NOT RUN'

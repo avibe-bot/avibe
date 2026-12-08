@@ -7,7 +7,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:GIT
 $evidence = Join-Path $env:RUNNER_TEMP 'windows-live-update-evidence'
 $root = Join-Path $env:RUNNER_TEMP ('windows-live-update-' + [guid]::NewGuid().ToString('N'))
 $work = Join-Path $root 'worker'
-$report = [ordered]@{ mode = $env:LIVE_MODE; verdict = 'NOT RUN'; phase = 'inputs'; reason = $null; releases = @{}; cleanup = $true }
+$report = [ordered]@{ mode = $null; verdict = 'NOT RUN'; phase = 'inputs'; reason = $null; releases = @{}; cleanup = $true }
 $user = $null; $worker = $null; $password = $null
 function Save-Report {
     $report | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $evidence 'controller.json') -Encoding utf8
@@ -77,12 +77,18 @@ function Stop-WorkerProcesses {
 }
 try {
     New-Item -ItemType Directory -Path $work, $evidence | Out-Null
-    $tag = $env:LIVE_TARGET_TAG
-    if ($tag -cnotmatch '^gh-v(3\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3}))rc([1-9][0-9]{0,3})$') { throw 'invalid_target_tag' }
-    $core = [string]$Matches[1]; $rc = [string]$Matches[2]
-    if ([version]$core -le [version]'3.2.11') { throw 'target_not_forward_from_3_2_11' }
-    $target = "$core-rc.$rc"
-    $runtime = "${core}rc$rc"
+    $node = (Get-Command node.exe).Source
+    $targetInput = & {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $json = & $node (Join-Path $PSScriptRoot 'target.mjs')
+        $exitCode = $LASTEXITCODE
+        $result = $json | ConvertFrom-Json -AsHashtable
+        if ($exitCode -ne 0) { throw $result.reason }
+        $result
+    }
+    $target = $targetInput.target
+    $runtime = $targetInput.runtime
+    $report.mode = $targetInput.mode
     $report.target = $target
     Save-Report
     $releaseBase = 'https://github.com/avibe-bot/avibe/releases/download'
@@ -90,7 +96,7 @@ try {
     $reference = Join-Path $root 'target-reference.exe'
     $report.phase = 'assets'
     $report.releases.previous = Get-ReleaseAsset $env:LIVE_PREVIOUS_URL "$releaseBase/v3.2.11/Avibe_3.2.11_x86_64-pc-windows-msvc.exe" $env:LIVE_PREVIOUS_SHA256 $previous
-    $report.releases.target = Get-ReleaseAsset $env:LIVE_TARGET_URL "$releaseBase/$tag/Avibe_${target}_x86_64-pc-windows-msvc.exe" $env:LIVE_TARGET_SHA256 $reference
+    $report.releases.target = Get-ReleaseAsset $env:LIVE_TARGET_URL $targetInput.url $env:LIVE_TARGET_SHA256 $reference
     if (([Diagnostics.FileVersionInfo]::GetVersionInfo($reference)).ProductVersion -ne $target) { throw 'target_installer_version_mismatch' }
     # Read back just the signed target's shell for a post-update byte oracle.
     # 7z never executes the reference installer. Remove reference files before
@@ -117,7 +123,7 @@ try {
     if ($groups.Count -ne 1 -or $groups[0].SID.Value -ne 'S-1-5-32-545') { throw 'fixture_account_not_users_only' }
     foreach ($name in 'user.ps1', 'cdp.mjs', 'Native.cs') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $root }
     @{ sid = $user.SID.Value; previous = $previous; target = $target; runtime = $runtime; target_shell_sha256 = $targetShellSha;
-       node = (Get-Command node.exe).Source; mode = $report.mode } |
+       node = $node; mode = $targetInput.mode; check_action = $targetInput.check_action } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'input.json') -Encoding utf8
     Set-WorkerAccess $root 'ReadAndExecute'
     Set-WorkerAccess $work 'Modify'
@@ -180,5 +186,9 @@ try {
     if (!$report.cleanup -and $report.verdict -eq 'PASS') { $report.verdict = 'FAIL'; $report.reason = 'fixture_cleanup_failed' }
     Save-Report
 }
-Write-Output ("{0}: {1} [{2}] {3}" -f $report.mode, $report.verdict, $report.phase, $report.reason)
+if ($report.reason -ceq 'stable_explicit_check_not_implemented' -and $report.verdict -ceq 'NOT RUN') {
+    Write-Output 'NOT RUN: stable explicit check not implemented'
+} else {
+    Write-Output ("{0}: {1} [{2}] {3}" -f $report.mode, $report.verdict, $report.phase, $report.reason)
+}
 if ($report.verdict -ne 'PASS') { exit 1 }
