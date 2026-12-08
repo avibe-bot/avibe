@@ -185,6 +185,40 @@ enum RehearsalInstancePredicates {
         templateLabel(RehearsalInstanceCopy.switchInstanceLabel)
     }
 
+    /// Validates that a flattened-`<nav>` fallback `New` candidate's vertical center (`candidateMidY`)
+    /// lies strictly within the real `Inbox` tab's vertical bounds (`inboxMinY ... inboxMaxY`),
+    /// rejecting controls hovering above the bottom tab bar (such as a ProjectPicker `New` chip
+    /// 12pt above the bar) without extending ±24pt tolerance to `New`.
+    static func isWithinTabVerticalBounds(
+        candidateMidY: Double,
+        inboxMinY: Double,
+        inboxMaxY: Double
+    ) -> Bool {
+        candidateMidY.isFinite && inboxMinY.isFinite && inboxMaxY.isFinite
+            && inboxMinY < inboxMaxY
+            && candidateMidY >= inboxMinY
+            && candidateMidY <= inboxMaxY
+    }
+
+    /// Validates that a tab-bar `New` candidate sits in the horizontal center slot: strictly right
+    /// of `Inbox` (`candidateMidX > inboxMidX`) and, when bar horizontal bounds are valid, within
+    /// the middle half (`0.25...0.75`, matching 50% for 2/4 tabs and 62.5% for 3 tabs).
+    static func isCenterTabHorizontalPosition(
+        candidateMidX: Double,
+        inboxMidX: Double,
+        barMinX: Double?,
+        barWidth: Double?
+    ) -> Bool {
+        guard candidateMidX.isFinite, inboxMidX.isFinite, candidateMidX > inboxMidX else {
+            return false
+        }
+        if let barMinX, let barWidth, barMinX.isFinite, barWidth.isFinite, barWidth > 0 {
+            let relativeMidX = (candidateMidX - barMinX) / barWidth
+            guard relativeMidX >= 0.25 && relativeMidX <= 0.75 else { return false }
+        }
+        return true
+    }
+
     /// Fixed canonical order of `AppShell` mobile nav tabs.
     static var navControls: [(token: String, predicate: NSPredicate)] {
         [
@@ -1507,15 +1541,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         inboxFrame: CGRect,
         barBounds: CGRect
     ) -> Bool {
-        // In `MobileTabBar`, `Inbox` is always the leftmost tab and `NewSessionCenter` sits at
-        // the middle slot (50% width for 2 or 4 tabs; 62.5% width for 3 tabs). Require the
-        // candidate to be strictly right of `Inbox` and within the middle half of the bar.
-        guard candidateFrame.midX > inboxFrame.midX else { return false }
-        if validFrame(barBounds) {
-            let relativeMidX = (candidateFrame.midX - barBounds.minX) / barBounds.width
-            guard relativeMidX >= 0.25 && relativeMidX <= 0.75 else { return false }
-        }
-        return true
+        RehearsalInstancePredicates.isCenterTabHorizontalPosition(
+            candidateMidX: Double(candidateFrame.midX),
+            inboxMidX: Double(inboxFrame.midX),
+            barMinX: validFrame(barBounds) ? Double(barBounds.minX) : nil,
+            barWidth: validFrame(barBounds) ? Double(barBounds.width) : nil
+        )
     }
 
     /// Positive member-Workbench bottom tab bar proof (`AppShell` + `WorkbenchMobileTabBar` +
@@ -1585,18 +1616,24 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
         guard workbenchLinks.count == 1 else { return nil }
 
-        let candidates = web.buttons.matching(newPredicate)
-            .allElementsBoundByIndex.filter { button in
-                guard hittable(button) else { return false }
+        let candidates: [(button: XCUIElement, frame: CGRect)] = web.buttons.matching(newPredicate)
+            .allElementsBoundByIndex.compactMap { button in
+                guard hittable(button) else { return nil }
                 let frame = button.frame
-                return validFrame(frame) && frame.midY >= bandMinY && frame.midY <= bandMaxY
+                guard validFrame(frame),
+                      RehearsalInstancePredicates.isWithinTabVerticalBounds(
+                          candidateMidY: Double(frame.midY),
+                          inboxMinY: Double(barFrame.minY),
+                          inboxMaxY: Double(barFrame.maxY)
+                      ) else { return nil }
+                return (button, frame)
             }
         guard candidates.count == 1 else { return nil }
         let candidate = candidates[0]
         guard isCenterTabPosition(candidate.frame, inboxFrame: barFrame, barBounds: web.frame) else {
             return nil
         }
-        return candidate
+        return candidate.button
     }
 
     private func chatComposer(in web: XCUIElement, shouldContinue: () -> Bool = { true }) -> XCUIElement? {

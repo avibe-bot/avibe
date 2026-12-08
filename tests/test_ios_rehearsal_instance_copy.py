@@ -84,6 +84,17 @@ for (predicate, english, chinese) in [
 }
 check(P.chatComposer, "Message , or hold to talk", false)
 check(P.chatComposer, "给发消息，或按住说话", false)
+// A project button centered just above the bar used to pass the extra 24-point band.
+precondition(!P.isWithinTabVerticalBounds(candidateMidY: 720, inboxMinY: 732, inboxMaxY: 792))
+precondition(P.isWithinTabVerticalBounds(candidateMidY: 764, inboxMinY: 732, inboxMaxY: 792))
+precondition(!P.isWithinTabVerticalBounds(candidateMidY: 805, inboxMinY: 732, inboxMaxY: 792))
+precondition(!P.isWithinTabVerticalBounds(candidateMidY: .nan, inboxMinY: 732, inboxMaxY: 792))
+for x in [195.0, 243.75] {
+    precondition(P.isCenterTabHorizontalPosition(candidateMidX: x, inboxMidX: 45, barMinX: 0, barWidth: 390))
+}
+for x in [45.0, 80.0, 330.0] {
+    precondition(!P.isCenterTabHorizontalPosition(candidateMidX: x, inboxMidX: 45, barMinX: 0, barWidth: 390))
+}
 print("instance-predicates=ok")
 ''', encoding="utf-8")
     result = subprocess.run([swift, str(script)], capture_output=True, check=False, timeout=35,
