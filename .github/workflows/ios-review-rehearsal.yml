@@ -98,7 +98,9 @@ jobs:
           # Use trusted workflow-revision scripts, not scripts from the selected source.
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
-          git show "$GITHUB_SHA:ios/scripts/select_simulator.py" > "$PRIVATE_DIR/select_simulator.py"
+          # Keep the trusted simulator tool outside the evidence directory so the
+          # final step can delete evidence before waiting for CoreSimulator.
+          git show "$GITHUB_SHA:ios/scripts/select_simulator.py" > "${PRIVATE_DIR}.simulator.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
           # The tested credential driver and fixture must match the reviewed workflow revision.
           git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift \
@@ -118,7 +120,7 @@ jobs:
           /usr/bin/xcrun simctl list devices available --json > "$PRIVATE_DIR/devices.json" 2>/dev/null
           case "$REHEARSAL_DEVICE" in iphone-17e|ipad-a16) ;; *) exit 1 ;; esac
           printf '[rehearsal] device=%s\n' "$REHEARSAL_DEVICE"
-          if ! simulator_id="$(/usr/bin/python3 -I "$PRIVATE_DIR/select_simulator.py" rehearsal "$REHEARSAL_DEVICE" \
+          if ! simulator_id="$(/usr/bin/python3 -I "${PRIVATE_DIR}.simulator.py" rehearsal "$REHEARSAL_DEVICE" \
             "$PRIVATE_DIR/devices.json" "$PRIVATE_DIR/types.json" 2>/dev/null)"; then
             echo '[rehearsal] simulator=unavailable'
             exit 1
@@ -126,7 +128,7 @@ jobs:
           [[ "$simulator_id" =~ ^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$ ]]
           # Register before touching the device so always() can retry cleanup.
           printf 'SIMULATOR_ID=%s\n' "$simulator_id" >> "$GITHUB_ENV"
-          /usr/bin/python3 -I "$PRIVATE_DIR/select_simulator.py" prepare "$simulator_id" 2>/dev/null
+          exec /usr/bin/python3 -I "${PRIVATE_DIR}.simulator.py" prepare "$simulator_id" 2>/dev/null
 
       - name: Prepare published iroh App artifact
         run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
@@ -385,7 +387,7 @@ jobs:
           stop_child() {
             local pid="$1"
             kill -TERM "$pid" 2>/dev/null || true
-            if ! wait_for_exit "$pid" 10; then
+            if ! wait_for_exit "$pid" "$2"; then
               kill -KILL "$pid" 2>/dev/null || true
               wait_for_exit "$pid" 2 || return 1
             fi
@@ -398,32 +400,45 @@ jobs:
             done
             return 1
           }
+          sweep_evidence() {
+            rm -rf -- "$@" >/dev/null 2>&1 || scan=unknown
+            if evidence_remains "$@"; then
+              scan=unknown
+              rm -rf -- "$@" >/dev/null 2>&1 || true
+              if evidence_remains "$@"; then status=failed; fi
+            fi
+          }
           cleanup() {
-            # A second cancellation must not interrupt cleanup or turn the job green.
+            # The interruptible wait below stops the simulator helper on a
+            # second cancellation, rather than delaying evidence deletion.
             trap 'interrupted=1' INT TERM HUP
             unset TEST_RUNNER_REHEARSAL_PASSWORD
-            if [[ -n "$child" ]] && ! stop_child "$child"; then
+            if [[ -n "$child" ]] && ! stop_child "$child" 4; then
               scan=unknown
               status=failed
             fi
-            # Stop writers before unlinking evidence. The final always() sweep
-            # still covers an uncatchable kill or runner interruption.
-            if /usr/bin/python3 -I "$PRIVATE_DIR/select_simulator.py" cleanup "$SIMULATOR_ID" >/dev/null 2>&1; then
-              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || scan=unknown
-            else
-              scan=unknown
-              status=failed
-            fi
-            local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/password-verdict")
+            local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/password-verdict" "$PRIVATE_DIR/voice.log")
             if (( interrupted )) || [[ "$scan" != false ]]; then
               evidence+=("$PRIVATE_DIR/public-report.log")
             fi
-            rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || scan=unknown
-            if evidence_remains "${evidence[@]}"; then
-              # Re-sweep on a late write; do not publish after incomplete cleanup.
-              scan=unknown
-              rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || true
-              if evidence_remains "${evidence[@]}"; then status=failed; fi
+            # Reap the evidence writer, then sweep before any slower simctl
+            # work. Once interrupted, leave the erase for the final step.
+            sweep_evidence "${evidence[@]}"
+            if (( ! interrupted )); then
+              child=
+              trap 'interrupted=1; if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; fi' INT TERM HUP
+              /usr/bin/python3 -I "${PRIVATE_DIR}.simulator.py" cleanup-quick "$SIMULATOR_ID" >/dev/null 2>&1 &
+              child=$!
+              if (( ! interrupted )) && wait "$child" && (( ! interrupted )); then
+                printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || scan=unknown
+              else
+                if (( interrupted )); then stop_child "$child" 2 || true; fi
+                scan=unknown
+                status=failed
+              fi
+              child=
+              # Sweep again after simulator shutdown in case of late writes.
+              sweep_evidence "${evidence[@]}"
             fi
             if (( interrupted )); then scan=unknown; status=failed; fi
             if [[ "$scan" != false ]]; then
@@ -481,8 +496,24 @@ jobs:
         timeout-minutes: 4
         run: |
           set -euo pipefail
-          # Remove private evidence even if the bounded simulator cleanup fails.
-          trap 'if [ -n "${PRIVATE_DIR:-}" ]; then rm -rf -- "$PRIVATE_DIR"; fi' EXIT
-          if [ -n "${SIMULATOR_ID:-}" ]; then
-            /usr/bin/python3 -I "$PRIVATE_DIR/select_simulator.py" cleanup "$SIMULATOR_ID" 2>/dev/null
+          [[ -n "${PRIVATE_DIR:-}" ]] || exit 0
+          child=
+          interrupted=0
+          trap 'rm -rf -- "$PRIVATE_DIR"; rm -f -- "${PRIVATE_DIR}.simulator.py"' EXIT
+          trap 'interrupted=1; if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; fi' INT TERM HUP
+          # Remove evidence before touching a potentially blocked simulator.
+          rm -rf -- "$PRIVATE_DIR"
+          if (( interrupted )); then exit 1; fi
+          if [[ -n "${SIMULATOR_ID:-}" ]]; then
+            /usr/bin/python3 -I "${PRIVATE_DIR}.simulator.py" cleanup "$SIMULATOR_ID" 2>/dev/null &
+            child=$!
+            result=0
+            if (( ! interrupted )); then wait "$child" || result=$?; fi
+            if (( interrupted )); then
+              kill -TERM "$child" 2>/dev/null || true
+              # The helper reaps its detached process group before returning.
+              wait "$child" || true
+              exit 1
+            fi
+            exit "$result"
           fi

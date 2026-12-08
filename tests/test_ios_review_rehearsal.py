@@ -385,7 +385,7 @@ def test_verify_checkout_stages_workflow_revision_tools(tmp_path, wrong_revision
     staged_names = {
         "review_rehearsal.py": "report.py",
         "review_voice_probe.py": "voice.py",
-        "select_simulator.py": "select_simulator.py",
+        "select_simulator.py": private.with_suffix(".simulator.py"),
     }
     for tree, marker in ((checkout, "selected source revision"), (trusted, "trusted workflow revision")):
         scripts = tree / "ios/scripts"
@@ -460,16 +460,17 @@ SIMULATOR_UUID = "12345678-aaaa-0000-bbbb-123456789abc"
 SIMULATOR_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
 
 
-def stage_selector(directory, xcrun):
+def stage_selector(private, xcrun):
     helper = SCRIPT.with_name("select_simulator.py").read_text()
-    (directory / "select_simulator.py").write_text(helper.replace('"/usr/bin/xcrun"', repr(str(xcrun))))
+    private.with_suffix(".simulator.py").write_text(helper.replace('"/usr/bin/xcrun"', repr(str(xcrun))))
 
 
 @pytest.mark.parametrize(("token", "model", "fault", "calls"), [
     ("iphone-17e", "iPhone 17e", "", ["shutdown", "erase", "bootstatus"]),
     ("ipad-a16", "iPad (A16)", "", ["shutdown", "erase", "bootstatus"]),
     ("ipad-a16", "iPad (A16)", "unavailable", []),
-    ("ipad-a16", "iPad (A16)", "erase", ["shutdown", "erase"]),
+    ("ipad-a16", "iPad (A16)", "erase", ["shutdown", "erase", "shutdown", "erase"]),
+    ("ipad-a16", "iPad (A16)", "transient-erase", ["shutdown", "erase", "shutdown", "erase", "bootstatus"]),
     ("ipad-a16", "iPad (A16)", "bootstatus", ["shutdown", "erase", "bootstatus"]),
 ])
 def test_simulator_step_uses_only_pinned_inventory_and_registers_before_erase(tmp_path, token, model, fault, calls):
@@ -486,6 +487,13 @@ fi
 [[ "$3" == "$EXPECTED_UUID" && "$(< "$GITHUB_ENV")" == "SIMULATOR_ID=$EXPECTED_UUID" ]] || exit 2
 [[ "$2" != bootstatus || "$4" == -b ]] || exit 2
 printf '%s\\n' "$2" >> "$SIM_CALLS"
+if [[ "$FAULT:$2" == transient-erase:erase ]]; then
+  if [[ ! -e "$FIRST_ERASE" ]]; then
+    /bin/date +%s > "$FIRST_ERASE"
+    exit 1
+  fi
+  [[ $(/bin/date +%s) -ge $(($(< "$FIRST_ERASE") + 4)) ]] || exit 1
+fi
 [[ "$2" != "$FAULT" ]]
 ''')
     xcrun.chmod(0o700)
@@ -506,10 +514,12 @@ printf '%s\\n' "$2" >> "$SIM_CALLS"
     result = subprocess.run(["/bin/bash", "-c", block], capture_output=True, timeout=8, env={
         "PATH": "/usr/bin:/bin", "PRIVATE_DIR": str(private), "INVENTORY": str(tmp_path), "FAULT": fault,
         "REHEARSAL_DEVICE": token, "GITHUB_ENV": str(github_env), "SIM_CALLS": str(log), "EXPECTED_UUID": SIMULATOR_UUID,
+        "FIRST_ERASE": str(tmp_path / "first-erase"),
     })
     expected = {"unavailable": "unavailable", "erase": "erase_failed", "bootstatus": "boot_failed"}
-    output = f"[rehearsal] device={token}\n" + (f"[rehearsal] simulator={expected[fault]}\n" if fault else "")
-    assert (result.returncode, result.stdout.decode(), result.stderr) == (bool(fault), output, b"")
+    failure = expected.get(fault)
+    output = f"[rehearsal] device={token}\n" + (f"[rehearsal] simulator={failure}\n" if failure else "")
+    assert (result.returncode, result.stdout.decode(), result.stderr) == (bool(failure), output, b"")
     assert (log.read_text().splitlines() if log.exists() else []) == calls
     assert github_env.exists() == bool(calls)
 
@@ -571,6 +581,10 @@ if [[ "$2" == erase && "$WRITE_AT_CLEANUP" == 1 ]]; then
   printf 'synthetic simulator tail\\n' > "$PRIVATE_DIR/Rehearsal.xcresult/late"
 fi
 printf '%s\\n' "$2" >> "$SIM_CALLS"
+if [[ "$PAUSE_AT" == simctl ]]; then
+  printf '%s\\n' "$$" > "$READY"
+  exec /bin/sleep 60
+fi
 [[ "$2" != erase || "$ERASE_STATUS" == 0 ]]
 """,
         "rm": """#!/bin/bash
@@ -655,14 +669,17 @@ fi
         assert (result.returncode, result.stdout) == (0, prefix + b"[rehearsal] password_preflight=clean\n")
 
 
-def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, erased=True):
+def assert_credential_cleanup(env, rc, stdout, stderr, *, scan, status, erased=True, simulator_calls=None):
     assert rc == int((scan, status) != ("false", "passed"))
     assert stdout == f"[rehearsal] password_in_public_output={scan}\n"
     assert stderr == ""
     assert Path(env["GITHUB_OUTPUT"]).read_text() == f"password_scan={scan}\n"
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key not in {"GITHUB_OUTPUT", "GITHUB_ENV"})
-    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["shutdown", "erase"] * (1 if erased else 2)
-    assert sorted(p.name for p in Path(env["PRIVATE_DIR"]).iterdir()) == ["select_simulator.py"]
+    calls = Path(env["SIM_CALLS"])
+    if simulator_calls is None:
+        simulator_calls = ["shutdown", "erase"] * (1 if erased else 2)
+    assert (calls.read_text().splitlines() if calls.exists() else []) == simulator_calls
+    assert not list(Path(env["PRIVATE_DIR"]).iterdir())
     if erased:
         assert Path(env["GITHUB_ENV"]).read_text() == "SIMULATOR_ID=\n"
     else:
@@ -714,7 +731,8 @@ def test_credential_step_cleans_up_when_interrupted(credential_step, signum, pha
             except ProcessLookupError:
                 pass
             raise
-    assert_credential_cleanup(env, shell.returncode, stdout, stderr, scan="unknown", status="failed")
+    assert_credential_cleanup(env, shell.returncode, stdout, stderr, scan="unknown", status="failed",
+                              erased=False, simulator_calls=[])
 
 
 def test_final_cleanup_sweeps_interrupted_run_even_when_simulator_erase_fails(credential_step):
@@ -728,7 +746,55 @@ def test_final_cleanup_sweeps_interrupted_run_even_when_simulator_erase_fails(cr
     run = subprocess.run(["/bin/bash", "-c", final], env=env, text=True, capture_output=True, timeout=8)
     assert (run.returncode, run.stdout, run.stderr) == (1, "[rehearsal] simulator=erase_failed\n", "")
     assert not private.exists()
+    assert not private.with_suffix(".simulator.py").exists()
     assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["shutdown", "erase"] * 2
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("phase", ["signin", "final"])
+def test_erase_cancellation_reaps_simctl_after_early_evidence_sweep(credential_step, signum, phase):
+    env, sign_in, final = credential_step
+    env["PAUSE_AT"] = "simctl"
+    private = Path(env["PRIVATE_DIR"])
+    selector = private.with_suffix(".simulator.py")
+    (private / "voice.log").write_text(MARKER)
+    if phase == "final":
+        env.pop("TEST_RUNNER_REHEARSAL_PASSWORD")
+        (private / "raw-rehearsal.log").write_text(MARKER)
+        (private / "Rehearsal.xcresult").mkdir()
+    with subprocess.Popen(["/bin/bash", "-c", sign_in if phase == "signin" else final], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as shell:
+        simctl_pid = None
+        try:
+            deadline = time.monotonic() + 4
+            ready = Path(env["READY"])
+            while not ready.exists() and shell.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            simctl_pid = int(ready.read_text())
+            if phase == "final":
+                assert not private.exists()
+            else:
+                assert not any((private / name).exists() for name in ("raw-rehearsal.log", "Rehearsal.xcresult", "voice.log"))
+            # GitHub signals the step entry process first; the detached child never sees this directly.
+            shell.send_signal(signum)
+            stdout, stderr = shell.communicate(timeout=5)
+            with pytest.raises(ProcessLookupError):
+                os.kill(simctl_pid, 0)
+        finally:
+            if shell.poll() is None:
+                os.killpg(shell.pid, signal.SIGKILL)
+            if simctl_pid is not None:
+                try:
+                    os.killpg(simctl_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    if phase == "signin":
+        assert_credential_cleanup(env, shell.returncode, stdout, stderr, scan="unknown", status="failed",
+                                  erased=False, simulator_calls=["shutdown"])
+    else:
+        assert (shell.returncode, stdout, stderr) == (1, "", "")
+        assert not private.exists() and not selector.exists()
+        assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["shutdown"]
 
 
 @pytest.mark.parametrize(("sha", "valid"), [

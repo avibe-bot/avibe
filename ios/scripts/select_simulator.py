@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 
 UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
@@ -34,20 +35,67 @@ def select_simulator(inventory_path: Path, *, runtime: str, device: str, types_p
     return candidates[0]
 
 
-def simctl(timeout: int, *args: str) -> bool:
-    try:
-        with subprocess.Popen(["/usr/bin/xcrun", "simctl", *args], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True) as child:
-            try:
-                return child.wait(timeout=timeout) == 0
-            except subprocess.TimeoutExpired:
+class SimulatorCommands:
+    def __init__(self):
+        self.interrupted = False
+
+    def interrupt(self, _signum, _frame):
+        # Do not raise in Popen: it must return the new PID even if interrupted.
+        self.interrupted = True
+
+    def simctl(self, timeout: int, *args: str) -> bool:
+        if self.interrupted:
+            return False
+        try:
+            child = subprocess.Popen(["/usr/bin/xcrun", "simctl", *args], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            return False
+        deadline = time.monotonic() + timeout
+        try:
+            while not self.interrupted:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    return child.wait(timeout=min(0.1, remaining)) == 0 and not self.interrupted
+                except subprocess.TimeoutExpired:
+                    continue
+            return False
+        finally:
+            if child.returncode is None:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                return False
-    except OSError:
-        return False
+                child.wait()
+
+    def settle(self, seconds: int) -> None:
+        deadline = time.monotonic() + seconds
+        while not self.interrupted and (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(0.1, remaining))
+
+    def run(self, action: str, udid: str) -> int:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, self.interrupt)
+        timeout = 8 if action == "cleanup-quick" else 30
+        self.simctl(timeout, "shutdown", udid)
+        erased = self.simctl(timeout, "erase", udid)
+        if not erased and not self.interrupted:
+            # CoreSimulator can still be shutting down after the command returns.
+            self.settle(5)
+            self.simctl(timeout, "shutdown", udid)
+            erased = self.simctl(timeout, "erase", udid)
+        if self.interrupted:
+            return 1
+        if not erased:
+            print("[rehearsal] simulator=erase_failed")
+            return 1
+        if action == "prepare" and not self.simctl(150, "bootstatus", udid, "-b"):
+            if not self.interrupted:
+                print("[rehearsal] simulator=boot_failed")
+            return 1
+        return int(self.interrupted)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,23 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         print(select_simulator(Path(inventory), types_path=Path(types),
                                runtime="com.apple.CoreSimulator.SimRuntime.iOS-27-2", device=REHEARSAL_MODELS[token]))
         return 0
-    if len(args) == 2 and args[0] in {"prepare", "cleanup"}:
+    if len(args) == 2 and args[0] in {"prepare", "cleanup", "cleanup-quick"}:
         action, udid = args
         if not UUID.fullmatch(udid):
             return 1
-        # Match the Send probe: erase before boot; retry shutdown/erase once on cleanup.
-        simctl(45, "shutdown", udid)
-        erased = simctl(45, "erase", udid)
-        if action == "cleanup" and not erased:
-            simctl(45, "shutdown", udid)
-            erased = simctl(45, "erase", udid)
-        if not erased:
-            print("[rehearsal] simulator=erase_failed")
-            return 1
-        if action == "prepare" and not simctl(150, "bootstatus", udid, "-b"):
-            print("[rehearsal] simulator=boot_failed")
-            return 1
-        return 0
+        return SimulatorCommands().run(action, udid)
     if len(args) != 1:
         raise SystemExit("Usage: select_simulator.py <simctl-devices-json>")
     runtime = os.environ.get("IOS_SIMULATOR_RUNTIME", "com.apple.CoreSimulator.SimRuntime.iOS-27-2")

@@ -31,6 +31,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let demoEmail = "demo@avibe.bot"
     private static let host = "demo-app.avibe.bot"
     private static let done = "Done"
+    private static let newSessionPlaceholder = "Describe what you want the agent to do…"
     private static let launchLanguage = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
     // Public XCTest predicate query against XCElementSnapshot's keyboard-focus attribute
     // (no private selector or KVC call). If focus cannot be proven, typing is skipped.
@@ -82,6 +83,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let app = XCUIApplication(bundleIdentifier: avibeBundleID)
         let web = app.webViews.firstMatch
         let marker = "rehearsal-" + UUID().uuidString.lowercased().prefix(8)
+        let message = "Hello! Please reply with the code \(marker)."
         var launched = false
         defer { if launched { app.terminate() } }
 
@@ -110,17 +112,30 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             openNewConversation(in: web)
         }
         step(.sendMessage) {
-            guard let box = newSessionComposer(in: web), isEmpty(box), markerCount(marker, in: web) == 0,
+            let sheetTitle = text("New session", in: web)
+            guard sheetTitle.exists,
+                  let box = newSessionComposer(in: web, below: sheetTitle),
+                  box.isEnabled,
+                  let initialSend = sheetSendButton(in: web, below: sheetTitle),
+                  !initialSend.isEnabled,
+                  exactMessageStaticTextCount(message, in: web) == 0,
+                  markerCount(marker, in: web) == 0,
                   tap(box, within: 10) else { return (.failed, .notHittable) }
-            box.typeText("Hello! Please reply with the code \(marker).")
-            // Deliberately no coordinates, keyboard Return, retry of Send, or alternative send.
-            guard tapSendOnce(in: web, within: 10) else { return (.failed, .notHittable) }
+            box.typeText(message)
+            // Re-identify by exact typed draft while the New session sheet stays open (a locator
+            // that matched value == placeholder no longer matches after typing), then tap the
+            // sheet's own unique Send button once. No coordinates, Return, retry, or fallback send.
+            guard tapSheetSendOnceAfterDraft(message, in: web, below: sheetTitle, within: 10) else {
+                return (.failed, .notHittable)
+            }
             return awaitCondition(30) {
-                guard !text("New session", in: web).exists,
-                      web.buttons["Back"].firstMatch.exists,
-                      let emptied = chatComposer(in: web), isEmpty(emptied) else { return false }
-                // The Agent may have already replied before the next accessibility poll.
-                return markerCount(marker, in: web) >= 1
+                let back = web.buttons["Back"].firstMatch
+                guard !sheetTitle.exists,
+                      back.exists,
+                      let chatBox = chatComposer(in: web) else { return false }
+                // Confirm the exact full sent line appears as static text in the chat transcript
+                // between the header Back control and the bottom composer.
+                return transcriptExactMessageCount(message, in: web, below: back, above: chatBox) >= 1
             } ? (.passed, .ok) : (.failed, .noBubble)
         }
         step(.agentReply) {
@@ -360,11 +375,16 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         // `NewSessionSheet` automatically selects `projects[0]` and the default agent once loaded;
         // if no project is available or loading fails, fail closed instead of guessing.
         let sheetReady = awaitCondition(15) {
-            guard text("New session", in: web).exists,
+            let sheetTitle = text("New session", in: web)
+            guard sheetTitle.exists,
                   !text("Couldn't load projects — close and reopen to retry.", in: web).exists,
                   !text("No projects yet — add one before starting a chat", in: web).exists,
-                  let box = newSessionComposer(in: web) else { return false }
-            return box.isEnabled && isEmpty(box)
+                  let box = newSessionComposer(in: web, below: sheetTitle),
+                  box.isEnabled,
+                  let send = sheetSendButton(in: web, below: sheetTitle) else { return false }
+            // Avoid an AX emptiness/placeholderValue gate; an initially disabled Send button
+            // proves the newly opened sheet holds no retained draft before typing.
+            return !send.isEnabled
         }
         return sheetReady ? (.passed, .ok) : (.failed, .newConversationUnavailable)
     }
@@ -411,24 +431,107 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return matchingComposer(hint, in: web)
     }
 
-    private func newSessionComposer(in web: XCUIElement) -> XCUIElement? {
-        let placeholder = "Describe what you want the agent to do…"
-        let hint = NSPredicate(format: "label == %@ OR placeholderValue == %@", placeholder, placeholder)
-        return matchingComposer(hint, in: web)
+    private func newSessionComposer(in web: XCUIElement, below sheetTitle: XCUIElement) -> XCUIElement? {
+        // Scope to the open "New session" sheet and require a unique text control matching the
+        // exact closed placeholder across label, placeholderValue, or value (without requiring
+        // placeholderValue to be populated by WebKit).
+        guard sheetTitle.exists else { return nil }
+        let hint = NSPredicate(
+            format: "label == %@ OR placeholderValue == %@ OR value == %@",
+            Self.newSessionPlaceholder, Self.newSessionPlaceholder, Self.newSessionPlaceholder
+        )
+        return uniqueSheetTextControl(matching: hint, in: web, below: sheetTitle)
+    }
+
+    private func hasUniqueTypedNewSessionDraft(
+        _ message: String,
+        in web: XCUIElement,
+        below sheetTitle: XCUIElement
+    ) -> Bool {
+        let draft = NSPredicate(format: "value == %@", message)
+        return uniqueSheetTextControl(matching: draft, in: web, below: sheetTitle) != nil
+    }
+
+    private func uniqueSheetTextControl(
+        matching predicate: NSPredicate,
+        in web: XCUIElement,
+        below sheetTitle: XCUIElement
+    ) -> XCUIElement? {
+        guard sheetTitle.exists else { return nil }
+        let views = web.textViews.matching(predicate)
+        let fields = web.textFields.matching(predicate)
+        let viewCount = views.count
+        let fieldCount = fields.count
+        guard viewCount + fieldCount == 1 else { return nil }
+        let candidate = viewCount == 1 ? views.firstMatch : fields.firstMatch
+        let titleFrame = sheetTitle.frame
+        let candidateFrame = candidate.frame
+        if validFrame(titleFrame), validFrame(candidateFrame), candidateFrame.minY < titleFrame.minY {
+            return nil
+        }
+        return candidate.exists ? candidate : nil
+    }
+
+    private func sheetSendButton(in web: XCUIElement, below sheetTitle: XCUIElement) -> XCUIElement? {
+        guard sheetTitle.exists else { return nil }
+        let titleFrame = sheetTitle.frame
+        let sends = web.buttons.matching(NSPredicate(format: "label == %@", "Send"))
+            .allElementsBoundByIndex.filter { button in
+                guard button.exists else { return false }
+                let frame = button.frame
+                if validFrame(titleFrame), validFrame(frame), frame.minY < titleFrame.minY {
+                    return false
+                }
+                return true
+            }
+        return sends.count == 1 ? sends[0] : nil
+    }
+
+    private func tapSheetSendOnceAfterDraft(
+        _ message: String,
+        in web: XCUIElement,
+        below sheetTitle: XCUIElement,
+        within seconds: TimeInterval
+    ) -> Bool {
+        awaitCondition(seconds) {
+            guard sheetTitle.exists,
+                  hasUniqueTypedNewSessionDraft(message, in: web, below: sheetTitle),
+                  let send = sheetSendButton(in: web, below: sheetTitle),
+                  hittable(send) else { return false }
+            send.tap()
+            return true
+        }
+    }
+
+    private func exactMessageStaticTextCount(_ message: String, in web: XCUIElement) -> Int {
+        let match = NSPredicate(format: "label == %@ OR value == %@", message, message)
+        return web.staticTexts.matching(match).count
+    }
+
+    private func transcriptExactMessageCount(
+        _ message: String,
+        in web: XCUIElement,
+        below headerControl: XCUIElement,
+        above composer: XCUIElement
+    ) -> Int {
+        let viewport = web.frame
+        let headerFrame = headerControl.frame
+        let composerFrame = composer.frame
+        guard validFrame(viewport), validFrame(headerFrame), validFrame(composerFrame),
+              headerFrame.maxY < composerFrame.minY else { return 0 }
+        let match = NSPredicate(format: "label == %@ OR value == %@", message, message)
+        return web.staticTexts.matching(match).allElementsBoundByIndex.filter { element in
+            let frame = element.frame
+            return validFrame(frame)
+                && viewport.insetBy(dx: -2, dy: -2).contains(frame)
+                && frame.minY >= headerFrame.maxY
+                && frame.maxY <= composerFrame.minY
+        }.count
     }
 
     private func matchingComposer(_ predicate: NSPredicate, in web: XCUIElement) -> XCUIElement? {
         [web.textViews.matching(predicate).firstMatch, web.textFields.matching(predicate).firstMatch]
             .first { $0.exists }
-    }
-
-    private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval) -> Bool {
-        let sends = web.buttons.matching(NSPredicate(format: "label == %@", "Send"))
-        return awaitCondition(seconds) {
-            guard let button = sends.allElementsBoundByIndex.first(where: hittable) else { return false }
-            button.tap()
-            return true
-        }
     }
 
     private func isEmpty(_ box: XCUIElement) -> Bool {
