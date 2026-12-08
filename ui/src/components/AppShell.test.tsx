@@ -1688,3 +1688,69 @@ it('shows the startup disk-space refusal under Stopped in the Web sidebar and om
     status.startup_refusal = undefined;
   }
 });
+
+it('keeps the mobile page glow on the non-scrolling shell instead of the scrolling main', () => {
+  viewport.isDesktop = false;
+  for (const path of ['/vaults', '/agents', '/inbox', '/projects']) {
+    const view = render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="*" element={<div />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    const main = view.container.querySelector('main#app-shell-scroll')!;
+    const shell = main.parentElement!;
+    expect(shell.className.split(/\s+/)).toContain('max-md:page-glow-console');
+    expect(shell.className.split(/\s+/)).toContain('md:bg-background');
+    expect(main.className.split(/\s+/)).toContain('md:page-glow-console');
+    expect(main.className.split(/\s+/)).not.toContain('page-glow-console');
+    cleanup();
+  }
+
+  const homeView = render(
+    <MemoryRouter initialEntries={['/']}>
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route index element={<div />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  const homeMain = homeView.container.querySelector('main#app-shell-scroll')!;
+  const homeShell = homeMain.parentElement!;
+  expect(homeShell.className.split(/\s+/)).toContain('bg-background');
+  expect(homeShell.className).not.toContain('page-glow-');
+  expect(homeMain.className.split(/\s+/)).toContain('bg-background');
+  expect(homeMain.className).not.toContain('page-glow-');
+  cleanup();
+
+  // Settings opened over Home must still take the settings glow on phones.
+  const homeOrigin = {
+    historyIndex: 0,
+    location: { pathname: '/', search: '', hash: '', state: null, key: 'home-origin' },
+  };
+  const settingsOverHome = render(
+    <MemoryRouter
+      initialEntries={[
+        '/',
+        { pathname: '/settings/general', state: settingsOverlayStateForOrigin(homeOrigin, null) },
+      ]}
+      initialIndex={1}
+    >
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route path="settings/general" element={<div />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  const settingsMain = settingsOverHome.container.querySelector('main#app-shell-scroll')!;
+  const settingsShell = settingsMain.parentElement!;
+  expect(settingsShell.className.split(/\s+/)).toContain('max-md:page-glow-settings');
+  expect(settingsShell.className.split(/\s+/)).toContain('md:bg-background');
+  expect(settingsMain.className.split(/\s+/)).toContain('md:page-glow-settings');
+  expect(settingsMain.className.split(/\s+/)).not.toContain('page-glow-settings');
+});
