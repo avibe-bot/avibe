@@ -41,30 +41,32 @@ const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultReq
   const handoff = useVaultPasskeyHandoff();
   const reviewInBrowser = !isProvision && handoff !== null && vaultApprovalNeedsPasskey(r);
   return (
-    <div className="flex items-center gap-3.5 rounded-xl border border-gold/40 bg-gold/[0.06] px-4 py-3">
-      <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-gold/10 text-gold-ink">
-        <Icon className="size-4" />
-      </div>
-      <div className="flex min-w-0 flex-col gap-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="truncate font-mono text-sm font-semibold">{r.secret_name ?? (vaultRequestNeedsFullRead(r) ? t('vaults.requests.detailsOnReview') : '')}</span>
-          <Badge variant="info">
-            {isProvision ? t('vaults.requests.provision') : isSign ? t('vaults.requests.sign') : isDelete ? t('vaults.requests.delete') : t('vaults.requests.access')}
-          </Badge>
-          {isProtected ? <Badge variant="warning">{t('vaults.protected')}</Badge> : null}
+    <div className="flex flex-col gap-2 rounded-xl border border-gold/40 bg-gold/[0.06] px-3.5 py-2.5 sm:flex-row sm:items-center sm:gap-3.5 sm:px-4 sm:py-3">
+      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center sm:gap-3.5">
+        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-gold/10 text-gold-ink">
+          <Icon className="size-4" />
         </div>
-        <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
-          <Clock className="size-3 shrink-0" />
-          <span className="shrink-0">{isProvision ? t('vaults.requests.waitingForValue') : t('vaults.requests.waiting')}</span>
-          {session ? (
-            <>
-              <span aria-hidden className="size-[3px] shrink-0 rounded-full bg-current" />
-              <VaultRequestSessionLink session={session} />
-            </>
-          ) : null}
-        </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="min-w-0 truncate font-mono text-sm font-semibold">{r.secret_name ?? (vaultRequestNeedsFullRead(r) ? t('vaults.requests.detailsOnReview') : '')}</span>
+            <Badge variant="info">
+              {isProvision ? t('vaults.requests.provision') : isSign ? t('vaults.requests.sign') : isDelete ? t('vaults.requests.delete') : t('vaults.requests.access')}
+            </Badge>
+            {isProtected ? <Badge variant="warning">{t('vaults.protected')}</Badge> : null}
+          </div>
+          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
+            <Clock className="size-3 shrink-0" />
+            <span className="shrink-0">{isProvision ? t('vaults.requests.waitingForValue') : t('vaults.requests.waiting')}</span>
+            {session ? (
+              <>
+                <span aria-hidden className="size-[3px] shrink-0 rounded-full bg-current" />
+                <VaultRequestSessionLink session={session} />
+              </>
+            ) : null}
+          </span>
+        </div>
       </div>
-      <div className="ml-auto shrink-0">
+      <div className="flex shrink-0 items-center justify-end pl-12 sm:ml-auto sm:pl-0">
         {reviewInBrowser ? (
           <Button size="sm" onClick={() => openVaultsInBrowser({ kind: 'request', requestId: r.id })}>
             {t('vaults.requests.reviewInBrowser')}
@@ -72,7 +74,7 @@ const RequestRow: React.FC<{ request: VaultRequest; onReview: (request: VaultReq
           </Button>
         ) : (
           <Button size="sm" onClick={() => onReview(r)}>
-            {isProvision ? t('vaults.request.provide') : t('vaults.requests.review')}
+            {isProvision ? t('vaults.requests.provideAction') : t('vaults.requests.review')}
           </Button>
         )}
       </div>
@@ -160,34 +162,41 @@ const DeviceScheduleRequestRow: React.FC<{
   };
 
   return (
-    <div className="flex items-center gap-3.5 rounded-xl border border-gold/40 bg-gold/[0.06] px-4 py-3">
+    <div className="flex flex-col gap-2 rounded-xl border border-gold/40 bg-gold/[0.06] px-3.5 py-2.5 sm:flex-row sm:items-center sm:gap-3.5 sm:px-4 sm:py-3">
+      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center sm:gap-3.5">
+        <div
+          className={cn(
+            'flex size-9 shrink-0 items-center justify-center rounded-lg',
+            isAlarm ? 'bg-gold/10 text-gold-ink' : 'bg-cyan/15 text-cyan-ink',
+          )}
+        >
+          <Icon className="size-4" />
+        </div>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="min-w-0 truncate text-sm font-semibold text-foreground">{r.title}</span>
+            <Badge variant="info">
+              {isAlarm ? t('vaults.requests.deviceAlarm') : t('vaults.requests.deviceReminder')}
+            </Badge>
+          </div>
+          <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
+            <Clock className="size-3 shrink-0" />
+            <span className="shrink-0 tabular-nums">{whenText}</span>
+            {session ? (
+              <>
+                <span aria-hidden className="size-[3px] shrink-0 rounded-full bg-current" />
+                <VaultRequestSessionLink session={session} />
+              </>
+            ) : null}
+          </span>
+        </div>
+      </div>
       <div
         className={cn(
-          'flex size-9 shrink-0 items-center justify-center rounded-lg',
-          isAlarm ? 'bg-gold/10 text-gold-ink' : 'bg-cyan/15 text-cyan-ink',
+          'flex shrink-0 items-center pl-12 sm:ml-auto sm:justify-end sm:pl-0',
+          canOpenNatively ? 'justify-end' : 'justify-start',
         )}
       >
-        <Icon className="size-4" />
-      </div>
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="truncate text-sm font-semibold text-foreground">{r.title}</span>
-          <Badge variant="info">
-            {isAlarm ? t('vaults.requests.deviceAlarm') : t('vaults.requests.deviceReminder')}
-          </Badge>
-        </div>
-        <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
-          <Clock className="size-3 shrink-0" />
-          <span className="shrink-0 tabular-nums">{whenText}</span>
-          {session ? (
-            <>
-              <span aria-hidden className="size-[3px] shrink-0 rounded-full bg-current" />
-              <VaultRequestSessionLink session={session} />
-            </>
-          ) : null}
-        </span>
-      </div>
-      <div className="ml-auto shrink-0">
         {canOpenNatively ? (
           <Button size="sm" disabled={opening} onClick={() => { void handleConfirm(); }}>
             {t('vaults.requests.deviceConfirm')}

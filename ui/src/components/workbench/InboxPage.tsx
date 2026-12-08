@@ -347,7 +347,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
 
   return (
-    <div ref={listRef} className="mx-auto flex w-full max-w-4xl flex-col gap-6 pb-2 md:pt-2">
+    <div ref={listRef} className="mx-auto flex w-full max-w-4xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2">
       {/* Header. A phone's tab page has none: the brand header and the tab bar say
           where you are, and Refresh rides at the end of the toolbar below. */}
       <div className="hidden flex-wrap items-center gap-4 md:flex">
@@ -427,16 +427,18 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
             { id: 'all', label: t('workbench.inbox.filterAll'), icon: Filter },
           ]}
         />
-        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto sm:justify-end">
+        <div className="flex min-w-0 flex-nowrap items-center gap-1.5 sm:ml-auto sm:flex-wrap sm:justify-end sm:gap-2">
           <Popover open={notificationsOpen} onOpenChange={setNotificationsOpen}>
             <PopoverTrigger asChild>
               <button
                 type="button"
-                className="flex shrink-0 items-center gap-1.5 rounded-md border border-edge px-3 py-1.5 text-[12px] font-semibold text-foreground transition bg-field hover:bg-field-hover"
+                className="flex min-w-0 items-center gap-1.5 rounded-md border border-edge px-2.5 py-1.5 text-[12px] font-semibold text-foreground transition bg-field hover:bg-field-hover sm:shrink-0 sm:px-3"
               >
-                <NotificationIcon className={clsx('size-3.5', notification === 'off' && 'text-muted')} />
-                {t('workbench.notifications.button', { mode: t(`workbench.notifications.mode.${notification}`) })}
-                <ChevronDown className="size-3 text-muted" />
+                <NotificationIcon className={clsx('size-3.5 shrink-0', notification === 'off' && 'text-muted')} />
+                <span className="truncate">
+                  {t('workbench.notifications.button', { mode: t(`workbench.notifications.mode.${notification}`) })}
+                </span>
+                <ChevronDown className="size-3 shrink-0 text-muted" />
               </button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-[320px] p-3">
@@ -449,13 +451,13 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
               onClick={onMarkAllRead}
               disabled={totalUnread === 0}
               className={clsx(
-                'flex shrink-0 items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] font-semibold transition',
+                'flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-[12px] font-semibold transition sm:px-3',
                 totalUnread === 0
                   ? 'cursor-not-allowed border-edge text-muted bg-field hover:bg-field-hover'
                   : 'border-mint/30 bg-mint/[0.06] text-mint-ink hover:bg-mint/[0.12]',
               )}
             >
-              <CheckCheck className="size-3.5" />
+              <CheckCheck className="size-3.5 shrink-0" />
               {t('workbench.inbox.markAllRead')}
             </button>
           )}
@@ -468,7 +470,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
             disabled={loading}
             aria-label={t('workbench.inbox.refresh')}
             title={t('workbench.inbox.refresh')}
-            className="ml-auto size-8 text-muted hover:text-foreground md:hidden"
+            className="ml-auto size-8 shrink-0 text-muted hover:text-foreground md:hidden"
           >
             <RefreshCw className={clsx('size-4', refreshing && 'animate-spin')} />
           </Button>
@@ -481,7 +483,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
       ) : showFailed ? (
         <div
           role="alert"
-          className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-surface px-6 py-16 text-center"
+          className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-surface px-6 py-8 text-center sm:py-16"
         >
           <div className="text-[13px] text-muted">{t('workbench.inbox.loadError')}</div>
           <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={loading}>
@@ -490,7 +492,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
           </Button>
         </div>
       ) : showEmpty ? (
-        <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-surface px-6 py-16 text-center">
+        <div className="flex flex-col items-center gap-2.5 rounded-2xl border border-dashed border-border bg-surface px-6 py-8 text-center sm:gap-3 sm:py-16">
           <CheckCheck className="size-8 text-mint-ink" />
           <div className="text-[15px] font-semibold text-foreground">
             {filter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
