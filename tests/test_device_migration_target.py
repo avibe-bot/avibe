@@ -9,6 +9,12 @@ from storage import migrations
 from storage.device_migration_target import device_boundary
 
 
+@pytest.fixture
+def original_cut_graph(monkeypatch, tmp_path):
+    from tests.fixtures.registry_positions import install_parent_writer
+    install_parent_writer(monkeypatch, tmp_path, through_cut=True)
+
+
 @pytest.mark.parametrize('existing', [False, True], ids=['fresh', 'existing-parent'])
 @pytest.mark.parametrize('requested', ['head', 'explicit-cut'])
 def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing):
@@ -61,7 +67,7 @@ def test_cli_stamp_inspection_opens_existing_registry_read_only(tmp_path, monkey
     assert cli._current_sqlite_revision() is None and not path.exists()
 
 
-def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path):
+def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path, original_cut_graph):
     db = tmp_path / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     parent = graph.get_revision(device_boundary(graph).down_revision)
@@ -75,7 +81,7 @@ def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path):
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(previous,)]
 
 
-def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypatch):
+def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypatch, original_cut_graph):
     import shutil
 
     db = tmp_path / 'vibe.sqlite'
@@ -428,7 +434,7 @@ def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry, releas
 
 
 @pytest.mark.parametrize('read_only', [False, True])
-def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, monkeypatch, read_only):
+def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, monkeypatch, read_only, original_cut_graph):
     from sqlalchemy import event
 
     from config import paths
@@ -497,7 +503,7 @@ def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_
         dispose_cached_sqlite_engines(db)
 
 
-def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path, monkeypatch):
+def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path, monkeypatch, original_cut_graph):
     from config import paths
     from core.mobile_health_contract import MobileError
     from storage import device_cutover as cut
