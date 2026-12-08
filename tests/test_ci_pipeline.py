@@ -203,10 +203,17 @@ def test_unit_shard_lanes_run_planned_files_concurrently_and_fail_closed(tmp_pat
     assert {line.split()[1] for line in finished} == {"0]", "1]"}
     assert result.stdout.count("test_meets_the_other_lane PASSED") == 2
     assert "test_sigint_keeps_python_default PASSED" in result.stdout
-    # The relay preserves order within a lane, not between lanes.
-    lane_zero = [line for line in result.stdout.splitlines() if line.startswith("[lane 0] ")]
-    assert lane_zero[-2:] == ["[lane 0] FAILED files:", "[lane 0]   tests/test_fails.py"]
-    assert "Failed lane(s): [0]." in result.stdout
+    # The relay preserves order within a lane, not between lanes. Under dynamic
+    # work-stealing, whichever lane picks up test_fails.py reports it last.
+    failed_lanes = [
+        slot for slot in (0, 1)
+        if f"[lane {slot}]   tests/test_fails.py" in result.stdout.splitlines()
+    ]
+    assert len(failed_lanes) == 1, result.stdout
+    fail_slot = failed_lanes[0]
+    fail_lane_lines = [line for line in result.stdout.splitlines() if line.startswith(f"[lane {fail_slot}] ")]
+    assert fail_lane_lines[-2:] == [f"[lane {fail_slot}] FAILED files:", f"[lane {fail_slot}]   tests/test_fails.py"]
+    assert f"Failed lane(s): [{fail_slot}]." in result.stdout
 
 
 def _metrics(result) -> list[dict]:
@@ -449,8 +456,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     check_steps = [step for step in checks["steps"] if "run" in step]
     ui_check_steps = [step for step in check_steps if step.get("working-directory") == "ui"]
     desktop_check_steps = [step for step in check_steps if step.get("working-directory") == "desktop"]
+    python_contract_steps = [
+        step for step in check_steps
+        if step.get("name") == "Verify UI-wide Python contracts when Python shards are skipped"
+    ]
     build_steps = [step for step in build["steps"] if step.get("working-directory") == "ui"]
-    assert len(ui_check_steps) + len(desktop_check_steps) == len(check_steps)
+    assert len(ui_check_steps) + len(desktop_check_steps) + len(python_contract_steps) == len(check_steps)
+    assert len(python_contract_steps) == 1
+    assert python_contract_steps[0]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'"
+    assert not python_contract_steps[0].get("continue-on-error")
     assert len(desktop_check_steps) == 1
     desktop_step = desktop_check_steps[0]
     assert desktop_step["if"] == "needs.changes.outputs.desktop_bootstrap == 'run'"
@@ -480,6 +494,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert ui_scripts["typecheck:e2e"] == "node scripts/typecheck-e2e.mjs"
     assert build_commands.count("npm run build") == 1
     assert "npm ci" in build_commands
+    python_fallback_if = "fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'"
     for name, job in (("ui-checks", checks), ("build-linux-artifacts", build)):
         assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert not job.get("continue-on-error")
@@ -487,7 +502,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
         assert all(
             not step.get("if")
             for step in job["steps"]
-            if not (name == "ui-checks" and step is desktop_step)
+            if not (name == "ui-checks" and (step is desktop_step or step.get("if") == python_fallback_if))
         )
     assert browsers["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['ui-browser-checks'] == 'run'"
     assert not browsers.get("continue-on-error")
