@@ -97,12 +97,32 @@ def test_scan_and_publish_closed_instance_landing(tmp_path, landing, account):
     scan = subprocess.run([sys.executable, "-I", str(SCRIPT), "scan-password", str(tmp_path), "failed"],
                           env={"TEST_RUNNER_REHEARSAL_PASSWORD": MARKER}, capture_output=True, check=False)
     assert (scan.returncode, scan.stdout, scan.stderr) == (0, b"false\n", b"")
+    (tmp_path / "raw-rehearsal.log").unlink()
+    (tmp_path / "voice.log").unlink()
     report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), "success", "success", "false"],
                             capture_output=True, check=False)
     assert (report.returncode, report.stderr) == (1, b"")
     assert report.stdout == (tmp_path / "public-report.log").read_bytes()
     assert report.stdout.splitlines(keepends=True)[OPEN_INSTANCE + 1] == row
     assert report.stdout.endswith(b"overall=failed failed_step=open_instance\n")
+
+
+def test_password_scan_covers_instance_observation_suffix(tmp_path):
+    row = (b"[rehearsal] step=open_instance result=failed ms=42 detail=wrong_landing"
+           b" landing=sign_in_page account_signed_in=unknown\n")
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    # This synthetic password occurs only in the new observation fields.
+    scan = subprocess.run([sys.executable, "-I", str(SCRIPT), "scan-password", str(tmp_path), "failed"],
+                          env={"TEST_RUNNER_REHEARSAL_PASSWORD": "sign_in_page account_signed_in=unknown"},
+                          capture_output=True, check=False)
+    assert (scan.returncode, scan.stdout, scan.stderr) == (1, b"true\n", b"")
+    assert not (tmp_path / "public-report.log").exists()
+    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), "success", "success", "true"],
+                            capture_output=True, check=False)
+    assert (report.returncode, report.stderr) == (1, b"")
+    assert b"detail=password_scan_blocked\n" in report.stdout
+    assert b" landing=" not in report.stdout and b" account_signed_in=" not in report.stdout
 
 
 @pytest.mark.parametrize("field", (b"landing", b"account_signed_in"))

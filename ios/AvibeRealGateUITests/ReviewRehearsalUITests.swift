@@ -62,9 +62,16 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let keyboardFocusPredicate = NSPredicate(format: "hasKeyboardFocus == true")
     private var failed = false
     private var issueCount = 0
+    private var diagnosticObservationActive = false
+
+    private final class IssueFlag: @unchecked Sendable {
+        var raised = false
+    }
 
     override func record(_ issue: XCTIssue) {
-        issueCount += 1
+        if !diagnosticObservationActive {
+            issueCount += 1
+        }
         super.record(issue)
     }
 
@@ -141,9 +148,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 openObservation = OpenInstanceObservation(landing: .other, accountSignedIn: .unknown)
                 return (.failed, .testIssue)
             }
-            let landing = classifyFailedOpenLanding(in: app, web: web)
-            openObservation = OpenInstanceObservation(landing: landing, accountSignedIn: .unknown)
-            let signedIn = observeAccountSignedIn(in: app, web: web)
+            // The open already failed cleanly (`wrong_landing`). Isolate extra read-only
+            // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
+            // cannot overwrite `wrong_landing` with `test_issue`.
+            let landing = runDiagnosticObservation(fallback: OpenLanding.other) { _ in
+                classifyFailedOpenLanding(in: app, web: web)
+            }
+            let signedIn = runDiagnosticObservation(fallback: AccountSignedIn.unknown) { flag in
+                observeAccountSignedIn(in: app, web: web, issueFlag: flag)
+            }
             openObservation = OpenInstanceObservation(landing: landing, accountSignedIn: signedIn)
             return (.failed, .wrongLanding)
         }
@@ -424,33 +437,89 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             && web.buttons["Account and data"].firstMatch.exists
     }
 
+    /// Runs a failure-only read-only AX observation in a narrow non-strict `XCTExpectFailure`
+    /// scope so diagnostic query issues never overwrite an already established `wrong_landing`.
+    private func runDiagnosticObservation<T>(fallback: T, _ body: (IssueFlag) -> T) -> T {
+        let flag = IssueFlag()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { _ in
+            flag.raised = true
+            return true
+        }
+        let continuing = continueAfterFailure
+        let previousDiagnostic = diagnosticObservationActive
+        continueAfterFailure = true
+        diagnosticObservationActive = true
+        defer {
+            diagnosticObservationActive = previousDiagnostic
+            continueAfterFailure = continuing
+        }
+        let result = XCTExpectFailure(
+            "open_instance post-failure landing/account observation is diagnostic only",
+            options: options
+        ) {
+            body(flag)
+        }
+        return flag.raised ? fallback : result
+    }
+
+    /// Scoped lookup for the native `RuntimeOpenAwaitingUserBanner` Cancel button.
+    /// SwiftUI `.accessibilityIdentifier("runtime-open-awaiting-user")` on the banner `HStack`
+    /// propagates to leaf controls (giving the Cancel button that identifier directly), or may
+    /// expose a container with a nested Cancel button. Check exact identifier+label first, then
+    /// exact scoped descendant; fail closed on ambiguity and never fall back to global Cancel.
+    private func awaitingUserCancelButton(in app: XCUIApplication) -> XCUIElement? {
+        let direct = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@",
+            "runtime-open-awaiting-user", "Cancel"
+        ))
+        let directCount = direct.count
+        if directCount > 1 { return nil }
+        if directCount == 1 {
+            let button = direct.firstMatch
+            return hittable(button) ? button : nil
+        }
+
+        let banners = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier == %@", "runtime-open-awaiting-user")
+        )
+        guard banners.count == 1 else { return nil }
+        let nested = banners.firstMatch.buttons.matching(NSPredicate(format: "label == %@", "Cancel"))
+        guard nested.count == 1 else { return nil }
+        let button = nested.firstMatch
+        return hittable(button) ? button : nil
+    }
+
     /// Bounded read-only Account observation after a non-workbench `open_instance` landing:
     /// inspects an already-visible bundled surface or uses native `runtime-open-awaiting-user`
     /// Cancel -> `.onboarding(.instances)` -> bundled Brand `Account`. Anything else is `unknown`.
-    private func observeAccountSignedIn(in app: XCUIApplication, web: XCUIElement) -> AccountSignedIn {
-        let beforeIssues = issueCount
+    private func observeAccountSignedIn(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        issueFlag: IssueFlag
+    ) -> AccountSignedIn {
         let deadline = ProcessInfo.processInfo.systemUptime + 12
         func remaining(_ cap: TimeInterval) -> TimeInterval {
             max(0, min(cap, deadline - ProcessInfo.processInfo.systemUptime))
         }
         func settled(_ value: AccountSignedIn) -> AccountSignedIn {
-            issueCount == beforeIssues ? value : .unknown
+            issueFlag.raised ? .unknown : value
         }
 
         if web.exists, !shows("runtime-open-awaiting-user", in: app), !isWebLoginPage(in: web) {
             if isBundledWelcomeScreen(in: web) { return settled(.false) }
             if isOnInstancesOrEmptyScreen(in: web) {
-                return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline))
+                return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, issueFlag: issueFlag))
             }
         }
 
-        let banner = app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch
-        let cancel = banner.buttons["Cancel"].firstMatch
-        guard banner.exists, hittable(cancel) else { return .unknown }
+        guard let cancel = awaitingUserCancelButton(in: app), !issueFlag.raised else { return .unknown }
         cancel.tap()
+        guard !issueFlag.raised else { return .unknown }
         var sawWelcome = false
         var sawInstances = false
-        _ = awaitCondition(remaining(6)) {
+        _ = awaitCondition(remaining(6), abort: { issueFlag.raised }) {
             guard web.exists, !shows("runtime-open-awaiting-user", in: app) else { return false }
             if isBundledWelcomeScreen(in: web) {
                 sawWelcome = true
@@ -463,15 +532,19 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return text("Couldn’t load instances", in: web).exists
         }
         if sawWelcome { return settled(.false) }
-        guard sawInstances else { return .unknown }
-        return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline))
+        guard sawInstances, !issueFlag.raised else { return .unknown }
+        return settled(observeBundledInstancesAndAccount(in: web, deadline: deadline, issueFlag: issueFlag))
     }
 
-    private func observeBundledInstancesAndAccount(in web: XCUIElement, deadline: TimeInterval) -> AccountSignedIn {
+    private func observeBundledInstancesAndAccount(
+        in web: XCUIElement,
+        deadline: TimeInterval,
+        issueFlag: IssueFlag
+    ) -> AccountSignedIn {
         var sawWelcome = false
         var sawAuthorizedList = false
         let listBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
-        _ = awaitCondition(listBudget) {
+        _ = awaitCondition(listBudget, abort: { issueFlag.raised }) {
             if isBundledWelcomeScreen(in: web) {
                 sawWelcome = true
                 return true
@@ -483,13 +556,18 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return text("Bring your work along.", in: web).exists
                 || text("Couldn’t load instances", in: web).exists
         }
-        if sawWelcome { return .false }
-        guard sawAuthorizedList else { return .unknown }
+        if sawWelcome { return issueFlag.raised ? .unknown : .false }
+        guard sawAuthorizedList, !issueFlag.raised else { return .unknown }
+        let accountButton = web.buttons["Account"].firstMatch
         let tapBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
-        guard tapBudget > 0, tap(web.buttons["Account"].firstMatch, within: tapBudget) else { return .unknown }
+        guard tapBudget > 0, awaitCondition(tapBudget, abort: { issueFlag.raised }, {
+            guard hittable(accountButton) else { return false }
+            accountButton.tap()
+            return true
+        }) else { return .unknown }
         var sawSignedInAccount = false
         let accountBudget = max(0, min(4, deadline - ProcessInfo.processInfo.systemUptime))
-        _ = awaitCondition(accountBudget) {
+        _ = awaitCondition(accountBudget, abort: { issueFlag.raised }) {
             if isBundledWelcomeScreen(in: web) {
                 sawWelcome = true
                 return true
@@ -500,6 +578,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             return false
         }
+        if issueFlag.raised { return .unknown }
         if sawWelcome { return .false }
         return sawSignedInAccount ? .true : .unknown
     }
@@ -655,11 +734,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
     }
 
-    private func awaitCondition(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
+    private func awaitCondition(
+        _ seconds: TimeInterval,
+        abort: () -> Bool = { false },
+        _ condition: () -> Bool
+    ) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + seconds
         let before = issueCount
-        while ProcessInfo.processInfo.systemUptime < deadline && before == issueCount {
-            if condition() { return before == issueCount }
+        while ProcessInfo.processInfo.systemUptime < deadline && before == issueCount && !abort() {
+            if condition() { return before == issueCount && !abort() }
             Thread.sleep(forTimeInterval: 0.4)
         }
         return false
