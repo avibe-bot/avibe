@@ -12,8 +12,17 @@
 //   - typecheck:e2e
 //   - test:dev-event-proxy
 //
-// Running them through one weight-bounded scheduler utilizes all 4 vCPUs on CI
-// without oversubscribing native TypeScript 7 (`tsc`) and Oxlint worker pools.
+// Running them through one weight-bounded scheduler utilizes available vCPUs
+// without oversubscribing native TypeScript 7 (`tsc`) and Oxlint worker pools:
+// - `lint` (`oxlintAdapter.mjs`) spawns up to 4 workers (weight 4).
+// - `typecheck:e2e` runs 2 multi-threaded `tsc` workers (weight 4).
+// - `typecheck:design` and `typecheck:tests` each reserve 2 threads (weight 2).
+// - `validate:theme` and `test:dev-event-proxy` are single-threaded (weight 1).
+// On a 4-vCPU CI runner (`budget = 4`), `lint` and `typecheck:e2e` run without
+// thrashing each other while `typecheck:design`, `typecheck:tests`,
+// `validate:theme`, and `test:dev-event-proxy` overlap cleanly within 4 vCPUs;
+// on >=8-core workstations (`budget = 8`), `lint` and `typecheck:e2e` also
+// overlap concurrently.
 // Output is buffered per check so concurrent runs never interleave, and any
 // non-zero exit or terminating signal fails closed with deterministic reporting.
 import { spawn } from 'node:child_process';
@@ -34,9 +43,9 @@ export const STATIC_CHECKS = Object.freeze([
   Object.freeze({
     name: 'typecheck:e2e',
     script: 'typecheck:e2e',
-    weight: 2,
+    weight: 4,
     buildEnv(budget) {
-      const workers = Math.max(1, Math.min(2, Math.floor(budget / 2) || 1));
+      const workers = budget >= 2 ? 2 : 1;
       return {
         AVIBE_E2E_TYPECHECK_CONCURRENCY: process.env.AVIBE_E2E_TYPECHECK_CONCURRENCY ?? String(workers),
       };
@@ -45,21 +54,31 @@ export const STATIC_CHECKS = Object.freeze([
   Object.freeze({
     name: 'lint',
     script: 'lint',
-    weight: 2,
-  }),
-  Object.freeze({
-    name: 'validate:theme',
-    script: 'validate:theme',
-    weight: 1,
+    weight: 4,
   }),
   Object.freeze({
     name: 'typecheck:design',
     script: 'typecheck:design',
-    weight: 1,
+    weight: 2,
+    buildEnv(budget) {
+      return {
+        GOMAXPROCS: process.env.GOMAXPROCS ?? String(Math.max(1, Math.min(2, budget))),
+      };
+    },
   }),
   Object.freeze({
     name: 'typecheck:tests',
     script: 'typecheck:tests',
+    weight: 2,
+    buildEnv(budget) {
+      return {
+        GOMAXPROCS: process.env.GOMAXPROCS ?? String(Math.max(1, Math.min(2, budget))),
+      };
+    },
+  }),
+  Object.freeze({
+    name: 'validate:theme',
+    script: 'validate:theme',
     weight: 1,
   }),
   Object.freeze({
@@ -140,7 +159,7 @@ function defaultSpawnCheck(check, { cwd = UI_ROOT, budget, activeChildren }) {
  */
 export async function runStaticChecks({
   checks = STATIC_CHECKS,
-  budget = parsePositiveInt(process.env.AVIBE_UI_STATIC_BUDGET) ?? Math.max(2, Math.min(4, AVAILABLE_CPUS)),
+  budget = parsePositiveInt(process.env.AVIBE_UI_STATIC_BUDGET) ?? Math.max(1, Math.min(8, AVAILABLE_CPUS)),
   cwd = UI_ROOT,
   runner = defaultSpawnCheck,
   onPass = null,

@@ -71,6 +71,32 @@ describe('ui static checks orchestrator', () => {
     expect(peakConcurrent).toBeGreaterThanOrEqual(2);
   });
 
+  it('prevents lint and typecheck:e2e from oversubscribing a 4-vCPU runner while overlapping lighter checks', async () => {
+    const active = new Set();
+    let lintAndE2eOverlapped = false;
+    let lightChecksOverlapped = false;
+    const lighterNames = new Set(['typecheck:design', 'typecheck:tests', 'validate:theme', 'test:dev-event-proxy']);
+
+    const { results } = await runStaticChecks({
+      checks: STATIC_CHECKS,
+      budget: 4,
+      runner: async (check) => {
+        active.add(check.name);
+        if (active.has('lint') && active.has('typecheck:e2e')) lintAndE2eOverlapped = true;
+        const activeLight = [...active].filter((name) => lighterNames.has(name));
+        if (activeLight.length >= 2) lightChecksOverlapped = true;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        active.delete(check.name);
+        return { name: check.name, code: 0, signal: null, stdout: '', stderr: '', seconds: 0.02 };
+      },
+    });
+
+    expect(results).toHaveLength(STATIC_CHECKS.length);
+    expect(results.every((r) => r.code === 0)).toBe(true);
+    expect(lintAndE2eOverlapped).toBe(false);
+    expect(lightChecksOverlapped).toBe(true);
+  });
+
   it('fails closed on non-zero exit codes, signals, and thrown runner errors while completing remaining checks', async () => {
     const checks = [
       { name: 'alpha', script: 'alpha', weight: 1 },

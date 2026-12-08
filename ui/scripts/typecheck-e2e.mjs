@@ -312,10 +312,6 @@ function pickBestSeed(suite, completed) {
     const addedAug = suite.augDtsSet.size - augOverlap;
     const removedAug = candidate.augDtsSet.size - augOverlap;
     const dtsDiff = suite.dtsSet.size + candidate.dtsSet.size - 2 * setOverlap(suite.dtsSet, candidate.dtsSet);
-    // Avoid seeding across incompatible module-augmentation boundaries:
-    // invalidating the whole shared graph and rewriting `.tsbuildinfo` on a
-    // near-total miss is slower than checking cold.
-    if (addedAug > 1 || (removedAug > 0 && dtsDiff > 1)) continue;
 
     const better =
       addedAug < bestAddedAug ||
@@ -464,13 +460,16 @@ const completed = [];
 const failures = [];
 let runCounter = 0;
 
-async function checkSuite(suite, threads) {
+async function checkSuite(suite, threads, { isRootSeed = false } = {}) {
   let result;
   if (!suite.canSeed) {
     result = await runTsc(['-p', suite.tsconfig, '--noEmit'], { threads });
   } else {
     const infoPath = path.join(tmpDir, `suite-${runCounter++}.tsbuildinfo`);
-    const seed = pickBestSeed(suite, completed);
+    // Root cluster seeds own a distinct module-augmentation profile and have no
+    // parent cluster; run them cold instead of invalidating an unrelated seed's
+    // `.tsbuildinfo` (which is slower than checking cold in TS 7).
+    const seed = isRootSeed ? null : pickBestSeed(suite, completed);
     if (seed && fs.existsSync(seed.infoPath)) {
       try { fs.copyFileSync(seed.infoPath, infoPath); } catch { /* fall back to unseeded run */ }
     }
@@ -510,7 +509,7 @@ async function runClusterDag(allClusters, maxWorkers) {
   const ready = [];
   for (const cluster of allClusters) {
     if (!cluster.parent) {
-      ready.push({ suite: cluster.seed, cluster, downstream: cluster.downstreamCount });
+      ready.push({ suite: cluster.seed, cluster, downstream: cluster.downstreamCount, isRootSeed: true });
     }
   }
   const sortReady = () => {
@@ -543,7 +542,7 @@ async function runClusterDag(allClusters, maxWorkers) {
   };
 
   const isHeavyTask = (task) => {
-    if (!task.suite.canSeed) return true;
+    if (task.isRootSeed || !task.suite.canSeed) return true;
     const seed = pickBestSeed(task.suite, completed);
     if (!seed) return true;
     const dtsDiff = task.suite.dtsSet.size + seed.dtsSet.size - 2 * setOverlap(task.suite.dtsSet, seed.dtsSet);
@@ -570,7 +569,7 @@ async function runClusterDag(allClusters, maxWorkers) {
         if (heavy) activeCold += 1;
         let passed;
         try {
-          passed = await checkSuite(task.suite, heavy ? coldThreads : warmThreads);
+          passed = await checkSuite(task.suite, heavy ? coldThreads : warmThreads, { isRootSeed: Boolean(task.isRootSeed) });
         } finally {
           if (heavy) activeCold -= 1;
         }
@@ -578,10 +577,10 @@ async function runClusterDag(allClusters, maxWorkers) {
         finished += 1;
         if (task.cluster) {
           for (const follower of task.cluster.followers) {
-            ready.push({ suite: follower, cluster: null, downstream: 0 });
+            ready.push({ suite: follower, cluster: null, downstream: 0, isRootSeed: false });
           }
           for (const child of task.cluster.children) {
-            ready.push({ suite: child.seed, cluster: child, downstream: child.downstreamCount });
+            ready.push({ suite: child.seed, cluster: child, downstream: child.downstreamCount, isRootSeed: false });
           }
           sortReady();
         }
