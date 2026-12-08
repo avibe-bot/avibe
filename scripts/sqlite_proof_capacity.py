@@ -1,5 +1,6 @@
 """Admission and measurement for the disposable SQLite release-proof volume."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -47,20 +48,15 @@ def verify_volume(volume: Path) -> int:
     return entry.st_dev
 
 
-def _space(volume: Path) -> tuple[int, int, int]:
-    fs = os.statvfs(volume)
-    return fs.f_bavail * fs.f_frsize, (fs.f_blocks - fs.f_bfree) * fs.f_frsize, fs.f_frsize
+def _volume_numbers(fs: os.statvfs_result, floor: int, allocated: int) -> dict:
+    unit = fs.f_frsize
+    return {'floor_bytes': floor, 'main_allocated_bytes': allocated, 'available_bytes': fs.f_bavail * unit,
+            'volume_usable_bytes': fs.f_blocks * unit, 'used_bytes_before': (fs.f_blocks - fs.f_bfree) * unit,
+            'filesystem_block_bytes': unit}
 
 
 def volume_numbers(volume: Path, floor: int, allocated: int) -> dict:
-    free, used, _ = _space(volume)
-    f = os.statvfs(volume)
-    return {'floor_bytes': floor, 'main_allocated_bytes': allocated, 'available_bytes': free,
-            'volume_usable_bytes': f.f_blocks * f.f_frsize, 'used_bytes_before': used}
-
-
-def used_bytes(path: Path) -> int:
-    return _space(path)[1]
+    return _volume_numbers(os.statvfs(volume), floor, allocated)
 
 
 def _check_destinations(volume: Path, home: Path, env: dict, device: int) -> None:
@@ -82,14 +78,25 @@ def allocated_main(db: Path, device: int) -> int:
     return entry.st_blocks * 512
 
 
-def check_window(volume: Path, db: Path, floor: int) -> dict:
+def check_window(volume: Path, db: Path, floor: int, *, stage: str = 'reserve baseline') -> dict:
     if type(floor) is not int or floor < MIN_PRODUCT_FLOOR:
         raise RuntimeError('The measured floor is below the product minimum')
     allocated = allocated_main(db, volume.stat().st_dev)
     numbers = volume_numbers(volume, floor, allocated)
-    free, _, unit = _space(volume)
-    if not floor <= free <= floor + FLOOR_HEADROOM + unit or allocated - free < MAIN_GAP:
-        raise RuntimeError('Actual free space is outside the proof window')
+    free = numbers['available_bytes']
+    upper = floor + FLOOR_HEADROOM + numbers['filesystem_block_bytes']
+    gap = allocated - free
+    violations = []
+    if free < floor:
+        violations.append('lower bound')
+    if free > upper:
+        violations.append('upper bound')
+    if gap < MAIN_GAP:
+        violations.append('main-gap')
+    if violations:
+        facts = dict(numbers, stage=stage, upper_bound_bytes=upper, observed_main_gap_bytes=gap,
+                     required_main_gap_bytes=MAIN_GAP, violations=violations)
+        raise RuntimeError(f'Actual free space is outside the proof window: {json.dumps(facts)}')
     return numbers
 
 
@@ -105,8 +112,9 @@ def constrain(volume: Path, home: Path, env: dict, *, floor: int):
     target = floor + FLOOR_HEADROOM
     if allocated - target < MAIN_GAP:
         raise RuntimeError('The physically allocated main database is too small for the capacity proof')
-    free, _, unit = _space(volume)
-    amount = (free - target) // unit * unit
+    fs = os.statvfs(volume)
+    unit = fs.f_frsize
+    amount = (fs.f_bavail * unit - target) // unit * unit
     if amount <= 0:
         raise RuntimeError('Not enough starting capacity on the disposable volume')
     ballast = volume / '.sqlite-proof-reserve'

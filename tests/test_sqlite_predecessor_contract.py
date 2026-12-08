@@ -367,23 +367,54 @@ def test_planted_full_store_table_is_not_a_projection(tmp_path, role, table, als
         verify_projection_image(image, role, sections)
 
 
-@pytest.mark.parametrize(('free', 'allocated', 'passing'), [
-    (256, 400, True), (260, 400, True), (255, 400, False), (261, 400, False), (260, 323, False),
+@pytest.mark.parametrize(('free', 'allocated', 'violation'), [
+    (256, 400, None), (260, 400, None), (255, 400, 'lower bound'), (261, 400, 'upper bound'), (260, 323, 'main-gap'),
 ])
-def test_capacity_window_rejects_missing_floor_or_insufficient_gap(tmp_path, monkeypatch, free, allocated, passing):
+def test_capacity_window_checks_and_reports_one_statvfs_sample(tmp_path, monkeypatch, free, allocated, violation):
     from scripts import sqlite_proof_capacity as capacity
 
     mib = 1024 * 1024
     free, allocated = free * mib, allocated * mib
     monkeypatch.setattr(capacity, 'allocated_main', lambda *_: allocated)
-    monkeypatch.setattr(capacity.os, 'statvfs', lambda *_: SimpleNamespace(
-        f_bavail=free // 4096, f_bfree=free // 4096, f_blocks=1024 * mib // 4096, f_frsize=4096))
+    samples = iter([SimpleNamespace(f_bavail=free // 4096, f_bfree=free // 4096,
+                                    f_blocks=1024 * mib // 4096, f_frsize=4096)])
+    monkeypatch.setattr(capacity.os, 'statvfs', lambda *_: next(samples))
     args = (tmp_path, tmp_path / 'vibe.sqlite', 256 * mib)
-    if passing:
-        assert capacity.check_window(*args)['main_allocated_bytes'] == allocated
+    if violation is None:
+        facts = capacity.check_window(*args, stage='fixture')
     else:
-        with pytest.raises(RuntimeError, match='outside the proof window'):
-            capacity.check_window(*args)
+        with pytest.raises(RuntimeError, match='outside the proof window') as exc:
+            capacity.check_window(*args, stage='fixture')
+        facts = json.loads(str(exc.value).split(': ', 1)[1])
+        assert facts['stage'] == 'fixture'
+        assert facts['violations'] == [violation]
+        assert facts['observed_main_gap_bytes'] == allocated - free
+        assert facts['upper_bound_bytes'] == 260 * mib + 4096
+    assert facts['main_allocated_bytes'] == allocated
+    assert facts['available_bytes'] == free
+    assert facts['used_bytes_before'] == 1024 * mib - free
+
+
+def test_position_verification_opens_existing_database_read_only(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    db = tmp_path / 'fixture.sqlite'
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript('CREATE TABLE alembic_version(version_num); INSERT INTO alembic_version VALUES (\'old\');'
+                           'CREATE TABLE state_meta(key, value_json); INSERT INTO state_meta VALUES (\'compatibility_epoch\',\'3\');')
+    original = db.read_bytes()
+    real_connect = sqlite3.connect
+
+    def connect(path, **kwargs):
+        conn = real_connect(path, **kwargs)
+        with pytest.raises(sqlite3.OperationalError, match='readonly database'):
+            conn.execute('UPDATE alembic_version SET version_num = \'forbidden\'')
+        conn.rollback()
+        return conn
+
+    monkeypatch.setattr(sqlite3, 'connect', connect)
+    contract._require_position(db, 'old', 3)
+    assert db.read_bytes() == original
 
 
 def test_capacity_requires_a_provisioned_mount(monkeypatch):
@@ -518,9 +549,9 @@ def _source_control(monkeypatch, home, loss, *, supported=True, deferred=False):
 
     monkeypatch.setattr(runpy, 'run_path', run_path)
     monkeypatch.setattr(contract, '_capacity_volume', lambda: home)
-    monkeypatch.setattr(capacity, 'constrain', lambda *a, **k: nullcontext({}))
-    monkeypatch.setattr(capacity, 'check_window', lambda *a: {'available_bytes': 273})
-    monkeypatch.setattr(capacity, 'used_bytes', lambda p: 100)
+    capacity_facts = {'available_bytes': 273, 'used_bytes_before': 100}
+    monkeypatch.setattr(capacity, 'constrain', lambda *a, **k: nullcontext(capacity_facts))
+    monkeypatch.setattr(capacity, 'check_window', lambda *a, **k: capacity_facts)
     monkeypatch.setattr(contract, 'run_probe', source_probe)
     monkeypatch.setattr(contract, '_run_candidate_service', source_preparation)
     monkeypatch.setattr(contract, '_ordinary_command', lambda *args, required: required)
@@ -546,7 +577,8 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
 
 @pytest.mark.parametrize('strict,later,failure', [
     (False, False, None), (True, False, None), (False, True, None), (True, True, None),
-    (True, False, 'window'), (True, True, 'used-bytes'),
+    (True, False, 'after ordinary opener'), (True, False, 'after held position verification'),
+    (True, True, 'used-bytes'),
 ])
 def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_path, monkeypatch, capsys,
                                                                           strict, later, failure):
@@ -589,15 +621,16 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
     def constrained(*args, **kwargs):
         calls.append('constrain')
         try:
-            yield {'main_allocated_bytes': 400}
+            yield {'used_bytes_before': 100}
         finally:
             calls.append('release-constraint')
 
-    def check_window(*args):
-        calls.append('verify-window')
-        if failure == 'window':
-            raise RuntimeError('Actual free space is outside the proof window')
-        return {'available_bytes': 273}
+    def check_window(*args, stage):
+        calls.append(stage)
+        if failure == stage:
+            raise RuntimeError(f'Actual free space is outside the proof window: {stage}')
+        used = 101 if failure == 'used-bytes' else 100
+        return {'available_bytes': 273, 'used_bytes_before': used}
 
     def cross(*args, **kwargs):
         assert kwargs['refused'] is later
@@ -612,19 +645,18 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
     monkeypatch.setattr(contract, '_cross_and_reopen', cross)
     args = dict(expected_version='source-control', candidate=candidate, history_python=writer,
                 strict=strict, release_mode=True)
+    stages = ['after ordinary opener', 'after held position verification']
     if failure == 'used-bytes':
-        used = iter([100, 101])
-        monkeypatch.setattr(capacity, 'used_bytes', lambda *a: next(used))
         with pytest.raises(RuntimeError, match='Refused ordinary command changed the bounded volume used bytes'):
             contract.verify_predecessor(predecessor, tmp_path, **args)
-        assert calls == ['constrain', 'ordinary', 'release-constraint']
-    elif failure == 'window':
-        with pytest.raises(RuntimeError, match='outside the proof window'):
+        assert calls == ['constrain', 'ordinary', stages[0], 'release-constraint']
+    elif failure:
+        with pytest.raises(RuntimeError, match=f'outside the proof window: {failure}'):
             contract.verify_predecessor(predecessor, tmp_path, **args)
-        assert calls == ['constrain', 'ordinary', 'verify-window', 'release-constraint']
+        assert calls == ['constrain', 'ordinary', *stages[:stages.index(failure) + 1], 'release-constraint']
     else:
         assert contract.verify_predecessor(predecessor, tmp_path, **args)[0] == 4
-        assert calls == ['constrain', 'ordinary', 'verify-window', 'service-start', 'release-constraint']
+        assert calls == ['constrain', 'ordinary', *stages, 'service-start', 'release-constraint']
     log = capsys.readouterr().out
     assert ('candidate adds no pending schema: refusal not applicable' in log) is (not later)
     assert ('"free_bytes_after_ordinary_admission": 273' in log) is (not later and not failure)

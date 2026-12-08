@@ -648,7 +648,8 @@ class BuildCapabilities(NamedTuple):
 
 
 def _require_position(db: Path, revision: str, epoch: int) -> None:
-    with closing(sqlite3.connect(db)) as conn:
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.execute('BEGIN')
         stamps = conn.execute("SELECT version_num FROM alembic_version").fetchall()
         marker = conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone()
     if stamps != [(revision,)] or marker != (str(epoch),):
@@ -834,7 +835,7 @@ def _require_same_inodes(home: Path, source: dict) -> None:
 
 
 def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict, *, strict: bool, seed: dict) -> int | None:
-    from scripts.sqlite_proof_capacity import check_window, constrain, used_bytes
+    from scripts.sqlite_proof_capacity import check_window, constrain
 
     volume = _capacity_volume()
     profile, run_id = (seed[key] for key in ('profile', 'run_id'))
@@ -866,22 +867,24 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
     (home / 'state/backups').mkdir(exist_ok=True)
     with constrain(volume, home, env, floor=floor) as baseline:
         print(json.dumps({'cut_release_run': run_id, 'exercise_capacity': baseline}), flush=True)
-        before_used = used_bytes(volume)
+        before_used = baseline['used_bytes_before']
         refused = _ordinary_command(candidate, home, required=refusal_required)
-        after_used = used_bytes(volume)
+        after_open = check_window(volume, db, floor, stage='after ordinary opener')
+        after_used = after_open['used_bytes_before']
+        print(json.dumps({'cut_release_run': run_id, 'capacity_after_ordinary_opener': after_open,
+                          'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
+                          'ordinary_used_bytes': [before_used, after_used]}), flush=True)
         if refused != refusal_required:
             raise RuntimeError('Ordinary command did not match the required admission policy')
         if refused and before_used != after_used:
             raise RuntimeError('Refused ordinary command changed the bounded volume used bytes')
         _require_same_inodes(home, source)
         _require_position(db, profile['parent'], 3)
-        print(json.dumps({'cut_release_run': run_id,
-                          'ordinary_command': 'service_update_pending/not_executed' if refused else 'admitted (schema-complete; not refusal evidence)',
-                          'ordinary_used_bytes': [before_used, after_used]}), flush=True)
-        remaining = check_window(volume, db, floor)
+        remaining = check_window(volume, db, floor, stage='after held position verification')
+        print(json.dumps({'cut_release_run': run_id, 'capacity_after_position_check': remaining}), flush=True)
         if not refused:
             print(json.dumps({'cut_release_run': run_id,
-                              'free_bytes_after_ordinary_admission': remaining['available_bytes']}), flush=True)
+                              'free_bytes_after_ordinary_admission': after_open['available_bytes']}), flush=True)
         return _cross_and_reopen(python, candidate, home, reader, strict=strict, seed=seed, source=source,
                                  probe=probe, head=head, refused=refused, probe_tools=probe_tools)
 
