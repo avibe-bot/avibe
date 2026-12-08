@@ -21,7 +21,8 @@ import { useLatestRef } from '../lib/useLatestRef';
 export const ShowPageApp: React.FC<{ windowId: string; params?: Record<string, unknown> }> = ({ windowId, params }) => {
   const { t } = useTranslation();
   const { close, confirmClose } = useWindowManager();
-  const { unpin } = useDock();
+  const { unpin, canEdit: dockCanEdit } = useDock();
+  const canEditDock = dockCanEdit !== false;
   const { annotation, src } = useRequiredShowPageAnnotationHost();
   const routeSurfaceActiveRef = useLatestRef(useRouteSurfaceActive());
   const { setIframe: setAnnotationIframe, handleIframeLoad } = annotation;
@@ -58,7 +59,7 @@ export const ShowPageApp: React.FC<{ windowId: string; params?: Record<string, u
             <div className="text-[14px] font-semibold text-foreground">{t('apps.showPage.missingTitle')}</div>
             <p className="text-[12.5px] leading-relaxed text-muted">{t('apps.showPage.missingBody')}</p>
           </div>
-          {sessionId && (
+          {sessionId && canEditDock && (
             <button
               type="button"
               onClick={() => {
