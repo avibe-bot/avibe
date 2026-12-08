@@ -13,7 +13,7 @@ import { frames } from '../../frame';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { HeldBot } from '../../shell/HeldBot';
 import { csoFixtures } from '../composer/fixtures';
-import { demoBots, demoProjects, inboxRow, mainBot, type WorkbenchFixtures } from '../../shell/fixtures';
+import { demoBots, demoProjects, inboxRow, mainBot, viewer, type WorkbenchFixtures } from '../../shell/fixtures';
 import { fullTeam, spoken, team as teamBots } from '../../shell/teamFixtures';
 import { SidebarColumn } from '../../shell/SidebarColumn';
 
@@ -106,6 +106,23 @@ const designFrames = frames([
     height: 360,
     status: 'shipped',
     fixtures: team,
+    render: sidebar,
+  },
+  {
+    name: 'read-only',
+    title: '伙伴 · 只读成员：看到伙伴条、未读与运行中，没有「添加」与管理菜单',
+    width: 248,
+    height: 360,
+    status: 'shipped',
+    fixtures: {
+      ...team,
+      capabilities: viewer,
+      instanceRole: 'viewer',
+      api: {
+        ...team.api,
+        '/api/session': { remote: true, authenticated: true, email: 'reader@acme.dev', instance_role: 'viewer', capabilities: viewer, authorization_state: 'current' },
+      },
+    },
     render: sidebar,
   },
   {

@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useApi } from '../../../context/ApiContext';
 import { useBotOrderHold, useBots } from '../../../context/BotsContext';
+import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
@@ -31,8 +32,17 @@ const AVATAR_HOLD_STYLE: CSSProperties = { WebkitTouchCallout: 'none', WebkitUse
 
 type Target = { handle: string; pointer: HoldPointer };
 
-/** One hold for every Bot avatar, its card, arc, edit card, and toast. Mounted once over the shell. */
+/** One hold for every Bot avatar, its card, arc, edit card, and toast. Mounted once over the shell.
+ *  Hold-to-talk sends messages, so it mounts only for readers who can see Bots and chat; a
+ *  read-only reader gets the inert default context and makes no voice availability requests. */
 export function BotHoldProvider({ children }: { children: ReactNode }) {
+  const { enabled } = useBots();
+  const { capabilities } = useInstanceAuthorization();
+  if (!enabled || !capabilities.can_chat) return <>{children}</>;
+  return <ActiveBotHoldProvider>{children}</ActiveBotHoldProvider>;
+}
+
+function ActiveBotHoldProvider({ children }: { children: ReactNode }) {
   const api = useApi();
   const navigate = useNavigate();
   const { enabled, botForHandle, displayName } = useBots();

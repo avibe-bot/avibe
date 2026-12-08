@@ -45,6 +45,7 @@ const openProfile = vi.fn();
 
 const state: BotsState = {
   enabled: true,
+  canManage: true,
   bots: team,
   loaded: true,
   listed: true,
@@ -159,5 +160,23 @@ describe('BotConversationTitle', () => {
     renderTitle();
     expect(screen.getByText('Security lead')).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  it.each([
+    { label: 'reads only', canManage: false, showsAdd: false },
+    { label: 'reads and chats', canManage: false, showsAdd: false },
+    { label: 'owner', canManage: true, showsAdd: true },
+  ])('$label: switches Bots from the phone sheet and shows Add only for owner', ({ canManage, showsAdd }) => {
+    renderTitle('ses_cso', { ...state, canManage, limit: canManage ? state.limit : null });
+    fireEvent.click(screen.getByRole('button', { name: 'bots.switchBot:{"name":"Security lead"}' }));
+    const sheet = screen.getByRole('dialog');
+    expect(within(sheet).getAllByRole('listitem')).toHaveLength(3);
+    if (showsAdd) {
+      expect(within(sheet).getByRole('button', { name: 'bots.add' })).toBeTruthy();
+    } else {
+      expect(within(sheet).queryByRole('button', { name: 'bots.add' })).toBeNull();
+    }
+    fireEvent.click(within(sheet).getByRole('button', { name: /PM/ }));
+    expect(screen.getByTestId('route').textContent).toBe('ses_pm');
   });
 });

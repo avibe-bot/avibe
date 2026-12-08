@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
+import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import type { Bot } from '../../../lib/bots';
+import type { InstanceCapabilities } from '../../../lib/sessionInfo';
+import { capabilitiesFor } from '../../../lib/testing/instanceRoleCapabilities';
 import { BotHoldProvider } from './BotHold';
 import { holdOwnsTouch, useBotHold } from './BotHoldContext';
 import { MOUSE_HOLD_GESTURE } from '../../voice/useHoldToTalk';
@@ -51,8 +54,9 @@ const bot = (handle: string): Bot => ({
 const pm = bot('pm');
 const cso = bot('cso');
 
-const state = (bots: Bot[]): BotsState => ({
+const state = (bots: Bot[], canManage = true): BotsState => ({
   enabled: true,
+  canManage,
   bots,
   loaded: true,
   listed: true,
@@ -79,13 +83,17 @@ function Avatar({ of }: { of: Bot }) {
   return <button type="button" onPointerDown={(event) => handlers?.onPointerDown(event, () => {})}>{of.handle}</button>;
 }
 
-const view = (bots: Bot[]) => (
+const view = (bots: Bot[], capabilities: InstanceCapabilities = capabilitiesFor('owner')) => (
   <MemoryRouter>
-    <BotsContext.Provider value={state(bots)}>
-      <BotHoldProvider>
-        <Avatar of={pm} />
-      </BotHoldProvider>
-    </BotsContext.Provider>
+    <InstanceAuthorizationContext.Provider
+      value={{ remote: false, instanceKind: null, instanceRole: null, capabilities }}
+    >
+      <BotsContext.Provider value={state(bots, capabilities.is_instance_owner)}>
+        <BotHoldProvider>
+          <Avatar of={pm} />
+        </BotHoldProvider>
+      </BotsContext.Provider>
+    </InstanceAuthorizationContext.Provider>
   </MemoryRouter>
 );
 
@@ -108,6 +116,7 @@ describe('the hold every Bot avatar shares', () => {
   afterEach(() => {
     cleanup();
     hold.phase = 'idle';
+    hold.options = null;
     hold.discard.mockReset();
     hold.sendLocked.mockReset();
     hold.listSessionMessages.mockReset();
@@ -158,5 +167,15 @@ describe('the hold every Bot avatar shares', () => {
     expect(sendBtn.className).toContain('z-50');
     fireEvent.click(sendBtn);
     expect(hold.sendLocked).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables hold-to-talk (and skips useHoldToTalk) for reads-only readers while enabling it for chatters and owner', () => {
+    const viewViewer = render(view([pm, cso], capabilitiesFor('viewer')));
+    expect(hold.options).toBeNull();
+    viewViewer.unmount();
+
+    const viewEditor = render(view([pm, cso], capabilitiesFor('editor')));
+    expect(hold.options?.holdSurface).toBe('bot_avatar');
+    viewEditor.unmount();
   });
 });

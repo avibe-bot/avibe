@@ -2613,7 +2613,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const sendControls = (
     <>
-        {busyControls ? (
+        {busyControls && onStop ? (
           <>
             {/* Sending while a turn runs is allowed — the backend enqueues it
                 (202) instead of refusing (Enter does this too). Surface a visible

@@ -43,6 +43,7 @@ const bots = [bot('main', '', true), bot('cso', 'Security lead')];
 
 const state = (extra: Partial<BotsState> = {}): BotsState => ({
   enabled: true,
+  canManage: true,
   bots,
   loaded: true,
   listed: true,
@@ -56,6 +57,7 @@ const state = (extra: Partial<BotsState> = {}): BotsState => ({
   displayName: (each) => each.display_name || 'Vibey',
   afterWrite: vi.fn().mockResolvedValue(undefined),
   holdOrder: () => () => undefined,
+  setHideDetails: vi.fn().mockResolvedValue(true),
   openProfile: vi.fn(),
   profileRequest: null,
   closeProfile: vi.fn(),
@@ -281,5 +283,52 @@ describe('BotStrip', () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(api.removeBot).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'reads only', canManage: false, expectsManagement: false },
+    { label: 'reads and chats', canManage: false, expectsManagement: false },
+    { label: 'owner', canManage: true, expectsManagement: true },
+  ])('$label: opens a Bot on click and shows Add / context menu only when canManage=$expectsManagement', async ({ canManage, expectsManagement }) => {
+    const authorize = vi.fn(() => ({ runNavigation: (navigate: () => void) => navigate() }));
+    const Path = () => <output data-testid="path">{useLocation().pathname}</output>;
+    const value = state({ canManage, limit: canManage ? { count: 1, max: 5 } : null });
+    render(
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: authorize }}>
+        <BotsContext.Provider value={value}>
+          <MemoryRouter initialEntries={['/projects']}>
+            <BotStrip unreadBySession={{ ses_cso: 2 }} />
+            <Path />
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    const csoButton = screen.getByRole('button', { name: 'bots.slotLabelUnread:{"name":"Security lead","count":2}' });
+    expect(screen.getByRole('button', { name: 'Vibey' })).toBeTruthy();
+    if (expectsManagement) {
+      expect(screen.getByRole('button', { name: 'bots.addLabel' })).toBeTruthy();
+    } else {
+      expect(screen.queryByRole('button', { name: 'bots.addLabel' })).toBeNull();
+      expect(screen.queryByText('bots.add')).toBeNull();
+    }
+
+    fireEvent.contextMenu(csoButton);
+    if (expectsManagement) {
+      expect(await screen.findByRole('menuitem', { name: 'bots.menu.editProfile' })).toBeTruthy();
+      expect(screen.getByRole('menuitem', { name: 'bots.menu.remove' })).toBeTruthy();
+    } else {
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(screen.queryByRole('menuitem', { name: 'bots.menu.editProfile' })).toBeNull();
+      expect(screen.queryByRole('menuitem', { name: 'bots.menu.remove' })).toBeNull();
+    }
+
+    fireEvent.click(csoButton);
+    expect(screen.getByTestId('path').textContent).toBe('/chat/ses_cso');
+  });
+
+  it('hides the strip for a non-owner when the readable roster is empty', () => {
+    const { container } = renderStrip(state({ canManage: false, bots: [], mainBot: null, limit: null }));
+    expect(container.firstChild).toBeNull();
   });
 });
