@@ -1,6 +1,8 @@
 """An empty registry belongs to its first opener; an existing one belongs to service preparation."""
 from contextlib import closing, contextmanager, nullcontext
 import json
+import logging
+import os
 import sqlite3
 import subprocess
 import sys
@@ -23,14 +25,19 @@ def _stamp():
         return conn.execute('SELECT version_num FROM alembic_version').fetchone()[0]
 
 
-def _start():
+def _start(monkeypatch, caplog):
     import main
     from config.v2_config import V2Config
+    from vibe import device_cutover_handoff as handoff
 
     try:
-        with main._shipping_preparation() as prepare:
-            prepare(V2Config.default())
-            return prepare.device_storage.state
+        # The real holder (when used) has already exited. No unrelated host process
+        # belongs to this home. Keep the census and all startup decisions real.
+        with monkeypatch.context() as census, caplog.at_level(logging.INFO, logger=handoff.__name__):
+            census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+            with main._shipping_preparation() as prepare:
+                prepare(V2Config.default())
+                return prepare.device_storage.state
     finally:
         runtime.release_service_instance_lock()
 
@@ -49,7 +56,7 @@ def _holder():
 
 @pytest.mark.parametrize('opener', ['cli', 'page', 'ensure'])
 @pytest.mark.parametrize('orphan', [False, True])
-def test_first_open_at_head_then_service(successor, opener, orphan):
+def test_first_open_at_head_then_service(successor, opener, orphan, monkeypatch, caplog):
     from vibe import api, cli
 
     successor()
@@ -75,7 +82,7 @@ def test_first_open_at_head_then_service(successor, opener, orphan):
         assert (private.stat().st_ino, private.read_bytes()) == (inode, b'orphan private store')
     else:
         assert not private.exists()
-    assert _start() == ('unusable' if orphan else 'ready')
+    assert _start(monkeypatch, caplog) == ('unusable' if orphan else 'ready')
 
 
 def _released_parent(tmp_path):
@@ -89,7 +96,7 @@ def _released_parent(tmp_path):
 
 
 @pytest.mark.parametrize('held', [False, True])
-def test_admission_and_command_on_released_home(tmp_path, monkeypatch, successor, held, capsys):
+def test_admission_and_command_on_released_home(tmp_path, monkeypatch, successor, held, capsys, caplog):
     from tests.scenarios.permissions.test_cli_invocation_authority import _caller_env
     from scripts.migration_release_openers import seed_released_binding
     from storage.db import dispose_cached_sqlite_engines
@@ -131,7 +138,7 @@ def test_admission_and_command_on_released_home(tmp_path, monkeypatch, successor
             assert response.status_code == 409, response.get_json()
             assert response.get_json()['error'] == {'code': 'service_update_pending', 'message': text}
         assert _stamp() == PARENT and paths.get_sqlite_state_path().read_bytes() == before
-    _start()
+    _start(monkeypatch, caplog)
     assert _stamp() == NEXT
     with pytest.raises(SystemExit) as outcome:
         cli.main()
@@ -164,7 +171,7 @@ def _startup_boundaries(monkeypatch):
             ui_server.run_ui_server('127.0.0.1', 0)
 
 
-def test_interrupted_creation_leaves_service_owned_predecessor(successor):
+def test_interrupted_creation_leaves_service_owned_predecessor(successor, monkeypatch, caplog):
     from tests.fixtures.device_test_helpers import reap_child
     # Gate after the real first stage commits. Kill it before its recursive
     # migration call, not while we merely hold a test-created file lock.
@@ -190,7 +197,7 @@ importer.ensure_sqlite_state()'''
     with pytest.raises(migrations.ServiceUpdatePending, match='Avibe has not finished updating'):
         importer.ensure_sqlite_state()
     assert _stamp() == PARENT
-    assert _start() == 'unusable' and _stamp() == NEXT
+    assert _start(monkeypatch, caplog) == 'unusable' and _stamp() == NEXT
     assert (private.stat().st_ino, private.read_bytes()) == (inode, b'original')
 
 
