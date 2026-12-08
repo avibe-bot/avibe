@@ -41,15 +41,17 @@ def parent_model_for_fault_graph(monkeypatch):
     monkeypatch.setattr(vault_service, 'vault_requests', released.vault_requests)
 
 
-def install_parent_writer(monkeypatch, root):
-    """Give retained writer *source controls* the parent graph and model together."""
+def install_parent_writer(monkeypatch, root, *, through_cut=False):
+    """Give source controls a matched epoch-3 writer or the original one-way cut."""
     from storage import importer, migrations
 
     graph = root / 'parent-writer-alembic'
     versions = graph / 'versions'
     versions.mkdir(parents=True)
     installed = migrations._script_directory(migrations.alembic_config())
-    for rev in installed.iterate_revisions(PARENT, 'base'):
+    from storage.device_migration_target import device_boundary
+    tip = device_boundary(installed).revision if through_cut else PARENT
+    for rev in installed.iterate_revisions(tip, 'base'):
         shutil.copyfile(rev.path, versions / Path(rev.path).name)
     shutil.copyfile(migrations.alembic_dir() / 'env.py', graph / 'env.py')
     parent_model_for_fault_graph(monkeypatch)

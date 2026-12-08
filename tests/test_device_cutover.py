@@ -17,7 +17,11 @@ from vibe import runtime
 
 
 @pytest.fixture
-def service(precut_registry):
+def service(precut_registry, tmp_path, monkeypatch):
+    # These unit cases drive the original two seals; they do not run a newer
+    # application on the held parent. Keep the original cut and its model.
+    from tests.fixtures.registry_positions import install_parent_writer
+    install_parent_writer(monkeypatch, tmp_path, through_cut=True)
     ensure_sqlite_state()
     with ExitStack() as lifetime:
         lifetime.callback(runtime.release_service_instance_lock)

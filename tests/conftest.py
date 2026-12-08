@@ -586,8 +586,8 @@ def precut_registry(tmp_path, _sqlite_state_template_factory):
 
 
 @pytest.fixture
-def historical_schedule_writer(precut_registry, monkeypatch, tmp_path):
-    """Retained API/source contracts run as the parent writer, not as a modern opener."""
+def historical_parent_graph(monkeypatch, tmp_path):
+    """A graph/model pair for source controls of migrations through the parent."""
     from storage import importer
     from storage.db import dispose_cached_sqlite_engines
     from tests.fixtures.registry_positions import install_parent_writer
@@ -595,12 +595,18 @@ def historical_schedule_writer(precut_registry, monkeypatch, tmp_path):
     with monkeypatch.context() as released:
         install_parent_writer(released, tmp_path)
         try:
-            yield precut_registry
+            yield
         finally:
             dispose_cached_sqlite_engines()
             importer.reset_ensured_sqlite_state()
             importer._installed_schema_revision.cache_clear()
             importer._installed_schema_epoch.cache_clear()
+
+
+@pytest.fixture
+def historical_parent_writer(precut_registry, historical_parent_graph):
+    """A seeded parent for retained writers, never permission for a candidate opener."""
+    return precut_registry
 
 
 @pytest.fixture

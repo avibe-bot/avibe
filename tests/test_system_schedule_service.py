@@ -75,10 +75,10 @@ def test_shared_contract_vectors_cover_closed_shapes_and_terminal_receipts():
 
 
 @pytest.fixture()
-def isolated_state(monkeypatch, tmp_path, historical_schedule_writer):
+def isolated_state(monkeypatch, tmp_path, historical_parent_writer):
     from config import paths
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    historical_schedule_writer(paths.get_sqlite_state_path())
+    historical_parent_writer(paths.get_sqlite_state_path())
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     with engine.begin() as conn:
