@@ -412,114 +412,164 @@ class _BoundedFailureLogHandler(logging.Handler):
             self.release()
 
 
-def _effective_level_with_root(logger_name: str, simulated_root_level: int) -> int:
-    """Return the effective level a logger would have if the root logger were at ``simulated_root_level``."""
-    if not logger_name or logger_name == "root":
-        return simulated_root_level
-    logger_dict = logging.Logger.manager.loggerDict
-    name = logger_name
-    while name:
-        entry = logger_dict.get(name)
-        if isinstance(entry, logging.Logger) and entry.level != logging.NOTSET:
-            return entry.level
-        dot = name.rfind(".")
-        if dot == -1:
-            break
-        name = name[:dot]
-    return simulated_root_level
-
-
-class _RootThresholdRestoringFilter(logging.Filter):
-    """Prevent lowered root INFO capture from leaking unrelated INFO logs into existing handlers."""
-
-    def __init__(self, root_level_ref: list[int]) -> None:
-        super().__init__()
-        self._root_level_ref = root_level_ref
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        simulated_root_level = self._root_level_ref[0]
-        if record.levelno >= simulated_root_level:
+def _inherits_root_threshold(logger: logging.Logger) -> bool:
+    """Return True iff ``logger`` has no explicit level override and propagates to root."""
+    cur: logging.Logger | None = logger
+    while cur is not None:
+        if cur.parent is None:
             return True
-        return record.levelno >= _effective_level_with_root(record.name, simulated_root_level)
+        if cur.level != logging.NOTSET or not cur.propagate:
+            return False
+        cur = cur.parent
+    return False
+
+
+def _reaches_root(logger: logging.Logger) -> bool:
+    """Return True iff records emitted by ``logger`` propagate to the root logger."""
+    cur: logging.Logger | None = logger
+    while cur is not None:
+        if cur.parent is None:
+            return True
+        if not cur.propagate:
+            return False
+        cur = cur.parent
+    return False
 
 
 def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
-    """Build a pytest plugin that attaches bounded INFO+ logs only to failed test reports."""
-    import pytest
+    """Build a pytest plugin that attaches bounded INFO+ logs only to failed test reports.
 
-    _missing = object()
+    Instead of mutating ``root.level`` or existing handlers (which perturbs
+    ``caplog`` defaults, logger-scoped ``caplog.at_level(...)`` contexts, and
+    root-level snapshots), observe ``INFO+`` logs passively at ``logging.Logger``:
+    - records that are already enabled are mirrored at ``callHandlers``;
+    - ``INFO+`` records that would be dropped only because a propagating logger
+      inherits a stricter root threshold are recorded directly into the bounded
+      failure-only buffer without entering ``caplog`` or other handlers.
+    """
+    import pytest
 
     class _FailureInfoLogPlugin:
         def __init__(self) -> None:
             self._handler = _BoundedFailureLogHandler(max_lines=max_lines)
-            self._item_saved_root_level: int | None = None
-            self._item_explicit_root_level: int | None = None
+            self._active = False
+            self._installed: tuple | None = None
+
+        def _record_dropped(
+            self,
+            logger: logging.Logger,
+            level: int,
+            msg,
+            args: tuple,
+            kwargs: dict,
+        ) -> None:
+            if (
+                not self._active
+                or logger.disabled
+                or logger.manager.disable >= level
+                or not _inherits_root_threshold(logger)
+            ):
+                return
+            try:
+                exc_info = kwargs.get("exc_info")
+                if exc_info:
+                    if isinstance(exc_info, BaseException):
+                        exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+                    elif not isinstance(exc_info, tuple):
+                        exc_info = sys.exc_info()
+                sinfo = None
+                if kwargs.get("stack_info"):
+                    try:
+                        _, _, _, sinfo = logger.findCaller(True, kwargs.get("stacklevel", 1))
+                    except Exception:
+                        sinfo = None
+                record = logger.makeRecord(
+                    logger.name,
+                    level,
+                    "(captured)",
+                    0,
+                    msg,
+                    args,
+                    exc_info,
+                    "(captured)",
+                    kwargs.get("extra"),
+                    sinfo,
+                )
+                cur: logging.Logger | None = logger
+                while cur is not None:
+                    if not cur.filter(record):
+                        return
+                    cur = cur.parent if cur.propagate else None
+                self._handler.handle(record)
+            except Exception:
+                return
+
+        def pytest_configure(self, config) -> None:
+            if self._installed is not None:
+                return
+            plugin = self
+            orig_info = logging.Logger.info
+            orig_log = logging.Logger.log
+            orig_call_handlers = logging.Logger.callHandlers
+
+            def _wrapped_info(logger: logging.Logger, msg, *args, **kwargs) -> None:
+                if logger.isEnabledFor(logging.INFO):
+                    orig_info(logger, msg, *args, **kwargs)
+                    return
+                plugin._record_dropped(logger, logging.INFO, msg, args, kwargs)
+
+            def _wrapped_log(logger: logging.Logger, level, msg, *args, **kwargs) -> None:
+                if isinstance(level, int) and level >= logging.INFO and not logger.isEnabledFor(level):
+                    plugin._record_dropped(logger, level, msg, args, kwargs)
+                orig_log(logger, level, msg, *args, **kwargs)
+
+            def _wrapped_call_handlers(logger: logging.Logger, record: logging.LogRecord) -> None:
+                if plugin._active and record.levelno >= logging.INFO and _reaches_root(logger):
+                    plugin._handler.handle(record)
+                orig_call_handlers(logger, record)
+
+            logging.Logger.info = _wrapped_info
+            logging.Logger.log = _wrapped_log
+            logging.Logger.callHandlers = _wrapped_call_handlers
+            self._installed = (
+                orig_info,
+                orig_log,
+                orig_call_handlers,
+                _wrapped_info,
+                _wrapped_log,
+                _wrapped_call_handlers,
+            )
+
+        def pytest_unconfigure(self, config) -> None:
+            self._active = False
+            if self._installed is None:
+                return
+            (
+                orig_info,
+                orig_log,
+                orig_call_handlers,
+                wrapped_info,
+                wrapped_log,
+                wrapped_call_handlers,
+            ) = self._installed
+            if logging.Logger.info is wrapped_info:
+                logging.Logger.info = orig_info
+            if logging.Logger.log is wrapped_log:
+                logging.Logger.log = orig_log
+            if logging.Logger.callHandlers is wrapped_call_handlers:
+                logging.Logger.callHandlers = orig_call_handlers
+            self._installed = None
 
         @contextlib.contextmanager
-        def _capture_phase(self, *, is_setup: bool = False, is_teardown: bool = False):
-            root = logging.getLogger()
+        def _capture_phase(self, *, is_setup: bool = False):
             if is_setup:
                 self._handler.reset()
-                self._item_saved_root_level = None
-                self._item_explicit_root_level = None
-
-            orig_root_level = root.level
-            phase_filtered: list[tuple[logging.Handler, logging.Filter]] = []
-            lowered_root = False
-            orig_instance_set_level = _missing
-            tracked_set_level = None
-
-            if orig_root_level > logging.INFO:
-                simulated_root = (
-                    self._item_explicit_root_level
-                    if self._item_explicit_root_level is not None
-                    else orig_root_level
-                )
-                root_level_ref = [simulated_root]
-                restoring_filter = _RootThresholdRestoringFilter(root_level_ref)
-                for existing in root.handlers:
-                    if existing is self._handler:
-                        continue
-                    existing.addFilter(restoring_filter)
-                    phase_filtered.append((existing, restoring_filter))
-
-                orig_set_level = root.setLevel
-                orig_set_level(logging.INFO)
-                lowered_root = True
-                if self._item_saved_root_level is None:
-                    self._item_saved_root_level = orig_root_level
-
-                def _tracked_set_level(level) -> None:
-                    orig_set_level(level)
-                    root_level_ref[0] = root.level
-                    self._item_explicit_root_level = root.level
-
-                orig_instance_set_level = root.__dict__.get("setLevel", _missing)
-                tracked_set_level = _tracked_set_level
-                root.setLevel = tracked_set_level
-
-            added_handler = self._handler not in root.handlers
-            if added_handler:
-                root.addHandler(self._handler)
+            prev_active = self._active
+            self._active = True
             try:
                 yield
             finally:
-                if added_handler:
-                    root.removeHandler(self._handler)
-                if tracked_set_level is not None and root.__dict__.get("setLevel") is tracked_set_level:
-                    if orig_instance_set_level is _missing:
-                        root.__dict__.pop("setLevel", None)
-                    else:
-                        root.__dict__["setLevel"] = orig_instance_set_level
-                for existing, restoring_filter in phase_filtered:
-                    existing.removeFilter(restoring_filter)
-                if lowered_root and root.level == logging.INFO:
-                    root.setLevel(orig_root_level)
-                if is_teardown:
-                    if self._item_saved_root_level is not None and root.level == logging.INFO:
-                        root.setLevel(self._item_saved_root_level)
-                    self._item_saved_root_level = None
-                    self._item_explicit_root_level = None
+                self._active = prev_active
 
         @pytest.hookimpl(wrapper=True, trylast=True)
         def pytest_runtest_setup(self, item):
@@ -533,7 +583,7 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
 
         @pytest.hookimpl(wrapper=True, trylast=True)
         def pytest_runtest_teardown(self, item):
-            with self._capture_phase(is_teardown=True):
+            with self._capture_phase():
                 return (yield)
 
         @pytest.hookimpl(wrapper=True)

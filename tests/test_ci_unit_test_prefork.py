@@ -329,6 +329,13 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
                 "    finally:\n"
                 "        named.setLevel(old)\n"
                 "    assert [r.getMessage() for r in caplog.records] == ['NAMED_EXPLICIT_INFO']\n"
+                "def test_caplog_at_level_info_restores_warning_threshold_on_exit(caplog):\n"
+                "    with caplog.at_level(logging.INFO):\n"
+                "        logging.getLogger('diag.inside_ctx').info('INSIDE_CTX_INFO')\n"
+                "    assert [r.getMessage() for r in caplog.records] == ['INSIDE_CTX_INFO']\n"
+                "    caplog.clear()\n"
+                "    logging.getLogger('diag.after_ctx').info('AFTER_CTX_INFO')\n"
+                "    assert caplog.records == []\n"
             ),
             "test_failing_fixture_info.py": (
                 "import logging, os, pathlib, pytest\n"
@@ -376,6 +383,7 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
     assert "test_caplog_keeps_default_warning_threshold PASSED" in result.stdout
     assert "test_caplog_logger_scoped_info_ignores_unrelated_loggers PASSED" in result.stdout
     assert "test_caplog_captures_explicitly_enabled_named_logger_without_set_level PASSED" in result.stdout
+    assert "test_caplog_at_level_info_restores_warning_threshold_on_exit PASSED" in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stdout
     assert "PASSING_INFO_MUST_NOT_APPEAR" not in result.stderr
     assert "CAPLOG_OPTIN_INFO" not in result.stdout
@@ -386,6 +394,8 @@ def test_prefork_failure_diagnostics_dispatch_info_logs_and_summary(tmp_path: Pa
     assert "UNRELATED_INFO_MUST_NOT_LEAK" not in result.stdout
     assert "NAMED_EXPLICIT_INFO" not in result.stdout
     assert "STILL_NOTSET_INFO" not in result.stdout
+    assert "INSIDE_CTX_INFO" not in result.stdout
+    assert "AFTER_CTX_INFO" not in result.stdout
 
     # Final FAILED files summary names slot, file, and worker pid.
     fail_slot = dispatches["tests/test_failing_fixture_info.py"]["slot"]
