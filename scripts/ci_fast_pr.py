@@ -43,6 +43,7 @@ UI_PYTHON_CONTRACT_FILES = frozenset({
     'ui/src/components/settings/shared/savePlatformSettings.ts',
     'ui/src/components/steps/PlatformSelection.tsx',
     'ui/src/components/steps/WeChatConfig.tsx',
+    'ui/src/components/workbench/ShowPageShareControl.tsx',
     'ui/src/components/workbench/harnessLifecycle.ts',
     'ui/src/context/ApiContext.tsx',
     'ui/src/lib/addressRetired.ts',
@@ -94,7 +95,9 @@ DESKTOP_PYTHON_CONTRACT_PREFIXES = (
 # self-update) exercises its Vitest consumer.
 UI_EXTERNAL_INPUT_FILES = frozenset({
     'Dockerfile',
+    'assets/logo.png',
     'assets/mascot/cloud-tuanzi-v2.png',
+    'core/bots.py',
     'desktop/package.json',
     'desktop/package-lock.json',
     'desktop/tsconfig.json',
@@ -107,6 +110,7 @@ UI_EXTERNAL_INPUT_FILES = frozenset({
     'desktop/src-tauri/tauri.conf.json',
     'docs/plans/web-ui-first-load.md',
     'ios/Avibe/Resources/Localizable.xcstrings',
+    'tests/e2e/drivers/browser_main_flow_harness.py',
     'vibe/backend_model_catalog.py',
     'vibe/message_types.json',
     'vibe/model_hub_client.py',
@@ -190,6 +194,7 @@ RUFF_PREFIXES = (
     'scripts/', 'skills/', 'desktop/scripts/', 'ios/scripts/',
 )
 PYTHON_MAIN_FLOW_SMOKE_SKIP_TEST_PREFIXES = (
+    'tests/e2e/drivers/',
     'tests/e2e/test_browser_main_flow',
     'tests/test_ui_',
     'tests/test_auth',

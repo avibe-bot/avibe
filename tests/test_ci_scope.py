@@ -2705,3 +2705,101 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
         assert contract_test in ui_steps, contract_test
     changes_steps = "\n".join(s.get("run", "") for s in wf_jobs["changes"]["steps"])
     assert "scripts/ci_scope.py --check-desktop-mobile-boundary" in changes_steps
+
+
+def test_cross_domain_file_reads_have_no_routing_drift():
+    """Drift guard: every non-comment cross-domain file reference is covered by ci_fast_pr routing."""
+    import re
+    from scripts.ci_fast_pr import (
+        _is_python_unit_independent,
+        _is_shared_or_uncertain_for_linux,
+        _needs_ui_jobs,
+    )
+
+    def strip_js_comments(src: str) -> str:
+        src = re.sub(r"/\*[\s\S]*?\*/", "", src)
+        return "\n".join(line for line in src.splitlines() if not line.lstrip().startswith("//"))
+
+    def strip_py_comments(src: str) -> str:
+        return "\n".join(line for line in src.splitlines() if not line.lstrip().startswith("#"))
+
+    outside_ui: set[str] = set()
+    for top in ("core", "modules", "vibe", "storage", "config", "tests", "desktop", "ios", "docs", "assets", "skills", "scripts", "npm"):
+        base = ROOT / top
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in ("node_modules", "target", "__pycache__", ".git")]
+            for fn in filenames:
+                outside_ui.add((Path(dirpath) / fn).relative_to(ROOT).as_posix())
+
+    missing_ui_inputs: dict[str, set[str]] = {}
+    for path in sorted((ROOT / "ui").rglob("*")):
+        if not path.is_file() or path.suffix not in {".ts", ".tsx", ".js", ".mjs", ".cjs"}:
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if any(skip in rel for skip in ("/node_modules/", "/dist/", "/release/", "/legacy/")):
+            continue
+        src = strip_js_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        cands: set[str] = set()
+        for match in re.finditer(r"""['"`]((?:\.\./)*[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)+)['"`]""", src):
+            cand = match.group(1)
+            while cand.startswith("../"):
+                cand = cand[3:]
+            if cand in outside_ui:
+                cands.add(cand)
+        for match in re.finditer(r"""(?:resolve|join)\(([^)]+)\)""", src):
+            segs = re.findall(r"""['"]([^'"]+)['"]""", match.group(1))
+            for i in range(len(segs)):
+                cand = "/".join(segs[i:]).lstrip("./")
+                while cand.startswith("../"):
+                    cand = cand[3:]
+                if cand in outside_ui:
+                    cands.add(cand)
+        for cand in cands:
+            if not _needs_ui_jobs(cand) and not _is_shared_or_uncertain_for_linux(cand):
+                missing_ui_inputs.setdefault(cand, set()).add(rel)
+
+    assert not missing_ui_inputs, (
+        f"ui/ references external repo files not routed to ui-checks/ui-tests: {sorted(missing_ui_inputs)}"
+    )
+
+    ui_and_desk: set[str] = set()
+    for top in ("ui", "desktop"):
+        base = ROOT / top
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in ("node_modules", "target", "__pycache__", ".git", "dist", "release", "legacy")]
+            for fn in filenames:
+                ui_and_desk.add((Path(dirpath) / fn).relative_to(ROOT).as_posix())
+
+    meta_ci_tests = {
+        "tests/test_ci_scope.py",
+        "tests/test_ci_docs_only.py",
+        "tests/test_ci_pipeline.py",
+        "tests/test_ci_manifest_guard.py",
+        "tests/test_incus_regression.py",
+    }
+    missing_py_contracts: dict[str, set[str]] = {}
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        if "/e2e/" in rel or rel in meta_ci_tests:
+            continue
+        src = strip_py_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        cands = set()
+        for match in re.finditer(r"""['"]((?:ui|desktop)/[a-zA-Z0-9_./-]+)['"]""", src):
+            cand = match.group(1)
+            if cand in ui_and_desk:
+                cands.add(cand)
+        for match in re.finditer(r"""(?:/\s*['"](?:ui|desktop)['"](?:\s*/\s*['"][^'"]+['"])+)""", src):
+            cand = "/".join(re.findall(r"""['"]([^'"]+)['"]""", match.group(0)))
+            if cand in ui_and_desk:
+                cands.add(cand)
+        for cand in cands:
+            if _is_python_unit_independent(cand) and not _is_shared_or_uncertain_for_linux(cand):
+                missing_py_contracts.setdefault(cand, set()).add(rel)
+
+    assert not missing_py_contracts, (
+        f"tests/ references ui/ or desktop/ files not routed to unit-test-shards: {sorted(missing_py_contracts)}"
+    )
