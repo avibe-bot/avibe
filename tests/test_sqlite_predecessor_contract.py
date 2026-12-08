@@ -15,8 +15,104 @@ from urllib.error import HTTPError
 import pytest
 
 from scripts import sqlite_predecessor_contract as contract
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 
 pytestmark = pytest.mark.no_sqlite_template
+
+
+def test_compact_cohorts_fail_closed_on_reader_loss(fresh_paired_home, monkeypatch):
+    """Source controls for the assertions; never evidence about a published wheel."""
+    from scripts import sqlite_compact_roundtrip as leg
+    from storage import agent_activity_service, compatibility
+
+    home = fresh_paired_home
+    for action in ('history', 'before', 'short'):
+        with monkeypatch.context() as old:
+            if action == 'before':
+                old.setattr(compatibility, '_served_post_cut_epoch', lambda _: False)
+            leg.run(action, home)
+    sid, cohorts = json.loads((home / 'compact-cohorts.json').read_text())
+    db = home / 'state/vibe.sqlite'
+    for effect in ('duplicate', 'missing'):
+        original = agent_activity_service.get_turn_group
+        def bad_group(*args, **kwargs):
+            group = original(*args, **kwargs)
+            rows = group['rows']
+            tools = [r for r in rows if r['kind'] == 'tool_call' and r['id'].startswith('tool:')]
+            return {**group, 'rows': rows + tools if effect == 'duplicate' else [r for r in rows if r not in tools]}
+        with monkeypatch.context() as m:
+            m.setattr(agent_activity_service, 'get_turn_group', bad_group)
+            with pytest.raises(AssertionError, match='duplicate or missing Activity step'):
+                leg.run('read', home)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE session_cache_state SET record_json='{}' WHERE session_id=? AND model='short'", (sid,))
+    with pytest.raises(AssertionError, match='unreadable short cache baseline'):
+        leg.run('read', home)
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE session_cache_state SET record_json=? WHERE session_id=? AND model=?',
+                     (json.dumps(cohorts['short']['spare']), sid, 'short'))
+    leg.run('read', home)
+    with monkeypatch.context() as old:
+        old.setattr(compatibility, '_served_post_cut_epoch', lambda _: False)
+        leg.run('after', home)
+    leg.run('return', home)
+    with sqlite3.connect(db) as conn:
+        conn.execute('DELETE FROM vault_audit WHERE id=?', (cohorts['short']['audits']['denied'][0],))
+    with pytest.raises(AssertionError, match='missing or rewritten denied Vault audit'):
+        leg.run('return', home)
+
+
+def test_compact_round_trip_refusal_never_runs_fallback_writes(tmp_path, monkeypatch):
+    work, home = tmp_path, tmp_path / 'new-home'
+    seeds = {key: {'version': version, 'storage': str(work / name / 'storage/__init__.py'), 'revision': 'head'}
+             for key, version, name in [('history', '3.2.11', 'history'), ('profile', '3.2.13', 'candidate')]}
+    (work / 'bootstrap.json').write_text(json.dumps({'predecessor': {'tag': 'v3.2.12'}, 'seed': seeds,
+        'history_wheel': {'tag': 'v3.2.11'}, 'history_venv': 'history'}))
+    order = []
+    def probe(p, action, root):
+        role = p.parent.parent.name
+        order.append((role, action))
+        version = {'venv': '3.2.12', 'history': '3.2.11', 'candidate': '3.2.13'}[role]
+        identity = {'storage': str(p.parent.parent / 'storage/__init__.py'), 'version': version}
+        if action == 'epoch3-prepare':
+            (root / 'state/mobile').mkdir(parents=True)
+            (root / 'state/vibe.sqlite').touch()
+            (root / 'state/mobile/mobile.sqlite3').touch()
+        if action.startswith('compact-roundtrip-'):
+            return {**identity, 'stage': action, 'verdict': 'passed'}
+        return {**identity, 'parent': 'parent', 'revision': 'head', 'epoch': 4, 'pairing': {}, 'refused': True}
+    monkeypatch.setattr(contract, 'run_probe', probe)
+    monkeypatch.setattr(contract, '_require_position', lambda *a: None)
+    def ready(p, *args, **kwargs):
+        role = p.parent.parent.name
+        order.append((role, 'service'))
+        return {'version': '3.2.12' if role == 'venv' else '3.2.13', 'storage': str(p.parent.parent / 'storage/__init__.py')}
+    monkeypatch.setattr(contract, '_start_installed_service', ready)
+    with pytest.raises(RuntimeError, match='3.2.12 refused compact fall-back'):
+        contract._verify_compact_fallback(work, home)
+    assert [(r, a) for r, a in order if a in ('service', 'open') or a.startswith('compact-roundtrip-')] == [
+        ('history', 'compact-roundtrip-history'), ('venv', 'service'), ('venv', 'compact-roundtrip-before'),
+        ('candidate', 'service'), ('candidate', 'compact-roundtrip-short'), ('venv', 'open')]
+
+
+def test_compact_report_requires_exact_head_and_stable_wheel(tmp_path, capsys):
+    from scripts.sqlite_compact_roundtrip import report
+
+    path, head, tag = tmp_path / 'result.json', 'a' * 40, 'v3.2.13'
+    report(path, head, '')
+    assert 'NOT PROVED' in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match='strict failure'):
+        report(path, head, tag)
+    wheel = {'tag': 'v3.2.12', 'digest': 'sha256:' + 'b' * 64, 'name': 'avibe_os-3.2.12-py3-none-any.whl'}
+    for result in [{'status': 'not proved', 'head': head}, {'status': 'passed', 'head': 'c' * 40, 'wheel': wheel},
+                   {'status': 'passed', 'head': head, 'wheel': {**wheel, 'tag': 'v3.2.11'}},
+                   {'status': 'passed', 'head': head, 'wheel': {**wheel, 'digest': ''}}]:
+        path.write_text(json.dumps(result))
+        with pytest.raises(RuntimeError, match='strict failure'):
+            report(path, head, tag)
+    path.write_text(json.dumps({'status': 'passed', 'head': head, 'wheel': wheel}))
+    report(path, head, tag)
+    assert f'passed; head={head}' in capsys.readouterr().out
 
 
 def test_bounded_candidate_build_copy_retains_wheel_inputs(tmp_path):

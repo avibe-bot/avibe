@@ -79,6 +79,14 @@ jobs:
           release-tag: ${{ inputs.release-tag }}
           activate: 'false'
           observe-no-shm: 'true'
+      - name: Compact forms fall-back on published 3.2.12
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          python -B -m scripts.sqlite_compact_roundtrip "$RUNNER_TEMP/sqlite-compact-result.json" "$(git rev-parse HEAD)" "$RELEASE_TAG"
       - name: Upload informational no-SHM observation
         if: ${{ !cancelled() }}
         continue-on-error: true

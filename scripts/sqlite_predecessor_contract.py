@@ -109,6 +109,10 @@ def _probe(action: str, home: Path) -> dict:
     except importlib.metadata.PackageNotFoundError:
         version = "source"
     identity = {"version": version, "storage": str(Path(storage.__file__).resolve())}
+    if action.startswith('compact-roundtrip-'):
+        probe = runpy.run_path(str(Path(__file__).with_name('sqlite_compact_roundtrip.py')))
+        probe['run'](action.removeprefix('compact-roundtrip-'), home)
+        return {**identity, 'stage': action, 'verdict': 'passed'}
     if action == 'post-cut-openers':
         from scripts.migration_release_openers import check_openers
 
@@ -775,8 +779,7 @@ def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: i
                   - before_allocated - (before_lock[1] if before_lock else 0))
 
 
-def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict,
-                           source: dict) -> dict:
+def _start_installed_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict) -> dict:
     env = _probe_env(home)
     with (home / 'service.out').open('w+') as log:
         process = subprocess.Popen(
@@ -805,6 +808,12 @@ def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple
             raise RuntimeError('Readiness client imported the wrong binary')
         if process.returncode != 0:
             raise RuntimeError(f'Candidate service terminated with exit {process.returncode}')
+    return ready
+
+
+def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict,
+                           source: dict) -> dict:
+    ready = _start_installed_service(python, home, expected_position=expected_position, pairing=pairing)
     (home / 'projection-sources.json').write_text(json.dumps(source, ensure_ascii=False))
     projection = run_probe(python, 'projection-files', home)
     if (projection.get('storage'), projection.get('version')) != (ready['storage'], ready['version']):
@@ -863,7 +872,7 @@ def _cut_probe(action: str, interpreter: Path, identity: dict, home: Path) -> di
     result = run_probe(interpreter, action, home)
     if any(result.get(key) != identity[key] for key in ('version', 'storage')):
         raise RuntimeError(f'{action}: probe imported the wrong installed binary')
-    if action in ('epoch3-read', 'epoch3-seed', 'epoch3-exercise', 'epoch3-return', 'projection-seed', 'projection-read'):
+    if action.startswith('compact-roundtrip-') or action in ('epoch3-read', 'epoch3-seed', 'epoch3-exercise', 'epoch3-return', 'projection-seed', 'projection-read'):
         if set(result) != {'version', 'storage', 'stage', 'verdict'} or result.get('stage') != action:
             raise RuntimeError(f'Unexpected {action} probe result: {result}')
         if result['verdict'] != 'passed':
@@ -1236,6 +1245,66 @@ def _install_wheel(wheel: Path, venv: Path) -> Path:
     return python
 
 
+def _verify_compact_fallback(work: Path, home: Path) -> dict:
+    """Only the strict stable chain qualifies. No preview verdict or publisher switch."""
+    record = json.loads((work / 'bootstrap.json').read_text())
+    wheel = record['predecessor']
+    if wheel['tag'] != STRICT_PREDECESSOR or record['history_wheel']['tag'] != COMPACT_HISTORY_TAG:
+        raise RuntimeError('Wrong published wheels for compact fall-back')
+    home.mkdir(exist_ok=False)
+    (home / 'proof-id').write_text(uuid4().hex)
+    db = home / 'state/vibe.sqlite'
+    history, stable, candidate = (work / v / 'bin/python' for v in (record['history_venv'], 'venv', 'candidate'))
+    profiles = {p: run_probe(p, 'contract-profile', home) for p in (history, stable, candidate)}
+    for p, profile in profiles.items():
+        if not Path(profile['storage']).is_relative_to(p.parent.parent):
+            raise RuntimeError(f'Wrong installed compact proof interpreter: {p}')
+    if (profiles[history]['version'], profiles[stable]['version']) != ('3.2.11', '3.2.12'):
+        raise RuntimeError('Compact proof requires the actual stable history and fall-back packages')
+    for role, p in [('history', history), ('profile', candidate)]:
+        if any(profiles[p].get(k) != record['seed'][role].get(k) for k in ('version', 'storage', 'revision')):
+            raise RuntimeError('Compact proof must reuse the installed wheel from the crossed proof')
+    print(json.dumps({'compact_home': str(home), 'installed_history': profiles[history],
+                      'installed_stable': profiles[stable], 'installed_candidate': profiles[candidate]}), flush=True)
+
+    def probe(p, action):
+        return _cut_probe(action, p, profiles[p], home)
+
+    for action in ('epoch3-prepare', 'seed'):
+        probe(history, action)
+    pairing = probe(history, 'seed-pairing')['pairing']
+    probe(history, 'seed-phone')
+    probe(history, 'compact-roundtrip-history')
+    _require_position(db, profiles[stable]['parent'], 3)
+    inodes = {role: [p.stat().st_dev, p.stat().st_ino] for role, p in (
+        ('main', db), ('private', home / 'state/mobile/mobile.sqlite3'))}
+    for p, action in ((stable, 'before'), (candidate, 'short')):
+        head = (profiles[p]['revision'], profiles[p]['epoch'])
+        if head[1] != 4:
+            raise RuntimeError('Expected epoch 4 on this stable release chain')
+        ready = _start_installed_service(p, home, expected_position=head, pairing=pairing)
+        if any(ready.get(k) != profiles[p][k] for k in ('version', 'storage')):
+            raise RuntimeError('Wrong installed service readiness client in compact fall-back proof')
+        _require_position(db, *head)
+        _require_same_inodes(home, {'inodes': inodes})
+        probe(p, 'compact-roundtrip-' + action)
+    if probe(stable, 'open').get('refused') is not False:
+        raise RuntimeError('3.2.12 refused compact fall-back home')
+    probe(stable, 'compact-roundtrip-read')
+    probe(stable, 'compact-roundtrip-after')
+    if probe(candidate, 'open').get('refused') is not False:
+        raise RuntimeError('Returning candidate refused compact fall-back home')
+    probe(candidate, 'compact-roundtrip-return')
+    _require_position(db, *head)
+    _require_same_inodes(home, {'inodes': inodes})
+    session, cohorts = json.loads((home / 'compact-cohorts.json').read_text())
+    print(json.dumps({'compact_session': session, 'compact_position': head, 'verified_wheel': wheel,
+                      'verified_rows': {stage: {'response': c['response'], 'attempt': c['attempt'], 'fork': c['fork'],
+                          'catalogs': list(c['events']), 'audits': [row[0] for row in c['audits'].values()]}
+                          for stage, c in cohorts.items()}}), flush=True)
+    return wheel
+
+
 def _seed_pre_cut(repo: str, work: Path) -> dict:
     release = _stable_release(repo, ADDITIVE_WRITER_TAG)
     wheel, identity = _published_wheel(repo, release, work, role='below-parent')
@@ -1432,9 +1501,11 @@ def main(argv: list[str] | None = None) -> int:
                                             'epoch3-prepare', 'epoch3-seed', 'epoch3-read', 'epoch3-exercise', 'epoch3-return',
                                             'seed-pairing', 'read-pairing', 'service-ready', 'contract-profile', 'read-seed',
                                             'additive-parent', 'parent-upgrade-path', 'seed-phone', 'seed-bulk-history', 'read-bulk-history',
-                                            'device-floor', 'projection-files'),
+                                            'device-floor', 'projection-files', 'compact-roundtrip-history', 'compact-roundtrip-before',
+                                            'compact-roundtrip-short', 'compact-roundtrip-read', 'compact-roundtrip-after',
+                                            'compact-roundtrip-return'),
                         help=argparse.SUPPRESS)
-    parser.add_argument('--capacity-phase', choices=('seed', 'exercise', 'diagnostic'), help=argparse.SUPPRESS)
+    parser.add_argument('--capacity-phase', choices=('seed', 'exercise', 'diagnostic', 'compact-fallback'), help=argparse.SUPPRESS)
     parser.add_argument('--proof-result', type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -1457,6 +1528,18 @@ def main(argv: list[str] | None = None) -> int:
             wheel, _ = _published_wheel(args.repo, release, home)
             verify_predecessor(_install_wheel(wheel, home / 'venv'), home / 'state-proof',
                                expected_version=package_version_from_release_tag(release['tag_name']), require_refusal=True)
+        return 0
+    if args.capacity_phase == 'compact-fallback':
+        # Separate fresh scratch mount; the existing capacity proof has finished.
+        root = Path('/proof')
+        if _requires_3212(args.release_tag):
+            wheel = _verify_compact_fallback(root / 'work', root / 'compact-home')
+            receipt = {'status': 'passed', 'wheel': wheel}
+        else:
+            receipt = {'status': 'not proved'}
+        receipt['head'] = _run('git', '-C', str(ROOT), 'rev-parse', 'HEAD').strip()
+        with (root / 'compact-result.json').open('x') as file:
+            json.dump(receipt, file)
         return 0
     volume = _capacity_volume()
     work = volume / 'work'
