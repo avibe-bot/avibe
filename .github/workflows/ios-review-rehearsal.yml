@@ -412,15 +412,28 @@ jobs:
             wait "$pid" || true  # Reap without replacing the closed verdict with a tool exit code.
           }
           simctl_bounded() {
-            local pid
-            /usr/bin/xcrun simctl "$@" >/dev/null 2>&1 &
+            local pid rc=0 stderr_file="$PRIVATE_DIR/simctl-cleanup.stderr"
+            /usr/bin/xcrun simctl "$@" >/dev/null 2>"$stderr_file" &
             pid=$!
             if ! wait_for_exit "$pid" 30; then
               kill -KILL "$pid" 2>/dev/null || true
               if wait_for_exit "$pid" 2; then wait "$pid" || true; fi
               return 1
             fi
-            wait "$pid"
+            wait "$pid" || rc=$?
+            if (( rc == 0 )); then return 0; fi
+            # XCTest normally terminates the app itself. Accept only the
+            # observed "already done" statuses, not an arbitrary nonzero exit.
+            # Neither the diagnostic nor its path is part of the report.
+            case "$1:$rc" in
+              terminate:3)
+                /usr/bin/grep -Fqx 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=3):' "$stderr_file" &&
+                  /usr/bin/grep -Fqx 'found nothing to terminate' "$stderr_file" ;;
+              shutdown:149)
+                /usr/bin/grep -Fqx 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):' "$stderr_file" &&
+                  /usr/bin/grep -Fqx 'Unable to shutdown device in current state: Shutdown' "$stderr_file" ;;
+              *) return "$rc" ;;
+            esac
           }
           remove_evidence() {
             local pid
@@ -459,7 +472,7 @@ jobs:
               failures+=(simulator_delete)
             fi
             local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/voice.log"
-              "$PRIVATE_DIR/password-verdict")
+              "$PRIVATE_DIR/password-verdict" "$PRIVATE_DIR/simctl-cleanup.stderr")
             if (( ! interrupted && ! blocked )) && [[ "$scan" == false ]]; then
               local staged="$PRIVATE_DIR/public-report.log"
               # Read once into shell memory. EOF (1) is expected; reaching the

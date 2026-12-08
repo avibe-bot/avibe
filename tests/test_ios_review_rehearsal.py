@@ -885,6 +885,23 @@ if [[ "$2" == delete && "$WRITE_AT_DELETE" == 1 ]]; then
   printf 'synthetic simulator tail\\n' > "$PRIVATE_DIR/Rehearsal.xcresult/late"
 fi
 printf '%s\\n' "$2" >> "$SIM_CALLS"
+case "$2:$SIM_ALREADY_DONE" in
+  terminate:terminate)
+    printf '%s\\n' 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=3):' \\
+      'The operation couldn’t be completed. found nothing to terminate' 'found nothing to terminate' >&2
+    exit 3 ;;
+  terminate:other_esrch)
+    printf '%s\\n' 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=3):' 'private diagnostic' >&2
+    exit 3 ;;
+  shutdown:shutdown)
+    printf '%s\\n' 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):' \\
+      'Unable to shutdown device in current state: Shutdown' >&2
+    exit 149 ;;
+  shutdown:other_state)
+    printf '%s\\n' 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):' \\
+      'Unable to shutdown device in current state: Shutting Down' >&2
+    exit 149 ;;
+esac
 if [[ "$2" == delete ]]; then
   case "$STAGED_AT_DELETE" in
     change) printf '%s\\n' 'unexpected private row' >> "$PRIVATE_DIR/public-report.log" ;;
@@ -921,7 +938,7 @@ fi
         "PAUSE_AT": "", "REWRITE_ON_TERM": "0", "WRITE_AT_DELETE": "0", "REWRITE_ON_FIRST_SWEEP": "0",
         "REWROTE": str(tmp_path / "rewrote"),
         "XCODE_STATUS": "0", "SCAN_VERDICT": "", "AFTER_SCAN_STATUS": "0", "RAW_UNREADABLE": "0",
-        "FAIL_SIM": "", "STAGED_AT_DELETE": "", "DELETE_TIMEOUT": "0", "REMOVE_FAIL": "0",
+        "FAIL_SIM": "", "SIM_ALREADY_DONE": "", "STAGED_AT_DELETE": "", "DELETE_TIMEOUT": "0", "REMOVE_FAIL": "0",
         "VOICE_STATUS": "success", "PREFLIGHT": "success", "UI_ROWS": str(ui_rows), "SCANNED": str(tmp_path / "scanned"),
     }
     steps = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
@@ -1050,6 +1067,10 @@ def test_synthetic_tail_cli_refuses_other_modes_without_opening_log(tmp_path, mo
     ({"FAIL_SIM": "terminate"}, "simulator_terminate", ""),
     ({"FAIL_SIM": "uninstall"}, "simulator_uninstall", ""),
     ({"FAIL_SIM": "shutdown"}, "simulator_shutdown", ""),
+    ({"SIM_ALREADY_DONE": "terminate"}, "ok", ""),
+    ({"SIM_ALREADY_DONE": "other_esrch"}, "simulator_terminate", ""),
+    ({"SIM_ALREADY_DONE": "shutdown"}, "ok", ""),
+    ({"SIM_ALREADY_DONE": "other_state"}, "simulator_shutdown", ""),
     ({"FAIL_SIM": "delete"}, "simulator_delete", ""),
     ({"DELETE_TIMEOUT": "1"}, "simulator_delete", ""),
     ({"BAD_ENV": "1"}, "github_env", ""),
