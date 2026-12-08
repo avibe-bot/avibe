@@ -92,24 +92,28 @@ def test_pass_and_optional_voice_skip(tmp_path, detail):
     assert lines[index] == f"[rehearsal] step=voice_consent result=skipped ms=42 detail={detail}"
 
 
+@pytest.mark.parametrize("preflight", ("success", "failure"))
 @pytest.mark.parametrize(("detail", "phase"), (("wrong_landing", "none"), ("test_issue", "landing_probe")))
 @pytest.mark.parametrize("landing", ("sign_in_page", "welcome_or_list", "other"))
 @pytest.mark.parametrize("account", ("true", "false", "unknown"))
-def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landing, account):
+def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landing, account, preflight):
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail={detail}"
            f" issue_phase={phase} landing={landing} account_signed_in={account}\n").encode()
     (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
     (tmp_path / "voice.log").write_bytes(VOICE_PASS)
     scan = subprocess.run([sys.executable, "-I", str(SCRIPT), "scan-password", str(tmp_path), "failed"],
-                          env={"TEST_RUNNER_REHEARSAL_PASSWORD": MARKER}, capture_output=True, check=False)
+                          env={"TEST_RUNNER_REHEARSAL_PASSWORD": MARKER, "PREFLIGHT": preflight},
+                          capture_output=True, check=False)
     assert (scan.returncode, scan.stdout, scan.stderr) == (0, b"false\n", b"")
     (tmp_path / "raw-rehearsal.log").unlink()
     (tmp_path / "voice.log").unlink()
-    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), "success", "success", "false"],
+    report = subprocess.run([sys.executable, "-I", str(SCRIPT), "report", str(tmp_path), preflight, "success", "false"],
                             capture_output=True, check=False)
     assert (report.returncode, report.stderr) == (1, b"")
     assert report.stdout == (tmp_path / "public-report.log").read_bytes()
-    assert report.stdout.splitlines(keepends=True)[OPEN_INSTANCE + 1] == row
+    lines = report.stdout.splitlines(keepends=True)
+    assert lines[0] == b"[rehearsal] password_preflight_result=" + (b"clean\n" if preflight == "success" else b"not_clean\n")
+    assert [line for line in lines if line.startswith(b"[rehearsal] step=open_instance ")] == [row]
     assert report.stdout.endswith(b"overall=failed failed_step=open_instance\n")
 
 
