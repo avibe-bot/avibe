@@ -3901,6 +3901,12 @@ export const ChatPage: React.FC = () => {
   });
   const agentDisplayName = session ? sessionAgentDisplayName(session, agents, t('common.removedAssistant')) : '';
   const conversationBot = botConversation ? botForSession(sessionId) : undefined;
+  const isBotTarget = Boolean(
+    conversationBot
+    || (botConversation
+      && !session?.project_id
+      && (session?.metadata?.kind === 'bot' || session?.metadata?.kind === 'main')),
+  );
   // A Bot's conversation reads like talking to a person while its "Hide details"
   // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
   // before the Bot list has answered. Anything else shows what it always has.
@@ -4350,7 +4356,7 @@ export const ChatPage: React.FC = () => {
           onSend={(text, attachments, references, metadata) =>
             sendMessage(text, attachments, metadata, references, { fromComposer: true })
           }
-          onStop={botConversation && !canManageBots ? undefined : stopMessage}
+          onStop={isBotTarget && !canManageBots ? undefined : stopMessage}
           busy={working}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
@@ -4365,7 +4371,7 @@ export const ChatPage: React.FC = () => {
           // Hidden with the rest of the chat surface in Show Page mode, which is
           // also where the header used to withdraw the picker. A Bot's route is
           // owner-only (PATCH /api/sessions/<bot_id> returns 403 otherwise).
-          actions={!writable || (botConversation && !canManageBots) ? null : chatSnapshotView?.partial && !session.agent_name ? (
+          actions={!writable || (isBotTarget && !canManageBots) ? null : chatSnapshotView?.partial && !session.agent_name ? (
             // Opened from a list that does not say which Agent the chat runs on:
             // the picker's place holds a block until the bootstrap names it.
             <Skeleton data-route-picker-skeleton className="h-6 w-36 rounded-full" />
@@ -5254,6 +5260,12 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
+  const isBotTarget = Boolean(
+    conversationBot
+    || (botConversation
+      && !session.project_id
+      && (session.metadata?.kind === 'bot' || session.metadata?.kind === 'main')),
+  );
   const windowChrome = useDesktopWindowChrome();
   const readOnly = !writable;
   const sessionReadOnly = readOnlyReason !== null;
@@ -5378,9 +5390,9 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
             row has no backend at all (``agent_backend`` is empty by design), so the
             agent name — which would fall back to the default agent's, naming a route
             this session will never run — is omitted there rather than invented. */}
-        {!showPageMode && readOnly && (!botConversation || readOnlyReason !== null) && (
+        {!showPageMode && readOnly && (!isBotTarget || readOnlyReason !== null) && (
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
-            {readOnlyReason !== 'system' && !botConversation && (
+            {readOnlyReason !== 'system' && !isBotTarget && (
               <span className="truncate text-[12px] font-medium text-muted">
                 {sessionAgentLabel || (defaultAgent ? agentDisplayLabel(defaultAgent, t('common.removedAssistant')) : t('newSession.defaultAgent'))}
               </span>
