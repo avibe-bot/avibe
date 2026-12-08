@@ -15,16 +15,21 @@ def original_cut_graph(monkeypatch, tmp_path):
     install_parent_writer(monkeypatch, tmp_path, through_cut=True)
 
 
+@pytest.mark.parametrize('registry_shape', ['installed', 'table'], indirect=True)
 @pytest.mark.parametrize('existing', [False, True], ids=['fresh', 'existing-parent'])
 @pytest.mark.parametrize('requested', ['head', 'explicit-cut'])
-def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing):
+def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing, registry_shape):
     db = tmp_path / 'state' / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     cut = device_boundary(graph)
     assert cut is not None and isinstance(cut.down_revision, str)
     if existing:
         migrations.run_migrations(db, revision=cut.down_revision)
-    migrations.run_migrations(db, revision=cut.revision if requested == 'explicit-cut' else requested)
+    from contextlib import nullcontext
+    from tests.fixtures.registry_positions import ordinary_parent_open
+    target = cut.revision if requested == 'explicit-cut' else requested
+    with ordinary_parent_open(db) if existing else nullcontext():
+        migrations.run_migrations(db, revision=target)
     with closing(sqlite3.connect(db)) as conn:
         stamp = cut.down_revision if existing else cut.revision if requested == 'explicit-cut' else graph.get_current_head()
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(stamp,)]
@@ -38,8 +43,9 @@ def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing):
             assert json.loads(receipt[0])['phase'] == 'uninspected'
         assert bool(conn.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'device_sealed_*'").fetchone()) is not existing
         before = list(conn.iterdump())
-    decision = migrations.run_migrations(db, revision=cut.revision if requested == 'explicit-cut' else requested)
-    assert decision.backup_revisions is None
+    with ordinary_parent_open(db) if existing else nullcontext():
+        decision = migrations.run_migrations(db, revision=target)
+        assert decision.backup_revisions is None
     assert not (db.parent / 'mobile').exists()
     assert not (db.parent / 'backups').exists()
     with closing(sqlite3.connect(db)) as conn:

@@ -344,6 +344,10 @@ def test_finished_unlink_discharges_deferred_local_address_cutoff(released_paire
     cfg, workspace, _ = released_paired_reset_base
     private = mobile_store.mobile_store_path()
     assert private.is_file()
+    from tests.fixtures.registry_positions import parent_missing_application_schema, prepare_uninspected_main
+    reg = paths.get_sqlite_state_path()
+    if parent_missing_application_schema(reg):
+        prepare_uninspected_main(cfg, reg)
     cutoff = '2026-12-05T09:00:00+00:00'
     assert device_health_address.defer_if_unpaired(cutoff)
     with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg:
@@ -423,6 +427,16 @@ def test_worker_finishes_authorized_reset_including_private_health_store(release
     with gate.admitted('reset'), config_file_lock():
         record = reset._seal(cfg)
     if retry_before_move:
+        from config import paths
+        from tests.fixtures.registry_positions import parent_missing_application_schema, prepare_uninspected_main
+        reg = paths.get_sqlite_state_path()
+        if parent_missing_application_schema(reg):
+            # A sealed reset is not authority for the worker to upgrade ordinary storage.
+            assert remote._drive_pending_pairing() == (True, 60)
+            assert reset._read()['phase'] == 'retire' and reset._read()['operation'] == record['operation']
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+                intact(conn)
+            prepare_uninspected_main(cfg, reg)
         from storage import device_detach
         def deny_rename(*args):
             raise PermissionError('fixture: detach denied')

@@ -71,6 +71,8 @@ def test_schedule_staging_borrows_the_verified_baseline(tmp_path, monkeypatch, s
 @pytest.mark.parametrize('scenario',['mixed','wrong-alias','empty'])
 def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monkeypatch,seal_home,scenario):
     from storage import device_legacy_cut as cut, device_legacy_notice as notice
+    from tests.fixtures.registry_positions import install_parent_writer
+    install_parent_writer(monkeypatch, tmp_path / 'staged-decisions', through_cut=True)
     args = ['--'+scenario] if scenario!='wrong-alias' else []
     released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*args)
     engine = get_cached_sqlite_engine()
