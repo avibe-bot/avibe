@@ -22,7 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
@@ -1048,17 +1048,66 @@ def activate_build(proofs: BuildCapabilities) -> None:
     path.write_text(source, encoding="utf-8")
 
 
-def _published_wheel(repo: str, release: dict, directory: Path) -> tuple[Path, dict]:
+class PublishedWheelIdentity(TypedDict):
+    tag: str
+    release_id: int
+    name: str
+    asset_id: int
+    digest: str
+
+
+def _published_wheel_identity(release: dict, role: str,
+                              *, expected: PublishedWheelIdentity | None = None) -> PublishedWheelIdentity:
     from scripts.release_package_version import package_version_from_release_tag
 
-    tag = release['tag_name']
-    version = package_version_from_release_tag(tag)
-    name = f'avibe_os-{version}-py3-none-any.whl'
-    asset = next((asset for asset in release['assets'] if asset['name'] == name), None)
-    if asset is None or not re.fullmatch(r'sha256:[0-9a-f]{64}', asset.get('digest') or ''):
-        raise RuntimeError(f'Published predecessor {tag} lacks a checksummed {name}')
+    tag = release.get('tag_name')
+    if not isinstance(tag, str):
+        raise RuntimeError(f'Published {role} release tag is missing or invalid')
+    if expected is not None and tag != expected['tag']:
+        raise RuntimeError(f'Published {role} release selection changed')
+    release_id = release.get('id')
+    if type(release_id) is not int or release_id <= 0:
+        raise RuntimeError(f'Published {role} release ID is missing or invalid')
+    if expected is not None and release_id != expected['release_id']:
+        raise RuntimeError(f'Published {role} release ID changed')
+    if expected is None:
+        try:
+            version = package_version_from_release_tag(tag)
+        except ValueError:
+            raise RuntimeError(f'Published {role} release tag is missing or invalid') from None
+        name = f'avibe_os-{version}-py3-none-any.whl'
+    else:
+        name = expected['name']
+    assets = release.get('assets')
+    if not isinstance(assets, list):
+        raise RuntimeError(f'Published {role} wheel asset list is missing or invalid')
+    matches = [asset for asset in assets if isinstance(asset, dict) and asset.get('name') == name]
+    if not matches:
+        raise RuntimeError(f'Published {role} wheel is missing')
+    if len(matches) != 1:
+        raise RuntimeError(f'Published {role} wheel name is ambiguous')
+    asset = matches[0]
+    asset_id = asset.get('id')
+    if type(asset_id) is not int or asset_id <= 0:
+        raise RuntimeError(f'Published {role} wheel asset ID is missing or invalid')
+    if expected is not None and asset_id != expected['asset_id']:
+        raise RuntimeError(f'Published {role} wheel asset ID changed')
+    digest = asset.get('digest')
+    if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        raise RuntimeError(f'Published {role} wheel SHA-256 is missing or invalid')
+    if expected is not None and digest != expected['digest']:
+        raise RuntimeError(f'Published {role} wheel SHA-256 changed')
+    # Snapshot only identity, not counters or presentation fields that can
+    # change between requests (including as a result of our own download).
+    return dict(tag=tag, release_id=release_id, name=name, asset_id=asset_id, digest=digest)
+
+
+def _published_wheel(repo: str, release: dict, directory: Path, *,
+                     role: str = 'predecessor') -> tuple[Path, PublishedWheelIdentity]:
     from scripts.release_asset_download import retry_urlopen
 
+    identity = _published_wheel_identity(release, role)
+    tag, name = identity['tag'], identity['name']
     wheel = directory / name
     url = f'https://github.com/{repo}/releases/download/{quote(tag, safe="")}/{quote(name, safe="")}'
 
@@ -1071,13 +1120,14 @@ def _published_wheel(repo: str, release: dict, directory: Path) -> tuple[Path, d
         retry_urlopen(Request(url, headers={'User-Agent': 'avibe-sqlite-proof'}), save)
         with temporary.open('rb') as file:
             digest = 'sha256:' + hashlib.file_digest(file, 'sha256').hexdigest()
-        if digest != asset['digest']:
-            raise RuntimeError(f'Published predecessor wheel checksum mismatch: {tag} {name}')
+        if digest != identity['digest']:
+            raise RuntimeError(f'Published {role} wheel checksum mismatch: {tag} {name}')
         temporary.replace(wheel)
     finally:
         temporary.unlink(missing_ok=True)
-    print(json.dumps({'previous_release': tag, 'published_at': release['published_at'], 'wheel': name, 'digest': digest}), flush=True)
-    return wheel, asset
+    print(json.dumps({'previous_release': tag, 'published_at': release['published_at'], 'release_id': identity['release_id'],
+                      'wheel': name, 'asset_id': identity['asset_id'], 'digest': digest}), flush=True)
+    return wheel, identity
 
 
 def _stable_release(repo: str, tag: str) -> dict:
@@ -1100,19 +1150,19 @@ def _install_wheel(wheel: Path, venv: Path) -> Path:
 
 def _seed_pre_cut(repo: str, work: Path) -> dict:
     release = _stable_release(repo, ADDITIVE_WRITER_TAG)
-    wheel, asset = _published_wheel(repo, release, work)
+    wheel, identity = _published_wheel(repo, release, work, role='below-parent')
     venv = work / 'pre-cut-writer'
     old = _install_wheel(wheel, venv)
     home = work / 'pre-cut-home'
-    identity = run_probe(old, 'identity', home)
-    if identity['version'] != '3.2.9' or not Path(identity['storage']).is_relative_to(venv):
-        raise RuntimeError(f'Wrong binary for the independent pre-cut proof: {identity}')
+    binary = run_probe(old, 'identity', home)
+    if binary['version'] != '3.2.9' or not Path(binary['storage']).is_relative_to(venv):
+        raise RuntimeError(f'Wrong binary for the independent pre-cut proof: {binary}')
     (home / 'proof-id').write_text(uuid4().hex)
-    _cut_probe('seed', old, identity, home)
-    pairing = _cut_probe('seed-pairing', old, identity, home)['pairing']
-    if _cut_probe('seed-bulk-history', old, identity, home)['new_messages'] != BULK_MESSAGES:
+    _cut_probe('seed', old, binary, home)
+    pairing = _cut_probe('seed-pairing', old, binary, home)['pairing']
+    if _cut_probe('seed-bulk-history', old, binary, home)['new_messages'] != BULK_MESSAGES:
         raise RuntimeError('Independent additive proof did not populate released history')
-    return {'pairing': pairing, 'asset': asset}
+    return {'pairing': pairing, 'wheel': identity}
 
 
 def _verify_pre_cut(work: Path, candidate: Path, parent_reader: Path, seed: dict) -> int:
@@ -1156,14 +1206,14 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     if tag is None and release['tag_name'] == COMPACT_HISTORY_TAG:
         print(f'Latest published stable predecessor for rehearsal: {COMPACT_HISTORY_TAG}', flush=True)
         print(PREVIEW_LIMIT, flush=True)
-    wheel, asset = _published_wheel(repo, release, work)
+    wheel, predecessor = _published_wheel(repo, release, work)
     _install_wheel(wheel, work / 'venv')
-    history = release if release['tag_name'] == COMPACT_HISTORY_TAG else _stable_release(repo, COMPACT_HISTORY_TAG)
-    if history == release:
-        history_python, history_asset = work / 'venv/bin/python', asset
+    if predecessor['tag'] == COMPACT_HISTORY_TAG:
+        history_python, history_wheel = work / 'venv/bin/python', predecessor
     else:
-        history_wheel, history_asset = _published_wheel(repo, history, work)
-        history_python = _install_wheel(history_wheel, work / 'compact-writer')
+        history = _stable_release(repo, COMPACT_HISTORY_TAG)
+        path, history_wheel = _published_wheel(repo, history, work, role='compact-history')
+        history_python = _install_wheel(path, work / 'compact-writer')
     candidate = _build_candidate(work)
     seed = _seed_cut(candidate, history_python, work / 'state-proof')
     volume = _capacity_volume()
@@ -1173,7 +1223,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     additive = _seed_pre_cut(repo, work)
     with db.open('rb') as file:
         digest = hashlib.file_digest(file, 'sha256').hexdigest()
-    record = dict(seed=seed, additive=additive, release=release['tag_name'], asset=asset, history_asset=history_asset,
+    record = dict(seed=seed, additive=additive, predecessor=predecessor, history_wheel=history_wheel,
                   history_venv=history_python.parent.parent.name, allocated_main=allocated, main_sha256=digest)
     (work / 'bootstrap.json').write_text(json.dumps(record))
 
@@ -1190,8 +1240,9 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCa
         if hashlib.file_digest(file, 'sha256').hexdigest() != record['main_sha256']:
             raise RuntimeError('Transplanted main database differs from the released seed')
     candidate = work / 'candidate/bin/python'
+    predecessor = record['predecessor']
     proofs = verify_predecessor(work / 'venv/bin/python', work / 'state-proof',
-                                expected_version=package_version_from_release_tag(record['release']),
+                                expected_version=package_version_from_release_tag(predecessor['tag']),
                                 candidate=candidate, history_python=work / record['history_venv'] / 'bin/python',
                                 strict=_requires_3212(tag), release_mode=bool(tag), seed=record['seed'])
     tools = runpy.run_path(str(Path(__file__).with_name('sqlite_cut_release_probe.py')))
@@ -1199,14 +1250,10 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCa
     tools['verify_paired_device'](proof_home, json.loads((proof_home / 'projection-sources.json').read_text()))
     proofs = proofs._replace(pre_cut_no_copy_epoch=_verify_pre_cut(
         work, candidate, work / record['history_venv'] / 'bin/python', record['additive']))
-    current = previous_release(repo, release_tag=tag)
-    if current['tag_name'] != record['release'] or record['asset'] not in current.get('assets', ()):
-        raise RuntimeError('Published predecessor changed during verification; rerun against the actual asset')
-    if record['history_asset'] not in _stable_release(repo, COMPACT_HISTORY_TAG).get('assets', ()):
-        raise RuntimeError('Published compact-history wheel changed during verification')
-    if record['additive']['asset'] not in _stable_release(repo, ADDITIVE_WRITER_TAG).get('assets', ()):
-        raise RuntimeError('Published below-parent wheel changed during verification')
-    return proofs, record['release']
+    _published_wheel_identity(previous_release(repo, release_tag=tag), 'predecessor', expected=predecessor)
+    _published_wheel_identity(_stable_release(repo, COMPACT_HISTORY_TAG), 'compact-history', expected=record['history_wheel'])
+    _published_wheel_identity(_stable_release(repo, ADDITIVE_WRITER_TAG), 'below-parent', expected=record['additive']['wheel'])
+    return proofs, predecessor['tag']
 
 
 def main(argv: list[str] | None = None) -> int:

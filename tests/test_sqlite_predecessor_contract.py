@@ -97,8 +97,8 @@ def test_published_wheel_is_public_and_not_exposed_before_verification(tmp_path,
     name = 'avibe_os-3.2.12-py3-none-any.whl'
     body = b'fixture wheel bytes'
     digest = 'sha256:' + hashlib.sha256(body).hexdigest()
-    asset = {'name': name, 'digest': digest}
-    release = _release('v3.2.12', '2026-12-08T00:00:00Z', assets=[asset])
+    asset = {'id': 23, 'name': name, 'digest': digest, 'download_count': 7}
+    release = _release('v3.2.12', '2026-12-08T00:00:00Z', id=17, assets=[asset])
     monkeypatch.setenv('GH_TOKEN', 'planted-negative-control')
 
     def download(request, save):
@@ -116,8 +116,47 @@ def test_published_wheel_is_public_and_not_exposed_before_verification(tmp_path,
         assert not list(tmp_path.iterdir())
     else:
         wheel, verified = contract._published_wheel('test/repo', release, tmp_path)
-        assert wheel.read_bytes() == body and verified == asset
+        assert wheel.read_bytes() == body
+        assert verified == {'tag': 'v3.2.12', 'release_id': 17, 'name': name, 'asset_id': 23, 'digest': digest}
         assert list(tmp_path.iterdir()) == [wheel]
+
+
+@pytest.mark.parametrize('change,diagnostic', [
+    ('counters', None),
+    ('tag', 'release selection changed'),
+    ('release-id', 'release ID changed'),
+    ('replacement', 'wheel asset ID changed'),
+    ('changed-digest', 'wheel SHA-256 changed'),
+    ('missing-digest', 'wheel SHA-256 is missing or invalid'),
+    ('missing-wheel', 'wheel is missing'),
+    ('ambiguous-wheel', 'wheel name is ambiguous'),
+])
+def test_published_wheel_revalidation_compares_identity_not_metadata(change, diagnostic):
+    asset = {'id': 23, 'name': 'avibe_os-3.2.11-py3-none-any.whl', 'digest': 'sha256:' + '0' * 64,
+             'download_count': 7, 'label': 'Original label'}
+    release = _release('v3.2.11', '2026-12-04T03:05:47Z', id=17, assets=[asset])
+    pinned = json.loads(json.dumps(contract._published_wheel_identity(release, 'predecessor')))
+    if change == 'counters':
+        asset.update(download_count=8, label='New label')
+    elif change == 'tag':
+        release['tag_name'] = 'v3.2.12'
+    elif change == 'release-id':
+        release['id'] = 18
+    elif change == 'replacement':
+        asset['id'] = 24  # Same name and digest, but not the asset we pinned.
+    elif change == 'changed-digest':
+        asset['digest'] = 'sha256:' + '1' * 64
+    elif change == 'missing-digest':
+        del asset['digest']
+    elif change == 'missing-wheel':
+        release['assets'] = []
+    elif change == 'ambiguous-wheel':
+        release['assets'].append({**asset, 'id': 24})
+    if diagnostic is None:
+        assert contract._published_wheel_identity(release, 'predecessor', expected=pinned) == pinned
+    else:
+        with pytest.raises(RuntimeError, match=f'^Published predecessor {diagnostic}$'):
+            contract._published_wheel_identity(release, 'predecessor', expected=pinned)
 
 
 @pytest.mark.parametrize('loss', [False, True])
