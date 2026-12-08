@@ -312,6 +312,13 @@ class WarmCliStores:
         return get_cached_sqlite_engine()
 
     @property
+    def read_only_session_engine(self):
+        from storage.db import get_cached_sqlite_engine
+
+        self._ensure_sqlite_once()
+        return get_cached_sqlite_engine(read_only=True)
+
+    @property
     def session_turns(self):
         return getattr(self._controller, "session_turns", None)
 
@@ -773,7 +780,7 @@ async def handle_fast_cli_dispatch(
                         is_json, data = cli._who_read_result(
                             args,
                             caller_env=caller_env,
-                            engine=stores.session_engine,
+                            engine=stores.read_only_session_engine,
                         )
                     except Exception as exc:
                         return err_response(exc, help_command="vibe who --help")
@@ -833,7 +840,7 @@ async def handle_fast_cli_dispatch(
                         data = cli._session_list_payload(
                             args,
                             caller_env=caller_env,
-                            engine=stores.session_engine,
+                            engine=stores.read_only_session_engine,
                         )
                     except Exception as exc:
                         return err_response(exc, help_command="vibe session list --help")
