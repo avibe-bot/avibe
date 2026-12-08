@@ -14,6 +14,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import device_health_links
 from storage.importer import ensure_sqlite_state
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
+from tests.fixtures.registry_positions import install_parent_writer
 from tests.test_device_health_cleanup import pair_health_install
 
 
@@ -28,6 +29,9 @@ def test_index_exact_private_commit_not_a_reservation(tagged_device_seed, tmp_pa
     assert not private.samefile(released / 'state/mobile/mobile.sqlite3')
     inputs = json.loads((released.parent / 'index-inputs.json').read_text())
     viewer, device, mid = inputs['viewer'], inputs['device'], inputs['mobile_id']
+    # This is the original cut's evidence reader. The tagged writer has exited;
+    # seal only its copied rows, using the same graph and model on both sides.
+    install_parent_writer(monkeypatch, tmp_path, through_cut=True)
     ensure_sqlite_state()
     pair_health_install(V2Config.load(), monkeypatch)
 
