@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from storage import importer, migrations
+from tests.fixtures.registry_positions import install_parent_writer
 from tests.test_sqlite_migration_preflight import _snapshot
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -53,7 +54,7 @@ def _legacy_definition(db):
         )
 
 
-def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(stable_unpaired_home, monkeypatch):
+def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(stable_unpaired_home, monkeypatch, tmp_path):
     from config.v2_config import V2Config
     from storage import migration_space, resource_access_service as resources
     from vibe.remote_access import _transition_instance_binding
@@ -75,12 +76,15 @@ def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(sta
         conn.set_trace_callback(statements.append)
         return conn
     with monkeypatch.context() as scoped:
+        install_parent_writer(scoped, tmp_path, through_cut=True)
         scoped.setattr(sqlite3, "connect", traced)
         scoped.setattr(migration_space, "plan_space", _forbid)
         scoped.setattr(migrations, "create_sqlite_migration_backup", _forbid)
         assert migrations.preflight_for_write(path).skip_snapshot
         assert path.read_bytes() == before
         result = importer.repair_sqlite_state(db_path=path, state_dir=path.parent)
+        # At the original cut even this explicit non-owner cannot cross.
+        migrations.run_migrations(path, move_empty=True)
     assert result.backup_attempt_id is None
     with closing(connect(path)) as conn:
         for table in ("run_definitions", "agent_runs", "message_deliveries"):
@@ -88,11 +92,7 @@ def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(sta
             assert any(f"SEARCH {table} USING INDEX" in row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {query}"))
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (boundary.down_revision,)
         assert conn.execute("SELECT value_json FROM state_meta WHERE key=?", (resources.LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,)).fetchone() is None
-    # Ordinary repair cannot cross the device boundary. Only an explicit service
-    # preparation may move this still-unpaired home, also without a full copy.
-    migrations.run_migrations(path, move_empty=True)
-    with closing(connect(path)) as conn:
-        assert conn.execute('SELECT version_num FROM alembic_version').fetchone() == (boundary.down_revision,)
+    # Use the installed graph for the owning service and subsequent pairing.
     runtime.acquire_service_instance_lock()
     try:
         service.prepare_sqlite_state(V2Config.load())
@@ -120,6 +120,7 @@ def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(sta
 
 
 @pytest.mark.parametrize("reason", ["pending-paired", "paired-absent", "legacy-snapshot", "other-receipt", "invalid-config", "unreadable-snapshot"])
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_unpaired_exception_never_waives_guard_for_unproven_state(stable_unpaired_home, monkeypatch, reason):
     from config import paths
     from config.v2_config import V2Config

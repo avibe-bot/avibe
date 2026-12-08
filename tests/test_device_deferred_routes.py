@@ -16,7 +16,7 @@ from core import device_channel_release
 from storage import device_cutover as cut
 from tests.fixtures.device_test_helpers import reap_child, register_owned_process
 from tests.test_device_legacy_cut import released_home
-from tests.test_instance_address import LOCAL, NEW, OLD, address, binding, run  # noqa: F401
+from tests.test_instance_address import LOCAL, NEW, OLD, binding, predecessor_address, run  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import binding_admission, binding_reset, device_cutover_handoff as handoff, remote_access, runtime, ui_server
 
@@ -71,7 +71,7 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
         released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty')
     else:
         released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', phase)
-    request.getfixturevalue('address')  # after the released producer selects this test's home
+    request.getfixturevalue('predecessor_address')  # after the released producer selects this test's home
     cfg = V2Config.load()
     cfg.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
     cfg.save()

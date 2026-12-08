@@ -842,8 +842,23 @@ def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('held_parent', [False, True], ids=['released-0025', 'held-0106'])
-def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypatch, successor, held_parent):
+def test_background_store_constructor_initializes_absent_registry_at_head(tmp_path, monkeypatch):
+    from contextlib import closing
+    from config import paths
+    from storage import background
+    from tests.fixtures.registry_positions import installed_head
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'new-instance'))
+    db = paths.get_sqlite_state_path()
+    assert not db.exists()
+    with closing(background.SQLiteBackgroundTaskStore(db)):
+        assert guard.stamped_revision(db) == installed_head()
+        assert background_tables_ready(db)
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('held_parent', [False, True], ids=['released-0025', 'held-0106-refuses-before-preparation'])
+def test_service_prepares_missing_ordinary_schema_before_background_store_opens(tmp_path, monkeypatch, successor, held_parent):
     from contextlib import closing
     from config import paths
     from config.v2_config import V2Config

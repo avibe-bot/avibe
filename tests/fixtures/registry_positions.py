@@ -12,6 +12,12 @@ from uuid import uuid4
 PARENT = '20261201_0106'
 
 
+def sqlite_file_snapshot(db: Path):
+    """Capture closed fixture files without opening SQLite or checkpointing its WAL."""
+    files = (db, *(db.with_name(db.name + suffix) for suffix in ('-wal', '-shm', '-journal')))
+    return {path.name: path.read_bytes() for path in files if path.exists()}
+
+
 def installed_head():
     from alembic.script import ScriptDirectory
     from storage.migrations import alembic_config
