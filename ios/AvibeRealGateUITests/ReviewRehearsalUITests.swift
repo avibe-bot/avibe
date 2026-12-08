@@ -1,20 +1,25 @@
+import CoreGraphics
 import Foundation
 import XCTest
 
 /// Exactly one review run, on a new simulator. XCTest's own output is private to the runner;
 /// the workflow publishes only the report's typed records.
+/// Known limit: a hung XCUITest accessibility snapshot is bounded only by XCTest's own timeout
+/// and the workflow's 12-minute step cap.
 final class ReviewRehearsalUITests: RealGateUITestCase {
     override var capturesScreenshots: Bool { false }
 
     private enum Step: String {
         case signinPassword = "signin_password", listInstance = "list_instance", openInstance = "open_instance"
-        case inboxAll = "inbox_all", openConversation = "open_conversation", sendMessage = "send_message"
+        case openConversation = "open_conversation", sendMessage = "send_message"
         case agentReply = "agent_reply", voiceConsent = "voice_consent", accountAndData = "account_and_data"
         case privacyPolicy = "privacy_policy", deleteAccountEntry = "delete_account_entry"
     }
 
     private enum Detail: String {
         case ok, unavailable, config, notFound = "not_found", notHittable = "not_hittable"
+        case passwordFieldNotFocused = "password_field_not_focused"
+        case newConversationUnavailable = "new_conversation_unavailable"
         case consentStateUnproven = "consent_state_unproven", consentGranted = "consent_granted"
         case notSignedIn = "not_signed_in", wrongLanding = "wrong_landing", noBubble = "no_bubble"
         case noReply = "no_reply", afterFailure = "after_failure", testIssue = "test_issue"
@@ -27,6 +32,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let host = "demo-app.avibe.bot"
     private static let done = "Done"
     private static let launchLanguage = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+    // Public XCTest predicate query against XCElementSnapshot's keyboard-focus attribute
+    // (no private selector or KVC call). If focus cannot be proven, typing is skipped.
+    private static let keyboardFocusPredicate = NSPredicate(format: "hasKeyboardFocus == true")
     private var failed = false
     private var issueCount = 0
 
@@ -39,25 +47,38 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     /// WebKit fixture with no submit button, credentials or network. The receipt checks that
     /// WebKit actually received the synthetic text before the workflow inspects XCTest's records.
     func testPasswordPreflight() {
-        guard let marker = ProcessInfo.processInfo.environment["REHEARSAL_PREFLIGHT_MARKER"], marker.count == 32 else {
-            XCTFail("Missing synthetic marker")
+        let env = ProcessInfo.processInfo.environment
+        guard let marker = env["REHEARSAL_PREFLIGHT_MARKER"],
+              (32...1024).contains(marker.utf16.count),
+              marker.unicodeScalars.allSatisfy({ $0.isASCII && (0x20...0x7E).contains($0.value) }) else {
+            XCTFail("Missing or invalid synthetic marker")
             return
         }
         let fixture = XCUIApplication(bundleIdentifier: "bot.avibe.ios.sheet-fixture")
         fixture.launchArguments = Self.launchLanguage
-        fixture.launchEnvironment = ["AVIBE_FIXTURE_PASSWORD_PREFLIGHT": "1"]
+        // Pass only the expected length to the fixture, never the synthetic marker.
+        fixture.launchEnvironment = [
+            "AVIBE_FIXTURE_PASSWORD_PREFLIGHT": "1",
+            "AVIBE_FIXTURE_PASSWORD_PREFLIGHT_LENGTH": String(marker.utf16.count),
+        ]
         fixture.launch()
         defer { fixture.terminate() }
         let web = fixture.webViews.firstMatch
-        guard typeSecureText(marker, in: web), text("Secure input received", in: web).waitForExistence(timeout: 15) else {
+        guard typeSecureText(marker, in: web, app: fixture),
+              text("Secure input received", in: web).waitForExistence(timeout: 15) else {
             XCTFail("Synthetic secure input did not complete")
             return
         }
         print("[rehearsal] synthetic_input=received")
+        if env["REHEARSAL_PREFLIGHT_EXPECT_FAILURE"] == "1" {
+            print("[rehearsal] synthetic_case=expected_failure")
+            XCTFail("Expected synthetic failure case")
+        }
     }
 
     func testReviewerPath() {
         continueAfterFailure = true // Convert a recorded XCTest issue to a closed step failure.
+        let env = ProcessInfo.processInfo.environment
         let app = XCUIApplication(bundleIdentifier: avibeBundleID)
         let web = app.webViews.firstMatch
         let marker = "rehearsal-" + UUID().uuidString.lowercased().prefix(8)
@@ -65,7 +86,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         defer { if launched { app.terminate() } }
 
         step(.signinPassword) {
-            guard let password = ProcessInfo.processInfo.environment["REHEARSAL_PASSWORD"], !password.isEmpty else {
+            guard let password = env["REHEARSAL_PASSWORD"], !password.isEmpty else {
                 return (.failed, .config)
             }
             app.launchArguments = Self.launchLanguage
@@ -85,35 +106,19 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }) else { return (.failed, .notHittable) }
             return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
         }
-        step(.inboxAll) {
-            let inbox = [web.links["Inbox"].firstMatch, web.buttons["Inbox"].firstMatch]
-            // The phone's conversation page hides the tab bar. Back restores it.
-            if !inbox.contains(where: hittable) {
-                _ = tap(web.buttons["Back"].firstMatch, within: 5)
-            }
-            guard tap(inbox, within: 15),
-                  tap([web.radioButtons["All"].firstMatch, web.buttons["All"].firstMatch], within: 15)
-            else { return (.failed, .notHittable) }
-            return awaitCondition(30) { firstConversation(in: web) != nil }
-                ? (.passed, .ok) : (.failed, .notFound)
-        }
         step(.openConversation) {
-            guard let row = firstConversation(in: web), tap(row, within: 15, scroll: web) else {
-                return (.failed, .notHittable)
-            }
-            return awaitCondition(30) {
-                !web.radioButtons["All"].firstMatch.exists && !web.buttons["All"].firstMatch.exists
-                    && composer(in: web) != nil && web.buttons["Back"].firstMatch.exists
-            } ? (.passed, .ok) : (.failed, .notFound)
+            openNewConversation(in: web)
         }
         step(.sendMessage) {
-            guard let box = composer(in: web), isEmpty(box), markerCount(marker, in: web) == 0,
+            guard let box = newSessionComposer(in: web), isEmpty(box), markerCount(marker, in: web) == 0,
                   tap(box, within: 10) else { return (.failed, .notHittable) }
-            box.typeText("Please reply with this marker: \(marker)")
+            box.typeText("Hello! Please reply with the code \(marker).")
             // Deliberately no coordinates, keyboard Return, retry of Send, or alternative send.
-            guard tap(web.buttons["Send"].firstMatch, within: 10) else { return (.failed, .notHittable) }
-            return awaitCondition(15) {
-                guard let emptied = composer(in: web), isEmpty(emptied) else { return false }
+            guard tapSendOnce(in: web, within: 10) else { return (.failed, .notHittable) }
+            return awaitCondition(30) {
+                guard !text("New session", in: web).exists,
+                      web.buttons["Back"].firstMatch.exists,
+                      let emptied = chatComposer(in: web), isEmpty(emptied) else { return false }
                 // The Agent may have already replied before the next accessibility poll.
                 return markerCount(marker, in: web) >= 1
             } ? (.passed, .ok) : (.failed, .noBubble)
@@ -124,20 +129,22 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
         step(.voiceConsent) {
             // A fresh simulator does not reset account consent. A hold with a grant can record.
-            let env = ProcessInfo.processInfo.environment
             let consentState = env["REHEARSAL_VOICE_CONSENT_STATE"]
             if consentState == "granted" { return (.skipped, .consentGranted) }
             guard env["REHEARSAL_VOICE_CONSENT_PROBE"] == "true", consentState == "declined" else {
                 return (.skipped, .consentStateUnproven)
             }
-            guard let box = composer(in: web), isEmpty(box), hittable(box) else { return (.skipped, .unavailable) }
+            guard let box = chatComposer(in: web), isEmpty(box), hittable(box) else { return (.skipped, .unavailable) }
             box.press(forDuration: 1.2)
             let consent = text("Turn on voice input?", in: web)
             guard consent.waitForExistence(timeout: 10) else { return (.skipped, .unavailable) }
-            // Leave without tapping any dialog control. Reopening the same App restores the
-            // instance with the existing session; this is not a sign-out or a consent answer.
+            // Leave without tapping any dialog control. Relaunching with the same language
+            // arguments restores the instance with the existing session; this is not a sign-out
+            // or a consent answer.
             app.terminate()
-            app.activate()
+            app.launchArguments = Self.launchLanguage
+            app.launch()
+            guard app.wait(for: .runningForeground, timeout: 30) else { return (.failed, .wrongLanding) }
             return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
         }
         step(.accountAndData) {
@@ -148,9 +155,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             let accountContext = web.buttons.matching(NSPredicate(
                 format: "label ENDSWITH %@", ", current instance. Switch instance"
             )).firstMatch
-            guard hittable(accountContext), tap(avatar, within: 15) else { return (.failed, .notHittable) }
-            let row = app.buttons["Account and data"].firstMatch
-            guard tap(row, within: 20, scroll: app.webViews.firstMatch) else { return (.failed, .notFound) }
+            guard awaitCondition(15, { hittable(accountContext) && hittable(avatar) }),
+                  tap(avatar, within: 15) else { return (.failed, .notHittable) }
+            // Scroll the presented `#sheet-account` web view, not the runtime web view behind it.
+            let accountSheet = app.webViews.containing(.button, identifier: "Account and data").firstMatch
+            let row = accountSheet.buttons["Account and data"].firstMatch
+            guard tap(row, within: 20, scroll: accountSheet) else { return (.failed, .notFound) }
             return awaitCondition(15) { app.buttons["Privacy policy"].firstMatch.exists }
                 ? (.passed, .ok) : (.failed, .notFound)
         }
@@ -194,7 +204,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let email = web.textFields["Email"].firstMatch
         guard tap(email, within: 15) else { return (.failed, .notHittable) }
         email.typeText(Self.demoEmail)
-        guard typeSecureText(password, in: web), tap(web.buttons["Sign in"].firstMatch, within: 15, scroll: web) else {
+        guard typeSecureText(password, in: web, app: app) else {
+            return (.failed, .passwordFieldNotFocused)
+        }
+        guard tap(web.buttons["Sign in"].firstMatch, within: 15, scroll: web) else {
             return (.failed, .notHittable)
         }
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -211,28 +224,73 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         } ? (.passed, .ok) : (.failed, .notSignedIn)
     }
 
-    private func typeSecureText(_ value: String, in web: XCUIElement) -> Bool {
-        let field = web.secureTextFields.firstMatch
-        guard tap(field, within: 15, scroll: web) else { return false }
+    private func typeSecureText(_ value: String, in web: XCUIElement, app: XCUIApplication) -> Bool {
+        let fields = web.secureTextFields.matching(identifier: "Password")
+        var swipes = 0
+        guard awaitCondition(15, {
+            guard fields.count == 1, web.secureTextFields.count == 1 else { return false }
+            let field = fields.firstMatch
+            guard field.elementType == .secureTextField else { return false }
+            if unobstructedHittable(field, in: app, web: web) { return true }
+            if swipes < 3, field.exists {
+                web.swipeUp(velocity: .slow)
+                swipes += 1
+            }
+            return false
+        }) else { return false }
+        let field = fields.firstMatch
+        guard fields.count == 1, web.secureTextFields.count == 1,
+              field.elementType == .secureTextField,
+              unobstructedHittable(field, in: app, web: web) else { return false }
+        field.tap()
+        // Wait for keyboard focus on the Password field (screens.tsx scrolls on focus) and fail
+        // closed without typing on any doubt, so a password can never land in the Email field.
+        guard awaitCondition(5, {
+            fields.count == 1
+                && web.secureTextFields.count == 1
+                && fields.matching(Self.keyboardFocusPredicate).count == 1
+                && web.textFields.matching(Self.keyboardFocusPredicate).count == 0
+        }) else { return false }
+        guard fields.count == 1,
+              web.secureTextFields.count == 1,
+              fields.matching(Self.keyboardFocusPredicate).count == 1,
+              web.textFields.matching(Self.keyboardFocusPredicate).count == 0 else { return false }
         field.typeText(value)
         return true
     }
 
     private func instanceRow(in web: XCUIElement, onlineOnly: Bool = false) -> XCUIElement? {
-        // Require the actual standalone host in the row, not a substring of the joined row
-        // label (which includes the display name and owner). The deployed row renders its
-        // host after its name and before the Online/Offline badge. Match that order and fail
-        // closed on multiple candidates, including a name that happens to equal the host.
-        let matches = web.buttons.containing(.staticText, identifier: Self.host).allElementsBoundByIndex.filter { row in
-            let children = row.staticTexts
-            let host = NSPredicate(format: "label == %@", Self.host)
-            guard children.matching(host).count == 1, children.count >= 3,
-                  children.element(boundBy: 1).exists,
-                  host.evaluate(with: children.element(boundBy: 1)) else { return false }
-            let state = NSPredicate(format: "label IN %@", onlineOnly ? ["Online"] : ["Online", "Offline"])
-            return state.evaluate(with: children.element(boundBy: 2))
+        // InstanceListRow (`ui/src/mobile/InstanceList.tsx`) renders 2 text spans (name and subline:
+        // `<host>`, `Shared by <owner> · <host>`, or `Offline · <host>`) plus an `aria-label="Online"`
+        // dot when online. In iOS WebKit AX, `<button>` flattens those into its accessible label
+        // ending with the host (proven by SendProbeUITests). Match the exact host at the end of the
+        // row's label (or a child staticText ending with `· <host>` / equal to `<host>` if not
+        // flattened), fail closed on ambiguity, and never read or print the label.
+        let exactHost = NSRegularExpression.escapedPattern(for: Self.host)
+        let hostLabel = NSPredicate(format: "label MATCHES[c] %@", "(?s)(?:.*(?:\\s|·))?\(exactHost)\\s*")
+        let byLabel = web.buttons.matching(hostLabel)
+        let labelCount = byLabel.count
+        if labelCount > 1 { return nil }
+        if labelCount == 1 {
+            guard onlineOnly else { return byLabel.firstMatch }
+            let onlineLabel = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                hostLabel,
+                NSPredicate(format: "NOT (label MATCHES[c] %@) AND NOT (label CONTAINS[c] %@)",
+                            "(?s).*Offline\\s*·\\s*\(exactHost)\\s*", "is offline"),
+            ])
+            return web.buttons.matching(onlineLabel).count == 1 ? byLabel.firstMatch : nil
         }
-        return matches.count == 1 ? matches[0] : nil
+
+        let hostText = NSPredicate(format: "label ==[c] %@ OR label ENDSWITH[c] %@", Self.host, "· \(Self.host)")
+        let byChild = web.buttons.containing(hostText)
+        guard byChild.count == 1 else { return nil }
+        let row = byChild.firstMatch
+        if onlineOnly {
+            let offlineText = NSPredicate(format: "label ==[c] %@ OR label CONTAINS[c] %@",
+                                          "Offline · \(Self.host)", "is offline")
+            guard row.staticTexts.matching(offlineText).count == 0 else { return nil }
+        }
+        return row
     }
 
     private func waitForWorkbench(_ app: XCUIApplication) -> Bool {
@@ -241,7 +299,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var terminal = false
         var workbench = false
         _ = awaitCondition(60) {
-            let screen = classifyGateScreen(in: app) // Also used by FirstOpenRoundUITests.
+            let screen = classifyRehearsalScreen(in: app)
             let now = ProcessInfo.processInfo.systemUptime
             if screen == .error || shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
                 terminal = true
@@ -263,32 +321,113 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return workbench
     }
 
+    private func classifyRehearsalScreen(in app: XCUIApplication) -> GateScreen {
+        // RealInstanceGateUITests.classifyGateScreen only recognises Main Bot placeholders
+        // ("Message " / " is on it"). Recognise every real Workbench composer placeholder first
+        // (keeping the same workbench-first classification order) before falling back.
+        let web = app.webViews.firstMatch
+        if web.exists, workbenchComposer(in: web) != nil {
+            return .workbench
+        }
+        return classifyGateScreen(in: app)
+    }
+
     private func shows(_ id: String, in app: XCUIApplication) -> Bool {
         app.descendants(matching: .any)[id].firstMatch.exists
     }
 
-    private func firstConversation(in web: XCUIElement) -> XCUIElement? {
-        // The deployed InboxCard has a fixed Agent eyebrow and one real title link. Look for a
-        // region with exactly those counts; never read the link title or use its session ID.
-        for region in web.otherElements.containing(.staticText, identifier: "Agent").allElementsBoundByIndex {
-            if region.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Agent")).count == 1,
-               region.links.count == 1 {
-                return region.links.firstMatch
-            }
+    private func openNewConversation(in web: XCUIElement) -> Outcome {
+        // Directly locate the member account's center `+` ("New") button in the bottom tab bar
+        // (`WorkbenchMobileTabBar` -> `NewSessionCenter`) on the Workbench landing page without
+        // touching Inbox, existing conversations, or any owner/Main Bot fallback.
+        let inboxTabs = [web.links["Inbox"].firstMatch, web.buttons["Inbox"].firstMatch]
+        if !inboxTabs.contains(where: hittable) {
+            _ = tap(web.buttons["Back"].firstMatch, within: 5)
         }
-        return nil
+        if text("No projects yet — add one before starting a chat", in: web).exists {
+            return (.failed, .newConversationUnavailable)
+        }
+        var tappedCenter = false
+        _ = awaitCondition(15) {
+            guard !text("No projects yet — add one before starting a chat", in: web).exists,
+                  let center = centerNewTabButton(in: web, inboxTabs: inboxTabs) else { return false }
+            center.tap()
+            tappedCenter = true
+            return true
+        }
+        guard tappedCenter else { return (.failed, .newConversationUnavailable) }
+        // `NewSessionSheet` automatically selects `projects[0]` and the default agent once loaded;
+        // if no project is available or loading fails, fail closed instead of guessing.
+        let sheetReady = awaitCondition(15) {
+            guard text("New session", in: web).exists,
+                  !text("Couldn't load projects — close and reopen to retry.", in: web).exists,
+                  !text("No projects yet — add one before starting a chat", in: web).exists,
+                  let box = newSessionComposer(in: web) else { return false }
+            return box.isEnabled && isEmpty(box)
+        }
+        return sheetReady ? (.passed, .ok) : (.failed, .newConversationUnavailable)
     }
 
-    private func composer(in web: XCUIElement) -> XCUIElement? {
+    private func centerNewTabButton(in web: XCUIElement, inboxTabs: [XCUIElement]) -> XCUIElement? {
+        // Disambiguate the bottom tab bar's `+` ("New") from ProjectPicker's "New" project chip
+        // (which shares the label "New" when project creation is allowed) by requiring vertical
+        // alignment with the bottom tab bar's Inbox item and an exact match count of 1.
+        guard let inboxTab = inboxTabs.first(where: hittable) else { return nil }
+        let barFrame = inboxTab.frame
+        guard validFrame(barFrame) else { return nil }
+        let bandMinY = barFrame.minY - 24
+        let bandMaxY = barFrame.maxY + 24
+        let candidates = web.buttons.matching(NSPredicate(format: "label == %@", "New"))
+            .allElementsBoundByIndex.filter { button in
+                guard hittable(button) else { return false }
+                let frame = button.frame
+                return validFrame(frame) && frame.midY >= bandMinY && frame.midY <= bandMaxY
+            }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    private func chatComposer(in web: XCUIElement) -> XCUIElement? {
+        let exact = [
+            "Type a message…",
+            "Type to queue while the agent works…",
+            "Message, or hold to talk",
+        ]
         let hint = NSCompoundPredicate(orPredicateWithSubpredicates: [
             NSPredicate(format: "label BEGINSWITH %@ OR placeholderValue BEGINSWITH %@ OR label CONTAINS %@ OR placeholderValue CONTAINS %@",
                         "Message ", "Message ", " is on it", " is on it"),
-            NSPredicate(format: "label IN %@ OR placeholderValue IN %@",
-                        ["Type a message…", "Type to queue while the agent works…", "Message, or hold to talk"],
-                        ["Type a message…", "Type to queue while the agent works…", "Message, or hold to talk"]),
+            NSPredicate(format: "label IN %@ OR placeholderValue IN %@", exact, exact),
         ])
-        return [web.textViews.matching(hint).firstMatch, web.textFields.matching(hint).firstMatch]
+        return matchingComposer(hint, in: web)
+    }
+
+    private func workbenchComposer(in web: XCUIElement) -> XCUIElement? {
+        if let chat = chatComposer(in: web) { return chat }
+        let home = [
+            "Tell the agent what you want…",
+            "Tell the agent what you want, or hold to talk",
+        ]
+        let hint = NSPredicate(format: "label IN %@ OR placeholderValue IN %@", home, home)
+        return matchingComposer(hint, in: web)
+    }
+
+    private func newSessionComposer(in web: XCUIElement) -> XCUIElement? {
+        let placeholder = "Describe what you want the agent to do…"
+        let hint = NSPredicate(format: "label == %@ OR placeholderValue == %@", placeholder, placeholder)
+        return matchingComposer(hint, in: web)
+    }
+
+    private func matchingComposer(_ predicate: NSPredicate, in web: XCUIElement) -> XCUIElement? {
+        [web.textViews.matching(predicate).firstMatch, web.textFields.matching(predicate).firstMatch]
             .first { $0.exists }
+    }
+
+    private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval) -> Bool {
+        let sends = web.buttons.matching(NSPredicate(format: "label == %@", "Send"))
+        return awaitCondition(seconds) {
+            guard let button = sends.allElementsBoundByIndex.first(where: hittable) else { return false }
+            button.tap()
+            return true
+        }
     }
 
     private func isEmpty(_ box: XCUIElement) -> Bool {
@@ -307,6 +446,26 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private func hittable(_ element: XCUIElement) -> Bool {
         element.exists && element.isHittable && element.isEnabled
+    }
+
+    private func validFrame(_ frame: CGRect) -> Bool {
+        !frame.isEmpty && !frame.isInfinite
+            && frame.minX.isFinite && frame.minY.isFinite
+            && frame.maxX.isFinite && frame.maxY.isFinite
+    }
+
+    private func unobstructedHittable(_ element: XCUIElement, in app: XCUIApplication, web: XCUIElement) -> Bool {
+        guard hittable(element) else { return false }
+        let frame = element.frame
+        guard validFrame(frame) else { return false }
+        let webFrame = web.frame
+        if validFrame(webFrame), !webFrame.insetBy(dx: -2, dy: -2).contains(frame) { return false }
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists {
+            let keyboardFrame = keyboard.frame
+            if validFrame(keyboardFrame), frame.intersects(keyboardFrame) { return false }
+        }
+        return true
     }
 
     private func tap(_ element: XCUIElement, within seconds: TimeInterval, scroll: XCUIElement? = nil) -> Bool {

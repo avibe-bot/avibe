@@ -164,6 +164,17 @@ private final class SheetFixtureRootViewController: UIViewController,
         }
         if ProcessInfo.processInfo.environment["AVIBE_FIXTURE_PASSWORD_PREFLIGHT"] == "1" {
             // A local WebKit secure field, like mobile onboarding but with no form, API, or account.
+            // Never pass the synthetic password to the fixture: only the expected UTF-16 length.
+            let expectedLength: Int
+            if let rawLength = ProcessInfo.processInfo.environment["AVIBE_FIXTURE_PASSWORD_PREFLIGHT_LENGTH"] {
+                if let parsed = Int(rawLength), (32...1024).contains(parsed) {
+                    expectedLength = parsed
+                } else {
+                    expectedLength = -1
+                }
+            } else {
+                expectedLength = 32
+            }
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()
             let webView = WKWebView(frame: view.bounds, configuration: configuration)
@@ -176,9 +187,10 @@ private final class SheetFixtureRootViewController: UIViewController,
                 <input id="field" type="password" autocomplete="current-password">
                 <p id="receipt" hidden>Secure input received</p>
                 <script>
+                const expectedLength = \(expectedLength);
                 const field = document.getElementById('field');
                 field.addEventListener('input', () => {
-                    document.getElementById('receipt').hidden = field.value.length !== 32;
+                    document.getElementById('receipt').hidden = expectedLength < 32 || field.value.length !== expectedLength;
                 });
                 </script></body></html>
                 """, baseURL: nil)

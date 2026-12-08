@@ -8,20 +8,28 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
+import shutil
+import stat
 import sys
 from typing import BinaryIO, Iterator
+import zlib
+
+try:
+    from compression import zstd
+except ImportError:
+    zstd = None
 
 STEPS = (
-    "signin_password", "list_instance", "open_instance", "inbox_all", "open_conversation",
+    "signin_password", "list_instance", "open_instance", "open_conversation",
     "send_message", "agent_reply", "voice_consent", "account_and_data", "privacy_policy",
     "delete_account_entry",
 )
 FAILURES = {
-    "signin_password": "config not_hittable not_signed_in",
+    "signin_password": "config not_hittable not_signed_in password_field_not_focused",
     "list_instance": "not_found",
     "open_instance": "not_hittable wrong_landing",
-    "inbox_all": "not_hittable not_found",
-    "open_conversation": "not_hittable not_found",
+    "open_conversation": "new_conversation_unavailable",
     "send_message": "not_hittable no_bubble",
     "agent_reply": "no_reply",
     "voice_consent": "wrong_landing",
@@ -31,11 +39,13 @@ FAILURES = {
 }
 PREFIX = b"[rehearsal] "
 RECEIPT = PREFIX + b"synthetic_input=received"
+EXPECTED_FAILURE = PREFIX + b"synthetic_case=expected_failure"
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
     + rb") result=(passed|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
-    rb"detail=(ok|config|not_hittable|not_signed_in|not_found|wrong_landing|no_bubble|no_reply|"
-    rb"unavailable|consent_state_unproven|consent_granted|after_failure|test_issue)"
+    rb"detail=(ok|config|not_hittable|not_signed_in|password_field_not_focused|not_found|wrong_landing|no_bubble|no_reply|"
+    rb"new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
+    rb"after_failure|test_issue)"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -146,15 +156,15 @@ def read_voice(log: Path, preflight: str, status: str) -> tuple[str, int, int, s
         return failure("missing_evidence")
 
 
-def report(directory: Path, preflight: str, voice_status: str, status: str) -> int:
+def report(directory: Path, preflight: str, voice_status: str, status: str, password_scan: str) -> int:
     voice, http, chars, words, ms, detail = read_voice(directory / "voice.log", preflight, voice_status)
     print(f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
           f"words_match={words} ms={ms} detail={detail}", flush=True)
     records = []
     diagnostic = "missing_evidence"
-    if preflight == "success" and voice_status == "success":
+    if preflight == "success" and voice_status == "success" and password_scan == "false":
         try:
-            with (directory / "raw-rehearsal.log").open("rb") as stream:
+            with (directory / "safe-rehearsal.log").open("rb") as stream:
                 records = read_steps(stream)
         except (OSError, ValueError):
             pass
@@ -164,6 +174,8 @@ def report(directory: Path, preflight: str, voice_status: str, status: str) -> i
                 records.pop()  # A runner failure after the last line must not yield a green run.
     ui_failure = "none"
     ui_blocked = preflight != "success" or voice_status != "success"
+    if password_scan != "false" and not ui_blocked:
+        diagnostic = "password_scan_blocked"
     for index, step in enumerate(STEPS):
         if ui_blocked or ui_failure != "none":
             result, ms, detail = "skipped", 0, "after_failure"
@@ -180,18 +192,162 @@ def report(directory: Path, preflight: str, voice_status: str, status: str) -> i
     return int(failed_step != "none")
 
 
-def contains_marker(path: Path, marker: bytes) -> bool:
-    """Search raw bytes (including UTF-16), in bounded memory across block boundaries."""
-    encodings = (marker, marker.decode("ascii").encode("utf-16-le"), marker.decode("ascii").encode("utf-16-be"))
-    overlap = max(map(len, encodings)) - 1
-    tail = b""
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            block = tail + chunk
-            if any(value in block for value in encodings):
-                return True
-            tail = block[-overlap:]
+def password_patterns(secret: str) -> tuple[bytes, ...]:
+    return tuple(secret.encode(codec) for codec in ("utf-8", "utf-16-le", "utf-16-be"))
+
+
+FILE_LIMIT = 64 * 1024 * 1024
+BUNDLE_LIMIT = 512 * 1024 * 1024
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+UNSUPPORTED_ARCHIVES = (b"PK\x03\x04", b"PK\x05\x06", b"BZh", b"\xfd7zXZ\0", b"\x04\x22\x4d\x18", b"bvx2")
+OBJECT_HASH = re.compile(r"0~[a-zA-Z0-9_=-]{1,128}")
+
+
+def compression_kind(data: bytes) -> str | None:
+    if data.startswith(ZSTD_MAGIC) or len(data) >= 4 and data[0] & 0xF0 == 0x50 and data[1:4] == b"*M\x18":
+        return "zstd"
+    if data.startswith(b"\x1f\x8b"):
+        return "gzip"
+    if len(data) >= 2 and data[0] & 0x0F == 8 and data[0] <= 0x78 and int.from_bytes(data[:2], "big") % 31 == 0:
+        return "zlib"
+    if data.startswith(UNSUPPORTED_ARCHIVES):
+        raise ValueError
+    return None
+
+
+def decompressed(data: bytes, kind: str, budget: list[int]) -> bytes:
+    """Decode whole frames, including concatenated frames; never accept truncation or trailing junk."""
+    chunks = bytearray()
+    while data:
+        capacity = min(FILE_LIMIT - len(chunks), budget[0])
+        if capacity <= 0 or compression_kind(data) != kind:
+            raise ValueError
+        if kind == "zstd":
+            if zstd is None:
+                raise ValueError
+            decoder = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 26})
+            try:
+                chunk = decoder.decompress(data, capacity + 1)
+            except zstd.ZstdError:
+                raise ValueError from None
+        else:
+            decoder = zlib.decompressobj(31 if kind == "gzip" else 15)
+            chunk = decoder.decompress(data, capacity + 1)
+        if not decoder.eof or len(chunk) > capacity:
+            raise ValueError
+        chunks.extend(chunk)
+        budget[0] -= len(chunk)
+        data = decoder.unused_data
+    return bytes(chunks)
+
+
+def scan_bytes(data, secret, patterns, budget, depth=0, *, object_data=False) -> bool:
+    if any(pattern in data for pattern in patterns):
+        return True
+    kind = compression_kind(data)
+    if kind is not None:
+        if depth == 3:
+            raise ValueError
+        # Once the known frame is decoded, its contents may be a binary
+        # XCTest object, a serialized log, or attachment data, not just JSON.
+        return scan_bytes(decompressed(data, kind, budget), secret, patterns, budget, depth + 1)
+    stripped = data.lstrip()
+    if stripped.startswith((b"{", b"[")):
+        try:
+            value = json.loads(data)
+        except (ValueError, UnicodeError):
+            if object_data:
+                raise
+        else:
+            return any(secret in item for item in json_strings(value))
+    elif data.startswith(b"bplist00") or stripped.startswith(b"<?xml"):
+        try:
+            value = plistlib.loads(data)
+        except plistlib.InvalidFileException:
+            if object_data or data.startswith(b"bplist00") or b"<plist" in stripped[:256]:
+                raise
+        else:
+            return any(secret in item for item in json_strings(value))
+    elif object_data:
+        # Xcode fileBacked2 Data objects are JSON or compressed (bundles with
+        # other layouts are not evidence that we inspected all result objects).
+        raise ValueError
     return False
+
+
+def read_for_scan(path: Path, budget: list[int]) -> bytes:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > min(FILE_LIMIT, budget[0]):
+        raise ValueError
+    with path.open("rb") as stream:
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError
+    budget[0] -= len(data)
+    return data
+
+
+def result_paths(bundle: Path) -> list[Path]:
+    if not bundle.is_dir() or bundle.is_symlink():
+        raise ValueError
+    paths = []
+    for root, directories, files in os.walk(bundle, onerror=raise_walk_error):
+        if any((Path(root) / name).is_symlink() for name in directories):
+            raise ValueError
+        paths.extend(Path(root) / name for name in files)
+        if len(paths) > 10_000:
+            raise ValueError
+    return paths
+
+
+def check_layout(bundle, paths, metadata):
+    if (not isinstance(metadata, dict) or not isinstance(metadata.get("rootId"), dict)
+            or metadata.get("storage") != {"backend": "fileBacked2", "compression": "standard"}
+            or metadata.get("externalLocations") != []):
+        raise ValueError
+    root = metadata["rootId"].get("hash")
+    if not isinstance(root, str) or not OBJECT_HASH.fullmatch(root):
+        raise ValueError
+    data, refs = set(), set()
+    for path in paths:
+        if not path.is_relative_to(bundle / "Data"):
+            continue
+        prefix, _, suffix = path.name.partition(".")
+        if path.parent != bundle / "Data" or prefix not in {"data", "refs"} or not OBJECT_HASH.fullmatch(suffix):
+            raise ValueError
+        (data if prefix == "data" else refs).add(suffix)
+    if root not in data or data != refs:
+        raise ValueError
+
+
+def scan_results(bundle: Path, secret: str, *extra: Path) -> str:
+    """Only the closed verdict may leave this process. No decoder writes its output to disk."""
+    if not secret or len(secret) > 4096:
+        return "unknown"
+    budget = [BUNDLE_LIMIT]
+    incomplete = zstd is None
+    try:
+        patterns = password_patterns(secret)
+        paths = result_paths(bundle)
+        index = bundle / "Info.plist"
+        metadata = None
+        for path in (*extra, *paths):
+            try:
+                data = read_for_scan(path, budget)
+                if scan_bytes(data, secret, patterns, budget, object_data=(
+                    path.parent == bundle / "Data" and path.name.startswith("data.")
+                )):
+                    return "true"
+                if path == index:
+                    metadata = plistlib.loads(data)
+                if path.parent == bundle / "Data" and not data:
+                    incomplete = True
+            except (OSError, ValueError, RecursionError, RuntimeError, EOFError, plistlib.InvalidFileException, zlib.error):
+                incomplete = True
+        check_layout(bundle, paths, metadata)
+    except (OSError, ValueError, RecursionError, RuntimeError, EOFError, plistlib.InvalidFileException, zlib.error):
+        return "unknown"
+    return "unknown" if incomplete else "false"
 
 
 def json_strings(value: object) -> Iterator[str]:
@@ -217,41 +373,21 @@ def activity_titles(nodes: list) -> Iterator[str]:
         yield from activity_titles(children)
 
 
-def preflight(directory: Path, marker: bytes, status: str) -> str:
-    """The synthetic run must actually type, export activity, and scan its entire bundle."""
-    if not re.fullmatch(rb"[0-9a-f]{32}", marker):
+def preflight(directory: Path, marker: str, status: str, expected: str) -> str:
+    """Require the exact success or expected-failure receipt in the selected XCTest activity."""
+    if not re.fullmatch(r"[!-~]{32,96}", marker) or expected not in {"passed", "failed"}:
         return "incomplete"
     raw = directory / "preflight.log"
     activities = directory / "preflight-activities.json"
     bundle = directory / "Preflight.xcresult"
     try:
-        if not bundle.is_dir() or bundle.is_symlink():
-            return "incomplete"
-        payload = []
-        for root, directories, files in os.walk(bundle, onerror=raise_walk_error):
-            if any((Path(root) / name).is_symlink() for name in directories):
-                return "incomplete"
-            for name in files:
-                path = Path(root) / name
-                if path.is_symlink() or not path.is_file():
-                    return "incomplete"
-                payload.append(path)
-        info = bundle / "Info.plist"
-        if not any(path.parent == bundle / "Data" and path.stat().st_size for path in payload) or info not in payload:
-            return "incomplete"
-        if any(contains_marker(path, marker) for path in (raw, activities, *payload)):
-            return "marker_found"
+        scan = scan_results(bundle, marker, raw, activities)
+        if scan != "false":
+            return "marker_found" if scan == "true" else "incomplete"
         if activities.stat().st_size > MAX_LOG:
             return "incomplete"
         with activities.open("rb") as stream:
             activity_report = json.load(stream)
-        marker_text = marker.decode("ascii")
-        if any(marker_text in value for value in json_strings(activity_report)):
-            return "marker_found"
-        with info.open("rb") as stream:
-            metadata = plistlib.load(stream)
-        if not isinstance(metadata, dict) or not metadata:
-            return "incomplete"
         if not isinstance(activity_report, dict) or activity_report.get("testIdentifier") != PREFLIGHT_TEST:
             return "incomplete"
         runs = activity_report.get("testRuns")
@@ -260,9 +396,10 @@ def preflight(directory: Path, marker: bytes, status: str) -> str:
         nodes = runs[0].get("activities")
         if not isinstance(nodes, list) or sum(bool(SECURE_TYPING.fullmatch(title)) for title in activity_titles(nodes)) != 1:
             return "incomplete"
+        receipts = [RECEIPT, EXPECTED_FAILURE] if expected == "failed" else [RECEIPT]
         with raw.open("rb") as stream:
-            received = list(private_lines(stream)) == [RECEIPT]
-        if status == "passed" and received:
+            received = list(private_lines(stream)) == receipts
+        if status == expected and received:
             return "clean"
     except (OSError, ValueError, RecursionError, plistlib.InvalidFileException):
         pass
@@ -307,13 +444,66 @@ def main(args: list[str]) -> int:
             return int(not isinstance(value, str) or not allowed_origin(value))
         except (KeyError, OSError, TypeError, ValueError):
             return 1
-    if len(args) == 5 and args[0] == "report":
-        return report(Path(args[1]), args[2], args[3], args[4])
-    if len(args) == 3 and args[0] == "preflight":
-        marker = sys.stdin.buffer.read(33)
-        result = preflight(Path(args[1]), marker, args[2])
-        print(f"[rehearsal] password_preflight={result}", flush=True)
+    if len(args) == 6 and args[0] == "report":
+        return report(Path(args[1]), *args[2:])
+    if args == ["decoder"]:
+        return int(zstd is None)
+    if args == ["synthetic-password"]:
+        print("Aa9!_-" + secrets.token_urlsafe(27))
+        return 0
+    if len(args) == 4 and args[0] == "preflight":
+        marker = os.environ.pop("REHEARSAL_SYNTHETIC_PASSWORD", "")
+        result = preflight(Path(args[1]), marker, args[2], args[3])
+        print(result, flush=True)
         return int(result != "clean")
+    if len(args) == 2 and args[0] == "positive-control":
+        marker = os.environ.pop("REHEARSAL_SYNTHETIC_PASSWORD", "")
+        bundle = Path(args[1])
+        if not marker or zstd is None:
+            return 1
+        control = bundle / "synthetic-control"
+        owned_control = False
+        try:
+            control.mkdir(mode=0o700)
+            owned_control = True
+            path = control / "probe"
+            for encode, compressed in ((bytes, False), (zlib.compress, True),
+                                       (lambda data: zlib.compress(data, wbits=31), True), (zstd.compress, True)):
+                for pattern in password_patterns(marker):
+                    middle = len(pattern) // 2
+                    # Give Zstandard repetition to encode; a short input alone
+                    # may become a raw frame, falsely proving the decoder works.
+                    primer = (pattern[:middle] + b"\0@@\0" + pattern[middle:] + b"\0!!\0") * 50
+                    encoded = encode(primer + pattern + primer)
+                    if compressed and any(value in encoded for value in password_patterns(marker)):
+                        return 1
+                    path.write_bytes(encoded)
+                    if scan_results(bundle, marker) != "true":
+                        return 1
+            return 0
+        except Exception:
+            return 1
+        finally:
+            if owned_control:
+                shutil.rmtree(control, ignore_errors=True)
+    if len(args) == 2 and args[0] == "scan-password":
+        password = os.environ.pop("TEST_RUNNER_REHEARSAL_PASSWORD", "")
+        directory = Path(args[1])
+        raw = directory / "raw-rehearsal.log"
+        result = "unknown"
+        try:
+            result = scan_results(directory / "Rehearsal.xcresult", password, raw)
+            if result == "false":
+                # Only the reconstructed records may outlive the credential step.
+                with raw.open("rb") as stream:
+                    records = read_steps(stream)
+                with (directory / "safe-rehearsal.log").open("x", encoding="ascii") as output:
+                    for step, (verdict, ms, detail) in zip(STEPS, records):
+                        output.write(f"[rehearsal] step={step} result={verdict} ms={ms} detail={detail}\n")
+        except Exception:
+            result = "unknown"
+        print(result, flush=True)
+        return int(result != "false")
     return 1
 
 

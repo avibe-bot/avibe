@@ -10,6 +10,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import zlib
 
 import pytest
 import yaml
@@ -23,14 +24,15 @@ rehearsal = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rehearsal)
 
 STEPS = (
-    "signin_password", "list_instance", "open_instance", "inbox_all", "open_conversation",
+    "signin_password", "list_instance", "open_instance", "open_conversation",
     "send_message", "agent_reply", "voice_consent", "account_and_data", "privacy_policy",
     "delete_account_entry",
 )
 LINE = re.compile(
     r"\[rehearsal\] step=(?:" + "|".join(STEPS) + r") result=(?:passed|failed|skipped) ms=[0-9]{1,6} "
     r"detail=(?:ok|unavailable|after_failure|config|not_hittable|not_signed_in|not_found|wrong_landing|"
-    r"consent_state_unproven|consent_granted|no_bubble|no_reply|test_issue|test_error|missing_evidence)"
+    r"consent_state_unproven|consent_granted|no_bubble|no_reply|test_issue|test_error|missing_evidence|password_scan_blocked|"
+    r"password_field_not_focused|new_conversation_unavailable)"
 )
 SUMMARY = re.compile(r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|" + "|".join(STEPS) + ")")
 VOICE_PASS = b"[rehearsal] step=voice_transcribe result=passed http=200 chars=16 words_match=true ms=42 detail=ok\n"
@@ -43,16 +45,17 @@ POISONS = (
     b"canary@example.invalid", b"https://secret.invalid/path", b"private-message-title", b"ses_ABC123",
     b"pass-word!", b"\x1b[31m\r\x00", "１２３".encode(), b"9" * 4096,
 )
-MARKER = b"1234567890abcdef1234567890abcdef"
+MARKER = "Aa9!_-a1234567890abcdef1234567890abcdef-xy"
 
 
-def _run_report(tmp_path, contents, status="passed", *, preflight="success", voice_status="success", voice=VOICE_PASS):
+def _run_report(tmp_path, contents, status="passed", *, preflight="success", voice_status="success", voice=VOICE_PASS,
+                password_scan="false"):
     if contents is not None:
-        (tmp_path / "raw-rehearsal.log").write_bytes(contents)
+        (tmp_path / "safe-rehearsal.log").write_bytes(contents)
     if voice is not None:
         (tmp_path / "voice.log").write_bytes(voice)
     ran = subprocess.run(
-        [sys.executable, str(SCRIPT), "report", str(tmp_path), preflight, voice_status, status],
+        [sys.executable, str(SCRIPT), "report", str(tmp_path), preflight, voice_status, status, password_scan],
         capture_output=True, check=False,
     )
     assert ran.stderr == b""
@@ -69,11 +72,12 @@ def _run_report(tmp_path, contents, status="passed", *, preflight="success", voi
 @pytest.mark.parametrize("detail", ("unavailable", "consent_state_unproven", "consent_granted"))
 def test_pass_and_optional_voice_skip(tmp_path, detail):
     rows = CANDIDATES.copy()
-    rows[7] = rows[7].replace(b"passed ms=42 detail=ok", f"skipped ms=42 detail={detail}".encode())
+    index = STEPS.index("voice_consent")
+    rows[index] = rows[index].replace(b"passed ms=42 detail=ok", f"skipped ms=42 detail={detail}".encode())
     rc, lines = _run_report(tmp_path, b"unrelated private lines\n" + b"\n".join(POISONS) + b"\n" + b"".join(rows))
     assert rc == 0
     assert lines[-1] == "[rehearsal] overall=passed failed_step=none"
-    assert lines[7] == f"[rehearsal] step=voice_consent result=skipped ms=42 detail={detail}"
+    assert lines[index] == f"[rehearsal] step=voice_consent result=skipped ms=42 detail={detail}"
 
 
 @pytest.mark.parametrize("field", ("step", "result", "ms", "detail", "overall", "failed_step", "suffix"))
@@ -95,11 +99,12 @@ def test_every_field_rejects_poison_and_cannot_forge_a_report(tmp_path, field, p
 
 def test_records_preserve_first_failure_and_do_not_allow_progress_after_it(tmp_path):
     rows = CANDIDATES.copy()
-    rows[6] = rows[6].replace(b"passed ms=42 detail=ok", b"failed ms=90000 detail=no_reply")
+    index = STEPS.index("agent_reply")
+    rows[index] = rows[index].replace(b"passed ms=42 detail=ok", b"failed ms=90000 detail=no_reply")
     rc, lines = _run_report(tmp_path, b"".join(rows))
     assert rc == 1
-    assert lines[6] == "[rehearsal] step=agent_reply result=failed ms=90000 detail=no_reply"
-    assert all(line.endswith("result=skipped ms=0 detail=after_failure") for line in lines[7:-1])
+    assert lines[index] == "[rehearsal] step=agent_reply result=failed ms=90000 detail=no_reply"
+    assert all(line.endswith("result=skipped ms=0 detail=after_failure") for line in lines[index + 1:-1])
     assert lines[-1] == "[rehearsal] overall=failed failed_step=agent_reply"
 
 
@@ -125,7 +130,7 @@ def test_voice_report_reconstructs_without_echoing_poison(tmp_path, field, poiso
     bad = (VOICE_PASS.rstrip(b"\n") + b" " + poison + b"\n" if field == b"suffix" else
            re.sub(rb"(?<= " + field + rb"=)[a-z0-9_]+", lambda _: poison, VOICE_PASS))
     (tmp_path / "voice.log").write_bytes(bad)
-    assert rehearsal.report(tmp_path, "success", "success", "passed") == 1
+    assert rehearsal.report(tmp_path, "success", "success", "passed", "false") == 1
     out = capsys.readouterr()
     assert out.err == ""
     assert out.out.splitlines()[0] == (
@@ -163,6 +168,14 @@ def test_asr_failure_can_leave_ui_evidence_but_never_yields_green(tmp_path):
     assert lines[-1] == "[rehearsal] overall=failed failed_step=voice_transcribe"
 
 
+@pytest.mark.parametrize("scan", ("true", "unknown", "", "::warning::private"))
+def test_report_discards_ui_results_if_credential_scan_did_not_pass(tmp_path, scan):
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES), password_scan=scan)
+    assert rc == 1
+    assert lines[0].endswith("detail=password_scan_blocked")
+    assert all(line.endswith("detail=after_failure") for line in lines[1:-1])
+
+
 @pytest.mark.parametrize("origin", [
     "https://demo-app.avibe.bot", "https://demo-app.avibe.bot/", "http://demo-app.avibe.bot",
     "https://demo-app.avibe.bot.evil.invalid", "https://demo-app.avibe.bot@evil.invalid",
@@ -197,13 +210,26 @@ def test_prebuilt_run_applies_private_output_settings_to_only_its_target(tmp_pat
     assert plistlib.loads(original.read_bytes())["TestConfigurations"][0]["TestTargets"] == [target]
 
 
-@pytest.fixture
-def preflight_files(tmp_path):
-    bundle = tmp_path / "Preflight.xcresult"
-    data = bundle / "Data" / "blob"
+def result_bundle(directory, name="Preflight.xcresult"):
+    bundle = directory / name
+    data = bundle / "Data" / "data.0~root"
     data.parent.mkdir(parents=True)
-    data.write_bytes(b"\x00binary data")
-    (bundle / "Info.plist").write_bytes(plistlib.dumps({"version": {"major": 3}}))
+    data.write_bytes(b'{"testObject":[] }')
+    data.with_name("refs.0~root").write_bytes(b"\0")
+    (bundle / "Info.plist").write_bytes(plistlib.dumps({
+        "version": {"major": 3}, "rootId": {"hash": "0~root"}, "externalLocations": [],
+        "storage": {"backend": "fileBacked2", "compression": "standard"},
+    }))
+    return bundle
+
+
+@pytest.fixture
+def preflight_files(tmp_path, monkeypatch):
+    # Most fixtures are uncompressed. Python 3.12 CI can exercise everything
+    # except real Zstandard decoding, which has a separate runtime-gated test.
+    if rehearsal.zstd is None:
+        monkeypatch.setattr(rehearsal, "zstd", object())
+    result_bundle(tmp_path)
     (tmp_path / "preflight.log").write_bytes(b"[rehearsal] synthetic_input=received\n")
     export = {
         "testIdentifier": "ReviewRehearsalUITests/testPasswordPreflight()",
@@ -216,30 +242,30 @@ def preflight_files(tmp_path):
 
 
 def test_preflight_requires_complete_synthetic_run(preflight_files):
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "clean"
-    assert rehearsal.preflight(preflight_files, MARKER, "failed") == "incomplete"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "clean"
+    assert rehearsal.preflight(preflight_files, MARKER, "failed", "passed") == "incomplete"
     (preflight_files / "preflight.log").write_bytes(b"irrelevant\n")
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "incomplete"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "incomplete"
 
 
 @pytest.mark.parametrize(("file", "encoding"), [
     ("preflight.log", "ascii"), ("preflight-activities.json", "ascii"),
-    ("Preflight.xcresult/Data/blob", "ascii"), ("Preflight.xcresult/Data/blob", "utf-16-le"),
+    ("Preflight.xcresult/Data/data.0~root", "ascii"), ("Preflight.xcresult/Data/data.0~root", "utf-16-le"),
     ("Preflight.xcresult/Info.plist", "utf-16-be"),
 ])
 def test_preflight_blocks_marker_in_raw_export_or_binary_bundle(preflight_files, file, encoding):
     with (preflight_files / file).open("wb") as stream:
-        stream.write(b"\0" * ((1024 * 1024) - 12) + MARKER.decode().encode(encoding))
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "marker_found"
+        stream.write(b"\0" * ((1024 * 1024) - 12) + MARKER.encode(encoding))
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "marker_found"
 
 
-@pytest.mark.parametrize("file", ["preflight.log", "preflight-activities.json", "Preflight.xcresult/Data/blob"])
+@pytest.mark.parametrize("file", ["preflight.log", "preflight-activities.json", "Preflight.xcresult/Data/data.0~root"])
 def test_preflight_blocks_missing_evidence_and_unreadable_files(preflight_files, file):
     path = preflight_files / file
     path.unlink()
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "incomplete"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "incomplete"
     path.mkdir()
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "incomplete"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "incomplete"
 
 
 @pytest.mark.parametrize("bad", [
@@ -253,21 +279,113 @@ def test_preflight_blocks_missing_evidence_and_unreadable_files(preflight_files,
 ])
 def test_preflight_requires_selected_test_and_secure_typing_activity(preflight_files, bad):
     (preflight_files / "preflight-activities.json").write_text(json.dumps(bad))
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "incomplete"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "incomplete"
 
 
 def test_preflight_scans_decoded_json_strings(preflight_files):
     export = preflight_files / "preflight-activities.json"
-    escaped = MARKER.decode()[:10] + r"\u0061" + MARKER.decode()[11:]
+    escaped = MARKER[:2] + r"\u0039" + MARKER[3:]
     export.write_text(export.read_text().replace("[redacted]", escaped))
-    assert MARKER not in export.read_bytes()
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "marker_found"
+    assert MARKER.encode() not in export.read_bytes()
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "marker_found"
 
 
-@pytest.mark.parametrize("file", ["Preflight.xcresult/Info.plist", "Preflight.xcresult/Data/blob"])
+@pytest.mark.parametrize("file", ["Preflight.xcresult/Info.plist", "Preflight.xcresult/Data/data.0~root"])
 def test_preflight_rejects_empty_bundle_evidence(preflight_files, file):
     (preflight_files / file).write_bytes(b"")
-    assert rehearsal.preflight(preflight_files, MARKER, "passed") == "incomplete"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "incomplete"
+
+
+def test_expected_failure_preflight_needs_both_exact_receipts(preflight_files):
+    assert rehearsal.preflight(preflight_files, MARKER, "failed", "failed") == "incomplete"
+    with (preflight_files / "preflight.log").open("ab") as raw:
+        raw.write(b"[rehearsal] synthetic_case=expected_failure\n")
+    assert rehearsal.preflight(preflight_files, MARKER, "failed", "failed") == "clean"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "failed") == "incomplete"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("wbits", [15, 31])
+def test_scan_decodes_nested_compressed_binary_results(preflight_files, encoding, wbits):
+    bundle = preflight_files / "Preflight.xcresult"
+    target = bundle / "Data" / "data.0~root"
+    compressed = zlib.compress(b"\0" + MARKER.encode(encoding), wbits=wbits)
+    original = zlib.compress(compressed, wbits=31)
+    assert MARKER.encode(encoding) not in original
+    target.write_bytes(original)
+    assert rehearsal.scan_results(bundle, MARKER) == "true"
+
+
+def test_scan_decodes_zstd_and_checks_nested_gzip(tmp_path):
+    if rehearsal.zstd is None:
+        pytest.skip("Python interpreter has no standard-library Zstandard")
+    bundle = result_bundle(tmp_path)
+    path = bundle / "Data" / "data.0~root"
+    path.write_bytes(rehearsal.zstd.compress(zlib.compress(MARKER.encode("utf-16-le"), wbits=31)))
+    assert rehearsal.scan_results(bundle, MARKER) == "true"
+    path.write_bytes(path.read_bytes()[:-2])
+    assert rehearsal.scan_results(bundle, MARKER) == "unknown"
+
+
+@pytest.mark.skipif(rehearsal.zstd is None, reason="requires the standard-library Zstandard decoder")
+def test_positive_control_requires_decompression_and_leaves_no_files(tmp_path, monkeypatch, capsys):
+    bundle = result_bundle(tmp_path)
+    monkeypatch.setenv("REHEARSAL_SYNTHETIC_PASSWORD", MARKER)
+    assert rehearsal.main(["positive-control", str(bundle)]) == 0
+    assert not (bundle / "synthetic-control").exists()
+    assert rehearsal.scan_results(bundle, MARKER) == "false"
+    assert capsys.readouterr() == ("", "")
+
+    monkeypatch.setenv("REHEARSAL_SYNTHETIC_PASSWORD", MARKER)
+    monkeypatch.setattr(rehearsal, "decompressed", lambda *_: b"decoder dropped the contents")
+    assert rehearsal.main(["positive-control", str(bundle)]) == 1
+    assert not (bundle / "synthetic-control").exists()
+
+
+@pytest.mark.parametrize("kind", ["missing_refs", "bad_refs", "symbolic_link", "wrong_layout", "unsupported", "truncated"])
+def test_scan_incomplete_result_is_unknown(preflight_files, kind):
+    bundle = preflight_files / "Preflight.xcresult"
+    path = bundle / "Data" / "data.0~root"
+    if kind == "missing_refs":
+        path.with_name("refs.0~root").unlink()
+    elif kind == "bad_refs":
+        path.with_name("refs.0~root").write_bytes(b"")
+    elif kind == "symbolic_link":
+        path.unlink()
+        path.symlink_to(bundle / "Info.plist")
+    elif kind == "wrong_layout":
+        path.rename(path.with_name("unrecognized"))
+    elif kind == "unsupported":
+        path.write_bytes(b"PK\x03\x04not-a-supported-result")
+    else:
+        path.write_bytes(zlib.compress(b"A" * 100, wbits=31)[:-2])
+    assert rehearsal.scan_results(bundle, MARKER) == "unknown"
+
+
+def test_missing_decoder_is_not_clean(preflight_files, monkeypatch):
+    monkeypatch.setattr(rehearsal, "zstd", None)
+    assert rehearsal.scan_results(preflight_files / "Preflight.xcresult", MARKER) == "unknown"
+    assert rehearsal.preflight(preflight_files, MARKER, "passed", "passed") == "incomplete"
+
+
+@pytest.mark.parametrize("example", ["false", "true", "unknown"])
+def test_private_post_scan_never_releases_raw_log(tmp_path, monkeypatch, capsys, example):
+    if rehearsal.zstd is None:
+        monkeypatch.setattr(rehearsal, "zstd", object())
+    bundle = result_bundle(tmp_path, "Rehearsal.xcresult")
+    if example == "unknown":
+        (bundle / "Info.plist").unlink()
+    raw = tmp_path / "raw-rehearsal.log"
+    raw.write_bytes(b"private noise\n" + b"".join(CANDIDATES) + (MARKER.encode() if example == "true" else b""))
+    monkeypatch.setenv("TEST_RUNNER_REHEARSAL_PASSWORD", MARKER)
+    assert rehearsal.main(["scan-password", str(tmp_path)]) == (example != "false")
+    assert capsys.readouterr() == (example + "\n", "")
+    out = tmp_path / "safe-rehearsal.log"
+    if example == "false":
+        assert out.read_bytes() == b"".join(CANDIDATES)
+    else:
+        assert not out.exists()
+    assert "TEST_RUNNER_REHEARSAL_PASSWORD" not in os.environ
 
 
 def test_workflow_secret_environment_and_no_media_or_upload():
@@ -291,18 +409,26 @@ def test_workflow_secret_environment_and_no_media_or_upload():
         "TEST_RUNNER_REHEARSAL_VOICE_CONSENT_PROBE": "${{ inputs.voice_consent_probe }}",
         "TEST_RUNNER_REHEARSAL_VOICE_CONSENT_STATE": "${{ steps.voice-transcribe.outputs.consent_state }}",
     }
-    voice = workflow["on"]["workflow_dispatch"]["inputs"]["voice_consent_probe"]
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["credential_run"]["type"] == "boolean" and inputs["credential_run"]["default"] == "false"
+    assert "destination" not in inputs
+    voice = inputs["voice_consent_probe"]
     assert voice["type"] == "boolean" and voice["default"] == "false"
     assert len(re.findall(r"\$\{\{\s*secrets\b", text)) == 2
     assert text.count("APP_REVIEW_DEMO_PASSWORD") == 2
     for i, name in ((transcribe, "REHEARSAL_VOICE_PASSWORD"), (sign_in, "TEST_RUNNER_REHEARSAL_PASSWORD")):
         assert all(name not in str(step) for j, step in enumerate(steps) if j != i)
+        assert "inputs.credential_run && success()" in steps[i]["if"]
         assert "steps.password-preflight.outcome == 'success'" in steps[i]["if"]
         assert "runner.debug != '1'" in steps[i]["if"]
     assert "steps.voice-transcribe.outcome == 'success'" in steps[sign_in]["if"]
     assert '"$GITHUB_SHA:ios/scripts/review_voice_probe.py"' in steps[2]["run"]
+    assert 'git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift' in steps[2]["run"]
     assert '"$PRIVATE_DIR/voice.log" 2>/dev/null' in steps[transcribe]["run"]
-    assert "report.py" not in steps[sign_in]["run"]
+    assert 'scan-password "$PRIVATE_DIR"' in steps[sign_in]["run"]
+    assert "trap cleanup EXIT" in steps[sign_in]["run"]
+    assert "INT TERM HUP" in steps[sign_in]["run"]
+    assert '"$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log"' in steps[sign_in]["run"]
     assert "raw-rehearsal.log\" 2>&1" in steps[sign_in]["run"]
     assert steps[-1]["if"] == "${{ always() }}"
     assert 'rm -rf -- "$PRIVATE_DIR"' in steps[-1]["run"]
