@@ -158,6 +158,63 @@ def test_prefork_watchdog_catches_hung_test_and_leaked_thread(tmp_path: Path, ph
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_orders_dynamic_queue_by_descending_planning_weight(tmp_path: Path) -> None:
+    """Heavier files start ahead of alphabetically earlier lighter files."""
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_a_light.py": "def test_light():\n    pass\n",
+            "test_m_medium.py": "def test_medium():\n    pass\n",
+            "test_z_heavy.py": "def test_heavy():\n    pass\n",
+        },
+        lanes=1,
+        timings={
+            "tests/test_a_light.py": 1.0,
+            "tests/test_m_medium.py": 10.0,
+            "tests/test_z_heavy.py": 80.0,
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    starts = [
+        line.split()[3]
+        for line in result.stdout.splitlines()
+        if " Starting tests/" in line
+    ]
+    assert starts == [
+        "tests/test_z_heavy.py",
+        "tests/test_m_medium.py",
+        "tests/test_a_light.py",
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_bounds_pipe_drain_when_descendant_holds_output_open(tmp_path: Path) -> None:
+    """A leaked descendant holding stdout/stderr open cannot stall the coordinator."""
+    import time as _time
+
+    started = _time.monotonic()
+    result = _run_prefork(
+        tmp_path,
+        {
+            "test_leaked_descendant.py": (
+                "import os, subprocess, sys\n"
+                "def test_spawns_descendant():\n"
+                "    # Spawn a detached descendant inheriting stdout/stderr for 10s.\n"
+                "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], start_new_session=True)\n"
+            ),
+            "test_after.py": "def test_after():\n    pass\n",
+        },
+        lanes=1,
+        timeout="5",
+        extra_env={"CI_UNIT_TEST_POST_EXIT_DRAIN_SECONDS": "0.2"},
+    )
+    elapsed = _time.monotonic() - started
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test_after PASSED" in result.stdout
+    assert elapsed < 4.5, f"Coordinator stalled waiting on leaked descendant pipe ({elapsed:.2f}s)"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
 def test_prefork_planner_failure_fails_closed(tmp_path: Path) -> None:
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts/ci_unit_test_shards.py").write_text("raise SystemExit(7)\n", encoding="utf-8")

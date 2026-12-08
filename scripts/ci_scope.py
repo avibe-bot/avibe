@@ -431,14 +431,44 @@ def validate_rc_candidate_context(
     )
 
 
+def check_desktop_mobile_boundary(repo_root: Path) -> list[str]:
+    """Ensure executable desktop/ sources never reference mobile-only ui/src/mobile."""
+    desktop_dir = repo_root / "desktop"
+    if not desktop_dir.is_dir():
+        return []
+    problems: list[str] = []
+    for path in sorted(desktop_dir.rglob("*")):
+        if (
+            not path.is_file()
+            or path.suffix in {".md", ".png", ".icns", ".ico", ".patch", ".lock"}
+            or "node_modules" in path.parts
+            or "target" in path.parts
+        ):
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("//", "#", "*", "/*")):
+                continue
+            if "ui/src/mobile" in line:
+                problems.append(f"{rel}:{lineno} references ui/src/mobile")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument('--portfolio-gate', choices=['fast-gate', 'sensitive-proof'])
     commands.add_argument("--gate", choices=[*GATES, "master-full-backstop"])
+    commands.add_argument("--check-desktop-mobile-boundary", action="store_true")
     args = parser.parse_args()
     event_name, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
     try:
+        if args.check_desktop_mobile_boundary:
+            problems = check_desktop_mobile_boundary(Path.cwd())
+            for problem in problems:
+                print(f"::error::{problem}")
+            return int(bool(problems))
         if args.portfolio_gate:
             from scripts.ci_fast_pr import verify
             verify(args.portfolio_gate, json.loads(os.environ['NEEDS_JSON']))

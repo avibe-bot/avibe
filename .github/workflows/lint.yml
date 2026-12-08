@@ -97,6 +97,8 @@ jobs:
         run: python3 scripts/ci_scope.py
       - name: Verify desktop shared i18n catalog contract
         run: python3 scripts/ci_desktop_i18n_contract.py
+      - name: Verify desktop sources do not reference mobile-only UI
+        run: python3 scripts/ci_scope.py --check-desktop-mobile-boundary
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: steps.scope.outputs.docs_only == 'true'
         with:
@@ -364,6 +366,27 @@ jobs:
         run: |
           npm ci
           npm run build
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        with:
+          python-version: "3.12"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - name: Verify UI-wide Python contracts when Python shards are skipped
+        if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          mkdir -p ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+          uv sync --locked --no-install-project
+          .venv/bin/python -m pytest -q \
+            tests/test_backend_registration_contract.py \
+            tests/test_show_page_legacy_ui_removed.py \
+            tests/test_api_save_config_merge.py \
+            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes
 
   ui-tests:
     needs: changes

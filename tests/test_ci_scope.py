@@ -2663,3 +2663,16 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
     forged_needs["changes"] = {"result": "success", "outputs": {"portfolio": "true", "docs_only": "false", "dispatch_jobs": json.dumps(all_skip)}}
     with pytest.raises(ValueError, match="at least one producer"):
         verify("fast-gate", forged_needs)
+
+    # 11. UI-wide Python contracts run inside ui-checks whenever unit-test-shards is skipped,
+    #     and changes runs the stdlib desktop-mobile boundary check on every PR.
+    ui_steps = "\n".join(s.get("run", "") for s in wf_jobs["ui-checks"]["steps"])
+    for contract_test in (
+        "tests/test_backend_registration_contract.py",
+        "tests/test_show_page_legacy_ui_removed.py",
+        "tests/test_api_save_config_merge.py",
+        "tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes",
+    ):
+        assert contract_test in ui_steps, contract_test
+    changes_steps = "\n".join(s.get("run", "") for s in wf_jobs["changes"]["steps"])
+    assert "scripts/ci_scope.py --check-desktop-mobile-boundary" in changes_steps

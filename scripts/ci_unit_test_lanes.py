@@ -119,6 +119,56 @@ def _plan_shard_files(shard_index: int, shard_total: int, floor: int) -> list[_P
     return planned
 
 
+def _order_planned_descending(planned: list[_PlannedFile]) -> list[_PlannedFile]:
+    """Order planned files heaviest-first (LPT) so dynamic slots minimize tail time.
+
+    ``scripts/ci_unit_test_shards.py`` sorts each shard's output alphabetically;
+    restoring descending planning weights ensures long files start immediately
+    and short files backfill idle slots at the end.
+    """
+    cwd = str(Path.cwd())
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
+    weights: dict[str, float] = {}
+    try:
+        from scripts.ci_unit_test_shards import (
+            DEFAULT_PLANNING_WEIGHTS_PATH,
+            expected_seconds,
+            load_timings,
+        )
+
+        timings = load_timings()
+        planning = timings
+        if os.environ.get("CI_UNIT_SHARD_WEIGHTS") == "true":
+            planning = load_timings(DEFAULT_PLANNING_WEIGHTS_PATH) or timings
+        paths = [Path(item.path) for item in planned if Path(item.path).is_file()]
+        if paths:
+            weights = expected_seconds(paths, planning)
+    except Exception:
+        weights = {}
+
+    def _weight_of(item: _PlannedFile) -> float:
+        if item.path in weights:
+            return weights[item.path]
+        try:
+            if item.baseline:
+                return float(item.baseline)
+        except ValueError:
+            pass
+        return 1.0
+
+    return sorted(planned, key=lambda item: (-_weight_of(item), item.path))
+
+
+def _post_exit_drain_seconds() -> float:
+    raw = os.environ.get("CI_UNIT_TEST_POST_EXIT_DRAIN_SECONDS", "0.25")
+    try:
+        value = float(raw)
+        return max(0.01, value)
+    except ValueError:
+        return 0.25
+
+
 def _should_use_prefork() -> bool:
     if os.environ.get("CI_UNIT_TEST_NO_PREFORK") == "1":
         return False
@@ -258,7 +308,8 @@ def _decode_wait_status(status: int) -> int:
 
 def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     floor = _file_timeout_floor()
-    planned = _plan_shard_files(shard_index, shard_total, floor)
+    planned = _order_planned_descending(_plan_shard_files(shard_index, shard_total, floor))
+    post_exit_drain = _post_exit_drain_seconds()
     if not _preimport_safe_modules():
         return _run_subprocess_lanes(shard_index, shard_total, lanes)
 
@@ -368,12 +419,53 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 child = active.pop(pid, None)
                 if child is None:
                     continue
-                # Drain any remaining pipe output after process exit.
+                # Drain any remaining pipe output without blocking indefinitely if a
+                # leaked descendant process still holds stdout/stderr open.
+                drain_deadline = time.monotonic() + post_exit_drain
+                drain_sel = selectors.DefaultSelector()
+                try:
+                    for fd, is_stderr in ((child.stdout_fd, False), (child.stderr_fd, True)):
+                        if fd >= 0:
+                            if not _relay_output(child, fd, is_stderr):
+                                drain_sel.register(fd, selectors.EVENT_READ, is_stderr)
+                    while drain_sel.get_map():
+                        remaining = drain_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        ready = drain_sel.select(timeout=remaining)
+                        if not ready:
+                            break
+                        for key, _mask in ready:
+                            fd = key.fileobj
+                            is_stderr = key.data
+                            if _relay_output(child, fd, is_stderr):
+                                drain_sel.unregister(fd)
+                finally:
+                    drain_sel.close()
+                # Force-close any still-open pipe FDs (leaked descendant) and flush partial buffers.
                 for fd, is_stderr in ((child.stdout_fd, False), (child.stderr_fd, True)):
                     if fd >= 0:
-                        os.set_blocking(fd, True)
-                        while not _relay_output(child, fd, is_stderr):
+                        buf = child.stderr_buf if is_stderr else child.stdout_buf
+                        if buf:
+                            raw_tail = bytes(buf) + b"\n"
+                            buf.clear()
+                            if is_stderr:
+                                err_buf.write(raw_tail)
+                                err_buf.flush()
+                            else:
+                                _write_lane_line(out_buf, child.slot, raw_tail)
+                        try:
+                            selector.unregister(fd)
+                        except (KeyError, ValueError):
                             pass
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        if is_stderr:
+                            child.stderr_fd = -1
+                        else:
+                            child.stdout_fd = -1
                 rc = _decode_wait_status(status)
                 elapsed = int(time.monotonic() - child.started_at)
                 _write_lane_line(
