@@ -125,7 +125,7 @@ class Harness:
 
 
 @contextlib.asynccontextmanager
-async def _running(app, tmp_path: Path, *, with_main_listener: bool = False, **ingress_options):
+async def _running(app, tmp_path: Path, *, with_main_listener: bool = False, stream_factory=AsyncioByteStream, **ingress_options):
     """The ingress behind a TCP stand-in for the transport, plus optionally the
     application's ordinary loopback listener."""
 
@@ -140,7 +140,7 @@ async def _running(app, tmp_path: Path, *, with_main_listener: bool = False, **i
     await ingress.start()
 
     async def on_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await ingress.handle_stream(AsyncioByteStream(reader, writer), peer=PEER)
+        await ingress.handle_stream(stream_factory(reader, writer), peer=PEER)
 
     transport = await asyncio.start_server(on_stream, "127.0.0.1", 0)
     harness = Harness(ingress, transport.sockets[0].getsockname()[1], certificate)
