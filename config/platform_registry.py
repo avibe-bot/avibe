@@ -108,7 +108,9 @@ class PlatformDescriptor:
         platform_config = self.get_config(app_config)
         if platform_config is None:
             return False
-        return all(bool(getattr(platform_config, field, None)) for field in self.credential_fields)
+        from config.credential_fields import has_credential
+
+        return all(has_credential(platform_config, field, f"im.{self.config_key}") for field in self.credential_fields)
 
     def create_client(self, app_config: Any) -> Any:
         platform_config = self.get_config(app_config)

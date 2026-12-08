@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { parseSync } from 'oxc-parser';
 import {
   CONFIG_FILE, EXPECTED_RULES, OXLINT_VERSION, coverageGaps, intendedFiles,
@@ -15,18 +15,74 @@ const require = createRequire(import.meta.url);
 const packageFile = require.resolve('oxlint/package.json');
 const cli = path.join(path.dirname(packageFile), 'bin/oxlint');
 const flags = ['--disable-nested-config', '--no-ignore'];
+const MAX_BUFFER = 64 * 1024 * 1024;
+const CONCURRENCY = Math.max(1, Math.min(4, os.availableParallelism()));
 
 function execute(root, args, accepted = [0, 1]) {
-  const result = spawnSync(process.execPath, [cli, ...flags, ...args], {
-    cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
-    // Never accept an inherited color setting in machine-readable output.
-    env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, ...flags, ...args], {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // Never accept an inherited color setting in machine-readable output.
+      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const onChunk = (chunks, chunk, isStdout) => {
+      if (settled) return;
+      if (isStdout) stdoutBytes += chunk.length;
+      else stderrBytes += chunk.length;
+      if ((isStdout ? stdoutBytes : stderrBytes) > MAX_BUFFER) {
+        child.kill();
+        fail(new Error(`Oxlint output exceeded ${MAX_BUFFER} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    child.stdout.on('data', (chunk) => onChunk(stdoutChunks, chunk, true));
+    child.stderr.on('data', (chunk) => onChunk(stderrChunks, chunk, false));
+    child.on('error', fail);
+    child.on('close', (status, signal) => {
+      if (settled) return;
+      settled = true;
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (signal || !accepted.includes(status)) {
+        reject(new Error(`Oxlint failed (${signal ?? status}): ${stderr || stdout}`));
+        return;
+      }
+      resolve({ status, signal, stdout, stderr });
+    });
   });
-  if (result.error) throw result.error;
-  if (result.signal || !accepted.includes(result.status)) {
-    throw new Error(`Oxlint failed (${result.signal ?? result.status}): ${result.stderr || result.stdout}`);
-  }
-  return result;
+}
+
+async function mapConcurrent(items, concurrency, worker, order = null) {
+  if (!items.length) return [];
+  const queue = order ? [...order] : items.map((_, index) => index);
+  const results = new Array(items.length);
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (queue.length && !failed) {
+        const index = queue.shift();
+        try {
+          results[index] = await worker(items[index], index);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    }),
+  );
+  return results;
 }
 
 function diagnostic(raw, root) {
@@ -71,24 +127,31 @@ function* fileBatches(files, args) {
   if (batch.length) yield batch;
 }
 
-function run(root, files, configFile) {
-  const args = ['--config', configFile, '--format', 'json'];
-  const messages = [];
-  for (const batch of fileBatches(files, args)) {
-    const result = execute(root, [...args, ...batch]);
-    let output;
-    try { output = JSON.parse(result.stdout); }
-    catch { throw new Error(`Oxlint did not return complete JSON: ${result.stderr || result.stdout}`); }
-    if (!Array.isArray(output.diagnostics) || output.number_of_files !== batch.length) {
-      throw new Error(`Oxlint measured ${output.number_of_files} files; expected ${batch.length}`);
-    }
-    const found = output.diagnostics.map((item) => diagnostic(item, root));
-    if (result.status !== 0 && !found.some((item) => item.severity === 2)) {
-      throw new Error(`Oxlint failed without an error diagnostic: ${result.stderr}`);
-    }
-    messages.push(...found);
+function buildLintTasks(root, files, configFile, { threadsPerWorker, fileSizes, shadow = false }) {
+  const baseArgs = ['--config', configFile, '--format', 'json'];
+  const args = threadsPerWorker ? [...baseArgs, '--threads', String(threadsPerWorker)] : baseArgs;
+  return [...fileBatches(files, args)].map((batch) => ({
+    root,
+    args,
+    batch,
+    shadow,
+    weight: fileSizes ? batch.reduce((sum, file) => sum + (fileSizes.get(file) ?? 0), 0) : 0,
+  }));
+}
+
+async function runLintBatch({ root, args, batch }) {
+  const result = await execute(root, [...args, ...batch]);
+  let output;
+  try { output = JSON.parse(result.stdout); }
+  catch { throw new Error(`Oxlint did not return complete JSON: ${result.stderr || result.stdout}`); }
+  if (!Array.isArray(output.diagnostics) || output.number_of_files !== batch.length) {
+    throw new Error(`Oxlint measured ${output.number_of_files} files; expected ${batch.length}`);
   }
-  return messages;
+  const found = output.diagnostics.map((item) => diagnostic(item, root));
+  if (result.status !== 0 && !found.some((item) => item.severity === 2)) {
+    throw new Error(`Oxlint failed without an error diagnostic: ${result.stderr}`);
+  }
+  return found;
 }
 
 function suppressionFree(code, comments) {
@@ -138,7 +201,7 @@ function absolutePlugins(config, root) {
 }
 
 /** Measure the real engine, its complete policy, and both visible/hidden debt. */
-export function measureLint(root) {
+export async function measureLint(root) {
   const configFile = path.join(root, CONFIG_FILE);
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   const intended = intendedFiles(root);
@@ -158,13 +221,19 @@ export function measureLint(root) {
   // narrowing the domain. Verify the engine's own discovery, then its actual
   // parsed-file count; an unreadable/skipped file cannot masquerade as clean.
   const discoveryArgs = ['--config', configFile, '--debug', 'files'];
-  const linted = [...fileBatches(intended, discoveryArgs)].flatMap((batch) =>
-    execute(root, [...discoveryArgs, ...batch], [0]).stdout.trim().split(/\r?\n/u).filter(Boolean))
+  const discoveryBatches = [...fileBatches(intended, discoveryArgs)];
+  const discoveryOutputs = await mapConcurrent(discoveryBatches, CONCURRENCY, async (batch) => {
+    const result = await execute(root, [...discoveryArgs, ...batch], [0]);
+    return result.stdout.trim().split(/\r?\n/u).filter(Boolean);
+  });
+  const linted = discoveryOutputs.flat()
     .map((file) => path.relative(root, path.resolve(root, file)).split(path.sep).join('/'));
   measurement.coverage = coverageGaps({ intended, lintedFiles: linted });
   if (measurement.coverage.missing.length || measurement.coverage.unwalked.length) return { results: [], measurement };
 
   const shadows = new Map();
+  const fileSizes = new Map();
+  const intendedSet = new Set(intended);
   // The old gate also parsed JS/MJS/CJS without applying the TS rules. Keep
   // fatal syntax detection there, without widening the rule-bearing domain.
   const parsedFiles = intendedFiles(root, { extensions: ['.ts', '.tsx', '.js', '.mjs', '.cjs'] });
@@ -176,14 +245,66 @@ export function measureLint(root) {
       const line = typeof offset === 'number' ? code.slice(0, offset).split(/\r\n|[\n\r\u2028\u2029]/u).length : 0;
       measurement.fatals.push({ filePath: file, line, message: error.message });
     }
-    if (!intended.includes(file)) continue;
+    if (!intendedSet.has(file)) continue;
+    fileSizes.set(file, code.length);
     for (const violation of inlineConfigViolations(parsed.comments, code)) measurement.inlineViolations.push({ file, ...violation });
     const next = suppressionFree(code, parsed.comments);
     if (next !== code) shadows.set(file, next);
   }
   if (measurement.fatals.length || measurement.inlineViolations.length) return { results: [], measurement };
 
-  const messages = run(root, intended, configFile);
+  // Run the main lint batches and suppression-audit shadow batches in the same
+  // bounded worker pool so shadow files fill idle worker slots instead of
+  // adding a serial tail pass. Shadow errors are held until main fatals are
+  // checked so a main-run plugin/fatal failure is never masked.
+  const shadowFiles = [...shadows.keys()];
+  const probeMainCount = [...fileBatches(intended, ['--config', configFile, '--format', 'json'])].length;
+  const totalEstimatedBatches = probeMainCount + (shadowFiles.length ? 1 : 0);
+  const activeWorkers = Math.min(CONCURRENCY, totalEstimatedBatches);
+  const threadsPerWorker = activeWorkers > 1
+    ? Math.max(1, Math.floor(os.availableParallelism() / activeWorkers))
+    : undefined;
+
+  let shadowRoot = null;
+  let tasks;
+  let mainTaskCount;
+  let taskOutputs;
+  try {
+    const mainTasks = buildLintTasks(root, intended, configFile, { threadsPerWorker, fileSizes, shadow: false });
+    mainTaskCount = mainTasks.length;
+    let shadowTasks = [];
+    if (shadowFiles.length) {
+      shadowRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'avibe-lint-suppressions-'));
+      for (const [file, code] of shadows) {
+        const dest = path.join(shadowRoot, file);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, code);
+      }
+      const shadowConfig = path.join(shadowRoot, CONFIG_FILE);
+      fs.writeFileSync(shadowConfig, JSON.stringify(absolutePlugins(config, root)));
+      shadowTasks = buildLintTasks(shadowRoot, shadowFiles, shadowConfig, { threadsPerWorker, fileSizes, shadow: true });
+    }
+
+    tasks = [...mainTasks, ...shadowTasks];
+    // Schedule heavier batches first (LPT) so large component batches start
+    // immediately while outputs are still reassembled in deterministic order.
+    const order = tasks.length > 1
+      ? tasks.map((_, index) => index).sort((a, b) => tasks[b].weight - tasks[a].weight || a - b)
+      : null;
+
+    taskOutputs = await mapConcurrent(tasks, CONCURRENCY, async (task) => {
+      if (!task.shadow) return { messages: await runLintBatch(task), error: null };
+      try {
+        return { messages: await runLintBatch(task), error: null };
+      } catch (error) {
+        return { messages: [], error };
+      }
+    }, order);
+  } finally {
+    if (shadowRoot) fs.rmSync(shadowRoot, { recursive: true, force: true });
+  }
+
+  const messages = taskOutputs.slice(0, mainTaskCount).flatMap((entry) => entry.messages);
   const byFile = new Map(intended.map((file) => [file, { filePath: path.join(root, file), messages: [], suppressedMessages: [] }]));
   for (const item of messages) {
     const relative = path.relative(root, item.filePath).split(path.sep).join('/');
@@ -193,28 +314,19 @@ export function measureLint(root) {
     if (!item.ruleId && item.severity === 2) measurement.fatals.push({ ...item, filePath: relative });
   }
 
-  if (shadows.size && !measurement.fatals.length) {
-    const shadowRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'avibe-lint-suppressions-'));
-    try {
-      for (const [file, code] of shadows) {
-        const dest = path.join(shadowRoot, file);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, code);
-      }
-      const shadowConfig = path.join(shadowRoot, CONFIG_FILE);
-      fs.writeFileSync(shadowConfig, JSON.stringify(absolutePlugins(config, root)));
-      const raw = run(shadowRoot, [...shadows.keys()], shadowConfig);
-      for (const item of raw) {
-        if (!item.ruleId && item.severity === 2) throw new Error(`Suppression audit failed: ${item.message}`);
-      }
-      for (const file of shadows.keys()) {
-        const entry = byFile.get(file);
-        const unsuppressed = raw.filter((item) => path.relative(shadowRoot, item.filePath).split(path.sep).join('/') === file)
-          .map((item) => ({ ...item, filePath: entry.filePath }));
-        entry.suppressedMessages = suppressedMessages(entry.messages, unsuppressed);
-      }
-    } finally {
-      fs.rmSync(shadowRoot, { recursive: true, force: true });
+  if (shadowFiles.length && !measurement.fatals.length) {
+    const shadowOutputs = taskOutputs.slice(mainTaskCount);
+    const shadowError = shadowOutputs.find((entry) => entry.error)?.error;
+    if (shadowError) throw shadowError;
+    const raw = shadowOutputs.flatMap((entry) => entry.messages);
+    for (const item of raw) {
+      if (!item.ruleId && item.severity === 2) throw new Error(`Suppression audit failed: ${item.message}`);
+    }
+    for (const file of shadowFiles) {
+      const entry = byFile.get(file);
+      const unsuppressed = raw.filter((item) => path.relative(shadowRoot, item.filePath).split(path.sep).join('/') === file)
+        .map((item) => ({ ...item, filePath: entry.filePath }));
+      entry.suppressedMessages = suppressedMessages(entry.messages, unsuppressed);
     }
   }
   return { results: [...byFile.values()], measurement };

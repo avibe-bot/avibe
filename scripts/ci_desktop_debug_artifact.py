@@ -1,6 +1,7 @@
-"""Lookup and verify trusted master-only Cargo debug dependency artifacts."""
+"""Lookup and verify trusted master-produced Cargo debug dependency artifacts."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -28,7 +29,13 @@ ARCHIVE_MEMBER_NAME = 'desktop-debug-deps.tar.gz'
 
 PRODUCER_JOBS: dict[str, tuple[str, str]] = {
     'macOS-ARM64': ('desktop-shell / macos-26', 'macos-26'),
+    'macOS-ARM64-xcode-27': ('desktop-shell / xcode-27', 'xcode-27'),
     'Windows-X64': ('desktop-shell / windows-latest', 'windows-latest'),
+}
+MATRIX_HOST_MAP: dict[str, tuple[str, str, str]] = {
+    'macos-26': ('macOS', 'ARM64', 'macOS-ARM64'),
+    'xcode-27': ('macOS', 'ARM64', 'macOS-ARM64-xcode-27'),
+    'windows-latest': ('Windows', 'X64', 'Windows-X64'),
 }
 PEER_HOSTS: dict[str, str] = {
     'macOS-ARM64': 'Windows-X64',
@@ -48,8 +55,13 @@ FRESH_SECONDS = 86400
 MIN_EXPIRY_MARGIN_SECONDS = 3600
 CLOCK_SKEW_SECONDS = 60
 STEP_TIMESTAMP_SKEW_SECONDS = 10
-ARTIFACT_MAX_BYTES = 100_000_000
-ARCHIVE_MAX_UNCOMPRESSED_BYTES = 600_000_000
+# Measured 171-crate macOS (~108 MB) and 157-crate Windows (~118 MB) bundles
+# exceed the original 100 MB cap; keep upload slightly under ARTIFACT_MAX_BYTES
+# so actions/upload-artifact's ZIP_STORED wrapper never pushes an admitted upload
+# past the download verification cap.
+ARCHIVE_MAX_BYTES = 199_000_000
+ARTIFACT_MAX_BYTES = 200_000_000
+ARCHIVE_MAX_UNCOMPRESSED_BYTES = 1_200_000_000
 ARTIFACT_LIST_PER_PAGE = 100
 MAX_RUN_CHECKS = 5
 MAX_JOB_PAGES = 5
@@ -74,6 +86,7 @@ class SelectedArtifact:
     size_in_bytes: int
     age_seconds: int
     head_sha: str
+    fresh: bool = True
 
 
 @dataclass(frozen=True)
@@ -116,6 +129,33 @@ def parse_timestamp(raw: object) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def resolve_artifact_host(runner_os: str, runner_arch: str, matrix_os: str | None = None) -> str:
+    if matrix_os:
+        spec = MATRIX_HOST_MAP.get(matrix_os)
+        if spec is None:
+            raise ValueError(f'Unsupported matrix.os: {matrix_os!r}')
+        expected_os, expected_arch, host = spec
+        if (runner_os, runner_arch) != (expected_os, expected_arch):
+            raise ValueError(
+                f'Runner {runner_os}/{runner_arch} does not match matrix.os {matrix_os!r}'
+            )
+        return host
+    host = f'{runner_os}-{runner_arch}'
+    if host not in PRODUCER_JOBS:
+        raise ValueError(f'Unsupported host: {host!r}')
+    return host
+
+
+def _is_master_push_env(env: Mapping[str, str] | None = None) -> bool:
+    environ = os.environ if env is None else env
+    return environ.get('GITHUB_EVENT_NAME') == 'push' and environ.get('GITHUB_REF') == MASTER_REF
+
+
+def _is_artifact_reader_env(env: Mapping[str, str] | None = None) -> bool:
+    environ = os.environ if env is None else env
+    return _is_master_push_env(environ) or environ.get('GITHUB_EVENT_NAME') == 'pull_request'
+
+
 def key_pattern_for_host(host: str) -> re.Pattern[str]:
     if host not in PRODUCER_JOBS:
         raise ValueError(f'Unsupported host: {host!r}')
@@ -128,6 +168,7 @@ def validate_candidate_artifact(
     exact_key: str,
     current_run_id: int,
     now: datetime,
+    require_fresh: bool = True,
 ) -> tuple[str | None, dict | None]:
     """Return (rejection_reason, normalized_meta) for an artifact listing row."""
     if not isinstance(row, dict):
@@ -152,7 +193,8 @@ def validate_candidate_artifact(
     age = (now - created_at).total_seconds()
     if age < -CLOCK_SKEW_SECONDS:
         return 'future-created-at', None
-    if age >= FRESH_SECONDS:
+    is_fresh = age < FRESH_SECONDS
+    if require_fresh and not is_fresh:
         return 'stale', None
     if (expires_at - now).total_seconds() < MIN_EXPIRY_MARGIN_SECONDS:
         return 'near-expiry', None
@@ -180,6 +222,7 @@ def validate_candidate_artifact(
         'size_in_bytes': size,
         'created_at': created_at,
         'age_seconds': max(0, int(age)),
+        'fresh': is_fresh,
         'repository_id': repo_id,
         'head_sha': head_sha,
     }
@@ -317,6 +360,7 @@ def lookup_trusted_artifact(
     host: str,
     exact_key: str,
     current_run_id: int,
+    require_fresh: bool = True,
     api_get=gh_api_json,
     clock=lambda: datetime.now(timezone.utc),
 ) -> LookupResult:
@@ -352,7 +396,13 @@ def lookup_trusted_artifact(
 
     candidates: list[dict] = []
     for row in raw_artifacts:
-        rejection, meta = validate_candidate_artifact(row, exact_key=exact_key, current_run_id=current_run_id, now=now)
+        rejection, meta = validate_candidate_artifact(
+            row,
+            exact_key=exact_key,
+            current_run_id=current_run_id,
+            now=now,
+            require_fresh=require_fresh,
+        )
         if meta is not None:
             candidates.append(meta)
         elif rejection in {'expired', 'stale', 'near-expiry'}:
@@ -443,6 +493,7 @@ def lookup_trusted_artifact(
                 size_in_bytes=cand['size_in_bytes'],
                 age_seconds=cand['age_seconds'],
                 head_sha=cand['head_sha'],
+                fresh=cand['fresh'],
             )
         return None
 
@@ -472,7 +523,13 @@ def lookup_trusted_artifact(
                     saw_api_error = True
                     continue
                 for row in run_arts.get('artifacts') or []:
-                    rejection, meta = validate_candidate_artifact(row, exact_key=exact_key, current_run_id=current_run_id, now=now)
+                    rejection, meta = validate_candidate_artifact(
+                        row,
+                        exact_key=exact_key,
+                        current_run_id=current_run_id,
+                        now=now,
+                        require_fresh=require_fresh,
+                    )
                     if meta is not None:
                         fallback_candidates.append(meta)
                     elif rejection in {'expired', 'stale', 'near-expiry'}:
@@ -637,9 +694,14 @@ def _write_summary(path: str | None, line: str) -> None:
 
 
 def _cmd_lookup() -> int:
-    if os.environ.get('GITHUB_EVENT_NAME') != 'push' or os.environ.get('GITHUB_REF') != MASTER_REF:
-        raise SystemExit('Trusted debug artifact lookup is restricted to master push runs.')
-    host = f"{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}"
+    if not _is_artifact_reader_env():
+        raise SystemExit('Trusted debug artifact lookup is restricted to master push and pull_request runs.')
+    require_fresh = _is_master_push_env()
+    host = resolve_artifact_host(
+        os.environ['RUNNER_OS'],
+        os.environ['RUNNER_ARCH'],
+        os.environ.get('MATRIX_OS'),
+    )
     repo = os.environ['GITHUB_REPOSITORY']
     exact_key = os.environ['EXACT_KEY']
     run_id_raw = os.environ['GITHUB_RUN_ID']
@@ -651,14 +713,17 @@ def _cmd_lookup() -> int:
         host=host,
         exact_key=exact_key,
         current_run_id=int(run_id_raw),
+        require_fresh=require_fresh,
     )
     output_path = os.environ.get('GITHUB_OUTPUT')
     summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
     if result.selected is not None:
         sel = result.selected
+        fresh_text = 'true' if sel.fresh else 'false'
         _write_outputs(output_path, {
             'status': 'hit',
-            'fresh': 'true',
+            'found': 'true',
+            'fresh': fresh_text,
             'artifact_id': str(sel.artifact_id),
             'run_id': str(sel.run_id),
             'digest': sel.digest,
@@ -666,19 +731,21 @@ def _cmd_lookup() -> int:
         })
         _write_summary(
             summary_path,
-            f"Desktop Cargo artifact lookup ({os.environ['RUNNER_OS']}/{os.environ['RUNNER_ARCH']}): "
-            f"status=hit reason={result.reason} artifact_id={sel.artifact_id} run_id={sel.run_id} "
-            f"digest={sel.digest} bytes={sel.size_in_bytes} age_seconds={sel.age_seconds} "
-            f"api_calls={result.api_calls} checked_runs={result.checked_runs} elapsed_ms={result.elapsed_ms}",
+            f"Desktop Cargo artifact lookup ({host}): "
+            f"status=hit reason={result.reason} fresh={fresh_text} artifact_id={sel.artifact_id} "
+            f"run_id={sel.run_id} digest={sel.digest} bytes={sel.size_in_bytes} "
+            f"age_seconds={sel.age_seconds} api_calls={result.api_calls} "
+            f"checked_runs={result.checked_runs} elapsed_ms={result.elapsed_ms}",
         )
     else:
         _write_outputs(output_path, {
             'status': result.status,
+            'found': 'false',
             'fresh': 'false',
         })
         _write_summary(
             summary_path,
-            f"Desktop Cargo artifact lookup ({os.environ['RUNNER_OS']}/{os.environ['RUNNER_ARCH']}): "
+            f"Desktop Cargo artifact lookup ({host}): "
             f"status={result.status} reason={result.reason} "
             f"api_calls={result.api_calls} checked_runs={result.checked_runs} elapsed_ms={result.elapsed_ms}",
         )
@@ -686,8 +753,8 @@ def _cmd_lookup() -> int:
 
 
 def _cmd_unpack() -> int:
-    if os.environ.get('GITHUB_EVENT_NAME') != 'push' or os.environ.get('GITHUB_REF') != MASTER_REF:
-        raise SystemExit('Trusted debug artifact unpack is restricted to master push runs.')
+    if not _is_artifact_reader_env():
+        raise SystemExit('Trusted debug artifact unpack is restricted to master push and pull_request runs.')
     size_raw = os.environ['EXPECTED_SIZE']
     if not _RUN_ID_RE.fullmatch(size_raw):
         raise SystemExit(f'Invalid EXPECTED_SIZE: {size_raw!r}')

@@ -243,7 +243,7 @@ function formatDiagnostics(results) {
 
 async function main() {
   const update = process.argv.includes('--update');
-  const { results, measurement } = measureLint(UI_ROOT);
+  const { results, measurement } = await measureLint(UI_ROOT);
   const integrity = integrityLines(measurement);
   if (integrity.length > 0) {
     console.error('Lint gate integrity check failed:');
