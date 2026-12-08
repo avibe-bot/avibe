@@ -865,7 +865,7 @@ def test_service_prepares_missing_ordinary_schema_before_background_store_opens(
     from core import device_channel_release
     from storage import background, migrations
     from tests.fixtures.post_cut_graph import NEXT
-    from tests.fixtures.registry_positions import PARENT, installed_head, seed_empty_predecessor
+    from tests.fixtures.registry_positions import PARENT, installed_head, seed_empty_predecessor, sqlite_file_snapshot
     from tests.test_sqlite_migration_preflight import _snapshot
     from vibe import runtime
     import main
@@ -880,9 +880,11 @@ def test_service_prepares_missing_ordinary_schema_before_background_store_opens(
         missing = {'opener_fixture'}
         assert guard.stamped_revision(db) == PARENT and missing.isdisjoint(guard.table_names(db))
         before = _snapshot(db)
+        physical = sqlite_file_snapshot(db)
         with pytest.raises(migrations.ServiceUpdatePending) as pending:
             background.SQLiteBackgroundTaskStore(db)
         assert pending.value.code == 'service_update_pending'
+        assert sqlite_file_snapshot(db) == physical
         assert _snapshot(db) == before
         expected = NEXT
     else:

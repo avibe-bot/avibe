@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from storage import importer, migrations
-from tests.fixtures.registry_positions import install_parent_writer
+from tests.fixtures.registry_positions import parent_writer_context
 from tests.test_sqlite_migration_preflight import _snapshot
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -75,8 +75,7 @@ def test_unpaired_stable_upgrade_is_no_copy_and_first_pairing_still_migrates(sta
         conn = connect(*args, **kwargs)
         conn.set_trace_callback(statements.append)
         return conn
-    with monkeypatch.context() as scoped:
-        install_parent_writer(scoped, tmp_path, through_cut=True)
+    with parent_writer_context(monkeypatch, tmp_path, through_cut=True), monkeypatch.context() as scoped:
         scoped.setattr(sqlite3, "connect", traced)
         scoped.setattr(migration_space, "plan_space", _forbid)
         scoped.setattr(migrations, "create_sqlite_migration_backup", _forbid)

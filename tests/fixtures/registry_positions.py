@@ -57,14 +57,17 @@ def parent_missing_application_schema(path: Path, *, shape='installed') -> bool:
 
 
 @contextmanager
-def ordinary_parent_open(path: Path, *, shape='installed'):
+def ordinary_parent_open(path: Path, *, shape='installed', unchanged=()):
     from storage.migrations import ServiceUpdatePending
     import pytest
 
     if parent_missing_application_schema(path, shape=shape):
+        before = {file: sqlite_file_snapshot(file) for file in unchanged}
         with pytest.raises(ServiceUpdatePending) as refused:
             yield
         assert refused.value.code == 'service_update_pending'
+        for file, family in before.items():
+            assert sqlite_file_snapshot(file) == family, file
     else:
         yield
 
