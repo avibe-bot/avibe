@@ -12,8 +12,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_processes, runtime
@@ -53,11 +52,8 @@ def _crash_database(db_path: Path, *, wal: bool) -> None:
     )
 
 
-def _seed_predecessor_main(cfg: V2Config, monkeypatch) -> Path:
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
-    return paths.get_sqlite_state_path()
+def _seed_predecessor_main(tmp_path: Path) -> Path:
+    return seed_empty_predecessor(paths.get_sqlite_state_path(), test_root=tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -106,12 +102,12 @@ def test_missing_or_empty_main_with_health_store_starts_and_leaves_health_unusab
     if variant == 'missing-main':
         assert not reg.exists()
     elif variant == 'missing-main-journal':
-        _seed_predecessor_main(cfg, monkeypatch)
+        _seed_predecessor_main(tmp_path)
         _crash_database(reg, wal=False)
         assert reg.with_name(reg.name + '-journal').is_file()
         reg.unlink()
     elif variant == 'missing-main-wal':
-        _seed_predecessor_main(cfg, monkeypatch)
+        _seed_predecessor_main(tmp_path)
         _crash_database(reg, wal=True)
         assert reg.with_name(reg.name + '-wal').is_file()
         reg.unlink()
@@ -188,7 +184,7 @@ def test_hot_journal_main_with_health_store_and_incomplete_coverage_recovers_and
     reg = paths.get_sqlite_state_path()
     assert reg.resolve().is_relative_to(tmp_path.resolve())
 
-    _seed_predecessor_main(cfg, monkeypatch)
+    _seed_predecessor_main(tmp_path)
     _crash_database(reg, wal=False)
     assert reg.with_name(reg.name + '-journal').is_file()
 
@@ -215,7 +211,7 @@ def test_hot_journal_main_with_health_store_and_incomplete_coverage_recovers_and
         assert not getattr(prepare, 'device_staged_generation', None)
 
         with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
 
         with closing(SQLiteSessionsService(reg)) as sessions:
             assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT

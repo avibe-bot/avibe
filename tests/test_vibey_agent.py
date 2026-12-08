@@ -1755,6 +1755,7 @@ async def test_a_transient_failure_continues_from_the_same_transcript_without_a_
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_interrupted_native_search_emits_immediately_and_only_web_projects_a_proven_retry(
     engine, session, tmp_path, published, continuation_policy, monkeypatch, platform, language,
@@ -4904,6 +4905,7 @@ async def test_anthropic_deferred_search_shows_only_its_completion_live_and_on_r
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("background", [False, True], ids=["foreground", "background"])
 @pytest.mark.parametrize("deferred", [False, True], ids=["ordinary", "deferred"])
+@pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_native_search_card_survives_the_delivery_policy(
     engine, session, tmp_path, published, monkeypatch, platform, background, deferred
@@ -5241,6 +5243,7 @@ async def test_a_proxied_hosted_call_runs_on_the_turns_executor_chain_and_keeps_
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("executor", ["local", "exa", "jina", "policy"])
+@pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_web_fetch_survives_the_real_agent_commit_delivery_and_next_turn_replay(
     engine, session, tmp_path, published, monkeypatch, platform, executor
@@ -7061,6 +7064,7 @@ def _cited_search_turn() -> list:
     return [[Done(message)]]
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_a_native_hosted_call_reaches_im_as_one_line_with_its_cited_answer(
     engine, session, tmp_path, published
@@ -7208,6 +7212,7 @@ async def test_unannotated_citation_markers_degrade_before_delivery_and_reload(
     assert "citations" not in (reloaded["content"] or {})
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_a_native_hosted_call_reaches_the_workbench_as_a_card_and_cited_answer(
     engine, session, tmp_path, published
@@ -7236,6 +7241,7 @@ async def test_a_native_hosted_call_reaches_the_workbench_as_a_card_and_cited_an
 
 
 @pytest.mark.parametrize("platform", ["telegram", "avibe"])
+@pytest.mark.usefixtures('historical_parent_graph')
 @pytest.mark.usefixtures('precut_registry')
 async def test_a_fallback_names_a_source_that_existed_before_the_service_started(
     engine, session, tmp_path, published, platform

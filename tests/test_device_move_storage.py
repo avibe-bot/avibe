@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from config import paths
+from tests.fixtures.registry_positions import installed_head
 from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut, device_move_space as floor, migrations
@@ -210,7 +211,7 @@ def test_below_floor_at_real_start(tmp_path, monkeypatch, released_device_data, 
             with closing(SQLiteSessionsService(main)) as sessions:
                 assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
             with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
-                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
                 assert cut._phase(db)['phase'] == 'uninspected'
                 assert db.execute('SELECT 1 FROM state_meta WHERE key=?', (UNUSABLE_KEY,)).fetchone() is None
             if with_phone:
