@@ -1,5 +1,5 @@
 """Registry positions for tests that span the one-way device migration."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 import shutil
@@ -58,6 +58,23 @@ def install_parent_writer(monkeypatch, root, *, through_cut=False):
     monkeypatch.setattr(migrations, 'alembic_dir', lambda: graph)
     importer._installed_schema_revision.cache_clear()
     importer._installed_schema_epoch.cache_clear()
+
+
+@contextmanager
+def parent_writer_context(monkeypatch, root):
+    """Do not let a retained source writer's graph survive into real service preparation."""
+    from storage import importer
+    from storage.db import dispose_cached_sqlite_engines
+
+    with monkeypatch.context() as released:
+        install_parent_writer(released, root)
+        try:
+            yield
+        finally:
+            dispose_cached_sqlite_engines()
+            importer.reset_ensured_sqlite_state()
+            importer._installed_schema_revision.cache_clear()
+            importer._installed_schema_epoch.cache_clear()
 
 
 def seed_empty_predecessor(db: Path, *, test_root: Path):

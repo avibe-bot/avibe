@@ -80,7 +80,11 @@ def isolated_state(monkeypatch, tmp_path, historical_parent_writer):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     historical_parent_writer(paths.get_sqlite_state_path())
     ensure_sqlite_state()
-    engine = create_sqlite_engine()
+    _seed_schedule_session(create_sqlite_engine())
+    return tmp_path
+
+
+def _seed_schedule_session(engine):
     with engine.begin() as conn:
         conn.execute(
             agent_sessions.insert().values(
@@ -108,7 +112,6 @@ def isolated_state(monkeypatch, tmp_path, historical_parent_writer):
                 last_active_at="2026-11-16T14:00:00Z",
             )
         )
-    return tmp_path
 
 
 def _create(*, operation_id: str = "wake-up", now: datetime = NOW, expires_in: int = 300):

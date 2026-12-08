@@ -598,19 +598,10 @@ def precut_registry(tmp_path, _sqlite_state_template_factory, registry_shape):
 @pytest.fixture
 def historical_parent_graph(monkeypatch, tmp_path, registry_shape):
     """A graph/model pair for source controls of migrations through the parent."""
-    from storage import importer
-    from storage.db import dispose_cached_sqlite_engines
-    from tests.fixtures.registry_positions import install_parent_writer
+    from tests.fixtures.registry_positions import parent_writer_context
 
-    with monkeypatch.context() as released:
-        install_parent_writer(released, tmp_path)
-        try:
-            yield
-        finally:
-            dispose_cached_sqlite_engines()
-            importer.reset_ensured_sqlite_state()
-            importer._installed_schema_revision.cache_clear()
-            importer._installed_schema_epoch.cache_clear()
+    with parent_writer_context(monkeypatch, tmp_path):
+        yield
 
 
 @pytest.fixture
