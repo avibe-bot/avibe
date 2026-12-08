@@ -149,10 +149,11 @@ def _rmtree_best_effort(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _parse_args(argv: list[str] | None = None) -> list[list[str]]:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run migration-release-guard pytest lanes concurrently with fail-closed skip and pass checks."
     )
+    parser.add_argument("--list", action="store_true", help="Print the validated lane targets without running pytest.")
     parser.add_argument(
         "--lane",
         action="append",
@@ -176,7 +177,7 @@ def _parse_args(argv: list[str] | None = None) -> list[list[str]]:
             seen.add(target)
     if duplicates:
         parser.error(f"duplicate pytest target(s) across lanes: {', '.join(sorted(set(duplicates)))}")
-    return lanes
+    return args
 
 
 def _lane_failure_reason(code: int, output: str) -> str | None:
@@ -242,7 +243,13 @@ def _stop_and_reap(
 
 
 def main(argv: list[str] | None = None) -> int:
-    lanes = _parse_args(argv)
+    args = _parse_args(argv)
+    lanes = args.lanes
+    if args.list:
+        for index, lane in enumerate(lanes):
+            for target in lane:
+                print(f"[lane {index}] {target}")
+        return 0
 
     out_stream = sys.stdout.buffer
     output_lock = threading.Lock()
