@@ -123,7 +123,7 @@ describe('Direct model menu in Settings · Models', () => {
 
   it('shows a role that cannot add models the same menu with nothing to remove or restore', async () => {
     hidden = new Set(['gpt-5.5']);
-    await renderAs('editor');
+    await renderAs('viewer');
     expect(listed()).toEqual(['gpt-6.2-sol']);
     expect(screen.queryByRole('button', { name: /Remove/ })).toBeNull();
     expect(document.querySelector('[data-direct-removed-toggle]')).toBeNull();

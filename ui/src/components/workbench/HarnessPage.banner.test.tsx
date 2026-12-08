@@ -8,8 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
-import type { InstanceRole } from '../../lib/sessionInfo';
-import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import type { InstanceCapabilities, InstanceRole } from '../../lib/sessionInfo';
+import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { HarnessPage } from './HarnessPage';
 
 // PERMISSIONS-022 — the global background-work banner is one shared instance
@@ -56,7 +56,11 @@ const makeApi = (bannerEnabled = true): FakeApi => ({
   connectWorkbenchEvents: vi.fn().mockReturnValue(() => {}),
 });
 
-const renderAsRole = (role: InstanceRole, api: FakeApi) => {
+const renderAsRole = (
+  role: InstanceRole,
+  api: FakeApi,
+  capabilities: InstanceCapabilities = capabilitiesFor(role),
+) => {
   apiRef.current = api;
   return render(
     <I18nextProvider i18n={i18n}>
@@ -65,7 +69,7 @@ const renderAsRole = (role: InstanceRole, api: FakeApi) => {
           remote: true,
           instanceKind: 'organization',
           instanceRole: role,
-          capabilities: capabilitiesFor(role),
+          capabilities,
         }}
       >
         <MemoryRouter initialEntries={['/harness']}>
@@ -86,9 +90,9 @@ afterEach(() => {
 });
 
 describe('PERMISSIONS-022 HarnessPage background-work banner follows instance-preference authority', () => {
-  it('leaves the switch read-only for an editor and attempts no write', async () => {
+  it('leaves the switch read-only without instance management authority and attempts no write', async () => {
     const api = makeApi();
-    renderAsRole('editor', api);
+    renderAsRole('member', api, USE_WITHOUT_MANAGE_CAPABILITIES);
 
     // The page itself still loads: Harness is an editor surface.
     await waitFor(() => expect(api.getHarnessBootstrap).toHaveBeenCalled());
@@ -120,7 +124,7 @@ describe('PERMISSIONS-022 HarnessPage background-work banner follows instance-pr
     await waitFor(() => expect(control.getAttribute('aria-checked')).toBe('false'));
   });
 
-  it('refuses the write in the same render a member is downgraded to editor', async () => {
+  it('refuses the write in the same render instance management authority is revoked', async () => {
     const api = makeApi();
     const view = renderAsRole('member', api);
     await waitFor(() => expect(api.getWorkbenchPrefs).toHaveBeenCalled());
@@ -132,8 +136,8 @@ describe('PERMISSIONS-022 HarnessPage background-work banner follows instance-pr
           value={{
             remote: true,
             instanceKind: 'organization',
-            instanceRole: 'editor',
-            capabilities: capabilitiesFor('editor'),
+            instanceRole: 'member',
+            capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
           }}
         >
           <MemoryRouter initialEntries={['/harness']}>

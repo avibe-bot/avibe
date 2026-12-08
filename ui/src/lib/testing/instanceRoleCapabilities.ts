@@ -26,9 +26,9 @@ const VIEWER_CAPABILITIES: InstanceCapabilities = {
   can_use_show_pages: true,
 };
 
-/** Viewer plus the use authorities: chat, Agents, Skills, Vault, files, terminal.
- *  Every `can_manage_*` bit stays false — using a resource is not managing it. */
-const EDITOR_CAPABILITIES: InstanceCapabilities = {
+/** Viewer plus the use authorities without management bits: chat, Agents, Skills,
+ *  Vault, files, terminal. Kept for capability-level tests that assert use vs manage. */
+export const USE_WITHOUT_MANAGE_CAPABILITIES: InstanceCapabilities = {
   ...VIEWER_CAPABILITIES,
   can_chat: true,
   can_use_agents: true,
@@ -49,7 +49,6 @@ const MEMBER_CAPABILITIES: InstanceCapabilities = {
 
 export const ROLE_CAPABILITIES: Record<InstanceRole, InstanceCapabilities> = {
   viewer: VIEWER_CAPABILITIES,
-  editor: EDITOR_CAPABILITIES,
   member: MEMBER_CAPABILITIES,
   owner: OWNER_INSTANCE_CAPABILITIES,
 };
