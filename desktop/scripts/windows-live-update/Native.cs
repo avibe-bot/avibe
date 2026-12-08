@@ -31,28 +31,56 @@ public static class LiveUpdateWindow {
         SendMessageTimeout(window, 0xD, new IntPtr(text.Capacity), text, 2, 250, out result);
         return text.ToString().Replace("&", "");
     }
-    private static void FindCommand(IntPtr menu, string label, List<uint> ids) {
-        for (int i = 0; i < GetMenuItemCount(menu); i++) {
-            IntPtr submenu = GetSubMenu(menu, i);
-            if (submenu != IntPtr.Zero) { FindCommand(submenu, label, ids); continue; }
-            var text = new StringBuilder(128);
-            GetMenuString(menu, (uint)i, text, text.Capacity, 0x400);
-            uint id = GetMenuItemID(menu, i);
-            if (text.ToString().Replace("&", "").Split('\t')[0] == label && id != UInt32.MaxValue &&
-                (GetMenuState(menu, (uint)i, 0x400) & 3) == 0) ids.Add(id);
-        }
-    }
     public static bool HasVisibleWindow(IntPtr window, int pid) {
         if (window == IntPtr.Zero || !IsWindowVisible(window)) return false;
         uint owner;
         GetWindowThreadProcessId(window, out owner);
         return owner == pid;
     }
-    public static bool Quit(IntPtr window, int pid) {
+    private static string MenuLabel(IntPtr menu, int position) {
+        var text = new StringBuilder(128);
+        GetMenuString(menu, (uint)position, text, text.Capacity, 0x400);
+        return text.ToString().Replace("&", "").Split('\t')[0];
+    }
+    private static bool SelectFileCommand(IntPtr window, int pid, string[] labels, bool requireUnchecked) {
         if (!HasVisibleWindow(window, pid)) return false;
-        var ids = new List<uint>();
-        FindCommand(GetMenu(window), "Quit Avibe", ids);
-        return ids.Count == 1 && PostMessage(window, 0x111, new IntPtr(ids[0]), IntPtr.Zero);
+        IntPtr menu = GetMenu(window);
+        var files = new List<IntPtr>();
+        for (int i = 0; i < GetMenuItemCount(menu); i++) {
+            if (MenuLabel(menu, i) == "File") files.Add(GetSubMenu(menu, i));
+        }
+        if (files.Count != 1 || files[0] == IntPtr.Zero) return false;
+        IntPtr file = files[0];
+        var positions = new List<int>();
+        for (int i = 0; i < GetMenuItemCount(file); i++) {
+            if (Array.IndexOf(labels, MenuLabel(file, i)) >= 0) positions.Add(i);
+        }
+        if (positions.Count != 1) return false;
+        int position = positions[0];
+        uint flags = GetMenuState(file, (uint)position, 0x400);
+        uint id = GetMenuItemID(file, position);
+        // WM_COMMAND is the normal Win32 menu dispatch. Never select a gray or
+        // disabled item, or toggle an already-checked channel off.
+        return flags != UInt32.MaxValue && id > 0 && id <= UInt16.MaxValue &&
+            (flags & (requireUnchecked ? 11u : 3u)) == 0 &&
+            PostMessage(window, 0x111, new IntPtr(id), IntPtr.Zero);
+    }
+    public static bool OpenAccount(IntPtr window, int pid) {
+        return SelectFileCommand(window, pid, new[] { "avibe.bot" }, false);
+    }
+    public static bool OpenUpdates(IntPtr window, int pid, string version) {
+        // The same menu item's caption becomes a phase followed by the PE version.
+        string suffix = " — " + version;
+        return SelectFileCommand(window, pid, new[] { "Check for Desktop Updates…",
+            "This app is up to date." + suffix, "Update available" + suffix,
+            "Update failed — retry" + suffix, "Checking for updates…" + suffix,
+            "Desktop updates disabled" + suffix }, false);
+    }
+    public static bool OptIntoPrereleases(IntPtr window, int pid) {
+        return SelectFileCommand(window, pid, new[] { "Get Pre-release Updates" }, true);
+    }
+    public static bool Quit(IntPtr window, int pid) {
+        return SelectFileCommand(window, pid, new[] { "Quit Avibe" }, false);
     }
     private static List<IntPtr> Controls(int pid) {
         var result = new List<IntPtr>();

@@ -84,12 +84,13 @@ function Wait-Runtime($Desktop, [string] $Version, [string] $InstalledVersion) {
     } while ((Get-Date) -lt $deadline)
     throw 'bundled_runtime_health_or_version_unproven'
 }
-function Open-Panel($Desktop, [string] $Origin, [string] $Version, [switch] $ClickUpdate) {
+function Get-PanelWindow($Desktop) {
     $deadline = (Get-Date).AddSeconds(25)
     do {
         $Desktop.Refresh()
         if ($Desktop.HasExited) { throw 'native_window_not_visible' }
-        $visible = [LiveUpdateWindow]::HasVisibleWindow($Desktop.MainWindowHandle, $Desktop.Id)
+        $window = $Desktop.MainWindowHandle
+        $visible = [LiveUpdateWindow]::HasVisibleWindow($window, $Desktop.Id)
         $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
         if ($visible -and $listeners.Count) { break }
         Start-Sleep -Milliseconds 500
@@ -98,18 +99,27 @@ function Open-Panel($Desktop, [string] $Origin, [string] $Version, [switch] $Cli
     if (!$listeners.Count -or @($listeners | Where-Object { $_.LocalAddress -notin '127.0.0.1', '::1' }).Count) {
         throw 'cdp_listener_not_loopback'
     }
-    $action = if ($ClickUpdate) { 'update-start' } else { 'update-verify' }
-    $argv = @((Join-Path $Root 'cdp.mjs'), '--port', "$port", '--origin', $Origin, '--action', $action, '--current-version', $Version)
-    if ($ClickUpdate) { $argv += @('--target-version', $data.runtime) }
-    $r = Run-Child $data.node $argv 140
+    return $window
+}
+function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] $PreviousCheck = 0) {
+    $argv = @((Join-Path $Root 'cdp.mjs'), '--port', "$port", '--action', $Action, '--current-version', $Version, '--seconds', "$Seconds")
+    if ($Action -eq 'install') { $argv += @('--target-version', $data.runtime, "--previous-check=$PreviousCheck") }
+    $r = Run-Child $data.node $argv ($Seconds + 12)
     $receipt = $r.text | ConvertFrom-Json -AsHashtable
-    $report.observations[$report.phase + '_panel'] = $receipt
+    $report.observations[$report.phase + '_' + $Action] = $receipt
     Save-Journey
     if ($r.exit -ne 0 -or !$receipt.ok) { throw $receipt.reason }
-    if ($receipt.current -cne $Version) { throw 'panel_version_mismatch' }
-    if ($ClickUpdate -and (!$receipt.check_clicked -or !$receipt.steps.prerelease_switch_clicked -or !$receipt.fresh_check -or !$receipt.update_clicked -or $receipt.offered -cne $data.runtime)) {
-        throw 'exact_offer_click_unproven'
-    }
+    if ($Action -ne 'account' -and $receipt.current -cne $Version) { throw 'panel_version_mismatch' }
+    return $receipt
+}
+function Open-Panel($Desktop, [string] $Version, [string] $ProductVersion) {
+    # 3.2.11's File updater command opens a popover when Workbench owns IPC;
+    # from the native Account view it instead opens the guarded Desktop panel.
+    $window = Get-PanelWindow $Desktop
+    if (![LiveUpdateWindow]::OpenAccount($window, $Desktop.Id)) { throw 'native_account_menu_unavailable' }
+    $null = Read-Panel 'account' $Version 25
+    if (![LiveUpdateWindow]::OpenUpdates($window, $Desktop.Id, $ProductVersion)) { throw 'native_update_menu_unavailable' }
+    return (Read-Panel 'verify' $Version 25)
 }
 function Error-Category([string] $Path) {
     try {
@@ -214,9 +224,20 @@ try {
     $csrf = Invoke-RestMethod -Uri "$origin/api/csrf-token" -Headers @{ Origin = $origin } -SessionVariable session -TimeoutSec 10 -MaximumRedirection 0
     $null = Invoke-RestMethod -Uri "$origin/api/config" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin; 'X-Vibe-CSRF-Token' = $csrf.csrf_token } `
         -WebSession $session -Body (@{ setup_completed = $true; runtime = @{ default_cwd = $work } } | ConvertTo-Json) -TimeoutSec 30 -MaximumRedirection 0
-    Open-Panel $old $origin '3.2.11'
+    $before = Open-Panel $old '3.2.11' '3.2.11'
     Enter-Phase 'live_offer_and_click'
-    Open-Panel $old $origin '3.2.11' -ClickUpdate
+    if ($before.prereleases -ne $false -or $before.auto_update -ne $false) { throw 'update_fresh_preferences_unproven' }
+    # The shipped native channel menu persists Test and immediately checks
+    # interactively. Allow second-resolution check receipts to differ.
+    Start-Sleep -Milliseconds 1100
+    $old.Refresh()
+    if (!$old.HasExited -and [LiveUpdateWindow]::OptIntoPrereleases($old.MainWindowHandle, $old.Id)) {
+        $report.observations.prerelease_opt_in_dispatched = 'File > Get Pre-release Updates'
+        Save-Journey
+    } else { throw 'native_prerelease_menu_unavailable' }
+    $receipt = Read-Panel 'install' '3.2.11' 100 ([long]$before.checked_at_ms)
+    if (!$receipt.update_clicked -or !$receipt.prereleases -or $receipt.auto_update -or $receipt.offered -cne $data.runtime -or
+        !$receipt.checked_at -or $receipt.checked_at_ms -le $before.checked_at_ms) { throw 'exact_offer_click_unproven' }
     Enter-Phase 'native_handoff'
     $deadline = (Get-Date).AddMinutes(5)
     $new = $null
@@ -242,7 +263,7 @@ try {
     Enter-Phase 'target_runtime'
     $origin = Wait-Runtime $new $data.runtime $data.target
     Enter-Phase 'target_gui'
-    Open-Panel $new $origin $data.runtime
+    $null = Open-Panel $new $data.runtime $data.target
     Enter-Phase 'deliberate_quit'
     $new.Refresh()
     if (![LiveUpdateWindow]::Quit($new.MainWindowHandle, $new.Id)) { throw 'native_quit_menu_unavailable' }
@@ -264,7 +285,7 @@ try {
     if ($again.Id -in @($old.Id, $new.Id) -or ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne $data.target) { throw 'deliberate_relaunch_identity_unproven' }
     $origin = Wait-Runtime $again $data.runtime $data.target
     Enter-Phase 'relaunch_gui'
-    Open-Panel $again $origin $data.runtime
+    $null = Open-Panel $again $data.runtime $data.target
     $report.verdict = 'PASS'; $report.phase = 'complete'
 } catch {
     $message = $_.Exception.Message
