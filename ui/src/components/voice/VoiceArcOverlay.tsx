@@ -168,10 +168,10 @@ export function VoiceArcOverlay({
                     <span className="voice-target-halo" aria-hidden="true" />
                     <span
                       className={clsx(
-                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 bg-primary text-[11px] font-bold leading-none text-primary-foreground transition duration-150',
+                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 text-[11px] font-bold leading-none backdrop-blur-md transition duration-150',
                         nearCap
-                          ? 'border-gold shadow-glow-md-gold'
-                          : 'border-transparent shadow-glow-md-mint',
+                          ? 'border-gold bg-gold-soft text-gold-ink shadow-glow-md-gold'
+                          : 'border-mint bg-mint-soft text-mint-ink shadow-glow-md-mint',
                       )}
                     >
                       <span
@@ -181,7 +181,7 @@ export function VoiceArcOverlay({
                         )}
                         aria-hidden="true"
                       />
-                      <Send className="size-5 -translate-x-px translate-y-px" />
+                      <Send className="size-5.5 -translate-x-px translate-y-px" />
                       <span>{t('voice.send')}</span>
                     </span>
                   </button>
@@ -199,7 +199,7 @@ export function VoiceArcOverlay({
                     aria-label={t('voice.cutOff')}
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
-                    <div className="voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 border-gold bg-gold-soft text-gold-ink leading-none font-bold shadow-glow-md-gold">
+                    <div className="voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 border-gold bg-gold-soft text-gold-ink leading-none font-bold shadow-glow-md-gold backdrop-blur-md">
                       <MicOff className="size-5" />
                       <span className="font-mono text-xs font-bold tabular-nums">{clock(seconds)}</span>
                     </div>
@@ -214,15 +214,15 @@ export function VoiceArcOverlay({
               const editDisabled = interrupted && key === 'edit' && !heard;
 
               const faceClass = clsx(
-                'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border text-[11px] font-bold leading-none shadow-md transition duration-150',
+                'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none backdrop-blur-md transition duration-150',
                 isTapMode && 'voice-target-snap',
                 active
                   ? key === 'cancel'
-                    ? 'scale-[1.18] border-transparent bg-destructive text-destructive-foreground'
+                    ? 'scale-[1.18] border-2 border-destructive bg-destructive/20 text-destructive-ink shadow-md'
                     : key === 'edit'
-                      ? 'scale-[1.18] border-transparent bg-foreground text-background'
-                      : 'scale-[1.18] border-transparent bg-accent text-accent-foreground'
-                  : 'border-border-strong bg-popover text-foreground',
+                      ? 'scale-[1.18] border-2 border-foreground/70 bg-foreground/15 text-foreground shadow-md'
+                      : 'scale-[1.18] border-2 border-cyan bg-cyan-soft text-cyan-ink shadow-md'
+                  : 'border border-border-strong bg-popover/25 text-foreground shadow-sm',
                 dimmed && 'opacity-50',
                 editDisabled && 'opacity-40',
               );
