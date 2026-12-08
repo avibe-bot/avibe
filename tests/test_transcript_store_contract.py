@@ -223,6 +223,7 @@ async def test_each_append_returns_the_entry_load_reads_back_in_commit_order(bac
     assert times == sorted(times)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 async def test_cache_facts_round_trip_and_latest_audits_restore_without_entering_context(backend, precut_registry):
     from dataclasses import replace
     from core.agent_core.ai.provider import ModelRequest
