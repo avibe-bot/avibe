@@ -18,7 +18,7 @@ from storage.importer import ensure_sqlite_state
 from storage.mobile_store import mobile_store_path
 from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_device_channel_service import candidate
-from tests.test_device_cutover import main_seal, service, verified as guarded_source  # noqa: F401
+from tests.fixtures.device_legacy_upgrade import upgraded_home
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
 from tests.test_mobile_health import upload_payload
@@ -38,7 +38,7 @@ def private_digest(store):
 
 
 @pytest.mark.parametrize('variant', ['pair','pair-signed-null'])
-def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,variant,request):
+def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,variant):
     legacy = pytest.importorskip('storage.device_legacy_attach', reason='composed upgrade case requires S1b')
     from storage import device_legacy_notice as notice
     producer, home = tmp_path/'producer', tmp_path/'released'
@@ -52,16 +52,17 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         before = evidence(raw,mid)
         assert before[0][1:] == (None if variant=='pair-signed-null' else 'owner','["steps"]',20)
         assert len(before[1])==1 and before[1][0][1]=='2026-11-17' and len(before[2])==1
-    ensure_sqlite_state()
-    cfg = V2Config.load(); pair_health_install(cfg,monkeypatch)
-    signed, viewer, did = phone(cfg,'test-iphone')
-    _, wrong, _ = phone(cfg,'different-install')
-    who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=cfg.remote_access.vibe_cloud.instance_id,
-                               instance_role='owner',instance_kind='personal')
-    ctx = schedule.Invocation(None,who)
-    # Acquire the landed guard only after the tagged process exits and its home is selected.
-    with request.getfixturevalue('service'):
-        main_seal(); verified = guarded_source()
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path / 'adoption', through_cut=True):
+        ensure_sqlite_state()
+        cfg = V2Config.load(); pair_health_install(cfg,monkeypatch)
+        signed, viewer, did = phone(cfg,'test-iphone')
+        _, wrong, _ = phone(cfg,'different-install')
+        who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=cfg.remote_access.vibe_cloud.instance_id,
+                                   instance_role='owner',instance_kind='personal')
+        ctx = schedule.Invocation(None,who)
+        with upgraded_home() as verified:
+            assert verified.private is not None
     # End the sealing lease before the normal service starts over the same home.
     with paired_http_client(monkeypatch, cfg) as native:
         engine=get_cached_sqlite_engine(); store=verified.mobile_store()

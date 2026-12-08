@@ -76,6 +76,8 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home, monkeypatch, tagged_devi
     inputs = json.loads((released.parent / 'notice-inputs.json').read_text())
     by_case, now = inputs['by_case'], inputs['now']
     assert len(set(by_case.values())) == len(by_case) == 11
+    from tests.fixtures.registry_positions import install_parent_writer
+    install_parent_writer(monkeypatch, tmp_path / 'notice-debt', through_cut=True)
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
     source = seal_home()

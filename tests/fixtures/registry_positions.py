@@ -18,6 +18,52 @@ def sqlite_file_snapshot(db: Path):
     return {path.name: path.read_bytes() for path in files if path.exists()}
 
 
+def parent_missing_application_schema(path: Path) -> bool:
+    """Decide the ordinary non-owner expectation from the closed parent's tables/columns."""
+    from storage import migrations
+
+    graph = migrations._script_directory(migrations.alembic_config(path))
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(PARENT,)]
+        problem = migrations._compatible_schema_problem(db, script=graph)
+    assert problem is None or isinstance(problem, migrations._MissingApplicationSchema), problem
+    return problem is not None
+
+
+@contextmanager
+def ordinary_parent_open(path: Path):
+    from storage.migrations import ServiceUpdatePending
+    import pytest
+
+    if parent_missing_application_schema(path):
+        with pytest.raises(ServiceUpdatePending) as refused:
+            yield
+        assert refused.value.code == 'service_update_pending'
+    else:
+        yield
+
+
+def prepare_uninspected_main(cfg, path: Path) -> dict:
+    """Run the ordinary service preparation, but not private-device preparation."""
+    import main
+    from config import paths
+    from storage import device_cutover as cut
+    from vibe import runtime
+
+    assert path.resolve() == paths.get_sqlite_state_path().resolve()
+    runtime.acquire_service_instance_lock()
+    try:
+        main.prepare_sqlite_state(cfg)
+    finally:
+        runtime.release_service_instance_lock()
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
+        record = cut._phase(db)
+    assert record['phase'] == 'uninspected'
+    return record
+
+
 def installed_head():
     from alembic.script import ScriptDirectory
     from storage.migrations import alembic_config
@@ -76,13 +122,13 @@ def install_parent_writer(monkeypatch, root, *, through_cut=False):
 
 
 @contextmanager
-def parent_writer_context(monkeypatch, root):
+def parent_writer_context(monkeypatch, root, *, through_cut=False):
     """Do not let a retained source writer's graph survive into real service preparation."""
     from storage import importer
     from storage.db import dispose_cached_sqlite_engines
 
     with monkeypatch.context() as released:
-        install_parent_writer(released, root)
+        install_parent_writer(released, root, through_cut=through_cut)
         try:
             yield
         finally:

@@ -78,18 +78,8 @@ def _init_precut_home(tmp_path: Path, monkeypatch, released_device_data, *, with
 
 
 def _advance_main_to_uninspected(cfg: V2Config, reg: Path) -> dict:
-    import main
-
-    runtime.acquire_service_instance_lock()
-    try:
-        main.prepare_sqlite_state(cfg)
-    finally:
-        runtime.release_service_instance_lock()
-    with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
-        record = cut._phase(db)
-    assert record['phase'] == 'uninspected'
-    return record
+    from tests.fixtures.registry_positions import prepare_uninspected_main
+    return prepare_uninspected_main(cfg, reg)
 
 
 def _interrupt_verify_at(stage_point: str, reg: Path) -> dict:
@@ -629,17 +619,24 @@ def test_new_connection_on_half_moved_or_malformed_home_works(
             with closing(sqlite3.connect(reg)) as db, db:
                 db.execute('UPDATE state_meta SET value_json=? WHERE key=?', ('{broken', cut.PHASE_KEY))
 
-    engine = get_cached_sqlite_engine(reg, read_only=read_only)
-    try:
-        with engine.connect() as conn:
-            assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
-        engine.dispose()
-        with engine.connect() as conn:
-            assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
-    finally:
-        dispose_cached_sqlite_engines(reg)
+    # The optional namespace is not itself grounds to deny general queries. A missing
+    # ordinary successor table/column, however, refuses before either query is issued.
+    from contextlib import nullcontext
+    from tests.fixtures.registry_positions import ordinary_parent_open
+    def admission():
+        return ordinary_parent_open(reg) if state_kind == 's24-precut-partial-sealed-table' else nullcontext()
+    with admission():
+        engine = get_cached_sqlite_engine(reg, read_only=read_only)
+        try:
+            with engine.connect() as conn:
+                assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+            engine.dispose()
+            with engine.connect() as conn:
+                assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+        finally:
+            dispose_cached_sqlite_engines(reg)
 
-    with closing(SQLiteSessionsService(reg)) as sessions:
+    with admission(), closing(SQLiteSessionsService(reg)) as sessions:
         assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
 
 

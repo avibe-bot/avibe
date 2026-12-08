@@ -287,6 +287,15 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
         assert remote.pair('key_B', 'https://backend.test')['error'] == 'operation_in_progress'
         assert len(calls) == 1
 
+        if variant == 'unmoved-predecessor':
+            from tests.fixtures.registry_positions import parent_missing_application_schema, prepare_uninspected_main
+            if parent_missing_application_schema(registry):
+                # Retry only after the service owner has prepared the ordinary registry;
+                # private Health has never been staged, opened for serving, or detached.
+                assert remote._drive_pending_pairing() == (True, 60)
+                assert reset._read()['phase'] == 'retire' and gate.reset_in_progress()
+                assert private_path.is_file() and len(calls) == 1
+                prepare_uninspected_main(V2Config.load(), registry)
         assert remote._drive_pending_pairing() == (True, 1)
         assert not gate.reset_in_progress()
         assert not V2Config.load().remote_access.vibe_cloud.instance_id

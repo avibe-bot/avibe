@@ -12,7 +12,7 @@ from storage.db import create_sqlite_engine
 pytestmark = pytest.mark.no_sqlite_template
 
 
-def test_upgrade_keeps_legacy_disabled_failure_opted_out(tmp_path):
+def test_upgrade_keeps_legacy_disabled_failure_opted_out(tmp_path, historical_parent_graph):
     path = tmp_path / "state.sqlite"
     migrations.run_migrations(path, revision="20260907_0061")
     with sqlite3.connect(path) as conn:

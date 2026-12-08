@@ -150,7 +150,10 @@ def test_consumers_distinguish_quiet_waiting_generic_waiting_unusable_and_no_res
 ):
     from core.handlers import devices
 
-    quiet_home(tmp_path, monkeypatch, tagged_device_seed, request)
+    _, cfg = quiet_home(tmp_path, monkeypatch, tagged_device_seed, request)
+    # These consumers use the installed service's registry and its independently reported device state.
+    from tests.fixtures.registry_positions import prepare_uninspected_main
+    prepare_uninspected_main(cfg, paths.get_sqlite_state_path())
     monkeypatch.setattr(api, 'get_version_info', lambda: {'current': '3.2.11'})  # no release lookup
     monkeypatch.setattr(cli_device_channel, '_service', lambda: devices)
     local = ui_server.app.test_client()
