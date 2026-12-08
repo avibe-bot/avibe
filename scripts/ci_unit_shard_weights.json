@@ -872,7 +872,6 @@
     "tests/test_scheduled_command_task_integration.py": 7.05,
     "tests/test_scheduled_tasks.py": 232.66,
     "tests/test_scope_settings_patch.py": 9.63,
-    "tests/test_secret_move_once.py": 1.0,
     "tests/test_service_claim_binding.py": 12.4,
     "tests/test_service_database_reads.py": 2.54,
     "tests/test_service_lock_record.py": 7.46,
