@@ -391,7 +391,7 @@ beforeEach(async () => {
   mocks.api.getWorkbenchPrefs.mockResolvedValue({ ok: true, background_work_banner_enabled: true });
   mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
   mocks.api.listSessionMessages.mockResolvedValue({ messages: transcript, next_after_id: null, next_before_id: null });
-  mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'unavailable' });
+  mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
   mocks.api.onSessionArchived.mockReturnValue(() => {});
   mocks.api.connectWorkbenchEvents.mockImplementation((handlers) => {
     mocks.events = handlers;
