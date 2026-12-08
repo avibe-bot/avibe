@@ -105,6 +105,7 @@ UI_EXTERNAL_INPUT_FILES = frozenset({
     'desktop/src-tauri/src/open_updates.js',
     'desktop/src-tauri/src/workbench-routes.json',
     'desktop/src-tauri/tauri.conf.json',
+    'docs/plans/web-ui-first-load.md',
     'ios/Avibe/Resources/Localizable.xcstrings',
     'vibe/backend_model_catalog.py',
     'vibe/message_types.json',
@@ -115,6 +116,7 @@ UI_EXTERNAL_INPUT_PREFIXES = (
     'ui/',
     'desktop/account/',
     'desktop/src/',
+    'docs/plans/model-hub-contracts/',
     'tests/fixtures/',
     'vibe/data/',
     'vibe/i18n/',
@@ -170,6 +172,7 @@ BUILD_ARTIFACT_PREFIXES = (
     'assets/mascot/',
 )
 BUILD_ARTIFACT_FILES = frozenset({
+    'docs/plans/web-ui-first-load.md',
     'vibe/message_types.json',
     'vibe/ui_server.py',
     'tests/test_distribution_artifacts.py',

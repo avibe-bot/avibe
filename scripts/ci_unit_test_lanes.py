@@ -324,8 +324,13 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     slot_empty: list[list[str]] = [[] for _ in range(lanes)]
     slot_failed: list[list[str]] = [[] for _ in range(lanes)]
     selected = 0
+    cancelled_signal: int | None = None
 
     def _forward_signal(signum: int, _frame) -> None:
+        nonlocal cancelled_signal
+        if cancelled_signal is None:
+            cancelled_signal = signum
+        pending.clear()
         for child in list(active.values()):
             try:
                 os.kill(child.pid, signum)
@@ -360,8 +365,8 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
         return eof
 
     try:
-        while pending or active:
-            while free_slots and pending:
+        while (not cancelled_signal and pending) or active:
+            while not cancelled_signal and free_slots and pending:
                 slot = free_slots.popleft()
                 item = pending.popleft()
                 selected += 1
@@ -505,6 +510,13 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 free_slots.append(child.slot)
     finally:
         selector.close()
+
+    if cancelled_signal is not None:
+        print(
+            f"Shard {shard_index}/{shard_total}: cancelled by signal {cancelled_signal} after starting {selected}/{len(planned)} file(s).",
+            flush=True,
+        )
+        return 128 + cancelled_signal
 
     if selected != len(planned):
         print("Incomplete unit file plan execution", file=sys.stderr)

@@ -215,6 +215,64 @@ def test_prefork_bounds_pipe_drain_when_descendant_holds_output_open(tmp_path: P
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
+def test_prefork_stops_dequeuing_remaining_files_after_sigterm(tmp_path: Path) -> None:
+    """SIGTERM cancels active children, stops starting pending files, and returns 143."""
+    import signal as _signal
+    import time as _time
+
+    marker = tmp_path / "started"
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+    (tmp_path / "tests/test_a_first.py").write_text(
+        f"import pathlib, time\n"
+        f"def test_first():\n"
+        f"    pathlib.Path({str(marker)!r}).touch()\n"
+        f"    time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests/test_b_second.py").write_text("def test_second():\n    pass\n", encoding="utf-8")
+    (tmp_path / "tests/test_c_third.py").write_text("def test_third():\n    pass\n", encoding="utf-8")
+    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", tmp_path / "scripts/ci_unit_test_shards.py")
+    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", tmp_path / "scripts/ci_pytest_metrics.py")
+    (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
+        json.dumps({"durations_seconds": {"tests/test_a_first.py": 50.0, "tests/test_b_second.py": 1.0, "tests/test_c_third.py": 1.0}}),
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHON": sys.executable,
+        "CI_UNIT_TEST_PREFORK": "1",
+        "CI_TEST_FILE_TIMEOUT_SECONDS": "15",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "1"],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = _time.monotonic() + 10
+        while not marker.exists() and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert marker.exists(), "First test file never started"
+        proc.send_signal(_signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    assert proc.returncode == 128 + _signal.SIGTERM, stdout + stderr
+    assert "Starting tests/test_b_second.py" not in stdout
+    assert "Starting tests/test_c_third.py" not in stdout
+    assert "cancelled by signal" in stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
 def test_prefork_planner_failure_fails_closed(tmp_path: Path) -> None:
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts/ci_unit_test_shards.py").write_text("raise SystemExit(7)\n", encoding="utf-8")
