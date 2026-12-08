@@ -364,6 +364,7 @@ async function inspectSuite(tsconfig) {
     (Array.isArray(config.references) && config.references.length > 0) ||
     compilerOptions.composite ||
     compilerOptions.incremental ||
+    compilerOptions.noResolve ||
     fs.existsSync(path.join(suiteDir, 'node_modules'))
   ) {
     return { tsconfig, suiteDir, mergeable: false };
@@ -414,9 +415,49 @@ async function inspectSuite(tsconfig) {
   };
 }
 
+const decodedValuesCache = new Map();
+// Collect decoded identifier names, string literals, and cooked template quasis
+// from a source file containing backslashes so Unicode/hex/line-continuation
+// escapes (e.g. `window['only\u0046romAlpha']`) cannot evade leak detection.
+function readDecodedValuesCached(filePath, content) {
+  if (decodedValuesCache.has(filePath)) return decodedValuesCache.get(filePath);
+  if (!PARSEABLE_SOURCE_RE.test(filePath)) {
+    decodedValuesCache.set(filePath, []);
+    return [];
+  }
+  const parsed = parseSync(filePath, content);
+  if (parsed.errors.length > 0) {
+    decodedValuesCache.set(filePath, null);
+    return null;
+  }
+  const values = [];
+  const stack = [parsed.program];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+      continue;
+    }
+    if (node.type === 'Identifier' && typeof node.name === 'string') {
+      values.push(node.name);
+    } else if (node.type === 'Literal' && typeof node.value === 'string') {
+      values.push(node.value);
+    } else if (node.type === 'TemplateElement' && typeof node.value?.cooked === 'string') {
+      values.push(node.value.cooked);
+    }
+    for (const child of Object.values(node)) {
+      if (child && typeof child === 'object') stack.push(child);
+    }
+  }
+  decodedValuesCache.set(filePath, values);
+  return values;
+}
+
 // Verify whether any file in suite `provider` (absent from suite `consumer`'s
 // transitive program graph) declares a global interface property whose name
-// appears anywhere in `consumer`'s transitive program files.
+// appears anywhere in `consumer`'s transitive program files (including escaped
+// identifiers, string literals, or template literals).
 function hasAmbientLeak(provider, consumer) {
   const extraProps = new Set();
   for (const [file, props] of provider.globalPropFiles) {
@@ -429,6 +470,13 @@ function hasAmbientLeak(provider, consumer) {
   for (const file of consumer.programFiles) {
     const content = readFileCached(file);
     if (content === null || pattern.test(content)) return true;
+    if (content.includes('\\')) {
+      const decoded = readDecodedValuesCached(file, content);
+      if (decoded === null) return true;
+      for (const value of decoded) {
+        if (pattern.test(value)) return true;
+      }
+    }
   }
   return false;
 }

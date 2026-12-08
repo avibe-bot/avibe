@@ -195,6 +195,42 @@ describe('the e2e type check', () => {
     expect(transitiveModule.output).toMatch(/ok {4}.*alpha/);
     expect(transitiveModule.output).toMatch(/FAIL {2}.*beta/);
     expect(transitiveModule.output).toContain("Property 'onlyFromAlpha' does not exist");
+
+    const escapedAccess = check(tree('escaped-window-leak', {
+      alpha: {
+        'a.spec.ts': 'export {};\ndeclare global { interface Window { onlyFromAlpha: boolean; } }\nexport const ok = window.onlyFromAlpha;\n',
+        'tsconfig.json': domTsconfig('a.spec.ts'),
+      },
+      beta: {
+        'b.spec.ts': "export const broken = window['only\\u0046romAlpha'];\n",
+        'tsconfig.json': domTsconfig('b.spec.ts'),
+      },
+    }));
+    expect(escapedAccess.status).not.toBe(0);
+    expect(escapedAccess.output).toMatch(/ok {4}.*alpha/);
+    expect(escapedAccess.output).toMatch(/FAIL {2}.*beta/);
+    expect(escapedAccess.output).toMatch(/TS7015|TS7053|onlyFromAlpha/);
+  });
+
+  it('keeps noResolve suites isolated so another suite root cannot satisfy an unresolved import', () => {
+    const noResolveConfig = (spec) => JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, types: [], noResolve: true },
+      files: [spec],
+    });
+    const result = check(tree('no-resolve-isolation', {
+      alpha: {
+        'a.spec.ts': "import { value } from '../beta/b.spec';\nexport const out: number = value;\n",
+        'tsconfig.json': noResolveConfig('a.spec.ts'),
+      },
+      beta: {
+        'b.spec.ts': 'export const value: number = 1;\n',
+        'tsconfig.json': noResolveConfig('b.spec.ts'),
+      },
+    }));
+    expect(result.status).not.toBe(0);
+    expect(result.output).toMatch(/FAIL {2}.*alpha/);
+    expect(result.output).toMatch(/ok {4}.*beta/);
+    expect(result.output).toContain("Cannot find module '../beta/b.spec'");
   });
 
   it('does not merge suites whose relative paths alias resolves against different directories', () => {
