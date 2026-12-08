@@ -1,0 +1,89 @@
+name: Rehearse bounded SQLite predecessor guard
+
+on:
+  pull_request:
+    paths:
+      - '.github/actions/sqlite-predecessor-contract/action.yml'
+      - '.github/workflows/sqlite-predecessor-rehearsal.yml'
+      - 'scripts/run_sqlite_predecessor_contract.sh'
+      - 'scripts/sqlite_predecessor_contract.py'
+      - 'scripts/sqlite_cut_release_probe.py'
+      - 'scripts/sqlite_device_v1_oracle.py'
+      - 'scripts/sqlite_epoch3_probe.py'
+      - 'scripts/sqlite_proof_capacity.py'
+      - 'storage/compatibility.py'
+      - 'tests/test_sqlite_predecessor_contract.py'
+      - 'tests/test_release_verification.py'
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: Release tag for strict rehearsal (empty uses the latest stable predecessor; never creates a tag)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sqlite-predecessor-rehearsal-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  predecessor-rehearsal:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out the exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.23.4'
+      - name: Build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - name: Prepare verified Show Runtime manifest
+        run: python scripts/prepare_local_show_runtime_manifest.py
+      - name: Pin package version to rehearsal tag
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            PACKAGE_VERSION="$(python scripts/release_package_version.py "$RELEASE_TAG")"
+          else
+            PACKAGE_VERSION=3.2.13.dev0
+          fi
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION=$PACKAGE_VERSION" >> "$GITHUB_ENV"
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS=$PACKAGE_VERSION" >> "$GITHUB_ENV"
+          echo "AVIBE_BUILD_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+      - name: Install pinned uv
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+      - name: Install locked runtime and test dependencies
+        run: |
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system --only-binary lxml -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
+      - name: Rehearse the shared predecessor guard without activation
+        uses: ./.github/actions/sqlite-predecessor-contract
+        with:
+          release-tag: ${{ inputs.release-tag }}
+          activate: 'false'
+          observe-no-shm: 'true'
+      - name: Upload informational no-SHM observation
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sqlite-proof-no-shm-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sqlite-proof-no-shm.json
+          if-no-files-found: warn
