@@ -2818,3 +2818,61 @@ def test_cross_domain_file_reads_have_no_routing_drift():
     assert not missing_show_inputs, (
         f"scripts/check_show_router.mjs references repo files not routed to show-router-integration: {sorted(missing_show_inputs)}"
     )
+
+    # Full-history migration-release-guard targets (and fixtures they import) must route all
+    # direct repo Python imports to migration-release-guard.
+    import ast
+
+    lint_text = (ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8")
+    mg_match = re.search(r"  migration-release-guard:\n([\s\S]+?)(?=\n  [a-z][a-z0-9-]+:\n)", lint_text)
+    assert mg_match is not None
+    mg_targets = sorted(set(re.findall(r"tests/[a-zA-Z0-9_./-]+\.py", mg_match.group(1))))
+
+    def _py_imports(file_path: Path) -> set[str]:
+        tree = ast.parse(file_path.read_text(encoding="utf-8", errors="ignore"))
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+                for alias in node.names:
+                    mods.add(f"{node.module}.{alias.name}")
+        return mods
+
+    def _resolve_repo_mod(mod: str) -> str | None:
+        parts = mod.split(".")
+        for n in range(len(parts), 0, -1):
+            cand_py = ROOT.joinpath(*parts[:n]).with_suffix(".py")
+            if cand_py.is_file():
+                return cand_py.relative_to(ROOT).as_posix()
+            cand_pkg = ROOT.joinpath(*parts[:n]) / "__init__.py"
+            if cand_pkg.is_file():
+                return cand_pkg.relative_to(ROOT).as_posix()
+        return None
+
+    mg_inputs: set[str] = set()
+    for target in [*mg_targets, "scripts/migration_release_guard.py"]:
+        p = ROOT / target
+        if not p.is_file():
+            continue
+        mg_inputs.add(target)
+        for mod in _py_imports(p):
+            resolved = _resolve_repo_mod(mod)
+            if resolved and not resolved.startswith("tests/test_"):
+                mg_inputs.add(resolved)
+    for f in list(mg_inputs):
+        if f.startswith("tests/"):
+            for mod in _py_imports(ROOT / f):
+                resolved = _resolve_repo_mod(mod)
+                if resolved:
+                    mg_inputs.add(resolved)
+
+    missing_mg_inputs = sorted(
+        f for f in mg_inputs
+        if "migration-release-guard" not in fast_selected(scope(f))[1]
+    )
+    assert not missing_mg_inputs, (
+        f"migration-release-guard targets/fixtures import repo files not routed to migration-release-guard: {missing_mg_inputs}"
+    )
