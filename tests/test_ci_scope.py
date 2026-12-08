@@ -209,7 +209,7 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 6
+    assert matrix_size(job, mode='PR') == 8
     assert matrix_size(job, mode='MASTER_FULL') == 16
 
 
@@ -478,8 +478,8 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     assert routed["portfolio"] == "true" and routed["sensitive"] == str(bool(extras)).lower()
     assert routed["docs_only"] == str(docs).lower()
     assert {k for k, v in json.loads(routed["dispatch_jobs"]).items() if v == "run"} == expected_dispatch
-    assert json.loads(routed["unit_shards"]) == list(range(6))
-    assert json.loads(routed["unit_total"]) == [6]
+    assert json.loads(routed["unit_shards"]) == list(range(8))
+    assert json.loads(routed["unit_total"]) == [8]
     assert json.loads(routed["unit_python"]) == ["3.12"]
     assert "advisory_ios" not in routed
     assert "ios_fast_native" not in routed
@@ -1014,8 +1014,8 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
         verify(gate, {k: v for k, v in needs.items() if k != min(jobs)})
     if gate == 'fast-gate':
         for key, bad_value in (
-            ('unit_shards', json.dumps(list(range(5)))),
-            ('unit_shards', json.dumps([0, *range(5)])),
+            ('unit_shards', json.dumps(list(range(7)))),
+            ('unit_shards', json.dumps([0, *range(7)])),
             ('unit_total', json.dumps([5])),
             ('unit_python', json.dumps(['3.15'])),
         ):

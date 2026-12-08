@@ -674,8 +674,8 @@ jobs:
       matrix:
         # Each Python version runs the full suite over four prefork dynamic-queue
         # lanes per 4-vCPU runner: 8 shards per Python on master (3.12 + 3.15 = 16
-        # runners, 32 lanes/Python) and 6 shards on PRs (release-default 3.12 = 6
-        # runners, 24 lanes), under the same 20-minute job deadline.
+        # runners, 32 lanes/Python) and 8 shards on PRs (release-default 3.12 = 8
+        # runners, 32 lanes), under the same 20-minute job deadline.
         # Forward compatibility runs on master, not PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
