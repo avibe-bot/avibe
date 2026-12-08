@@ -88,6 +88,8 @@ const designFrames = frames([
     <PhoneConversation overlay={<SystemEditMenu items={['选择', '全选', '粘贴']} />} />
   ), csoFixtures({ draft: typed })),
   frame('o-session', '普通会话也一样：发到这个会话', hold({ phase: 'recording', text: saidSession.text, stash: saidSession.stash, seconds: 4 }, { to: { session: '修复中途断缓存' } }), sessionFixtures(), [390, 844], '/chat/ses_demo_cache'),
+  frame('o-session-long-title-holding', '长会话标题 · 按住录音：标题省略截断，计时不折行', hold({ phase: 'recording', text: saidSession.text, stash: saidSession.stash, seconds: 6 }, { to: { session: 'Issue #4696: config.json schema migration and fallback tests' } }), sessionFixtures(), [390, 844], '/chat/ses_demo_cache'),
+  frame('o-session-long-title-locked', '长会话标题 · 已锁定：标题省略截断，「锁定中 0:06」胶囊单行不收缩', hold({ phase: 'locked', text: saidSession.text, stash: saidSession.stash, seconds: 6 }, { to: { session: 'Issue #4696: config.json schema migration and fallback tests' } }), sessionFixtures(), [390, 844], '/chat/ses_demo_cache'),
   frame('p-idle-small', '1 · 静止 · 小屏 375×667', () => <PhoneConversation />, csoFixtures(), small),
   frame('q-recording-small', '4 · 录音中 · 小屏 375×667', hold(recording), csoFixtures(), small),
   frame('r-armed-small', '5 · 取消待定 · 小屏 375×667', hold({ ...recording, phase: 'armed', seconds: 7 }), csoFixtures(), small),
