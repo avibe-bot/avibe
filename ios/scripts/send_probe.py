@@ -127,5 +127,15 @@ def report(directory: Path) -> int:
     return 0 if all_reachable else 1
 
 
+def validate_stream(device: str) -> int:
+    try:
+        line = sys.stdin.buffer.read(513).decode("ascii").removesuffix("\n")
+    except (OSError, UnicodeError):
+        return 1
+    return 0 if validate(line, device) is not None else 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--validate":
+        raise SystemExit(validate_stream(sys.argv[2]))
     raise SystemExit(report(Path(sys.argv[1])))

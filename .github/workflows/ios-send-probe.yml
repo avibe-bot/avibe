@@ -319,7 +319,7 @@ jobs:
           set -euo pipefail
           umask 077
           work="$RUNNER_TEMP/ios-send-probe"
-          [ -s "$work/spec" ] && [ -s "$work/origin" ]
+          [ -s "$work/spec" ] && [ -s "$work/origin" ] && [ -s "$work/send_probe.py" ]
           # Only this step gets credentials. No checkout script is executed here; the only code
           # from the source SHA that sees credentials is the already built UI test runner.
           export TEST_RUNNER_GATE_INSTANCE_URL="$(< "$work/origin")"
@@ -432,6 +432,11 @@ jobs:
           blocked() {
             printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=0 screen_h=0 verdict=blocked stage=%s\n' "$device" "$1" > "$work/$device.record"
           }
+          valid_blocked() {
+            [[ -n "$1" && "$1" == *' verdict=blocked stage='* ]] &&
+              printf '%s\n' "$1" | env -u TEST_RUNNER_GATE_EMAIL -u TEST_RUNNER_GATE_PASSWORD \
+                /usr/bin/python3 -I "$work/send_probe.py" --validate "$device" >/dev/null 2>&1
+          }
           clean_device() {
             rm -rf "$raw" "$bundle" "$heartbeat"
             if [[ "$active_sim" =~ $uuid_pattern ]]; then
@@ -515,9 +520,9 @@ jobs:
                 hb_lines="$(LC_ALL=C grep -aEx "\[send-probe\] device=$device $fields" "$heartbeat" || true)"
               fi
               last_hb="${hb_lines##*$'\n'}"
-              if [[ -n "$last_raw" && "$last_raw" == *' verdict=blocked stage='* ]]; then
+              if valid_blocked "$last_raw"; then
                 printf '%s\n' "$last_raw" > "$work/$device.record"
-              elif [[ -n "$last_hb" && "$last_hb" == *' verdict=blocked stage='* ]]; then
+              elif valid_blocked "$last_hb"; then
                 printf '%s\n' "$last_hb" > "$work/$device.record"
               else
                 blocked timeout

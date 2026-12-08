@@ -551,6 +551,7 @@ def _run_probe_shell_scenario(tmp_path: Path, targets: dict[str, str], xcrun_bod
     work.mkdir()
     (work / "origin").write_text("https://health-demo-app.avibe.bot", encoding="ascii")
     (work / "spec").write_text(str(work / "fake.xctestrun"), encoding="ascii")
+    (work / "send_probe.py").write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
     for device, udid in targets.items():
         (work / f"{device}.target").write_text(udid, encoding="ascii")
 
@@ -730,6 +731,7 @@ sys.exit(0)
     work.mkdir()
     (work / "origin").write_text("https://health-demo-app.avibe.bot", encoding="ascii")
     (work / "spec").write_text(str(work / "fake.xctestrun"), encoding="ascii")
+    (work / "send_probe.py").write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
     for device, udid in {"iphone-17e": sim1, "iphone-18-pro-max": sim2, "ipad-a16": sim3}.items():
         (work / f"{device}.target").write_text(udid, encoding="ascii")
 
@@ -800,8 +802,9 @@ if args[:4] == ["simctl", "list", "devices", "--json"]:
 sys.exit(0)
 """
     # All three xcodebuild invocations exit 124 (simulated 540s timeout):
-    # - iphone-17e already flushed a blocked line to stdout (raw.log) -> preserved over timeout.
-    # - iphone-18-pro-max flushed nothing, but its 480s timer wrote a closed blocked line to heartbeat -> preserved.
+    # - iphone-17e already flushed a valid blocked line to stdout (raw.log) -> preserved over timeout.
+    # - iphone-18-pro-max flushed a semantically malformed blocked line (bar_kinds=attach,back out of canonical order)
+    #   plus a valid 480s heartbeat -> send_probe.py rejects the raw line and preserves the heartbeat.
     # - ipad-a16 printed a reachable line (not trusted on 124) and wrote poisoned data to heartbeat -> stage=timeout.
     xcodebuild_body = f"""#!{sys.executable}
 import os, sys
@@ -813,6 +816,10 @@ if dev == "iphone-17e":
           "intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=390 screen_h=844 "
           "conversation_marker=false verdict=blocked stage=open-instance")
 elif dev == "iphone-18-pro-max":
+    print("[send-probe] device=iphone-18-pro-max keyboard=false send_found=false send_enabled=false send_hittable=false "
+          "intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=440 screen_h=956 "
+          "conversation_marker=false verdict=blocked stage=conversation_marker main_bot_buttons=0 bar_buttons=4 "
+          "bar_kinds=attach,back composer_exists=false keyboard_up=false")
     hb.write_text(
         "[send-probe] device=iphone-18-pro-max keyboard=false send_found=false send_enabled=false send_hittable=false "
         "intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=440 screen_h=956 "
