@@ -865,7 +865,9 @@ def test_service_prepares_missing_ordinary_schema_before_background_store_opens(
     from core import device_channel_release
     from storage import background, migrations
     from tests.fixtures.post_cut_graph import NEXT
-    from tests.fixtures.registry_positions import PARENT, installed_head, seed_empty_predecessor, sqlite_file_snapshot
+    from tests.fixtures.registry_positions import (
+        PARENT, assert_refusal_preserved_database, installed_head, seed_empty_predecessor, sqlite_file_snapshot,
+    )
     from tests.test_sqlite_migration_preflight import _snapshot
     from vibe import runtime
     import main
@@ -879,12 +881,16 @@ def test_service_prepares_missing_ordinary_schema_before_background_store_opens(
         seed_empty_predecessor(db, test_root=tmp_path)
         missing = {'opener_fixture'}
         assert guard.stamped_revision(db) == PARENT and missing.isdisjoint(guard.table_names(db))
+        # _snapshot opens SQLite. Take both physical observations outside that reader,
+        # so only the refused constructor can create files between them.
         before = _snapshot(db)
         physical = sqlite_file_snapshot(db)
+        assert set(physical) == {db.name}  # closed WAL-mode home, initially no sidecars
+        assert physical[db.name][18:20] == b'\x02\x02'
         with pytest.raises(migrations.ServiceUpdatePending) as pending:
             background.SQLiteBackgroundTaskStore(db)
+        assert_refusal_preserved_database(db, physical)
         assert pending.value.code == 'service_update_pending'
-        assert sqlite_file_snapshot(db) == physical
         assert _snapshot(db) == before
         expected = NEXT
     else:

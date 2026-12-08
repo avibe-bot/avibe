@@ -49,7 +49,7 @@ def _check_bare_candidate(tmp_path, requested, existing, registry_shape):
     from contextlib import nullcontext
     from tests.fixtures.registry_positions import ordinary_parent_open
     target = cut.revision if requested == 'explicit-cut' else requested
-    with ordinary_parent_open(db, shape=registry_shape, unchanged=(db,)) if existing else nullcontext():
+    with ordinary_parent_open(db, shape=registry_shape, unchanged=(db,), first_open=True) if existing else nullcontext():
         migrations.run_migrations(db, revision=target)
     with closing(sqlite3.connect(db)) as conn:
         stamp = cut.down_revision if existing else cut.revision if requested == 'explicit-cut' else graph.get_current_head()
@@ -108,13 +108,9 @@ def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path, origina
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(previous,)]
 
 
-def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypatch, original_cut_graph):
-    import shutil
-
+def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, original_cut_graph):
     db = tmp_path / 'vibe.sqlite'
-    graph_dir = tmp_path / 'alembic'
-    shutil.copytree(migrations.alembic_dir(), graph_dir, ignore=shutil.ignore_patterns('__pycache__'))
-    monkeypatch.setattr(migrations, 'alembic_dir', lambda: graph_dir)
+    graph_dir = original_cut_graph
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     cut = device_boundary(graph)
     assert cut is not None

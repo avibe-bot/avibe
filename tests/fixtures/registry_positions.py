@@ -18,6 +18,15 @@ def sqlite_file_snapshot(db: Path):
     return {path.name: path.read_bytes() for path in files if path.exists()}
 
 
+def assert_refusal_preserved_database(db: Path, before):
+    """Observe without opening SQLite. Only an empty WAL and its SHM index may appear."""
+    after = sqlite_file_snapshot(db)
+    assert after[db.name] == before[db.name], db
+    for family in (before, after):
+        assert db.name + '-journal' not in family, db
+        assert family.get(db.name + '-wal', b'') == b'', db
+
+
 def _schema_inventory(path: Path, revision: str):
     # 0107 renames these two tables. Neither rename adds an ordinary application
     # table; columns subsequently added to either still have to be compared.
@@ -45,30 +54,46 @@ def _installed_schema_added(graph_dir: Path, head: str) -> bool:
         return bool(_schema_inventory(head_db, head) - _schema_inventory(parent_db, PARENT))
 
 
-def parent_missing_application_schema(path: Path, *, shape='installed') -> bool:
-    """Expected refusal from the fixture contract, never from the admission checker."""
-    from storage.migrations import alembic_dir
-
+def _assert_parent_stamp(path: Path):
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(PARENT,)]
+
+
+def parent_missing_application_schema(path: Path, *, shape='installed') -> bool:
+    _assert_parent_stamp(path)
+    return parent_should_refuse(shape)
+
+
+def parent_should_refuse(shape) -> bool:
+    """Expected refusal from the fixture contract, without opening the subject."""
+    from storage.migrations import alembic_dir
+
     if shape == 'installed':
         return _installed_schema_added(alembic_dir().resolve(), installed_head())
     return {'table': True, 'column': True, 'index': False, 'data': False}[shape]
 
 
 @contextmanager
-def ordinary_parent_open(path: Path, *, shape='installed', unchanged=()):
+def ordinary_parent_open(path: Path, *, shape='installed', unchanged=(), first_open=False):
     from storage.migrations import ServiceUpdatePending
     import pytest
 
-    if parent_missing_application_schema(path, shape=shape):
+    if parent_should_refuse(shape):
+        # A read-only stamp check can create sidecars. Read the subject only AFTER
+        # recording the product's physical effects; the independent oracle uses scratch DBs.
         before = {file: sqlite_file_snapshot(file) for file in unchanged}
+        if first_open:
+            assert before
+            for file, family in before.items():
+                assert set(family) == {file.name}, file
         with pytest.raises(ServiceUpdatePending) as refused:
             yield
-        assert refused.value.code == 'service_update_pending'
         for file, family in before.items():
-            assert sqlite_file_snapshot(file) == family, file
+            assert_refusal_preserved_database(file, family)
+        assert refused.value.code == 'service_update_pending'
+        _assert_parent_stamp(path)
     else:
+        _assert_parent_stamp(path)
         yield
 
 
@@ -147,6 +172,7 @@ def install_parent_writer(monkeypatch, root, *, through_cut=False):
     monkeypatch.setattr(migrations, 'alembic_dir', lambda: graph)
     importer._installed_schema_revision.cache_clear()
     importer._installed_schema_epoch.cache_clear()
+    return graph
 
 
 @contextmanager
@@ -156,9 +182,9 @@ def parent_writer_context(monkeypatch, root, *, through_cut=False):
     from storage.db import dispose_cached_sqlite_engines
 
     with monkeypatch.context() as released:
-        install_parent_writer(released, root, through_cut=through_cut)
+        graph = install_parent_writer(released, root, through_cut=through_cut)
         try:
-            yield
+            yield graph
         finally:
             dispose_cached_sqlite_engines()
             importer.reset_ensured_sqlite_state()
