@@ -2779,6 +2779,7 @@ def test_cross_domain_file_reads_have_no_routing_drift():
         "tests/test_ci_docs_only.py",
         "tests/test_ci_pipeline.py",
         "tests/test_ci_manifest_guard.py",
+        "tests/test_ci_python_tia.py",
         "tests/test_incus_regression.py",
     }
     missing_py_contracts: dict[str, set[str]] = {}
@@ -2868,6 +2869,10 @@ def test_cross_domain_file_reads_have_no_routing_drift():
                 resolved = _resolve_repo_mod(mod)
                 if resolved:
                     mg_inputs.add(resolved)
+
+    # The historical writer probe is executed by path, not imported by the guard test.
+    for path in ("tests/release_vault_measurement.py", "tests/fixtures/vault_measurement_writer.py"):
+        assert "migration-release-guard" in fast_selected(scope(path))[1], path
 
     missing_mg_inputs = sorted(
         f for f in mg_inputs

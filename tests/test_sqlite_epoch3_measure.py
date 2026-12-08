@@ -10,14 +10,13 @@ from scripts import sqlite_epoch3_measure as measure, sqlite_epoch3_workload as 
 from storage import compatibility
 
 
-@pytest.mark.parametrize("group", ["cache", "vault", "skill"])
+@pytest.mark.parametrize("group", ["cache", "skill"])
 @pytest.mark.parametrize("proof", [None, 3])
 def test_matched_workload_uses_real_stores_and_counts_all_pages(tmp_path, monkeypatch, group, proof, precut_registry, request):
     # Distinct risk from writer tests: the acceptance harness must exercise real
     # stores successfully on both inline and compact paths, not measure no-ops.
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", proof)
-    if group in ('cache', 'skill'):
-        request.getfixturevalue('historical_parent_graph')
+    request.getfixturevalue('historical_parent_graph')
     precut_registry(tmp_path / 'state/vibe.sqlite')
     workload.seed(tmp_path)
     before = workload.history_facts(tmp_path)
@@ -25,7 +24,7 @@ def test_matched_workload_uses_real_stores_and_counts_all_pages(tmp_path, monkey
     after = workload.history_facts(tmp_path)
     assert result["operations"] == 3
     assert result["after"]["logical_bytes"] >= result["before"]["logical_bytes"]
-    table = {"cache": "messages", "vault": "vault_audit", "skill": "agent_events"}[group]
+    table = {"cache": "messages", "skill": "agent_events"}[group]
     assert after["rows"][table] >= before["rows"][table] + 3
     assert after["history_sha256"] != before["history_sha256"]
     representation = result["representation"]

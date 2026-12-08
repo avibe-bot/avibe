@@ -1,0 +1,755 @@
+"""Soundness, fail-closed, gate-integrity, and telemetry tests for Python CI TIA."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from scripts.ci_docs_only import full, scope_of
+from scripts.ci_fast_pr import LINUX, verify
+from scripts.ci_python_tia import (
+    MAX_SELECTED_FILES,
+    MAX_SELECTED_WEIGHT_SECONDS,
+    PRODUCT_TREE_GUARD_TESTS,
+    SCENARIO_CITATION_TEST,
+    SQLITE_SESSIONS_STORE_TEST,
+    TESTS_TREE_GUARD_TESTS,
+    build_reverse_dependency_graph,
+    select_ios_contract_tests,
+    select_unit_tests,
+)
+from scripts.ci_scope import unit_python_versions, unit_shards, validate_unit_matrix
+from scripts.ci_unit_test_shards import discover_unit_test_files, main as shards_main
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _scope(*paths: str, status: str = "M", routable: bool = True):
+    old_mode = "000000" if status == "A" else "100644"
+    new_mode = "000000" if status == "D" else "100644"
+    return scope_of([(status, old_mode, new_mode, p) for p in paths], routable)
+
+
+def _write(root: Path, rel: str, content: str = "") -> Path:
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def _make_mini_repo(tmp_path: Path) -> Path:
+    """Create a minimal repo layout with imports, relative imports, and literal refs."""
+    _write(tmp_path, "core/__init__.py", "")
+    _write(tmp_path, "core/leaf_helper.py", "VALUE = 42\n")
+    _write(tmp_path, "core/leaf_consumer.py", "from .leaf_helper import VALUE\n")
+    _write(tmp_path, "core/literal_target.py", "FLAG = True\n")
+    _write(tmp_path, "core/sessions_touch.py", "SQL = 'UPDATE agent_sessions SET x = 1'\n")
+    _write(tmp_path, "core/unrelated.py", "OTHER = 1\n")
+    _write(tmp_path, "ios/Avibe/NavigationPolicy.swift", "// swift\n")
+    _write(tmp_path, "tests/__init__.py", "")
+    _write(tmp_path, "tests/test_leaf.py", "from core.leaf_consumer import VALUE\ndef test_val():\n    assert VALUE == 42\n")
+    _write(
+        tmp_path,
+        "tests/test_literal.py",
+        "import importlib\ndef test_lit():\n    assert importlib.import_module('core.literal_target').FLAG\n",
+    )
+    _write(tmp_path, "tests/test_unrelated.py", "def test_ok():\n    assert True\n")
+    _write(tmp_path, "tests/test_ios_contract.py", "def test_ios():\n    assert 'ios/Avibe/NavigationPolicy.swift'\n")
+    _write(tmp_path, "tests/test_ci_docs_only.py", "def test_guard():\n    assert True\n")
+    _write(tmp_path, "tests/test_ci_scope.py", "def test_guard():\n    assert True\n")
+    _write(tmp_path, "tests/test_ci_tmpfs_tmpdir.py", "def test_guard():\n    assert True\n")
+    _write(tmp_path, "tests/test_device_import_integrity.py", "def test_guard():\n    assert True\n")
+    _write(tmp_path, "tests/test_sqlite_sessions_store.py", "def test_guard():\n    assert True\n")
+    _write(tmp_path, "tests/scenarios/test_catalog_citations.py", "def test_cite():\n    assert True\n")
+    _write(
+        tmp_path,
+        "tests/scenarios/demo/catalog.yaml",
+        "scenarios:\n  - id: S1\n    test: tests/test_cited.py::test_s1\n",
+    )
+    _write(tmp_path, "tests/test_cited.py", "def test_s1():\n    assert True\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("mode", ["MASTER_FULL", "MG_THIN"])
+def test_non_pr_modes_never_use_tia(tmp_path: Path, mode: str) -> None:
+    repo = _make_mini_repo(tmp_path)
+    plan = select_unit_tests(
+        mode=mode,
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_unrelated.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "full"
+    assert plan.selected_files == ()
+
+
+def test_pr_without_fast_pr_enabled_never_uses_tia(tmp_path: Path) -> None:
+    repo = _make_mini_repo(tmp_path)
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=False,
+        unit_job_route="run",
+        scope=_scope("tests/test_unrelated.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "full"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/workflows/lint.yml",
+        "scripts/ci_scope.py",
+        "pyproject.toml",
+        "uv.lock",
+        "main.py",
+        "config/v2_config.py",
+        "storage/db.py",
+        "skills/use-avibe/SKILL.md",
+        "npm/bin/vibe.js",
+        "patches/model-hub-engine-channel.json",
+        "tests/conftest.py",
+        "tests/fixtures/sample.json",
+        "tests/hang_guard.py",
+        "tests/network_guard.py",
+        "tests/process_reaper.py",
+        "tests/fake_pid_helpers.py",
+        "tests/ui_server_test_helpers.py",
+        "tests/cli_control_support.py",
+        "tests/_fast_sqlite_fixture.py",
+        "tests/helper_not_a_test.py",
+        "tests/scenarios/demo/catalog.yaml",
+        "tests/e2e/test_install.py",
+        "core/__init__.py",
+        "core/auth.py",
+        "core/vault_client.py",
+        "core/private_fs.py",
+        "core/device_channel.py",
+        "core/controller.py",
+        "vibe/authorization.py",
+        "vibe/permissions.py",
+        "vibe/remote_access.py",
+        "vibe/binding_admission.py",
+        "vibe/device_metadata.py",
+        "vibe/upgrade.py",
+        "vibe/runtime.py",
+        "vibe/restart_supervisor.py",
+        "vibe/ui_server.py",
+        "vibe/data/schema.json",
+        "ui/src/i18n/en.json",
+        "ui/src/App.tsx",
+        "desktop/src-tauri/src/lib.rs",
+        "assets/logo.png",
+        "docs/plans/some-plan.md",
+        "docs/CLI.md",
+        "unknown_root/foo.py",
+    ],
+)
+def test_protected_shared_security_and_non_eligible_paths_fail_closed_to_full(
+    tmp_path: Path, path: str
+) -> None:
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, path, "# content\n")
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope(path),
+        repo_root=repo,
+    )
+    assert plan.mode == "full", (path, plan)
+
+
+def test_unroutable_malformed_symlink_and_non_portable_scopes_fail_closed(tmp_path: Path) -> None:
+    repo = _make_mini_repo(tmp_path)
+    for bad_scope in (
+        None,
+        full("classification unavailable", True),
+        _scope("tests/test_unrelated.py", routable=False),
+        scope_of([("A", "000000", "100644", "tests/test_aux.py")], True)._replace(
+            platform_reason='added name "tests/aux.py" is not portable'
+        ),
+        scope_of([("M", "100644", "100644", "../escape.py")], True),
+    ):
+        plan = select_unit_tests(
+            mode="PR",
+            portfolio=True,
+            unit_job_route="run",
+            scope=bad_scope,
+            repo_root=repo,
+        )
+        assert plan.mode == "full"
+
+    link = repo / "tests" / "test_link.py"
+    link.symlink_to(repo / "tests" / "test_unrelated.py")
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_link.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "full"
+
+
+def test_deleted_file_fail_closed_rules(tmp_path: Path) -> None:
+    repo = _make_mini_repo(tmp_path)
+
+    # Deleted product .py ALWAYS fails closed.
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/deleted_mod.py", status="D"),
+        repo_root=repo,
+    )
+    assert plan.mode == "full"
+
+    # Deleted ios/ file ALWAYS fails closed.
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ios/Avibe/Removed.swift", status="D"),
+        repo_root=repo,
+    )
+    assert plan.mode == "full"
+
+    # Deleted test file WITH a reverse importer fails closed.
+    _write(repo, "tests/test_importer.py", "import tests.test_gone_used\ndef test_x():\n    pass\n")
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_gone_used.py", status="D"),
+        repo_root=repo,
+    )
+    assert plan.mode == "full"
+    assert "reverse reference" in plan.reason
+
+    # Deleted test file cited in scenario catalog fails closed.
+    (repo / "tests/test_cited.py").unlink()
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_cited.py", status="D"),
+        repo_root=repo,
+    )
+    assert plan.mode == "full"
+    assert "scenario catalog" in plan.reason
+
+    # Deleted test file with 0 reverse references and 0 citations runs tree guard tests.
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_orphan_deleted.py", status="D"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected"
+    assert set(TESTS_TREE_GUARD_TESTS) <= set(plan.selected_files)
+
+
+def test_reverse_closure_captures_relative_imports_literals_and_repo_guards(tmp_path: Path) -> None:
+    repo = _make_mini_repo(tmp_path)
+
+    # Leaf product module -> relative importer -> test file + product guards.
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf_helper.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected"
+    assert "tests/test_leaf.py" in plan.selected_files
+    assert "tests/test_device_import_integrity.py" in plan.selected_files
+    assert "tests/test_unrelated.py" not in plan.selected_files
+
+    # String-literal module reference is captured.
+    lit_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/literal_target.py"),
+        repo_root=repo,
+    )
+    assert lit_plan.mode == "selected"
+    assert "tests/test_literal.py" in lit_plan.selected_files
+
+    # Product module mentioning agent_sessions pulls in test_sqlite_sessions_store.py.
+    sess_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/sessions_touch.py"),
+        repo_root=repo,
+    )
+    assert sess_plan.mode == "selected"
+    assert SQLITE_SESSIONS_STORE_TEST in sess_plan.selected_files
+
+    # Editing a scenario-cited test file pulls in test_catalog_citations.py + tree guards.
+    cited_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_cited.py"),
+        repo_root=repo,
+    )
+    assert cited_plan.mode == "selected"
+    assert "tests/test_cited.py" in cited_plan.selected_files
+    assert SCENARIO_CITATION_TEST in cited_plan.selected_files
+    assert set(TESTS_TREE_GUARD_TESTS) <= set(cited_plan.selected_files)
+
+    # Pure ios/ change selects only ios contract tests + test_ci_scope.py.
+    ios_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ios/Avibe/NavigationPolicy.swift"),
+        repo_root=repo,
+    )
+    assert ios_plan.mode == "selected"
+    assert set(ios_plan.selected_files) == {"tests/test_ios_contract.py", "tests/test_ci_scope.py"}
+
+
+def test_zero_selection_syntax_error_count_cap_and_weight_cap_fail_closed(tmp_path: Path) -> None:
+    # Zero selected files (no matching ios tests in synthetic repo) fails closed.
+    empty_ios = tmp_path / "empty_ios"
+    _write(empty_ios, "ios/App.swift", "// swift\n")
+    _write(empty_ios, "tests/test_plain.py", "def test_ok():\n    pass\n")
+    assert (
+        select_unit_tests(
+            mode="PR",
+            portfolio=True,
+            unit_job_route="run",
+            scope=_scope("ios/App.swift"),
+            repo_root=empty_ios,
+        ).mode
+        == "full"
+    )
+
+    # SyntaxError in any repo .py fails closed.
+    broken = _make_mini_repo(tmp_path / "broken")
+    _write(broken, "core/broken_syntax.py", "def bad(:\n")
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_unrelated.py"),
+        repo_root=broken,
+    )
+    assert plan.mode == "full"
+    assert "AST dependency graph failed" in plan.reason
+
+    # Weight cap (> MAX_SELECTED_WEIGHT_SECONDS) fails closed.
+    heavy = _make_mini_repo(tmp_path / "heavy")
+    _write(
+        heavy,
+        "scripts/ci_unit_shard_weights.json",
+        json.dumps({"durations_seconds": {"tests/test_unrelated.py": MAX_SELECTED_WEIGHT_SECONDS + 10.0}}),
+    )
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("tests/test_unrelated.py"),
+        repo_root=heavy,
+    )
+    assert plan.mode == "full"
+    assert "estimated weight" in plan.reason
+
+    # Count cap (> 80 files) fails closed.
+    many = tmp_path / "many"
+    _write(many, "core/__init__.py", "")
+    _write(many, "core/fanout.py", "X = 1\n")
+    for idx in range(MAX_SELECTED_FILES + 5):
+        _write(many, f"tests/test_fan_{idx:03d}.py", "from core.fanout import X\ndef test_x():\n    assert X\n")
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/fanout.py"),
+        repo_root=many,
+    )
+    assert plan.mode == "full"
+    assert f"> {MAX_SELECTED_FILES}" in plan.reason
+
+
+def test_real_repo_ios_contract_selection_and_drift_guard() -> None:
+    """Every Python unit test referencing ios/ or iOS artifacts is covered by iOS TIA."""
+    discovered = [p.relative_to(ROOT).as_posix() for p in discover_unit_test_files(ROOT / "tests")]
+    selected = select_ios_contract_tests(ROOT, discovered)
+    assert "tests/test_ci_scope.py" in selected
+    assert "tests/test_app_licenses.py" in selected
+    assert "tests/test_user_copy_unfinished_state.py" in selected
+    assert "tests/test_desktop_acceptance_signing.py" in selected
+
+    # Drift guard: no non-selected unit test may reference ios/ paths or Xcode/xcstrings artifacts.
+    ios_ref = re.compile(r"(?<![A-Za-z0-9_])ios/|/\s*['\"]ios['\"]|\b(?:from|import)\s+ios(?:\.|\b)|xcstrings|pbxproj|InfoPlist")
+    missed = []
+    for rel in discovered:
+        if rel in selected:
+            continue
+        text = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
+        if Path(rel).name.startswith("test_ios_") or ios_ref.search(text):
+            missed.append(rel)
+    assert missed == [], f"Unit tests referencing ios/ missing from TIA iOS selection: {missed}"
+
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ios/Avibe/NavigationPolicy.swift"),
+        repo_root=ROOT,
+    )
+    assert plan.mode == "selected", plan.reason
+    assert set(plan.selected_files) == selected
+    assert len(plan.selected_files) <= MAX_SELECTED_FILES
+    assert plan.estimated_weight_seconds <= MAX_SELECTED_WEIGHT_SECONDS
+
+
+def test_real_repo_tree_scanning_guard_tests_have_no_drift() -> None:
+    """Drift guard: every non-e2e unit test walking repo Python trees is registered in TIA guards."""
+    discovered = [p.relative_to(ROOT).as_posix() for p in discover_unit_test_files(ROOT / "tests")]
+    covered_guards = (
+        set(TESTS_TREE_GUARD_TESTS)
+        | set(PRODUCT_TREE_GUARD_TESTS)
+        | {SQLITE_SESSIONS_STORE_TEST}
+    )
+    for guard in covered_guards:
+        assert (ROOT / guard).is_file(), f"Stale TIA guard test entry: {guard}"
+
+    # Look for tests that walk repo roots for *.py files via rglob/glob/os.walk/git ls-files.
+    repo_scan_re = re.compile(
+        r"""(?:ROOT|REPO_ROOT|root|repo_root|tests_root|source_root|runtime_root)\s*(?:/[^)]+)?\.r?glob\(\s*['"]\*\.py['"]\s*\)|"""
+        r"""git['"],\s*['"]ls-files['"][^\n]*\*\.py"""
+    )
+    # Tests that scan only tmp_path/fixture/alembic/sub-directory roots whose
+    # files are already covered by ALWAYS_FULL_PREFIXES or direct AST closure.
+    scoped_allowlist = {
+        "tests/test_epoch3_low_space.py",  # scans alembic versions (storage/ -> ALWAYS_FULL)
+        "tests/test_migration_release_guard.py",  # scans alembic versions (storage/ -> ALWAYS_FULL)
+    }
+    unregistered = []
+    for rel in discovered:
+        if rel in covered_guards or rel in scoped_allowlist:
+            continue
+        text = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
+        if repo_scan_re.search(text):
+            unregistered.append(rel)
+    assert unregistered == [], (
+        f"Repo-wide Python-tree-scanning test(s) missing from TIA guard tables: {unregistered}"
+    )
+
+
+def test_validate_unit_matrix_and_fast_gate_enforce_tia_invariants() -> None:
+    valid_files = json.dumps(["tests/test_a.py", "tests/test_b.py"])
+    selected_outputs = {
+        "portfolio": "true",
+        "dispatch_jobs": json.dumps(dict.fromkeys(LINUX, "run")),
+        "unit_shards": json.dumps([0]),
+        "unit_total": json.dumps([1]),
+        "unit_python": json.dumps(unit_python_versions("PR")),
+        "unit_tia_mode": "selected",
+        "unit_tia_files": valid_files,
+    }
+    assert validate_unit_matrix(selected_outputs, mode="PR", portfolio=True) == []
+
+    needs = {name: {"result": "success"} for name in LINUX}
+    needs["changes"] = {"result": "success", "outputs": selected_outputs}
+    verify("fast-gate", needs)
+
+    # Selected TIA is forbidden on MASTER_FULL, MG_THIN, and non-portfolio PRs.
+    assert validate_unit_matrix(selected_outputs, mode="MASTER_FULL", portfolio=False)
+    assert validate_unit_matrix(selected_outputs, mode="MG_THIN", portfolio=False)
+    assert validate_unit_matrix(selected_outputs, mode="PR", portfolio=False)
+
+    # Forged selected mode mutations must all fail.
+    for key, bad_val in (
+        ("unit_tia_mode", "partial"),
+        ("unit_tia_files", ""),
+        ("unit_tia_files", "[]"),
+        ("unit_tia_files", "not-json"),
+        ("unit_tia_files", json.dumps(["tests/test_a.py", "tests/test_a.py"])),
+        ("unit_tia_files", json.dumps(["tests/e2e/test_docker.py"])),
+        ("unit_tia_files", json.dumps(["core/controller.py"])),
+        ("unit_tia_files", json.dumps([f"tests/test_{i}.py" for i in range(MAX_SELECTED_FILES + 1)])),
+        ("unit_shards", json.dumps([0, 1])),
+        ("unit_total", json.dumps([8])),
+    ):
+        mutated = {**selected_outputs, key: bad_val}
+        assert validate_unit_matrix(mutated, mode="PR", portfolio=True), (key, bad_val)
+
+    # Full mode must reject non-empty unit_tia_files or 1-shard matrix.
+    full_outputs = {
+        "unit_shards": json.dumps(unit_shards(True)),
+        "unit_total": json.dumps([8]),
+        "unit_python": json.dumps(["3.12"]),
+        "unit_tia_mode": "full",
+        "unit_tia_files": valid_files,
+    }
+    assert any("must be empty" in p for p in validate_unit_matrix(full_outputs, mode="PR", portfolio=True))
+
+
+def test_ci_unit_test_shards_and_lanes_execute_only_tia_selected_files_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """End-to-end: ci_scope -> 1-shard TIA selected list -> lanes executes ONLY selected files."""
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write
+
+    repo = make_repo(tmp_path / "repo")
+    write(repo, "tests/test_selected.py", "def test_ok():\n    assert True\n")
+    write(repo, "tests/test_unrelated_sentinel.py", "def test_must_not_run():\n    assert False\n")
+    commit(repo)
+
+    event, sha = synthetic_pr(
+        repo,
+        lambda root: write(root, "tests/test_selected.py", "def test_ok():\n    assert 1 + 1 == 2\n"),
+    )
+    event_file = tmp_path / "event.json"
+    event_file.write_text(json.dumps(event), encoding="utf-8")
+    gh_out = tmp_path / "gh_output"
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/42/merge",
+        "GITHUB_EVENT_PATH": str(event_file),
+        "GITHUB_SHA": sha,
+        "GITHUB_OUTPUT": str(gh_out),
+        "FAST_PR_ENABLED": "true",
+    }
+    scope_res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py")],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert scope_res.returncode == 0, scope_res.stdout + scope_res.stderr
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert outputs["unit_tia_mode"] == "selected"
+    assert json.loads(outputs["unit_shards"]) == [0]
+    assert json.loads(outputs["unit_total"]) == [1]
+    assert json.loads(outputs["unit_tia_files"]) == ["tests/test_selected.py"]
+
+    # Copy planner/metrics into repo and execute 1-shard 4-lane runner (prefork + subprocess).
+    (repo / "scripts").mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", repo / "scripts/ci_unit_test_shards.py")
+    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", repo / "scripts/ci_pytest_metrics.py")
+    for mode_env in (
+        {"CI_UNIT_TEST_PREFORK": "1"},
+        {"CI_UNIT_TEST_NO_PREFORK": "1"},
+    ):
+        run_env = {
+            **os.environ,
+            "PYTHON": sys.executable,
+            "CI_UNIT_TEST_SELECTED_FILES": outputs["unit_tia_files"],
+            "CI_TEST_FILE_TIMEOUT_SECONDS": "15",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            **mode_env,
+        }
+        lane_res = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "4"],
+            cwd=repo,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        assert lane_res.returncode == 0, lane_res.stdout + lane_res.stderr
+        assert "tests/test_selected.py" in lane_res.stdout
+        assert "test_unrelated_sentinel.py" not in lane_res.stdout
+
+    # Planner rejects malformed, empty, duplicate, or unknown selected lists.
+    monkeypatch.chdir(repo)
+    for bad in ("not-json", "[]", json.dumps(["tests/test_missing.py"]), json.dumps(["tests/test_selected.py", "tests/test_selected.py"])):
+        monkeypatch.setenv("CI_UNIT_TEST_SELECTED_FILES", bad)
+        assert shards_main(["0", "1"]) == 2
+        assert "Invalid CI_UNIT_TEST_SELECTED_FILES" in capsys.readouterr().err
+
+
+def test_ci_pytest_metrics_records_loaded_repo_modules_only_when_opted_in(tmp_path: Path) -> None:
+    """Zero-overhead sys.modules telemetry is emitted only when CI_TEST_METRICS_MODULES=1."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "core").mkdir()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "core" / "sample_telemetry_mod.py").write_text("X = 7\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_telemetry.py").write_text(
+        "import os\nfrom core.sample_telemetry_mod import X\n"
+        "def test_mod(tmp_path):\n    os.chdir(tmp_path)\n    assert X == 7\n",
+        encoding="utf-8",
+    )
+    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", tmp_path / "scripts/ci_unit_test_shards.py")
+    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", tmp_path / "scripts/ci_pytest_metrics.py")
+
+    def _run(opt_in: str) -> dict:
+        env = {
+            **os.environ,
+            "PYTHON": sys.executable,
+            "CI_UNIT_TEST_PREFORK": "1",
+            "CI_TEST_FILE_TIMEOUT_SECONDS": "15",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            "CI_TEST_METRICS_MODULES": opt_in,
+        }
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "1"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        records = [
+            json.loads(line.removeprefix("CI_TEST_METRICS "))
+            for line in res.stderr.splitlines()
+            if line.startswith("CI_TEST_METRICS ")
+        ]
+        assert len(records) == 1
+        return records[0]
+
+    default_record = _run("")
+    assert "loaded_repo_modules" not in default_record
+
+    master_record = _run("1")
+    loaded = master_record["loaded_repo_modules"]
+    assert isinstance(loaded, list)
+    assert loaded == sorted(set(loaded))
+    assert "core/sample_telemetry_mod.py" in loaded
+    assert "tests/test_telemetry.py" in loaded
+    assert all(path.endswith(".py") and not path.startswith("tests/e2e/") and ".venv" not in path for path in loaded)
+
+
+def test_lint_workflow_wires_tia_outputs_and_master_only_module_telemetry() -> None:
+    wf = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
+    changes_out = wf["jobs"]["changes"]["outputs"]
+    assert changes_out["unit_tia_mode"] == "${{ steps.scope.outputs.unit_tia_mode }}"
+    assert changes_out["unit_tia_files"] == "${{ steps.scope.outputs.unit_tia_files }}"
+
+    run_step = next(
+        s for s in wf["jobs"]["unit-test-shards"]["steps"]
+        if "scripts/ci_unit_test_lanes.py" in s.get("run", "")
+    )
+    assert run_step["env"]["CI_UNIT_TEST_SELECTED_FILES"] == "${{ needs.changes.outputs.unit_tia_files }}"
+    assert run_step["env"]["CI_TEST_METRICS_MODULES"] == "${{ github.event_name == 'push' && '1' || '' }}"
+
+
+def test_reverse_dependency_graph_ignores_scripts_routing_table_string_literals(tmp_path: Path) -> None:
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "scripts/ci_table.py", "TABLE = {'tests/test_unrelated.py', 'core/leaf_helper.py'}\n")
+    _write(repo, "tests/test_uses_table.py", "import scripts.ci_table\ndef test_t():\n    assert scripts.ci_table.TABLE\n")
+    rev = build_reverse_dependency_graph(repo)
+    assert "scripts/ci_table.py" not in rev.get("tests/test_unrelated.py", set())
+    assert "scripts/ci_table.py" not in rev.get("core/leaf_helper.py", set())
+    # Real import edges into scripts/ are still tracked.
+    assert "tests/test_uses_table.py" in rev.get("scripts/ci_table.py", set())
+
+
+def test_sibling_script_and_bare_filename_references_are_tracked(tmp_path: Path) -> None:
+    """Helpers executed by sibling filename (e.g. job_wrapper.py) connect to their consumers."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "core/tools/__init__.py", "")
+    _write(repo, "core/tools/child_script.py", "print('ok')\n")
+    _write(
+        repo,
+        "core/tools/parent_runner.py",
+        "from pathlib import Path\nSCRIPT = Path(__file__).with_name('child_script.py')\n",
+    )
+    _write(
+        repo,
+        "tests/test_parent_runner.py",
+        "from core.tools.parent_runner import SCRIPT\ndef test_script():\n    assert SCRIPT.name == 'child_script.py'\n",
+    )
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/tools/child_script.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected"
+    assert "tests/test_parent_runner.py" in plan.selected_files
+
+    # Real-repo regression for core/agent_core/tools/job_wrapper.py -> jobs.py -> test_bash.py.
+    real_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/agent_core/tools/job_wrapper.py"),
+        repo_root=ROOT,
+    )
+    assert real_plan.mode == "full" or "tests/agent_core/tools/test_bash.py" in real_plan.selected_files
+
+
+@pytest.mark.parametrize(
+    "mode_env",
+    [{"CI_UNIT_TEST_PREFORK": "1"}, {"CI_UNIT_TEST_NO_PREFORK": "1"}],
+)
+def test_selected_files_env_does_not_leak_into_nested_unit_runners(
+    tmp_path: Path, mode_env: dict[str, str]
+) -> None:
+    """Outer CI_UNIT_TEST_SELECTED_FILES is cleared before pytest so nested runners succeed."""
+    outer = tmp_path / "outer"
+    (outer / "tests").mkdir(parents=True)
+    (outer / "scripts").mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", outer / "scripts/ci_unit_test_shards.py")
+    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", outer / "scripts/ci_pytest_metrics.py")
+    (outer / "tests" / "test_unrelated_outer.py").write_text("def test_fail():\n    assert False\n", encoding="utf-8")
+    (outer / "tests" / "test_nested_runner.py").write_text(
+        "import os, pathlib, shutil, subprocess, sys\n"
+        f"ROOT_LANES = {str(ROOT / 'scripts/ci_unit_test_lanes.py')!r}\n"
+        f"ROOT_SHARDS = {str(ROOT / 'scripts/ci_unit_test_shards.py')!r}\n"
+        f"ROOT_METRICS = {str(ROOT / 'scripts/ci_pytest_metrics.py')!r}\n"
+        "def test_launches_nested_mini_repo(tmp_path):\n"
+        "    assert 'CI_UNIT_TEST_SELECTED_FILES' not in os.environ\n"
+        "    (tmp_path / 'tests').mkdir()\n"
+        "    (tmp_path / 'scripts').mkdir()\n"
+        "    shutil.copyfile(ROOT_SHARDS, tmp_path / 'scripts/ci_unit_test_shards.py')\n"
+        "    shutil.copyfile(ROOT_METRICS, tmp_path / 'scripts/ci_pytest_metrics.py')\n"
+        "    (tmp_path / 'tests/test_inner.py').write_text('def test_inner():\\n    assert True\\n', encoding='utf-8')\n"
+        "    res = subprocess.run(\n"
+        "        [sys.executable, ROOT_LANES, '0', '1', '1'],\n"
+        "        cwd=tmp_path,\n"
+        "        env={**os.environ, 'PYTHON': sys.executable, 'CI_UNIT_TEST_PREFORK': '1', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1', 'PYTEST_ADDOPTS': ''},\n"
+        "        capture_output=True,\n"
+        "        text=True,\n"
+        "        timeout=30,\n"
+        "    )\n"
+        "    assert res.returncode == 0, res.stdout + res.stderr\n"
+        "    assert 'test_inner PASSED' in res.stdout\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHON": sys.executable,
+        "CI_UNIT_TEST_SELECTED_FILES": json.dumps(["tests/test_nested_runner.py"]),
+        "CI_TEST_FILE_TIMEOUT_SECONDS": "25",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+        **mode_env,
+    }
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "4"],
+        cwd=outer,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "test_launches_nested_mini_repo PASSED" in res.stdout
+    assert "test_unrelated_outer.py" not in res.stdout

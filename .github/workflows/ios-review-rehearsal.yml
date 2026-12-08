@@ -386,6 +386,7 @@ jobs:
           umask 077
           status=failed
           scan=unknown
+          scan_reason=other
           child=
           interrupted=0
           wait_for_exit() {
@@ -426,8 +427,10 @@ jobs:
             # A second cancellation must not interrupt cleanup or turn the job green.
             trap 'interrupted=1' INT TERM HUP
             unset TEST_RUNNER_REHEARSAL_PASSWORD
+            # Cleanup errors override a prior scanner verdict; never publish its staged report.
+            local cleanup_failed=0
             if [[ -n "$child" ]] && ! stop_child "$child"; then
-              scan=unknown
+              cleanup_failed=1
               status=failed
             fi
             # Stop writers before unlinking evidence. The final always() sweep
@@ -436,28 +439,32 @@ jobs:
             simctl_bounded uninstall "$SIMULATOR_ID" bot.avibe.ios || true
             simctl_bounded shutdown "$SIMULATOR_ID" || true
             if simctl_bounded delete "$SIMULATOR_ID"; then
-              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || scan=unknown
+              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || cleanup_failed=1
             else
-              scan=unknown
+              cleanup_failed=1
               status=failed
             fi
             local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/password-verdict")
-            if (( interrupted )) || [[ "$scan" != false ]]; then
+            if (( interrupted || cleanup_failed )) || [[ "$scan" != false ]]; then
               evidence+=("$PRIVATE_DIR/public-report.log")
             fi
-            rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || scan=unknown
+            rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || cleanup_failed=1
             if evidence_remains "${evidence[@]}"; then
               # Re-sweep on a late write; do not publish after incomplete cleanup.
-              scan=unknown
+              cleanup_failed=1
               rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || true
               if evidence_remains "${evidence[@]}"; then status=failed; fi
             fi
-            if (( interrupted )); then scan=unknown; status=failed; fi
+            if (( interrupted )); then status=failed; fi
+            if (( interrupted || cleanup_failed )); then scan=unknown; scan_reason=cleanup_overwrote; fi
             if [[ "$scan" != false ]]; then
-              rm -f -- "$PRIVATE_DIR/public-report.log" >/dev/null 2>&1 || scan=unknown
+              rm -f -- "$PRIVATE_DIR/public-report.log" >/dev/null 2>&1 || scan_reason=cleanup_overwrote
             fi
             printf '[rehearsal] password_in_public_output=%s\n' "$scan"
             printf 'password_scan=%s\n' "$scan" >> "$GITHUB_OUTPUT" || exit 1
+            if [[ "$scan" != false ]]; then
+              printf 'password_scan_reason=%s\n' "$scan_reason" >> "$GITHUB_OUTPUT" || exit 1
+            fi
             [[ "$scan" == false && "$status" == passed ]] || exit 1
           }
           trap 'cleanup 2>/dev/null' EXIT
@@ -484,11 +491,19 @@ jobs:
           child=
           unset TEST_RUNNER_REHEARSAL_PASSWORD
           value=
-          IFS= read -r value < "$PRIVATE_DIR/password-verdict" || true
-          case "$scan_exit:$value" in
-            0:false) scan=false ;;
-            1:true) scan=true ;;
-          esac
+          scan_reason=scanner_crashed
+          # Require exactly one terminated verdict line. Only fixed literals leave this shell.
+          if [[ -f "$PRIVATE_DIR/password-verdict" ]] && IFS= read -r value < "$PRIVATE_DIR/password-verdict" \
+              && /usr/bin/cmp -s "$PRIVATE_DIR/password-verdict" <(printf '%s\n' "$value"); then
+            case "$scan_exit:$value" in
+              0:false) scan=false ;;
+              1:true) scan=true; scan_reason=password_found ;;
+              '1:unknown raw_log_missing') scan_reason=raw_log_missing ;;
+              '1:unknown raw_log_unreadable') scan_reason=raw_log_unreadable ;;
+              '1:unknown scanner_crashed') scan_reason=scanner_crashed ;;
+              '1:unknown other') scan_reason=other ;;
+            esac
+          fi
 
       - name: Report the rehearsal (closed alphabet)
         if: ${{ inputs.credential_run && always() && !cancelled() && steps.password-preflight.outcome != 'skipped' }}
@@ -497,10 +512,11 @@ jobs:
           PREFLIGHT: ${{ steps.password-preflight.outcome }}
           VOICE_STATUS: ${{ steps.voice-transcribe.outcome }}
           PASSWORD_SCAN: ${{ steps.signin.outputs.password_scan }}
+          PASSWORD_SCAN_REASON: ${{ steps.signin.outputs.password_scan_reason }}
         run: |
           set -euo pipefail
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" report \
-            "$PRIVATE_DIR" "$PREFLIGHT" "$VOICE_STATUS" "$PASSWORD_SCAN" 2>/dev/null
+            "$PRIVATE_DIR" "$PREFLIGHT" "$VOICE_STATUS" "$PASSWORD_SCAN" "$PASSWORD_SCAN_REASON" 2>/dev/null
 
       - name: Remove the signed-in App, simulator, and private evidence
         if: ${{ always() }}
