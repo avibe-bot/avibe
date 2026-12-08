@@ -306,7 +306,7 @@ jobs:
 
       - name: Sign in and run the prebuilt Send probe sequentially
         id: probe
-        timeout-minutes: 44
+        timeout-minutes: 60
         env:
           TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
           TEST_RUNNER_GATE_PASSWORD: ${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}
@@ -322,7 +322,7 @@ jobs:
           raw="$work/raw.log"
           bundle="$work/Probe.xcresult"
           uuid_pattern='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
-          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3}) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|conversation|composer|keyboard|send|confirmation))'
+          fields='keyboard=(true|false) send_found=(true|false) send_enabled=(true|false) send_hittable=(true|false) intersects_keyboard=(true|false|unknown) inside_viewport=(true|false|unknown) tap=(hittable|coordinate|none) sent=(true|false|unknown) screen_w=(0|[1-9][0-9]{0,3}) screen_h=(0|[1-9][0-9]{0,3}) (verdict=(reachable|covered|not_found)|verdict=blocked stage=(config|geometry|sign-in|open-instance|composer|keyboard|send|confirmation)|verdict=blocked stage=(main_bot_tab|conversation_marker) main_bot_buttons=[0-9] bar_buttons=(0|[1-9][0-9]?))'
 
           run_bounded() {
             /usr/bin/python3 -I - "$@" <<'BOUNDED'
@@ -343,14 +343,76 @@ jobs:
           BOUNDED
           }
 
+          wait_simulator_settled() {
+            /usr/bin/python3 -I - "$1" "$2" >/dev/null 2>&1 <<'SETTLE'
+          import json
+          import os
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          target = sys.argv[1].upper()
+          deadline = time.monotonic() + int(sys.argv[2])
+          while True:
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                  sys.exit(1)
+              timeout = min(15.0, remaining)
+              try:
+                  with subprocess.Popen(
+                      ["/usr/bin/xcrun", "simctl", "list", "devices", "--json"],
+                      stdin=subprocess.DEVNULL,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,
+                      start_new_session=True,
+                  ) as child:
+                      try:
+                          stdout, _ = child.communicate(timeout=timeout)
+                          returncode = child.returncode
+                      except subprocess.TimeoutExpired:
+                          try:
+                              os.killpg(child.pid, signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
+                          child.communicate()
+                          stdout = b""
+                          returncode = 124
+                  if returncode == 0:
+                      data = json.loads(stdout.decode("utf-8"))
+                      devices = data.get("devices") if isinstance(data, dict) else None
+                      if isinstance(devices, dict):
+                          states = [
+                              str(item.get("state", "")).strip().lower()
+                              for group in devices.values()
+                              if isinstance(group, list)
+                              for item in group
+                              if isinstance(item, dict) and str(item.get("udid", "")).upper() == target
+                          ]
+                          if all(state == "shutdown" for state in states):
+                              sys.exit(0)
+              except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                  pass
+              sleep_for = min(2.0, deadline - time.monotonic())
+              if sleep_for <= 0:
+                  sys.exit(1)
+              time.sleep(sleep_for)
+          SETTLE
+          }
+
           blocked() {
             printf '[send-probe] device=%s keyboard=false send_found=false send_enabled=false send_hittable=false intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=0 screen_h=0 verdict=blocked stage=%s\n' "$device" "$1" > "$work/$device.record"
           }
           clean_device() {
             rm -rf "$raw" "$bundle"
             if [[ "$sim" =~ $uuid_pattern ]]; then
-              run_bounded 20 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-              if run_bounded 40 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1; then
+              prev_sim="$sim"
+              run_bounded 60 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+              run_bounded 60 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+              if run_bounded 60 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1 || {
+                sleep 10
+                run_bounded 60 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1
+              }; then
                 rm -f "$work/$device.sim"
               fi
             fi
@@ -358,6 +420,7 @@ jobs:
           }
 
           sim=""
+          prev_sim=""
           trap clean_device EXIT
           trap 'exit 1' INT TERM
           for device in iphone-17e iphone-18-pro-max ipad-a16; do
@@ -373,15 +436,33 @@ jobs:
             fi
             sim="$(< "$work/$device.target")"
             if ! [[ "$sim" =~ $uuid_pattern ]]; then
-              blocked simulator
+              blocked simulator_target
               sim=""
               continue
             fi
+            if [[ -n "$prev_sim" ]]; then
+              if ! wait_simulator_settled "$prev_sim" 60; then
+                blocked simulator_boot
+                sim=""
+                continue
+              fi
+              prev_sim=""
+            fi
             printf '%s\n' "$sim" > "$work/$device.sim"
-            run_bounded 20 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-            if ! run_bounded 40 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1 ||
-               ! run_bounded 150 /usr/bin/xcrun simctl bootstatus "$sim" -b >/dev/null 2>&1; then
-              blocked simulator
+            run_bounded 60 /usr/bin/xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+            if ! run_bounded 60 /usr/bin/xcrun simctl erase "$sim" >/dev/null 2>&1; then
+              blocked simulator_erase
+              clean_device
+              continue
+            fi
+            boot_status=0
+            run_bounded 150 /usr/bin/xcrun simctl bootstatus "$sim" -b >/dev/null 2>&1 || boot_status=$?
+            if [[ "$boot_status" == 124 ]]; then
+              blocked simulator_boot_timeout
+              clean_device
+              continue
+            elif [[ "$boot_status" != 0 ]]; then
+              blocked simulator_boot
               clean_device
               continue
             fi
@@ -427,7 +508,7 @@ jobs:
 
       - name: Clean up private files and any remaining probe simulators
         if: ${{ always() }}
-        timeout-minutes: 5
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           /usr/bin/python3 -I - "$RUNNER_TEMP/ios-send-probe" <<'CLEANUP'
@@ -435,6 +516,7 @@ jobs:
           import shutil
           import subprocess
           import sys
+          import time
           from pathlib import Path
 
           work = Path(sys.argv[1])
@@ -473,8 +555,13 @@ jobs:
                   print(f"[send-probe-cleanup] device={device} status=invalid", flush=True)
                   errors = True
                   continue
-              simctl(["shutdown", sim], 20)
-              if not simctl(["erase", sim], 40):
+              simctl(["shutdown", sim], 60)
+              simctl(["shutdown", sim], 60)
+              erased = simctl(["erase", sim], 60)
+              if not erased:
+                  time.sleep(10)
+                  erased = simctl(["erase", sim], 60)
+              if not erased:
                   print(f"[send-probe-cleanup] device={device} status=erase_failed", flush=True)
                   errors = True
           sys.exit(int(errors))

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
@@ -15,6 +18,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "ios/scripts/send_probe.py"
 WORKFLOW = ROOT / ".github/workflows/ios-send-probe.yml"
+SWIFT_TEST = ROOT / "ios/AvibeRealGateUITests/SendProbeUITests.swift"
 SPEC = importlib.util.spec_from_file_location("send_probe", SCRIPT)
 assert SPEC and SPEC.loader
 probe = importlib.util.module_from_spec(SPEC)
@@ -30,6 +34,9 @@ PREFLIGHT_BLOCK = (
     "[send-probe] device=iphone-17e keyboard=false send_found=false send_enabled=false send_hittable=false "
     "intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=390 screen_h=844 "
     "verdict=blocked stage=sign-in"
+)
+CONVERSATION_BLOCK = PREFLIGHT_BLOCK.replace(
+    "stage=sign-in", "stage=main_bot_tab main_bot_buttons=1 bar_buttons=12"
 )
 INVALID = PREFLIGHT_BLOCK.replace("390", "0").replace("844", "0").replace("sign-in", "invalid")
 
@@ -70,6 +77,14 @@ def test_all_three_normal_taps_must_be_proved_and_exit_green(capsys, tmp_path):
     PREFLIGHT_BLOCK,
     PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=open-instance"),
     PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=unavailable").replace("390", "0").replace("844", "0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator_target").replace("390", "0").replace("844", "0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator_erase").replace("390", "0").replace("844", "0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator_boot").replace("390", "0").replace("844", "0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator_boot_timeout").replace("390", "0").replace("844", "0"),
+    CONVERSATION_BLOCK,
+    CONVERSATION_BLOCK.replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=0 bar_buttons=0"),
+    CONVERSATION_BLOCK.replace("stage=main_bot_tab", "stage=conversation_marker")
+    .replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=9 bar_buttons=99"),
     PREFLIGHT_BLOCK.replace("keyboard=false", "keyboard=true").replace("verdict=blocked stage=sign-in", "verdict=not_found"),
 ])
 def test_every_nonreachable_observation_is_reported_before_red(capsys, tmp_path, line):
@@ -85,13 +100,24 @@ def check_expected_red(line: str) -> list[str]:
     return [line, *(PASS.replace(DEVICES[0], d) for d in DEVICES[1:]), "[send-probe] all_reachable=false"]
 
 
-@pytest.mark.parametrize("original", [*PASS.split()[1:], "stage=sign-in"])
+@pytest.mark.parametrize("original", [
+    *PASS.split()[1:],
+    "stage=sign-in",
+    "stage=main_bot_tab",
+    "main_bot_buttons=1",
+    "bar_buttons=12",
+])
 @pytest.mark.parametrize("poison", [
     "private@example.test", "https://demo.example.test", "/private/apple/result", "DEADBEEF-1234-4321-ABCD-0123456789AB",
     "::warning::label and credential", "SECRET", "true\r", "true\n::warning::private", "true✨",
 ])
 def test_every_printed_field_rejects_poison(original, poison, capsys, tmp_path):
-    source = PREFLIGHT_BLOCK if original.startswith("stage=") else PASS
+    if original in {"stage=main_bot_tab", "main_bot_buttons=1", "bar_buttons=12"}:
+        source = CONVERSATION_BLOCK
+    elif original.startswith("stage="):
+        source = PREFLIGHT_BLOCK
+    else:
+        source = PASS
     name = original.split("=")[0]
     with_records(tmp_path, source.replace(original, f"{name}={poison}"))
     assert check_report(capsys, tmp_path, expected=1)[0] == INVALID
@@ -103,7 +129,23 @@ def test_every_printed_field_rejects_poison(original, poison, capsys, tmp_path):
     PASS.replace("send_hittable=true", "send_hittable=false"), PASS.replace("tap=hittable", "tap=coordinate"),
     PASS.replace("sent=true", "sent=unknown"), PASS.replace("tap=hittable", "tap=none"),
     PASS.replace("device=iphone-17e", "device=ipad-a16"), PASS + " stage=sign-in",
+    PASS + " main_bot_buttons=0 bar_buttons=0",
     PREFLIGHT_BLOCK.removesuffix(" stage=sign-in"), PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=sign-out"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator").replace("390", "0").replace("844", "0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation main_bot_buttons=0 bar_buttons=0"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=main_bot_tab"),
+    PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=conversation_marker"),
+    PREFLIGHT_BLOCK + " main_bot_buttons=0 bar_buttons=0",
+    CONVERSATION_BLOCK.replace("390", "0").replace("844", "0"),
+    CONVERSATION_BLOCK.replace("main_bot_buttons=1", "main_bot_buttons=10"),
+    CONVERSATION_BLOCK.replace("main_bot_buttons=1", "main_bot_buttons=-1"),
+    CONVERSATION_BLOCK.replace("main_bot_buttons=1", "main_bot_buttons=01"),
+    CONVERSATION_BLOCK.replace("bar_buttons=12", "bar_buttons=100"),
+    CONVERSATION_BLOCK.replace("bar_buttons=12", "bar_buttons=-1"),
+    CONVERSATION_BLOCK.replace("bar_buttons=12", "bar_buttons=05"),
+    CONVERSATION_BLOCK.removesuffix(" bar_buttons=12"),
+    CONVERSATION_BLOCK.replace(" main_bot_buttons=1", ""),
     PASS.replace("verdict=reachable", "verdict=covered"), PASS.replace("screen_w=390", "screen_w=0"),
     PASS.replace("screen_w=390 screen_h=844", "screen_w=0 screen_h=0"),
     PASS.replace("screen_h=844", "screen_h=9999"), PASS.replace("screen_h=844", "screen_h=0390"),
@@ -154,13 +196,52 @@ def test_allowlist_and_secret_step_regex_match_report_contract():
     assert "-only-testing:AvibeRealGateUITests/SendProbeUITests/testSendWithKeyboardUp" in body
     assert "grep -aEx" in body
     fields = re.search(r"^fields='([^']+)'$", body, re.MULTILINE)[1]
-    grammar = re.compile(r"\[send-probe\] device=iphone-17e " + fields)
-    assert grammar.fullmatch(PASS) and grammar.fullmatch(PREFLIGHT_BLOCK)
-    for field in PASS.split()[1:]:
-        assert not grammar.fullmatch(PASS.replace(field, field + "PRIVATE"))
-    assert not grammar.fullmatch("prefix " + PASS)
-    assert not grammar.fullmatch(PASS + " trailing")
+    pattern = r"\[send-probe\] device=iphone-17e " + fields
+    grammar = re.compile(pattern)
+    marker_block = CONVERSATION_BLOCK.replace("stage=main_bot_tab", "stage=conversation_marker")
+    valid_lines = [
+        PASS,
+        PREFLIGHT_BLOCK,
+        CONVERSATION_BLOCK,
+        CONVERSATION_BLOCK.replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=0 bar_buttons=0"),
+        marker_block.replace("main_bot_buttons=1 bar_buttons=12", "main_bot_buttons=9 bar_buttons=99"),
+    ]
+    invalid_lines = [
+        *(PASS.replace(field, field + "PRIVATE") for field in PASS.split()[1:]),
+        CONVERSATION_BLOCK.replace("main_bot_buttons=1", "main_bot_buttons=10"),
+        CONVERSATION_BLOCK.replace("main_bot_buttons=1", "main_bot_buttons=00"),
+        CONVERSATION_BLOCK.replace("bar_buttons=12", "bar_buttons=100"),
+        CONVERSATION_BLOCK.replace("bar_buttons=12", "bar_buttons=05"),
+        CONVERSATION_BLOCK.replace("stage=main_bot_tab", "stage=conversation"),
+        PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=main_bot_tab"),
+        PREFLIGHT_BLOCK.replace("stage=sign-in", "stage=simulator_boot"),
+        PREFLIGHT_BLOCK + " main_bot_buttons=0 bar_buttons=0",
+        "prefix " + PASS,
+        PASS + " trailing",
+    ]
+    for line in valid_lines:
+        assert grammar.fullmatch(line), line
+        grep = subprocess.run(
+            ["grep", "-aEx", pattern], input=line + "\n", text=True, capture_output=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        assert grep.returncode == 0 and grep.stdout == line + "\n", line
+    for line in invalid_lines:
+        assert not grammar.fullmatch(line), line
+        grep = subprocess.run(
+            ["grep", "-aEx", pattern], input=line + "\n", text=True, capture_output=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        assert grep.returncode != 0 and grep.stdout == "", line
     assert not grammar.fullmatch(PREFLIGHT_BLOCK + "\nsecret")
+    multiline_grep = subprocess.run(
+        ["grep", "-aEx", pattern], input=PREFLIGHT_BLOCK + "\nsecret\n", text=True, capture_output=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    assert multiline_grep.returncode == 0 and multiline_grep.stdout == PREFLIGHT_BLOCK + "\n"
+    swift_source = SWIFT_TEST.read_text(encoding="utf-8")
+    for token in ("main_bot_tab", "conversation_marker", "main_bot_buttons=", "bar_buttons="):
+        assert token in swift_source
 
 
 def workflow_python(delimiter: str) -> str:
@@ -203,21 +284,254 @@ def test_cleanup_removes_private_data_before_bounded_attempts_and_continues_on_t
     for n, device in enumerate(DEVICES, 1):
         (work / f"{device}.sim").write_text(f"{n:08d}-1234-4321-ABCD-0123456789AB\n")
     calls = []
+    sleeps = []
 
     def run_stub(argv, **kwargs):
         assert not work.exists()
         calls.append((argv[2], argv[3][7], kwargs["timeout"]))
-        if len(calls) == 2:
-            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        # Device 1: both erases fail (first times out, retry exits 1) -> erase_failed.
+        if argv[2] == "erase" and argv[3][7] == "1":
+            if sum(1 for action, dev, _ in calls if action == "erase" and dev == "1") == 1:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return subprocess.CompletedProcess(argv, 1)
+        # Device 2: first erase fails, retry after 10s succeeds -> no erase_failed.
+        if argv[2] == "erase" and argv[3][7] == "2":
+            if sum(1 for action, dev, _ in calls if action == "erase" and dev == "2") == 1:
+                return subprocess.CompletedProcess(argv, 1)
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(subprocess, "run", run_stub)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     monkeypatch.setattr(sys, "argv", ["cleanup", str(work)])
     with pytest.raises(SystemExit) as exit_result:
         exec(compile(workflow_python("CLEANUP"), "<workflow cleanup>", "exec"), {})
     assert exit_result.value.code == 1
-    assert calls == [(action, str(n), seconds) for n in range(1, 4) for action, seconds in [("shutdown", 20), ("erase", 40)]]
+    assert calls == [
+        ("shutdown", "1", 60), ("shutdown", "1", 60), ("erase", "1", 60), ("erase", "1", 60),
+        ("shutdown", "2", 60), ("shutdown", "2", 60), ("erase", "2", 60), ("erase", "2", 60),
+        ("shutdown", "3", 60), ("shutdown", "3", 60), ("erase", "3", 60),
+    ]
+    assert sleeps == [10, 10]
     assert capsys.readouterr().out == "[send-probe-cleanup] device=iphone-17e status=erase_failed\n"
+
+
+def test_wait_simulator_settled_polls_silently_until_shutdown_or_deadline(monkeypatch, capsys):
+    target = "00000001-1234-4321-ABCD-0123456789AB"
+    script = compile(workflow_python("SETTLE"), "<workflow settle>", "exec")
+
+    def run_settle(responses, *, budget=60):
+        idx = 0
+        now = [0.0]
+        killed = []
+
+        class FakePopen:
+            def __init__(self, argv, **kwargs):
+                assert argv == ["/usr/bin/xcrun", "simctl", "list", "devices", "--json"]
+                assert kwargs["start_new_session"] is True
+                self.pid = 4242
+                self.returncode = 0
+                self._response = responses[min(idx, len(responses) - 1)]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def communicate(self, timeout=None):
+                nonlocal idx
+                if timeout is not None:
+                    idx += 1
+                    if self._response == "timeout":
+                        now[0] += timeout
+                        raise subprocess.TimeoutExpired(["simctl"], timeout)
+                if isinstance(self._response, tuple):
+                    self.returncode, payload = self._response
+                    return payload, b""
+                return b"", b""
+
+        def fake_sleep(seconds):
+            now[0] += seconds
+
+        monkeypatch.setattr(subprocess, "Popen", FakePopen)
+        monkeypatch.setattr(os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(time, "sleep", fake_sleep)
+        monkeypatch.setattr(sys, "argv", ["settle", target.lower(), str(budget)])
+        with pytest.raises(SystemExit) as exit_result:
+            exec(script, {})
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == ""
+        return exit_result.value.code, killed
+
+    def payload(state: str) -> bytes:
+        return json.dumps({
+            "devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [{"udid": target, "state": state}]}
+        }).encode("utf-8")
+
+    # Polls across Booted -> Shutting Down -> transient failure/malformed JSON -> Shutdown and exits 0.
+    code, killed = run_settle([
+        (0, payload("Booted")),
+        (0, payload("Shutting Down")),
+        (0, b"[]"),
+        (1, b""),
+        (0, payload("Shutdown")),
+    ])
+    assert code == 0 and killed == []
+
+    # Never leaves Booted/timeout within budget -> kills process group on timeout and exits 1.
+    code, killed = run_settle(["timeout", (0, payload("Booted"))], budget=20)
+    assert code == 1 and killed and killed[0][0] == 4242
+
+
+def _make_executable(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def _run_probe_shell_scenario(tmp_path: Path, targets: dict[str, str], xcrun_body: str, xcodebuild_body: str):
+    config = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    step = next(s for s in config["jobs"]["send-probe"]["steps"] if s.get("id") == "probe")
+    work = tmp_path / "ios-send-probe"
+    work.mkdir()
+    (work / "origin").write_text("https://health-demo-app.avibe.bot", encoding="ascii")
+    (work / "spec").write_text(str(work / "fake.xctestrun"), encoding="ascii")
+    for device, udid in targets.items():
+        (work / f"{device}.target").write_text(udid, encoding="ascii")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_xcrun = bin_dir / "xcrun"
+    fake_xcodebuild = bin_dir / "xcodebuild"
+    fake_sleep = bin_dir / "sleep"
+    _make_executable(fake_xcrun, xcrun_body)
+    _make_executable(fake_xcodebuild, xcodebuild_body)
+    _make_executable(fake_sleep, "#!/bin/sh\nexit 0\n")
+
+    script = (
+        step["run"]
+        .replace("/usr/bin/xcrun", str(fake_xcrun))
+        .replace("/usr/bin/xcodebuild", str(fake_xcodebuild))
+        .replace("/usr/bin/python3", sys.executable)
+        .replace("sleep 10", f"{fake_sleep} 10")
+        .replace('wait_simulator_settled "$prev_sim" 60', 'wait_simulator_settled "$prev_sim" 1')
+        .replace("time.sleep(sleep_for)", "time.sleep(min(0.05, sleep_for))")
+    )
+    env = {
+        **os.environ,
+        "RUNNER_TEMP": str(tmp_path),
+        "TEST_RUNNER_GATE_EMAIL": "ci@example.test",
+        "TEST_RUNNER_GATE_PASSWORD": "secret",
+    }
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        env=env, text=True, capture_output=True, check=False,
+    )
+    return work, result
+
+
+def test_probe_shell_splits_simulator_stages_and_retries_cleanup(tmp_path, capsys):
+    sim1 = "00000001-1234-4321-ABCD-0123456789AB"
+    sim2 = "00000002-1234-4321-ABCD-0123456789AB"
+    sim3 = "00000003-1234-4321-ABCD-0123456789AB"
+    log = tmp_path / "xcrun.log"
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"sim1_erases": 0, "sim1_lists": 0}), encoding="utf-8")
+
+    xcrun_body = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+log = Path({str(log)!r})
+state_path = Path({str(state)!r})
+state = json.loads(state_path.read_text())
+args = sys.argv[1:]
+with log.open("a") as f:
+    f.write(" ".join(args) + "\\n")
+if args[:4] == ["simctl", "list", "devices", "--json"]:
+    state["sim1_lists"] += 1
+    state_path.write_text(json.dumps(state))
+    sim1_state = "Booted" if state["sim1_lists"] == 1 else ("Shutting Down" if state["sim1_lists"] == 2 else "Shutdown")
+    print(json.dumps({{"devices": {{"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+        {{"udid": {sim1!r}, "state": sim1_state}},
+        {{"udid": {sim2!r}, "state": "Shutdown"}},
+        {{"udid": {sim3!r}, "state": "Shutdown"}},
+    ]}}}}))
+    sys.exit(0)
+if args[:2] == ["simctl", "erase"]:
+    if args[2] == {sim1!r}:
+        state["sim1_erases"] += 1
+        state_path.write_text(json.dumps(state))
+        # Pre-test erase (#1) succeeds; first clean_device erase (#2) fails; retry (#3) succeeds.
+        sys.exit(1 if state["sim1_erases"] == 2 else 0)
+    if args[2] == {sim2!r}:
+        sys.exit(1)
+if args[:2] == ["simctl", "bootstatus"] and args[2] == {sim3!r}:
+    sys.exit(124)
+sys.exit(0)
+"""
+    xcodebuild_body = f"""#!{sys.executable}
+import os, sys
+dev = os.environ["TEST_RUNNER_SEND_PROBE_DEVICE"]
+print(f"[send-probe] device={{dev}} keyboard=false send_found=false send_enabled=false send_hittable=false "
+      f"intersects_keyboard=unknown inside_viewport=unknown tap=none sent=unknown screen_w=390 screen_h=844 "
+      f"verdict=blocked stage=main_bot_tab main_bot_buttons=0 bar_buttons=12")
+sys.exit(0)
+"""
+    work, result = _run_probe_shell_scenario(
+        tmp_path,
+        {"iphone-17e": sim1, "iphone-18-pro-max": sim2, "ipad-a16": sim3},
+        xcrun_body,
+        xcodebuild_body,
+    )
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    assert not (work / "iphone-17e.sim").exists()
+    lines = check_report(capsys, work, expected=1)
+    assert lines[0].endswith("screen_w=390 screen_h=844 verdict=blocked stage=main_bot_tab main_bot_buttons=0 bar_buttons=12")
+    assert lines[1].endswith("screen_w=0 screen_h=0 verdict=blocked stage=simulator_erase")
+    assert lines[2].endswith("screen_w=0 screen_h=0 verdict=blocked stage=simulator_boot_timeout")
+    xcrun_calls = log.read_text(encoding="utf-8").splitlines()
+    # sim1 clean_device ran two shutdowns and retried erase after failure.
+    assert xcrun_calls.count(f"simctl shutdown {sim1}") == 3
+    assert xcrun_calls.count(f"simctl erase {sim1}") == 3
+
+
+def test_probe_shell_blocks_bad_target_boot_failure_and_unsettled_previous_sim(tmp_path, capsys):
+    sim2 = "00000002-1234-4321-ABCD-0123456789AB"
+    sim3 = "00000003-1234-4321-ABCD-0123456789AB"
+    log = tmp_path / "xcrun.log"
+    xcrun_body = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(log)!r}).open("a") as f:
+    f.write(" ".join(args) + "\\n")
+if args[:4] == ["simctl", "list", "devices", "--json"]:
+    print(json.dumps({{"devices": {{"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+        {{"udid": {sim2!r}, "state": "Booted"}},
+        {{"udid": {sim3!r}, "state": "Shutdown"}},
+    ]}}}}))
+    sys.exit(0)
+if args[:2] == ["simctl", "bootstatus"] and args[2] == {sim2!r}:
+    sys.exit(1)
+sys.exit(0)
+"""
+    xcodebuild_body = "#!/bin/sh\nexit 1\n"
+    work, result = _run_probe_shell_scenario(
+        tmp_path,
+        {"iphone-17e": "not-a-uuid", "iphone-18-pro-max": sim2, "ipad-a16": sim3},
+        xcrun_body,
+        xcodebuild_body,
+    )
+    assert result.returncode == 0
+    assert result.stdout == "" and result.stderr == ""
+    lines = check_report(capsys, work, expected=1)
+    assert lines[0].endswith("screen_w=0 screen_h=0 verdict=blocked stage=simulator_target")
+    assert lines[1].endswith("screen_w=0 screen_h=0 verdict=blocked stage=simulator_boot")
+    assert lines[2].endswith("screen_w=0 screen_h=0 verdict=blocked stage=simulator_boot")
+    xcrun_calls = log.read_text(encoding="utf-8").splitlines()
+    # sim3 was never erased or booted because sim2 never settled.
+    assert not any(sim3 in call for call in xcrun_calls)
 
 
 def test_existing_ipad_is_required_and_report_preserves_observed_size(tmp_path, capsys):
