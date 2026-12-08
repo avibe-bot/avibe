@@ -21,21 +21,36 @@ const hold = vi.hoisted(() => ({
     startsAtRecognition?: () => boolean;
   },
   phase: 'idle',
+  over: 'home',
+  settleFor: null as 'send' | 'edit' | null,
+  editText: '',
   progress: 0,
+  sendLocked: vi.fn(),
+  cancelLocked: vi.fn(),
+  editLocked: vi.fn(),
+  sendEdited: vi.fn(),
+  cancelEdit: vi.fn(),
+  startLocked: vi.fn(),
 }));
 vi.mock('../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../context/ApiContext')>()),
   useApi: () => api,
 }));
-vi.mock('./voice/useHoldToTalk', () => ({
+vi.mock('./voice/useHoldToTalk', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./voice/useHoldToTalk')>()),
   useHoldToTalk: (options: NonNullable<typeof hold.options>) => {
     hold.options = options;
     return {
-      phase: hold.phase, interruptReason: null, text: '', stash: '', seconds: 0, progress: hold.progress, outcome: null,
+      phase: hold.phase, over: hold.over, settleFor: hold.settleFor, interruptReason: null,
+      text: '', stash: '', editText: hold.editText, setEditText: vi.fn(),
+      seconds: 0, progress: hold.progress, outcome: null, canUndoCancel: false, geo: null, pointer: 'touch',
       // The hold has answered every pointer press here: it spends the click that follows.
       available: true, holdable: true, canRetry: false,
       bind: { onClick: (event: { detail: number; preventDefault: () => void }) => { if (event.detail !== 0) event.preventDefault(); } },
-      sendInterrupted: () => {}, retry: () => {}, discard: () => {}, dismiss: () => {},
+      sendInterrupted: () => {}, sendLocked: hold.sendLocked, cancelLocked: hold.cancelLocked,
+      editLocked: hold.editLocked, undoCancel: () => {}, sendEdited: hold.sendEdited,
+      cancelEdit: hold.cancelEdit, startLocked: hold.startLocked,
+      retry: () => {}, discard: () => {}, dismiss: () => {},
     };
   },
 }));
@@ -81,13 +96,13 @@ const inbox = (unreadBySession: Record<string, number>) => ({ unreadBySession })
 
 const ChatProbe = () => <div data-testid="chat">{useParams().sessionId}</div>;
 
-function barView(state: BotsState, unread: Record<string, number> = {}, onNewSession?: () => void) {
+function barView(state: BotsState, unread: Record<string, number> = {}, onNewSession?: () => void, barHidden = false) {
   return (
     <BotsContext.Provider value={state}>
       <WorkbenchInboxContext.Provider value={inbox(unread)}>
         <MemoryRouter initialEntries={['/projects']}>
           <Routes>
-            <Route path="/projects" element={<WorkbenchMobileTabBar items={[{ to: '/inbox', label: 'nav.inbox', icon: Inbox }]} onNewSession={onNewSession} />} />
+            <Route path="/projects" element={<WorkbenchMobileTabBar items={[{ to: '/inbox', label: 'nav.inbox', icon: Inbox }]} barHidden={barHidden} onNewSession={onNewSession} />} />
             <Route path="/chat/:sessionId" element={<ChatProbe />} />
           </Routes>
         </MemoryRouter>
@@ -105,6 +120,9 @@ afterEach(() => {
   vi.clearAllMocks();
   hold.options = null;
   hold.phase = 'idle';
+  hold.over = 'home';
+  hold.settleFor = null;
+  hold.editText = '';
   hold.progress = 0;
 });
 
@@ -195,5 +213,33 @@ describe('WorkbenchMobileTabBar', () => {
     expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'appShell.newSession' }));
     expect(onNewSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('turns the avatar into Send while locked, hides the tab bar while editing in place, and offers hands-free start for VoiceOver', () => {
+    const { rerender } = renderBar(bots({}), {}, vi.fn());
+    fireEvent.click(screen.getByRole('button', { name: 'voice.recordHandsFreeTo:{"name":"Vibey"}' }));
+    expect(hold.startLocked).toHaveBeenCalledTimes(1);
+
+    hold.phase = 'locked';
+    rerender(barView(bots({}), {}, vi.fn()));
+    const sendBtn = screen.getByRole('button', { name: 'voice.send' });
+    fireEvent.click(sendBtn, { detail: 0 });
+    expect(hold.sendLocked).toHaveBeenCalledTimes(1);
+    // Sibling nav tabs are inerted/dimmed while locked so taps and keyboard focus cannot navigate away over the overlay.
+    const nav = document.querySelector('[data-mobile-tab-bar]')!;
+    expect(nav.querySelectorAll('[inert]').length).toBeGreaterThanOrEqual(2);
+
+    hold.phase = 'editing';
+    hold.editText = 'Tidied avatar draft';
+    rerender(barView(bots({}), {}, vi.fn()));
+    expect(document.querySelector('[data-mobile-tab-bar]')).toBeNull();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Tidied avatar draft');
+    fireEvent.click(screen.getByRole('button', { name: 'voice.send' }));
+    expect(hold.sendEdited).toHaveBeenCalledTimes(1);
+
+    // Keeping the bar mounted with barHidden (when native keyboard opens) keeps the edit card alive.
+    rerender(barView(bots({}), {}, vi.fn(), true));
+    expect(document.querySelector('[data-mobile-tab-bar]')).toBeNull();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Tidied avatar draft');
   });
 });

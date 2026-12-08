@@ -2,13 +2,13 @@ import { createContext, useContext, type CSSProperties } from 'react';
 
 import type { Bot } from '@/lib/bots';
 import type { HoldPointer } from '../../voice/ComposerHold';
-import type { HoldPhase } from '../../voice/useHoldToTalk';
+import type { HoldOver, HoldPhase } from '../../voice/useHoldToTalk';
 
 // The hold every Bot avatar shares (`BotHoldProvider`): which avatar is held, how far, and the
 // handlers an avatar binds. This module is the component-free handle avatars import.
 
 /** The avatar a hold is on, and how far it is. */
-export type HeldBot = { handle: string; phase: HoldPhase; progress: number; pointer: HoldPointer };
+export type HeldBot = { handle: string; phase: HoldPhase; progress: number; pointer: HoldPointer; over?: HoldOver };
 
 /** The press handlers an avatar spreads on its button. `onPointerDown` takes the avatar's tap
  *  (opening its conversation); `onClick` and `onContextMenu` mark the events the hold answered

@@ -736,9 +736,10 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         </div>
       </main>
 
-      {bottomNavVisible && (
+      {showBottomNav && (
         <WorkbenchMobileTabBar
           items={workbenchTabs}
+          barHidden={!bottomNavVisible}
           onNewSession={capabilities.can_chat ? () => setNewSessionOpen(true) : undefined}
         />
       )}

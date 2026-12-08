@@ -1,35 +1,37 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { RotateCcw, Send } from 'lucide-react';
+import { clsx } from 'clsx';
 import { useTranslation } from 'react-i18next';
 
 import { useApi } from '../../../context/ApiContext';
 import { useBotOrderHold, useBots } from '../../../context/BotsContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { useIsDesktop } from '@/lib/useIsDesktop';
+import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { loadVoiceContext } from '@/lib/voiceContext';
-import { MouseHint, type HoldPointer } from '../../voice/ComposerHold';
+import { Button } from '../../ui/button';
+import type { HoldPointer } from '../../voice/ComposerHold';
 import { MainBotVoiceToast, type HoldView } from '../../voice/MainBotVoice';
-import { MOUSE_HOLD_GESTURE, useHoldToTalk } from '../../voice/useHoldToTalk';
-import { VoiceCancelTarget, VoiceCard, VoiceInterruptedActions } from '../../voice/VoiceCard';
+import { MOUSE_HOLD_GESTURE, useHoldToTalk, type HoldOver } from '../../voice/useHoldToTalk';
+import { fallbackVoiceArc, measureVoiceArc, viewportArcRoot } from '../../voice/voiceArc';
+import { VoiceArcOverlay } from '../../voice/VoiceArcOverlay';
+import { VoiceCard, VoiceEditCard } from '../../voice/VoiceCard';
+import { BotFace } from './BotFace';
 import { BotHoldContext, type BotAvatarHold, type BotHoldValue } from './BotHoldContext';
 
-// Hold a Bot's avatar to talk to it (docs/plans/bots.md D5): the composer's hold-to-talk on the
-// Bots strip, desktop and phone, the main Bot included. One hold serves every avatar, so the
-// strip asks once whether voice is available and two avatars can never record at once. The
-// gesture is `useHoldToTalk`'s, with the composer's numbers: a mouse holds 350 ms with the ring
-// and cancels by leaving the avatar, a finger holds 200 ms and slides up to cancel, Esc cancels,
-// there is no time limit, and a take cut off keeps its words. A tap still opens the
-// conversation and a right-click still opens the menu. After sending, the reader stays where
-// they are; the toast's View opens the conversation.
+// Hold a Bot's avatar to talk to it (docs/plans/bots.md D5): the hold-to-talk with 3-target arc
+// (Lock up-left, Cancel straight up, Edit up-right) on the Bots strip, desktop and phone, the
+// main Bot included. One hold serves every avatar, so the strip asks once whether voice is
+// available and two avatars can never record at once. Edit turns the preview card into an
+// editable text field in place with Send. A tap still opens the conversation and a right-click
+// still opens the menu. After sending, the reader stays where they are; the toast's View opens it.
 
-// The page keeps its own long press: callouts and selection would cover the face being held.
-// Scrolling stays the page's until the hold opens the microphone (`BotStrip` stops it then), so
-// a scroll of the strip never starts a hold.
 const AVATAR_HOLD_STYLE: CSSProperties = { WebkitTouchCallout: 'none', WebkitUserSelect: 'none', userSelect: 'none' };
 
 type Target = { handle: string; pointer: HoldPointer };
 
-/** One hold for every Bot avatar, its card, and its toast. Mounted once over the shell. */
+/** One hold for every Bot avatar, its card, arc, edit card, and toast. Mounted once over the shell. */
 export function BotHoldProvider({ children }: { children: ReactNode }) {
   const api = useApi();
   const navigate = useNavigate();
@@ -37,6 +39,8 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
   const [target, setTarget] = useState<Target | null>(null);
   const targetRef = useRef<Target | null>(null);
   const tapRef = useRef<(() => void) | null>(null);
+  const editInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingFocusRef = useRef(false);
   const hold = useHoldToTalk({
     send: async (text, metadata) => {
       const bot = botForHandle(targetRef.current?.handle);
@@ -45,6 +49,12 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
       return true;
     },
     onTap: () => tapRef.current?.(),
+    arcAnchor: () => (targetRef.current ? findAnchor(targetRef.current.handle)?.avatar ?? null : null),
+    inlineEdit: true,
+    onEditStart: () => {
+      pendingFocusRef.current = true;
+      editInputRef.current?.focus({ preventScroll: true });
+    },
     // The held Bot's own conversation: its last reply and what the user last said to it.
     context: () => {
       const bot = botForHandle(targetRef.current?.handle);
@@ -57,14 +67,27 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
     },
     gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
     // The system taking the press (blur, background, a lost pointer) keeps what was heard, as the
-    // composer's hold does: the card offers to send, retry, or discard it.
+    // composer's hold does: the card offers to send, edit, retry, or cancel.
     onSystemInterrupt: 'interrupt',
     holdSurface: 'bot_avatar',
   });
+  useEffect(() => {
+    const retry = () => {
+      if (!pendingFocusRef.current) return;
+      pendingFocusRef.current = false;
+      editInputRef.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener('touchend', retry, true);
+    window.addEventListener('click', retry, true);
+    return () => {
+      window.removeEventListener('touchend', retry, true);
+      window.removeEventListener('click', retry, true);
+    };
+  }, []);
   // A Bot does not move under the avatar being held (D13), nor while its take waits on the reader.
   useBotOrderHold(hold.phase !== 'idle');
 
-  const { bind: gesture, phase } = hold;
+  const { bind: gesture, phase, sendLocked } = hold;
   const bind = useCallback((bot: { handle: string }): BotAvatarHold => ({
     onPointerDown: (event, onTap) => {
       // The press a hold may take decides who the take goes to; a press while a take is pending
@@ -81,17 +104,25 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
     onPointerUp: gesture.onPointerUp,
     onPointerCancel: gesture.onPointerCancel,
     onLostPointerCapture: gesture.onLostPointerCapture,
-    onClick: gesture.onClick,
+    onClick: (event) => {
+      gesture.onClick(event);
+      if (event.defaultPrevented) return;
+      // While locked or interrupted on this Bot's avatar, tapping the avatar sends instead of opening.
+      if ((phase === 'locked' || phase === 'interrupted') && targetRef.current?.handle === bot.handle) {
+        event.preventDefault();
+        sendLocked?.();
+      }
+    },
     onContextMenu: gesture.onContextMenu,
     style: AVATAR_HOLD_STYLE,
-  }), [gesture, phase]);
+  }), [gesture, phase, sendLocked]);
 
   const value = useMemo<BotHoldValue>(() => ({
     held: enabled && target && phase !== 'idle'
-      ? { handle: target.handle, phase, progress: hold.progress, pointer: target.pointer }
+      ? { handle: target.handle, phase, progress: hold.progress, pointer: target.pointer, over: hold.over }
       : null,
     bind: enabled ? bind : undefined,
-  }), [enabled, target, phase, hold.progress, bind]);
+  }), [enabled, target, phase, hold.progress, hold.over, bind]);
 
   const heldBot = target ? botForHandle(target.handle) : undefined;
   const face = heldBot ? { name: displayName(heldBot), avatar: heldBot.avatar } : null;
@@ -107,7 +138,7 @@ export function BotHoldProvider({ children }: { children: ReactNode }) {
       {children}
       {face && target && (
         <>
-          <BotHoldLayer hold={hold} bot={face} handle={target.handle} pointer={target.pointer} />
+          <BotHoldLayer hold={hold} bot={face} handle={target.handle} pointer={target.pointer} editInputRef={editInputRef} />
           <MainBotVoiceToast
             hold={hold}
             bot={face}
@@ -132,42 +163,84 @@ function findAnchor(handle: string): { avatar: DOMRect; strip: DOMRect } | null 
   return avatar && strip ? { avatar: avatar.getBoundingClientRect(), strip: strip.getBoundingClientRect() } : null;
 }
 
-/** A ref that places its element from the held avatar each time it commits: the card and the
- *  cancel target follow the avatar they belong to without a second render. */
-const placedBy = (
-  handle: string,
-  place: (style: CSSStyleDeclaration, anchor: { avatar: DOMRect; strip: DOMRect }, node: HTMLElement) => void,
-) =>
-  (node: HTMLElement | null) => {
-    if (!node) return;
-    const anchor = findAnchor(handle);
-    if (anchor) place(node.style, anchor, node);
-  };
-
-/** How close the cancel target may come to the screen's edges. */
-const SCREEN_MARGIN = 8;
-
-/** The take's card while it runs, settles, or waits after being cut off, and how to cancel (owner
- *  decision, 2026-11-04: next to the held avatar on both). A desktop: the card beside the avatar,
- *  its top at the avatar's, the hint under it. A phone: the card under the strip, the cancel target
- *  right above the finger. The page stays as it is but for the card's own halo. */
+/** The take's card, 3-target arc, or inline edit card anchored to the held Bot's strip avatar. */
 export function BotHoldLayer({
   hold,
   bot,
   handle,
   pointer,
+  editInputRef,
 }: {
   hold: HoldView;
   bot: { name: string; avatar: BotAvatarSpec | null };
   handle: string;
   pointer: HoldPointer;
+  editInputRef?: RefObject<HTMLTextAreaElement | null>;
 }) {
   const { t } = useTranslation();
   const desktop = useIsDesktop();
+  const editSurfaceRef = useRef<HTMLDivElement | null>(null);
+  useIosKeyboardInset(editSurfaceRef);
   const { phase } = hold;
   const quiet = phase === 'interrupted' && hold.interruptReason === 'failed' && !hold.text.trim();
   if (phase === 'idle' || phase === 'pressing' || quiet) return null;
-  const live = phase === 'listening' || phase === 'recording' || phase === 'armed';
+
+  const anchor = findAnchor(handle);
+  if (phase === 'editing' || (phase === 'settling' && (hold.settleFor === 'edit' || hold.settleFor === 'edit-send'))) {
+    const sending = phase === 'settling' && hold.settleFor === 'edit-send';
+    const settling = phase === 'settling' && hold.settleFor === 'edit';
+    if (desktop) {
+      return (
+        <>
+          <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
+          <div
+            style={{ top: Math.max(16, (anchor?.avatar.top ?? 96) - 8) }}
+            className="fixed left-[calc(var(--app-sidebar-w)+1rem)] z-50 w-full max-w-md"
+          >
+            <VoiceEditCard
+              to={{ name: bot.name, avatar: bot.avatar }}
+              value={hold.editText ?? hold.text}
+              onChange={(next) => hold.setEditText?.(next)}
+              settling={settling}
+              sending={sending}
+              onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
+              onSend={() => hold.sendEdited?.()}
+              inputRef={editInputRef}
+            />
+          </div>
+        </>
+      );
+    }
+    return (
+      <>
+        <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
+        <div ref={editSurfaceRef} className="pointer-events-none fixed inset-0 z-50 flex flex-col justify-end">
+          <div
+            className="pointer-events-auto mx-auto w-full max-w-[560px] px-5"
+            style={{ paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' }}
+          >
+            <VoiceEditCard
+              to={{ name: bot.name, avatar: bot.avatar }}
+              value={hold.editText ?? hold.text}
+              onChange={(next) => hold.setEditText?.(next)}
+              settling={settling}
+              sending={sending}
+              onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
+              onSend={() => hold.sendEdited?.()}
+              inputRef={editInputRef}
+            />
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const root = viewportArcRoot();
+  const geo = hold.geo
+    ?? (anchor ? measureVoiceArc(anchor.avatar, root, { wide: desktop }) : null)
+    ?? fallbackVoiceArc('avatar', root);
+  const over: HoldOver = hold.over ?? (phase === 'armed' ? (pointer === 'mouse' ? 'away' : 'cancel') : 'home');
+  const heard = Boolean(`${hold.text}${hold.stash}`.trim());
   const card = (
     <VoiceCard
       to={{ name: bot.name, avatar: bot.avatar }}
@@ -178,71 +251,57 @@ export function BotHoldLayer({
       reason={hold.interruptReason ?? 'dropped'}
       level={hold.level}
       liveUnavailable={hold.liveUnavailable}
+      captureState={hold.captureState}
       onCancel={hold.cancelSettling}
       actions={
-        <VoiceInterruptedActions
-          canRetry={hold.canRetry}
-          canSend={Boolean(hold.text.trim())}
-          onDiscard={hold.discard}
-          onRetry={hold.retry}
-          onSend={hold.sendInterrupted}
-        />
+        phase === 'interrupted' && hold.canRetry ? (
+          <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
+            <RotateCcw className="size-3.5" />
+            {t('voice.retry')}
+          </Button>
+        ) : undefined
       }
     />
   );
-  const cancel = live && (pointer === 'mouse'
-    ? <MouseHint armed={phase === 'armed'} box="avatar" />
-    : <VoiceCancelTarget armed={phase === 'armed'} />);
-  const label = t('voice.to', { name: bot.name });
 
-  if (desktop) {
-    // Beside the avatar, its top at the avatar's; the hint under the card.
-    return (
-      <div
-        ref={placedBy(handle, (style, { avatar }) => {
-          style.top = `${Math.max(16, avatar.top - 8)}px`;
-        })}
-        role="dialog"
-        aria-label={label}
-        className="fixed top-24 left-[calc(var(--app-sidebar-w)+1rem)] z-50 flex w-full max-w-md flex-col items-start gap-3"
-      >
-        {card}
-        {cancel}
-      </div>
-    );
-  }
-
-  // A phone: the card under the strip, and the target the finger slides up to right above it.
+  const sendMode = phase === 'locked' || (phase === 'interrupted' && Boolean(hold.text.trim()));
   return (
     <>
-      {cancel && (
-        <div
-          ref={placedBy(handle, (style, { avatar }, node) => {
-            // Above the finger, but whole on the screen: the main Bot sits at the strip's far
-            // left, and a strip near the top leaves little room under the status bar. Measured
-            // once per take, so the target does not move under the finger when it arms (its hint
-            // changes width).
-            node.dataset.width ??= String(node.offsetWidth);
-            const half = Number(node.dataset.width) / 2;
-            const center = avatar.left + avatar.width / 2;
-            style.left = `${Math.min(Math.max(center, half + SCREEN_MARGIN), window.innerWidth - half - SCREEN_MARGIN)}px`;
-            style.top = `max(${avatar.top - 8}px, calc(env(safe-area-inset-top, 0px) + ${node.offsetHeight + SCREEN_MARGIN}px))`;
-          })}
-          className="fixed z-50 -translate-x-1/2 -translate-y-full"
+      <VoiceArcOverlay
+        geo={geo}
+        phase={phase}
+        over={over}
+        pointer={pointer}
+        seconds={hold.seconds}
+        heard={heard}
+        interruptReason={hold.interruptReason}
+        card={card}
+        onCancel={hold.cancelLocked ?? hold.discard}
+        onEdit={hold.editLocked}
+        dialogLabel={t('voice.to', { name: bot.name })}
+      />
+      {sendMode && (
+        <button
+          type="button"
+          onClick={() => hold.sendLocked?.()}
+          aria-label={t('voice.send')}
+          style={{
+            left: anchor ? anchor.avatar.left + anchor.avatar.width / 2 : geo.rootLeft + geo.px,
+            top: anchor ? anchor.avatar.top + anchor.avatar.height / 2 : geo.rootBottom - geo.pb,
+          }}
+          className={clsx(
+            'fixed z-50 flex -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-surface transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            phase === 'locked'
+              ? 'voice-avatar-breathe scale-[1.08] shadow-glow-xl-mint ring-[3px] ring-mint'
+              : 'scale-[1.08] shadow-glow-md-gold ring-[3px] ring-gold',
+          )}
         >
-          {cancel}
-        </div>
+          <BotFace avatar={bot.avatar} name={bot.name} size={anchor ? Math.max(36, Math.round(anchor.avatar.width - 4)) : 40} />
+          <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-mint text-primary-foreground shadow-sm">
+            <Send className="size-3" />
+          </span>
+        </button>
       )}
-      <div
-        ref={placedBy(handle, (style, { strip }) => {
-          style.top = `${strip.bottom + 16}px`;
-        })}
-        role="dialog"
-        aria-label={label}
-        className="fixed inset-x-0 top-40 z-50 flex flex-col items-center px-5"
-      >
-        {card}
-      </div>
     </>
   );
 }
