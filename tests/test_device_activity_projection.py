@@ -73,7 +73,7 @@ def test_scoped_page_title_label_and_retention(isolated_state, install, monkeypa
             (at.isoformat(), "agent", "ses-schedule", "health.read", '["steps"]', "2026-01-01", "2026-01-01", mid),
         )
     owner = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
-    denied = AuthorizationContext(instance_role="member", subject="other", is_remote=True)
+    denied = AuthorizationContext(instance_role="viewer", subject="other", is_remote=True)
     loopback = (viewer[0], None, True, None)
 
     def page(v=viewer, ctx=owner, email=identity['owner'], cursor=None, size=100, health_scope=identity):

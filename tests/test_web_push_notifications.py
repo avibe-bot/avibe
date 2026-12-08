@@ -2702,9 +2702,9 @@ def test_send_to_enabled_subscriptions_rechecks_restricted_project_access(monkey
     engine = create_sqlite_engine()
     now = "2026-06-04T00:00:00Z"
     context = AuthorizationContext(
-        instance_role="member",
+        instance_role="viewer",
         subject="user-a",
-        email="member@example.com",
+        email="viewer@example.com",
         instance_access_source="email",
         organization_id="org_1",
         organization_member_id="member_1",
@@ -2753,8 +2753,8 @@ def test_send_to_enabled_subscriptions_rechecks_restricted_project_access(monkey
                 "bindings": [
                     {
                         "principal_kind": "email",
-                        "principal_value": "member@example.com",
-                        "access_role": "editor",
+                        "principal_value": "viewer@example.com",
+                        "access_role": "viewer",
                     }
                 ],
             },
