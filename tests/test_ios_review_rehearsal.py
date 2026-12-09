@@ -213,13 +213,14 @@ def test_member_workbench_passes_with_or_without_previously_granted_oauth(tmp_pa
     ("back,switch-bot", "switch-bot,back"), ("back,switch-bot", "back,back"), ("back,switch-bot", "logout"),
     ("back,switch-bot", "none,back"), ("inbox,workbench,capabilities,apps composer", "workbench,inbox composer"),
     ("inbox,workbench,capabilities,apps composer", "inbox,projects composer"),
-    ("composer_exists=true", "composer_exists=unknown"), ("keyboard_up=false", "keyboard_up=1"),
-    ("listener_failure=true", "listener_failure=host.private"), ("open_timeout=false", "open_timeout=12"),
-    ("web_error=true", "web_error=::warning::private"), (" open_timeout=false", ""),
+    ("composer_exists=false", "composer_exists=unknown"), ("keyboard_up=false", "keyboard_up=1"),
+    ("listener_failure=false", "listener_failure=host.private"), ("open_timeout=false", "open_timeout=12"),
+    ("web_error=false", "web_error=::warning::private"), (" open_timeout=false", ""),
     ("bar_kinds=back", "bar_kinds=private@example.invalid"), ("observation=ax_issue ", ""),
 ])
 def test_failed_open_page_identity_rejects_poison_or_ambiguous_lists(tmp_path, old, new):
-    bad = MAX_OPEN_FAILURE.replace(old, new)
+    assert MAX_OPEN_FAILURE.count(old) == 1  # Each poison must actually replace exactly one field.
+    bad = MAX_OPEN_FAILURE.replace(old, new, 1)
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + bad.encode() + b"\n")
     assert rc == 1 and lines[OPEN_INSTANCE].endswith("detail=missing_evidence")
 
