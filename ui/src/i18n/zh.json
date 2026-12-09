@@ -1587,8 +1587,10 @@
     "storageSlim": {
       "title": "本地数据库存储",
       "descriptionLegacy": "旧版 SQLite 状态库在长期运行后会累积未归还的空闲页与历史冗余。整理不会影响聊天记录、搜索或审计数据。",
+      "descriptionIncrementalReclaimable": "数据库存在部分可回收的空闲页与历史冗余。整理不会影响聊天记录、搜索或审计数据。",
       "descriptionRunningOnline": "正在后台分批释放数据库内部空闲页，服务与所有会话保持正常运行。",
       "descriptionCompacting": "Avibe 正在压缩本地数据库并切换为自动在线回收模式，完成后服务会自动重新启动。",
+      "descriptionCompactingIncremental": "Avibe 正在压缩本地数据库以归还磁盘空间，完成后服务会自动重新启动。",
       "descriptionHealthy": "数据库已采用增量在线回收模式，Avibe 每日会在空闲时段自动整理内部空闲页。",
       "badgeReclaimable": "约 {{size}} 可回收",
       "badgeReclaimableGeneric": "可整理回收",
@@ -1604,6 +1606,8 @@
         "reclaimable": "预计可回收",
         "freedInternally": "本次已内部释放",
         "diskFree": "磁盘可用空间",
+        "diskUnknown": "无法检测",
+        "diskUnknownSub": "无法读取磁盘可用空间",
         "estimatedAfter": "整理后约 {{size}}",
         "safeToReclaim": "可安全释放",
         "noDeadWeight": "空间分布健康",
@@ -1632,7 +1636,8 @@
             "detail": "历史重复写入的缓存快照与归档中间副本"
           },
           "legacy_indexes": {
-            "label": "{{count}} 个旧版冗余索引",
+            "label_one": "{{count}} 个旧版冗余索引",
+            "label_other": "{{count}} 个旧版冗余索引",
             "labelPlain": "旧版冗余索引",
             "detail": "早期版本遗留的冗余索引，移除后搜索与查询不受影响"
           },
@@ -1648,6 +1653,7 @@
       },
       "online": {
         "stages": {
+          "initializing": "正在准备在线清理…",
           "thinking_signatures": "正在分批释放旧压缩上下文签名…",
           "cache_baselines": "正在清理重复缓存快照…",
           "skill_catalogs": "正在清理重复技能历史副本…",
@@ -1656,6 +1662,7 @@
           "done": "正在完成在线清理…",
           "default": "正在后台分批在线清理数据库…"
         },
+        "progressLabel": "在线清理进度",
         "serviceRunning": "Avibe 服务正常运行中，Agent 会话不受影响",
         "percent": "{{percent}}%",
         "batchCounter": "第 {{done}}/{{total}} 批",
@@ -1667,11 +1674,16 @@
         "stages": {
           "stopping": "正在安全暂停 Avibe 服务以准备压缩…",
           "compacting": "正在压缩数据库并切换为 INCREMENTAL 模式…",
+          "compactingIncremental": "正在压缩数据库文件…",
           "restarting": "正在重新启动 Avibe 服务并等待恢复连接…",
           "default": "正在压缩数据库并自动重启 Avibe（约 1–3 分钟）…"
         },
         "reassurance": "Avibe 重启完成后本页会自动重新连接。过程中不会删除任何聊天记录、搜索索引或 Vault 审计记录。",
-        "waitingReconnect": "等待 Avibe 服务恢复连接…"
+        "waitingReconnect": "等待 Avibe 服务恢复连接…",
+        "timeoutTitle": "服务重启耗时超过预期",
+        "timeoutDetail": "当前地址尚未收到 Avibe 响应。请检查服务状态或手动重试连接。",
+        "retryButton": "重试连接",
+        "dismissButton": "关闭提示"
       },
       "healthy": {
         "autoTitle": "每日后台自动在线回收",
@@ -1692,16 +1704,24 @@
         "starting": "正在启动…",
         "compactNoteLead": "整理并回收：",
         "compactNoteBody": "需短暂自动重启 Avibe 服务约 1–3 分钟，立刻归还约 {{size}} 磁盘空间，并永久开启自动在线回收。",
+        "compactNoteBodyLegacyNoReclaimable": "需短暂自动重启 Avibe 服务约 1–3 分钟，并将数据库永久切换为自动在线回收模式。",
+        "compactNoteBodyIncremental": "需短暂自动重启 Avibe 服务约 1–3 分钟，立刻归还约 {{size}} 磁盘空间。",
+        "compactNoteBodyIncrementalNoReclaimable": "需短暂自动重启 Avibe 服务约 1–3 分钟以整理并压缩数据库文件。",
         "slimOnlineNoteLead": "先在线清理：",
         "slimOnlineNoteBody": "不中断当前工作与 Agent 会话，先释放内部空闲页以立刻止住文件继续变大。"
       },
       "lowDisk": {
         "title": "可用空间不足，离线压缩需至少 {{required}}",
-        "detail": "当前剩余 {{free}}。可先使用下方「在线清理」立刻释放内部页并阻止继续增长；腾出磁盘空间后再执行离线压缩。"
+        "detail": "当前剩余 {{free}}。可先使用下方「在线清理」立刻释放内部页并阻止继续增长；腾出磁盘空间后再执行离线压缩。",
+        "titleUnknown": "无法检测可用磁盘空间，离线压缩需至少 {{required}}",
+        "detailUnknown": "当前无法读取磁盘剩余空间。可先使用下方「在线清理」释放内部空闲页，且不占用额外磁盘空间。"
       },
       "confirm": {
         "title": "整理并回收磁盘空间？",
         "description": "预计向系统归还约 {{size}} 磁盘空间，并一次性切换为自动在线回收模式。",
+        "descriptionLegacyNoReclaimable": "将重写数据库文件并一次性切换为自动在线回收模式。",
+        "descriptionIncremental": "预计向系统立刻归还约 {{size}} 磁盘空间。",
+        "descriptionIncrementalNoReclaimable": "将在短暂重启期间整理并压缩数据库文件。",
         "safetyTitle": "不删除任何聊天记录、搜索索引或 Vault 审计记录",
         "safetyDetail": "仅清理历史残留签名、重复缓存与旧版冗余索引，并压缩空闲页，全部业务数据原样保留。",
         "diskCheckTitle": "磁盘空间预检",
@@ -1710,7 +1730,8 @@
         "diskCheckDetail": "压缩时会创建临时副本确保断电安全，完成后自动清理临时文件。",
         "restartTitle": "服务与运行中的 Agent 将短暂重启",
         "restartDuration": "约 1–3 分钟",
-        "restartDetailWithAgents": "当前有 {{count}} 个运行中的 Agent 会话。整理期间 Avibe 服务与 Web UI 会暂停约 1–3 分钟，完成后自动重新启动并恢复连接。",
+        "restartDetailWithAgents_one": "当前有 {{count}} 个运行中的 Agent 会话。整理期间 Avibe 服务与 Web UI 会暂停约 1–3 分钟，完成后自动重新启动并恢复连接。",
+        "restartDetailWithAgents_other": "当前有 {{count}} 个运行中的 Agent 会话。整理期间 Avibe 服务与 Web UI 会暂停约 1–3 分钟，完成后自动重新启动并恢复连接。",
         "restartDetailNoAgents": "整理期间 Avibe 服务与 Web UI 会暂停约 1–3 分钟，完成后自动重新启动并恢复连接。",
         "switchTitle": "一次性切换为自动在线回收",
         "switchDetail": "数据库将从 auto_vacuum=NONE 永久切换为 INCREMENTAL，之后每日在后台自动回收，不再需要手动停机压缩。",
@@ -1728,6 +1749,7 @@
         "onlineCancelled": "已取消在线清理，已释放的 {{freed}} 内部空闲页已保留。",
         "onlineFailed": "在线清理中断：{{error}}",
         "errorInsufficientDisk": "磁盘可用空间不足，无法执行离线压缩（需 {{required}}，当前剩余 {{free}}）。",
+        "errorInsufficientDiskUnknown": "无法确认磁盘可用空间是否满足离线压缩要求（需 {{required}}）。",
         "errorSlimInProgress": "已有存储清理任务正在进行中。",
         "errorRestartInProgress": "服务正在重启中，请等待恢复后再试。",
         "errorRestartRefused": "当前运行方式不支持自动重启执行离线压缩。请改用在线清理，或在终端手动执行压缩。",

@@ -150,11 +150,14 @@ export interface StorageSlimOnlineJob {
   status: 'idle' | 'running' | 'cancelling' | 'completed' | 'cancelled' | 'failed';
   job_id: string | null;
   stage:
+    | 'initializing'
     | 'thinking_signatures'
     | 'cache_baselines'
     | 'skill_catalogs'
+    | 'vault_audit_snapshots'
     | 'vault_audit'
     | 'incremental_vacuum'
+    | 'completed'
     | 'done'
     | null;
   batches_done: number;
@@ -169,7 +172,7 @@ export interface StorageSlimOnlineJob {
 export interface StorageSlimCompactJob {
   status: 'idle' | 'scheduled' | 'running' | 'succeeded' | 'failed';
   job_id: string | null;
-  stage: 'stopping' | 'compacting' | 'restarting' | 'done' | 'failed' | null;
+  stage: 'scheduled' | 'running' | 'stopping' | 'compacting' | 'restarting' | 'done' | 'failed' | null;
   before_bytes: number | null;
   after_bytes: number | null;
   freed_bytes: number | null;
@@ -196,7 +199,7 @@ export interface StorageSlimStatusResponse {
   reclaimable_bytes: number;
   estimated_after_bytes: number;
   active_percent: number;
-  disk_free_bytes: number;
+  disk_free_bytes: number | null;
   disk_required_bytes: number;
   disk_sufficient: boolean;
   disk_shortfall_bytes: number;
@@ -221,7 +224,7 @@ export interface StorageSlimCompactActionResult {
   error?: string;
   restart?: unknown;
   compact_job?: StorageSlimCompactJob;
-  disk_free_bytes?: number;
+  disk_free_bytes?: number | null;
   disk_required_bytes?: number;
   disk_shortfall_bytes?: number;
 }
@@ -5522,6 +5525,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const code = typeof payload?.code === 'string' ? payload.code : null;
         throw new ApiError(message, res.status, code);
       }
+      if (!payload || typeof payload !== 'object' || typeof payload.state !== 'string') {
+        throw new ApiError('Invalid storage slim status response', res.status, null);
+      }
       return payload as StorageSlimStatusResponse;
     },
     startStorageSlimOnline: async () => {
@@ -5593,7 +5599,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ok: false,
           code: typeof payloadJson?.code === 'string' ? payloadJson.code : undefined,
           error: typeof payloadJson?.error === 'string' ? payloadJson.error : undefined,
-          disk_free_bytes: typeof payloadJson?.disk_free_bytes === 'number' ? payloadJson.disk_free_bytes : undefined,
+          disk_free_bytes:
+            typeof payloadJson?.disk_free_bytes === 'number' || payloadJson?.disk_free_bytes === null
+              ? payloadJson.disk_free_bytes
+              : undefined,
           disk_required_bytes: typeof payloadJson?.disk_required_bytes === 'number' ? payloadJson.disk_required_bytes : undefined,
           disk_shortfall_bytes: typeof payloadJson?.disk_shortfall_bytes === 'number' ? payloadJson.disk_shortfall_bytes : undefined,
         };

@@ -47,6 +47,8 @@ import { formatAutoSlimTime, formatStorageBytes } from './storageSlimmingFormat'
 
 const ONLINE_POLL_MS = 1500;
 const COMPACT_RECONNECT_POLL_MS = 3000;
+const COMPACT_RECONNECT_TIMEOUT_MS = 5 * 60 * 1000;
+const PENDING_COMPACT_TTL_MS = 30 * 60 * 1000;
 const PENDING_COMPACT_STORAGE_KEY = 'avibe:storage-slim:pending-compact-job';
 
 export type StorageSlimBusyAction = 'online' | 'cancel' | 'compact' | 'rescan' | null;
@@ -62,6 +64,7 @@ export interface StorageSlimmingCardViewProps {
   confirmOpen?: boolean;
   busyAction?: StorageSlimBusyAction;
   notice?: StorageSlimNotice | null;
+  compactTimedOut?: boolean;
   /** Optional clock override for deterministic date formatting in frames/tests. */
   now?: Date;
   onOpenConfirm?: () => void;
@@ -71,20 +74,48 @@ export interface StorageSlimmingCardViewProps {
   onCancelOnline?: () => void;
   onRescan?: () => void;
   onDismissNotice?: () => void;
+  onRetryReconnect?: () => void;
+  onDismissReconnectTimeout?: () => void;
 }
 
-function readPendingCompactJob(): string | null {
+interface PendingCompactRecord {
+  jobId: string | null;
+  startedAt: number;
+}
+
+function readPendingCompactRecord(nowMs: number = Date.now()): PendingCompactRecord | null {
   try {
-    return window.sessionStorage.getItem(PENDING_COMPACT_STORAGE_KEY);
+    const raw = window.sessionStorage.getItem(PENDING_COMPACT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingCompactRecord> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.startedAt !== 'number' ||
+      !Number.isFinite(parsed.startedAt) ||
+      nowMs - parsed.startedAt > PENDING_COMPACT_TTL_MS
+    ) {
+      window.sessionStorage.removeItem(PENDING_COMPACT_STORAGE_KEY);
+      return null;
+    }
+    return {
+      jobId: typeof parsed.jobId === 'string' ? parsed.jobId : null,
+      startedAt: parsed.startedAt,
+    };
   } catch {
+    try {
+      window.sessionStorage.removeItem(PENDING_COMPACT_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors in restricted browser contexts.
+    }
     return null;
   }
 }
 
-function writePendingCompactJob(jobId: string | null): void {
+function writePendingCompactRecord(record: PendingCompactRecord | null): void {
   try {
-    if (jobId) {
-      window.sessionStorage.setItem(PENDING_COMPACT_STORAGE_KEY, jobId);
+    if (record) {
+      window.sessionStorage.setItem(PENDING_COMPACT_STORAGE_KEY, JSON.stringify(record));
     } else {
       window.sessionStorage.removeItem(PENDING_COMPACT_STORAGE_KEY);
     }
@@ -103,7 +134,7 @@ const FALLBACK_COMPACTING_STATUS: StorageSlimStatusResponse = {
   reclaimable_bytes: 0,
   estimated_after_bytes: 0,
   active_percent: 100,
-  disk_free_bytes: 0,
+  disk_free_bytes: null,
   disk_required_bytes: 0,
   disk_sufficient: true,
   disk_shortfall_bytes: 0,
@@ -124,7 +155,7 @@ const FALLBACK_COMPACTING_STATUS: StorageSlimStatusResponse = {
   compact_job: {
     status: 'running',
     job_id: null,
-    stage: 'restarting',
+    stage: 'running',
     before_bytes: null,
     after_bytes: null,
     freed_bytes: null,
@@ -202,16 +233,20 @@ function resolveOnlineStageCopy(
   t: ReturnType<typeof useTranslation>['t'],
 ): string {
   switch (stage) {
+    case 'initializing':
+      return t('settings.storageSlim.online.stages.initializing');
     case 'thinking_signatures':
       return t('settings.storageSlim.online.stages.thinking_signatures');
     case 'cache_baselines':
       return t('settings.storageSlim.online.stages.cache_baselines');
     case 'skill_catalogs':
       return t('settings.storageSlim.online.stages.skill_catalogs');
+    case 'vault_audit_snapshots':
     case 'vault_audit':
       return t('settings.storageSlim.online.stages.vault_audit');
     case 'incremental_vacuum':
       return t('settings.storageSlim.online.stages.incremental_vacuum');
+    case 'completed':
     case 'done':
       return t('settings.storageSlim.online.stages.done');
     default:
@@ -221,13 +256,18 @@ function resolveOnlineStageCopy(
 
 function resolveCompactStageCopy(
   stage: StorageSlimCompactJob['stage'],
+  isLegacy: boolean,
   t: ReturnType<typeof useTranslation>['t'],
 ): string {
   switch (stage) {
+    case 'scheduled':
     case 'stopping':
       return t('settings.storageSlim.compacting.stages.stopping');
+    case 'running':
     case 'compacting':
-      return t('settings.storageSlim.compacting.stages.compacting');
+      return isLegacy
+        ? t('settings.storageSlim.compacting.stages.compacting')
+        : t('settings.storageSlim.compacting.stages.compactingIncremental');
     case 'restarting':
       return t('settings.storageSlim.compacting.stages.restarting');
     default:
@@ -235,11 +275,16 @@ function resolveCompactStageCopy(
   }
 }
 
+function isTerminalOnlineStatus(status: StorageSlimOnlineJob['status']): boolean {
+  return status === 'completed' || status === 'cancelled' || status === 'failed';
+}
+
 export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = ({
   status,
   confirmOpen = false,
   busyAction = null,
   notice = null,
+  compactTimedOut = false,
   now,
   onOpenConfirm,
   onCloseConfirm,
@@ -248,6 +293,8 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
   onCancelOnline,
   onRescan,
   onDismissNotice,
+  onRetryReconnect,
+  onDismissReconnectTimeout,
 }) => {
   const { t, i18n } = useTranslation();
   const { state } = status;
@@ -256,12 +303,18 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
   const hasReclaimable = status.reclaimable_bytes > 0;
   const reclaimableLabel = formatStorageBytes(status.reclaimable_bytes);
   const estimatedAfterLabel = formatStorageBytes(status.estimated_after_bytes);
-  const diskFreeLabel = formatStorageBytes(status.disk_free_bytes);
+  const diskFreeKnown = status.disk_free_bytes != null && Number.isFinite(status.disk_free_bytes);
+  const diskFreeLabel = diskFreeKnown
+    ? formatStorageBytes(status.disk_free_bytes)
+    : t('settings.storageSlim.metrics.diskUnknown');
   const diskRequiredLabel = formatStorageBytes(status.disk_required_bytes);
-  const diskShortfallLabel = status.disk_shortfall_bytes > 0
-    ? formatStorageBytes(status.disk_shortfall_bytes)
-    : null;
-  const clampedActive = Math.max(8, Math.min(96, Math.round(status.active_percent)));
+  const diskShortfallLabel =
+    diskFreeKnown && status.disk_shortfall_bytes > 0
+      ? formatStorageBytes(status.disk_shortfall_bytes)
+      : null;
+  const clampedActive = hasReclaimable
+    ? Math.max(8, Math.min(96, Math.round(status.active_percent)))
+    : 100;
   const visibleBreakdown = status.breakdown.filter((item) => item.bytes > 0 || item.count > 0);
   const showBreakdown =
     (state === 'reclaimable' || state === 'low-disk-blocked') && visibleBreakdown.length > 0;
@@ -294,6 +347,14 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
       );
     }
     if (state === 'compacting') {
+      if (compactTimedOut) {
+        return (
+          <Badge variant="warning">
+            <AlertTriangle className="size-3" />
+            {t('settings.storageSlim.compacting.timeoutTitle')}
+          </Badge>
+        );
+      }
       return (
         <Badge variant="info">
           <LoaderCircle className="size-3 motion-safe:animate-spin" />
@@ -328,9 +389,55 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
 
   const panelDescription = (() => {
     if (state === 'healthy') return t('settings.storageSlim.descriptionHealthy');
-    if (state === 'compacting') return t('settings.storageSlim.descriptionCompacting');
+    if (state === 'compacting') {
+      return isLegacy
+        ? t('settings.storageSlim.descriptionCompacting')
+        : t('settings.storageSlim.descriptionCompactingIncremental');
+    }
     if (state === 'running-online') return t('settings.storageSlim.descriptionRunningOnline');
-    return t('settings.storageSlim.descriptionLegacy');
+    return isLegacy
+      ? t('settings.storageSlim.descriptionLegacy')
+      : t('settings.storageSlim.descriptionIncrementalReclaimable');
+  })();
+
+  const compactActionNote = (() => {
+    if (isLegacy && hasReclaimable) {
+      return t('settings.storageSlim.actions.compactNoteBody', { size: reclaimableLabel });
+    }
+    if (isLegacy) {
+      return t('settings.storageSlim.actions.compactNoteBodyLegacyNoReclaimable');
+    }
+    if (hasReclaimable) {
+      return t('settings.storageSlim.actions.compactNoteBodyIncremental', { size: reclaimableLabel });
+    }
+    return t('settings.storageSlim.actions.compactNoteBodyIncrementalNoReclaimable');
+  })();
+
+  const confirmDescription = (() => {
+    if (isLegacy && hasReclaimable) {
+      return t('settings.storageSlim.confirm.description', { size: reclaimableLabel });
+    }
+    if (isLegacy) {
+      return t('settings.storageSlim.confirm.descriptionLegacyNoReclaimable');
+    }
+    if (hasReclaimable) {
+      return t('settings.storageSlim.confirm.descriptionIncremental', { size: reclaimableLabel });
+    }
+    return t('settings.storageSlim.confirm.descriptionIncrementalNoReclaimable');
+  })();
+
+  const diskSublabel = (() => {
+    if (!diskFreeKnown) return t('settings.storageSlim.metrics.diskUnknownSub');
+    if (state === 'low-disk-blocked') {
+      return diskShortfallLabel
+        ? t('settings.storageSlim.metrics.diskShort', {
+            required: diskRequiredLabel,
+            shortfall: diskShortfallLabel,
+          })
+        : t('settings.storageSlim.metrics.diskInsufficient', { required: diskRequiredLabel });
+    }
+    if (state === 'healthy') return t('settings.storageSlim.metrics.diskHealthy');
+    return t('settings.storageSlim.metrics.diskReady', { required: diskRequiredLabel });
   })();
 
   return (
@@ -430,12 +537,14 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
               ) : (
                 <MetricCell
                   label={t('settings.storageSlim.metrics.reclaimable')}
-                  value={hasReclaimable ? `~${reclaimableLabel}` : '0 MB'}
-                  valueClassName="text-gold-ink"
+                  value={hasReclaimable ? t('settings.storageSlim.metrics.approxSize', { size: reclaimableLabel }) : '0 MB'}
+                  valueClassName={hasReclaimable ? 'text-gold-ink' : 'text-mint-ink'}
                   sublabel={
-                    status.estimated_after_bytes > 0
+                    hasReclaimable && status.estimated_after_bytes > 0
                       ? t('settings.storageSlim.metrics.estimatedAfter', { size: estimatedAfterLabel })
-                      : t('settings.storageSlim.metrics.safeToReclaim')
+                      : hasReclaimable
+                        ? t('settings.storageSlim.metrics.safeToReclaim')
+                        : t('settings.storageSlim.metrics.noDeadWeight')
                   }
                 />
               )}
@@ -444,23 +553,12 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
                 label={t('settings.storageSlim.metrics.diskFree')}
                 value={diskFreeLabel}
                 valueClassName={state === 'low-disk-blocked' ? 'text-destructive-ink' : undefined}
-                sublabel={
-                  state === 'low-disk-blocked'
-                    ? diskShortfallLabel
-                      ? t('settings.storageSlim.metrics.diskShort', {
-                          required: diskRequiredLabel,
-                          shortfall: diskShortfallLabel,
-                        })
-                      : t('settings.storageSlim.metrics.diskInsufficient', { required: diskRequiredLabel })
-                    : state === 'healthy'
-                      ? t('settings.storageSlim.metrics.diskHealthy')
-                      : t('settings.storageSlim.metrics.diskReady', { required: diskRequiredLabel })
-                }
+                sublabel={diskSublabel}
               />
             </div>
 
-            {/* Storage composition bar for reclaimable / blocked states */}
-            {(state === 'reclaimable' || state === 'low-disk-blocked') && (
+            {/* Storage composition bar shown only when reclaimable space > 0 */}
+            {(state === 'reclaimable' || state === 'low-disk-blocked') && hasReclaimable && (
               <div className="flex flex-col gap-1.5">
                 <div
                   className="flex h-2 w-full overflow-hidden rounded-full bg-field"
@@ -533,6 +631,7 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
             <div
               className="h-2 w-full overflow-hidden rounded-full bg-field"
               role="progressbar"
+              aria-label={t('settings.storageSlim.online.progressLabel')}
               aria-valuenow={onlinePercent}
               aria-valuemin={0}
               aria-valuemax={100}
@@ -559,28 +658,64 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
           </div>
         )}
 
-        {/* Active offline compaction + auto-restart progress */}
+        {/* Active offline compaction + auto-restart progress or timeout escape hatch */}
         {state === 'compacting' && (
-          <div className="flex flex-col gap-3 px-5 py-4">
-            <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-              <LoaderCircle className="size-4 shrink-0 text-cyan-ink motion-safe:animate-spin" />
-              <span>{resolveCompactStageCopy(status.compact_job.stage, t)}</span>
+          compactTimedOut ? (
+            <div className="flex flex-col gap-3 px-5 py-4">
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2.5 text-xs leading-relaxed"
+              >
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <span className="font-semibold text-foreground">
+                    {t('settings.storageSlim.compacting.timeoutTitle')}
+                  </span>
+                  <span className="text-xs text-muted">
+                    {t('settings.storageSlim.compacting.timeoutDetail')}
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+                <Button
+                  type="button"
+                  variant="brand"
+                  size="xs"
+                  className="w-full sm:w-auto"
+                  onClick={onRetryReconnect}
+                >
+                  <RefreshCw className="size-3.5" />
+                  {t('settings.storageSlim.compacting.retryButton')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  className="w-full sm:w-auto"
+                  onClick={onDismissReconnectTimeout}
+                >
+                  {t('settings.storageSlim.compacting.dismissButton')}
+                </Button>
+              </div>
             </div>
-            <div
-              className="h-2 w-full overflow-hidden rounded-full bg-field"
-              role="status"
-              aria-live="polite"
-            >
-              <div className="h-full w-2/3 rounded-full bg-cyan/80 motion-safe:animate-pulse" />
+          ) : (
+            <div className="flex flex-col gap-3 px-5 py-4" role="status" aria-live="polite">
+              <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <LoaderCircle className="size-4 shrink-0 text-cyan-ink motion-safe:animate-spin" />
+                <span>{resolveCompactStageCopy(status.compact_job.stage, isLegacy, t)}</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-field" aria-hidden="true">
+                <div className="h-full w-2/3 rounded-full bg-cyan/80 motion-safe:animate-pulse" />
+              </div>
+              <div className="flex flex-col gap-1 text-xs leading-relaxed text-muted">
+                <p>{t('settings.storageSlim.compacting.reassurance')}</p>
+                <p className="inline-flex items-center gap-1.5 text-cyan-ink">
+                  <LoaderCircle className="size-3 shrink-0 motion-safe:animate-spin" />
+                  {t('settings.storageSlim.compacting.waitingReconnect')}
+                </p>
+              </div>
             </div>
-            <div className="flex flex-col gap-1 text-xs leading-relaxed text-muted">
-              <p>{t('settings.storageSlim.compacting.reassurance')}</p>
-              <p className="inline-flex items-center gap-1.5 text-cyan-ink">
-                <LoaderCircle className="size-3 shrink-0 motion-safe:animate-spin" />
-                {t('settings.storageSlim.compacting.waitingReconnect')}
-              </p>
-            </div>
-          </div>
+          )
         )}
 
         {/* Healthy state maintenance rows */}
@@ -659,7 +794,7 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
                 <span className="font-medium text-foreground">
                   {t('settings.storageSlim.actions.compactNoteLead')}
                 </span>
-                {t('settings.storageSlim.actions.compactNoteBody', { size: reclaimableLabel })}
+                {compactActionNote}
               </p>
               <p>
                 <span className="font-medium text-foreground">
@@ -681,10 +816,14 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
               <div className="flex min-w-0 flex-col gap-0.5">
                 <span className="font-semibold text-foreground">
-                  {t('settings.storageSlim.lowDisk.title', { required: diskRequiredLabel })}
+                  {diskFreeKnown
+                    ? t('settings.storageSlim.lowDisk.title', { required: diskRequiredLabel })
+                    : t('settings.storageSlim.lowDisk.titleUnknown', { required: diskRequiredLabel })}
                 </span>
                 <span className="text-xs text-muted">
-                  {t('settings.storageSlim.lowDisk.detail', { free: diskFreeLabel })}
+                  {diskFreeKnown
+                    ? t('settings.storageSlim.lowDisk.detail', { free: diskFreeLabel })
+                    : t('settings.storageSlim.lowDisk.detailUnknown')}
                 </span>
               </div>
             </div>
@@ -738,91 +877,89 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
         )}
       </SettingsPanel>
 
-      {/* Confirmation dialog for offline compaction */}
-      {confirmOpen && (
-        <Dialog
-          open
-          onOpenChange={(open) => {
-            if (!open && !isStartingCompact) onCloseConfirm?.();
-          }}
+      {/* Confirmation dialog kept mounted so Radix restores focus cleanly on close */}
+      <Dialog
+        open={confirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !isStartingCompact) onCloseConfirm?.();
+        }}
+      >
+        <DialogContent
+          className="max-w-lg content-start"
+          keepOnOutsideClick={isStartingCompact}
+          closeLabel={t('common.close')}
         >
-          <DialogContent
-            className="max-w-lg content-start"
-            keepOnOutsideClick={isStartingCompact}
-            closeLabel={t('common.close')}
-          >
-            <DialogHeader>
-              <DialogTitle className="text-balance">
-                {t('settings.storageSlim.confirm.title')}
-              </DialogTitle>
-              <DialogDescription>
-                <KeptTail
-                  text={t('settings.storageSlim.confirm.description', { size: reclaimableLabel })}
-                />
-              </DialogDescription>
-            </DialogHeader>
+          <DialogHeader>
+            <DialogTitle className="text-balance">
+              {t('settings.storageSlim.confirm.title')}
+            </DialogTitle>
+            <DialogDescription>
+              <KeptTail text={confirmDescription} />
+            </DialogDescription>
+          </DialogHeader>
 
-            {/* Safety guarantee callout */}
-            <div className="flex items-start gap-2.5 rounded-lg border border-mint/35 bg-mint-soft px-3.5 py-3">
-              <ShieldCheck className="mt-0.5 size-4 shrink-0 text-mint-ink" />
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-sm font-semibold text-foreground">
-                  {t('settings.storageSlim.confirm.safetyTitle')}
-                </span>
+          {/* Safety guarantee callout */}
+          <div className="flex items-start gap-2.5 rounded-lg border border-mint/35 bg-mint-soft px-3.5 py-3">
+            <ShieldCheck className="mt-0.5 size-4 shrink-0 text-mint-ink" />
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-sm font-semibold text-foreground">
+                {t('settings.storageSlim.confirm.safetyTitle')}
+              </span>
+              <span className="text-xs leading-relaxed text-muted">
+                {t('settings.storageSlim.confirm.safetyDetail')}
+              </span>
+            </div>
+          </div>
+
+          {/* Live preflight checks */}
+          <div className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border bg-field/60">
+            <div className="flex items-start gap-3 px-3.5 py-2.5">
+              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-mint-ink" />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium text-foreground">
+                    {t('settings.storageSlim.confirm.diskCheckTitle')}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-xs text-muted tabular-nums">
+                      {t('settings.storageSlim.confirm.diskCheckRatio', {
+                        free: diskFreeLabel,
+                        required: diskRequiredLabel,
+                      })}
+                    </span>
+                    <Badge variant="success" className="px-2 py-0 text-2xs">
+                      {t('settings.storageSlim.confirm.diskCheckPass')}
+                    </Badge>
+                  </div>
+                </div>
                 <span className="text-xs leading-relaxed text-muted">
-                  {t('settings.storageSlim.confirm.safetyDetail')}
+                  {t('settings.storageSlim.confirm.diskCheckDetail')}
                 </span>
               </div>
             </div>
 
-            {/* Live preflight checks */}
-            <div className="flex flex-col divide-y divide-border overflow-hidden rounded-lg border border-border bg-field/60">
-              <div className="flex items-start gap-3 px-3.5 py-2.5">
-                <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-mint-ink" />
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-medium text-foreground">
-                      {t('settings.storageSlim.confirm.diskCheckTitle')}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-xs text-muted tabular-nums">
-                        {t('settings.storageSlim.confirm.diskCheckRatio', {
-                          free: diskFreeLabel,
-                          required: diskRequiredLabel,
-                        })}
-                      </span>
-                      <Badge variant="success" className="px-2 py-0 text-2xs">
-                        {t('settings.storageSlim.confirm.diskCheckPass')}
-                      </Badge>
-                    </div>
-                  </div>
-                  <span className="text-xs leading-relaxed text-muted">
-                    {t('settings.storageSlim.confirm.diskCheckDetail')}
+            <div className="flex items-start gap-3 px-3.5 py-2.5">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium text-foreground">
+                    {t('settings.storageSlim.confirm.restartTitle')}
                   </span>
+                  <Badge variant="warning" className="px-2 py-0 text-2xs">
+                    {t('settings.storageSlim.confirm.restartDuration')}
+                  </Badge>
                 </div>
+                <span className="text-xs leading-relaxed text-muted">
+                  {status.running_agents_count > 0
+                    ? t('settings.storageSlim.confirm.restartDetailWithAgents', {
+                        count: status.running_agents_count,
+                      })
+                    : t('settings.storageSlim.confirm.restartDetailNoAgents')}
+                </span>
               </div>
+            </div>
 
-              <div className="flex items-start gap-3 px-3.5 py-2.5">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-medium text-foreground">
-                      {t('settings.storageSlim.confirm.restartTitle')}
-                    </span>
-                    <Badge variant="warning" className="px-2 py-0 text-2xs">
-                      {t('settings.storageSlim.confirm.restartDuration')}
-                    </Badge>
-                  </div>
-                  <span className="text-xs leading-relaxed text-muted">
-                    {status.running_agents_count > 0
-                      ? t('settings.storageSlim.confirm.restartDetailWithAgents', {
-                          count: status.running_agents_count,
-                        })
-                      : t('settings.storageSlim.confirm.restartDetailNoAgents')}
-                  </span>
-                </div>
-              </div>
-
+            {isLegacy && (
               <div className="flex items-start gap-3 px-3.5 py-2.5">
                 <Sparkles className="mt-0.5 size-4 shrink-0 text-cyan-ink" />
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -834,38 +971,38 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
                   </span>
                 </div>
               </div>
-            </div>
+            )}
+          </div>
 
-            <DialogFooter className="pt-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={isStartingCompact}
-                onClick={onCloseConfirm}
-              >
-                {t('common.cancel')}
-              </Button>
-              <Button
-                type="button"
-                variant="brand"
-                size="sm"
-                disabled={isStartingCompact}
-                onClick={onConfirmCompact}
-              >
-                {isStartingCompact ? (
-                  <LoaderCircle className="size-3.5 motion-safe:animate-spin" />
-                ) : (
-                  <Sparkles className="size-3.5" />
-                )}
-                {isStartingCompact
-                  ? t('settings.storageSlim.confirm.submitting')
-                  : t('settings.storageSlim.confirm.submit')}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      )}
+          <DialogFooter className="pt-1">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={isStartingCompact}
+              onClick={onCloseConfirm}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="brand"
+              size="sm"
+              disabled={isStartingCompact}
+              onClick={onConfirmCompact}
+            >
+              {isStartingCompact ? (
+                <LoaderCircle className="size-3.5 motion-safe:animate-spin" />
+              ) : (
+                <Sparkles className="size-3.5" />
+              )}
+              {isStartingCompact
+                ? t('settings.storageSlim.confirm.submitting')
+                : t('settings.storageSlim.confirm.submit')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 };
@@ -882,10 +1019,13 @@ export const StorageSlimmingCard: React.FC = () => {
   const [busyAction, setBusyAction] = useState<StorageSlimBusyAction>(null);
   const [notice, setNotice] = useState<StorageSlimNotice | null>(null);
   const [reconnectingCompact, setReconnectingCompact] = useState(false);
+  const [compactTimedOut, setCompactTimedOut] = useState(false);
 
   const aliveRef = useRef(true);
+  const actionInFlightRef = useRef(false);
   const trackedOnlineJobRef = useRef<string | null>(null);
-  const pendingCompactJobRef = useRef<string | null>(readPendingCompactJob());
+  const pendingCompactRef = useRef<PendingCompactRecord | null>(null);
+  const reconnectStartedAtRef = useRef<number>(0);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -898,16 +1038,22 @@ export const StorageSlimmingCard: React.FC = () => {
     (job: StorageSlimCompactJob): StorageSlimNotice | null => {
       const translate = tRef.current;
       if (job.status === 'succeeded') {
-        const freed = job.freed_bytes != null && job.freed_bytes > 0
-          ? formatStorageBytes(job.freed_bytes)
-          : null;
-        const hasBeforeAfter = job.before_bytes != null && job.after_bytes != null;
+        const hasShrink =
+          job.freed_bytes != null &&
+          job.freed_bytes > 0 &&
+          job.before_bytes != null &&
+          job.after_bytes != null &&
+          job.before_bytes > job.after_bytes;
+        const freed =
+          job.freed_bytes != null && job.freed_bytes > 0
+            ? formatStorageBytes(job.freed_bytes)
+            : null;
         return {
           tone: 'success',
           title: freed
             ? translate('settings.storageSlim.notices.compactSucceededTitle', { freed })
             : translate('settings.storageSlim.notices.compactSucceededSimple'),
-          detail: hasBeforeAfter
+          detail: hasShrink
             ? translate('settings.storageSlim.notices.compactSucceededDetail', {
                 before: formatStorageBytes(job.before_bytes),
                 after: formatStorageBytes(job.after_bytes),
@@ -971,19 +1117,24 @@ export const StorageSlimmingCard: React.FC = () => {
         next.compact_job.status === 'running';
 
       if (isCompactActive) {
-        const jobId = next.compact_job.job_id ?? pendingCompactJobRef.current ?? 'pending';
-        pendingCompactJobRef.current = jobId;
-        writePendingCompactJob(jobId);
+        const record: PendingCompactRecord = {
+          jobId: next.compact_job.job_id ?? pendingCompactRef.current?.jobId ?? null,
+          startedAt: pendingCompactRef.current?.startedAt ?? Date.now(),
+        };
+        pendingCompactRef.current = record;
+        writePendingCompactRecord(record);
+        reconnectStartedAtRef.current = record.startedAt;
+        setCompactTimedOut(false);
         setReconnectingCompact(true);
-      } else if (opts?.fromReconnect || pendingCompactJobRef.current) {
-        const pendingId = pendingCompactJobRef.current;
+      } else if (opts?.fromReconnect || pendingCompactRef.current) {
+        const pendingId = pendingCompactRef.current?.jobId ?? null;
         const matchesOrFinished =
           !pendingId ||
-          pendingId === 'pending' ||
           !next.compact_job.job_id ||
           next.compact_job.job_id === pendingId;
-        pendingCompactJobRef.current = null;
-        writePendingCompactJob(null);
+        pendingCompactRef.current = null;
+        writePendingCompactRecord(null);
+        setCompactTimedOut(false);
         setReconnectingCompact(false);
         if (matchesOrFinished) {
           const resultNotice = buildCompactResultNotice(next.compact_job);
@@ -996,6 +1147,11 @@ export const StorageSlimmingCard: React.FC = () => {
 
   // Initial load on mount
   useEffect(() => {
+    const restoredPending = readPendingCompactRecord();
+    pendingCompactRef.current = restoredPending;
+    if (restoredPending) {
+      reconnectStartedAtRef.current = restoredPending.startedAt;
+    }
     const controller = new AbortController();
     let cancelled = false;
     void api
@@ -1008,15 +1164,20 @@ export const StorageSlimmingCard: React.FC = () => {
       .catch((err: unknown) => {
         if (cancelled || !aliveRef.current) return;
         if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
-          pendingCompactJobRef.current = null;
-          writePendingCompactJob(null);
+          pendingCompactRef.current = null;
+          writePendingCompactRecord(null);
           setUnavailable(true);
           setLoading(false);
           return;
         }
-        // If we reloaded mid-compaction restart, stay in calm reconnect mode.
-        if (pendingCompactJobRef.current) {
-          setReconnectingCompact(true);
+        // If we reloaded mid-compaction restart, enter calm reconnect mode (respecting timeout).
+        if (pendingCompactRef.current) {
+          reconnectStartedAtRef.current = pendingCompactRef.current.startedAt;
+          if (Date.now() - reconnectStartedAtRef.current >= COMPACT_RECONNECT_TIMEOUT_MS) {
+            setCompactTimedOut(true);
+          } else {
+            setReconnectingCompact(true);
+          }
           setLoading(false);
           return;
         }
@@ -1032,6 +1193,7 @@ export const StorageSlimmingCard: React.FC = () => {
   const isOnlinePolling =
     !unavailable &&
     !reconnectingCompact &&
+    !compactTimedOut &&
     (status?.state === 'running-online' ||
       status?.online_job.status === 'running' ||
       status?.online_job.status === 'cancelling');
@@ -1053,10 +1215,11 @@ export const StorageSlimmingCard: React.FC = () => {
 
         if (!stillRunning) {
           applyStatusUpdate(next, { allowOnlineNotice: true });
-          // Refresh metrics once after completion/cancellation/failure.
+          // Stopping the poll effect flips `cancelled = true` on cleanup; keep the
+          // post-completion rescan alive while mounted unless a newer job takes over.
           try {
             const refreshed = await api.getStorageSlimStatus({ refresh: true });
-            if (!cancelled && aliveRef.current) {
+            if (aliveRef.current && !trackedOnlineJobRef.current && !pendingCompactRef.current) {
               applyStatusUpdate(refreshed);
             }
           } catch {
@@ -1087,9 +1250,9 @@ export const StorageSlimmingCard: React.FC = () => {
   }, [api, applyStatusUpdate, isOnlinePolling]);
 
   const isCompactPolling =
-    !unavailable && (reconnectingCompact || status?.state === 'compacting');
+    !unavailable && !compactTimedOut && (reconnectingCompact || status?.state === 'compacting');
 
-  // Resilient auto-reconnect poll loop during offline compact + restart (3s chained timeout)
+  // Resilient auto-reconnect poll loop during offline compact + restart (3s chained timeout, bounded)
   useEffect(() => {
     if (!isCompactPolling) return;
     let cancelled = false;
@@ -1105,10 +1268,25 @@ export const StorageSlimmingCard: React.FC = () => {
           next.compact_job.status === 'running';
         applyStatusUpdate(next, { fromReconnect: true });
         if (!stillCompacting) return;
-      } catch {
-        // Transient network / 502 / 503 errors are expected while Avibe restarts.
+      } catch (err: unknown) {
+        if (cancelled || !aliveRef.current) return;
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          pendingCompactRef.current = null;
+          writePendingCompactRecord(null);
+          setReconnectingCompact(false);
+          setCompactTimedOut(false);
+          setUnavailable(true);
+          return;
+        }
+        // Other transient network / 502 / 503 errors are expected while Avibe restarts.
       }
+
       if (!cancelled && aliveRef.current) {
+        if (Date.now() - reconnectStartedAtRef.current >= COMPACT_RECONNECT_TIMEOUT_MS) {
+          setReconnectingCompact(false);
+          setCompactTimedOut(true);
+          return;
+        }
         timerId = window.setTimeout(() => {
           void tick();
         }, COMPACT_RECONNECT_POLL_MS);
@@ -1130,11 +1308,13 @@ export const StorageSlimmingCard: React.FC = () => {
       const refreshed = await api.getStorageSlimStatus({ refresh: true });
       if (aliveRef.current) applyStatusUpdate(refreshed);
     } catch {
-      // Best-effort refresh after conflict errors.
+      // Best-effort refresh after conflict errors or terminal actions.
     }
   }, [api, applyStatusUpdate]);
 
   const handleStartOnline = useCallback(async () => {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setBusyAction('online');
     setNotice(null);
     try {
@@ -1157,20 +1337,21 @@ export const StorageSlimmingCard: React.FC = () => {
         );
         return;
       }
+      const translate = tRef.current;
       if (res.code === 'slim_in_progress') {
         setNotice({
           tone: 'info',
-          title: t('settings.storageSlim.notices.errorSlimInProgress'),
+          title: translate('settings.storageSlim.notices.errorSlimInProgress'),
         });
       } else if (res.code === 'restart_in_progress') {
         setNotice({
           tone: 'warning',
-          title: t('settings.storageSlim.notices.errorRestartInProgress'),
+          title: translate('settings.storageSlim.notices.errorRestartInProgress'),
         });
       } else {
         setNotice({
           tone: 'error',
-          title: res.error || t('settings.storageSlim.notices.errorGeneric'),
+          title: res.error || translate('settings.storageSlim.notices.errorGeneric'),
         });
       }
       void refreshStatusQuietly();
@@ -1178,50 +1359,83 @@ export const StorageSlimmingCard: React.FC = () => {
       if (!aliveRef.current) return;
       setNotice({
         tone: 'error',
-        title: err instanceof Error && err.message ? err.message : t('settings.storageSlim.notices.errorGeneric'),
+        title:
+          err instanceof Error && err.message
+            ? err.message
+            : tRef.current('settings.storageSlim.notices.errorGeneric'),
       });
     } finally {
+      actionInFlightRef.current = false;
       if (aliveRef.current) setBusyAction(null);
     }
-  }, [api, refreshStatusQuietly, t]);
+  }, [api, refreshStatusQuietly, tRef]);
 
   const handleCancelOnline = useCallback(async () => {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setBusyAction('cancel');
     try {
       const res = await api.cancelStorageSlimOnline();
       if (!aliveRef.current) return;
       if (res.ok && res.online_job) {
-        setStatus((prev) =>
-          prev
-            ? {
-                ...prev,
-                online_job: res.online_job!,
-              }
-            : prev,
-        );
+        const nextJob = res.online_job;
+        if (isTerminalOnlineStatus(nextJob.status)) {
+          if (status) {
+            applyStatusUpdate(
+              {
+                ...status,
+                state: status.state === 'running-online' ? 'reclaimable' : status.state,
+                online_job: nextJob,
+              },
+              { allowOnlineNotice: true },
+            );
+          }
+          void refreshStatusQuietly();
+        } else {
+          setStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  online_job: nextJob,
+                }
+              : prev,
+          );
+        }
       }
     } catch (err: unknown) {
       if (!aliveRef.current) return;
       setNotice({
         tone: 'error',
-        title: err instanceof Error && err.message ? err.message : t('settings.storageSlim.notices.errorGeneric'),
+        title:
+          err instanceof Error && err.message
+            ? err.message
+            : tRef.current('settings.storageSlim.notices.errorGeneric'),
       });
     } finally {
+      actionInFlightRef.current = false;
       if (aliveRef.current) setBusyAction(null);
     }
-  }, [api, t]);
+  }, [api, applyStatusUpdate, refreshStatusQuietly, status, tRef]);
 
   const handleConfirmCompact = useCallback(async () => {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setBusyAction('compact');
     setNotice(null);
     try {
       const res = await api.startStorageSlimCompact();
       if (!aliveRef.current) return;
       if (res.ok) {
-        const jobId = res.compact_job?.job_id ?? 'pending';
-        pendingCompactJobRef.current = jobId;
-        writePendingCompactJob(jobId);
+        const startedAt = Date.now();
+        const record: PendingCompactRecord = {
+          jobId: res.compact_job?.job_id ?? null,
+          startedAt,
+        };
+        pendingCompactRef.current = record;
+        reconnectStartedAtRef.current = startedAt;
+        writePendingCompactRecord(record);
         setConfirmOpen(false);
+        setCompactTimedOut(false);
         setReconnectingCompact(true);
         setStatus((prev) =>
           prev
@@ -1231,7 +1445,7 @@ export const StorageSlimmingCard: React.FC = () => {
                 compact_job: res.compact_job ?? {
                   ...prev.compact_job,
                   status: 'scheduled',
-                  stage: 'stopping',
+                  stage: 'scheduled',
                 },
               }
             : {
@@ -1243,34 +1457,46 @@ export const StorageSlimmingCard: React.FC = () => {
       }
 
       setConfirmOpen(false);
+      const translate = tRef.current;
       if (res.code === 'insufficient_disk_space') {
         const required = formatStorageBytes(
           res.disk_required_bytes ?? status?.disk_required_bytes ?? 0,
         );
-        const free = formatStorageBytes(res.disk_free_bytes ?? status?.disk_free_bytes ?? 0);
-        setNotice({
-          tone: 'warning',
-          title: t('settings.storageSlim.notices.errorInsufficientDisk', { required, free }),
-        });
+        const freeBytes =
+          res.disk_free_bytes !== undefined ? res.disk_free_bytes : status?.disk_free_bytes;
+        if (freeBytes == null || !Number.isFinite(freeBytes)) {
+          setNotice({
+            tone: 'warning',
+            title: translate('settings.storageSlim.notices.errorInsufficientDiskUnknown', { required }),
+          });
+        } else {
+          setNotice({
+            tone: 'warning',
+            title: translate('settings.storageSlim.notices.errorInsufficientDisk', {
+              required,
+              free: formatStorageBytes(freeBytes),
+            }),
+          });
+        }
       } else if (res.code === 'slim_in_progress') {
         setNotice({
           tone: 'info',
-          title: t('settings.storageSlim.notices.errorSlimInProgress'),
+          title: translate('settings.storageSlim.notices.errorSlimInProgress'),
         });
       } else if (res.code === 'restart_in_progress') {
         setNotice({
           tone: 'warning',
-          title: t('settings.storageSlim.notices.errorRestartInProgress'),
+          title: translate('settings.storageSlim.notices.errorRestartInProgress'),
         });
       } else if (res.code === 'restart_refused') {
         setNotice({
           tone: 'warning',
-          title: t('settings.storageSlim.notices.errorRestartRefused'),
+          title: translate('settings.storageSlim.notices.errorRestartRefused'),
         });
       } else {
         setNotice({
           tone: 'error',
-          title: res.error || t('settings.storageSlim.notices.errorGeneric'),
+          title: res.error || translate('settings.storageSlim.notices.errorGeneric'),
         });
       }
       void refreshStatusQuietly();
@@ -1279,14 +1505,20 @@ export const StorageSlimmingCard: React.FC = () => {
       setConfirmOpen(false);
       setNotice({
         tone: 'error',
-        title: err instanceof Error && err.message ? err.message : t('settings.storageSlim.notices.errorGeneric'),
+        title:
+          err instanceof Error && err.message
+            ? err.message
+            : tRef.current('settings.storageSlim.notices.errorGeneric'),
       });
     } finally {
+      actionInFlightRef.current = false;
       if (aliveRef.current) setBusyAction(null);
     }
-  }, [api, refreshStatusQuietly, status, t]);
+  }, [api, refreshStatusQuietly, status, tRef]);
 
   const handleRescan = useCallback(async () => {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setBusyAction('rescan');
     try {
       const refreshed = await api.getStorageSlimStatus({ refresh: true });
@@ -1296,16 +1528,41 @@ export const StorageSlimmingCard: React.FC = () => {
       if (!aliveRef.current) return;
       setNotice({
         tone: 'error',
-        title: err instanceof Error && err.message ? err.message : t('settings.storageSlim.notices.errorGeneric'),
+        title:
+          err instanceof Error && err.message
+            ? err.message
+            : tRef.current('settings.storageSlim.notices.errorGeneric'),
       });
     } finally {
+      actionInFlightRef.current = false;
       if (aliveRef.current) setBusyAction(null);
     }
-  }, [api, applyStatusUpdate, t]);
+  }, [api, applyStatusUpdate, tRef]);
+
+  const handleRetryReconnect = useCallback(() => {
+    const nowMs = Date.now();
+    reconnectStartedAtRef.current = nowMs;
+    const record: PendingCompactRecord = {
+      jobId: pendingCompactRef.current?.jobId ?? null,
+      startedAt: nowMs,
+    };
+    pendingCompactRef.current = record;
+    writePendingCompactRecord(record);
+    setCompactTimedOut(false);
+    setReconnectingCompact(true);
+  }, []);
+
+  const handleDismissReconnectTimeout = useCallback(() => {
+    pendingCompactRef.current = null;
+    writePendingCompactRecord(null);
+    setCompactTimedOut(false);
+    setReconnectingCompact(false);
+    void refreshStatusQuietly();
+  }, [refreshStatusQuietly]);
 
   if (unavailable) return null;
 
-  if (loading && !reconnectingCompact) {
+  if (loading && !reconnectingCompact && !compactTimedOut) {
     return (
       <SettingsPanel
         descriptionFullWidth
@@ -1326,12 +1583,13 @@ export const StorageSlimmingCard: React.FC = () => {
     );
   }
 
-  const effectiveStatus: StorageSlimStatusResponse = reconnectingCompact
-    ? {
-        ...(status ?? FALLBACK_COMPACTING_STATUS),
-        state: 'compacting',
-      }
-    : (status ?? FALLBACK_COMPACTING_STATUS);
+  const effectiveStatus: StorageSlimStatusResponse =
+    reconnectingCompact || compactTimedOut
+      ? {
+          ...(status ?? FALLBACK_COMPACTING_STATUS),
+          state: 'compacting',
+        }
+      : (status ?? FALLBACK_COMPACTING_STATUS);
 
   return (
     <StorageSlimmingCardView
@@ -1339,6 +1597,7 @@ export const StorageSlimmingCard: React.FC = () => {
       confirmOpen={confirmOpen}
       busyAction={busyAction}
       notice={notice}
+      compactTimedOut={compactTimedOut}
       onOpenConfirm={() => setConfirmOpen(true)}
       onCloseConfirm={() => setConfirmOpen(false)}
       onConfirmCompact={() => void handleConfirmCompact()}
@@ -1346,6 +1605,8 @@ export const StorageSlimmingCard: React.FC = () => {
       onCancelOnline={() => void handleCancelOnline()}
       onRescan={() => void handleRescan()}
       onDismissNotice={() => setNotice(null)}
+      onRetryReconnect={handleRetryReconnect}
+      onDismissReconnectTimeout={handleDismissReconnectTimeout}
     />
   );
 };

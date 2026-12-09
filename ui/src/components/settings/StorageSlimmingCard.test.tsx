@@ -41,6 +41,7 @@ import { formatAutoSlimTime, formatStorageBytes } from './storageSlimmingFormat'
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
+const PENDING_COMPACT_KEY = 'avibe:storage-slim:pending-compact-job';
 
 function makeStatus(overrides: Partial<StorageSlimStatusResponse> = {}): StorageSlimStatusResponse {
   return {
@@ -145,7 +146,7 @@ describe('StorageSlimmingCard', () => {
     expect(container.textContent).toBe('');
   });
 
-  it('renders reclaimable breakdown and runs online slimming with polling, cancel, and completion refresh', async () => {
+  it('renders reclaimable breakdown and preserves post-completion refresh after online polling stops', async () => {
     vi.useFakeTimers();
 
     const initial = makeStatus();
@@ -153,7 +154,7 @@ describe('StorageSlimmingCard', () => {
       ...initial.online_job,
       status: 'running' as const,
       job_id: 'online_1',
-      stage: 'cache_baselines' as const,
+      stage: 'vault_audit_snapshots' as const,
       batches_done: 12,
       batches_total: 24,
       percent: 50,
@@ -164,21 +165,25 @@ describe('StorageSlimmingCard', () => {
       online_job: {
         ...runningJob,
         status: 'completed',
-        stage: 'done',
+        stage: 'completed',
         batches_done: 24,
         percent: 100,
         freed_bytes: Math.round(2.4 * GIB),
       },
     });
     const refreshedStatus = makeStatus({
-      reclaimable_bytes: Math.round(3.4 * GIB),
+      reclaimable_bytes: Math.round(3.1 * GIB),
+    });
+    let resolveRefresh!: (value: StorageSlimStatusResponse) => void;
+    const deferredRefresh = new Promise<StorageSlimStatusResponse>((resolve) => {
+      resolveRefresh = resolve;
     });
 
     apiMocks.getStorageSlimStatus
       .mockResolvedValueOnce(initial)
       .mockResolvedValueOnce(makeStatus({ state: 'running-online', online_job: runningJob }))
       .mockResolvedValueOnce(completedStatus)
-      .mockResolvedValueOnce(refreshedStatus);
+      .mockReturnValueOnce(deferredRefresh);
     apiMocks.startStorageSlimOnline.mockResolvedValueOnce({ ok: true, online_job: runningJob });
     apiMocks.cancelStorageSlimOnline.mockResolvedValueOnce({ ok: true, online_job: cancellingJob });
 
@@ -186,14 +191,19 @@ describe('StorageSlimmingCard', () => {
     await flushMicrotasks();
 
     expect(screen.getByText('14.3 GB')).toBeTruthy();
-    expect(screen.getByText('~5.8 GB')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.metrics.approxSize:size=5.8 GB')).toBeTruthy();
     expect(screen.getByText('settings.storageSlim.breakdown.items.thinking_signatures.label')).toBeTruthy();
     expect(screen.getByText('settings.storageSlim.breakdown.items.legacy_indexes.label:count=3')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.slimOnline' }));
+    // Same-tick double-click only triggers one start request
+    const onlineBtn = screen.getByRole('button', { name: 'settings.storageSlim.actions.slimOnline' });
+    fireEvent.click(onlineBtn);
+    fireEvent.click(onlineBtn);
     await flushMicrotasks();
 
     expect(apiMocks.startStorageSlimOnline).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('settings.storageSlim.online.stages.vault_audit')).toBeTruthy();
+    expect(screen.getByRole('progressbar', { name: 'settings.storageSlim.online.progressLabel' })).toBeTruthy();
     expect(screen.getByText('settings.storageSlim.online.percent:percent=50')).toBeTruthy();
 
     // Advance 1.5s poll while still running
@@ -212,7 +222,7 @@ describe('StorageSlimmingCard', () => {
         .disabled,
     ).toBe(true);
 
-    // Next 1.5s poll returns completed -> triggers refresh=1 and shows notice
+    // Next 1.5s poll returns completed -> polling cleanup runs before refresh settles
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1500);
     });
@@ -220,15 +230,65 @@ describe('StorageSlimmingCard', () => {
 
     expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
     expect(screen.getByText('settings.storageSlim.notices.onlineCompleted:freed=2.4 GB')).toBeTruthy();
+
+    // Resolve the refresh AFTER polling cleanup has already run; UI must apply the refreshed metrics
+    await act(async () => {
+      resolveRefresh(refreshedStatus);
+      await Promise.resolve();
+    });
+    expect(screen.getByText('settings.storageSlim.badgeReclaimable:size=3.1 GB')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.metrics.approxSize:size=3.1 GB')).toBeTruthy();
   });
 
-  it('disables offline compaction when disk space is low while keeping online slimming enabled', async () => {
+  it('reconciles immediately when cancel returns a terminal cancelled status', async () => {
+    const running = makeStatus({
+      state: 'running-online',
+      online_job: {
+        status: 'running',
+        job_id: 'online_2',
+        stage: 'initializing',
+        batches_done: 1,
+        batches_total: 10,
+        percent: 10,
+        freed_bytes: 50 * MIB,
+        started_at: '2026-12-09T12:00:00Z',
+        finished_at: null,
+        error: null,
+      },
+    });
+    const refreshed = makeStatus();
+
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(running)
+      .mockResolvedValueOnce(refreshed);
+    apiMocks.cancelStorageSlimOnline.mockResolvedValueOnce({
+      ok: true,
+      online_job: {
+        ...running.online_job,
+        status: 'cancelled',
+        freed_bytes: 50 * MIB,
+      },
+    });
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(screen.getByText('settings.storageSlim.online.stages.initializing')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.online.cancelButton' }));
+    await flushMicrotasks();
+
+    expect(screen.getByText('settings.storageSlim.notices.onlineCancelled:freed=50 MB')).toBeTruthy();
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+  });
+
+  it('disables offline compaction when disk space is low and handles null disk_free_bytes without showing 0 MB', async () => {
     apiMocks.getStorageSlimStatus.mockResolvedValueOnce(
       makeStatus({
         state: 'low-disk-blocked',
-        disk_free_bytes: Math.round(12.4 * GIB),
+        disk_free_bytes: null,
         disk_sufficient: false,
-        disk_shortfall_bytes: Math.round(14.6 * GIB),
+        disk_shortfall_bytes: 0,
       }),
     );
 
@@ -244,8 +304,9 @@ describe('StorageSlimmingCard', () => {
 
     expect(compactBtn.disabled).toBe(true);
     expect(onlineBtn.disabled).toBe(false);
-    expect(screen.getByText('12.4 GB')).toBeTruthy();
-    expect(screen.getByText('settings.storageSlim.lowDisk.title:required=27.0 GB')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.metrics.diskUnknown')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.lowDisk.titleUnknown:required=27.0 GB')).toBeTruthy();
+    expect(screen.queryByText('0 MB')).toBeNull();
   });
 
   it('opens compact confirmation, survives transient 503 during restart, and shows post-restart completion banner', async () => {
@@ -282,9 +343,7 @@ describe('StorageSlimmingCard', () => {
 
     apiMocks.getStorageSlimStatus
       .mockResolvedValueOnce(initial)
-      // Transient downtime during restart
       .mockRejectedValueOnce(new ApiError('Service Unavailable', 503, null))
-      // Back online!
       .mockResolvedValueOnce(afterCompact);
     apiMocks.startStorageSlimCompact.mockResolvedValueOnce({
       ok: true,
@@ -292,7 +351,7 @@ describe('StorageSlimmingCard', () => {
         ...initial.compact_job,
         status: 'scheduled',
         job_id: 'compact_42',
-        stage: 'stopping',
+        stage: 'scheduled',
       },
     });
 
@@ -303,14 +362,18 @@ describe('StorageSlimmingCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
     expect(screen.getByText('settings.storageSlim.confirm.safetyTitle')).toBeTruthy();
     expect(screen.getByText('settings.storageSlim.confirm.restartDetailWithAgents:count=2')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.confirm.switchTitle')).toBeTruthy();
 
     // Confirm compact & restart
     fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
     await flushMicrotasks();
 
     expect(apiMocks.startStorageSlimCompact).toHaveBeenCalledTimes(1);
-    expect(window.sessionStorage.getItem('avibe:storage-slim:pending-compact-job')).toBe('compact_42');
+    const saved = JSON.parse(window.sessionStorage.getItem(PENDING_COMPACT_KEY) ?? 'null');
+    expect(saved).toMatchObject({ jobId: 'compact_42' });
+    expect(typeof saved.startedAt).toBe('number');
     expect(screen.getByText('settings.storageSlim.badgeCompacting')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.compacting.stages.stopping')).toBeTruthy();
 
     // First reconnect poll hits 503 -> silently keeps compacting state
     await act(async () => {
@@ -325,7 +388,7 @@ describe('StorageSlimmingCard', () => {
     });
     await flushMicrotasks();
 
-    expect(window.sessionStorage.getItem('avibe:storage-slim:pending-compact-job')).toBeNull();
+    expect(window.sessionStorage.getItem(PENDING_COMPACT_KEY)).toBeNull();
     expect(screen.getByText('settings.storageSlim.badgeHealthy')).toBeTruthy();
     expect(screen.getByText('settings.storageSlim.notices.compactSucceededTitle:freed=6.2 GB')).toBeTruthy();
 
@@ -334,15 +397,22 @@ describe('StorageSlimmingCard', () => {
     expect(screen.queryByText('settings.storageSlim.notices.compactSucceededTitle:freed=6.2 GB')).toBeNull();
   });
 
-  it('surfaces 409 restart_refused conflict on compact and refreshes status', async () => {
+  it('bounds reconnect polling with a 5-minute timeout escape hatch and stops on 403', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T12:00:00Z'));
+
     const initial = makeStatus();
     apiMocks.getStorageSlimStatus
       .mockResolvedValueOnce(initial)
-      .mockResolvedValueOnce(initial);
+      .mockRejectedValue(new ApiError('Service Unavailable', 503, null));
     apiMocks.startStorageSlimCompact.mockResolvedValueOnce({
-      ok: false,
-      code: 'restart_refused',
-      error: 'cannot restart',
+      ok: true,
+      compact_job: {
+        ...initial.compact_job,
+        status: 'scheduled',
+        job_id: 'compact_timeout',
+        stage: 'running',
+      },
     });
 
     render(<StorageSlimmingCard />);
@@ -352,13 +422,102 @@ describe('StorageSlimmingCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
     await flushMicrotasks();
 
+    // Advance past the 5-minute reconnect timeout
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 3000);
+    });
+    await flushMicrotasks();
+
+    expect(screen.getByRole('button', { name: 'settings.storageSlim.compacting.retryButton' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'settings.storageSlim.compacting.dismissButton' })).toBeTruthy();
+
+    // Clicking Retry resumes polling; a 403 stops polling and hides the card cleanly
+    apiMocks.getStorageSlimStatus.mockRejectedValueOnce(new ApiError('Forbidden', 403, null));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.compacting.retryButton' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await flushMicrotasks();
+
+    expect(window.sessionStorage.getItem(PENDING_COMPACT_KEY)).toBeNull();
+    expect(screen.queryByText('settings.storageSlim.title')).toBeNull();
+  });
+
+  it('expires stale pending compact entries older than 30 minutes on mount', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T12:40:00Z'));
+    window.sessionStorage.setItem(
+      PENDING_COMPACT_KEY,
+      JSON.stringify({ jobId: 'stale_job', startedAt: Date.now() - 31 * 60 * 1000 }),
+    );
+    apiMocks.getStorageSlimStatus.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    const { container } = render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(window.sessionStorage.getItem(PENDING_COMPACT_KEY)).toBeNull();
+    expect(container.textContent).toBe('');
+  });
+
+  it('gates legacy-only copy on auto_vacuum=NONE and omits fake bar when reclaimable_bytes is 0', async () => {
+    const incremental = makeStatus({
+      auto_vacuum: 'INCREMENTAL',
+      reclaimable_bytes: 0,
+      breakdown: [],
+    });
+    apiMocks.getStorageSlimStatus.mockResolvedValueOnce(incremental);
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(screen.getByText('settings.storageSlim.descriptionIncrementalReclaimable')).toBeTruthy();
+    expect(screen.queryByRole('img', { name: 'settings.storageSlim.composition.ariaLabel' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
+    expect(screen.queryByText('settings.storageSlim.confirm.switchTitle')).toBeNull();
+    expect(screen.getByText('settings.storageSlim.confirm.descriptionIncrementalNoReclaimable')).toBeTruthy();
+  });
+
+  it('surfaces 409 conflicts (restart_refused and unknown-disk insufficient_disk_space) and refreshes status', async () => {
+    const initial = makeStatus();
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(initial);
+    apiMocks.startStorageSlimCompact
+      .mockResolvedValueOnce({
+        ok: false,
+        code: 'restart_refused',
+        error: 'cannot restart',
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        code: 'insufficient_disk_space',
+        disk_free_bytes: null,
+        disk_required_bytes: Math.round(27.0 * GIB),
+      });
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
+    await flushMicrotasks();
     expect(screen.getByText('settings.storageSlim.notices.errorRestartRefused')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
+    await flushMicrotasks();
+    expect(screen.getByText('settings.storageSlim.notices.errorInsufficientDiskUnknown:required=27.0 GB')).toBeTruthy();
     expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
   });
 
   it('recovers from page reload mid-restart and shows non-fatal warning when compact failed', async () => {
     vi.useFakeTimers();
-    window.sessionStorage.setItem('avibe:storage-slim:pending-compact-job', 'compact_99');
+    window.sessionStorage.setItem(
+      PENDING_COMPACT_KEY,
+      JSON.stringify({ jobId: 'compact_99', startedAt: Date.now() }),
+    );
 
     const failedAfterRestart = makeStatus({
       compact_job: {
@@ -389,9 +548,45 @@ describe('StorageSlimmingCard', () => {
     });
     await flushMicrotasks();
 
-    expect(window.sessionStorage.getItem('avibe:storage-slim:pending-compact-job')).toBeNull();
+    expect(window.sessionStorage.getItem(PENDING_COMPACT_KEY)).toBeNull();
     expect(screen.getByText('settings.storageSlim.notices.compactFailedTitle')).toBeTruthy();
     expect(screen.getByText('settings.storageSlim.notices.compactFailedDetail:error=disk full')).toBeTruthy();
+  });
+
+  it('uses compactSucceededSimple without redundant before/after when freed_bytes is 0', async () => {
+    vi.useFakeTimers();
+    window.sessionStorage.setItem(
+      PENDING_COMPACT_KEY,
+      JSON.stringify({ jobId: 'compact_zero', startedAt: Date.now() }),
+    );
+    const sameBytes = Math.round(8.1 * GIB);
+    apiMocks.getStorageSlimStatus.mockResolvedValueOnce(
+      makeStatus({
+        state: 'healthy',
+        db_bytes: sameBytes,
+        auto_vacuum: 'INCREMENTAL',
+        reclaimable_bytes: 0,
+        breakdown: [],
+        compact_job: {
+          status: 'succeeded',
+          job_id: 'compact_zero',
+          stage: 'done',
+          before_bytes: sameBytes,
+          after_bytes: sameBytes,
+          freed_bytes: 0,
+          auto_vacuum_after: 'INCREMENTAL',
+          duration_seconds: 18,
+          finished_at: '2026-12-09T12:06:00Z',
+          error: null,
+        },
+      }),
+    );
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(screen.getByText('settings.storageSlim.notices.compactSucceededSimple')).toBeTruthy();
+    expect(screen.queryByText(/compactSucceededDetail/)).toBeNull();
   });
 
   it('supports manual rescan from healthy state', async () => {
