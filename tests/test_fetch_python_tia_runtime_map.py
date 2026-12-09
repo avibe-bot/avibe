@@ -339,6 +339,8 @@ def test_ast_signature_raises_on_syntax_error() -> None:
         "scripts/build_python_tia_runtime_map.py",
         "storage/alembic/versions/20261209_0001_init.py",
         "storage/alembic/env.py",
+        "config/flags.py",
+        "config/v2_config.py",
         "core/__init__.py",
         "storage/__init__.py",
         "config/__init__.py",
@@ -621,6 +623,144 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_drift_and_lazy
     )
     assert full_plan.mode == "full"
     assert "dependent core/hub_fanout.py of core/bounded_leaf.py is unbounded" in full_plan.reason
+
+
+def test_consumer_reachability_invalidation_propagates_through_unchanged_callers_and_config_is_always_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex Round 2 P1 regression: config/ is always fail-closed, and drifted product flags propagate to unchanged consumers."""
+    repo = make_repo(tmp_path / "repo")
+    write(repo, "config/__init__.py", "")
+    write(repo, "config/flags.py", "ENABLED = False\n")
+    write(repo, "core/__init__.py", "")
+    write(repo, "storage/__init__.py", "")
+    write(repo, "storage/flags.py", "ENABLED = False\n")
+    write(repo, "core/bounded_leaf.py", "VAL = 1\n")
+    write(repo, "core/hub_fanout.py", "from core.bounded_leaf import VAL\n")
+    write(
+        repo,
+        "core/unchanged_caller.py",
+        "from storage.flags import ENABLED\n"
+        "def run():\n"
+        "    if not ENABLED:\n"
+        "        return 0\n"
+        "    from core.bounded_leaf import VAL\n"
+        "    return VAL\n",
+    )
+    write(
+        repo,
+        "core/unchanged_mid.py",
+        "def load_leaf():\n"
+        "    from core.bounded_leaf import VAL\n"
+        "    return VAL\n",
+    )
+    write(repo, "tests/test_direct_leaf.py", "def test_direct():\n    assert True\n")
+    write(repo, "tests/test_unchanged_caller.py", "def test_caller():\n    assert True\n")
+    write(
+        repo,
+        "tests/test_direct_flag_test.py",
+        "from storage.flags import ENABLED\n"
+        "from core.unchanged_mid import load_leaf\n"
+        "def test_flag():\n"
+        "    assert (load_leaf() if ENABLED else 0) >= 0\n",
+    )
+    measured = [
+        "tests/test_direct_leaf.py",
+        "tests/test_unchanged_caller.py",
+        "tests/test_direct_flag_test.py",
+    ]
+    for idx in range(MAX_SELECTED_FILES + 5):
+        rel = f"tests/test_hub_{idx:03d}.py"
+        write(repo, rel, "from core.hub_fanout import VAL\ndef test_h():\n    assert VAL\n")
+        measured.append(rel)
+    c1 = commit(repo)
+
+    payload = _make_runtime_map(
+        measured,
+        {
+            "core/bounded_leaf.py": ["tests/test_direct_leaf.py"],
+            "core/unchanged_caller.py": ["tests/test_unchanged_caller.py"],
+            "storage/flags.py": ["tests/test_unchanged_caller.py"],
+        },
+        unbounded=["core/hub_fanout.py"],
+        source_commit=c1,
+    )
+    _stub_gh_api(monkeypatch, head_sha=c1, payload=payload)
+    out_path = tmp_path / "runtime-map.json"
+    env = {"GH_TOKEN": "test-token"}
+
+    # 1. Drifted config/flags.py is ALWAYS fail-closed at fetch time (never AST-exempted).
+    git(repo, "checkout", "-q", "-B", "drift-config", c1)
+    write(repo, "config/flags.py", "ENABLED = True\n")
+    c_cfg = commit(repo)
+    ok_cfg, msg_cfg = fetch_tia_map.fetch_runtime_map(
+        repo="avibe-bot/avibe",
+        base_sha=c_cfg,
+        out_path=out_path,
+        repo_root=repo,
+        env=env,
+    )
+    assert ok_cfg is False
+    assert "config/flags.py" in msg_cfg
+
+    # 2. Drifted storage/flags.py (identical AST signature) propagates reachability
+    #    invalidation through UNCHANGED core/unchanged_caller.py AND tests/test_direct_flag_test.py!
+    git(repo, "checkout", "-q", "-B", "drift-storage-flags", c1)
+    write(repo, "storage/flags.py", "ENABLED = True\n")
+    c_sf = commit(repo)
+    ok_sf, msg_sf = fetch_tia_map.fetch_runtime_map(
+        repo="avibe-bot/avibe",
+        base_sha=c_sf,
+        out_path=out_path,
+        repo_root=repo,
+        env=env,
+    )
+    assert ok_sf is True, msg_sf
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["fetch_context"]["ast_verified_drifted_files"] == ["storage/flags.py"]
+
+    leaf_scope = scope_of([("M", "100644", "100644", "core/bounded_leaf.py")], True)
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=leaf_scope,
+        repo_root=repo,
+        runtime_map=written,
+        expected_base_sha=c_sf,
+        require_verified_fetch=True,
+    )
+    assert plan.mode == "selected", plan.reason
+    assert set(plan.selected_files) == {
+        "tests/test_direct_flag_test.py",
+        "tests/test_direct_leaf.py",
+        "tests/test_unchanged_caller.py",
+    }
+
+    # 3. If the unchanged consumer (core/unchanged_caller.py) is UNBOUNDED,
+    #    reachability propagation fails closed to full!
+    unbounded_consumer_map = _make_runtime_map(
+        measured,
+        {
+            "core/bounded_leaf.py": ["tests/test_direct_leaf.py"],
+            "storage/flags.py": ["tests/test_unchanged_caller.py"],
+        },
+        unbounded=["core/hub_fanout.py", "core/unchanged_caller.py"],
+        source_commit=c1,
+        fetch_context=written["fetch_context"],
+    )
+    full_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=leaf_scope,
+        repo_root=repo,
+        runtime_map=unbounded_consumer_map,
+        expected_base_sha=c_sf,
+        require_verified_fetch=True,
+    )
+    assert full_plan.mode == "full"
+    assert "dependent core/unchanged_caller.py of core/bounded_leaf.py is unbounded" in full_plan.reason
 
 
 def test_select_unit_tests_rejects_forged_ast_verified_fetch_context(tmp_path: Path) -> None:

@@ -58,13 +58,13 @@ _HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 # Product Python package roots eligible for sound AST dependency-signature
 # drift verification when modified in place on `master` between
-# `artifact.source_commit..base_sha`.
+# `artifact.source_commit..base_sha`. (`config/` holds global feature flags and
+# runtime defaults and is therefore always fail-closed.)
 AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS = (
     "core/",
     "modules/",
     "vibe/",
     "storage/",
-    "config/",
 )
 # Subtrees under product roots that are NEVER exempt from drift invalidation.
 AST_DRIFT_NEVER_EXEMPT_PREFIXES = (
@@ -274,6 +274,8 @@ class _RuntimeMapContext:
     module_to_tests: dict[str, tuple[int, ...]]
     drifted_set: frozenset[str]
     drifted_non_test_py: frozenset[str]
+    reachability_drifted_non_test: frozenset[str]
+    reachability_drifted_tests: frozenset[str]
     unmeasured_tests: frozenset[str]
 
 
@@ -1074,11 +1076,11 @@ def _prepare_runtime_context(
             f"{len(unmeasured_tests)} unmeasured/drifted unit tests (> {MAX_UNMEASURED_TESTS})",
         )
 
-    # Retain ALL drifted non-test .py files here (including AST-signature-verified
-    # global invalidators): an unchanged import signature does not prove that a
-    # logic edit left runtime reachability of existing lazy imports unchanged.
-    # Bounded drifted callers therefore still union their runtime tests, while
-    # unbounded drifted callers in static_closure_prod still fail closed to full.
+    # Retain ALL drifted non-test .py files and propagate reachability
+    # invalidation through their transitive consumers: an unchanged dependency
+    # signature does not prove that a logic/value change left runtime
+    # reachability of existing lazy imports in the drifted module or its
+    # unchanged consumers unaltered.
     drifted_non_test_py = frozenset(
         p
         for p in effective_drifted
@@ -1086,6 +1088,15 @@ def _prepare_runtime_context(
         and not is_unit_test_path(p)
         and (repo_root / p).is_file()
     )
+    if drifted_non_test_py:
+        drifted_consumer_closure = _reverse_closure(reverse, sorted(drifted_non_test_py))
+        reachability_drifted_non_test = frozenset(
+            p for p in drifted_consumer_closure if not p.startswith("tests/")
+        )
+        reachability_drifted_tests = frozenset(drifted_consumer_closure & discovered_set)
+    else:
+        reachability_drifted_non_test = frozenset()
+        reachability_drifted_tests = frozenset()
 
     return (
         _RuntimeMapContext(
@@ -1097,6 +1108,8 @@ def _prepare_runtime_context(
             module_to_tests=validated["module_to_tests"],
             drifted_set=drifted_set,
             drifted_non_test_py=drifted_non_test_py,
+            reachability_drifted_non_test=reachability_drifted_non_test,
+            reachability_drifted_tests=reachability_drifted_tests,
             unmeasured_tests=frozenset(unmeasured_tests),
         ),
         None,
@@ -2456,10 +2469,11 @@ def select_unit_tests(
                         selected.update(f for f in static_closure_prod if f in discovered_set)
                         continue
 
-                    # Check drifted non-test Python files and non-test ephemeral loaders
-                    # (e.g. spec_from_file_location in core/) that statically depend on prod.
+                    # Check drifted non-test Python files, their transitive consumers
+                    # (whose lazy-import reachability may change via a drifted flag or
+                    # helper), and non-test ephemeral loaders that statically depend on prod.
                     extra_runtime_dependents = (
-                        (runtime_ctx.drifted_non_test_py | ephemeral_product_loaders)
+                        (runtime_ctx.reachability_drifted_non_test | ephemeral_product_loaders)
                         & static_closure_prod
                     ) - {prod}
                     drifted_fallback = False
@@ -2493,11 +2507,13 @@ def select_unit_tests(
                     # 3. Static reverse closure over unmeasured/drifted tests & their test importers (<= 20)
                     # 4. Static reverse closure over tests with incomplete runtime telemetry
                     #    (sys.modules mutation, spec_from_file_location/runpy, custom-env/isolated subprocesses)
-                    # 5. Runtime test sets of drifted bounded non-test or incomplete-telemetry product dependents
+                    # 5. Runtime test sets of drifted bounded non-test modules, their transitive
+                    #    consumers, and incomplete-telemetry product dependents + consumer tests
                     selected.update(runtime_tests)
                     selected.update(f for f in reverse.get(prod, ()) if f in discovered_set)
                     selected.update(static_closure_prod & runtime_ctx.unmeasured_tests)
                     selected.update(static_closure_prod & ephemeral_loader_tests)
+                    selected.update(static_closure_prod & runtime_ctx.reachability_drifted_tests)
                     selected.update(drifted_extra_tests)
             else:
                 visited_product = _reverse_closure(reverse, changed_product_py)
