@@ -308,7 +308,7 @@ test('no-project handoff preserves picker path/history/manual input and confirma
 for (const outcome of ['success', 'failure', 'cancel'] as const) test(`project create ${outcome} under Settings preserves the correct continuation`, async ({ page }) => {
   await open(page);
   await draft(page).fill('项目创建期间的草稿');
-  await page.getByRole('button', { name: en.newSession.newProject, exact: true }).click();
+  await page.getByRole('button', { name: en.projects.newProject, exact: true }).click();
   await pickFolder(page);
   await page.evaluate((outcome) => { window.homeMedia.holdProject = true; window.homeMedia.projectFailure = outcome === 'failure'; }, outcome);
   await page.getByRole('button', { name: en.workbench.newProjectDialog.create, exact: true }).click();

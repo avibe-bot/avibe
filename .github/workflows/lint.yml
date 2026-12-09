@@ -1621,6 +1621,17 @@ jobs:
           Write-Host "Python $build at $env:SETUP_PYTHON"
           "AVIBE_CI_PYTHON=$env:SETUP_PYTHON" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      # uv keeps its cache in %LOCALAPPDATA% on Windows; point it at the
+      # shared ~/.cache/uv key populated by windows-agent on both x64 and Arm.
+      - name: Point uv at the saved cache
+        shell: pwsh
+        run: '"UV_CACHE_DIR=$HOME\.cache\uv" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+
       - name: Install package and test dependency
         shell: pwsh
         run: |
@@ -1633,7 +1644,8 @@ jobs:
           $devConstraints = Join-Path $env:RUNNER_TEMP "dev-constraints.txt"
           & $env:AVIBE_CI_PYTHON -m uv export --frozen --only-group dev --no-hashes --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file $devConstraints
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:AVIBE_CI_PYTHON -m pip install -c $devConstraints $wheel pytest
+          & $env:AVIBE_CI_PYTHON -m uv pip install --system --python $env:AVIBE_CI_PYTHON -c $devConstraints $wheel pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify config snapshot publication with native Windows handles
         shell: pwsh
@@ -1693,10 +1705,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: |
-            pyproject.toml
-            uv.lock
+          architecture: x64
+
+      # uv keeps its cache in %LOCALAPPDATA% on Windows; point it at the
+      # shared ~/.cache/uv key populated by windows-agent on windows-latest.
+      - name: Point uv at the saved cache
+        shell: pwsh
+        run: '"UV_CACHE_DIR=$HOME\.cache\uv" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
 
       - name: Install package and focused test dependency
         shell: pwsh
@@ -1710,7 +1730,8 @@ jobs:
           $devConstraints = Join-Path $env:RUNNER_TEMP "dev-constraints.txt"
           python -m uv export --frozen --only-group dev --no-hashes --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file $devConstraints
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install -c $devConstraints $wheel pytest pytest-asyncio
+          python -m uv pip install --system -c $devConstraints $wheel pytest pytest-asyncio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:

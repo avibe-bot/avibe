@@ -7,13 +7,14 @@ channel-read and listener-replacement checks below still run this checkout.
 from __future__ import annotations
 
 import atexit
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,16 @@ CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
 RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
 _SOURCE_CACHE_ROOT: tempfile.TemporaryDirectory[str] | None = None
 _SOURCE_ARCHIVE_CACHE: dict[tuple[str, tuple[str, ...]], Path] = {}
+_EXTRACTED_TREE_KEY: dict[str, tuple[str, tuple[str, ...]]] = {}
+_PHONE_SEED_CACHE: dict[tuple[str, tuple[str, ...], str, str], Path] = {}
+_CACHEABLE_PHONE_PRODUCER_PHASES = frozenset({
+    'pair',
+    'pair-local',
+    'pair-ended',
+    'pair-local-other-email',
+    'pair-signed-null',
+})
+_PROBE_DIGEST_CACHE: tuple[str, str] | None = None
 
 
 def _source_cache_dir() -> Path:
@@ -75,6 +86,68 @@ def _shared_seed_cache_root(namespace: str) -> Path | None:
     except OSError:
         return None
     return target
+
+
+def _make_files_read_only(root: Path) -> None:
+    """Mark regular files read-only (keeping dirs writable) so hardlinked cache entries cannot be mutated."""
+    if os.name != 'posix':
+        return
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            target = os.path.join(dirpath, name)
+            try:
+                if not os.path.islink(target):
+                    mode = os.stat(target).st_mode
+                    os.chmod(target, mode & ~0o222)
+            except OSError:
+                pass
+
+
+def _link_or_copy(src: str, dst: str) -> str:
+    """Hardlink immutable archived source files on the same POSIX filesystem, falling back to copy2."""
+    if os.name == 'posix' and not os.path.islink(src):
+        try:
+            if os.path.lexists(dst):
+                if os.path.samefile(src, dst):
+                    return dst
+                os.unlink(dst)
+            os.link(src, dst)
+            return dst
+        except OSError:
+            pass
+    return shutil.copy2(src, dst)
+
+
+def _probe_digest() -> str:
+    global _PROBE_DIGEST_CACHE
+    resolved = os.path.realpath(PROBE)
+    if _PROBE_DIGEST_CACHE is not None and _PROBE_DIGEST_CACHE[0] == resolved:
+        return _PROBE_DIGEST_CACHE[1]
+    digest = hashlib.sha256(Path(resolved).read_bytes()).hexdigest()[:16]
+    _PROBE_DIGEST_CACHE = (resolved, digest)
+    return digest
+
+
+def _checkpoint_and_verify_pre_move_seed(home: Path) -> None:
+    """Flush SQLite WAL frames and prove the cached home is a pre-move released seed, never a paired DB."""
+    vibe_db = home / 'instance/state/vibe.sqlite'
+    mobile_db = home / 'instance/state/mobile/mobile.sqlite3'
+    for db_path in (vibe_db, mobile_db):
+        if not db_path.is_file():
+            continue
+        if any(db_path.with_name(db_path.name + sfx).exists() for sfx in ('-wal', '-shm', '-journal')):
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    if vibe_db.is_file():
+        with closing(sqlite3.connect(vibe_db.as_uri() + '?mode=ro', uri=True)) as conn:
+            has_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta'"
+            ).fetchone()
+            if has_meta:
+                cut = conn.execute(
+                    "SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'"
+                ).fetchone()
+                assert cut is None, 'refusing to cache a paired/cut database'
 
 
 def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
@@ -121,6 +194,7 @@ def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
                             ).stdout
                             with ZipFile(io.BytesIO(raw)) as bundle:
                                 bundle.extractall(staging)
+                            _make_files_read_only(staging)
                             shutil.rmtree(shared_entry, ignore_errors=True)
                             staging.rename(shared_entry)
                             ready_marker.write_text('ok\n', encoding='utf-8')
@@ -140,9 +214,11 @@ def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
             # Preserve ZipFile extraction semantics so archived symlinks remain regular text files inside dest.
             with ZipFile(io.BytesIO(raw)) as bundle:
                 bundle.extractall(staging)
+            _make_files_read_only(staging)
             _SOURCE_ARCHIVE_CACHE[cache_key] = staging
             cached = staging
-    shutil.copytree(cached, dest, dirs_exist_ok=True)
+    shutil.copytree(cached, dest, copy_function=_link_or_copy, dirs_exist_ok=True)
+    _EXTRACTED_TREE_KEY[os.path.realpath(dest)] = cache_key
     return dest
 
 
@@ -176,11 +252,67 @@ def test_historical_master_health_refresh_controls(tmp_path):
                    cwd=tree, env=phone_env(home), check=True, timeout=120)
 
 
+def _run_phone_uncached(tree, home, phase):
+    subprocess.run([sys.executable, '-IB', str(PROBE), str(tree), str(home), phase],
+                   cwd=home, env=phone_env(home), timeout=90, check=True)
+
+
 def run_phone(tree, home, phase):
     # No real caller, credentials, IPC routes, CLI profiles or service. An
     # isolated interpreter imports product code only from the selected tree.
-    subprocess.run([sys.executable, '-IB', str(PROBE), str(tree), str(home), phase],
-                   cwd=home, env=phone_env(home), timeout=90, check=True)
+    home_path = Path(home)
+    tree_key = _EXTRACTED_TREE_KEY.get(os.path.realpath(tree))
+    if (
+        os.environ.get('CI_UNIT_TEST_NO_RELEASED_SEED_CACHE') != '1'
+        and phase in _CACHEABLE_PHONE_PRODUCER_PHASES
+        and tree_key is not None
+        and home_path.is_dir()
+        and not any(home_path.iterdir())
+    ):
+        commit_sha, archive_paths = tree_key
+        probe_digest = _probe_digest()
+        seed_key = (commit_sha, archive_paths, phase, probe_digest)
+        cached = _PHONE_SEED_CACHE.get(seed_key)
+        if cached is None or not cached.is_dir():
+            shared_root = _shared_seed_cache_root('released-phone-seeds')
+            if shared_root is not None:
+                digest = hashlib.sha256(
+                    json.dumps([commit_sha, list(archive_paths), phase, probe_digest]).encode()
+                ).hexdigest()[:24]
+                entry = shared_root / digest
+                ready = shared_root / f'{digest}.ready'
+                if not (ready.is_file() and entry.is_dir()):
+                    with _shard_seed_lock(shared_root / f'{digest}.lock'):
+                        if not (ready.is_file() and entry.is_dir()):
+                            staging = Path(tempfile.mkdtemp(prefix=f'.tmp-{digest}-', dir=shared_root)).resolve()
+                            staging.chmod(0o700)
+                            try:
+                                _run_phone_uncached(tree, staging, phase)
+                                _checkpoint_and_verify_pre_move_seed(staging)
+                                shutil.rmtree(entry, ignore_errors=True)
+                                staging.rename(entry)
+                                ready.write_text('ok\n', encoding='utf-8')
+                            except BaseException:
+                                shutil.rmtree(staging, ignore_errors=True)
+                                raise
+                _PHONE_SEED_CACHE[seed_key] = entry
+                cached = entry
+            else:
+                staging = Path(tempfile.mkdtemp(prefix='phone-seed-', dir=_source_cache_dir())).resolve()
+                staging.chmod(0o700)
+                try:
+                    _run_phone_uncached(tree, staging, phase)
+                    _checkpoint_and_verify_pre_move_seed(staging)
+                except BaseException:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
+                _PHONE_SEED_CACHE[seed_key] = staging
+                cached = staging
+        # Always byte-copy (never hardlink) writable pre-move home seeds into each test's isolated home.
+        shutil.copytree(cached, home_path, dirs_exist_ok=True)
+        home_path.chmod(0o700)
+        return
+    _run_phone_uncached(tree, home, phase)
 
 
 @pytest.mark.parametrize('release', RELEASES)

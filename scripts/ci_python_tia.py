@@ -46,8 +46,8 @@ from scripts.ci_unit_test_shards import (
 
 MAX_SELECTED_FILES = 80
 # 520s cumulative file weight across 4 parallel prefork lanes is ~130s wall time
-# on 1 runner (aligned across Wave 5 PRs for refreshed post-Wave-4 timings such
-# as the 36-file iOS contract suite at ~404s and UI i18n contract closures).
+# on 1 runner (still ~3x faster than an 8-shard full run, with headroom above
+# the refreshed post-Wave-4 36-file iOS contract suite at ~404s and UI i18n closures).
 MAX_SELECTED_WEIGHT_SECONDS = 520.0
 DEFAULT_UNMEASURED_SCALE = 0.02
 
@@ -990,12 +990,17 @@ def _collect_symbol_ui_refs(
                         has_param_ui_root_scan = True
 
         if not skip_embedded:
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in docstrings
+                and "\n" not in node.value
+            ):
                 for match in _UI_EMBEDDED_PATH_RE.finditer(node.value):
                     _record(match.group(1), True)
             elif isinstance(node, ast.JoinedStr):
                 text, complete = _ast_static_str(node)
-                if text:
+                if text and "\n" not in text:
                     for match in _UI_EMBEDDED_PATH_RE.finditer(text):
                         _record(match.group(1), complete)
 

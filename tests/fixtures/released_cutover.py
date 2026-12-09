@@ -265,15 +265,9 @@ def exercise(home, role, guard=None):
         (home/'candidate-ack.json').write_text(json.dumps(ack))
         return
 
-    from config.v2_config import V2Config
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
-    from tests.test_instance_device_registry import client, listing, login, sign_out
-    from tests.test_mobile_health import heart_manifest, upload_payload
-    from tests.test_remote_access_vibe_cloud import _session_claims
-    from tests.ui_server_test_helpers import csrf_headers
-    from vibe import permissions, remote_access, ui_server
-    cfg = V2Config.load()
+    from vibe import permissions
     projection = {'instance': {'id': 'inst_123', 'name': 'Fixture', 'access_mode': 'allowlist'},
                   'access': {'owner': {'email': 'owner@test.invalid', 'user_id': 'owner'}, 'entries': []}}
     permissions.get_current_permissions = lambda *_, **__: SimpleNamespace(source='live', projection=projection)
@@ -348,8 +342,15 @@ def exercise(home, role, guard=None):
     if role == 'sequential':
         return sequential(store, home)
     assert role == 'listener'
+    from config.v2_config import V2Config
     from storage import system_schedule_service as schedule
     from storage.models import agent_sessions
+    from tests.test_instance_device_registry import client, listing, login, sign_out
+    from tests.test_mobile_health import heart_manifest, upload_payload
+    from tests.test_remote_access_vibe_cloud import _session_claims
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import remote_access, ui_server
+    cfg = V2Config.load()
     now = datetime.now(timezone.utc)
     stamp = now.isoformat()
     with get_cached_sqlite_engine().begin() as db:

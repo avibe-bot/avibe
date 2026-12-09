@@ -690,17 +690,15 @@ def mark_service_instance_started() -> None:
     clear_service_start_failure()
     global _PENDING_SQLITE_BACKUP_READINESS
     try:
-        from alembic.script import ScriptDirectory
-
         from storage.importer import validated_sqlite_backup_attempt
-        from storage.migrations import alembic_config, preflight_database
+        from storage.migrations import _script_directory, alembic_config, preflight_database
 
         target = paths.get_sqlite_state_path()
         attempt = validated_sqlite_backup_attempt(target)
         if attempt is not None and _PENDING_SQLITE_BACKUP_READINESS is None:
             cfg = alembic_config(target)
             decision = preflight_database(target, cfg=cfg, read_only=True)
-            graph = ScriptDirectory.from_config(cfg)
+            graph = _script_directory(cfg)
             expected = frozenset(rev.revision for rev in graph.get_revisions(decision.effective_revision))
             if decision.compatible_open or expected != decision.stored_revisions:
                 return  # Never activate an expiry clock for an uncompleted or unknown graph.
