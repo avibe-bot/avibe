@@ -1160,6 +1160,40 @@ def test_runtime_map_invalidates_changed_tests_and_intermediate_dependencies_sin
     )
     assert plan4.mode == "full"
 
+    # Case 5: non-test dependency deleted after snapshot (e.g. flipping `try: import old except ImportError: import leaf`).
+    repo5 = _make_mini_repo(tmp_path / "case5")
+    _write(repo5, "core/old_feature.py", "OLD = 1\n")
+    _write(repo5, "core/leaf.py", "VAL = 2\n")
+    _write(
+        repo5,
+        "core/consumer.py",
+        "def run():\n    try:\n        from core.old_feature import OLD\n        return OLD\n    except ImportError:\n        from core.leaf import VAL\n        return VAL\n",
+    )
+    _write(repo5, "tests/test_leaf_direct.py", "from core.leaf import VAL\ndef test_l():\n    assert VAL == 2\n")
+    _write(repo5, "tests/test_consumer.py", "from core.consumer import run\ndef test_c():\n    assert run() in (1, 2)\n")
+    disc5 = sorted(p.relative_to(repo5).as_posix() for p in discover_unit_test_files(repo5 / "tests"))
+    _write_runtime_map(
+        repo5,
+        measured=disc5,
+        module_to_tests={
+            "core/old_feature.py": ["tests/test_consumer.py"],
+            "core/consumer.py": ["tests/test_consumer.py"],
+            "core/leaf.py": ["tests/test_leaf_direct.py"],
+        },
+    )
+    # Delete core/old_feature.py (already merged on master before the leaf-only PR).
+    (repo5 / "core/old_feature.py").unlink()
+    plan5 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf.py"),
+        repo_root=repo5,
+    )
+    assert plan5.mode == "selected", plan5.reason
+    assert "tests/test_leaf_direct.py" in plan5.selected_files
+    assert "tests/test_consumer.py" in plan5.selected_files
+
 
 def test_runtime_map_propagates_subprocess_and_main_script_launchers(tmp_path: Path) -> None:
     """Modules executed in child subprocesses (at any import depth) inherit their launcher's runtime tests."""
@@ -1341,4 +1375,66 @@ def test_refresh_python_tia_runtime_map_parses_logs_and_validates(tmp_path: Path
         "--logs-dir", str(logs),
         "--repo-root", str(repo),
         "--output", str(tmp_path / "incomplete.json"),
+    ]) == 1
+
+
+def test_refresh_runtime_map_hashes_source_commit_not_newer_working_tree(tmp_path: Path) -> None:
+    """In a git repo, refreshing from an older source_commit hashes that exact commit, not newer HEAD."""
+    from tests.test_ci_docs_only import commit, make_repo, write
+
+    repo = make_repo(tmp_path / "git_repo")
+    write(repo, "core/__init__.py", "")
+    write(repo, "core/leaf.py", "VAL = 1\n")
+    write(repo, "core/consumer.py", "def run():\n    return 0\n")
+    write(repo, "tests/__init__.py", "")
+    write(repo, "tests/test_leaf.py", "from core.leaf import VAL\ndef test_l():\n    assert VAL == 1\n")
+    write(repo, "tests/test_consumer.py", "from core.consumer import run\ndef test_c():\n    assert run() >= 0\n")
+    commit(repo)
+    rev1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    # Subsequent commit on master wires core/consumer.py -> core/leaf.py.
+    write(repo, "core/consumer.py", "from core.leaf import VAL\ndef run():\n    return VAL\n")
+    commit(repo)
+
+    # Telemetry was captured at rev1 (before consumer imported leaf).
+    logs = tmp_path / "logs_rev1"
+    logs.mkdir()
+    (logs / "shard-0.log").write_text(
+        "\n".join([
+            "CI_TEST_METRICS " + json.dumps({"file": "tests/test_leaf.py", "loaded_repo_modules": ["core/leaf.py"]}),
+            "CI_TEST_METRICS " + json.dumps({"file": "tests/test_consumer.py", "loaded_repo_modules": ["core/consumer.py"]}),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out = repo / DEFAULT_RUNTIME_MAP_PATH
+    rc = refresh_runtime_map_main([
+        "--logs-dir", str(logs),
+        "--source-commit", rev1,
+        "--source-run-id-meta", "999",
+        "--repo-root", str(repo),
+        "--output", str(out),
+    ])
+    assert rc == 0
+
+    # Because digests came from rev1, TIA at rev2 detects that core/consumer.py drifted
+    # since rev1 and MUST select tests/test_consumer.py when core/leaf.py changes.
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected", plan.reason
+    assert "tests/test_leaf.py" in plan.selected_files
+    assert "tests/test_consumer.py" in plan.selected_files
+
+    # Unknown source_commit in a git repo fails closed rather than silently hashing HEAD.
+    assert refresh_runtime_map_main([
+        "--logs-dir", str(logs),
+        "--source-commit", "0" * 40,
+        "--repo-root", str(repo),
+        "--output", str(tmp_path / "missing_commit.json"),
     ]) == 1

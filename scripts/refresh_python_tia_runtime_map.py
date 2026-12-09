@@ -7,6 +7,10 @@ Parses per-test-file `CI_TEST_METRICS` JSON lines emitted by
 deterministic, fail-closed runtime module-to-test map (with SHA-256 file
 content digests for snapshot-drift invalidation) for `scripts/ci_python_tia.py`.
 
+When `source_commit` is provided in a git repository (always true for
+`--run-id`), file digests and unit-test discovery are read directly from git
+commit `source_commit` (never from a potentially newer or dirty working tree).
+
 Stdlib-only. Supports both:
 - `--run-id <id>`: fetches all matching shard logs from GitHub Actions via `gh`
 - `--logs-dir <dir>` / `--log-file <path>`: parses already-downloaded shard logs
@@ -14,6 +18,7 @@ Stdlib-only. Supports both:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -25,9 +30,13 @@ if __name__ == "__main__":
 
 from scripts.ci_python_tia import (
     DEFAULT_RUNTIME_MAP_PATH,
+    DIGEST_HEX_LEN,
     ELIGIBLE_PRODUCT_ROOTS,
     MAX_SELECTED_FILES,
     RUNTIME_MAP_SCHEMA_VERSION,
+    SNAPSHOT_ENV_GUARD_FILES,
+    SNAPSHOT_IGNORED_FILES,
+    SNAPSHOT_NON_TEST_PY_ROOTS,
     collect_snapshot_file_digests,
     file_content_digest,
     is_unit_test_path,
@@ -36,10 +45,146 @@ from scripts.ci_unit_test_shards import discover_unit_test_files
 
 METRICS_MARKER = "CI_TEST_METRICS "
 _SHARD_NAME_RE = re.compile(r"^unit-tests \(Python (?P<py>[^,]+), (?P<idx>\d+)/(?P<total>\d+)\)$")
+_NON_TEST_ROOT_PREFIXES = tuple(f"{root}/" for root in SNAPSHOT_NON_TEST_PY_ROOTS)
 
 
 def _is_tracked_non_test_module(path: str) -> bool:
     return path.endswith(".py") and path.startswith(ELIGIBLE_PRODUCT_ROOTS)
+
+
+def _is_snapshot_non_test_file(rel: str) -> bool:
+    if rel == "main.py" or rel in SNAPSHOT_ENV_GUARD_FILES:
+        return True
+    if not rel.endswith(".py") or not rel.startswith(_NON_TEST_ROOT_PREFIXES):
+        return False
+    if "tests/e2e/" in rel or "/__pycache__/" in rel:
+        return False
+    if rel in SNAPSHOT_IGNORED_FILES or is_unit_test_path(rel):
+        return False
+    return True
+
+
+def _is_git_checkout(repo_root: Path) -> bool:
+    return (repo_root / ".git").exists()
+
+
+def _hash_git_blobs(repo_root: Path, path_to_oid: dict[str, str]) -> dict[str, str]:
+    """Compute 16-hex SHA-256 content digests for git blob OIDs via `git cat-file --batch`."""
+    if not path_to_oid:
+        return {}
+    unique_oids = sorted(set(path_to_oid.values()))
+    proc = subprocess.Popen(
+        ["git", "-C", str(repo_root), "cat-file", "--batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    input_bytes = ("\n".join(unique_oids) + "\n").encode("utf-8")
+    proc.stdin.write(input_bytes)
+    proc.stdin.close()
+
+    oid_digests: dict[str, str] = {}
+    for expected_oid in unique_oids:
+        header = proc.stdout.readline()
+        if not header:
+            stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            proc.wait()
+            raise RuntimeError(f"git cat-file --batch ended prematurely on {expected_oid}: {stderr}")
+        parts = header.decode("utf-8", errors="replace").strip().split()
+        if len(parts) != 3 or parts[1] != "blob":
+            proc.kill()
+            proc.wait()
+            raise RuntimeError(f"Unexpected git cat-file header for {expected_oid}: {header!r}")
+        size = int(parts[2])
+        body = proc.stdout.read(size)
+        if len(body) != size:
+            proc.kill()
+            proc.wait()
+            raise RuntimeError(f"Truncated git blob for {expected_oid}: expected {size}, got {len(body)}")
+        trailing = proc.stdout.read(1)
+        if trailing != b"\n":
+            proc.kill()
+            proc.wait()
+            raise RuntimeError(f"Malformed git cat-file framing after {expected_oid}")
+        oid_digests[expected_oid] = hashlib.sha256(body).hexdigest()[:DIGEST_HEX_LEN]
+
+    stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"git cat-file --batch failed (rc={rc}): {stderr}")
+    return {rel: oid_digests[oid] for rel, oid in path_to_oid.items()}
+
+
+def collect_git_commit_snapshot(
+    repo_root: Path,
+    commit: str,
+    measured_test_files: list[str],
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """Read exact file digests and discovered unit tests directly from git commit `commit`.
+
+    Returns `(measured_test_digests, file_digests, discovered_unit_tests)`.
+    """
+    verify = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        raise RuntimeError(
+            f"Source commit {commit!r} is not available in git repo {repo_root}; "
+            f"run `git fetch origin {commit}` first."
+        )
+    resolved_commit = verify.stdout.strip()
+
+    tree_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "-z", "--full-tree", resolved_commit],
+        capture_output=True,
+        check=False,
+    )
+    if tree_proc.returncode != 0:
+        err = tree_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-tree failed for {resolved_commit}: {err}")
+
+    discovered_unit_tests: set[str] = set()
+    test_oids: dict[str, str] = {}
+    non_test_oids: dict[str, str] = {}
+    measured_set = set(measured_test_files)
+
+    for entry in tree_proc.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta_raw, sep, path_raw = entry.partition(b"\t")
+        if not sep:
+            continue
+        meta_parts = meta_raw.decode("utf-8", errors="replace").split()
+        if len(meta_parts) != 3:
+            continue
+        mode, obj_type, oid = meta_parts
+        # Skip symlinks (120000) and submodules (160000), matching disk walkers.
+        if obj_type != "blob" or mode not in ("100644", "100755"):
+            continue
+        rel = path_raw.decode("utf-8", errors="surrogateescape")
+        if is_unit_test_path(rel):
+            discovered_unit_tests.add(rel)
+            if rel in measured_set:
+                test_oids[rel] = oid
+        elif _is_snapshot_non_test_file(rel):
+            non_test_oids[rel] = oid
+
+    missing_measured = sorted(measured_set - set(test_oids))
+    if missing_measured:
+        raise RuntimeError(
+            f"{len(missing_measured)} measured test file(s) missing from commit {resolved_commit} "
+            f"(first 5: {missing_measured[:5]})"
+        )
+
+    all_oids = {**test_oids, **non_test_oids}
+    all_digests = _hash_git_blobs(repo_root, all_oids)
+    measured_digests = {rel: all_digests[rel] for rel in measured_test_files}
+    file_digests = {rel: all_digests[rel] for rel in sorted(non_test_oids)}
+    return measured_digests, file_digests, discovered_unit_tests
 
 
 def parse_metrics_lines(lines: list[str] | tuple[str, ...]) -> dict[str, set[str]]:
@@ -350,11 +495,36 @@ def main(argv: list[str] | None = None) -> int:
         source_commit = args.source_commit
         run_id_meta = args.source_run_id_meta
 
-    if not args.allow_incomplete:
+    measured_sorted = sorted(test_to_modules)
+    measured_digests: dict[str, str] | None = None
+    file_digests: dict[str, str] | None = None
+
+    if source_commit and _is_git_checkout(args.repo_root):
+        # Hash exact blobs from `source_commit` rather than the working tree so
+        # refreshing from an older run never certifies intervening changes.
+        try:
+            measured_digests, file_digests, discovered = collect_git_commit_snapshot(
+                args.repo_root,
+                source_commit,
+                measured_sorted,
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+    else:
+        if args.run_id is not None:
+            print(
+                f"ERROR: --run-id requires --repo-root ({args.repo_root}) to be a git checkout "
+                f"containing source commit {source_commit} so digests match the telemetry revision.",
+                file=sys.stderr,
+            )
+            return 1
         discovered = {
             p.relative_to(args.repo_root).as_posix()
             for p in discover_unit_test_files(args.repo_root / "tests")
         }
+
+    if not args.allow_incomplete:
         missing = sorted(discovered - set(test_to_modules))
         if missing:
             print(
@@ -368,7 +538,9 @@ def main(argv: list[str] | None = None) -> int:
         test_to_modules,
         source_run_id=run_id_meta,
         source_commit=source_commit,
-        repo_root=args.repo_root,
+        repo_root=args.repo_root if measured_digests is None else None,
+        measured_test_digests=measured_digests,
+        file_digests=file_digests,
         max_bounded_tests=args.max_bounded_tests,
     )
     rendered = render_runtime_map_json(payload)

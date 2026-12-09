@@ -894,6 +894,11 @@ def _evaluate_runtime_snapshot_drift(
     for rel in set(current_non_test) | set(snap_non_test):
         if _is_env_or_test_support(rel) and current_non_test.get(rel) != snap_non_test.get(rel):
             return False, set(), set()
+        if rel in snap_non_test and rel not in current_non_test:
+            # A non-test module recorded at snapshot time was deleted before this
+            # PR (e.g., flipping `try: import old except ImportError: import leaf`).
+            # Conservatively invalidate the snapshot to pure static-AST closure.
+            return False, set(), set()
 
     stale_tests: set[str] = set()
     for test_rel in discovered:
