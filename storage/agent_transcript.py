@@ -114,6 +114,7 @@ from storage.models import (
     session_digests,
     session_turns,
 )
+from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
 INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation")
@@ -976,7 +977,12 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
         )
         if row is not None and (first is None or row["context_seq"] < first["context_seq"]):
             first = row
-    return _event_entry(first["session_id"], first) if first is not None else None
+    if first is None:
+        return None
+    hydrated = hydrate_tool_result(conn, first["content_json"])
+    if hydrated is not first["content_json"]:
+        first = {**first, "content_json": hydrated}
+    return _event_entry(first["session_id"], first)
 
 
 def _idle_reset_divider(conn: Connection, session_id: str, *, reset_event_id: str) -> dict[str, Any] | None:
@@ -1123,7 +1129,12 @@ def call_instance_result(
         .mappings()
         .first()
     )
-    return _event_entry(row["session_id"], row) if row is not None else None
+    if row is None:
+        return None
+    hydrated = hydrate_tool_result(conn, row["content_json"])
+    if hydrated is not row["content_json"]:
+        row = {**row, "content_json": hydrated}
+    return _event_entry(row["session_id"], row)
 
 
 def turn_reply_sent(conn: Connection, session_id: str, turn_id: str) -> bool:
@@ -1329,11 +1340,15 @@ def _context_rows(conn: Connection, session_id: str, bound: Optional[int]) -> li
         conditions = [table.c.session_id == session_id, table.c.context_seq.is_not(None)]
         if bound is not None:
             conditions.append(table.c.context_seq <= bound)
-        rows = conn.execute(
-            select(table.c.id, table.c.context_seq, table.c.content_json, table.c.created_at, *columns).where(
-                *conditions
-            )
-        ).mappings()
+        rows = list(
+            conn.execute(
+                select(table.c.id, table.c.context_seq, table.c.content_json, table.c.created_at, *columns).where(
+                    *conditions
+                )
+            ).mappings()
+        )
+        if table is agent_events:
+            rows = hydrate_event_rows(conn, rows)
         entries.extend(to_entry(session_id, row) for row in rows)
     return entries
 
@@ -1354,7 +1369,10 @@ def _turn_context_entries(conn: Connection, session_id: str, turn_id: str) -> li
         if table == "messages":
             query = query.bindparams(bindparam("response_types", expanding=True))
             params["response_types"] = RESPONSE_TYPES
-        entries.extend(to_entry(session_id, row) for row in conn.execute(query, params).mappings())
+        rows = list(conn.execute(query, params).mappings())
+        if table == "agent_events":
+            rows = hydrate_event_rows(conn, rows)
+        entries.extend(to_entry(session_id, row) for row in rows)
     # Inputs are owned by Deliveries, not response metadata. Include accepted steers as barriers in this Turn.
     query = text(
         "SELECT messages.id, messages.context_seq, messages.content_json, messages.created_at, messages.type "
