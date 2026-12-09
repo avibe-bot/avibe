@@ -32,6 +32,7 @@ def _reset_storage_ui_state() -> None:
         ui_server._invalidate_storage_slim_cache_locked()
         ui_server._STORAGE_SLIM_ONLINE_DB_KEY = None
         ui_server._STORAGE_SLIM_ONLINE_JOB = ui_server._default_storage_online_job()
+        ui_server._STORAGE_SLIM_ONLINE_ERROR_META = None
         ui_server._STORAGE_SLIM_ONLINE_CANCEL_EVENT = None
         ui_server._STORAGE_SLIM_ONLINE_THREAD = None
         ui_server._STORAGE_SLIM_SCAN_IN_FLIGHT.clear()
@@ -345,9 +346,20 @@ def _seed_open_turns(db_path) -> None:
 
 def test_storage_slim_rbac_and_csrf(slim_api, monkeypatch):
     connect, _db_path = slim_api
+    unauth = connect("member", authenticated=False)
     viewer = connect("viewer")
     member = connect("member")
     owner = connect("owner")
+
+    # Unauthenticated remote requests rejected on GET and all POST endpoints.
+    for method, route in (
+        ("GET", "/api/storage/slim"),
+        ("POST", "/api/storage/slim/online"),
+        ("POST", "/api/storage/slim/cancel"),
+        ("POST", "/api/storage/slim/compact"),
+    ):
+        resp = unauth(method, route)
+        assert resp.status_code == 401, f"unauthenticated should get 401 on {method} {route}"
 
     # Viewer rejected on GET and all POST endpoints.
     for method, route in (
@@ -983,5 +995,149 @@ def test_shutdown_drains_online_slimming_worker_and_releases_lease(slim_api, mon
         # Subsequent slimming run succeeds immediately instead of returning busy.
         follow_up = real_run(engine, compact=False, max_batches=10, db_path=db_path)
         assert follow_up["status"] == "ok"
+    finally:
+        engine.dispose()
+
+
+def test_storage_error_sanitization_prevents_sql_param_leakage(slim_api, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    connect, _db_path = slim_api
+    secret = "SUPER_SECRET_VAULT_PAYLOAD_XYZ_987"
+    sqla_err = OperationalError(
+        "UPDATE messages SET content_json = ?",
+        (secret,),
+        sqlite3.OperationalError("database is locked"),
+    )
+
+    sanitized = sqlite_slimming.sanitize_storage_error(sqla_err)
+    assert sanitized == "OperationalError: database is locked"
+    assert secret not in sanitized
+    assert "UPDATE messages" not in sanitized
+    assert len(sanitized) <= 240
+
+    noisy = RuntimeError("line1\n\x00\x07" + ("A" * 400))
+    sanitized_noisy = sqlite_slimming.sanitize_storage_error(noisy)
+    assert len(sanitized_noisy) <= 240
+    assert "\n" not in sanitized_noisy
+    assert "\x00" not in sanitized_noisy
+
+    # End-to-end via POST /api/storage/slim/online -> GET /api/storage/slim.
+    def failing_run_slim(*args, **kwargs):
+        raise sqla_err
+
+    monkeypatch.setattr(sqlite_slimming, "run_slim", failing_run_slim)
+    member = connect("member")
+    assert member("POST", "/api/storage/slim/online").status_code == 200
+
+    deadline = time.monotonic() + 5.0
+    job = None
+    while time.monotonic() < deadline:
+        job = member("GET", "/api/storage/slim").get_json()["online_job"]
+        if job["status"] == "failed":
+            break
+        time.sleep(0.05)
+
+    assert job is not None and job["status"] == "failed"
+    assert job["error"] == "Online storage slimming failed: OperationalError: database is locked"
+    assert secret not in job["error"]
+    assert "UPDATE messages" not in job["error"]
+
+
+def test_storage_api_localizes_errors_for_zh_language(slim_api, monkeypatch):
+    from vibe.i18n import t
+
+    connect, _db_path = slim_api
+    monkeypatch.setattr(ui_server, "_request_ui_language", lambda: "zh")
+    monkeypatch.setattr(
+        sqlite_slimming.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(total=10**9, used=10**9 - 100, free=100),
+    )
+
+    member = connect("member")
+    resp = member("POST", "/api/storage/slim/compact")
+    assert resp.status_code == 409
+    body = resp.get_json()
+    assert body["code"] == "insufficient_disk_space"
+    assert body["error"] == t("storageSlim.insufficientDiskSpace", "zh")
+
+    # Persisted failed compact result localizes when read via GET /api/storage/slim.
+    runtime.write_json(
+        runtime.get_storage_compact_result_path(),
+        {
+            "ok": False,
+            "status": "failed",
+            "job_id": "job-comp-zh",
+            "before_bytes": 1000,
+            "after_bytes": 1000,
+            "freed_bytes": 0,
+            "auto_vacuum_after": "NONE",
+            "duration_seconds": 0.5,
+            "finished_at": "2026-12-09T12:20:00Z",
+            "error": "offline compaction did not complete: insufficient_free_space",
+            "error_code": "compact_deferred",
+            "error_reason": "insufficient_free_space",
+        },
+    )
+    status_body = member("GET", "/api/storage/slim").get_json()
+    assert status_body["compact_job"]["status"] == "failed"
+    assert status_body["compact_job"]["error"] == t(
+        "storageSlim.compactDeferred", "zh", reason="insufficient_free_space"
+    )
+
+
+def test_plan_slim_progress_handler_interrupts_long_query_and_resets(slim_api, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    _connect, db_path = slim_api
+    _seed_archived_thinking_rows(db_path, count=2, sig_size=2048)
+
+    def interrupted_iter(*args, **kwargs):
+        raise OperationalError("SELECT ...", {}, sqlite3.OperationalError("interrupted"))
+
+    monkeypatch.setattr(sqlite_slimming, "_iter_thinking_candidates_readonly", interrupted_iter)
+
+    engine = db.create_sqlite_engine(db_path=db_path, read_only=True)
+    try:
+        res = sqlite_slimming.plan_slim(engine, max_seconds=1.0)
+        assert res["estimated"] is True
+        # Connection remains usable after progress handler cleanup in finally.
+        with engine.connect() as conn:
+            assert int(conn.exec_driver_sql("SELECT 1").scalar() or 0) == 1
+    finally:
+        engine.dispose()
+
+
+def test_status_snapshot_clamps_reclaimable_bytes_to_db_bytes(slim_api, monkeypatch):
+    _connect, db_path = slim_api
+    actual_size = db_path.stat().st_size
+
+    def inflated_plan(*args, **kwargs):
+        return {
+            "database_bytes": actual_size,
+            "reclaimable_freelist_bytes": 4096,
+            "freelist_count": 1,
+            "auto_vacuum_mode": "NONE",
+            "orphan_legacy_indexes": ["ix_background_runs_status"],
+            "legacy_indexes_bytes": actual_size * 3,
+            "running_agents_count": 0,
+            "last_run": None,
+            "categories": {
+                "thinking_signatures": {"eligible_rows": 100, "reclaimable_bytes": actual_size * 4},
+                "cache_baselines": {"eligible_rows": 50, "reclaimable_bytes": actual_size * 2},
+                "skill_catalogs": {"eligible_rows": 0, "reclaimable_bytes": 0},
+                "vault_audit_snapshots": {"eligible_rows": 0, "reclaimable_bytes": 0},
+            },
+        }
+
+    monkeypatch.setattr(sqlite_slimming, "plan_slim", inflated_plan)
+
+    engine = db.create_sqlite_engine(db_path=db_path, read_only=True)
+    try:
+        snap = sqlite_slimming.build_storage_status_snapshot(engine, db_path)
+        assert snap["reclaimable_bytes"] <= snap["db_bytes"]
+        assert snap["estimated_after_bytes"] >= 0
+        assert sum(item["bytes"] for item in snap["breakdown"]) <= snap["db_bytes"]
     finally:
         engine.dispose()

@@ -141,7 +141,8 @@ def _run_offline_storage_compact(*, job_id: str, write: Callable[[str], None]) -
                 if isinstance(raw_mode, str) and raw_mode:
                     auto_vacuum_after = raw_mode
                 if run_status != "ok":
-                    error_msg = f"offline storage slimming ended with status: {run_status or 'unknown'}"
+                    status_label = run_status or "unknown"
+                    error_msg = f"offline storage slimming ended with status: {status_label}"
                     compact_result = {
                         "ok": False,
                         "status": "failed",
@@ -153,6 +154,8 @@ def _run_offline_storage_compact(*, job_id: str, write: Callable[[str], None]) -
                         "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
                         "finished_at": _now_iso(),
                         "error": error_msg,
+                        "error_code": "slim_status",
+                        "error_status": status_label,
                     }
                 elif compaction_status in ("vacuumed", "skipped"):
                     compact_result = {
@@ -168,7 +171,7 @@ def _run_offline_storage_compact(*, job_id: str, write: Callable[[str], None]) -
                         "error": None,
                     }
                 else:
-                    reason = compaction_dict.get("reason") or compaction_status or "unknown"
+                    reason = str(compaction_dict.get("reason") or compaction_status or "unknown")
                     compact_result = {
                         "ok": False,
                         "status": "failed",
@@ -180,6 +183,8 @@ def _run_offline_storage_compact(*, job_id: str, write: Callable[[str], None]) -
                         "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
                         "finished_at": _now_iso(),
                         "error": f"offline compaction did not complete: {reason}",
+                        "error_code": "compact_deferred",
+                        "error_reason": reason,
                     }
         # Stat after ExitStack closes the engine so WAL truncation is reflected on disk.
         if db_path.exists():
@@ -198,6 +203,7 @@ def _run_offline_storage_compact(*, job_id: str, write: Callable[[str], None]) -
             after_bytes = db_path.stat().st_size if db_path.exists() else None
         except OSError:
             after_bytes = None
+        safe_error = sqlite_slimming.sanitize_storage_error(exc)
         compact_result = {
             "ok": False,
             "status": "failed",
@@ -208,7 +214,8 @@ def _run_offline_storage_compact(*, job_id: str, write: Callable[[str], None]) -
             "auto_vacuum_after": auto_vacuum_after,
             "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
             "finished_at": _now_iso(),
-            "error": str(exc),
+            "error": safe_error,
+            "error_code": "compact_failed",
         }
 
     result_path = runtime.get_storage_compact_result_path()
@@ -935,6 +942,15 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
         or identity.get("desktop_runtime_id") is not None
     ):
         return None
+    requested_offline_action = arguments.get("offline_action")
+    if requested_offline_action is not None:
+        # Check capability BEFORE sending the restart RPC: an older service that
+        # predates offline_action would ignore the unknown field and spawn a
+        # normal restart supervisor, so we must never fall through after calling
+        # schedule_restart_sync.
+        supported_actions = identity.get("supported_offline_actions")
+        if not isinstance(supported_actions, list) or requested_offline_action not in supported_actions:
+            return None
     handover_request = {
         "delay_seconds": arguments["delay_seconds"],
         "trigger": arguments["trigger"],
@@ -942,13 +958,10 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
         "prepare_show_runtime": arguments["prepare_show_runtime"],
         "generation": generation,
     }
-    requested_offline_action = arguments.get("offline_action")
     if requested_offline_action is not None:
         handover_request["offline_action"] = requested_offline_action
     payload = internal_client.schedule_restart_sync(handover_request)
     if payload is None:
-        return None
-    if requested_offline_action is not None and payload.get("offline_action") != requested_offline_action:
         return None
     return {**payload, "handed_over": True}
 

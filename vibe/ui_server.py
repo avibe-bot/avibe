@@ -9356,8 +9356,19 @@ def _default_storage_compact_job() -> dict[str, Any]:
 
 _STORAGE_SLIM_ONLINE_DB_KEY: str | None = None
 _STORAGE_SLIM_ONLINE_JOB: dict[str, Any] = _default_storage_online_job()
+_STORAGE_SLIM_ONLINE_ERROR_META: tuple[str, dict[str, Any]] | None = None
 _STORAGE_SLIM_ONLINE_CANCEL_EVENT: threading.Event | None = None
 _STORAGE_SLIM_ONLINE_THREAD: threading.Thread | None = None
+
+
+def _render_storage_online_job_locked(*, db_key: str | None, lang: str = "en") -> dict[str, Any]:
+    if db_key is not None and _STORAGE_SLIM_ONLINE_DB_KEY != db_key:
+        return _default_storage_online_job()
+    snapshot = dict(_STORAGE_SLIM_ONLINE_JOB)
+    if _STORAGE_SLIM_ONLINE_ERROR_META is not None:
+        key, params = _STORAGE_SLIM_ONLINE_ERROR_META
+        snapshot["error"] = t(key, lang, **params)
+    return snapshot
 
 
 def _storage_db_key(db_path: Path) -> str:
@@ -9385,12 +9396,26 @@ def _read_auto_slim_enabled() -> bool:
         return False
 
 
-def _format_persisted_compact_result(record: dict[str, Any]) -> dict[str, Any]:
+def _format_persisted_compact_result(record: dict[str, Any], *, lang: str = "en") -> dict[str, Any]:
     raw_status = str(record.get("status") or "")
     if raw_status in ("succeeded", "failed"):
         status = raw_status
     else:
         status = "succeeded" if record.get("ok") is True else "failed"
+    error_text = record.get("error")
+    if status == "failed":
+        error_code = record.get("error_code")
+        if error_code == "slim_status":
+            error_text = t("storageSlim.unexpectedStatus", lang, status=str(record.get("error_status") or "unknown"))
+        elif error_code == "compact_deferred":
+            error_text = t("storageSlim.compactDeferred", lang, reason=str(record.get("error_reason") or "unknown"))
+        elif error_code == "compact_failed":
+            detail = str(error_text or "")
+            error_text = t("storageSlim.compactFailed", lang, detail=detail) if detail else t("storageSlim.compactRestartFailed", lang)
+        elif error_text:
+            error_text = t("storageSlim.compactFailed", lang, detail=str(error_text))
+        else:
+            error_text = t("storageSlim.compactRestartFailed", lang)
     return {
         "status": status,
         "job_id": record.get("job_id"),
@@ -9401,11 +9426,11 @@ def _format_persisted_compact_result(record: dict[str, Any]) -> dict[str, Any]:
         "auto_vacuum_after": record.get("auto_vacuum_after"),
         "duration_seconds": record.get("duration_seconds"),
         "finished_at": record.get("finished_at"),
-        "error": record.get("error"),
+        "error": error_text,
     }
 
 
-def _read_storage_compact_job() -> dict[str, Any]:
+def _read_storage_compact_job(*, lang: str = "en") -> dict[str, Any]:
     from vibe import runtime
 
     restart_status = runtime.read_json(runtime.get_restart_status_path())
@@ -9440,11 +9465,17 @@ def _read_storage_compact_job() -> dict[str, Any]:
         persisted_job_id = persisted_dict.get("job_id") if persisted_dict is not None else None
         restart_compact = restart_status.get("compact_result")
         if isinstance(restart_compact, dict) and restart_job_id != persisted_job_id:
-            return _format_persisted_compact_result(restart_compact)
+            return _format_persisted_compact_result(restart_compact, lang=lang)
         if restart_job_id and restart_job_id != persisted_job_id:
             restart_ts = str(restart_status.get("updated_at") or restart_status.get("created_at") or "")
             persisted_ts = str(persisted_dict.get("finished_at") or "") if persisted_dict is not None else ""
             if not persisted_dict or (restart_ts and restart_ts >= persisted_ts):
+                raw_err = restart_status.get("error")
+                localized_err = (
+                    t("storageSlim.compactFailed", lang, detail=str(raw_err))
+                    if raw_err
+                    else t("storageSlim.compactRestartFailed", lang)
+                )
                 return {
                     "status": "failed",
                     "job_id": restart_job_id,
@@ -9455,14 +9486,14 @@ def _read_storage_compact_job() -> dict[str, Any]:
                     "auto_vacuum_after": None,
                     "duration_seconds": None,
                     "finished_at": restart_status.get("updated_at") or restart_status.get("created_at"),
-                    "error": restart_status.get("error") or "offline compaction restart failed",
+                    "error": localized_err,
                 }
 
     if persisted_dict is not None:
-        return _format_persisted_compact_result(persisted_dict)
+        return _format_persisted_compact_result(persisted_dict, lang=lang)
 
     if is_compact_restart and isinstance(restart_status.get("compact_result"), dict):
-        return _format_persisted_compact_result(restart_status["compact_result"])
+        return _format_persisted_compact_result(restart_status["compact_result"], lang=lang)
 
     return _default_storage_compact_job()
 
@@ -9534,13 +9565,13 @@ def _derive_storage_slim_state(
     return "reclaimable"
 
 
-def _get_storage_slim_status(*, force_refresh: bool = False) -> dict[str, Any]:
+def _get_storage_slim_status(*, force_refresh: bool = False, lang: str = "en") -> dict[str, Any]:
     global _STORAGE_SLIM_CACHE_ENTRY
     from storage import sqlite_slimming
 
     db_path = paths.get_sqlite_state_path()
     db_key = _storage_db_key(db_path)
-    compact_job = _read_storage_compact_job()
+    compact_job = _read_storage_compact_job(lang=lang)
     compacting_now = compact_job["status"] in ("scheduled", "running")
 
     snapshot: dict[str, Any] | None = None
@@ -9629,12 +9660,8 @@ def _get_storage_slim_status(*, force_refresh: bool = False) -> dict[str, Any]:
 
     # Refresh live job states and cheap disk-space preflight (single statvfs syscall).
     with _STORAGE_SLIM_LOCK:
-        online_job = (
-            dict(_STORAGE_SLIM_ONLINE_JOB)
-            if _STORAGE_SLIM_ONLINE_DB_KEY == db_key
-            else _default_storage_online_job()
-        )
-    compact_job = _read_storage_compact_job()
+        online_job = _render_storage_online_job_locked(db_key=db_key, lang=lang)
+    compact_job = _read_storage_compact_job(lang=lang)
 
     if used_cache:
         preflight = sqlite_slimming.compact_disk_space_preflight(
@@ -9713,6 +9740,7 @@ def _run_storage_online_slim_worker(
         finished_at = _storage_now_iso()
         with _STORAGE_SLIM_LOCK:
             if _STORAGE_SLIM_ONLINE_JOB.get("job_id") == job_id:
+                global _STORAGE_SLIM_ONLINE_ERROR_META
                 if "batches" in result:
                     _STORAGE_SLIM_ONLINE_JOB["batches_done"] = int(result.get("batches") or 0)
                 if "saved_bytes" in result:
@@ -9725,27 +9753,35 @@ def _run_storage_online_slim_worker(
                     _STORAGE_SLIM_ONLINE_JOB["stage"] = "completed"
                     _STORAGE_SLIM_ONLINE_JOB["percent"] = 100
                     _STORAGE_SLIM_ONLINE_JOB["error"] = None
+                    _STORAGE_SLIM_ONLINE_ERROR_META = None
                 elif run_status == "cancelled":
                     _STORAGE_SLIM_ONLINE_JOB["status"] = "cancelled"
                     _STORAGE_SLIM_ONLINE_JOB["error"] = None
+                    _STORAGE_SLIM_ONLINE_ERROR_META = None
                 elif run_status == "busy":
                     _STORAGE_SLIM_ONLINE_JOB["status"] = "failed"
-                    _STORAGE_SLIM_ONLINE_JOB["error"] = "another storage slimming job holds the database lease"
+                    _STORAGE_SLIM_ONLINE_ERROR_META = ("storageSlim.leaseBusy", {})
+                    _STORAGE_SLIM_ONLINE_JOB["error"] = t("storageSlim.leaseBusy", "en")
                 elif run_status == "lease_lost":
                     _STORAGE_SLIM_ONLINE_JOB["status"] = "failed"
-                    _STORAGE_SLIM_ONLINE_JOB["error"] = "storage slimming lease was lost before completion"
+                    _STORAGE_SLIM_ONLINE_ERROR_META = ("storageSlim.leaseLost", {})
+                    _STORAGE_SLIM_ONLINE_JOB["error"] = t("storageSlim.leaseLost", "en")
                 else:
+                    status_label = run_status or "unknown"
                     _STORAGE_SLIM_ONLINE_JOB["status"] = "failed"
-                    _STORAGE_SLIM_ONLINE_JOB["error"] = f"unexpected slimming status: {run_status or 'unknown'}"
+                    _STORAGE_SLIM_ONLINE_ERROR_META = ("storageSlim.unexpectedStatus", {"status": status_label})
+                    _STORAGE_SLIM_ONLINE_JOB["error"] = t("storageSlim.unexpectedStatus", "en", status=status_label)
                 _STORAGE_SLIM_ONLINE_JOB["finished_at"] = finished_at
             _invalidate_storage_slim_cache_locked()
     except Exception as exc:  # noqa: BLE001 - worker thread records failure cleanly
         logger.warning("Online storage slimming job %s failed: %s", job_id, exc, exc_info=True)
+        safe_error = sqlite_slimming.sanitize_storage_error(exc)
         with _STORAGE_SLIM_LOCK:
             if _STORAGE_SLIM_ONLINE_JOB.get("job_id") == job_id:
                 _STORAGE_SLIM_ONLINE_JOB["status"] = "failed"
                 _STORAGE_SLIM_ONLINE_JOB["finished_at"] = _storage_now_iso()
-                _STORAGE_SLIM_ONLINE_JOB["error"] = str(exc)
+                _STORAGE_SLIM_ONLINE_ERROR_META = ("storageSlim.onlineFailed", {"detail": safe_error})
+                _STORAGE_SLIM_ONLINE_JOB["error"] = t("storageSlim.onlineFailed", "en", detail=safe_error)
             _invalidate_storage_slim_cache_locked()
     finally:
         if engine is not None:
@@ -9783,9 +9819,9 @@ def drain_storage_slimming_on_shutdown(*, timeout_seconds: float = 5.0) -> bool:
     return True
 
 
-def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
+def _start_storage_online_slim(*, lang: str = "en") -> tuple[dict[str, Any], int]:
     global _STORAGE_SLIM_ONLINE_DB_KEY, _STORAGE_SLIM_ONLINE_JOB
-    global _STORAGE_SLIM_ONLINE_CANCEL_EVENT, _STORAGE_SLIM_ONLINE_THREAD
+    global _STORAGE_SLIM_ONLINE_ERROR_META, _STORAGE_SLIM_ONLINE_CANCEL_EVENT, _STORAGE_SLIM_ONLINE_THREAD
     import uuid
 
     db_path = paths.get_sqlite_state_path()
@@ -9798,7 +9834,7 @@ def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
                     {
                         "ok": False,
                         "code": "restart_in_progress",
-                        "error": "a restart is already in progress",
+                        "error": t("storageSlim.restartInProgress", lang),
                     },
                     409,
                 )
@@ -9807,8 +9843,8 @@ def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
                     {
                         "ok": False,
                         "code": "slim_in_progress",
-                        "error": "online slimming is already running",
-                        "online_job": dict(_STORAGE_SLIM_ONLINE_JOB),
+                        "error": t("storageSlim.slimInProgress", lang),
+                        "online_job": _render_storage_online_job_locked(db_key=None, lang=lang),
                     },
                     409,
                 )
@@ -9823,6 +9859,7 @@ def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
             _STORAGE_SLIM_ONLINE_DB_KEY = db_key
             _STORAGE_SLIM_ONLINE_CANCEL_EVENT = cancel_event
             _STORAGE_SLIM_ONLINE_THREAD = worker
+            _STORAGE_SLIM_ONLINE_ERROR_META = None
             _STORAGE_SLIM_ONLINE_JOB = {
                 "status": "running",
                 "job_id": job_id,
@@ -9840,18 +9877,24 @@ def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
     try:
         worker.start()
     except Exception as exc:  # noqa: BLE001
+        from storage import sqlite_slimming
+
+        logger.warning("Failed to start online storage slimming worker %s: %s", job_id, exc, exc_info=True)
+        safe_error = sqlite_slimming.sanitize_storage_error(exc)
+        localized_error = t("storageSlim.startFailed", lang, detail=safe_error)
         with _STORAGE_SLIM_LOCK:
             if _STORAGE_SLIM_ONLINE_JOB.get("job_id") == job_id:
                 _STORAGE_SLIM_ONLINE_JOB["status"] = "failed"
                 _STORAGE_SLIM_ONLINE_JOB["finished_at"] = _storage_now_iso()
-                _STORAGE_SLIM_ONLINE_JOB["error"] = str(exc)
+                _STORAGE_SLIM_ONLINE_ERROR_META = ("storageSlim.startFailed", {"detail": safe_error})
+                _STORAGE_SLIM_ONLINE_JOB["error"] = t("storageSlim.startFailed", "en", detail=safe_error)
                 _STORAGE_SLIM_ONLINE_THREAD = None
-        return ({"ok": False, "code": "slim_start_failed", "error": str(exc)}, 500)
+        return ({"ok": False, "code": "slim_start_failed", "error": localized_error}, 500)
 
     return ({"ok": True, "online_job": snapshot}, 200)
 
 
-def _cancel_storage_online_slim() -> tuple[dict[str, Any], int]:
+def _cancel_storage_online_slim(*, lang: str = "en") -> tuple[dict[str, Any], int]:
     db_key = _storage_db_key(paths.get_sqlite_state_path())
     with _STORAGE_SLIM_LOCK:
         if _STORAGE_SLIM_ONLINE_DB_KEY != db_key:
@@ -9860,76 +9903,80 @@ def _cancel_storage_online_slim() -> tuple[dict[str, Any], int]:
             if _STORAGE_SLIM_ONLINE_CANCEL_EVENT is not None:
                 _STORAGE_SLIM_ONLINE_CANCEL_EVENT.set()
             _STORAGE_SLIM_ONLINE_JOB["status"] = "cancelling"
-        return ({"ok": True, "online_job": dict(_STORAGE_SLIM_ONLINE_JOB)}, 200)
+        return ({"ok": True, "online_job": _render_storage_online_job_locked(db_key=db_key, lang=lang)}, 200)
 
 
-def _request_storage_offline_compact() -> tuple[dict[str, Any], int]:
+def _request_storage_offline_compact(*, lang: str = "en") -> tuple[dict[str, Any], int]:
     from storage import sqlite_slimming
     from vibe import runtime
     from vibe.restart_supervisor import schedule_restart
 
     with _RESTART_CONTROL_LOCK:
+        if _restart_in_flight():
+            return (
+                {
+                    "ok": False,
+                    "code": "restart_in_progress",
+                    "error": t("storageSlim.restartInProgress", lang),
+                },
+                409,
+            )
         with _STORAGE_SLIM_LOCK:
-            if _restart_in_flight():
-                return (
-                    {
-                        "ok": False,
-                        "code": "restart_in_progress",
-                        "error": "a restart is already in progress",
-                    },
-                    409,
-                )
             if _STORAGE_SLIM_ONLINE_JOB["status"] in ("running", "cancelling"):
                 return (
                     {
                         "ok": False,
                         "code": "slim_in_progress",
-                        "error": "online slimming is already running",
-                        "online_job": dict(_STORAGE_SLIM_ONLINE_JOB),
+                        "error": t("storageSlim.slimInProgress", lang),
+                        "online_job": _render_storage_online_job_locked(db_key=None, lang=lang),
                     },
                     409,
                 )
-            refusal = runtime.desktop_provenance_refusal(include_ui=True)
-            if refusal is not None:
-                return (_runtime_refusal_payload("restart", refusal), 409)
+        # _RESTART_CONTROL_LOCK serializes /compact against /online and /api/control;
+        # release _STORAGE_SLIM_LOCK before preflight and schedule_restart so
+        # concurrent status reads and cancel requests stay unblocked.
+        refusal = runtime.desktop_provenance_refusal(include_ui=True)
+        if refusal is not None:
+            return (_runtime_refusal_payload("restart", refusal), 409)
 
-            db_path = paths.get_sqlite_state_path()
-            preflight = sqlite_slimming.compact_disk_space_preflight(db_path)
-            if not preflight["disk_sufficient"]:
-                return (
-                    {
-                        "ok": False,
-                        "code": "insufficient_disk_space",
-                        "error": "not enough free disk space for offline compaction",
-                        "disk_free_bytes": preflight["disk_free_bytes"],
-                        "disk_required_bytes": preflight["disk_required_bytes"],
-                        "disk_shortfall_bytes": preflight["disk_shortfall_bytes"],
-                    },
-                    409,
-                )
+        db_path = paths.get_sqlite_state_path()
+        preflight = sqlite_slimming.compact_disk_space_preflight(db_path)
+        if not preflight["disk_sufficient"]:
+            return (
+                {
+                    "ok": False,
+                    "code": "insufficient_disk_space",
+                    "error": t("storageSlim.insufficientDiskSpace", lang),
+                    "disk_free_bytes": preflight["disk_free_bytes"],
+                    "disk_required_bytes": preflight["disk_required_bytes"],
+                    "disk_shortfall_bytes": preflight["disk_shortfall_bytes"],
+                },
+                409,
+            )
 
-            previous_status = runtime.read_status()
+        previous_status = runtime.read_status()
+        runtime.write_status(
+            "restarting",
+            "compacting database",
+            previous_status.get("service_pid"),
+            previous_status.get("ui_pid"),
+        )
+        try:
+            result = schedule_restart(
+                delay_seconds=0.5,
+                trigger="storage_compact",
+                scope="all",
+                offline_action="storage_compact",
+            )
+        except Exception:
             runtime.write_status(
-                "restarting",
-                "compacting database",
+                previous_status.get("state") or "running",
+                previous_status.get("detail"),
                 previous_status.get("service_pid"),
                 previous_status.get("ui_pid"),
             )
-            try:
-                result = schedule_restart(
-                    delay_seconds=0.5,
-                    trigger="storage_compact",
-                    scope="all",
-                    offline_action="storage_compact",
-                )
-            except Exception:
-                runtime.write_status(
-                    previous_status.get("state") or "running",
-                    previous_status.get("detail"),
-                    previous_status.get("service_pid"),
-                    previous_status.get("ui_pid"),
-                )
-                raise
+            raise
+        with _STORAGE_SLIM_LOCK:
             _invalidate_storage_slim_cache_locked()
 
     compact_job = {
@@ -9951,7 +9998,8 @@ def _request_storage_offline_compact() -> tuple[dict[str, Any], int]:
 async def storage_slim_status(starlette_request: FastAPIRequest):
     async def handler():
         force_refresh = (request.args.get("refresh") or "").strip().lower() in ("1", "true", "yes")
-        payload = await asyncio.to_thread(_get_storage_slim_status, force_refresh=force_refresh)
+        lang = _request_ui_language()
+        payload = await asyncio.to_thread(_get_storage_slim_status, force_refresh=force_refresh, lang=lang)
         return jsonify(payload)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
@@ -9960,7 +10008,8 @@ async def storage_slim_status(starlette_request: FastAPIRequest):
 @app.post("/api/storage/slim/online", include_in_schema=False)
 async def storage_slim_online(starlette_request: FastAPIRequest):
     async def handler():
-        payload, status_code = await asyncio.to_thread(_start_storage_online_slim)
+        lang = _request_ui_language()
+        payload, status_code = await asyncio.to_thread(_start_storage_online_slim, lang=lang)
         return jsonify(payload), status_code
 
     return await _dispatch_native_ui_request(starlette_request, handler)
@@ -9969,7 +10018,8 @@ async def storage_slim_online(starlette_request: FastAPIRequest):
 @app.post("/api/storage/slim/cancel", include_in_schema=False)
 async def storage_slim_cancel(starlette_request: FastAPIRequest):
     async def handler():
-        payload, status_code = await asyncio.to_thread(_cancel_storage_online_slim)
+        lang = _request_ui_language()
+        payload, status_code = await asyncio.to_thread(_cancel_storage_online_slim, lang=lang)
         return jsonify(payload), status_code
 
     return await _dispatch_native_ui_request(starlette_request, handler)
@@ -9978,7 +10028,8 @@ async def storage_slim_cancel(starlette_request: FastAPIRequest):
 @app.post("/api/storage/slim/compact", include_in_schema=False)
 async def storage_slim_compact(starlette_request: FastAPIRequest):
     async def handler():
-        payload, status_code = await asyncio.to_thread(_request_storage_offline_compact)
+        lang = _request_ui_language()
+        payload, status_code = await asyncio.to_thread(_request_storage_offline_compact, lang=lang)
         return jsonify(payload), status_code
 
     return await _dispatch_native_ui_request(starlette_request, handler)
