@@ -383,8 +383,11 @@ def test_fetch_runtime_map_fails_closed_on_add_delete_rename_mode_change_syntax_
     default_branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
     payload = _make_runtime_map(
         ["tests/test_leaf.py"],
-        {"core/leaf.py": ["tests/test_leaf.py"]},
-        unbounded=["core/controller.py", "storage/migrations.py"],
+        {
+            "core/leaf.py": ["tests/test_leaf.py"],
+            "storage/migrations.py": ["tests/test_leaf.py"],
+        },
+        unbounded=["core/controller.py"],
         source_commit=c1,
     )
     _stub_gh_api(monkeypatch, head_sha=c1, payload=payload)
@@ -397,7 +400,7 @@ def test_fetch_runtime_map_fails_closed_on_add_delete_rename_mode_change_syntax_
         c_base = commit(repo)
         if as_pr_touching is not None:
             git(repo, "checkout", "-q", "-B", f"{branch}-pr", c1)
-            write(repo, as_pr_touching, "# pr edit\nLIMIT = 99\n")
+            write(repo, as_pr_touching, "# pr edit\nTIMEOUT = 99\n")
             pr_head = commit(repo)
             git(repo, "checkout", "-q", branch)
             git(
@@ -417,21 +420,36 @@ def test_fetch_runtime_map_fails_closed_on_add_delete_rename_mode_change_syntax_
             env=env,
         )
 
-    # 1. Value-only in-place edits to core/controller.py and storage/migrations.py -> ACCEPTED!
+    # 1a. Comment/formatting-only edit to unbounded core/controller.py (exact normalized AST)
+    #     + value-only edit to bounded storage/migrations.py (identical dependency signature) -> ACCEPTED!
     ok_clean, msg_clean = _run_on_branch(
         "case-clean",
         lambda: (
-            write(repo, "core/controller.py", "LIMIT = 20\ndef run():\n    return LIMIT + 1\n"),
+            write(repo, "core/controller.py", "# formatting comment\nLIMIT = 10\ndef run():\n    return LIMIT\n"),
             write(repo, "storage/migrations.py", "TIMEOUT = 15\n"),
         ),
     )
     assert ok_clean is True, msg_clean
     written = json.loads(out_path.read_text(encoding="utf-8"))
     assert written["fetch_context"]["ast_drift_guard_version"] == AST_DRIFT_GUARD_VERSION
-    assert written["fetch_context"]["ast_verified_drifted_files"] == [
-        "core/controller.py",
-        "storage/migrations.py",
-    ]
+    assert written["fetch_context"]["ast_exact_drifted_files"] == ["core/controller.py"]
+    assert written["fetch_context"]["ast_verified_drifted_files"] == ["storage/migrations.py"]
+
+    # 1b. Executable logic edit to unbounded core/controller.py -> REJECTED!
+    ok_unb_exec, msg_unb_exec = _run_on_branch(
+        "case-unbounded-exec",
+        lambda: write(repo, "core/controller.py", "LIMIT = 20\ndef run():\n    return LIMIT + 1\n"),
+    )
+    assert ok_unb_exec is False
+    assert "executable AST changed" in msg_unb_exec
+
+    # 1c. Import-edge edit to bounded storage/migrations.py -> REJECTED!
+    ok_imp, msg_imp = _run_on_branch(
+        "case-bounded-imp",
+        lambda: write(repo, "storage/migrations.py", "import core.leaf\nTIMEOUT = 15\n"),
+    )
+    assert ok_imp is False
+    assert "AST dependency signature changed" in msg_imp
 
     # 2. Always-fail-closed alembic env.py -> REJECTED even with value-only edit!
     ok_alembic, msg_alembic = _run_on_branch(
@@ -484,8 +502,8 @@ def test_fetch_runtime_map_fails_closed_on_add_delete_rename_mode_change_syntax_
     # 8. File ALSO modified by the PR itself -> REJECTED!
     ok_pr, msg_pr = _run_on_branch(
         "case-pr-overlap",
-        lambda: write(repo, "core/controller.py", "LIMIT = 30\ndef run():\n    return LIMIT\n"),
-        as_pr_touching="core/controller.py",
+        lambda: write(repo, "storage/migrations.py", "TIMEOUT = 30\n"),
+        as_pr_touching="storage/migrations.py",
     )
     assert ok_pr is False
     assert "also modified by PR" in msg_pr
@@ -522,11 +540,11 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_drift_and_lazy
         measured.append(rel)
     c1 = commit(repo)
 
-    # Master advances with value-only edits to:
-    # 1. Unbounded unrelated core/unrelated_controller.py (does not depend on bounded_leaf)
+    # Master advances with:
+    # 1. Comment/formatting-only edit to unbounded core/hub_fanout.py (identical normalized AST!)
     # 2. Bounded storage/lazy_caller.py (global invalidator via storage/ prefix) flipping ENABLED=False -> True
     #    before an existing lazy import of core/bounded_leaf.py (Codex P1 regression).
-    write(repo, "core/unrelated_controller.py", "LIMIT = 20\n")
+    write(repo, "core/hub_fanout.py", "# reformatted hub\nfrom core.bounded_leaf import VAL\n")
     write(
         repo,
         "storage/lazy_caller.py",
@@ -564,10 +582,8 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_drift_and_lazy
     )
     assert ok is True, msg
     written = json.loads(out_path.read_text(encoding="utf-8"))
-    assert written["fetch_context"]["ast_verified_drifted_files"] == [
-        "core/unrelated_controller.py",
-        "storage/lazy_caller.py",
-    ]
+    assert written["fetch_context"]["ast_exact_drifted_files"] == ["core/hub_fanout.py"]
+    assert written["fetch_context"]["ast_verified_drifted_files"] == ["storage/lazy_caller.py"]
 
     # Run ci_scope.py end-to-end with the fetched runtime map!
     event_file = tmp_path / "event.json"
@@ -601,13 +617,14 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_drift_and_lazy
     ]
     assert f"[runtime-map:{c1[:12]}]" in res.stdout
 
-    # If an UNBOUNDED module that DOES statically depend on core/bounded_leaf.py drifted
-    # (even with identical AST signature), select_unit_tests MUST still fail closed to full.
-    unbounded_dependent_map = {
+    # Forging an UNBOUNDED module into ast_verified_drifted_files (instead of exact AST)
+    # is rejected by select_unit_tests!
+    unbounded_forged_map = {
         **written,
         "fetch_context": {
             **written["fetch_context"],
             "drifted_files": ["core/hub_fanout.py"],
+            "ast_exact_drifted_files": [],
             "ast_verified_drifted_files": ["core/hub_fanout.py"],
         },
     }
@@ -617,12 +634,12 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_drift_and_lazy
         unit_job_route="run",
         scope=scope_of([("M", "100644", "100644", "core/bounded_leaf.py")], True),
         repo_root=repo,
-        runtime_map=unbounded_dependent_map,
+        runtime_map=unbounded_forged_map,
         expected_base_sha=base_sha,
         require_verified_fetch=True,
     )
     assert full_plan.mode == "full"
-    assert "dependent core/hub_fanout.py of core/bounded_leaf.py is unbounded" in full_plan.reason
+    assert "unbounded/unobserved path in ast_verified_drifted_files" in full_plan.reason
 
 
 def test_consumer_reachability_invalidation_propagates_through_unchanged_callers_and_config_is_always_fail_closed(
@@ -763,6 +780,85 @@ def test_consumer_reachability_invalidation_propagates_through_unchanged_callers
     assert "dependent core/unchanged_caller.py of core/bounded_leaf.py is unbounded" in full_plan.reason
 
 
+def test_bounded_ast_verified_module_unions_runtime_only_computed_dynamic_import_consumers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex Round 3 P1 regression: runtime-only consumers via computed dynamic imports stay covered."""
+    repo = make_repo(tmp_path / "repo")
+    write(repo, "core/__init__.py", "")
+    write(repo, "storage/__init__.py", "")
+    write(repo, "storage/flags.py", "ENABLED = False\n")
+    write(repo, "core/bounded_leaf.py", "VALUE = 1\n")
+    write(repo, "core/hub_fanout.py", "from core.bounded_leaf import VALUE\n")
+    # Unchanged caller loads storage.flags via computed string concat (no static graph edge!).
+    write(
+        repo,
+        "core/dynamic_caller.py",
+        "import importlib\n"
+        "def run():\n"
+        "    flags = importlib.import_module('storage.' + 'flags')\n"
+        "    if not flags.ENABLED:\n"
+        "        return 0\n"
+        "    from core.bounded_leaf import VALUE\n"
+        "    return VALUE\n",
+    )
+    write(repo, "tests/test_direct_leaf.py", "def test_direct():\n    assert True\n")
+    write(repo, "tests/test_dynamic_caller.py", "def test_dyn_caller():\n    assert True\n")
+    measured = ["tests/test_direct_leaf.py", "tests/test_dynamic_caller.py"]
+    for idx in range(MAX_SELECTED_FILES + 5):
+        rel = f"tests/test_hub_{idx:03d}.py"
+        write(repo, rel, "from core.hub_fanout import VALUE\ndef test_h():\n    assert VALUE\n")
+        measured.append(rel)
+    c1 = commit(repo)
+
+    # Master flips ENABLED = False -> True in bounded storage/flags.py (identical AST dependency signature).
+    write(repo, "storage/flags.py", "ENABLED = True\n")
+    c2 = commit(repo)
+
+    # At c1, test_dynamic_caller.py loaded storage/flags.py (captured by runtime telemetry),
+    # NOT core/bounded_leaf.py (since ENABLED was False).
+    payload = _make_runtime_map(
+        measured,
+        {
+            "core/bounded_leaf.py": ["tests/test_direct_leaf.py"],
+            "storage/flags.py": ["tests/test_dynamic_caller.py"],
+        },
+        unbounded=["core/hub_fanout.py"],
+        source_commit=c1,
+    )
+    _stub_gh_api(monkeypatch, head_sha=c1, payload=payload)
+    out_path = tmp_path / "runtime-map.json"
+
+    ok, msg = fetch_tia_map.fetch_runtime_map(
+        repo="avibe-bot/avibe",
+        base_sha=c2,
+        out_path=out_path,
+        repo_root=repo,
+        env={"GH_TOKEN": "test-token"},
+    )
+    assert ok is True, msg
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["fetch_context"]["ast_verified_drifted_files"] == ["storage/flags.py"]
+    assert written["fetch_context"]["ast_exact_drifted_files"] == []
+
+    # Subsequent PR editing core/bounded_leaf.py MUST select BOTH direct and runtime-only caller tests!
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=scope_of([("M", "100644", "100644", "core/bounded_leaf.py")], True),
+        repo_root=repo,
+        runtime_map=written,
+        expected_base_sha=c2,
+        require_verified_fetch=True,
+    )
+    assert plan.mode == "selected", plan.reason
+    assert set(plan.selected_files) == {
+        "tests/test_direct_leaf.py",
+        "tests/test_dynamic_caller.py",
+    }
+
+
 def test_select_unit_tests_rejects_forged_ast_verified_fetch_context(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     write(repo, "core/__init__.py", "")
@@ -796,12 +892,12 @@ def test_select_unit_tests_rejects_forged_ast_verified_fetch_context(tmp_path: P
         assert plan.mode == "full"
         return plan.reason
 
-    # 1. Missing ast_drift_guard_version when ast_verified_drifted_files is non-empty -> rejected.
+    # 1. Missing ast_drift_guard_version when ast_exact_drifted_files is non-empty -> rejected.
     reason = _run_with_ctx({
         "verified": True,
         "effective_base_sha": base_sha,
         "drifted_files": ["core/hub.py"],
-        "ast_verified_drifted_files": ["core/hub.py"],
+        "ast_exact_drifted_files": ["core/hub.py"],
     })
     assert "ast_drift_guard_version" in reason
 
@@ -811,7 +907,7 @@ def test_select_unit_tests_rejects_forged_ast_verified_fetch_context(tmp_path: P
         "effective_base_sha": base_sha,
         "drifted_files": ["core/hub.py"],
         "ast_drift_guard_version": AST_DRIFT_GUARD_VERSION,
-        "ast_verified_drifted_files": ["core/other.py"],
+        "ast_exact_drifted_files": ["core/other.py"],
     })
     assert "not in drifted_files" in reason
 
@@ -824,6 +920,16 @@ def test_select_unit_tests_rejects_forged_ast_verified_fetch_context(tmp_path: P
         "ast_verified_drifted_files": ["tests/conftest.py"],
     })
     assert "non-exempt path" in reason
+
+    # 3b. Unbounded module forged into ast_verified_drifted_files -> rejected.
+    reason = _run_with_ctx({
+        "verified": True,
+        "effective_base_sha": base_sha,
+        "drifted_files": ["core/hub.py"],
+        "ast_drift_guard_version": AST_DRIFT_GUARD_VERSION,
+        "ast_verified_drifted_files": ["core/hub.py"],
+    })
+    assert "unbounded/unobserved path" in reason
 
     # 4. File also modified by PR itself (core/leaf.py) is stripped from ast_verified_set and stays in drifted_set.
     rt_self = _make_runtime_map(

@@ -1234,6 +1234,7 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
         "drifted_files": ["core.py", "docs/guide.md", "tests/test_leaf.py"],
         "ast_drift_guard_version": 1,
         "ast_verified_drifted_files": [],
+        "ast_exact_drifted_files": [],
         "artifact_id": 2001,
         "run_id": 9001,
     }
@@ -1303,9 +1304,9 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     assert not out_path.exists()
     assert "fallback to static/full" in summary_file.read_text(encoding="utf-8")
 
-    # 6a. Value-only drift in an unbounded product module (identical AST dependency signature) is accepted.
+    # 6a. Comment/formatting-only drift in an unbounded product module (identical normalized AST) is accepted.
     subprocess.run(["git", "-C", str(repo), "checkout", default_branch], check=True, capture_output=True)
-    write(repo, "core/shared_unbounded.py", "Y = 2\n")
+    write(repo, "core/shared_unbounded.py", "# comment-only edit\nY = 1\n")
     c3 = commit(repo)
     ok_ast, msg_ast = fetch_tia_map.fetch_runtime_map(
         repo="avibe-bot/avibe",
@@ -1316,10 +1317,11 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     )
     assert ok_ast is True, msg_ast
     written_c3 = json.loads(out_path.read_text(encoding="utf-8"))
-    assert written_c3["fetch_context"]["ast_verified_drifted_files"] == ["core/shared_unbounded.py"]
+    assert written_c3["fetch_context"]["ast_exact_drifted_files"] == ["core/shared_unbounded.py"]
+    assert written_c3["fetch_context"]["ast_verified_drifted_files"] == []
 
-    # 6b. Import-edge drift in the same unbounded product module fails closed.
-    write(repo, "core/shared_unbounded.py", "from core.leaf import X\nY = X + 2\n")
+    # 6b. Executable AST drift in an unbounded product module fails closed.
+    write(repo, "core/shared_unbounded.py", "Y = 2\n")
     c4 = commit(repo)
     ok_inv, msg_inv = fetch_tia_map.fetch_runtime_map(
         repo="avibe-bot/avibe",
@@ -1331,7 +1333,7 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     assert ok_inv is False
     assert "global invalidator drifted" in msg_inv
     assert "core/shared_unbounded.py" in msg_inv
-    assert "AST dependency signature changed" in msg_inv
+    assert "executable AST changed" in msg_inv
     assert not out_path.exists()
 
 

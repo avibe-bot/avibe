@@ -40,6 +40,7 @@ from scripts.ci_python_tia import (
     AST_DRIFT_GUARD_VERSION,
     AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS,
     extract_python_dependency_signature,
+    has_identical_normalized_ast,
     is_ast_drift_verifiable_product_module,
     is_hex_sha40,
     is_runtime_map_global_invalidator,
@@ -474,36 +475,49 @@ def verify_product_module_ast_drift(
     *,
     prefork_baseline: frozenset[str] = frozenset(),
     pr_changed_paths: frozenset[str] | None = frozenset(),
+    require_exact_ast: bool = False,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
-) -> tuple[bool, str]:
-    """Return `(True, reason)` iff a modified-in-place `.py` product module has identical AST dependency signature."""
+) -> tuple[bool, str, str]:
+    """Verify AST drift safety of a modified-in-place `.py` product module.
+
+    Returns `(ok, match_kind, reason)` where `match_kind` is:
+    - `"exact_ast"` when normalized ASTs are 100% identical (comment/formatting-only;
+      safe for both bounded and unbounded modules).
+    - `"dep_sig"` when dependency signatures are identical for a bounded module
+      (`require_exact_ast=False`, whose full recorded runtime test set is unioned).
+    - `""` when failing closed.
+    """
     if entry.status != "M":
-        return False, f"status={entry.status}"
+        return False, "", f"status={entry.status}"
     if entry.old_mode != entry.new_mode or entry.old_mode not in _REGULAR_FILE_MODES:
-        return False, f"mode {entry.old_mode}->{entry.new_mode}"
+        return False, "", f"mode {entry.old_mode}->{entry.new_mode}"
     if not is_ast_drift_verifiable_product_module(entry.path, prefork_baseline=prefork_baseline):
-        return False, "always-fail-closed path"
+        return False, "", "always-fail-closed path"
     if pr_changed_paths is None:
-        return False, "PR changed paths unavailable"
+        return False, "", "PR changed paths unavailable"
     if entry.path in pr_changed_paths:
-        return False, "also modified by PR"
+        return False, "", "also modified by PR"
 
     old_blob, old_err = _read_git_blob(repo_root, source_commit, entry.path, timeout=timeout)
     if old_blob is None:
-        return False, f"source {old_err}"
+        return False, "", f"source {old_err}"
     new_blob, new_err = _read_git_blob(repo_root, base_sha, entry.path, timeout=timeout)
     if new_blob is None:
-        return False, f"base {new_err}"
+        return False, "", f"base {new_err}"
 
     try:
+        if has_identical_normalized_ast(old_blob, new_blob, rel_path=entry.path):
+            return True, "exact_ast", "normalized AST unchanged"
+        if require_exact_ast:
+            return False, "", "executable AST changed for unbounded/unobserved module"
         old_sig = extract_python_dependency_signature(old_blob, rel_path=entry.path)
         new_sig = extract_python_dependency_signature(new_blob, rel_path=entry.path)
     except (SyntaxError, ValueError, RecursionError) as exc:
-        return False, f"AST parse failed ({type(exc).__name__})"
+        return False, "", f"AST parse failed ({type(exc).__name__})"
 
     if old_sig != new_sig:
-        return False, "AST dependency signature changed"
-    return True, "AST dependency signature unchanged"
+        return False, "", "AST dependency signature changed"
+    return True, "dep_sig", "AST dependency signature unchanged"
 
 
 def download_and_extract_artifact(
@@ -705,8 +719,10 @@ def fetch_runtime_map(
 
         prefork_set = validated["prefork_baseline_modules"]
         unbounded_set = validated["unbounded_modules"] | prefork_set
+        module_to_tests = validated["module_to_tests"]
         selected_drifted = [entry.path for entry in selected_entries]
         ast_verified_drifted: list[str] = []
+        ast_exact_drifted: list[str] = []
         ast_checked_count = 0
         drift_range = f"{selected_cand['head_sha'][:12]}..{effective_base[:12]}"
 
@@ -748,13 +764,15 @@ def fetch_runtime_map(
                         f"between {drift_range}: {path}",
                     )
                 ast_checked_count += 1
-                ast_ok, ast_reason = verify_product_module_ast_drift(
+                require_exact_ast = path in unbounded_set or path not in module_to_tests
+                ast_ok, match_kind, ast_reason = verify_product_module_ast_drift(
                     repo_root,
                     selected_cand["head_sha"],
                     effective_base,
                     entry,
                     prefork_baseline=prefork_set,
                     pr_changed_paths=pr_changed_paths,
+                    require_exact_ast=require_exact_ast,
                     timeout=_remaining(),
                 )
                 if not ast_ok:
@@ -762,9 +780,13 @@ def fetch_runtime_map(
                         False,
                         f"global invalidator drifted between {drift_range}: {path} ({ast_reason})",
                     )
-                ast_verified_drifted.append(path)
+                if match_kind == "exact_ast":
+                    ast_exact_drifted.append(path)
+                else:
+                    ast_verified_drifted.append(path)
 
         ast_verified_sorted = sorted(ast_verified_drifted)
+        ast_exact_sorted = sorted(ast_exact_drifted)
         enriched = dict(payload)
         enriched["fetch_context"] = {
             "verified": True,
@@ -773,6 +795,7 @@ def fetch_runtime_map(
             "drifted_files": selected_drifted,
             "ast_drift_guard_version": AST_DRIFT_GUARD_VERSION,
             "ast_verified_drifted_files": ast_verified_sorted,
+            "ast_exact_drifted_files": ast_exact_sorted,
             "artifact_id": selected_cand["artifact_id"],
             "run_id": selected_cand["run_id"],
         }
@@ -783,7 +806,8 @@ def fetch_runtime_map(
             f"fetched artifact {selected_cand['artifact_id']} from master run {selected_cand['run_id']} "
             f"(source_commit={selected_cand['head_sha'][:12]}, distance={selected_distance}, "
             f"drifted={len(selected_drifted)}, ast_verified={len(ast_verified_sorted)}, "
-            f"bounded={len(validated['module_to_tests'])}, unbounded={len(unbounded_set)})",
+            f"ast_exact={len(ast_exact_sorted)}, bounded={len(module_to_tests)}, "
+            f"unbounded={len(unbounded_set)})",
         )
     except Exception as exc:
         _remove_if_exists(out_path)

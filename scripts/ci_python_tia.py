@@ -276,6 +276,7 @@ class _RuntimeMapContext:
     drifted_non_test_py: frozenset[str]
     reachability_drifted_non_test: frozenset[str]
     reachability_drifted_tests: frozenset[str]
+    ast_verified_bounded_tests: frozenset[str]
     unmeasured_tests: frozenset[str]
 
 
@@ -542,6 +543,23 @@ def _ast_contains_str_literal(expr: ast.AST) -> bool:
         if isinstance(node, ast.JoinedStr):
             return True
     return False
+
+
+def has_identical_normalized_ast(
+    old_source: bytes,
+    new_source: bytes,
+    *,
+    rel_path: str = "<string>",
+) -> bool:
+    """Return True iff two Python sources produce 100% identical normalized ASTs.
+
+    Ignores only comments, blank lines, and formatting/whitespace while preserving
+    every statement, expression, constant, docstring, annotation, and identifier.
+    Raises `SyntaxError` / `ValueError` on unparseable Python so callers fail closed.
+    """
+    old_tree = ast.parse(old_source, filename=rel_path)
+    new_tree = ast.parse(new_source, filename=rel_path)
+    return ast.dump(old_tree, include_attributes=False) == ast.dump(new_tree, include_attributes=False)
 
 
 def extract_python_dependency_signature(
@@ -980,6 +998,7 @@ def _prepare_runtime_context(
     runtime_map_path: Path | None,
     drifted_files: tuple[str, ...] | list[str] | set[str] | None,
     ast_verified_drifted_files: tuple[str, ...] | list[str] | set[str] | None,
+    ast_exact_drifted_files: tuple[str, ...] | list[str] | set[str] | None,
     pr_changed_paths: frozenset[str],
     expected_base_sha: str | None,
     require_verified_fetch: bool,
@@ -1034,14 +1053,34 @@ def _prepare_runtime_context(
         raw_ast_verified = fetch_ctx["ast_verified_drifted_files"]
         if not isinstance(raw_ast_verified, list):
             return None, "runtime map fetch_context.ast_verified_drifted_files must be a list"
-        if require_verified_fetch and raw_ast_verified:
-            guard_ver = fetch_ctx.get("ast_drift_guard_version")
-            if isinstance(guard_ver, bool) or guard_ver != AST_DRIFT_GUARD_VERSION:
-                return None, f"unsupported ast_drift_guard_version={guard_ver!r}"
     else:
         raw_ast_verified = []
 
+    raw_ast_exact: object
+    if ast_exact_drifted_files is not None:
+        raw_ast_exact = list(ast_exact_drifted_files)
+    elif drifted_files is None and isinstance(fetch_ctx, dict) and "ast_exact_drifted_files" in fetch_ctx:
+        raw_ast_exact = fetch_ctx["ast_exact_drifted_files"]
+        if not isinstance(raw_ast_exact, list):
+            return None, "runtime map fetch_context.ast_exact_drifted_files must be a list"
+    else:
+        raw_ast_exact = []
+
+    if (
+        require_verified_fetch
+        and drifted_files is None
+        and ast_verified_drifted_files is None
+        and ast_exact_drifted_files is None
+        and (raw_ast_verified or raw_ast_exact)
+    ):
+        guard_ver = fetch_ctx.get("ast_drift_guard_version") if isinstance(fetch_ctx, dict) else None
+        if isinstance(guard_ver, bool) or guard_ver != AST_DRIFT_GUARD_VERSION:
+            return None, f"unsupported ast_drift_guard_version={guard_ver!r}"
+
     prefork_set: frozenset[str] = validated["prefork_baseline_modules"]
+    unbounded_set: frozenset[str] = validated["unbounded_modules"] | prefork_set
+    module_to_tests: dict[str, tuple[int, ...]] = validated["module_to_tests"]
+
     ast_verified_clean: set[str] = set()
     for entry in raw_ast_verified:
         if not isinstance(entry, str) or not well_formed(entry):
@@ -1050,13 +1089,27 @@ def _prepare_runtime_context(
             return None, f"ast_verified_drifted_files entry not in drifted_files ({entry})"
         if not is_ast_drift_verifiable_product_module(entry, prefork_baseline=prefork_set):
             return None, f"non-exempt path in ast_verified_drifted_files ({entry})"
+        if entry in unbounded_set or entry not in module_to_tests:
+            return None, f"unbounded/unobserved path in ast_verified_drifted_files ({entry})"
         if entry not in pr_changed_paths:
             ast_verified_clean.add(entry)
     ast_verified_set = frozenset(ast_verified_clean)
 
-    unbounded_set: frozenset[str] = validated["unbounded_modules"] | prefork_set
+    ast_exact_clean: set[str] = set()
+    for entry in raw_ast_exact:
+        if not isinstance(entry, str) or not well_formed(entry):
+            return None, f"invalid ast_exact_drifted_files path {entry!r}"
+        if entry not in drifted_set:
+            return None, f"ast_exact_drifted_files entry not in drifted_files ({entry})"
+        if not is_ast_drift_verifiable_product_module(entry, prefork_baseline=prefork_set):
+            return None, f"non-exempt path in ast_exact_drifted_files ({entry})"
+        if entry not in pr_changed_paths:
+            ast_exact_clean.add(entry)
+    ast_exact_set = frozenset(ast_exact_clean)
+
+    exempt_global_set = ast_verified_set | ast_exact_set
     for path in effective_drifted:
-        if is_runtime_map_global_invalidator(path, unbounded_set) and path not in ast_verified_set:
+        if is_runtime_map_global_invalidator(path, unbounded_set) and path not in exempt_global_set:
             return None, f"global invalidator drifted on master ({path})"
 
     measured_files: tuple[str, ...] = validated["measured_test_files"]
@@ -1076,16 +1129,15 @@ def _prepare_runtime_context(
             f"{len(unmeasured_tests)} unmeasured/drifted unit tests (> {MAX_UNMEASURED_TESTS})",
         )
 
-    # Retain ALL drifted non-test .py files and propagate reachability
-    # invalidation through their transitive consumers: an unchanged dependency
-    # signature does not prove that a logic/value change left runtime
-    # reachability of existing lazy imports in the drifted module or its
-    # unchanged consumers unaltered.
+    # Retain all behavior-changed drifted non-test .py files (excluding only
+    # comment/formatting-only `ast_exact_set` whose normalized AST is identical)
+    # and propagate reachability invalidation through their transitive consumers.
     drifted_non_test_py = frozenset(
         p
         for p in effective_drifted
         if p.endswith(".py")
         and not is_unit_test_path(p)
+        and p not in ast_exact_set
         and (repo_root / p).is_file()
     )
     if drifted_non_test_py:
@@ -1098,6 +1150,19 @@ def _prepare_runtime_context(
         reachability_drifted_non_test = frozenset()
         reachability_drifted_tests = frozenset()
 
+    # For bounded global invalidators exempted via AST dependency-signature
+    # equality (`ast_verified_set`), conservatively union their complete recorded
+    # runtime test sets so even runtime-only consumers (computed dynamic imports
+    # or shared-state observers) are always covered.
+    ast_verified_bounded_tests: set[str] = set()
+    for path in ast_verified_set:
+        if path in ast_exact_set:
+            continue
+        for idx in module_to_tests[path]:
+            test_path = measured_files[idx]
+            if test_path in discovered_set:
+                ast_verified_bounded_tests.add(test_path)
+
     return (
         _RuntimeMapContext(
             source_commit=validated["source_commit"],
@@ -1105,11 +1170,12 @@ def _prepare_runtime_context(
             measured_test_files=measured_files,
             measured_set=measured_set,
             unbounded_set=unbounded_set,
-            module_to_tests=validated["module_to_tests"],
+            module_to_tests=module_to_tests,
             drifted_set=drifted_set,
             drifted_non_test_py=drifted_non_test_py,
             reachability_drifted_non_test=reachability_drifted_non_test,
             reachability_drifted_tests=reachability_drifted_tests,
+            ast_verified_bounded_tests=frozenset(ast_verified_bounded_tests),
             unmeasured_tests=frozenset(unmeasured_tests),
         ),
         None,
@@ -2239,6 +2305,7 @@ def select_unit_tests(
     runtime_map_path: Path | None = None,
     drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
     ast_verified_drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
+    ast_exact_drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
     expected_base_sha: str | None = None,
     require_verified_fetch: bool = False,
 ) -> TiaPlan:
@@ -2385,6 +2452,7 @@ def select_unit_tests(
                 runtime_map_path=runtime_map_path,
                 drifted_files=drifted_files,
                 ast_verified_drifted_files=ast_verified_drifted_files,
+                ast_exact_drifted_files=ast_exact_drifted_files,
                 pr_changed_paths=frozenset(paths),
                 expected_base_sha=expected_base_sha,
                 require_verified_fetch=require_verified_fetch,
@@ -2509,12 +2577,15 @@ def select_unit_tests(
                     #    (sys.modules mutation, spec_from_file_location/runpy, custom-env/isolated subprocesses)
                     # 5. Runtime test sets of drifted bounded non-test modules, their transitive
                     #    consumers, and incomplete-telemetry product dependents + consumer tests
+                    # 6. Complete recorded runtime test sets of AST-verified bounded
+                    #    global invalidators (covers runtime-only dynamic/shared-state consumers)
                     selected.update(runtime_tests)
                     selected.update(f for f in reverse.get(prod, ()) if f in discovered_set)
                     selected.update(static_closure_prod & runtime_ctx.unmeasured_tests)
                     selected.update(static_closure_prod & ephemeral_loader_tests)
                     selected.update(static_closure_prod & runtime_ctx.reachability_drifted_tests)
                     selected.update(drifted_extra_tests)
+                    selected.update(runtime_ctx.ast_verified_bounded_tests)
             else:
                 visited_product = _reverse_closure(reverse, changed_product_py)
                 selected.update(f for f in visited_product if f in discovered_set)
