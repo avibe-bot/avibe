@@ -702,7 +702,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --bg-page: var(--gradient-console);
 
   /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay). */
-  --voice-target-halo-bg: rgba(14, 18, 30, 0.16);
+  --voice-target-halo-bg: rgba(210, 230, 255, 0.055);
   --voice-disc-bg: rgba(255, 255, 255, 0.11);
   --voice-disc-border: rgba(255, 255, 255, 0.24);
   --voice-disc-shadow:
@@ -1964,17 +1964,17 @@ pre,
    Root that cuts off `backdrop-filter` from the conversation underneath. */
 .voice-target-halo {
   position: absolute;
-  inset: -28px;
+  inset: -32px;
   border-radius: 9999px;
   pointer-events: none;
   background: var(--voice-target-halo-bg);
-  -webkit-backdrop-filter: blur(12px) saturate(150%);
-  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
   --voice-target-halo-mask: radial-gradient(
     closest-side,
-    #000 58%,
-    rgb(0 0 0 / 0.78) 70%,
-    rgb(0 0 0 / 0.42) 82%,
+    #000 54%,
+    rgb(0 0 0 / 0.78) 68%,
+    rgb(0 0 0 / 0.42) 81%,
     rgb(0 0 0 / 0.14) 92%,
     transparent 100%
   );

@@ -105,7 +105,7 @@ export function VoiceArcOverlay({
         />
       )}
       <div
-        className={clsx('pointer-events-none fixed inset-0 z-50 overflow-clip', className)}
+        className={clsx('pointer-events-none fixed inset-0 z-50', className)}
         role="dialog"
         aria-label={dialogLabel}
       >
