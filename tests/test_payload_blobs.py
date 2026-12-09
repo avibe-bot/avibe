@@ -687,6 +687,104 @@ def test_list_session_events_snapshot_survives_concurrent_blob_pruning(tmp_path:
         engine.dispose()
 
 
+@pytest.mark.parametrize("reader_kind", ["call_instance_result", "_settled_result"])
+async def test_call_instance_result_and_settled_result_snapshot_survive_concurrent_pruning(
+    tmp_path: Path, reader_kind: str
+) -> None:
+    """Bare engine.connect() callers must pin agent_events + payload_blobs in one read snapshot."""
+    _, engine = _make_engine(tmp_path, f"snap_{reader_kind}.sqlite")
+    try:
+        _seed_session(engine)
+        store = SQLiteTranscriptStore(engine)
+        with engine.begin() as conn:
+            user_msg = messages_service.append(
+                conn, session_id="ses_pb", scope_id="scp_pb", platform="avibe",
+                author="user", message_type="user", text="go",
+            )
+        await store.consume_input("ses_pb", user_msg["id"], UserMessage((text_block("go"),)))
+        resp = await store.append_response(
+            "ses_pb",
+            _assistant_with_calls(ToolCallBlock("c_snap_call", "bash", {"cmd": "echo hi"})),
+            final=False,
+        )
+        ev = await store.append_tool_result(
+            "ses_pb",
+            ToolResultMessage("c_snap_call", "bash", (text_block(_big_text("snap_call")),), is_error=False),
+            details={"exit_code": 0},
+        )
+        with engine.begin() as conn:
+            _compact_event_row(conn, ev.row_id)
+
+        def _prune_after_event_select(_conn, _cursor, statement, _params, _ctx, _many):
+            if "FROM agent_events" in statement:
+                with engine.begin() as writer:
+                    writer.execute(agent_events.delete())
+                    writer.execute(payload_blobs.delete())
+
+        with engine.connect() as reader:
+            sqlalchemy_event.listen(reader, "after_cursor_execute", _prune_after_event_select)
+            try:
+                if reader_kind == "call_instance_result":
+                    entry = call_instance_result(reader, "ses_pb", resp.context_seq, "c_snap_call")
+                else:
+                    entry = _settled_result(reader, "ses_pb", "c_snap_call")
+            finally:
+                sqlalchemy_event.remove(reader, "after_cursor_execute", _prune_after_event_select)
+            assert entry is not None
+            assert entry.message is not None
+            assert entry.message.tool_call_id == "c_snap_call"
+            assert "[snap_call]" in entry.message.content[0].text
+        with engine.connect() as conn:
+            assert conn.execute(select(payload_blobs)).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_compact_tool_result_skips_lone_surrogates_without_raising(tmp_path: Path) -> None:
+    """Historical tool_result rows with lone UTF-16 surrogates must stay inline instead of crashing."""
+    _, engine = _make_engine(tmp_path, "surrogate.sqlite")
+    try:
+        raw_with_surrogate = (
+            r'{"version":1,"message":{"role":"tool_result","tool_call_id":"c_sur",'
+            r'"tool_name":"bash","content":[{"type":"text","text":"\ud800'
+            + ("surrogate payload " * 120)
+            + r'"}],"is_error":false}}'
+        )
+        with engine.begin() as conn:
+            assert compact_tool_result(conn, raw_with_surrogate, created_at=NOW) is None
+            assert conn.execute(select(payload_blobs)).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_list_session_events_hydrates_compacted_rows_once(tmp_path: Path, monkeypatch) -> None:
+    """list_session_events batch-hydrates once and skips redundant per-row hydrate_tool_result."""
+    _, engine = _make_engine(tmp_path, "single_hydrate.sqlite")
+    try:
+        _seed_session(engine)
+        payload = _sample_tool_result_payload(
+            tool_call_id="c_once",
+            tool_name="read",
+            content_text='{"content_blob_ref": "literal"}\n' + _big_text("once"),
+        )
+        with engine.begin() as conn:
+            ev = agent_events_service.append(
+                conn, scope_id="scp_pb", session_id="ses_pb", platform="avibe",
+                event_type="tool_result", visibility="context", context_seq=1, content=payload,
+            )
+            _compact_event_row(conn, ev["id"])
+
+        def _forbid_second_pass(*_args, **_kwargs):
+            raise AssertionError("list_session_events must not call per-row hydrate_tool_result")
+
+        monkeypatch.setattr(agent_events_service, "hydrate_tool_result", _forbid_second_pass)
+        with engine.connect() as conn:
+            rows = agent_events_service.list_session_events(conn, session_id="ses_pb")
+            assert [r["content"] for r in rows] == [payload]
+    finally:
+        engine.dispose()
+
+
 # ---------------------------------------------------------------------------
 # 5. Fail-closed error handling (missing, tampered, unknown codec, zip-bomb)
 # ---------------------------------------------------------------------------
@@ -707,6 +805,7 @@ def test_list_session_events_snapshot_survives_concurrent_blob_pruning(tmp_path:
         "trailing_zlib_garbage",
         "non_json_matching_sha",
         "non_object_json_matching_sha",
+        "nested_blob_ref",
         "zip_bomb",
     ],
 )
@@ -810,6 +909,27 @@ async def test_corrupt_or_missing_blobs_fail_closed_everywhere(tmp_path: Path, d
                 )
             elif damage == "non_object_json_matching_sha":
                 raw = b"[1,2,3]"
+                new_sha = hashlib.sha256(raw).hexdigest()
+                conn.execute(
+                    payload_blobs.insert().values(
+                        sha256=new_sha, codec="zlib", raw_bytes=len(raw),
+                        data=zlib.compress(raw), created_at=NOW,
+                    )
+                )
+                conn.exec_driver_sql(
+                    "UPDATE agent_events SET content_json = json_set(content_json, '$.content_blob_ref', ?)",
+                    (new_sha,),
+                )
+            elif damage == "nested_blob_ref":
+                raw = json.dumps(
+                    {
+                        "version": 1,
+                        "message": {"role": "tool_result", "tool_call_id": "c_dmg", "tool_name": "bash", "is_error": False},
+                        "content_blob_ref": digest,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
                 new_sha = hashlib.sha256(raw).hexdigest()
                 conn.execute(
                     payload_blobs.insert().values(

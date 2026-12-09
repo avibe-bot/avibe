@@ -105,10 +105,10 @@ def _decode_blob(sha256: str, codec: Any, raw_bytes: Any, data: Any) -> str:
 
     decompressor = zlib.decompressobj()
     try:
-        chunk = decompressor.decompress(blob_bytes, MAX_DECOMPRESSED_BYTES + 1)
-        if len(chunk) > MAX_DECOMPRESSED_BYTES or decompressor.unconsumed_tail:
+        chunk = decompressor.decompress(blob_bytes, raw_bytes + 1)
+        if len(chunk) > raw_bytes or decompressor.unconsumed_tail:
             raise PayloadBlobError(
-                f"payload blob {sha256} exceeds max decompressed size ({MAX_DECOMPRESSED_BYTES} bytes)"
+                f"payload blob {sha256} exceeds declared raw_bytes ({raw_bytes} bytes)"
             )
         tail = decompressor.flush()
     except zlib.error as exc:
@@ -138,6 +138,8 @@ def _decode_blob(sha256: str, codec: Any, raw_bytes: Any, data: Any) -> str:
         raise PayloadBlobError(f"payload blob {sha256} is not valid JSON") from exc
     if not isinstance(parsed, dict):
         raise PayloadBlobError(f"payload blob {sha256} must contain a JSON object")
+    if BLOB_REF_KEY in parsed:
+        raise PayloadBlobError(f"payload blob {sha256} must not contain nested {BLOB_REF_KEY!r}")
     return decoded
 
 
@@ -237,9 +239,10 @@ def compact_tool_result(
 
     try:
         canonical = _canonical_json(parsed)
+        raw_data = canonical.encode("utf-8")
+        orig_bytes = len(content_json.encode("utf-8"))
     except (TypeError, ValueError):
         return None
-    raw_data = canonical.encode("utf-8")
     raw_bytes = len(raw_data)
     if raw_bytes > MAX_DECOMPRESSED_BYTES:
         return None
@@ -249,10 +252,13 @@ def compact_tool_result(
     if skeleton is None:
         return None
 
-    skeleton_json = _canonical_json(skeleton)
+    try:
+        skeleton_json = _canonical_json(skeleton)
+        skeleton_bytes = len(skeleton_json.encode("utf-8"))
+    except (TypeError, ValueError):
+        return None
     compressed = zlib.compress(raw_data, level=ZLIB_LEVEL)
-    orig_bytes = len(content_json.encode("utf-8"))
-    stored_bytes = len(skeleton_json.encode("utf-8")) + len(compressed)
+    stored_bytes = skeleton_bytes + len(compressed)
     if stored_bytes >= orig_bytes:
         return None
 

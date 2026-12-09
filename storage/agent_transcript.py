@@ -928,58 +928,59 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
     prefix) that carries a tool call with this id; its result is the first
     ``tool_result`` for the id after that response, in context order.
     """
-    chain = _ancestry(conn, session_id)
-    owner_seq: Optional[int] = None
-    for member, bound in chain:
-        query = (
-            "SELECT MAX(m.context_seq) FROM messages AS m, "
-            "json_each(json_extract(m.content_json, '$.model.message.content')) AS block "
-            "WHERE m.session_id = :member AND m.context_seq IS NOT NULL "
-            "AND json_extract(block.value, '$.type') = 'tool_call' "
-            "AND json_extract(block.value, '$.id') = :call_id"
-            + (" AND m.context_seq <= :bound" if bound is not None else "")
-        )
-        seq = conn.execute(
-            text(query), {"member": member, "call_id": tool_call_id, "bound": bound}
-        ).scalar()
-        if seq is not None and (owner_seq is None or seq > owner_seq):
-            owner_seq = seq
-    if owner_seq is None:
-        return None
-    first = None
-    for member, bound in chain:
-        conditions = [
-            agent_events.c.session_id == member,
-            agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
-            agent_events.c.visibility == CONTEXT_VISIBILITY,
-            agent_events.c.context_seq > owner_seq,
-            func.json_extract(agent_events.c.content_json, "$.message.tool_call_id") == tool_call_id,
-        ]
-        if bound is not None:
-            conditions.append(agent_events.c.context_seq <= bound)
-        row = (
-            conn.execute(
-                select(
-                    agent_events.c.id,
-                    agent_events.c.session_id,
-                    agent_events.c.context_seq,
-                    agent_events.c.content_json,
-                    agent_events.c.created_at,
-                    agent_events.c.event_type,
-                    agent_events.c.visibility,
-                )
-                .where(*conditions)
-                .order_by(agent_events.c.context_seq)
-                .limit(1)
+    with conn.begin_nested():
+        chain = _ancestry(conn, session_id)
+        owner_seq: Optional[int] = None
+        for member, bound in chain:
+            query = (
+                "SELECT MAX(m.context_seq) FROM messages AS m, "
+                "json_each(json_extract(m.content_json, '$.model.message.content')) AS block "
+                "WHERE m.session_id = :member AND m.context_seq IS NOT NULL "
+                "AND json_extract(block.value, '$.type') = 'tool_call' "
+                "AND json_extract(block.value, '$.id') = :call_id"
+                + (" AND m.context_seq <= :bound" if bound is not None else "")
             )
-            .mappings()
-            .first()
-        )
-        if row is not None and (first is None or row["context_seq"] < first["context_seq"]):
-            first = row
-    if first is None:
-        return None
-    hydrated = hydrate_tool_result(conn, first["content_json"])
+            seq = conn.execute(
+                text(query), {"member": member, "call_id": tool_call_id, "bound": bound}
+            ).scalar()
+            if seq is not None and (owner_seq is None or seq > owner_seq):
+                owner_seq = seq
+        if owner_seq is None:
+            return None
+        first = None
+        for member, bound in chain:
+            conditions = [
+                agent_events.c.session_id == member,
+                agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
+                agent_events.c.visibility == CONTEXT_VISIBILITY,
+                agent_events.c.context_seq > owner_seq,
+                func.json_extract(agent_events.c.content_json, "$.message.tool_call_id") == tool_call_id,
+            ]
+            if bound is not None:
+                conditions.append(agent_events.c.context_seq <= bound)
+            row = (
+                conn.execute(
+                    select(
+                        agent_events.c.id,
+                        agent_events.c.session_id,
+                        agent_events.c.context_seq,
+                        agent_events.c.content_json,
+                        agent_events.c.created_at,
+                        agent_events.c.event_type,
+                        agent_events.c.visibility,
+                    )
+                    .where(*conditions)
+                    .order_by(agent_events.c.context_seq)
+                    .limit(1)
+                )
+                .mappings()
+                .first()
+            )
+            if row is not None and (first is None or row["context_seq"] < first["context_seq"]):
+                first = row
+        if first is None:
+            return None
+        hydrated = hydrate_tool_result(conn, first["content_json"])
     if hydrated is not first["content_json"]:
         first = {**first, "content_json": hydrated}
     return _event_entry(first["session_id"], first)
@@ -1105,33 +1106,34 @@ def call_instance_result(
     and settles them with this result instead of re-deriving it from job state
     that J5 may since have pruned; J5 keeps a job's files until it exists.
     """
-    row = (
-        conn.execute(
-            select(
-                agent_events.c.id,
-                agent_events.c.session_id,
-                agent_events.c.context_seq,
-                agent_events.c.content_json,
-                agent_events.c.created_at,
-                agent_events.c.event_type,
-                agent_events.c.visibility,
+    with conn.begin_nested():
+        row = (
+            conn.execute(
+                select(
+                    agent_events.c.id,
+                    agent_events.c.session_id,
+                    agent_events.c.context_seq,
+                    agent_events.c.content_json,
+                    agent_events.c.created_at,
+                    agent_events.c.event_type,
+                    agent_events.c.visibility,
+                )
+                .where(
+                    agent_events.c.session_id == owner_session_id,
+                    agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
+                    agent_events.c.visibility == CONTEXT_VISIBILITY,
+                    agent_events.c.context_seq > response_seq,
+                    func.json_extract(agent_events.c.content_json, "$.message.tool_call_id") == tool_call_id,
+                )
+                .order_by(agent_events.c.context_seq)
+                .limit(1)
             )
-            .where(
-                agent_events.c.session_id == owner_session_id,
-                agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
-                agent_events.c.visibility == CONTEXT_VISIBILITY,
-                agent_events.c.context_seq > response_seq,
-                func.json_extract(agent_events.c.content_json, "$.message.tool_call_id") == tool_call_id,
-            )
-            .order_by(agent_events.c.context_seq)
-            .limit(1)
+            .mappings()
+            .first()
         )
-        .mappings()
-        .first()
-    )
-    if row is None:
-        return None
-    hydrated = hydrate_tool_result(conn, row["content_json"])
+        if row is None:
+            return None
+        hydrated = hydrate_tool_result(conn, row["content_json"])
     if hydrated is not row["content_json"]:
         row = {**row, "content_json": hydrated}
     return _event_entry(row["session_id"], row)
