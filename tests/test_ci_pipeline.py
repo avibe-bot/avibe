@@ -2460,6 +2460,66 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert "../tests/dsmoke/updater_loopback.rs" in (staged / "src-tauri/src/updater.rs").read_text(encoding="utf-8")
 
 
+def test_desktop_main_flow_smoke_seed_timeout_and_elapsed_logging(tmp_path, monkeypatch, capsys) -> None:
+    import importlib.util
+
+    runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
+    spec = importlib.util.spec_from_file_location("run_desktop_main_flow_smoke_seed_test", runner_path)
+    assert spec and spec.loader
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    # Sized with >2x headroom above the hosted Windows 27-53 s (median 37 s) seed range.
+    assert runner.SEED_STATE_TIMEOUT_SECONDS >= 120.0
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "ui" / "dist").mkdir(parents=True)
+    (fake_repo / "ui" / "dist" / "index.html").write_text("<html></html>", encoding="utf-8")
+    fixtures = ROOT / "desktop/runtime-host/tests/fixtures/updater"
+    rt_root = tmp_path / "rt-root"
+    rt = runner.IsolatedDesktopRuntime(
+        root=rt_root,
+        repo_root=fake_repo,
+        runtime_python=Path(sys.executable),
+        fake_claude_exe=Path(sys.executable),
+        base_env=runner.build_isolated_env(rt_root, fixtures, is_windows=False),
+    )
+    try:
+        recorded: dict[str, object] = {}
+        ticks = iter([100.0, 137.25])
+        monkeypatch.setattr(runner.time, "monotonic", lambda: next(ticks))
+
+        def _fake_run(argv, **kwargs):
+            recorded["timeout"] = kwargs["timeout"]
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+        rt._seed_config_and_state()
+        assert recorded["timeout"] == runner.SEED_STATE_TIMEOUT_SECONDS
+        assert rt.seed_elapsed_seconds == pytest.approx(37.25)
+        out = capsys.readouterr().out
+        assert f"dsmoke seed: 37.25s (rc=0, limit={runner.SEED_STATE_TIMEOUT_SECONDS:.0f}s)" in out
+
+        # Timeout still prints elapsed seconds and re-raises TimeoutExpired.
+        ticks_timeout = iter([200.0, 320.5])
+        monkeypatch.setattr(runner.time, "monotonic", lambda: next(ticks_timeout))
+
+        def _timeout_run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        monkeypatch.setattr(runner.subprocess, "run", _timeout_run)
+        with pytest.raises(subprocess.TimeoutExpired):
+            rt._seed_config_and_state()
+        assert rt.seed_elapsed_seconds == pytest.approx(120.5)
+        out_timeout = capsys.readouterr().out
+        assert (
+            f"dsmoke seed: timed out after 120.50s (limit={runner.SEED_STATE_TIMEOUT_SECONDS:.0f}s)"
+            in out_timeout
+        )
+    finally:
+        rt.stop()
+
+
 def _flag_values(argv: list[str], short_flag: str, long_flag: str) -> list[str]:
     values: list[str] = []
     index = 0
