@@ -52,22 +52,24 @@ FAST_JOBS = (
 PR_TEST_JOBS = ("unit-test-shards", "ui-tests", "scenario-evidence", "model-hub-hosted-wire")
 HEAVY_JOBS = (
     "ui-browser-checks", "desktop-shell", "install-upgrade-shards",
-    "web-fetch-runtime", "web-fetch-macos", "windows-install-smoke-runners",
+    "web-fetch-runtime", "macos-native-checks", "windows-install-smoke-runners",
     "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native",
 )
 PRODUCERS = (*FAST_JOBS, *PR_TEST_JOBS, *HEAVY_JOBS)
+MACOS_NATIVE_CHECKS = ("lifecycle", "web_fetch", "installer")
+MACOS_NATIVE_TARGETS = ("macos-15", "macos-15-intel")
 GATES = {
     "unit-tests": (
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
-        "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency",
-        "python-smoke", "desktop-shell",
+        "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "macos-native-checks",
+        "manifest-consistency", "python-smoke", "desktop-shell",
         "ruff", "show-router-integration",
         "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
         "rehearsal-contract",
     ),
-    "install-upgrade-regression": ("install-upgrade-shards",),
+    "install-upgrade-regression": ("install-upgrade-shards", "macos-native-checks"),
     "windows-install-smoke": (
-        "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos",
+        "windows-install-smoke-runners", "web-fetch-runtime", "macos-native-checks",
         "windows-agent", "windows-model-hub", "windows-control-ipc",
     ),
 }
@@ -229,21 +231,24 @@ def heavy_routes(scope: Scope) -> dict[str, str]:
     # ordinary UI, iOS, desktop and narrative changes do not invoke those tools.
     windows = affected(("core/", "modules/", "vibe/", "storage/", "config/", "tests/", "main.py", "skills/"))
     installer = affected(INSTALL_INPUTS)
+    install_shards = affected((*INSTALL_INPUTS, "vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"))
+    mac_fetch = affected(MAC_FETCH_INPUTS)
+    lifecycle = affected((
+        "core/controller.py", "core/managed_runtime.py", "core/internal_server.py", "core/handlers/model_hub/",
+        "vibe/model_hub_runtime/", "vibe/api.py", "vibe/cli.py", "vibe/model_hub_client.py", "config/",
+        "tests/test_model_hub", "tests/model_hub_",
+    ))
     return {
         "ui-browser-checks": scope.browser,
         "desktop-shell": ("run" if any(matches_desktop_contract(p) for p in scope.paths) else "skip"),
-        "install-upgrade-shards": affected((*INSTALL_INPUTS, "vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py")),
+        "install-upgrade-shards": install_shards,
         "web-fetch-runtime": scope.platform,
-        "web-fetch-macos": affected(MAC_FETCH_INPUTS),
+        "macos-native-checks": ("run" if "run" in (install_shards, mac_fetch, lifecycle) else "skip"),
         "windows-install-smoke-runners": installer,
         "windows-agent": windows,
         "windows-model-hub": windows,
         "windows-control-ipc": windows,
-        "model-hub-lifecycle-native": affected((
-            "core/controller.py", "core/managed_runtime.py", "core/internal_server.py", "core/handlers/model_hub/",
-            "vibe/model_hub_runtime/", "vibe/api.py", "vibe/cli.py", "vibe/model_hub_client.py", "config/",
-            "tests/test_model_hub", "tests/model_hub_",
-        )),
+        "model-hub-lifecycle-native": lifecycle,
     }
 
 
@@ -519,6 +524,143 @@ def validate_ui_test_matrix(outputs: dict, *, mode: str, portfolio: bool = False
     return problems
 
 
+def macos_native_targets_for(checks: dict[str, str]) -> list[str]:
+    if checks.get("lifecycle") == "run" or checks.get("web_fetch") == "run":
+        return list(MACOS_NATIVE_TARGETS)
+    if checks.get("installer") == "run":
+        return ["macos-15"]
+    return []
+
+
+def macos_native_plan(
+    mode: str,
+    scope: Scope | None,
+    *,
+    dispatch: dict[str, str],
+    portfolio: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    """Return (sub-check dispositions, macOS runner targets) for `macos-native-checks`."""
+    if mode not in MODES:
+        raise ValueError(f"Unknown CI mode: {mode!r}")
+    if mode == "MASTER_FULL":
+        checks = dict.fromkeys(MACOS_NATIVE_CHECKS, "run")
+        return checks, list(MACOS_NATIVE_TARGETS)
+    if mode == "MG_THIN" or dispatch.get("macos-native-checks") == "skip":
+        return dict.fromkeys(MACOS_NATIVE_CHECKS, "skip"), []
+
+    lifecycle = dispatch.get("model-hub-lifecycle-native", "skip")
+    installer = dispatch.get("install-upgrade-shards", "skip")
+    if portfolio:
+        web_fetch = "skip"
+    elif (
+        scope is None
+        or not scope.paths
+        or not scope.routable
+        or any(common_input(p) for p in scope.paths)
+        or scope.platform_reason.startswith("added name ")
+    ):
+        web_fetch = "run"
+    elif (scope.docs_only and scope.routable and scope.paths) or (
+        scope.routable and scope.paths and all(presentation_only(p) for p in scope.paths)
+    ):
+        web_fetch = "skip"
+    else:
+        web_fetch = "run" if any(p.startswith(MAC_FETCH_INPUTS) for p in scope.paths) else "skip"
+
+    checks = {
+        "lifecycle": lifecycle,
+        "web_fetch": web_fetch,
+        "installer": installer,
+    }
+    return checks, macos_native_targets_for(checks)
+
+
+def validate_macos_native_matrix(
+    outputs: dict,
+    *,
+    mode: str,
+    dispatch: dict[str, str],
+    portfolio: bool = False,
+) -> list[str]:
+    """Reject missing, mismatched, or forged macOS consolidated matrix outputs."""
+    problems: list[str] = []
+    if mode not in MODES:
+        return [f"Unsupported CI mode for macos-native-checks: {mode!r}"]
+    if mode != "PR" and portfolio:
+        problems.append(f"portfolio macos-native-checks matrix is only valid for PR, not {mode}")
+
+    try:
+        checks = json.loads(outputs.get("macos_native_checks", ""))
+    except (TypeError, ValueError):
+        problems.append("macos_native_checks output is missing or invalid JSON")
+        checks = None
+    else:
+        if (
+            not isinstance(checks, dict)
+            or set(checks) != set(MACOS_NATIVE_CHECKS)
+            or set(checks.values()) - {"run", "skip"}
+        ):
+            problems.append(f"macos_native_checks is invalid: {checks!r}")
+            checks = None
+
+    try:
+        targets = json.loads(outputs.get("macos_native_targets", ""))
+    except (TypeError, ValueError):
+        problems.append("macos_native_targets output is missing or invalid JSON")
+        targets = None
+    else:
+        if (
+            not isinstance(targets, list)
+            or any(not isinstance(item, str) for item in targets)
+            or len(set(targets)) != len(targets)
+            or set(targets) - set(MACOS_NATIVE_TARGETS)
+        ):
+            problems.append(f"macos_native_targets is invalid: {targets!r}")
+            targets = None
+
+    if checks is None or targets is None:
+        return problems
+
+    job_route = dispatch.get("macos-native-checks")
+    if mode == "MASTER_FULL":
+        expected_checks = dict.fromkeys(MACOS_NATIVE_CHECKS, "run")
+        if checks != expected_checks:
+            problems.append(f"macos_native_checks must run all checks on MASTER_FULL, got {checks!r}")
+        if targets != list(MACOS_NATIVE_TARGETS):
+            problems.append(
+                f"macos_native_targets must be {list(MACOS_NATIVE_TARGETS)!r} on MASTER_FULL, got {targets!r}"
+            )
+        return problems
+
+    if mode == "MG_THIN" or job_route == "skip":
+        expected_checks = dict.fromkeys(MACOS_NATIVE_CHECKS, "skip")
+        if checks != expected_checks:
+            problems.append(f"macos_native_checks must skip all checks when macos-native-checks is skipped, got {checks!r}")
+        if targets != []:
+            problems.append(f"macos_native_targets must be [] when macos-native-checks is skipped, got {targets!r}")
+        for coupled in ("model-hub-lifecycle-native", "install-upgrade-shards"):
+            if dispatch.get(coupled) == "run":
+                problems.append(f"macos-native-checks cannot be skipped while {coupled} is run")
+        return problems
+
+    if "model-hub-lifecycle-native" in dispatch and checks["lifecycle"] != dispatch["model-hub-lifecycle-native"]:
+        problems.append(
+            f"macos_native_checks['lifecycle'] is {checks['lifecycle']!r}; "
+            f"expected {dispatch['model-hub-lifecycle-native']!r}"
+        )
+    if "install-upgrade-shards" in dispatch and checks["installer"] != dispatch["install-upgrade-shards"]:
+        problems.append(
+            f"macos_native_checks['installer'] is {checks['installer']!r}; "
+            f"expected {dispatch['install-upgrade-shards']!r}"
+        )
+    expected_targets = macos_native_targets_for(checks)
+    if not expected_targets:
+        problems.append("macos-native-checks is routed to run but no macOS sub-check is enabled")
+    elif targets != expected_targets:
+        problems.append(f"macos_native_targets is {targets!r}; expected {expected_targets!r}")
+    return problems
+
+
 def mode_for_event(event_name: str, ref: str) -> str:
     if event_name == "pull_request":
         return "PR"
@@ -580,6 +722,16 @@ def check_gate(gate: str, needs: dict, *, event_name: str, ref: str) -> list[str
             validate_ui_test_matrix(
                 outputs,
                 mode=plan["mode"],
+                portfolio=outputs.get("portfolio") == "true",
+            )
+        )
+    if "macos-native-checks" in jobs:
+        outputs = needs["changes"].get("outputs", {})
+        problems.extend(
+            validate_macos_native_matrix(
+                outputs,
+                mode=plan["mode"],
+                dispatch=plan["jobs"],
                 portfolio=outputs.get("portfolio") == "true",
             )
         )
@@ -760,6 +912,7 @@ def main() -> int:
         )
         ui_shards = ui_test_shards(portfolio, mode=mode, ui_tia_mode=ui_tia.mode)
         ui_selected_files = json.dumps(list(ui_tia.selected_files), separators=(",", ":"))
+        macos_checks, macos_targets = macos_native_plan(mode, scope, dispatch=dispatch, portfolio=portfolio)
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
@@ -774,6 +927,10 @@ def main() -> int:
                     f"ui_test_shards={json.dumps(ui_shards)}\n"
                     f"ui_test_selected_files={ui_selected_files}\n"
                 )
+                stream.write(
+                    f"macos_native_checks={json.dumps(macos_checks, separators=(',', ':'))}\n"
+                    f"macos_native_targets={json.dumps(macos_targets, separators=(',', ':'))}\n"
+                )
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
                 stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
@@ -784,7 +941,9 @@ def main() -> int:
         summary = (
             f"## CI scope: {mode} ({scope_label})\n\n"
             + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items())
-            + f"\n- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
+            + f"\n- `macos_native_targets`: **{', '.join(macos_targets) or 'none'}** "
+            + f"({', '.join(f'{k}={v}' for k, v in macos_checks.items())})\n"
+            + f"- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
             + f"- `unit_tia`: **{tia.mode}** ({tia.reason})\n"
             + f"- `ui_test_tia`: **{ui_tia.mode}** ({ui_tia.reason})\n"
         )

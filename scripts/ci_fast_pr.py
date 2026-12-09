@@ -27,8 +27,8 @@ LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-ro
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
-    'install': {'install-upgrade-shards', 'windows-install-smoke-runners'},
-    'migration': {'install-upgrade-shards'},  # Linux floor already exercises the previous published reader/writer.
+    'install': {'install-upgrade-shards', 'macos-native-checks', 'windows-install-smoke-runners'},
+    'migration': {'install-upgrade-shards', 'macos-native-checks'},  # Linux floor already exercises the previous published reader/writer.
     'engine-wire': {'model-hub-hosted-wire'},
     'desktop': {'desktop-shell'},
     'shared': {'manifest-consistency'},  # The Linux floor also builds the wheel and UIs.
@@ -234,7 +234,7 @@ BUILD_ARTIFACT_FILES = frozenset({
 ARTIFACT_CONSUMING_EXTRAS = frozenset({
     'install-upgrade-shards',
     'web-fetch-runtime',
-    'web-fetch-macos',
+    'macos-native-checks',
     'windows-install-smoke-runners',
     'windows-model-hub',
     'windows-control-ipc',
@@ -596,7 +596,7 @@ def _is_verified_docs_only_portfolio(outputs: dict, routed: dict) -> bool:
 
 def verify(gate: str, needs: dict) -> None:
     import json
-    from scripts.ci_scope import validate_ui_test_matrix, validate_unit_matrix
+    from scripts.ci_scope import validate_macos_native_matrix, validate_ui_test_matrix, validate_unit_matrix
 
     changes = needs['changes']
     if changes['result'] != 'success':
@@ -633,3 +633,12 @@ def verify(gate: str, needs: dict) -> None:
         ui_problems = validate_ui_test_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
         if ui_problems:
             raise ValueError('; '.join(ui_problems))
+    if gate == 'sensitive-proof':
+        macos_problems = validate_macos_native_matrix(
+            outputs,
+            mode=outputs.get('mode', 'PR'),
+            dispatch=routed,
+            portfolio=outputs['portfolio'] == 'true',
+        )
+        if macos_problems:
+            raise ValueError('; '.join(macos_problems))
