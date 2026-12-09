@@ -11691,7 +11691,7 @@ def _resolve_vault_run_delivery(
                         )
                     else:
                         request_delivery = dict(delivery)
-                        if needs_selector_set:
+                        if needs_selector_set or _source_selector_env_from(source_selector):
                             request_delivery["protected_secret_names"] = protected_names
                         req = vault_service.create_access_request(
                             conn,

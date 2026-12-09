@@ -216,7 +216,7 @@ describe('VaultEnvImportDialog', () => {
 
     const dbCheckbox = screen.getByRole('checkbox', { name: 'database_url' });
     expect(dbCheckbox.getAttribute('aria-checked')).toBe('false');
-    expect(screen.getByText('Unchanged')).toBeTruthy();
+    expect(screen.getByText('Exists · kept')).toBeTruthy();
     expect(screen.queryByText('Will overwrite')).toBeNull();
 
     // Manually re-check existing field: warning must match the destructive write.

@@ -137,3 +137,84 @@ def test_field_cap_is_128_for_standard_and_32_for_protected(vault_engine):
                 default_field="f0",
                 fields=[{"name": f"f{i}", "sealed": _sealed(str(i))} for i in range(1, 33)],
             )
+
+
+@pytest.mark.parametrize("protected_always_ask", [False, True])
+def test_mixed_single_protected_and_standard_always_ask_with_env_from_does_not_loop(
+    vault_engine, monkeypatch, protected_always_ask: bool
+):
+    monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kwargs: None)
+    with vault_engine.begin() as conn:
+        vs.create_secret(
+            conn,
+            name="PROT_ENV",
+            sealed=_sealed("p1"),
+            protection="protected",
+            policy={"always_ask": protected_always_ask},
+            default_field="api_key",
+            fields=[{"name": "webhook_secret", "sealed": _sealed("p2")}],
+        )
+        vs.create_secret(
+            conn,
+            name="STD_ASK",
+            sealed=_sealed("s1"),
+            protection="standard",
+            policy={"always_ask": True},
+        )
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["vault", "run", "--env-from", "PROT_ENV", "--env", "STD_ASK", "--", "env"]
+    )
+    mapping, selector = cli._resolve_vault_run_selectors(vault_engine, args)
+
+    # 1. First run asks approval ONLY for PROT_ENV (not bundled with STD_ASK).
+    with pytest.raises(cli.TaskCliError) as exc1:
+        cli._resolve_vault_run_delivery(
+            vault_engine, mapping, ["env"], args=args, source_selector=selector
+        )
+    assert exc1.value.code == "approval_required"
+    req1_id = exc1.value.details["request_id"]
+    with vault_engine.begin() as conn:
+        req1 = vs.get_request(conn, req1_id)
+        card1 = req1["delivery"]["card"]
+        assert card1["secret_names"] == ["PROT_ENV"]
+        assert card1["one_shot"] is protected_always_ask
+        vs.create_grant(
+            conn,
+            member_names=["PROT_ENV"],
+            source_selector=req1["delivery"]["source_selector"],
+            purpose="run",
+            request_id=req1_id,
+            grant_duration="one-time" if protected_always_ask else 300,
+        )
+
+    # 2. Second run advances to STD_ASK approval instead of looping on PROT_ENV.
+    with pytest.raises(cli.TaskCliError) as exc2:
+        cli._resolve_vault_run_delivery(
+            vault_engine, mapping, ["env"], args=args, source_selector=selector
+        )
+    assert exc2.value.code == "approval_required"
+    req2_id = exc2.value.details["request_id"]
+    assert req2_id != req1_id
+    with vault_engine.begin() as conn:
+        req2 = vs.get_request(conn, req2_id)
+        card2 = req2["delivery"]["card"]
+        assert card2["secret_names"] == ["STD_ASK"]
+        assert card2["one_shot"] is True
+        vs.create_grant(
+            conn,
+            member_names=["STD_ASK"],
+            source_selector=req2["delivery"]["source_selector"],
+            purpose="run",
+            request_id=req2_id,
+            grant_duration="one-time",
+        )
+
+    # 3. Third run resolves both PROT_ENV fields and STD_ASK cleanly.
+    grant, one_shots, secrets, _identities = cli._resolve_vault_run_delivery(
+        vault_engine, mapping, ["env"], args=args, source_selector=selector
+    )
+    assert grant is not None
+    assert {item["env"] for item in secrets} == {"API_KEY", "WEBHOOK_SECRET", "STD_ASK"}
+    assert len({g["id"] for g in one_shots}) == (2 if protected_always_ask else 1)

@@ -7484,7 +7484,7 @@
       "subtitle": "整份 .env 收纳在同一个 Vault 项下的多个字段，明文仅在浏览器本地解析加密。",
       "stepsLabel": "导入步骤",
       "stepPaste": "选择或粘贴",
-      "stepReview": "核对字段与目标",
+      "stepReview": "核对字段",
       "stepDone": "完成",
       "dropTitle": "拖拽 .env 文件到这里，或点击选择文件",
       "dropLoaded": "已载入 {{filename}}（也可继续编辑下方内容）",

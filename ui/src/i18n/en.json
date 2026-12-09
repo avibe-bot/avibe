@@ -7484,7 +7484,7 @@
       "subtitle": "Stored as fields under one Vault secret. Parsed and encrypted locally in your browser.",
       "stepsLabel": "Import steps",
       "stepPaste": "Choose or paste",
-      "stepReview": "Review fields",
+      "stepReview": "Review",
       "stepDone": "Done",
       "dropTitle": "Drop a .env file here, or browse",
       "dropLoaded": "Loaded {{filename}} (you can also edit below)",
@@ -7524,7 +7524,7 @@
       "fromOriginal": "from {{name}}",
       "badgeNewField": "New field",
       "badgeOverwrite": "Will overwrite",
-      "badgeUnchanged": "Unchanged",
+      "badgeUnchanged": "Exists · kept",
       "badgeEmpty": "Empty · skipped",
       "createAction": "Create {{name}} ({{count}} fields)",
       "createProtectedAction": "Create {{name}} with Passkey ({{count}})",
@@ -7550,7 +7550,7 @@
         "targetRequired": "Select an existing static secret to update.",
         "fileReadFailed": "Could not read the selected file.",
         "noEntries": "No KEY=VALUE entries were found.",
-        "failed": "Import failed. Check your connection and try again."
+        "failed": "Import failed. Please try again later."
       }
     },
     "history": "History",
