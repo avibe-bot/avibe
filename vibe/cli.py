@@ -10418,12 +10418,22 @@ def _resolve_vault_run_selectors(
             # may name the same record under the same alias.
             _, normalized = _parse_env_specs_parts([part], help_command=help_command)
             normalized_env_specs.extend(normalized)
+    env_from_specs = list(getattr(args, "env_from", None) or [])
+    normalized_env_from: list[str] = []
+    for spec in env_from_specs:
+        for part in str(spec).split(","):
+            name = part.strip()
+            if not name:
+                continue
+            if name not in normalized_env_from:
+                normalized_env_from.append(name)
     tag_specs = _arg_list(args, "tag")
     skill_specs = _arg_list(args, "skill")
-    selector_requested = bool(normalized_env_specs or tag_specs or skill_specs)
+    selector_requested = bool(normalized_env_specs or normalized_env_from or tag_specs or skill_specs)
     selections: dict[str, str] = {}
     selector = {
         "env": normalized_env_specs,
+        "env_from": normalized_env_from,
         "tags": tag_specs,
         "skills": skill_specs,
     }
@@ -10452,12 +10462,12 @@ def _resolve_vault_run_selectors(
         raise TaskCliError(
             "vault run selector matched no value-deliverable secrets",
             code="no_matching_secrets",
-            hint="Check the --env, --tag, or --skill selector, or ask the user to store/link the secret first.",
+            hint="Check the --env, --env-from, --tag, or --skill selector, or ask the user to store/link the secret first.",
             help_command=help_command,
         )
     if not selections:
         raise TaskCliError(
-            "at least one --env NAME, --tag TAG, or --skill SKILL is required",
+            "at least one --env NAME, --env-from NAME, --tag TAG, or --skill SKILL is required",
             code="missing_selector",
             help_command=help_command,
         )
@@ -10471,6 +10481,15 @@ def _source_selector_tags(source_selector: dict | None) -> list[str]:
     if not isinstance(tags, list):
         return []
     return [str(tag) for tag in tags if isinstance(tag, str) and tag]
+
+
+def _source_selector_env_from(source_selector: dict | None) -> list[str]:
+    if not isinstance(source_selector, dict):
+        return []
+    env_from = source_selector.get("env_from")
+    if not isinstance(env_from, list):
+        return []
+    return [str(name) for name in env_from if isinstance(name, str) and name]
 
 
 def _needs_protected_selector_set(protected_names: list[str], source_selector: dict | None) -> bool:
@@ -11672,12 +11691,14 @@ def _resolve_vault_run_delivery(
                         )
                     else:
                         request_delivery = dict(delivery)
-                        if needs_selector_set:
+                        if needs_selector_set or _source_selector_env_from(source_selector):
                             request_delivery["protected_secret_names"] = protected_names
                         req = vault_service.create_access_request(
                             conn,
                             None if needs_selector_set else protected_names[0],
-                            source_selector=source_selector if needs_selector_set else None,
+                            source_selector=source_selector
+                            if (needs_selector_set or _source_selector_env_from(source_selector))
+                            else None,
                             requester=requester,
                             delivery=request_delivery,
                             purpose="run",
@@ -13191,11 +13212,12 @@ def cmd_vault_inject(args):
         keys = [k.strip() for k in (getattr(args, "keys", None) or "").split(",") if k.strip()]
         keys = list(dict.fromkeys(keys))  # dedupe, preserve order: A,A is one entry + one audit
         env_specs = list(getattr(args, "env", None) or [])
+        env_from_specs = list(getattr(args, "env_from", None) or [])
         tag_specs = _arg_list(args, "tag")
         skill_specs = _arg_list(args, "skill")
-        if not keys and not env_specs and not tag_specs and not skill_specs:
+        if not keys and not env_specs and not env_from_specs and not tag_specs and not skill_specs:
             raise TaskCliError(
-                "at least one --keys, --env NAME, --tag TAG, or --skill SKILL is required",
+                "at least one --keys, --env NAME, --env-from NAME, --tag TAG, or --skill SKILL is required",
                 code="missing_keys",
                 help_command=help_command,
             )
@@ -21452,6 +21474,12 @@ def build_parser():
         metavar="NAME[,N2]|LOCAL=NAME",
         help="Inject secret NAME or NAME.field as env var NAME (NAME.field defaults to NAME_FIELD; LOCAL=NAME[.field] to rename; comma-separates several). Repeatable.",
     )
+    vault_run_parser.add_argument(
+        "--env-from",
+        action="append",
+        metavar="NAME[,N2]",
+        help="Expand every field of multi-field secret NAME directly as uppercase env vars (e.g. database_url -> DATABASE_URL, no secret-name prefix). Repeatable.",
+    )
     vault_run_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable secrets with this tag. Repeatable.")
     vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
     vault_run_parser.add_argument("--provision-request-id", action="append", metavar="ID",
@@ -21625,6 +21653,12 @@ def build_parser():
         action="append",
         metavar="NAME[,N2]|LOCAL=NAME",
         help="Inject secret NAME or NAME.field using the same selectors as vault run",
+    )
+    vault_inject_parser.add_argument(
+        "--env-from",
+        action="append",
+        metavar="NAME[,N2]",
+        help="Expand every field of multi-field secret NAME directly as uppercase keys (no secret-name prefix). Repeatable.",
     )
     vault_inject_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable records from secrets with this tag. Repeatable.")
     vault_inject_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")

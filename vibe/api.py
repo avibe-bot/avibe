@@ -2798,9 +2798,6 @@ def _vault_api_error_from_avault(exc: "AvaultError", *, prefix: str) -> VaultApi
     return VaultApiError(f"{prefix}: {message}", code="avault_failed")
 
 
-_VAULT_MAX_FIELDS = 32
-
-
 def _vault_validate_field_name(value: Any, *, field: str = "field") -> str:
     from storage import vault_service
 
@@ -2911,15 +2908,17 @@ def _vault_create_field_specs(
             code="fields_not_supported",
             status=409,
         )
-    if len(raw_fields) + 1 > _VAULT_MAX_FIELDS:
+    protection = str(payload.get("protection") or "standard").strip().lower()
+    max_fields = vault_service.max_fields_for_protection(protection)
+    if len(raw_fields) + 1 > max_fields:
         raise VaultApiError(
-            f"a vault secret can have at most {_VAULT_MAX_FIELDS} fields",
+            f"a vault secret can have at most {max_fields} fields",
             code="too_many_fields",
             status=409,
         )
     names: set[str] = {default_field}
     specs: list[dict[str, Any]] = []
-    envelope_key = "blind_box" if str(payload.get("protection") or "standard").strip().lower() == "standard" else "sealed"
+    envelope_key = "blind_box" if protection == "standard" else "sealed"
     for index, item in enumerate(raw_fields):
         if not isinstance(item, dict):
             raise VaultApiError(
@@ -3331,8 +3330,10 @@ def _display_source(selector: Any) -> dict[str, list[str]]:
         return {}
     source: dict[str, list[str]] = {}
     env = _display_list(selector.get("env"))
-    if env:
-        source["env"] = env
+    env_from = _display_list(selector.get("env_from"))
+    combined_env = list(dict.fromkeys([*env, *env_from]))[:20]
+    if combined_env:
+        source["env"] = combined_env
     raw_tags = selector.get("tags")
     plain_tags: list[str] = []
     skills: list[str] = []

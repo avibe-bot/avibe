@@ -372,6 +372,9 @@ export const VaultApprovalCard: React.FC<{
   const sourceChips = useMemo(() => {
     const chips: Array<{ key: string; label: string; icon: typeof KeyRound; mono?: boolean }> = [];
     for (const env of source.env ?? []) chips.push({ key: `env:${env}`, label: env, icon: KeyRound, mono: true });
+    for (const envFrom of source.env_from ?? []) {
+      chips.push({ key: `env-from:${envFrom}`, label: t('vaults.approval.sourceEnvFrom', { name: envFrom }), icon: KeyRound });
+    }
     const { tags, skills } = partitionTags(source.tags);
     for (const skill of skills) chips.push({ key: `skill:${skill}`, label: t('vaults.approval.sourceSkill', { name: skill }), icon: Puzzle });
     for (const tag of tags) chips.push({ key: `tag:${tag}`, label: t('vaults.approval.sourceTag', { name: tag }), icon: Tag });

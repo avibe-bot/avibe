@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ChevronRight, Clock, ExternalLink, Eye, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Wallet, WalletCards, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Clock, ExternalLink, Eye, FileUp, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Upload, Wallet, WalletCards, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -40,6 +40,7 @@ import { KeyAddressList } from '../ui/btc-address-row';
 import { VaultHandoffDone } from '../ui/vault-handoff-done';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { VaultGeneratedOriginBadge } from '../ui/vault-generated-origin';
+import { VaultEnvImportDialog } from '../ui/vault-env-import-dialog';
 import { VaultSecretDialog } from '../ui/vault-secret-dialog';
 import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
 import { useProtectedVault, useVaultSandboxWarm } from '../../lib/useProtectedVault';
@@ -367,7 +368,10 @@ function describeGrant(g: VaultGrant, t: TFunction): { Icon: typeof KeyRound; la
 
   const selector = g.source_selector ?? {};
   const { tags, skills } = partitionTags(selector.tags);
-  const env = selector.env ?? [];
+  const env = [
+    ...(selector.env ?? []),
+    ...(selector.env_from ?? []).map((name) => t('vaults.approval.sourceEnvFrom', { name })),
+  ];
   const tokens = [...skills, ...tags, ...env];
   if (tokens.length) {
     // Icon reflects the primary bucket, but the label spans all of them.
@@ -501,15 +505,11 @@ const DEFAULT_SORT = 'recent';
 const timestamp = (value: string | null) => value ? Date.parse(value) || 0 : 0;
 
 export const VaultsPage: React.FC<{
-  /** Optional control placed beside Add secret when the member may add secrets (inert when absent). */
-  headerAction?: React.ReactNode;
-  /** Optional empty-state body replacing the default empty box (inert when absent). */
-  emptyState?: React.ReactNode;
   /** Optional field chip renderer for proposed field types (inert when absent). */
   renderFieldChip?: (secret: VaultSecret, field: string, isDefault: boolean) => React.ReactNode;
   /** Optional extra row-menu entries placed before Edit/Delete (inert when absent). */
   extraMenuItems?: (secret: VaultSecret) => React.ReactNode;
-}> = ({ headerAction, emptyState, renderFieldChip, extraMenuItems } = {}) => {
+}> = ({ renderFieldChip, extraMenuItems } = {}) => {
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
@@ -532,6 +532,7 @@ export const VaultsPage: React.FC<{
   const [error, setError] = useState<string | null>(null);
   // The Add dialog while open: a new secret, or one resumed from the desktop app's handoff.
   const [adding, setAdding] = useState<{ name?: string; startProtected: boolean; desktopHandoff?: boolean } | null>(null);
+  const [importing, setImporting] = useState<{ startProtected?: boolean; desktopHandoff?: boolean } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[]>([]);
@@ -628,8 +629,9 @@ export const VaultsPage: React.FC<{
   }, [setSearchParams]);
 
   useEffect(() => {
-    if (!canUseVaultSecrets || step?.kind !== 'add') return;
-    setAdding({ name: step.name, startProtected: true, desktopHandoff: true });
+    if (!canUseVaultSecrets || (step?.kind !== 'add' && step?.kind !== 'import')) return;
+    if (step.kind === 'add') setAdding({ name: step.name, startProtected: true, desktopHandoff: true });
+    else setImporting({ startProtected: true, desktopHandoff: true });
     clearStep();
   }, [canUseVaultSecrets, step, clearStep]);
 
@@ -1028,7 +1030,10 @@ export const VaultsPage: React.FC<{
             </Button>
             {canUseVaultSecrets ? (
               <>
-                {headerAction}
+                <Button variant="secondary" className="max-sm:flex-1" onClick={() => setImporting({})}>
+                  <Upload className="size-4" />
+                  {t('vaults.envImport.button')}
+                </Button>
                 <Button className="max-sm:flex-1" onClick={() => setAdding({ startProtected: false })}>
                   <Plus className="size-4" />
                   {t('vaults.add')}
@@ -1117,7 +1122,29 @@ export const VaultsPage: React.FC<{
           {t('vaults.loading')}
         </div>
       ) : secrets.length === 0 ? (
-        emptyState ?? <div className="rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">{t('vaults.empty')}</div>
+        canUseVaultSecrets ? (
+          <div className="flex flex-col items-center gap-4 rounded-2xl border border-edge bg-surface px-6 py-12 text-center shadow-elevation-0">
+            <span className="flex size-12 items-center justify-center rounded-2xl bg-accent/10 text-accent-ink">
+              <KeyRound className="size-6" />
+            </span>
+            <div className="flex max-w-md flex-col gap-1">
+              <span className="text-base font-semibold text-foreground">{t('vaults.envImport.emptyTitle')}</span>
+              <span className="text-xs leading-relaxed text-muted">{t('vaults.envImport.emptyBody')}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <Button type="button" onClick={() => setAdding({ startProtected: false })}>
+                <Plus className="size-4" />
+                {t('vaults.add')}
+              </Button>
+              <Button type="button" variant="secondary" onClick={() => setImporting({})}>
+                <FileUp className="size-4" />
+                {t('vaults.envImport.emptyImportCta')}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">{t('vaults.empty')}</div>
+        )
       ) : visibleSecrets.length === 0 ? (
         <div className="flex flex-col items-center gap-2 rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">
           {t('vaults.filter.empty')}
@@ -1167,6 +1194,20 @@ export const VaultsPage: React.FC<{
         </div>
       )}
       {canManageVaultSecrets ? <VaultSettingsDialog open={showSettings} onOpenChange={setShowSettings} /> : null}
+      {canUseVaultSecrets ? <VaultEnvImportDialog
+        open={importing != null}
+        startProtected={importing?.startProtected}
+        onOpenChange={(o) => {
+          if (!o) setImporting(null);
+        }}
+        existingSecrets={secrets}
+        canUpdateExisting={canManageVaultSecrets}
+        onImported={(name) => {
+          if (importing?.desktopHandoff) setDesktopHandoffDone(true);
+          showToast(t('vaults.saved', { name }), 'success');
+          refresh();
+        }}
+      /> : null}
       {canUseVaultSecrets ? <VaultSecretDialog
         open={adding != null}
         name={adding?.name}

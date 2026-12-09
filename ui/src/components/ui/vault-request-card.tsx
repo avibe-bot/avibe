@@ -118,7 +118,7 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
     protection?: string;
     secret_names?: string[];
     protected_secret_names?: string[];
-    source_selector?: { env?: string[]; tags?: string[] };
+    source_selector?: { env?: string[]; env_from?: string[]; tags?: string[] };
   };
   const isTemporary = type === 'provision' && isTemporaryVaultRequest(request);
   const temporaryMinutes = isTemporary ? temporaryVaultRequestMinutes(request) : null;
@@ -138,7 +138,12 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
     if (names.length) return { name: names[0], extra: names.length - 1 };
     const selector = card.source_selector ?? {};
     const { tags, skills } = partitionTags(selector.tags);
-    const token = skills[0] ? `skill:${skills[0]}` : tags[0] ? `#${tags[0]}` : (selector.env ?? [])[0];
+    const envFromName = (selector.env_from ?? [])[0];
+    const token = skills[0]
+      ? `skill:${skills[0]}`
+      : tags[0]
+        ? `#${tags[0]}`
+        : (selector.env ?? [])[0] ?? (envFromName ? t('vaults.approval.sourceEnvFrom', { name: envFromName }) : undefined);
     return { name: token ?? '', extra: 0 };
   }, [request, card, t]);
 

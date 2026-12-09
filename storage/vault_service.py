@@ -125,7 +125,13 @@ PROVISION_SPEC_ALLOWED_KEYS = {
     "generate",
 }
 PROVISION_FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-MAX_SECRET_FIELDS = 32
+MAX_SECRET_FIELDS = 128
+MAX_PROTECTED_SECRET_FIELDS = 32
+
+
+def max_fields_for_protection(protection: str | None) -> int:
+    """Protected secrets stay bounded by the pinned vault-sandbox reveal cap (32) until promoted to 128."""
+    return MAX_PROTECTED_SECRET_FIELDS if str(protection or "").strip().lower() == "protected" else MAX_SECRET_FIELDS
 PROVISION_SPEC_ALLOWED_POLICY_KEYS = {"allowed_hosts", "auth"}
 PROVISION_SPEC_ALLOWED_AUTH_KEYS = {"type", "name"}
 FETCH_AUTH_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -1174,8 +1180,9 @@ def normalize_provision_spec(spec: Any) -> dict[str, Any]:
             raise VaultServiceError("spec.fields must contain unique field names")
         if not fields:
             raise VaultServiceError("spec.fields must contain at least one field")
-        if len(fields) > MAX_SECRET_FIELDS:
-            raise TooManyFieldsError(f"a vault secret can have at most {MAX_SECRET_FIELDS} fields")
+        spec_max_fields = max_fields_for_protection(normalized.get("protection"))
+        if len(fields) > spec_max_fields:
+            raise TooManyFieldsError(f"a vault secret can have at most {spec_max_fields} fields")
         normalized["fields"] = fields
         default_field = spec.get("default_field", fields[0])
         default_field = _validate_field_name(default_field, field="spec.default_field")
@@ -4511,8 +4518,9 @@ def _create_secret(
     raw_fields = [] if fields is None else fields
     if not isinstance(raw_fields, list):
         raise VaultServiceError("fields must be an array")
-    if len(raw_fields) + 1 > MAX_SECRET_FIELDS:
-        raise TooManyFieldsError(f"a vault secret can have at most {MAX_SECRET_FIELDS} fields")
+    max_fields = max_fields_for_protection(protection)
+    if len(raw_fields) + 1 > max_fields:
+        raise TooManyFieldsError(f"a vault secret can have at most {max_fields} fields")
     stored_fields: list[dict[str, Any]] = []
     field_names_seen: set[str] = {normalized_default_field}
     for raw_field in raw_fields:
@@ -5283,8 +5291,9 @@ def update_secret_field(
     else:
         existing = extra_by_name.get(field_name)
         if existing is None:
-            if len(extras) + 1 >= MAX_SECRET_FIELDS:
-                raise TooManyFieldsError(f"a vault secret can have at most {MAX_SECRET_FIELDS} fields")
+            max_fields = max_fields_for_protection(row.get("protection"))
+            if len(extras) + 1 >= max_fields:
+                raise TooManyFieldsError(f"a vault secret can have at most {max_fields} fields")
             extras.append({
                 "name": field_name,
                 "ciphertext": sealed.ciphertext,
@@ -5339,8 +5348,9 @@ def validate_secret_field_changes(
         raise FieldExistsError(f"field {final_default!r} already exists on {meta['name']}")
     if not isinstance(values, list) or not isinstance(remove, list):
         raise InvalidRequestError("values and remove must be arrays")
-    if len(values) > MAX_SECRET_FIELDS or len(remove) > MAX_SECRET_FIELDS:
-        raise TooManyFieldsError(f"a vault secret can have at most {MAX_SECRET_FIELDS} fields")
+    max_fields = max_fields_for_protection(meta.get("protection"))
+    if len(values) > max_fields or len(remove) > max_fields:
+        raise TooManyFieldsError(f"a vault secret can have at most {max_fields} fields")
     changed: set[str] = set()
     for item in values:
         if not isinstance(item, dict):
@@ -5363,8 +5373,8 @@ def validate_secret_field_changes(
             raise FieldNotFoundError(f"field {field!r} not found on {meta['name']}")
         removed.add(field)
     final_fields = ((existing - {old_default}) | {final_default} | changed) - removed
-    if len(final_fields) > MAX_SECRET_FIELDS:
-        raise TooManyFieldsError(f"a vault secret can have at most {MAX_SECRET_FIELDS} fields")
+    if len(final_fields) > max_fields:
+        raise TooManyFieldsError(f"a vault secret can have at most {max_fields} fields")
     return final_default
 
 
@@ -6140,13 +6150,17 @@ def _source_selector_payload(source_selector: dict[str, Any] | None = None) -> d
     if not isinstance(source_selector, dict):
         raise InvalidGrantError("source_selector must be an object")
     env = _string_list(source_selector.get("env"), field="source_selector.env") if "env" in source_selector else []
+    env_from = _string_list(source_selector.get("env_from"), field="source_selector.env_from") if "env_from" in source_selector else []
     tags = _string_list(source_selector.get("tags"), field="source_selector.tags") if "tags" in source_selector else []
     skills = _string_list(source_selector.get("skills"), field="source_selector.skills") if "skills" in source_selector else []
     normalized_tags = _normalize_tags(tags)
     normalized_tags = list(dict.fromkeys([*normalized_tags, *(skill_tag(skill) for skill in skills)]))
+    normalized_env_from = list(dict.fromkeys(env_from))
     payload: dict[str, Any] = {}
     if env:
         payload["env"] = env
+    if normalized_env_from:
+        payload["env_from"] = normalized_env_from
     if normalized_tags:
         payload["tags"] = normalized_tags
     return payload or {"env": [], "tags": []}
@@ -6183,13 +6197,16 @@ def expand_value_delivery_selector(
     conn: Connection,
     *,
     env: list[str] | None = None,
+    env_from: list[str] | None = None,
     tags: list[str] | None = None,
     skills: list[str] | None = None,
     source_selector: dict[str, Any] | None = None,
     user_context: Any = None,
     delivery_mode: str | None = None,
 ) -> dict[str, Any]:
-    selector = _source_selector_payload(source_selector or {"env": env or [], "tags": tags or [], "skills": skills or []})
+    selector = _source_selector_payload(
+        source_selector or {"env": env or [], "env_from": env_from or [], "tags": tags or [], "skills": skills or []}
+    )
     context = resolve_resource_access_context(user_context)
     selections: list[dict[str, Any]] = []
     env_by_record: dict[str, str] = {}
@@ -6225,6 +6242,24 @@ def expand_value_delivery_selector(
         env_name, record_ref = _parse_env_selector(str(env_spec))
         row, entry = _resolve_record_ref(conn, record_ref, user_context=context, delivery_mode=delivery_mode)
         add_selection(row, entry, env_name)
+
+    for raw_secret_name in selector.get("env_from") or []:
+        secret_name = str(raw_secret_name or "").strip()
+        if "." in secret_name or "=" in secret_name or not vault_crypto.is_valid_secret_name(secret_name):
+            raise InvalidRequestError(f"invalid env_from secret name: {raw_secret_name!r}")
+        try:
+            row = require_secret_access(conn, secret_name, user_context=context)
+        except SecretNotFoundError:
+            if delivery_mode in {"run", "fetch"} and _latest_delete_was_expiry(conn, secret_name, context):
+                raise SecretExpiredError(secret_name) from None
+            raise
+        if delivery_mode is not None:
+            _check_temporary_delivery(row, delivery_mode)
+        _reject_keypair_value_delivery(row, secret_name)
+        for entry in _record_entries(row, strict=True):
+            field = str(entry["field"])
+            env_name = field.upper()
+            add_selection(row, entry, env_name)
 
     for tag in selector.get("tags") or []:
         normalized = _normalize_tag(str(tag))
