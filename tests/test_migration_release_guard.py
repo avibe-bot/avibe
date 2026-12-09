@@ -2168,13 +2168,16 @@ def test_extract_released_versions_matches_git_archive_and_falls_back_on_non_blo
 
 
 def test_prepare_fixture_head_warm_worker_recovery_and_fallback(tmp_path, monkeypatch):
-    """Warm prepare-head worker handles sequential homes, resets on failure, and respects run_probe mocks."""
+    """Warm prepare-head worker handles sequential homes after prior home deletion, resets on failure, and respects run_probe mocks."""
     guard._close_prepare_head_worker()
     home_a = tmp_path / "home-a"
+    home_a2 = tmp_path / "home-a2"
     home_b = tmp_path / "home-b"
     db_a = home_a / "state" / "vibe.sqlite"
+    db_a2 = home_a2 / "state" / "vibe.sqlite"
     db_b = home_b / "state" / "vibe.sqlite"
     db_a.parent.mkdir(parents=True)
+    db_a2.parent.mkdir(parents=True)
     db_b.parent.mkdir(parents=True)
 
     guard.prepare_fixture_head(db_a)
@@ -2183,7 +2186,14 @@ def test_prepare_fixture_head_warm_worker_recovery_and_fallback(tmp_path, monkey
         assert not (guard._DEFAULT_REPO_ROOT / scratch_name).exists()
     first_pid = guard._PREPARE_HEAD_WORKER.process.pid if guard._PREPARE_HEAD_WORKER is not None else None
 
-    # Corrupt a second home so the warm worker fails, resets cleanly, and does not poison the next call.
+    # Removing the first home must not poison tempfile.tempdir on the next request in the same warm worker.
+    shutil.rmtree(home_a)
+    guard.prepare_fixture_head(db_a2)
+    assert guard.background_tables_ready(db_a2)
+    if first_pid is not None and guard._PREPARE_HEAD_WORKER is not None:
+        assert guard._PREPARE_HEAD_WORKER.process.pid == first_pid
+
+    # Corrupt a third home so the warm worker fails, resets cleanly, and does not poison the next call.
     bad_home = tmp_path / "home-bad"
     (bad_home / "state").mkdir(parents=True)
     bad_db = bad_home / "state" / "vibe.sqlite"

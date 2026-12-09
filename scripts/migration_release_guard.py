@@ -1269,7 +1269,7 @@ def migration_compatibility_problems() -> list[str]:
 _ORIGINAL_RUN_PROBE = run_probe
 _PREPARE_HEAD_TIMEOUT_SECONDS = 75.0
 _PREPARE_HEAD_WORKER_CODE = """\
-import json, os, sys, traceback
+import json, os, sys, tempfile, traceback
 from pathlib import Path
 
 repo_root = sys.argv[1]
@@ -1298,6 +1298,7 @@ for raw_line in sys.stdin:
         env = spc._probe_env(home)
         os.environ.clear()
         os.environ.update(env)
+        tempfile.tempdir = None
         os.chdir(home)
         if hasattr(importer, "reset_ensured_state"):
             importer.reset_ensured_state()
@@ -1309,6 +1310,7 @@ for raw_line in sys.stdin:
         proto_out.write(json.dumps({"ok": True}) + "\\n")
         proto_out.flush()
     finally:
+        tempfile.tempdir = None
         try:
             os.chdir(repo_root)
         except OSError:
