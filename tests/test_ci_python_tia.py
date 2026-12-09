@@ -25,6 +25,8 @@ from scripts.ci_python_tia import (
     SQLITE_SESSIONS_STORE_TEST,
     TESTS_TREE_GUARD_TESTS,
     build_reverse_dependency_graph,
+    collect_snapshot_file_digests,
+    file_content_digest,
     load_runtime_coverage_map,
     select_ios_contract_tests,
     select_unit_tests,
@@ -794,6 +796,8 @@ def _write_runtime_map(
         "source_commit": source_commit,
         "max_bounded_tests": max_bounded_tests,
         "measured_test_files": measured,
+        "measured_test_digests": [file_content_digest(repo / t) for t in measured],
+        "file_digests": collect_snapshot_file_digests(repo),
         "unbounded_modules": list(unbounded),
         "module_to_tests": {
             mod: sorted(idx_map[t] for t in tests)
@@ -885,6 +889,8 @@ def test_runtime_map_unbounded_corrupt_and_stale_fail_closed(tmp_path: Path) -> 
 
     # Corrupt / invalid runtime map shapes MUST fail closed to full.
     map_path = repo / DEFAULT_RUNTIME_MAP_PATH
+    valid_digests = [file_content_digest(repo / t) for t in discovered]
+    valid_file_digests = collect_snapshot_file_digests(repo)
     for bad_content in (
         "{not-json",
         json.dumps({"schema_version": 999}),
@@ -894,6 +900,8 @@ def test_runtime_map_unbounded_corrupt_and_stale_fail_closed(tmp_path: Path) -> 
             "source_commit": "abc",
             "max_bounded_tests": MAX_SELECTED_FILES - 1,
             "measured_test_files": discovered,
+            "measured_test_digests": valid_digests,
+            "file_digests": valid_file_digests,
             "unbounded_modules": [],
             "module_to_tests": {},
         }),
@@ -903,6 +911,30 @@ def test_runtime_map_unbounded_corrupt_and_stale_fail_closed(tmp_path: Path) -> 
             "source_commit": "abc",
             "max_bounded_tests": MAX_SELECTED_FILES,
             "measured_test_files": discovered,
+            "measured_test_digests": valid_digests[:-1],
+            "file_digests": valid_file_digests,
+            "unbounded_modules": [],
+            "module_to_tests": {},
+        }),
+        json.dumps({
+            "schema_version": RUNTIME_MAP_SCHEMA_VERSION,
+            "source_run_id": 1,
+            "source_commit": "abc",
+            "max_bounded_tests": MAX_SELECTED_FILES,
+            "measured_test_files": discovered,
+            "measured_test_digests": valid_digests,
+            "file_digests": {"core/lazy_leaf.py": "not-a-hex-digest"},
+            "unbounded_modules": [],
+            "module_to_tests": {},
+        }),
+        json.dumps({
+            "schema_version": RUNTIME_MAP_SCHEMA_VERSION,
+            "source_run_id": 1,
+            "source_commit": "abc",
+            "max_bounded_tests": MAX_SELECTED_FILES,
+            "measured_test_files": discovered,
+            "measured_test_digests": valid_digests,
+            "file_digests": valid_file_digests,
             "unbounded_modules": ["core/lazy_leaf.py"],
             "module_to_tests": {"core/lazy_leaf.py": [0]},
         }),
@@ -912,6 +944,8 @@ def test_runtime_map_unbounded_corrupt_and_stale_fail_closed(tmp_path: Path) -> 
             "source_commit": "abc",
             "max_bounded_tests": MAX_SELECTED_FILES,
             "measured_test_files": discovered,
+            "measured_test_digests": valid_digests,
+            "file_digests": valid_file_digests,
             "unbounded_modules": [],
             "module_to_tests": {"core/lazy_leaf.py": [len(discovered) + 5]},
         }),
@@ -1021,38 +1055,146 @@ def test_runtime_map_includes_unmeasured_tests_and_handles_unobserved_or_pruned_
     assert pruned_plan.mode == "full"
 
 
+def test_runtime_map_invalidates_changed_tests_and_intermediate_dependencies_since_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Changes to existing tests, intermediate modules, or baseline env since snapshot are never missed."""
+    # Case 1: existing measured test modified after snapshot to start calling core.leaf via core.consumer.
+    repo1 = _make_mini_repo(tmp_path / "case1")
+    _write(repo1, "core/leaf.py", "VAL = 1\n")
+    _write(
+        repo1,
+        "core/consumer.py",
+        "def run(use_leaf=False):\n    if use_leaf:\n        from core.leaf import VAL\n        return VAL\n    return 0\n",
+    )
+    _write(repo1, "tests/test_leaf_direct.py", "from core.leaf import VAL\ndef test_l():\n    assert VAL == 1\n")
+    _write(repo1, "tests/test_consumer.py", "from core.consumer import run\ndef test_c():\n    assert run(False) == 0\n")
+    disc1 = sorted(p.relative_to(repo1).as_posix() for p in discover_unit_test_files(repo1 / "tests"))
+    _write_runtime_map(
+        repo1,
+        measured=disc1,
+        module_to_tests={
+            "core/leaf.py": ["tests/test_leaf_direct.py"],
+            "core/consumer.py": ["tests/test_consumer.py"],
+        },
+    )
+    # Now test_consumer.py is edited AFTER the snapshot to exercise core.leaf via core.consumer.
+    _write(repo1, "tests/test_consumer.py", "from core.consumer import run\ndef test_c():\n    assert run(True) == 1\n")
+    plan1 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf.py"),
+        repo_root=repo1,
+    )
+    assert plan1.mode == "selected", plan1.reason
+    assert "tests/test_leaf_direct.py" in plan1.selected_files
+    assert "tests/test_consumer.py" in plan1.selected_files
+
+    # Case 2: existing intermediate module core/consumer.py modified after snapshot while test_consumer.py is untouched.
+    repo2 = _make_mini_repo(tmp_path / "case2")
+    _write(repo2, "core/leaf.py", "VAL = 1\n")
+    _write(repo2, "core/consumer.py", "def run():\n    return 0\n")
+    _write(repo2, "tests/test_leaf_direct.py", "from core.leaf import VAL\ndef test_l():\n    assert VAL == 1\n")
+    _write(repo2, "tests/test_consumer.py", "from core.consumer import run\ndef test_c():\n    assert run() >= 0\n")
+    disc2 = sorted(p.relative_to(repo2).as_posix() for p in discover_unit_test_files(repo2 / "tests"))
+    _write_runtime_map(
+        repo2,
+        measured=disc2,
+        module_to_tests={
+            "core/leaf.py": ["tests/test_leaf_direct.py"],
+            "core/consumer.py": ["tests/test_consumer.py"],
+        },
+    )
+    _write(repo2, "core/consumer.py", "from core.leaf import VAL\ndef run():\n    return VAL\n")
+    plan2 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf.py"),
+        repo_root=repo2,
+    )
+    assert plan2.mode == "selected", plan2.reason
+    assert "tests/test_leaf_direct.py" in plan2.selected_files
+    assert "tests/test_consumer.py" in plan2.selected_files
+
+    # Case 3: unbounded intermediate module modified after snapshot -> fails closed to full.
+    repo3, disc3 = _make_coarse_hub_repo(tmp_path / "case3")
+    _write_runtime_map(
+        repo3,
+        measured=disc3,
+        module_to_tests={"core/lazy_leaf.py": ["tests/test_lazy_leaf_runtime.py"]},
+        unbounded=["core/coarse_hub.py"],
+    )
+    _write(
+        repo3,
+        "core/coarse_hub.py",
+        "def dispatch(kind):\n    from core.lazy_leaf import LEAF\n    return LEAF if kind == 'leaf' else 0\n",
+    )
+    plan3 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=repo3,
+    )
+    assert plan3.mode == "full"
+    assert "modified dependency" in plan3.reason
+
+    # Case 4: baseline test support file (tests/conftest.py) modified after snapshot -> invalidates snapshot -> static fallback.
+    repo4, disc4 = _make_coarse_hub_repo(tmp_path / "case4")
+    _write(repo4, "tests/conftest.py", "# initial\n")
+    _write_runtime_map(
+        repo4,
+        measured=disc4,
+        module_to_tests={"core/lazy_leaf.py": ["tests/test_lazy_leaf_runtime.py"]},
+        unbounded=["core/coarse_hub.py"],
+    )
+    _write(repo4, "tests/conftest.py", "# changed baseline fixture\n")
+    plan4 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=repo4,
+    )
+    assert plan4.mode == "full"
+
+
 def test_runtime_map_propagates_subprocess_and_main_script_launchers(tmp_path: Path) -> None:
-    """Modules executed in child subprocesses inherit their launcher's runtime tests (or fail closed)."""
+    """Modules executed in child subprocesses (at any import depth) inherit their launcher's runtime tests."""
     repo = _make_mini_repo(tmp_path)
     _write(repo, "core/workers/__init__.py", "")
-    _write(repo, "core/workers/worker_lib.py", "MAGIC = 7\n")
+    _write(repo, "core/workers/worker_leaf.py", "MAGIC = 7\n")
+    _write(repo, "core/workers/worker_mid.py", "from .worker_leaf import MAGIC\ndef get_magic():\n    return MAGIC\n")
     _write(
         repo,
         "core/workers/worker_main.py",
-        "from .worker_lib import MAGIC\nif __name__ == '__main__':\n    print(MAGIC)\n",
+        "from .worker_mid import get_magic\nif __name__ == '__main__':\n    print(get_magic())\n",
     )
     _write(
         repo,
         "core/workers/launcher.py",
         "import subprocess, sys\ndef run():\n    return subprocess.run([sys.executable, '-m', 'core.workers.worker_main'])\n",
     )
-    _write(repo, "tests/test_worker_unit.py", "from core.workers.worker_lib import MAGIC\ndef test_u():\n    assert MAGIC == 7\n")
+    _write(repo, "tests/test_worker_unit.py", "from core.workers.worker_leaf import MAGIC\ndef test_u():\n    assert MAGIC == 7\n")
     _write(repo, "tests/test_launcher_subproc.py", "from core.workers.launcher import run\ndef test_l():\n    assert callable(run)\n")
     discovered = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
 
     # In master, test_launcher_subproc.py ran worker_main.py in a child process,
-    # so only launcher.py (not worker_main.py or worker_lib.py) appeared in its sys.modules.
+    # so only launcher.py (not worker_main, worker_mid, or worker_leaf) appeared in its sys.modules.
     _write_runtime_map(
         repo,
         measured=discovered,
         module_to_tests={
-            "core/workers/worker_lib.py": ["tests/test_worker_unit.py"],
+            "core/workers/worker_leaf.py": ["tests/test_worker_unit.py"],
+            "core/workers/worker_mid.py": ["tests/test_worker_unit.py"],
             "core/workers/worker_main.py": ["tests/test_worker_unit.py"],
             "core/workers/launcher.py": ["tests/test_launcher_subproc.py"],
         },
     )
 
-    for edited in ("core/workers/worker_main.py", "core/workers/worker_lib.py"):
+    for edited in ("core/workers/worker_main.py", "core/workers/worker_mid.py", "core/workers/worker_leaf.py"):
         plan = select_unit_tests(
             mode="PR",
             portfolio=True,
@@ -1064,17 +1206,18 @@ def test_runtime_map_propagates_subprocess_and_main_script_launchers(tmp_path: P
         assert "tests/test_worker_unit.py" in plan.selected_files
         assert "tests/test_launcher_subproc.py" in plan.selected_files
 
-    # When the subprocess launcher is unbounded, both worker_main.py and worker_lib.py fail closed.
+    # When the subprocess launcher is unbounded, any module under the worker fails closed.
     _write_runtime_map(
         repo,
         measured=discovered,
         module_to_tests={
-            "core/workers/worker_lib.py": ["tests/test_worker_unit.py"],
+            "core/workers/worker_leaf.py": ["tests/test_worker_unit.py"],
+            "core/workers/worker_mid.py": ["tests/test_worker_unit.py"],
             "core/workers/worker_main.py": ["tests/test_worker_unit.py"],
         },
         unbounded=["core/workers/launcher.py"],
     )
-    for edited in ("core/workers/worker_main.py", "core/workers/worker_lib.py"):
+    for edited in ("core/workers/worker_main.py", "core/workers/worker_mid.py", "core/workers/worker_leaf.py"):
         plan = select_unit_tests(
             mode="PR",
             portfolio=True,
@@ -1174,7 +1317,14 @@ def test_refresh_python_tia_runtime_map_parses_logs_and_validates(tmp_path: Path
         f"tests/test_m_{i:03d}.py": {"core/wide.py", "core/narrow.py"} if i == 0 else {"core/wide.py"}
         for i in range(MAX_SELECTED_FILES + 2)
     }
-    built = build_runtime_map(many_telemetry, source_run_id=9, source_commit="abc")
+    many_digests = {t: "0123456789abcdef" for t in many_telemetry}
+    built = build_runtime_map(
+        many_telemetry,
+        source_run_id=9,
+        source_commit="abc",
+        measured_test_digests=many_digests,
+        file_digests={},
+    )
     assert "core/wide.py" in built["unbounded_modules"]
     assert "core/wide.py" not in built["module_to_tests"]
     assert built["module_to_tests"]["core/narrow.py"] == [0]

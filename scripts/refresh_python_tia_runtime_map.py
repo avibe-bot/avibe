@@ -4,8 +4,8 @@
 Parses per-test-file `CI_TEST_METRICS` JSON lines emitted by
 `scripts/ci_pytest_metrics.py` (`CI_TEST_METRICS_MODULES=1`) across all Python
 3.12 unit-test shards of a green `master` run, and builds a compact,
-deterministic, fail-closed runtime module-to-test map for
-`scripts/ci_python_tia.py`.
+deterministic, fail-closed runtime module-to-test map (with SHA-256 file
+content digests for snapshot-drift invalidation) for `scripts/ci_python_tia.py`.
 
 Stdlib-only. Supports both:
 - `--run-id <id>`: fetches all matching shard logs from GitHub Actions via `gh`
@@ -28,6 +28,8 @@ from scripts.ci_python_tia import (
     ELIGIBLE_PRODUCT_ROOTS,
     MAX_SELECTED_FILES,
     RUNTIME_MAP_SCHEMA_VERSION,
+    collect_snapshot_file_digests,
+    file_content_digest,
     is_unit_test_path,
 )
 from scripts.ci_unit_test_shards import discover_unit_test_files
@@ -93,6 +95,9 @@ def build_runtime_map(
     *,
     source_run_id: int | None,
     source_commit: str,
+    repo_root: Path | None = None,
+    measured_test_digests: dict[str, str] | None = None,
+    file_digests: dict[str, str] | None = None,
     max_bounded_tests: int = MAX_SELECTED_FILES,
 ) -> dict[str, object]:
     """Invert per-test `loaded_repo_modules` into the compact checked-in schema."""
@@ -105,6 +110,25 @@ def build_runtime_map(
 
     measured_test_files = sorted(test_to_modules)
     test_index = {path: idx for idx, path in enumerate(measured_test_files)}
+
+    if measured_test_digests is not None:
+        digest_list = [measured_test_digests[path] for path in measured_test_files]
+    elif repo_root is not None:
+        digest_list = []
+        for path in measured_test_files:
+            disk = repo_root / path
+            if not disk.is_file() or disk.is_symlink():
+                raise ValueError(f"Cannot hash measured test file missing from repo_root: {path}")
+            digest_list.append(file_content_digest(disk))
+    else:
+        raise ValueError("Either repo_root or measured_test_digests must be provided")
+
+    if file_digests is not None:
+        non_test_digests = dict(sorted(file_digests.items()))
+    elif repo_root is not None:
+        non_test_digests = dict(sorted(collect_snapshot_file_digests(repo_root).items()))
+    else:
+        non_test_digests = {}
 
     inverted: dict[str, list[int]] = {}
     for test_file in measured_test_files:
@@ -129,6 +153,8 @@ def build_runtime_map(
         "source_commit": source_commit,
         "max_bounded_tests": max_bounded_tests,
         "measured_test_files": measured_test_files,
+        "measured_test_digests": digest_list,
+        "file_digests": non_test_digests,
         "unbounded_modules": unbounded_modules,
         "module_to_tests": module_to_tests,
     }
@@ -215,8 +241,6 @@ def _fetch_run_logs(
 
 def render_runtime_map_json(payload: dict[str, object]) -> str:
     """Serialize the runtime map compactly and deterministically."""
-    # Keep top-level metadata readable and lists compact so the checked-in file
-    # stays well under 100 KB while producing clean line-oriented git diffs.
     lines = ["{"]
     lines.append(f'  "schema_version": {json.dumps(payload["schema_version"])},')
     lines.append(f'  "source_run_id": {json.dumps(payload["source_run_id"])},')
@@ -230,6 +254,23 @@ def render_runtime_map_json(payload: dict[str, object]) -> str:
         comma = "," if i + 1 < len(measured) else ""
         lines.append(f"    {json.dumps(item)}{comma}")
     lines.append("  ],")
+
+    measured_digests = payload["measured_test_digests"]
+    assert isinstance(measured_digests, list)
+    lines.append('  "measured_test_digests": [')
+    for i, item in enumerate(measured_digests):
+        comma = "," if i + 1 < len(measured_digests) else ""
+        lines.append(f"    {json.dumps(item)}{comma}")
+    lines.append("  ],")
+
+    file_digests = payload["file_digests"]
+    assert isinstance(file_digests, dict)
+    digest_items = list(file_digests.items())
+    lines.append('  "file_digests": {')
+    for i, (rel, digest) in enumerate(digest_items):
+        comma = "," if i + 1 < len(digest_items) else ""
+        lines.append(f"    {json.dumps(rel)}: {json.dumps(digest)}{comma}")
+    lines.append("  },")
 
     unbounded = payload["unbounded_modules"]
     assert isinstance(unbounded, list)
@@ -283,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[1],
-        help="Repository root for verifying discovered unit test coverage",
+        help="Repository root for verifying discovered unit tests and hashing snapshot files",
     )
     parser.add_argument(
         "--allow-incomplete",
@@ -327,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
         test_to_modules,
         source_run_id=run_id_meta,
         source_commit=source_commit,
+        repo_root=args.repo_root,
         max_bounded_tests=args.max_bounded_tests,
     )
     rendered = render_runtime_map_json(payload)
@@ -335,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Wrote {args.output} ({len(rendered.encode('utf-8'))} bytes): "
         f"{len(payload['measured_test_files'])} measured tests, "
+        f"{len(payload['file_digests'])} tracked non-test digests, "
         f"{len(payload['module_to_tests'])} bounded modules, "
         f"{len(payload['unbounded_modules'])} unbounded modules."
     )
