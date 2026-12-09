@@ -1272,6 +1272,26 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
         assert any("ix_agent_events_skill_created_id" in step and "(created_at,id)>(?,?)" in step for step in pass_b2), pass_b2
         assert not any("TEMP B-TREE" in step for step in pass_b2), pass_b2
 
+        pass_b2_bounded = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_B2_SKILL_CATALOG_BOUNDED_SQL),
+                {
+                    "last_created": "",
+                    "last_id": "",
+                    "cutoff": _iso(_NOW - timedelta(days=7)),
+                    "limit": 2000,
+                },
+            ).fetchall()
+        ]
+        assert any(
+            "ix_agent_events_skill_created_id" in step
+            and "(created_at,id)>(?,?)" in step
+            and "created_at<?" in step
+            for step in pass_b2_bounded
+        ), pass_b2_bounded
+        assert not any("TEMP B-TREE" in step for step in pass_b2_bounded), pass_b2_bounded
+
         pass_b3 = [
             str(row[3])
             for row in conn.execute(
@@ -1694,12 +1714,14 @@ def test_scheduled_online_slim_bounds_read_scans_and_resumes_across_days(slim_db
             last_active_at=_NOW,
             metadata={"fork_source_session_id": "ses_01", "fork_source_context_seq": 1},
         )
-        # Seed a B1 cache-baseline row on a later message rowid (so B1 spans multiple ROWID_WINDOWs).
+        # Seed a historical (> 7 days old) B1 cache-baseline row on a later message rowid
+        # (so B1 spans multiple ROWID_WINDOWs).
         _insert_message(
             conn,
             "m_cache_5",
             "ses_05",
             context_seq=2,
+            created_at=_NOW - timedelta(days=8),
             content_json=_response_content_json(
                 thinking_sig=None,
                 cache=_cache_record(started_at=1700000000.0, context_seq=2),
@@ -2043,3 +2065,446 @@ def test_scheduled_pass_a_records_concurrent_open_turn_detected_under_write_lock
     assert res2["modified_rows"] == 1
     with engine.connect() as conn:
         assert "RACE_SIG_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_race")).scalar_one()
+
+
+def test_scheduled_online_slim_preserves_recent_backfill_rows_and_catches_up_after_aging(slim_db) -> None:
+    """Scheduled online slimming must never rewrite recent (< 7 days) Pass B1/B2/B3 rows
+    on boot (protecting predecessor-rehearsal/rollback cohorts), must still backfill > 7 day
+    rows, must not advance resumable cursors past skipped recent rows, must compact those rows
+    once they age past 7 days, and must leave manual run_slim immediate backfill unchanged.
+    """
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+
+    old_ts = _NOW - timedelta(days=8)
+    recent_ts = _NOW - timedelta(hours=1)
+    catalog_entries = [
+        {"name": f"skill-{i}", "description": f"Long catalog entry description {i} " * 5}
+        for i in range(10)
+    ]
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_age_guard", status="active", last_active_at=_NOW)
+
+        # Pass B1: one old (> 7d) and one recent (< 7d) non-compact cache baseline row.
+        old_b1_json = _response_content_json(
+            thinking_sig=None,
+            cache=_cache_record(started_at=1700000000.0, context_seq=1),
+        )
+        recent_b1_json = _response_content_json(
+            thinking_sig=None,
+            cache=_cache_record(started_at=1700000100.0, context_seq=2),
+        )
+        _insert_message(conn, "m_b1_old", "ses_age_guard", context_seq=1, created_at=old_ts, content_json=old_b1_json)
+        _insert_message(
+            conn, "m_b1_recent", "ses_age_guard", context_seq=2, created_at=recent_ts, content_json=recent_b1_json
+        )
+
+        # Pass B2: one old (> 7d) and one recent (< 7d) inline skill.catalog_result row.
+        old_b2_json = json.dumps({"entries": catalog_entries, "source": "old"})
+        recent_b2_json = json.dumps({"entries": catalog_entries, "source": "recent"})
+        conn.execute(
+            agent_events.insert(),
+            [
+                {
+                    "id": "ev_b2_old",
+                    "scope_id": None,
+                    "session_id": "ses_age_guard",
+                    "platform": "avibe",
+                    "event_type": "skill.catalog_result",
+                    "visibility": "trace",
+                    "content_text": None,
+                    "content_json": old_b2_json,
+                    "metadata_json": "{}",
+                    "created_at": _iso(old_ts),
+                    "updated_at": _iso(old_ts),
+                },
+                {
+                    "id": "ev_b2_recent",
+                    "scope_id": None,
+                    "session_id": "ses_age_guard",
+                    "platform": "avibe",
+                    "event_type": "skill.catalog_result",
+                    "visibility": "trace",
+                    "content_text": None,
+                    "content_json": recent_b2_json,
+                    "metadata_json": "{}",
+                    "created_at": _iso(recent_ts),
+                    "updated_at": _iso(recent_ts),
+                },
+            ],
+        )
+
+        # Pass B3: one old (> 7d) and one recent (< 7d, using real vault_service.audit +00:00 ISO format).
+        vault_service.create_secret(conn, name="AGE_SECRET", sealed=Sealed("ct", "nonce", "wrap"))
+        secret_id = conn.execute(select(vault_secrets.c.id).where(vault_secrets.c.name == "AGE_SECRET")).scalar_one()
+        resource_access_service.ensure_resource_policy(
+            conn,
+            resource_kind="vault_secret",
+            resource_id=secret_id,
+            organization_id="org",
+            owner_user_id="owner-user",
+            access_level="public",
+            group_ids=[],
+            policy_revision=1,
+            last_applied_control_plane_revision=1,
+        )
+        snapshot = vault_service._build_audit_access_snapshot(conn, ["AGE_SECRET"])
+        old_b3_delivery = json.dumps({"host": "old.example.test", "status": 200, "_resource_access_snapshot": snapshot})
+        recent_b3_delivery = json.dumps(
+            {"host": "recent.example.test", "status": 200, "_resource_access_snapshot": snapshot}
+        )
+        conn.execute(
+            vault_audit.insert(),
+            [
+                {
+                    "id": "vau_b3_old",
+                    "ts": old_ts.isoformat(),
+                    "event": "proxied",
+                    "secret_name": "AGE_SECRET",
+                    "requester": '{"session_id":"ses_age_guard"}',
+                    "delivery": old_b3_delivery,
+                    "request_id": "req_old",
+                    "grant_id": "gr_old",
+                },
+                {
+                    "id": "vau_b3_recent",
+                    "ts": recent_ts.isoformat(),
+                    "event": "proxied",
+                    "secret_name": "AGE_SECRET",
+                    "requester": '{"session_id":"ses_age_guard"}',
+                    "delivery": recent_b3_delivery,
+                    "request_id": "req_recent",
+                    "grant_id": "gr_recent",
+                },
+            ],
+        )
+
+    # 1. Invalid backfill_older_than_days values are rejected.
+    for bad_days in (0, -1, True, "7", 1_000_000):
+        with pytest.raises(ValueError, match="backfill_older_than_days"):
+            sqlite_slimming.run_scheduled_online_slim(
+                engine, policy=policy, now=_NOW, backfill_older_than_days=bad_days
+            )
+
+    # 2. Day 0 scheduled sweep: compacts all 3 old (> 7d) rows, leaves all 3 recent (< 7d) rows
+    # byte-for-byte untouched, completes full phase rotation back to pass_a, and pins cursors
+    # strictly before the recent rows.
+    res_day0 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert res_day0["status"] == "ok"
+    assert res_day0["modified_rows"] == 3
+    assert res_day0["categories"]["cache_baselines"]["modified_rows"] == 1
+    assert res_day0["categories"]["skill_catalogs"]["modified_rows"] == 1
+    assert res_day0["categories"]["vault_audit_snapshots"]["modified_rows"] == 1
+
+    with engine.connect() as conn:
+        # Old rows compacted.
+        assert "prefix" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_b1_old")).scalar_one()
+        old_ev_body = json.loads(
+            conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_b2_old")).scalar_one()
+        )
+        assert "entries_ref" in old_ev_body and "entries" not in old_ev_body
+        old_vau_body = json.loads(
+            conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.id == "vau_b3_old")).scalar_one()
+        )
+        assert set(old_vau_body["_resource_access_snapshot"]) == {"ref"}
+
+        # Recent rows remain byte-for-byte untouched!
+        assert conn.execute(select(messages.c.content_json).where(messages.c.id == "m_b1_recent")).scalar_one() == recent_b1_json
+        assert conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_b2_recent")).scalar_one() == recent_b2_json
+        assert conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.id == "vau_b3_recent")).scalar_one() == recent_b3_delivery
+
+        # Resumable cursors must NOT advance past skipped recent rows, yet phase completes full cycle.
+        recent_msg_rowid = int(
+            conn.exec_driver_sql("SELECT rowid FROM messages WHERE id = 'm_b1_recent'").scalar_one()
+        )
+        recent_vau_rowid = int(
+            conn.exec_driver_sql("SELECT rowid FROM vault_audit WHERE id = 'vau_b3_recent'").scalar_one()
+        )
+        cursor_day0 = sqlite_slimming._load_cursor(conn)
+        assert cursor_day0["phase"] == "pass_a"
+        assert cursor_day0["pass_b1_rowid"] == recent_msg_rowid - 1
+        assert cursor_day0["pass_b2_created"] == _iso(_NOW - timedelta(days=7))
+        assert cursor_day0["pass_b2_id"] == ""
+        assert cursor_day0["pass_b3_rowid"] == recent_vau_rowid - 1
+
+    # 3. Day 3 scheduled sweep: rows are still < 7 days old -> still untouched, B1/B3 cursors stay
+    # pinned before the recent rows, while B2 cursor advances across the empty-hit steady-state window!
+    day3 = _NOW + timedelta(days=3)
+    res_day3 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day3)
+    assert res_day3["status"] == "ok"
+    assert res_day3["modified_rows"] == 0
+    with engine.connect() as conn:
+        assert conn.execute(select(messages.c.content_json).where(messages.c.id == "m_b1_recent")).scalar_one() == recent_b1_json
+        assert conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_b2_recent")).scalar_one() == recent_b2_json
+        assert conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.id == "vau_b3_recent")).scalar_one() == recent_b3_delivery
+        cursor_day3 = sqlite_slimming._load_cursor(conn)
+        assert cursor_day3["pass_b1_rowid"] == recent_msg_rowid - 1
+        assert cursor_day3["pass_b2_created"] == _iso(day3 - timedelta(days=7))
+        assert cursor_day3["pass_b2_id"] == ""
+        assert cursor_day3["pass_b3_rowid"] == recent_vau_rowid - 1
+
+    # 4. Day 8 scheduled sweep: previously-recent rows have aged past 7 days -> all 3 are now visited
+    # and compacted, and cursors advance past them!
+    day8 = _NOW + timedelta(days=8)
+    res_day8 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day8)
+    assert res_day8["status"] == "ok"
+    assert res_day8["modified_rows"] == 3
+    assert res_day8["categories"]["cache_baselines"]["modified_rows"] == 1
+    assert res_day8["categories"]["skill_catalogs"]["modified_rows"] == 1
+    assert res_day8["categories"]["vault_audit_snapshots"]["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "prefix" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_b1_recent")).scalar_one()
+        aged_ev_body = json.loads(
+            conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_b2_recent")).scalar_one()
+        )
+        assert "entries_ref" in aged_ev_body and "entries" not in aged_ev_body
+        aged_vau_body = json.loads(
+            conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.id == "vau_b3_recent")).scalar_one()
+        )
+        assert set(aged_vau_body["_resource_access_snapshot"]) == {"ref"}
+        cursor_day8 = sqlite_slimming._load_cursor(conn)
+        assert cursor_day8["phase"] == "pass_a"
+        assert cursor_day8["pass_b1_rowid"] == recent_msg_rowid
+        assert cursor_day8["pass_b2_created"] == _iso(day8 - timedelta(days=7))
+        assert cursor_day8["pass_b2_id"] == ""
+        assert cursor_day8["pass_b3_rowid"] == recent_vau_rowid
+
+    # 4b. Day 9 empty-hit steady-state sweep: pass_b2_created keeps advancing to (day9 - 7d).
+    day9 = day8 + timedelta(hours=25)
+    res_day9 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day9)
+    assert res_day9["status"] == "ok"
+    assert res_day9["modified_rows"] == 0
+    with engine.connect() as conn:
+        cursor_day9 = sqlite_slimming._load_cursor(conn)
+        assert cursor_day9["pass_b2_created"] == _iso(day9 - timedelta(days=7))
+        assert cursor_day9["pass_b2_id"] == ""
+
+    # 5. Manual run_slim (default backfill_older_than_days=None) still immediately compacts brand-new rows!
+    brand_new_ts = day8
+    with engine.begin() as conn:
+        _insert_message(
+            conn,
+            "m_b1_manual",
+            "ses_age_guard",
+            context_seq=3,
+            created_at=brand_new_ts,
+            content_json=_response_content_json(
+                thinking_sig=None,
+                cache=_cache_record(started_at=1700000200.0, context_seq=3),
+            ),
+        )
+        conn.execute(
+            agent_events.insert().values(
+                id="ev_b2_manual",
+                scope_id=None,
+                session_id="ses_age_guard",
+                platform="avibe",
+                event_type="skill.catalog_result",
+                visibility="trace",
+                content_text=None,
+                content_json=json.dumps({"entries": catalog_entries, "source": "manual"}),
+                metadata_json="{}",
+                created_at=_iso(brand_new_ts),
+                updated_at=_iso(brand_new_ts),
+            )
+        )
+        conn.execute(
+            vault_audit.insert().values(
+                id="vau_b3_manual",
+                ts=brand_new_ts.isoformat(),
+                event="proxied",
+                secret_name="AGE_SECRET",
+                requester='{"session_id":"ses_age_guard"}',
+                delivery=json.dumps({"host": "manual.example.test", "status": 200, "_resource_access_snapshot": snapshot}),
+                request_id="req_manual",
+                grant_id="gr_manual",
+            )
+        )
+
+    manual_res = sqlite_slimming.run_slim(engine, compact=False, now=brand_new_ts)
+    assert manual_res["status"] == "ok"
+    assert manual_res["categories"]["cache_baselines"]["modified_rows"] == 1
+    assert manual_res["categories"]["skill_catalogs"]["modified_rows"] == 1
+    assert manual_res["categories"]["vault_audit_snapshots"]["modified_rows"] == 1
+
+
+def test_scheduled_backfill_edge_cases_backdated_higher_rowid_and_noncanonical_b2_ts(slim_db) -> None:
+    """Verify two subtle resumable-cursor edge cases:
+    1. A backdated older Pass B1/B3 row at a higher rowid behind a recent uncompacted row is held
+       safely without advancing past the recent row, and BOTH rows compact once aged past 7 days.
+    2. A Pass B2 row with a non-canonical ``+00:00`` timestamp at the exact cutoff instant sorts
+       lexically ``< cutoff_iso`` (``'+' < '.'/'Z'``), exercising the Python ``reached_recent_cutoff``
+       fallback so it stays untouched without advancing ``pass_b2_created`` past it, then compacts
+       on the next day once strictly older than the cutoff.
+    """
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+
+    recent_ts = _NOW - timedelta(hours=2)
+    backdated_old_ts = _NOW - timedelta(days=9)
+    exact_cutoff_dt = _NOW - timedelta(days=7)
+    # Non-canonical +00:00 ISO format at the exact cutoff instant sorts lexically < "...000000Z".
+    noncanonical_cutoff_ts = exact_cutoff_dt.isoformat()
+    assert noncanonical_cutoff_ts < _iso(exact_cutoff_dt)
+
+    catalog_entries = [
+        {"name": f"edge-skill-{i}", "description": f"Edge catalog entry description {i} " * 5}
+        for i in range(10)
+    ]
+    b2_noncanonical_json = json.dumps({"entries": catalog_entries, "source": "noncanonical"})
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_edge_cases", status="active", last_active_at=_NOW)
+
+        # Pass B1: recent row at LOWER rowid, backdated older row at HIGHER rowid.
+        recent_b1_json = _response_content_json(
+            thinking_sig=None,
+            cache=_cache_record(started_at=1700001000.0, context_seq=1),
+        )
+        backdated_b1_json = _response_content_json(
+            thinking_sig=None,
+            cache=_cache_record(started_at=1700000500.0, context_seq=2),
+        )
+        _insert_message(
+            conn, "m_edge_recent_first", "ses_edge_cases", context_seq=1, created_at=recent_ts, content_json=recent_b1_json
+        )
+        _insert_message(
+            conn,
+            "m_edge_backdated_second",
+            "ses_edge_cases",
+            context_seq=2,
+            created_at=backdated_old_ts,
+            content_json=backdated_b1_json,
+        )
+
+        # Pass B2: non-canonical +00:00 row at exact cutoff instant (lexically < cutoff_iso).
+        conn.execute(
+            agent_events.insert().values(
+                id="ev_b2_noncanonical",
+                scope_id=None,
+                session_id="ses_edge_cases",
+                platform="avibe",
+                event_type="skill.catalog_result",
+                visibility="trace",
+                content_text=None,
+                content_json=b2_noncanonical_json,
+                metadata_json="{}",
+                created_at=noncanonical_cutoff_ts,
+                updated_at=noncanonical_cutoff_ts,
+            )
+        )
+
+        # Pass B3: recent row at LOWER rowid, backdated older row at HIGHER rowid.
+        vault_service.create_secret(conn, name="EDGE_SECRET", sealed=Sealed("ct", "nonce", "wrap"))
+        secret_id = conn.execute(select(vault_secrets.c.id).where(vault_secrets.c.name == "EDGE_SECRET")).scalar_one()
+        resource_access_service.ensure_resource_policy(
+            conn,
+            resource_kind="vault_secret",
+            resource_id=secret_id,
+            organization_id="org",
+            owner_user_id="owner-user",
+            access_level="public",
+            group_ids=[],
+            policy_revision=1,
+            last_applied_control_plane_revision=1,
+        )
+        snapshot = vault_service._build_audit_access_snapshot(conn, ["EDGE_SECRET"])
+        recent_b3_delivery = json.dumps({"host": "recent-edge.test", "status": 200, "_resource_access_snapshot": snapshot})
+        backdated_b3_delivery = json.dumps(
+            {"host": "backdated-edge.test", "status": 200, "_resource_access_snapshot": snapshot}
+        )
+        conn.execute(
+            vault_audit.insert(),
+            [
+                {
+                    "id": "vau_edge_recent_first",
+                    "ts": recent_ts.isoformat(),
+                    "event": "proxied",
+                    "secret_name": "EDGE_SECRET",
+                    "requester": '{"session_id":"ses_edge_cases"}',
+                    "delivery": recent_b3_delivery,
+                    "request_id": "req_edge_recent",
+                    "grant_id": "gr_edge_recent",
+                },
+                {
+                    "id": "vau_edge_backdated_second",
+                    "ts": backdated_old_ts.isoformat(),
+                    "event": "proxied",
+                    "secret_name": "EDGE_SECRET",
+                    "requester": '{"session_id":"ses_edge_cases"}',
+                    "delivery": backdated_b3_delivery,
+                    "request_id": "req_edge_backdated",
+                    "grant_id": "gr_edge_backdated",
+                },
+            ],
+        )
+
+    # Day 0: B1/B3 halt at the recent row without advancing past it; B2 Python fallback catches
+    # the non-canonical +00:00 row at exact cutoff and does NOT advance pass_b2_created to cutoff_iso.
+    res_day0 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert res_day0["status"] == "ok"
+    assert res_day0["modified_rows"] == 0
+    with engine.connect() as conn:
+        recent_msg_rowid = int(
+            conn.exec_driver_sql("SELECT rowid FROM messages WHERE id = 'm_edge_recent_first'").scalar_one()
+        )
+        backdated_msg_rowid = int(
+            conn.exec_driver_sql("SELECT rowid FROM messages WHERE id = 'm_edge_backdated_second'").scalar_one()
+        )
+        recent_vau_rowid = int(
+            conn.exec_driver_sql("SELECT rowid FROM vault_audit WHERE id = 'vau_edge_recent_first'").scalar_one()
+        )
+        backdated_vau_rowid = int(
+            conn.exec_driver_sql("SELECT rowid FROM vault_audit WHERE id = 'vau_edge_backdated_second'").scalar_one()
+        )
+        assert backdated_msg_rowid > recent_msg_rowid
+        assert backdated_vau_rowid > recent_vau_rowid
+
+        assert conn.execute(select(messages.c.content_json).where(messages.c.id == "m_edge_recent_first")).scalar_one() == recent_b1_json
+        assert conn.execute(select(messages.c.content_json).where(messages.c.id == "m_edge_backdated_second")).scalar_one() == backdated_b1_json
+        assert conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_b2_noncanonical")).scalar_one() == b2_noncanonical_json
+        assert conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.id == "vau_edge_recent_first")).scalar_one() == recent_b3_delivery
+        assert conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.id == "vau_edge_backdated_second")).scalar_one() == backdated_b3_delivery
+
+        cursor_day0 = sqlite_slimming._load_cursor(conn)
+        assert cursor_day0["phase"] == "pass_a"
+        assert cursor_day0["pass_b1_rowid"] == recent_msg_rowid - 1
+        assert cursor_day0["pass_b2_created"] == ""
+        assert cursor_day0["pass_b2_id"] == ""
+        assert cursor_day0["pass_b3_rowid"] == recent_vau_rowid - 1
+
+    # Day 1: non-canonical Pass B2 row is now > 7 days old -> compacts cleanly and advances B2 cursor to (day1 - 7d).
+    day1 = _NOW + timedelta(hours=25)
+    res_day1 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day1)
+    assert res_day1["status"] == "ok"
+    assert res_day1["modified_rows"] == 1
+    assert res_day1["categories"]["skill_catalogs"]["modified_rows"] == 1
+    with engine.connect() as conn:
+        ev_body = json.loads(
+            conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_b2_noncanonical")).scalar_one()
+        )
+        assert "entries_ref" in ev_body and "entries" not in ev_body
+        cursor_day1 = sqlite_slimming._load_cursor(conn)
+        assert cursor_day1["pass_b2_created"] == _iso(day1 - timedelta(days=7))
+        assert cursor_day1["pass_b2_id"] == ""
+        assert cursor_day1["pass_b1_rowid"] == recent_msg_rowid - 1
+        assert cursor_day1["pass_b3_rowid"] == recent_vau_rowid - 1
+
+    # Day 8: recent B1/B3 rows have aged past 7 days -> BOTH the aged-out rows AND the higher-rowid
+    # backdated rows behind them are compacted with zero rows stranded!
+    day8 = _NOW + timedelta(days=8)
+    res_day8 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day8)
+    assert res_day8["status"] == "ok"
+    assert res_day8["modified_rows"] == 4
+    assert res_day8["categories"]["cache_baselines"]["modified_rows"] == 2
+    assert res_day8["categories"]["vault_audit_snapshots"]["modified_rows"] == 2
+    with engine.connect() as conn:
+        for msg_id in ("m_edge_recent_first", "m_edge_backdated_second"):
+            assert "prefix" not in conn.execute(select(messages.c.content_json).where(messages.c.id == msg_id)).scalar_one()
+        for vau_id in ("vau_edge_recent_first", "vau_edge_backdated_second"):
+            body = json.loads(conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.id == vau_id)).scalar_one())
+            assert set(body["_resource_access_snapshot"]) == {"ref"}
+        cursor_day8 = sqlite_slimming._load_cursor(conn)
+        assert cursor_day8["pass_b1_rowid"] == backdated_msg_rowid
+        assert cursor_day8["pass_b3_rowid"] == backdated_vau_rowid
