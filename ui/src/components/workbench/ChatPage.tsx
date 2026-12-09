@@ -348,6 +348,10 @@ const TAKEBACK_WINDOW_MS = 250;
 // its own momentum goes on (measured on iOS 27). One this soon after our last
 // write does not end the platform's scrolling.
 const SCROLLEND_AFTER_WRITE_MS = 100;
+// Maximum downward scrollTop clamp (px) caused by non-user layout shrinkage
+// (e.g. WebKit sub-pixel rounding or ChatImage.onLoad aspect-ratio re-measure)
+// that may precede content growth without counting as upward reader input.
+const SHRINK_CLAMP_MAX_PX = 24;
 // The way back to the latest message (the down-arrow) is a short glide the
 // reader can see, not a cut: GLIDE_TO_LATEST_MIN_MS for a short way, up to
 // GLIDE_TO_LATEST_MAX_MS for GLIDE_TO_LATEST_SCREENS screens, slowing as it
@@ -1245,7 +1249,7 @@ export const ChatPage: React.FC = () => {
   const projectsTree = useContext(WorkbenchProjectsContext);
   const paintChatSnapshot = useCallback((snapshot: ChatSnapshot, partial: boolean) => {
     // A chat remembered on its Show Page reopens there: no transcript flash first.
-    if (!showChatSignal && readChatViewMode(snapshot.session.id) === 'show-page') return false;
+    if (!showChatSignal && !openedFromNotification && readChatViewMode(snapshot.session.id) === 'show-page') return false;
     setMessages((prev) => (prev.length === 0 ? snapshot.messages : prev));
     setOlderCursor((prev) => prev ?? snapshot.next_before_id);
     if (liveRowRouteRef.current !== snapshot.session.id) {
@@ -1275,7 +1279,7 @@ export const ChatPage: React.FC = () => {
       setMessageFontSize(normalizeChatMessageFontSize(snapshot.chat_message_font_size ?? undefined));
     }
     return true;
-  }, [showChatSignal, installServerSession, projectsTree, capabilities.can_chat]);
+  }, [showChatSignal, openedFromNotification, installServerSession, projectsTree, capabilities.can_chat]);
   // What the lists say about a chat (chatListSeed), for a chat opened with no
   // cached copy as recent: its row from the Projects tree, else from its Inbox
   // row and its Bot, and from the Inbox row its newest message.
@@ -3208,7 +3212,7 @@ export const ChatPage: React.FC = () => {
       setShowPageViewResolved(true);
       return;
     }
-    if (showChatSignal || deepLinkMessageId || readChatViewMode(sid) !== 'show-page') {
+    if (showChatSignal || deepLinkMessageId || openedFromNotification || readChatViewMode(sid) !== 'show-page') {
       showPageRestoreAttemptRef.current = sid;
       setShowPageViewResolved(true);
       return;
@@ -3225,7 +3229,7 @@ export const ChatPage: React.FC = () => {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, openShowPage, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, openShowPage, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages
@@ -3515,13 +3519,32 @@ export const ChatPage: React.FC = () => {
       setSearchParams(next, { replace: true });
     };
 
+    // Deep-link jump takes ownership of the transcript: retire any pending Find navigation.
+    cancelFindForSendRef.current?.();
+
+    // A notification tap (?from=notification) always lands on the latest
+    // message and stays pinned to the tail, even when newer rows arrived after
+    // the notified message. Centering on a specific message is reserved for
+    // explicit message links (in-app Search, mentions, shared links).
+    if (openedFromNotification) {
+      if (historicalWindowRef.current) {
+        void reloadLatestMessages().then((installed) => {
+          if (installed && requestSessionId === sessionIdRef.current) {
+            setSentRowFollow((n) => n + 1);
+          }
+        });
+      } else {
+        setSentRowFollow((n) => n + 1);
+      }
+      clearParam();
+      return;
+    }
+
     // Already loaded → jump directly, no fetch. Read the CURRENT transcript via
     // the ref so this effect doesn't depend on ``messages`` (an SSE/reconcile
     // update would otherwise re-run it, and its cleanup would cancel the
     // in-flight around-fetch — dropping the fetched window so ``msg`` never
     // scrolls/clears) (Codex P2).
-    // Deep-link jump takes ownership of the transcript: retire any pending Find navigation.
-    cancelFindForSendRef.current?.();
     if (messagesRef.current.some((m) => m.id === targetMsg)) {
       setJumpTarget(targetMsg);
       startHighlight(targetMsg);
@@ -3604,7 +3627,7 @@ export const ChatPage: React.FC = () => {
     // window is dropped and ``?msg`` stays unhandled (Codex P2). The closure
     // still reads ``session`` for the ``!session`` / ``session.id !== sessionId``
     // readiness checks; it only needs to re-run when the id changes.
-  }, [api, deepLinkMessageId, loading, selectChatView, session?.id, sessionId, setSearchParams, startHighlight, isChatSnapshotPainted, reloadLatestMessages]);
+  }, [api, deepLinkMessageId, loading, openedFromNotification, selectChatView, session?.id, sessionId, setSearchParams, startHighlight, isChatSnapshotPainted, reloadLatestMessages]);
 
   // Re-arm the jump guard once ``?msg=`` is gone. ``clearParam`` (above) nulls
   // the param after handling, so without this re-selecting the SAME search hit
@@ -5832,13 +5855,6 @@ export const Transcript: React.FC<TranscriptProps> = ({
       </div>
     ) : null;
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const setScrollNode = useCallback(
-    (node: HTMLDivElement | null) => {
-      scrollRef.current = node;
-      if (externalScrollRef) externalScrollRef.current = node;
-    },
-    [externalScrollRef],
-  );
   const contentRef = useRef<HTMLDivElement | null>(null);
   // Set just before a programmatic deep-link jump scroll and cleared once it
   // settles. While set, the manual scroll-anchor (captureAnchor + the
@@ -5897,6 +5913,21 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const lastWriteAtRef = useRef(Number.NEGATIVE_INFINITY);
   const lastInputAtRef = useRef(Number.NEGATIVE_INFINITY);
   const pinWhenSettledRef = useRef(false);
+  const setScrollNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      const changed = scrollRef.current !== node;
+      scrollRef.current = node;
+      if (externalScrollRef) externalScrollRef.current = node;
+      if (changed) {
+        lastScrollTopRef.current = node ? Math.max(0, node.scrollTop) : 0;
+        takebackRef.current = null;
+        bottomBounceRef.current = false;
+        scrollingRef.current = false;
+        pinWhenSettledRef.current = false;
+      }
+    },
+    [externalScrollRef],
+  );
   const pagingGestureRef = useRef<{
     kind: 'pointer' | 'wheel' | 'touch' | 'keyboard';
     consumed: boolean;
@@ -6224,19 +6255,37 @@ export const Transcript: React.FC<TranscriptProps> = ({
     check();
   }), [isAtRest]);
 
+  // A small downward clamp (e.g. a 1–4 px WebKit aspect-ratio re-measure on
+  // ChatImage.onLoad, or sub-pixel DPR rounding) followed by content growth
+  // leaves scrollTop slightly below lastScrollTopRef while almost the entire
+  // bottomGap is new growth rather than upward scrolling. Treat that as a
+  // clamp, not the reader leaving the tail, when no reader input occurred.
+  const isShrinkClamp = useCallback(
+    (drop: number, gap: number) => (
+      touchesRef.current === 0
+      && lastInputAtRef.current <= lastWriteAtRef.current
+      && drop > 0
+      && drop <= SHRINK_CLAMP_MAX_PX
+      && gap > drop + 1
+    ),
+    [],
+  );
+
   // Every write here is made only when something actually moved: a scroll write
   // that changes nothing still interrupts a touch on iOS.
   const restoreScrollPosition = useCallback(() => {
     const el = scrollRef.current;
     if (!el || suppressAnchorRef.current || jumpTarget) return;
     const bottomGap = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const drop = lastScrollTopRef.current - el.scrollTop;
     // A browser can move the scroller before it delivers the corresponding
     // scroll event. If a live commit lands in that gap, the ref still says the
     // reader follows the tail and the pinned branch would write the reader
     // back to the bottom. The current position is authoritative here: a gap
     // away from the bottom means the reader has already left the tail.
     if (pinnedRef.current
-      && el.scrollTop + 0.5 < lastScrollTopRef.current
+      && drop > 0.5
+      && !isShrinkClamp(drop, bottomGap)
       && bottomGap > 1
       && !bottomBounceRef.current
       && !takebackRef.current) {
@@ -6319,7 +6368,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
     // A programmatic adjustment must not look like upward input when its
     // queued scroll event is delivered.
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
-  }, [captureAnchor, isAtRest, jumpTarget, pinnedRef, setFollowingTail, whenSettled]);
+  }, [captureAnchor, isAtRest, isShrinkClamp, jumpTarget, pinnedRef, setFollowingTail, whenSettled]);
 
   // Jump to the exact bottom and resume following. Instant, not smooth: a smooth
   // glide emits intermediate scroll events that would flip the pin off mid-flight
@@ -6338,7 +6387,10 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    if (el.scrollHeight - el.clientHeight - el.scrollTop > 0.5) {
+      el.scrollTop = el.scrollHeight;
+      lastWriteAtRef.current = performance.now();
+    }
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
     takebackRef.current = null;
     setFollowingTail(true);
@@ -6520,16 +6572,21 @@ export const Transcript: React.FC<TranscriptProps> = ({
     if (!el) return;
     const now = performance.now();
     lastScrollAtRef.current = now;
-    // The event of a write of ours (nothing moved since) is not the platform scrolling.
-    const ownWrite = el.scrollTop >= 0 && el.scrollTop === lastScrollTopRef.current;
-    if (!ownWrite) scrollingRef.current = true;
-    // If our own tail-pin write's queued scroll event lands after more async
-    // content already grew scrollHeight (e.g. expanded failure details), catch
-    // up to the new bottom instead of mistaking the gap for the reader leaving.
-    const recentOwnWrite = ownWrite
-      && lastWriteAtRef.current > lastInputAtRef.current
-      && now - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS;
-    if (recentOwnWrite && pinnedRef.current) {
+    const preDistance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const drop = lastScrollTopRef.current - el.scrollTop;
+    // The event of a write of ours (nothing moved since, within sub-pixel
+    // WebKit rounding) or a small layout shrink-clamp before late growth with
+    // no user input is not the platform or reader scrolling away from the tail.
+    const ownWrite = el.scrollTop >= 0 && Math.abs(el.scrollTop - lastScrollTopRef.current) <= 0.5;
+    const ownWritePending = ownWrite && lastWriteAtRef.current > lastInputAtRef.current;
+    const shrinkClamp = pinnedRef.current && isShrinkClamp(drop, preDistance);
+    if (!ownWrite && !shrinkClamp) scrollingRef.current = true;
+    // If our own tail-pin write's queued scroll event (or a shrink-clamp
+    // preceding async growth) lands after more content already grew
+    // scrollHeight (e.g. images, activity chips, bootstrap, or expanded failure
+    // details), catch up to the new bottom instead of mistaking the gap for the
+    // reader leaving.
+    if ((ownWritePending || shrinkClamp) && pinnedRef.current) {
       restoreScrollPosition();
       return;
     }
@@ -6636,9 +6693,11 @@ export const Transcript: React.FC<TranscriptProps> = ({
     }
   };
 
-  // Open each session pinned to the latest message (instant, no animation) —
-  // opening from the inbox should land on what just arrived.
-  useEffect(() => {
+  // Open each session pinned to the latest message BEFORE the first paint
+  // (instant, no animation) — switching from a scrolled-up chat or opening from
+  // the inbox must never flash an old scrollTop or carry stale scroll/bounce
+  // refs into the new conversation.
+  useLayoutEffect(() => {
     if (lastSessionRef.current === session.id) return;
     lastSessionRef.current = session.id;
     stopGlideToLatest();
@@ -6654,9 +6713,15 @@ export const Transcript: React.FC<TranscriptProps> = ({
     touchYRef.current = null;
     touchLeftTailRef.current = false;
     pagingGestureRef.current = null;
-    const id = requestAnimationFrame(() => scrollToBottom());
-    return () => cancelAnimationFrame(id);
-  }, [session.id, scrollToBottom, setFollowingTail, stopGlideToLatest]);
+    bottomBounceRef.current = false;
+    scrollingRef.current = false;
+    takebackRef.current = null;
+    pinWhenSettledRef.current = false;
+    lastInputAtRef.current = Number.NEGATIVE_INFINITY;
+    const el = scrollRef.current;
+    lastScrollTopRef.current = el ? Math.max(0, el.scrollTop) : 0;
+    if (!jumpTarget) scrollToBottom();
+  }, [session.id, jumpTarget, scrollToBottom, setFollowingTail, stopGlideToLatest]);
 
   // Deep-link jump (P5): once ChatPage has put the target message into
   // ``messages`` (either it was already loaded or the around-window was fetched
@@ -6935,6 +7000,9 @@ export const Transcript: React.FC<TranscriptProps> = ({
         data-testid="chat-transcript"
         tabIndex={0}
         onScroll={handleScroll}
+        onLoadCapture={(event) => {
+          if (pinnedRef.current && event.target instanceof HTMLImageElement) restoreScrollPosition();
+        }}
         onScrollEnd={() => {
           if (performance.now() - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS) return;
           scrollingRef.current = false;
