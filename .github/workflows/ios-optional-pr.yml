@@ -655,7 +655,7 @@ jobs:
       inputs.design_frames == true &&
       needs.prepare.outputs.execution_mode == 'design-frames'
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -787,6 +787,7 @@ jobs:
 
       - name: Serve, boot simulator, and capture Mobile Safari screenshots
         id: capture
+        timeout-minutes: 22
         run: |
           set -euo pipefail
           umask 077
@@ -831,12 +832,20 @@ jobs:
           expected = len(frame_ids) * 2
           captured = 0
           stage_ref = ["boot"]
+          boot_phase_ref = ["create"]
           server = None
 
-          def save_state(current_reason: str) -> None:
+          def save_state(current_reason: str, *, boot_phase: str | None = None) -> None:
               stage_ref[0] = current_reason
+              if boot_phase is not None:
+                  boot_phase_ref[0] = boot_phase
               state_file.write_text(
-                  json.dumps({"captured": captured, "expected": expected, "reason": current_reason}),
+                  json.dumps({
+                      "captured": captured,
+                      "expected": expected,
+                      "reason": current_reason,
+                      "boot_phase": boot_phase_ref[0],
+                  }),
                   encoding="utf-8",
               )
 
@@ -881,24 +890,24 @@ jobs:
                           pass
                   return 124, ""
 
-          def fail(stage: str) -> None:
-              save_state(stage)
+          def fail(stage: str, *, boot_phase: str | None = None) -> None:
+              save_state(stage, boot_phase=boot_phase)
               write_output(False)
               raise SystemExit(1)
 
           if frames_dir.exists():
               shutil.rmtree(frames_dir)
           frames_dir.mkdir(parents=True, exist_ok=True)
-          save_state("boot")
+          save_state("boot", boot_phase="create")
 
           try:
               # Verify pinned Xcode 27.2 toolchain silently.
               rc, xcode_ver = run_bounded(["xcodebuild", "-version"], 30, capture_stdout=True)
               if rc != 0 or "Xcode 27.2" not in [line.strip() for line in xcode_ver.splitlines()]:
-                  fail("boot")
+                  fail("boot", boot_phase="create")
               rc, sdk_ver = run_bounded(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], 30, capture_stdout=True)
               if rc != 0 or sdk_ver.strip() != "27.2":
-                  fail("boot")
+                  fail("boot", boot_phase="create")
 
               # Serve built static design bundle on loopback only.
               if not (design_out / "design.html").is_file():
@@ -931,14 +940,14 @@ jobs:
                   fail("serve")
 
               # Select pinned runtime/device (prefer iPhone 18 Pro Max, fallback to IOS_SIMULATOR_DEVICE) and boot one fresh simulator.
-              save_state("boot")
+              save_state("boot", boot_phase="create")
               rc, raw_devices = run_bounded(["xcrun", "simctl", "list", "devices", "available", "--json"], 60, capture_stdout=True)
               if rc != 0:
-                  fail("boot")
+                  fail("boot", boot_phase="create")
               try:
                   devices = json.loads(raw_devices).get("devices", {}).get(runtime, [])
               except (ValueError, TypeError):
-                  fail("boot")
+                  fail("boot", boot_phase="create")
 
               avail = [d for d in devices if isinstance(d, dict) and d.get("isAvailable") is True]
               device_type = None
@@ -951,25 +960,36 @@ jobs:
                       device_type = matches[0]["deviceTypeIdentifier"]
                       break
               if not device_type:
-                  fail("boot")
+                  fail("boot", boot_phase="create")
 
               sim_name = f"design-frames-{run_id}-{run_attempt}"
               rc, raw_sim_id = run_bounded(["xcrun", "simctl", "create", sim_name, device_type, runtime], 60, capture_stdout=True)
               sim_id = raw_sim_id.strip()
               if rc != 0 or not re.fullmatch(UUID_RE, sim_id):
-                  fail("boot")
+                  fail("boot", boot_phase="create")
               sim_id_file.write_text(f"{sim_id}\n", encoding="utf-8")
 
-              run_bounded(["xcrun", "simctl", "boot", sim_id], 60)
-              rc, _ = run_bounded(["xcrun", "simctl", "bootstatus", sim_id, "-b"], 180)
+              save_state("boot", boot_phase="boot")
+              run_bounded(["xcrun", "simctl", "boot", sim_id], 120)
+              save_state("boot", boot_phase="bootstatus")
+              rc, _ = run_bounded(["xcrun", "simctl", "bootstatus", sim_id, "-b"], 600)
               if rc != 0:
-                  fail("boot")
+                  fail("boot", boot_phase="bootstatus")
 
               # Warm up Mobile Safari and clear first-launch state (bounded).
-              save_state("open")
+              save_state("boot", boot_phase="launch_safari")
               time.sleep(2.0)
               run_bounded(["xcrun", "simctl", "ui", sim_id, "appearance", "light"], 20)
-              run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 30)
+              launched_safari = False
+              for _ in range(2):
+                  rc, _ = run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 60)
+                  if rc == 0:
+                      launched_safari = True
+                      break
+                  time.sleep(2.0)
+              if not launched_safari:
+                  fail("boot", boot_phase="launch_safari")
+              save_state("open")
               time.sleep(2.0)
               warmup_url = (
                   "http://127.0.0.1:8765/design.html"
@@ -987,7 +1007,7 @@ jobs:
               time.sleep(4.0)
               run_bounded(["xcrun", "simctl", "terminate", sim_id, "com.apple.mobilesafari"], 20)
               time.sleep(1.0)
-              run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 30)
+              run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 60)
               time.sleep(2.0)
 
               # Capture each requested frame ID in light and dark themes.
@@ -1087,6 +1107,7 @@ jobs:
 
           UUID_RE = r"^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$"
           ALLOWED_REASONS = {"none", "build", "serve", "boot", "open", "screenshot", "upload"}
+          ALLOWED_BOOT_PHASES = {"create", "boot", "bootstatus", "launch_safari"}
 
           runner_temp = Path(os.environ["RUNNER_TEMP"])
           frames_dir = runner_temp / "frames"
@@ -1106,6 +1127,7 @@ jobs:
           expected = ids_count * 2
           captured = 0
           recorded_reason = ""
+          recorded_boot_phase = ""
 
           if state_file.is_file():
               try:
@@ -1116,6 +1138,8 @@ jobs:
                       expected = state["expected"]
                   if isinstance(state.get("reason"), str):
                       recorded_reason = state["reason"].strip()
+                  if isinstance(state.get("boot_phase"), str):
+                      recorded_boot_phase = state["boot_phase"].strip()
               except (OSError, ValueError):
                   pass
           elif reason_file.is_file():
@@ -1209,7 +1233,11 @@ jobs:
               reason = "none"
 
           print(f"[frames] source={source_short} ids={ids_count} captured={captured} expected={expected}")
-          print(f"[frames] result={result} reason={reason}")
+          if result == "failed" and reason == "boot":
+              boot_phase = recorded_boot_phase if recorded_boot_phase in ALLOWED_BOOT_PHASES else "bootstatus"
+              print(f"[frames] result={result} reason={reason} boot_phase={boot_phase}")
+          else:
+              print(f"[frames] result={result} reason={reason}")
           if result != "passed":
               raise SystemExit(1)
           PY

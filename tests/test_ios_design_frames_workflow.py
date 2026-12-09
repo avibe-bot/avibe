@@ -27,7 +27,8 @@ SAMPLE_FRAME_IDS = (
 DESIGN_FRAME_IDS_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,80}(,[a-z0-9][a-z0-9/_-]{0,80}){0,7}$")
 CLOSED_COUNT_LINE_RE = re.compile(r"^\[frames\] source=[0-9a-f]{12} ids=[0-9]+ captured=[0-9]+ expected=[0-9]+$")
 CLOSED_RESULT_LINE_RE = re.compile(
-    r"^\[frames\] result=(passed|failed) reason=(none|build|serve|boot|open|screenshot|upload)$"
+    r"^\[frames\] result=(passed|failed) reason=(none|build|serve|boot|open|screenshot|upload)"
+    r"(?: boot_phase=(create|boot|bootstatus|launch_safari))?$"
 )
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 
@@ -86,10 +87,15 @@ def test_design_frames_workflow_contract_and_credential_boundary() -> None:
     df_job = jobs["design-frames"]
     assert df_job["needs"] == "prepare"
     assert df_job["runs-on"] == "xcode-27"
+    assert df_job["timeout-minutes"] >= 30
     assert df_job["permissions"] == {"contents": "read"}
     assert "environment" not in df_job
     assert "strategy" not in df_job
     assert "secrets" not in yaml.safe_dump(df_job)
+
+    capture_step = _step_by_id(df_job, "capture")
+    assert capture_step["timeout-minutes"] >= 20
+    assert '["xcrun", "simctl", "bootstatus", sim_id, "-b"], 600' in capture_step["run"]
 
     # Untrusted string inputs are passed only via env, never interpolated in run:.
     for job_name, job_cfg in jobs.items():
@@ -495,7 +501,7 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
     assert clean_res.returncode != 0
     assert clean_res.stdout.splitlines() == [
         f"[frames] source={source_sha[:12]} ids=4 captured=0 expected=8",
-        "[frames] result=failed reason=boot",
+        "[frames] result=failed reason=boot boot_phase=create",
     ]
 
     # 2. Fallback to iPhone 18 Pro when Pro Max absent, and open failure cleans up created simulator.
@@ -561,6 +567,18 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
             {"captured": 7, "expected": 8, "reason": "none"},
             {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "success", "UPLOAD_OUTCOME": "success"},
             [f"[frames] source={source_sha[:12]} ids=4 captured=7 expected=8", "[frames] result=failed reason=screenshot"],
+        ),
+        (
+            "boot-bootstatus-fail",
+            {"captured": 0, "expected": 8, "reason": "boot", "boot_phase": "bootstatus"},
+            {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "failure", "UPLOAD_OUTCOME": "skipped"},
+            [f"[frames] source={source_sha[:12]} ids=4 captured=0 expected=8", "[frames] result=failed reason=boot boot_phase=bootstatus"],
+        ),
+        (
+            "boot-launch-safari-fail",
+            {"captured": 0, "expected": 8, "reason": "boot", "boot_phase": "launch_safari"},
+            {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "failure", "UPLOAD_OUTCOME": "skipped"},
+            [f"[frames] source={source_sha[:12]} ids=4 captured=0 expected=8", "[frames] result=failed reason=boot boot_phase=launch_safari"],
         ),
         (
             "serve-fail",
