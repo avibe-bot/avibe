@@ -751,19 +751,26 @@ jobs:
             appType: 'custom',
             logLevel: 'silent',
           });
+          let ok = true;
           try {
             const { loadFrame } = await server.ssrLoadModule('/design/registry.ts');
             for (const id of ids) {
               const frame = await loadFrame(id);
-              if (!frame) process.exit(1);
+              if (!frame) {
+                ok = false;
+                break;
+              }
               const hasClick = Array.isArray(frame.click) ? frame.click.length > 0 : Boolean(frame.click);
               if (hasClick || Boolean(frame.hover) || Boolean(frame.press) || Boolean(frame.keyHold)) {
-                process.exit(1);
+                ok = false;
+                break;
               }
             }
           } finally {
-            await server.close();
+            await Promise.race([server.close(), new Promise((resolve) => setTimeout(resolve, 2000))]);
+            dom.window.close();
           }
+          process.exit(ok ? 0 : 1);
           JS
           ); then
             printf 'build\n' > "$RUNNER_TEMP/design-frames-reason.txt"

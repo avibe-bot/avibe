@@ -29,24 +29,30 @@ function runValidator(frameIds) {
       stdio: ['pipe', 'pipe', 'pipe'],
       timeout: 30_000,
     });
-    return true;
-  } catch {
-    return false;
+    return { ok: true, status: 0, stderr: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      status: err.status ?? null,
+      signal: err.signal ?? null,
+      stderr: err.stderr ? String(err.stderr).slice(0, 500) : String(err.message),
+    };
   }
 }
 
 describe('ios-optional-pr design-frames registry validator', () => {
   it('accepts static frames declared in ui/design/registry.ts', () => {
-    expect(runValidator('composer/hold-mobile/a-idle,composer/hold-mobile/f-locked-over-text')).toBe(true);
+    const res = runValidator('composer/hold-mobile/a-idle,composer/hold-mobile/f-locked-over-text');
+    expect(res).toEqual({ ok: true, status: 0, stderr: '' });
   }, 60_000);
 
   it('rejects missing frame files and unknown frame names', () => {
-    expect(runValidator('composer/hold-glass/before-rc10-webkit')).toBe(false);
-    expect(runValidator('composer/hold-mobile/does-not-exist')).toBe(false);
+    expect(runValidator('composer/hold-glass/before-rc10-webkit').ok).toBe(false);
+    expect(runValidator('composer/hold-mobile/does-not-exist').ok).toBe(false);
   }, 60_000);
 
   it('rejects interaction-dependent frames that require click/hover/press/keyHold', () => {
-    expect(runValidator('show-pages/ios-sharing/menu-zh')).toBe(false);
-    expect(runValidator('show-pages/ios-sharing/confirm-zh')).toBe(false);
+    expect(runValidator('show-pages/ios-sharing/menu-zh').ok).toBe(false);
+    expect(runValidator('show-pages/ios-sharing/confirm-zh').ok).toBe(false);
   }, 60_000);
 });
