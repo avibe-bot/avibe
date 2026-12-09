@@ -407,6 +407,46 @@ def test_subfile_splitting_fails_shard_on_any_batch_failure_and_handles_sparse_b
     assert sparse_result.stdout.count("  tests/test_all_integration.py\n") == 1
 
 
+def test_subfile_splitting_skips_non_stragglers_on_saturated_shards_and_unsplittable_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Saturated shards keep non-straggler files whole, and unsplittable whole-repo scan files never split."""
+    import scripts.ci_unit_test_lanes as lanes_mod
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tests/scenarios").mkdir(parents=True)
+    (tmp_path / "scripts").mkdir(parents=True)
+    timings = {}
+    planned = []
+    # 12 files of 120s each across 4 lanes -> per_lane_avg = 360s -> none is a straggler (120 < 306).
+    for idx in range(12):
+        rel = f"tests/test_balanced_{idx:02d}.py"
+        (tmp_path / rel).write_text("def test_ok(): pass\n", encoding="utf-8")
+        timings[rel] = 120.0
+        planned.append(lanes_mod._PlannedFile(path=rel, budget=960, baseline="120"))
+    (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
+        json.dumps({"durations_seconds": timings}),
+        encoding="utf-8",
+    )
+    saturated_tasks = lanes_mod._expand_and_order_tasks(planned, lanes=4)
+    assert len(saturated_tasks) == 12
+    assert all(task.batch_count == 1 for task in saturated_tasks)
+
+    # Unsplittable whole-repo scan file never splits even as the sole file on a 4-lane shard.
+    cat_rel = "tests/scenarios/test_catalog_citations.py"
+    (tmp_path / cat_rel).write_text("def test_ok(): pass\n", encoding="utf-8")
+    (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
+        json.dumps({"durations_seconds": {cat_rel: 160.0}}),
+        encoding="utf-8",
+    )
+    cat_tasks = lanes_mod._expand_and_order_tasks(
+        [lanes_mod._PlannedFile(path=cat_rel, budget=1280, baseline="160")],
+        lanes=4,
+    )
+    assert len(cat_tasks) == 1
+    assert cat_tasks[0].batch_count == 1
+
+
 def test_shared_tagged_device_seed_preserves_sibling_release_tree(tmp_path: Path, monkeypatch) -> None:
     """Shared tagged_device_seed keeps the pinned sibling ``release`` tree for device_cleanup_home consumers."""
     cache_dir = tmp_path / "released-seeds"

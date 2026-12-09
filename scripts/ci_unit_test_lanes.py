@@ -77,6 +77,10 @@ _MAX_RAW_BUFFERED_LINE_CHARS = 65536
 # support and ext4 relatime st_atime_ns preservation; Linux 6.x /dev/shm tmpfs
 # alters st_atime_ns on reads even when user.* xattrs are supported).
 DISK_TMP_REQUIRED_TEST_FILES = frozenset({"tests/test_mobile_health.py"})
+# Test files whose primary cost is a process-wide repository scan/collection
+# repeated in every interpreter; splitting them multiplies CPU without reducing
+# wall-clock time.
+UNSPLITTABLE_TEST_FILES = frozenset({"tests/scenarios/test_catalog_citations.py"})
 
 # Verified stub-free third-party packages pre-imported once before os.fork().
 # Repository modules (core, modules, vibe, storage, config, tests) and optional
@@ -251,16 +255,33 @@ def _order_planned_descending(planned: list[_PlannedFile]) -> list[_PlannedFile]
 
 
 def _expand_and_order_tasks(planned: list[_PlannedFile], lanes: int) -> list[_PlannedFile]:
-    """Split mega-slow files into parallel sub-file batches and sort heaviest-first (LPT)."""
+    """Split straggler mega-slow files into parallel sub-file batches and sort heaviest-first (LPT).
+
+    Splitting adds per-batch module import and collection overhead, so it only
+    pays off when a single file's measured duration approaches or exceeds the
+    shard's ideal per-lane makespan (``total_weight / lanes``) -- e.g. on narrow
+    TIA PR runs or extreme straggler files. On already-saturated full shards,
+    keeping non-straggler files whole avoids multiplying import/setup CPU.
+    """
     weights, measured = _planning_weights(planned)
     threshold = _split_threshold_seconds() if lanes > 1 else 0.0
     target = _split_target_seconds()
+    total_weight = sum(_item_weight(item, weights) for item in planned)
+    per_lane_avg = total_weight / lanes if lanes > 0 else total_weight
+    effective_threshold = max(threshold, per_lane_avg * 0.85) if threshold > 0.0 else 0.0
+    effective_target = max(target, per_lane_avg)
     tasks: list[_PlannedFile] = []
     for item in planned:
         weight = _item_weight(item, weights)
         measured_secs = _item_measured_seconds(item, measured)
-        if threshold > 0.0 and measured_secs is not None and measured_secs >= threshold:
-            batch_count = min(lanes, max(2, math.ceil(measured_secs / target)))
+        normalized = _normalize_test_relpath(item.path)
+        if (
+            effective_threshold > 0.0
+            and normalized not in UNSPLITTABLE_TEST_FILES
+            and measured_secs is not None
+            and measured_secs >= effective_threshold
+        ):
+            batch_count = min(lanes, max(2, math.ceil(measured_secs / effective_target)))
             batch_weight = weight / batch_count
             for batch_index in range(batch_count):
                 tasks.append(
