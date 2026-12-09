@@ -16564,6 +16564,7 @@ def asr_telemetry():
             "unavailable",
             # How a press-and-hold ended.
             "sent",
+            "hold_tap",
             "too_short",
             "no_frames",
             "muted",

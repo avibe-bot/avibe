@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { useLayoutEffect } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { NATIVE_HOLD_GONE } from '../../lib/nativeVoiceCapture';
@@ -2206,6 +2206,7 @@ describe('a hold the iOS App recognises', () => {
   });
 
   it('has the App drop a take the press ended before the page had it', async () => {
+    // Plain release at 300 ms (< 500 ms): drops the native take and converts to a tap (no too-short note).
     pipeline.startMs = 300;
     const el = await mountFollowed();
     down(el);
@@ -2215,7 +2216,22 @@ describe('a hold the iOS App recognises', () => {
     up(el);
     expect(pipeline.takes[0].abort).toHaveBeenCalled();
     expect(native.reject).toHaveBeenCalledWith('n1');
+    expect(hold.outcome).toBeNull();
+    expect(onTap).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+
+    // Plain release at 550 ms (>= 500 ms) while still opening: drops the native take as too-short.
+    onTap.mockClear();
+    pipeline.startMs = 600;
+    down(el);
+    await elapse(200);
+    await say({ phase: 'recognised', take: 'n2', surface: surfaceId() });
+    await elapse(350);
+    up(el);
+    expect(pipeline.takes[1].abort).toHaveBeenCalled();
+    expect(native.reject).toHaveBeenCalledWith('n2');
     expect(hold.outcome).toBe('too-short');
+    expect(onTap).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -3115,5 +3131,260 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     await flush();
     expect(hold.geo?.px).toBeCloseTo(PHONE_BOX.left + PHONE_BOX.width / 2, 4);
     fireEvent.pointerUp(phoneEl, { pointerId: 1, clientX: PHONE_BOX.left + 40, clientY: 798 });
+  });
+
+  it('keeps a release on Cancel at 450 ms as a cancel, not a tap', async () => {
+    const el = await mountArc();
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    await elapse(250); // total 450 ms (< 500 ms)
+    const cancel = pointOf('cancel');
+    move(el, cancel.y, cancel.x);
+    expect(hold.over).toBe('cancel');
+    expect(hold.phase).toBe('armed');
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: cancel.x, clientY: cancel.y });
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBe('cancelled');
+    expect(onTap).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe('plain release within 500 ms converts to a tap', () => {
+  const holdLogs = () => telemetry.emit.mock.calls
+    .map(([event]) => event as { event: string; entry?: string; outcome?: string })
+    .filter((event) => event.event === 'dictation_finalized' && event.entry === 'hold');
+
+  it('mouse on a Bot avatar released at 400 ms switches once with no note and logs hold_tap', async () => {
+    const switchBot = vi.fn();
+    function BotAvatarButton() {
+      const value = useHoldToTalk({
+        send,
+        onTap: switchBot,
+        gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+      });
+      useLayoutEffect(() => {
+        probe.current = value;
+      });
+      return (
+        <button
+          type="button"
+          {...value.bind}
+          onClick={(event) => {
+            value.bind.onClick(event);
+            if (!event.defaultPrevented) switchBot();
+          }}
+        >
+          PM
+        </button>
+      );
+    }
+    render(<BotAvatarButton />);
+    await act(async () => undefined);
+    const btn = screen.getByRole('button', { name: 'PM' });
+    down(btn, 500, 'mouse');
+    await elapse(350);
+    await flush();
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('listening');
+
+    await elapse(50); // 400 ms from press
+    up(btn);
+    // Browser fires click right after pointerup; handled flag spends it so switch runs once only.
+    fireEvent.click(btn, { detail: 1 });
+    await flush();
+
+    expect(switchBot).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBeNull();
+    expect(pipeline.takes[0].abort).toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(holdLogs().map((event) => event.outcome)).toEqual(['hold_tap']);
+  });
+
+  it('finger released at 300 ms converts to a tap with no note and logs hold_tap', async () => {
+    const el = await mount();
+    down(el, 500, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('listening');
+
+    await elapse(100); // 300 ms from press
+    up(el);
+    await flush();
+
+    expect(onTap).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBeNull();
+    expect(pipeline.takes[0].abort).toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(holdLogs().map((event) => event.outcome)).toEqual(['hold_tap']);
+  });
+
+  it('composer mouse press released at 400 ms focuses the input with no note', async () => {
+    function ComposerBox() {
+      const ref = useRef<HTMLTextAreaElement | null>(null);
+      const value = useHoldToTalk({
+        send,
+        onTap: () => ref.current?.focus(),
+        gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+      });
+      useLayoutEffect(() => {
+        probe.current = value;
+      });
+      return (
+        <div data-testid="box" {...value.bind}>
+          <textarea ref={ref} aria-label="Message" />
+        </div>
+      );
+    }
+    render(<ComposerBox />);
+    await act(async () => undefined);
+    const box = screen.getByTestId('box');
+    const textarea = screen.getByRole('textbox', { name: 'Message' });
+    expect(document.activeElement).not.toBe(textarea);
+
+    down(box, 500, 'mouse');
+    await elapse(350);
+    await flush();
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('listening');
+
+    await elapse(50); // 400 ms from press
+    up(box);
+    await flush();
+
+    expect(document.activeElement).toBe(textarea);
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(holdLogs().map((event) => event.outcome)).toEqual(['hold_tap']);
+  });
+
+  it('keeps today’s too-short outcome on a plain release at 600 ms with nothing heard', async () => {
+    // Mouse (holdMs 350): 600 ms from press -> too-short, no tap.
+    const mouseEl = await mount({ gesture: () => MOUSE_HOLD_GESTURE });
+    down(mouseEl, 500, 'mouse');
+    await elapse(350);
+    await flush();
+    await elapse(0);
+    await flush();
+    await elapse(250); // 600 ms from press
+    up(mouseEl);
+    await flush();
+    expect(onTap).not.toHaveBeenCalled();
+    expect(hold.outcome).toBe('too-short');
+    expect(holdLogs().at(-1)?.outcome).toBe('too_short');
+    cleanup();
+
+    // Finger (holdMs 200): 600 ms from press -> too-short, no tap.
+    const touchEl = await mount();
+    down(touchEl, 500, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    await elapse(400); // 600 ms from press
+    up(touchEl);
+    await flush();
+    expect(onTap).not.toHaveBeenCalled();
+    expect(hold.outcome).toBe('too-short');
+    expect(holdLogs().at(-1)?.outcome).toBe('too_short');
+  });
+
+  it('keeps today’s outcome when a take has a prefix or prior take', async () => {
+    const BOX = new DOMRect(16, 768, 358, 60);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    const el = await mount({ arcAnchor: () => BOX, bounds: () => BOX });
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    await speak('保留的前缀');
+    const lockPt = { x: hold.geo!.rootLeft + hold.geo!.t.lock.x, y: hold.geo!.rootBottom - hold.geo!.t.lock.b };
+    move(el, lockPt.y, lockPt.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lockPt.x, clientY: lockPt.y });
+    expect(hold.phase).toBe('locked');
+
+    // Cancel and Undo -> resumed locked take carries prefixText; immediate Send (< 500 ms) delivers it.
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    await elapse(0);
+    await flush();
+    await elapse(100);
+    act(() => hold.sendLocked());
+    await act(async () => pipeline.takes[1].resolve(''));
+    await flush();
+    expect(onTap).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith('保留的前缀', { input: 'voice' });
+    expect(hold.outcome).toBe('sent');
+  });
+
+  it('on Desktop shell, converts 400 ms release to tap only when mic was already authorized, keeping asking on first prompt', async () => {
+    const key = 'avibe.voice.desktopMicOpened';
+    window.localStorage.removeItem(key);
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    try {
+      const mountFreshDesktop = async () => {
+        vi.resetModules();
+        const {
+          MOUSE_HOLD_GESTURE: freshMouseGesture,
+          useHoldToTalk: useFreshHoldToTalk,
+        } = await import('./useHoldToTalk');
+        function FreshDesktopHarness() {
+          const value = useFreshHoldToTalk({
+            send,
+            onTap,
+            gesture: (pointerType) => (pointerType === 'mouse' ? freshMouseGesture : {}),
+          });
+          useLayoutEffect(() => {
+            probe.current = value;
+          });
+          return <button type="button" data-testid="held" {...value.bind} />;
+        }
+        render(<FreshDesktopHarness />);
+        await act(async () => undefined);
+        return screen.getByTestId('held');
+      };
+
+      // First press without Desktop authorization marker: mic still starting at 400 ms -> asking (permission prompt).
+      pipeline.startMs = 200;
+      const el = await mountFreshDesktop();
+      down(el, 500, 'mouse');
+      await elapse(350);
+      await flush();
+      await elapse(50); // 400 ms, !current.started, !granted, !micOpenedBefore
+      up(el);
+      await flush();
+      expect(onTap).not.toHaveBeenCalled();
+      expect(hold.outcome).toBe('asking');
+      cleanup();
+
+      // With Desktop macOS authorized marker: mic still starting at 400 ms -> converts to tap!
+      Object.defineProperty(window, '__AVIBE_DESKTOP_MIC__', { configurable: true, value: 'authorized' });
+      const el2 = await mountFreshDesktop();
+      down(el2, 500, 'mouse');
+      await elapse(350);
+      await flush();
+      await elapse(50); // 400 ms, !current.started, micOpenedBefore() === true
+      up(el2);
+      await flush();
+      expect(onTap).toHaveBeenCalledTimes(1);
+      expect(hold.outcome).toBeNull();
+      expect(holdLogs().at(-1)?.outcome).toBe('hold_tap');
+    } finally {
+      window.localStorage.removeItem(key);
+      Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+      Reflect.deleteProperty(window, '__AVIBE_DESKTOP_MIC__');
+    }
   });
 });
