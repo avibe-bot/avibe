@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github/workflows/ios-optional-pr.yml"
 
-DEFAULT_FRAME_IDS = (
+SAMPLE_FRAME_IDS = (
     "composer/hold-glass/before-rc10-webkit,"
     "composer/hold-glass/after-holding-webkit,"
     "composer/hold-glass/after-locked-webkit,"
@@ -56,8 +57,8 @@ def test_design_frames_workflow_contract_and_credential_boundary() -> None:
 
     assert inputs["design_frame_ids"]["type"] == "string"
     assert inputs["design_frame_ids"]["required"] is False
-    assert inputs["design_frame_ids"]["default"] == DEFAULT_FRAME_IDS
-    assert DESIGN_FRAME_IDS_RE.fullmatch(inputs["design_frame_ids"]["default"])
+    assert inputs["design_frame_ids"]["default"] == ""
+    assert DESIGN_FRAME_IDS_RE.fullmatch(SAMPLE_FRAME_IDS)
 
     # Entire workflow stays credential-free: no environment or secrets references.
     assert "environment" not in wf
@@ -97,6 +98,18 @@ def test_design_frames_workflow_contract_and_credential_boundary() -> None:
             assert "inputs.design_frame_ids" not in run_body, (job_name, step.get("name"))
             assert "inputs.only_fixture_test" not in run_body, (job_name, step.get("name"))
 
+    # Checkout in design-frames must not persist GITHUB_TOKEN before untrusted npm ci / design:build.
+    df_checkouts = [s for s in df_job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+    assert len(df_checkouts) == 1
+    assert df_checkouts[0]["with"].get("persist-credentials") is False
+
+    # Build step chains commands explicitly (no silent set -e masking in `if ! (...)`) and validates frames.
+    build_run = _step_by_id(df_job, "build")["run"]
+    assert "cd ui && npm ci" in build_run
+    assert "cd ui && npm run design:build" in build_run
+    assert "ssrLoadModule('/design/registry.ts')" in build_run
+    assert "frame.hover" in build_run and "frame.press" in build_run and "frame.keyHold" in build_run
+
     # Exactly one upload-artifact step, restricted strictly to the frames PNG glob.
     uploads = [
         (idx, step)
@@ -131,21 +144,24 @@ def test_design_frames_workflow_contract_and_credential_boundary() -> None:
     "frame_ids,valid",
     [
         ("composer/hold-glass/before-rc10-webkit", True),
-        (DEFAULT_FRAME_IDS, True),
-        (",".join(f"frame-{i}" for i in range(8)), True),
-        ("a" + "b" * 80, True),
+        (SAMPLE_FRAME_IDS, True),
+        (",".join(f"group/frame-{i}" for i in range(8)), True),
+        ("a/" + "b" * 79, True),
         ("", False),
-        (",".join(f"frame-{i}" for i in range(9)), False),
-        ("a" + "b" * 81, False),
+        ("frame-without-slash", False),
+        ("composer/trailing-slash/", False),
+        ("composer//double-slash", False),
+        (",".join(f"group/frame-{i}" for i in range(9)), False),
+        ("a/" + "b" * 80, False),
         ("Composer/hold-glass/before", False),
-        ("/leading-slash", False),
-        ("-leading-dash", False),
+        ("/leading-slash/name", False),
+        ("-leading-dash/name", False),
         ("composer/../escape", False),
         ("composer/with space", False),
         ("composer/semi;id", False),
         ("composer/query?x=1", False),
-        ("frame-1,", False),
-        ("frame-1,,frame-2", False),
+        ("group/frame-1,", False),
+        ("group/frame-1,,group/frame-2", False),
     ],
 )
 def test_design_frames_prepare_id_regex_and_modes(tmp_path: Path, frame_ids: str, valid: bool) -> None:
@@ -190,7 +206,7 @@ def test_design_frames_prepare_ref_and_mutual_exclusion_guards(tmp_path: Path) -
         ref: str,
         design_frames: str,
         only_fixture: str = "",
-        frame_ids: str = DEFAULT_FRAME_IDS,
+        frame_ids: str = SAMPLE_FRAME_IDS,
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         gh_out = tmp_path / f"out-{abs(hash((ref, design_frames, only_fixture, frame_ids)))}"
         gh_out.unlink(missing_ok=True)
@@ -222,6 +238,11 @@ def test_design_frames_prepare_ref_and_mutual_exclusion_guards(tmp_path: Path) -
     for fixture_val in ("ShowHomeFixtureUITests.testShowHome", "   "):
         res, _ = run_dispatch(ref="refs/heads/master", design_frames="true", only_fixture=fixture_val)
         assert res.returncode != 0
+
+    # design_frames=true requires explicit non-empty design_frame_ids.
+    res, _ = run_dispatch(ref="refs/heads/ci/ios-design-frames", design_frames="true", frame_ids="")
+    assert res.returncode != 0
+    assert "explicit design_frame_ids" in res.stderr
 
     # design_frames=true requires a branch ref under refs/heads/.
     for bad_ref in ("refs/tags/v1.0.0", "refs/heads/", "refs/pull/1/merge"):
@@ -425,7 +446,7 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
     source_sha = "2f0faa2a76db1638170b7c746f2c9dab623bb9bd"
     frame_id = "composer/hold-glass/before-rc10-webkit"
 
-    # 1. Boot failure (wrong Xcode version) + cleanup prints exact closed lines.
+    # 1. Boot failure (wrong Xcode version) + missing xcodebuild (OSError) emit zero traceback stderr.
     rt_boot = tmp_path / "rt-boot"
     (rt_boot / "design-out").mkdir(parents=True)
     (rt_boot / "design-out" / "design.html").write_text("ok", encoding="utf-8")
@@ -438,12 +459,26 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
         "RUNNER_TEMP": str(rt_boot),
         "SOURCE_SHA": source_sha,
         "SOURCE_SHA_SHORT": source_sha[:12],
-        "DESIGN_FRAME_IDS": DEFAULT_FRAME_IDS,
+        "DESIGN_FRAME_IDS": SAMPLE_FRAME_IDS,
         "GITHUB_OUTPUT": str(tmp_path / "out-boot"),
     }
     cap_res = subprocess.run(["bash", "-e", "-c", capture_step["run"]], env=env_boot, capture_output=True, text=True)
     assert cap_res.returncode != 0
     assert cap_res.stdout == ""
+    assert cap_res.stderr == ""
+
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    py_dir = str(Path(sys.executable).parent)
+    env_missing = {
+        **env_boot,
+        "PATH": f"{empty_bin}:{py_dir}",
+    }
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    miss_res = subprocess.run([bash_bin, "-e", "-c", capture_step["run"]], env=env_missing, capture_output=True, text=True)
+    assert miss_res.returncode != 0
+    assert miss_res.stdout == ""
+    assert miss_res.stderr == ""
     clean_res = subprocess.run(
         ["bash", "-e", "-c", cleanup_step["run"]],
         env={
@@ -556,7 +591,7 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
                     "RUNNER_TEMP": str(rt),
                     "SOURCE_SHA": source_sha,
                     "SOURCE_SHA_SHORT": source_sha[:12],
-                    "DESIGN_FRAME_IDS": DEFAULT_FRAME_IDS,
+                    "DESIGN_FRAME_IDS": SAMPLE_FRAME_IDS,
                     **outcomes,
                 },
                 capture_output=True,
