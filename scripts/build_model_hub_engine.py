@@ -176,7 +176,7 @@ def _load_manifest(path: Path) -> dict[str, Any]:
 
 def _manifest_source(payload: Mapping[str, Any]) -> str:
     source = payload.get("source")
-    if source not in ALLOWED_SOURCES:
+    if not isinstance(source, str) or source not in ALLOWED_SOURCES:
         raise BuildError("Model Hub engine manifest source is invalid")
     return str(source)
 

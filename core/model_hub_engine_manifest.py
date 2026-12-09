@@ -150,7 +150,7 @@ def parse_release_manifest(manifest_bytes: bytes) -> ReleaseSpec:
     if payload.get("name") != "cliproxyapi":
         raise EngineManifestError("Model Hub engine manifest name must be cliproxyapi")
     source = payload.get("source")
-    if source not in ALLOWED_SOURCES:
+    if not isinstance(source, str) or source not in ALLOWED_SOURCES:
         raise EngineManifestError("Model Hub engine manifest source is invalid")
     if payload.get("license") != "MIT":
         raise EngineManifestError("Model Hub engine manifest license is invalid")

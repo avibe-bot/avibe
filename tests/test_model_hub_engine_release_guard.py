@@ -770,3 +770,14 @@ def test_unknown_source_manifest_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(guard.ReleaseGuardError, match="source is invalid"):
         guard.load_release_spec(manifest_path)
+
+
+@pytest.mark.parametrize("source", [["router-for-me/CLIProxyAPI"], {"name": "CLIProxyAPI"}, 7])
+def test_unhashable_or_non_string_source_is_rejected(tmp_path: Path, source) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["source"] = source
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(guard.ReleaseGuardError, match="source is invalid"):
+        guard.load_release_spec(manifest_path)
