@@ -711,8 +711,17 @@ def test_batch_budget_cancellation_and_lease_contention(slim_db) -> None:
     assert rest["truncated"] is False
 
 
+def _set_legacy_auto_vacuum_none(engine) -> None:
+    """Convert a fresh INCREMENTAL DB into a legacy auto_vacuum=NONE (0) DB."""
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.exec_driver_sql("PRAGMA auto_vacuum = NONE")
+        conn.exec_driver_sql("VACUUM")
+        assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
+
+
 def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrinks_online(slim_db) -> None:
     engine, db_path = slim_db
+    _set_legacy_auto_vacuum_none(engine)
     with engine.begin() as conn:
         # Simulate historical DB with the 3 orphan legacy indexes on agent_runs.
         conn.exec_driver_sql(
@@ -799,6 +808,7 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
 
 def test_retention_maybe_compact_also_upgrades_auto_vacuum_to_incremental(slim_db) -> None:
     engine, _ = slim_db
+    _set_legacy_auto_vacuum_none(engine)
     old_ts = _iso(_NOW - timedelta(days=90))
     with engine.begin() as conn:
         for i in range(40):
@@ -1177,6 +1187,7 @@ def test_pass_b2_skips_non_shrinking_empty_catalogs_and_rejects_nan() -> None:
 
 def test_offline_compact_defers_on_low_disk_without_dropping_orphan_indexes(slim_db) -> None:
     engine, _ = slim_db
+    _set_legacy_auto_vacuum_none(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_background_runs_status ON agent_runs (status)"
@@ -1306,10 +1317,11 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
     with engine.connect() as conn:
         assert list(sqlite_slimming._iter_vault_audit_candidates(conn)) == []
 
-    # 2. Switch DB to INCREMENTAL, allocate >100 free pages, and verify a single
-    # run_incremental_vacuum(max_pages=50) reclaims all 50 pages (not just 1).
-    res = sqlite_slimming.run_slim(engine, compact=True, free_space_margin_bytes=0, now=_NOW)
-    assert res["compaction"]["auto_vacuum_after"] == 2
+    # 2. Brand-new DBs already default to INCREMENTAL (2): allocate >100 free pages
+    # without any offline VACUUM, and verify a single run_incremental_vacuum(max_pages=50)
+    # reclaims all 50 pages (not just 1).
+    with engine.connect() as conn:
+        assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
 
     with engine.begin() as conn:
         for i in range(150):
@@ -1333,3 +1345,259 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
     assert inc["status"] == "reclaimed"
     assert inc["reclaimed_pages"] == 50
     assert inc["freelist_after"] == freelist_before - 50
+
+
+def test_fresh_databases_default_to_incremental_and_shrink_online_without_vacuum(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. Brand-new DB created via ensure_sqlite_state / run_migrations starts with INCREMENTAL (2).
+    home = tmp_path / "fresh-home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    importer.reset_ensured_sqlite_state()
+    db.dispose_cached_sqlite_engines()
+    importer.ensure_sqlite_state()
+    db_path = paths.get_sqlite_state_path()
+    engine = db.create_sqlite_engine(db_path)
+    try:
+        with engine.connect() as conn:
+            assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
+
+        # Grow the DB with archived thinking signatures and prove online slimming +
+        # incremental_vacuum shrinks the SQLite file on disk with ZERO offline VACUUM.
+        with engine.begin() as conn:
+            _insert_session(conn, "ses_fresh_inc", status="archived", last_active_at=_NOW)
+            for i in range(60):
+                _insert_message(
+                    conn,
+                    f"m_fresh_{i}",
+                    "ses_fresh_inc",
+                    context_seq=i + 1,
+                    content_json=_response_content_json(thinking_sig=f"F{i}_" + "X" * 8000),
+                )
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        size_after_growth = db_path.stat().st_size
+
+        def _forbid_offline_compact(*args, **kwargs):
+            pytest.fail("online slimming must never run offline VACUUM")
+
+        monkeypatch.setattr(sqlite_slimming, "_offline_compact", _forbid_offline_compact)
+        res = sqlite_slimming.run_slim(engine, compact=False, now=_NOW)
+        assert res["status"] == "ok"
+        assert res["modified_rows"] == 60
+        assert res["compaction"]["status"] == "not_attempted"
+        assert res["incremental_reclaimed_pages"] > 0
+        assert db_path.stat().st_size < size_after_growth
+    finally:
+        engine.dispose()
+        db.dispose_cached_sqlite_engines()
+        importer.reset_ensured_sqlite_state()
+
+    # 2. Brand-new DB created directly via create_sqlite_engine (missing or 0-byte) also gets INCREMENTAL (2).
+    for name, precreate_empty in (("direct_new.sqlite", False), ("direct_empty.sqlite", True)):
+        direct_path = tmp_path / name
+        if precreate_empty:
+            direct_path.touch()
+            assert direct_path.stat().st_size == 0
+        direct_engine = db.create_sqlite_engine(direct_path)
+        try:
+            with direct_engine.begin() as conn:
+                conn.exec_driver_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.exec_driver_sql("INSERT INTO t (body) VALUES ('hello')")
+            with direct_engine.connect() as conn:
+                assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
+        finally:
+            direct_engine.dispose()
+
+
+def test_existing_auto_vacuum_none_db_left_untouched_on_open_and_readonly(slim_db) -> None:
+    from storage import migrations
+
+    engine, db_path = slim_db
+    _set_legacy_auto_vacuum_none(engine)
+    engine.dispose()
+    db.dispose_cached_sqlite_engines()
+
+    # Re-running migrations on an already-populated auto_vacuum=0 DB must not touch auto_vacuum.
+    migrations.run_migrations(db_path)
+
+    # Opening writable and read-only engines on an existing populated DB must leave auto_vacuum=0 untouched.
+    rw_engine = db.create_sqlite_engine(db_path)
+    ro_engine = db.create_sqlite_engine(db_path, read_only=True)
+    try:
+        with rw_engine.connect() as conn:
+            assert int(conn.exec_driver_sql("PRAGMA page_count").scalar() or 0) > 0
+            assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
+        with ro_engine.connect() as conn:
+            assert int(conn.exec_driver_sql("PRAGMA query_only").scalar() or 0) == 1
+            assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
+    finally:
+        rw_engine.dispose()
+        ro_engine.dispose()
+
+
+def test_run_scheduled_online_slim_fail_closed_throttle_and_bounded_budget(slim_db, monkeypatch) -> None:
+    engine, _ = slim_db
+    policy_cls = agent_events_retention.RetentionPolicy
+
+    with engine.begin() as conn:
+        # 20-day-old background session (must stay intact when policy.days=7 because floor is 30).
+        _insert_session(
+            conn,
+            "ses_bg_20d",
+            status="active",
+            visibility="background",
+            last_active_at=_NOW - timedelta(days=20),
+        )
+        _insert_message(
+            conn,
+            "m_bg_20d",
+            "ses_bg_20d",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="KEEP20_" + "A" * 500),
+        )
+        # 45-day-old background session (eligible when effective inactive_background_days=30,
+        # preserved when policy.days=60).
+        _insert_session(
+            conn,
+            "ses_bg_45d",
+            status="active",
+            visibility="background",
+            last_active_at=_NOW - timedelta(days=45),
+        )
+        _insert_message(
+            conn,
+            "m_bg_45d",
+            "ses_bg_45d",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="SLIM45_" + "B" * 500),
+        )
+
+    def _forbid_offline_compact(*args, **kwargs):
+        pytest.fail("scheduled online slimming must never run offline VACUUM")
+
+    monkeypatch.setattr(sqlite_slimming, "_offline_compact", _forbid_offline_compact)
+
+    # 1. Fail-closed checks: None, disabled, recovered, malformed days, pre-cancelled.
+    assert sqlite_slimming.run_scheduled_online_slim(engine, policy=None, now=_NOW) == {
+        "status": "disabled",
+        "reason": "policy_unavailable",
+    }
+    assert sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy_cls(enabled=False, days=30, recovered=False), now=_NOW
+    ) == {"status": "disabled", "reason": "policy_disabled"}
+    assert sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy_cls(enabled=True, days=30, recovered=True), now=_NOW
+    ) == {"status": "disabled", "reason": "policy_recovered"}
+    for bad_days in ("30", 0, -5, True, 1_000_000):
+        assert sqlite_slimming.run_scheduled_online_slim(
+            engine,
+            policy=SimpleNamespace(enabled=True, days=bad_days, recovered=False),
+            now=_NOW,
+        ) == {"status": "disabled", "reason": "invalid_policy_days"}
+
+    cancelled = threading.Event()
+    cancelled.set()
+    assert sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=30, recovered=False),
+        now=_NOW,
+        cancel_event=cancelled,
+    ) == {"status": "cancelled"}
+
+    with engine.connect() as conn:
+        assert sqlite_slimming.get_last_run(conn) is None
+        assert "SLIM45_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_bg_45d")).scalar_one()
+
+    # 2. policy.days=60 -> inactive_background_days=60, so 45-day-old session stays untouched,
+    # marker is written, and a repeat within 24h is throttled.
+    first = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=60, recovered=False),
+        now=_NOW,
+        max_batches=10,
+    )
+    assert first["status"] == "ok"
+    assert first["inactive_background_days"] == 60
+    assert first["modified_rows"] == 0
+    assert first["compaction"]["status"] == "not_attempted"
+
+    throttled = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=7, recovered=False),
+        now=_NOW + timedelta(hours=23),
+        max_batches=10,
+    )
+    assert throttled["status"] == "throttled"
+    assert throttled["last_run"] is not None
+
+    # 3. After 24h with policy.days=7 -> effective inactive_background_days=max(30, 7)=30:
+    # 45-day-old background session IS slimmed while 20-day-old stays intact!
+    next_day = _NOW + timedelta(hours=24, minutes=1)
+    second = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=7, recovered=False),
+        now=next_day,
+        max_batches=10,
+    )
+    assert second["status"] == "ok"
+    assert second["inactive_background_days"] == 30
+    assert second["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "KEEP20_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_bg_20d")).scalar_one()
+        assert "SLIM45_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_bg_45d")).scalar_one()
+
+    # 4. Bounded budget: max_batches caps work per scheduled run and records truncated=True.
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_budget", status="archived", last_active_at=_NOW)
+        for i in range(5):
+            _insert_message(
+                conn,
+                f"m_budget_{i}",
+                "ses_budget",
+                context_seq=i + 1,
+                content_json=_response_content_json(thinking_sig=f"BUDGET{i}_" + "C" * 500),
+            )
+    day_three = next_day + timedelta(hours=24, minutes=5)
+    real_run_slim = sqlite_slimming.run_slim
+
+    def _small_batch_run_slim(eng, **kwargs):
+        kwargs["batch_rows"] = 2
+        return real_run_slim(eng, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "run_slim", _small_batch_run_slim)
+    bounded = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=30, recovered=False),
+        now=day_three,
+        max_batches=1,
+    )
+    assert bounded["status"] == "ok"
+    assert bounded["batches"] == 1
+    assert bounded["modified_rows"] == 2
+    assert bounded["truncated"] is True
+    monkeypatch.setattr(sqlite_slimming, "run_slim", real_run_slim)
+
+    # 5. TOCTOU race: if another runner writes the marker right before lease acquisition,
+    # the post-lease recheck throttles cleanly and releases the lease.
+    day_four = day_three + timedelta(hours=24, minutes=5)
+    real_acquire = sqlite_slimming.try_acquire_lease
+
+    def _acquire_after_peer_finished(conn, *, now=None):
+        sqlite_slimming._write_meta(
+            conn,
+            sqlite_slimming.SLIM_MARKER_KEY,
+            {"finished_at": _iso(day_four - timedelta(minutes=1))},
+            now=day_four - timedelta(minutes=1),
+        )
+        return real_acquire(conn, now=now)
+
+    monkeypatch.setattr(sqlite_slimming, "try_acquire_lease", _acquire_after_peer_finished)
+    raced = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=30, recovered=False),
+        now=day_four,
+    )
+    assert raced["status"] == "throttled"
+    with engine.connect() as conn:
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_LEASE_KEY) is None

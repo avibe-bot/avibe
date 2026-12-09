@@ -76,6 +76,9 @@ MAX_INACTIVE_BACKGROUND_DAYS = 365_000
 LEASE_TTL_SECONDS = 3600
 LEASE_HEARTBEAT_SECONDS = 60
 
+MIN_RUN_INTERVAL_SECONDS = 24 * 3600
+SCHEDULED_MAX_BATCHES = 10
+
 SLIM_LEASE_KEY = "sqlite_slimming.lease"
 SLIM_MARKER_KEY = "sqlite_slimming.last_run"
 
@@ -374,6 +377,25 @@ def get_last_run(conn: Connection) -> Optional[dict[str, Any]]:
     if "state_meta" not in _existing_tables(conn):
         return None
     return _read_meta(conn, SLIM_MARKER_KEY)
+
+
+def should_run(
+    conn: Connection,
+    *,
+    now: Optional[datetime] = None,
+    min_interval_seconds: int = MIN_RUN_INTERVAL_SECONDS,
+) -> bool:
+    """Return True when the daily online slimming cadence is due."""
+    last = get_last_run(conn)
+    if not last:
+        return True
+    finished = _parse_iso(last.get("finished_at"))
+    if finished is None:
+        return True
+    moment = now or _utc_now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc) - finished >= timedelta(seconds=min_interval_seconds)
 
 
 def try_acquire_lease(conn: Connection, *, now: Optional[datetime] = None) -> Optional[str]:
@@ -1916,6 +1938,7 @@ def run_slim(
     free_space_margin_bytes: int = VACUUM_FREE_SPACE_MARGIN_BYTES,
     wal_checkpoint: Optional[Callable[[Engine], tuple]] = None,
     disk_usage: Optional[Callable[[str], Any]] = None,
+    min_run_interval_seconds: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run bounded, idempotent SQLite slimming passes serialized via ``state_meta``."""
     days = validate_inactive_background_days(inactive_background_days)
@@ -1923,11 +1946,23 @@ def run_slim(
         validate_max_batches(max_batches)
     if isinstance(batch_rows, bool) or not isinstance(batch_rows, int) or batch_rows < 1:
         raise ValueError("batch_rows must be a positive integer")
+    if min_run_interval_seconds is not None and (
+        isinstance(min_run_interval_seconds, bool)
+        or not isinstance(min_run_interval_seconds, int)
+        or min_run_interval_seconds < 0
+    ):
+        raise ValueError("min_run_interval_seconds must be a non-negative integer")
 
     moment = now or _utc_now()
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     cutoff = _cutoff_moment(days, now=moment)
+
+    if min_run_interval_seconds is not None:
+        with engine.connect() as conn:
+            last_run = get_last_run(conn)
+            if not should_run(conn, now=moment, min_interval_seconds=min_run_interval_seconds):
+                return {"status": "throttled", "last_run": last_run}
 
     with engine.begin() as conn:
         token = try_acquire_lease(conn, now=moment)
@@ -1944,6 +1979,10 @@ def run_slim(
         cancel_event=cancel_event,
     )
     try:
+        if min_run_interval_seconds is not None:
+            with engine.connect() as read_conn:
+                if not should_run(read_conn, now=moment, min_interval_seconds=min_run_interval_seconds):
+                    return {"status": "throttled", "last_run": get_last_run(read_conn)}
         with engine.connect() as read_conn:
             tables = _existing_tables(read_conn)
             indexes = _existing_indexes(read_conn)
@@ -2136,3 +2175,43 @@ def run_slim(
     finally:
         with engine.begin() as conn:
             release_lease(conn, token)
+
+
+def run_scheduled_online_slim(
+    engine: Engine,
+    *,
+    policy: Any,
+    now: Optional[datetime] = None,
+    cancel_event: Optional[threading.Event] = None,
+    max_batches: int = SCHEDULED_MAX_BATCHES,
+) -> dict[str, Any]:
+    """Run one bounded, daily-throttled online slimming pass for background maintenance.
+
+    Fails closed when ``policy`` is missing, recovered, disabled, or carries an
+    invalid retention window. Never runs offline ``VACUUM`` (``compact=False``).
+    """
+    validate_max_batches(max_batches)
+    if cancel_event is not None and cancel_event.is_set():
+        return {"status": "cancelled"}
+    if policy is None:
+        return {"status": "disabled", "reason": "policy_unavailable"}
+    if getattr(policy, "recovered", True) is not False:
+        return {"status": "disabled", "reason": "policy_recovered"}
+    if getattr(policy, "enabled", None) is not True:
+        return {"status": "disabled", "reason": "policy_disabled"}
+    days = getattr(policy, "days", None)
+    if (
+        isinstance(days, bool)
+        or not isinstance(days, int)
+        or not 1 <= days <= MAX_INACTIVE_BACKGROUND_DAYS
+    ):
+        return {"status": "disabled", "reason": "invalid_policy_days"}
+    return run_slim(
+        engine,
+        inactive_background_days=max(DEFAULT_INACTIVE_BACKGROUND_DAYS, days),
+        max_batches=max_batches,
+        compact=False,
+        now=now,
+        cancel_event=cancel_event,
+        min_run_interval_seconds=MIN_RUN_INTERVAL_SECONDS,
+    )

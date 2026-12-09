@@ -2481,12 +2481,47 @@ class Controller:
         config = self._agent_events_retention_config()
         if config is None:
             return {"status": "disabled"}
-        return agent_events_retention.run_once(
+        retention_result = agent_events_retention.run_once(
             engine,
             retention_days=int(config["days"]),
             compact=False,
             cancel_event=cancel_event,
         )
+        if cancel_event is None or not cancel_event.is_set():
+            try:
+                from storage import sqlite_slimming
+                from storage.agent_events_retention import RetentionPolicy
+
+                slim_policy = RetentionPolicy(
+                    enabled=True,
+                    days=config["days"],
+                    recovered=False,
+                )
+                slim_result = sqlite_slimming.run_scheduled_online_slim(
+                    engine,
+                    policy=slim_policy,
+                    cancel_event=cancel_event,
+                    max_batches=sqlite_slimming.SCHEDULED_MAX_BATCHES,
+                )
+                if slim_result.get("status") == "ok" and (
+                    slim_result.get("modified_rows") or slim_result.get("incremental_reclaimed_pages")
+                ):
+                    logger.info(
+                        "SQLite online slimming ok: modified=%s saved_bytes=%s reclaimed_pages=%s truncated=%s",
+                        slim_result.get("modified_rows"),
+                        slim_result.get("saved_bytes"),
+                        slim_result.get("incremental_reclaimed_pages"),
+                        slim_result.get("truncated"),
+                    )
+            except Exception as exc:
+                original = getattr(exc, "orig", exc)
+                code = getattr(original, "sqlite_errorcode", None)
+                logger.warning(
+                    "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
+                    type(original).__name__,
+                    code if type(code) is int else None,
+                )
+        return retention_result
 
     def _run_sqlite_backup_expiry_pass(self, cancel_event=None, *, at_start: bool = False) -> dict:
         import os
