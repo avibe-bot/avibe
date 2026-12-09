@@ -1280,20 +1280,21 @@ def _install_wheel(wheel: Path, venv: Path) -> Path:
 def _compact_middle_version(wheel: dict) -> str:
     if (wheel.get('tag'), wheel.get('name'), wheel.get('digest')) == (COMPACT_RC_TAG, COMPACT_RC_WHEEL, COMPACT_RC_DIGEST):
         return '3.2.12rc9'
-    if (wheel.get('tag') == STRICT_PREDECESSOR and wheel.get('name') == 'avibe_os-3.2.12-py3-none-any.whl'
-            and re.fullmatch(r'sha256:[0-9a-f]{64}', wheel.get('digest') or '')):
-        return '3.2.12'
     raise RuntimeError('Wrong published compact middle wheel: ' + str(wheel))
 
 
 def _compact_middle_release(repo: str) -> dict:
-    stable = _published_3212(repo)
-    if stable is not None:
-        return stable
-    release, _ = _github_releases(repo, f'/tags/{COMPACT_RC_TAG}')
+    # The middle must write long forms at epoch 4. A later stable is not a substitute.
+    required = f'The pinned pre-release {COMPACT_RC_TAG} and its wheel must stay published.'
+    try:
+        release, _ = _github_releases(repo, f'/tags/{COMPACT_RC_TAG}')
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError(required) from exc
+        raise
     if (release.get('tag_name') != COMPACT_RC_TAG or not release.get('published_at')
             or release.get('draft') is not False or release.get('prerelease') is not True):
-        raise RuntimeError(f'Compact fall-back requires the published {COMPACT_RC_TAG} prerelease')
+        raise RuntimeError(required)
     return release
 
 

@@ -131,6 +131,7 @@ def test_compact_report_requires_exact_head_and_published_wheel(tmp_path, capsys
     wheel = _rc9()
     good = {'status': 'passed', 'head': head, 'wheel': wheel, 'predecessor': 'v3.2.11', 'history_refusal': 'v3.2.11'}
     for delta in [{'status': 'not proved'}, {'head': 'c' * 40}, {'history_refusal': None},
+                  {'wheel': {'tag': 'v3.2.12', 'name': 'avibe_os-3.2.12-py3-none-any.whl', 'digest': 'sha256:' + 'b' * 64}},
                   {'wheel': {**wheel, 'tag': 'gh-v3.2.12rc8'}}, {'wheel': {**wheel, 'digest': 'sha256:' + 'b' * 64}},
                   {'wheel': {**wheel, 'name': 'avibe_os-3.2.12rc8-py3-none-any.whl'}}]:
         path.write_text(json.dumps({**good, **delta}))
@@ -142,15 +143,13 @@ def test_compact_report_requires_exact_head_and_published_wheel(tmp_path, capsys
 
 
 @pytest.mark.parametrize('case', ['reuse', 'history predecessor', 'newer predecessor', 'replaced asset', 'stable',
-    'both missing', 'wrong tag', 'wrong digest', 'wrong name', 'stable unavailable'])
+    'rc9 missing', 'wrong tag', 'wrong digest', 'wrong name', 'transport error'])
 def test_compact_bootstrap_selects_and_installs_only_authenticated_middle(tmp_path, monkeypatch, case):
     middle = _rc9()
     predecessor = {**middle, 'tag': {'history predecessor': 'v3.2.11', 'newer predecessor': 'gh-v3.2.12rc10'}.get(case, middle['tag'])}
     if case == 'replaced asset':
         predecessor['asset_id'] += 1
-    if case == 'stable':
-        middle.update(tag='v3.2.12', name='avibe_os-3.2.12-py3-none-any.whl', digest='sha256:' + 'b' * 64)
-    release = _release(middle['tag'], 'published', prerelease=case != 'stable', id=17,
+    release = _release(middle['tag'], 'published', prerelease=True, id=17,
                        assets=[{'name': middle['name'], 'id': 23, 'digest': middle['digest']}])
     if case == 'wrong tag':
         release['tag_name'] = 'gh-v3.2.12rc8'
@@ -158,19 +157,30 @@ def test_compact_bootstrap_selects_and_installs_only_authenticated_middle(tmp_pa
         release['assets'][0]['name'] = 'other.whl'
     if case == 'wrong digest':
         release['assets'][0]['digest'] = 'sha256:' + '1' * 64
+    published = {'/tags/gh-v3.2.12rc9': release}
+    if case in ('stable', 'rc9 missing'):
+        stable = _release('v3.2.12', 'published later', prerelease=False, id=18, assets=[
+            {'name': 'avibe_os-3.2.12-py3-none-any.whl', 'id': 24, 'digest': 'sha256:' + 'b' * 64}])
+        published['/tags/v3.2.12'] = stable
+        predecessor = contract._published_wheel_identity(stable, 'predecessor')
+    if case == 'rc9 missing':
+        del published['/tags/gh-v3.2.12rc9']
     lookups, installs = [], []
     def lookup(repo, tail):
         lookups.append(tail)
-        if case == 'both missing' or (tail == '/tags/v3.2.12' and case != 'stable'):
-            raise HTTPError('url', 503 if case == 'stable unavailable' else 404, 'lookup failed', None, None)
-        return release, ''
+        if case == 'transport error' or tail not in published:
+            raise HTTPError('url', 503 if case == 'transport error' else 404, 'lookup failed', None, None)
+        return published[tail], ''
     monkeypatch.setattr(contract, '_github_releases', lookup)
     def download(repo, selected, work, *, role):
         assert selected == release and role == 'compact-middle'
         return work / middle['name'], contract._published_wheel_identity(selected, role)
     monkeypatch.setattr(contract, '_published_wheel', download)
     monkeypatch.setattr(contract, '_install_wheel', lambda path, env: installs.append((path.name, env.name)))
-    if case in ('both missing', 'stable unavailable'):
+    if case == 'rc9 missing':
+        with pytest.raises(RuntimeError, match=r'The pinned pre-release gh-v3\.2\.12rc9 and its wheel must stay published\.'):
+            contract._install_compact_middle('test/repo', tmp_path, predecessor)
+    elif case == 'transport error':
         with pytest.raises(HTTPError):
             contract._install_compact_middle('test/repo', tmp_path, predecessor)
     elif case.startswith('wrong') or case == 'replaced asset':
@@ -178,7 +188,7 @@ def test_compact_bootstrap_selects_and_installs_only_authenticated_middle(tmp_pa
             contract._install_compact_middle('test/repo', tmp_path, predecessor)
     else:
         assert contract._install_compact_middle('test/repo', tmp_path, predecessor) == middle
-    assert lookups == ['/tags/v3.2.12'] + ([] if case in ('stable', 'stable unavailable') else ['/tags/gh-v3.2.12rc9'])
+    assert lookups == ['/tags/gh-v3.2.12rc9']
     assert installs == ([(middle['name'], 'compact-middle')] if case in ('stable', 'history predecessor', 'newer predecessor') else [])
 
 
