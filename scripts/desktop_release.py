@@ -878,11 +878,37 @@ _READBACK_RETRY_BACKOFFS = (2.0, 6.0)
 _READBACK_CHUNK_SIZE = 1024 * 1024
 
 
+class _AssetSizeLimitError(ValueError):
+    """Raised when a streamed remote release asset exceeds its expected byte size."""
+
+
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlparse(newurl)
+    @staticmethod
+    def _validate_https_url(url: str) -> None:
+        parsed = urllib.parse.urlparse(url)
         if parsed.scheme != "https" or not parsed.netloc:
             raise ValueError("Refusing non-HTTPS release asset redirect")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Validate the raw Location header before HTTPRedirectHandler runs
+        # urljoin(), so relative (/...), protocol-relative (//...), non-HTTPS,
+        # and legacy URI-only redirects are rejected fail-closed.
+        if hasattr(headers, "get_all"):
+            locations = headers.get_all("location") or []
+        else:
+            locations = [v for k, v in headers.items() if k.lower() == "location"]
+        if len(locations) != 1 or not isinstance(locations[0], str):
+            raise ValueError("Refusing non-HTTPS release asset redirect")
+        raw_location = locations[0].strip()
+        if not raw_location or any(ch.isspace() or ord(ch) < 0x20 for ch in raw_location):
+            raise ValueError("Refusing non-HTTPS release asset redirect")
+        self._validate_https_url(raw_location)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._validate_https_url(newurl)
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is not None:
             for header_map in (redirected.headers, redirected.unredirected_hdrs):
@@ -919,7 +945,7 @@ def _validated_asset_api_url(asset: dict, repo: str) -> str | None:
     return f"https://api.github.com/repos/{repo}/releases/assets/{match.group(1)}"
 
 
-def _stream_remote_asset_digest(api_url: str, token: str) -> tuple[str, int]:
+def _stream_remote_asset_digest(api_url: str, token: str, *, max_bytes: int) -> tuple[str, int]:
     opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     total_retries = len(_READBACK_RETRY_BACKOFFS)
     for attempt in range(total_retries + 1):
@@ -932,9 +958,16 @@ def _stream_remote_asset_digest(api_url: str, token: str) -> tuple[str, int]:
             with opener.open(request, timeout=_READBACK_TIMEOUT_SECONDS) as response:
                 result = hashlib.sha256()
                 total_bytes = 0
-                while block := response.read(_READBACK_CHUNK_SIZE):
+                while block := response.read(min(_READBACK_CHUNK_SIZE, max_bytes - total_bytes + 1)):
                     total_bytes += len(block)
+                    if total_bytes > max_bytes:
+                        raise _AssetSizeLimitError("Remote desktop asset exceeds expected size")
                     result.update(block)
+                # http.client.HTTPResponse can return EOF cleanly when a CDN drops
+                # a Content-Length stream early; surface it as a retryable IncompleteRead.
+                remaining = getattr(response, "length", None)
+                if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining > 0:
+                    raise http.client.IncompleteRead(b"", remaining)
                 return result.hexdigest(), total_bytes
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError):
@@ -998,7 +1031,12 @@ def _verify_remote_assets(
         def verify_one(path: Path) -> Path:
             api_url = direct_urls[path]
             assert api_url is not None
-            actual_digest, actual_size = _stream_remote_asset_digest(api_url, token)
+            try:
+                actual_digest, actual_size = _stream_remote_asset_digest(
+                    api_url, token, max_bytes=expected_sizes[path],
+                )
+            except _AssetSizeLimitError as exc:
+                raise ValueError(f"{error_prefix}: {path.name}") from exc
             if actual_size != expected_sizes[path] or actual_digest != expected_digests[path]:
                 raise ValueError(f"{error_prefix}: {path.name}")
             return path

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from email.message import Message
+import http.client
 import io
 import json
 import shutil
@@ -72,39 +74,102 @@ def test_stage2_checkouts_stay_shallow_sparse_and_pinned():
     assert attach_step["env"]["CARGO_PROFILE_DEV_DEBUG"] == "0"
 
 
-def test_redirect_handler_enforces_https_and_strips_authorization():
-    """Direct API asset readback rejects HTTP/relative redirects and never forwards Authorization."""
-    handler = release._HttpsOnlyRedirectHandler()
-    req = urllib.request.Request(
-        "https://api.github.com/repos/avibe-bot/avibe/releases/assets/123",
-        headers={"Accept": "application/octet-stream"},
-    )
-    req.add_unredirected_header("Authorization", "Bearer secret-token")
+def _http_headers(*pairs: tuple[str, str]) -> Message:
+    msg = Message()
+    for key, value in pairs:
+        msg.add_header(key, value)
+    return msg
 
-    redirected = handler.redirect_request(
-        req, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/signed-object",
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_redirect_handler_enforces_https_on_raw_location_and_strips_authorization(code: int):
+    """Real urllib redirect entrypoints reject relative, protocol-relative, URI-only, and non-HTTPS redirects."""
+    handler = release._HttpsOnlyRedirectHandler()
+    forwarded: list[urllib.request.Request] = []
+
+    class _Parent:
+        def open(self, req, timeout=None):
+            forwarded.append(req)
+            return _FakeResponse(b"ok")
+
+    handler.add_parent(_Parent())
+    method = getattr(handler, f"http_error_{code}")
+
+    def _make_req() -> urllib.request.Request:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/avibe-bot/avibe/releases/assets/123",
+            headers={"Accept": "application/octet-stream"},
+        )
+        req.timeout = 30
+        req.add_unredirected_header("Authorization", "Bearer secret-token")
+        return req
+
+    response = method(
+        _make_req(),
+        io.BytesIO(b""),
+        code,
+        "Redirect",
+        _http_headers(("Location", "https://release-assets.githubusercontent.com/signed-object")),
     )
-    assert redirected is not None
+    assert response.read() == b"ok"
+    assert len(forwarded) == 1
+    redirected = forwarded[0]
     assert redirected.full_url == "https://release-assets.githubusercontent.com/signed-object"
     assert all(k.lower() != "authorization" for k in redirected.headers)
     assert all(k.lower() != "authorization" for k in redirected.unredirected_hdrs)
 
-    for unsafe in (
-        "http://release-assets.githubusercontent.com/signed-object",
-        "/relative/path",
-        "file:///etc/passwd",
-        "ftp://example.invalid/asset",
+    for bad_headers in (
+        _http_headers(("Location", "/relative/path")),
+        _http_headers(("Location", "//evil.example/asset")),
+        _http_headers(("Location", "http://release-assets.githubusercontent.com/signed-object")),
+        _http_headers(("Location", "file:///etc/passwd")),
+        _http_headers(("Location", "https://")),
+        _http_headers(("URI", "https://release-assets.githubusercontent.com/signed-object")),
+        _http_headers(
+            ("Location", "https://release-assets.githubusercontent.com/one"),
+            ("Location", "https://release-assets.githubusercontent.com/two"),
+        ),
     ):
         with pytest.raises(ValueError, match="non-HTTPS"):
-            handler.redirect_request(req, None, 302, "Found", {}, unsafe)
+            method(_make_req(), io.BytesIO(b""), code, "Redirect", bad_headers)
+    assert len(forwarded) == 1
 
 
 class _FakeResponse(io.BytesIO):
+    def __init__(self, data: bytes, *, remaining_after_eof: int | None = None):
+        super().__init__(data)
+        self._remaining_after_eof = remaining_after_eof
+        self.length = len(data) + (remaining_after_eof or 0) if remaining_after_eof is not None else None
+
+    def read(self, size: int | None = -1) -> bytes:
+        chunk = super().read(size)
+        if self.length is not None:
+            self.length = max(self._remaining_after_eof or 0, self.length - len(chunk))
+        return chunk
+
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
         self.close()
+        return False
+
+
+class _OversizedStreamResponse:
+    """Yields bounded chunks indefinitely and records how many reads the caller attempted."""
+
+    def __init__(self, chunk: bytes):
+        self._chunk = chunk
+        self.reads = 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        self.reads += 1
+        return self._chunk if size is None or size < 0 else self._chunk[:size]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
         return False
 
 
@@ -245,6 +310,9 @@ def test_stage_verifies_once_and_reads_back_all_assets_in_parallel(tmp_path: Pat
     [
         "corrupt-byte",
         "truncated",
+        "oversized-stream",
+        "premature-eof",
+        "premature-eof-exhausted",
         "starter-state",
         "duplicate-asset",
         "transient-502",
@@ -256,7 +324,7 @@ def test_stage_verifies_once_and_reads_back_all_assets_in_parallel(tmp_path: Pat
 def test_stage_parallel_readback_fails_closed_on_tampering_state_and_bad_api_urls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
 ):
-    """Parallel readback fails closed on corruption, incomplete state, duplicates, HTTP errors, and bad URLs."""
+    """Parallel readback fails closed on corruption, size-limit, EOF, state, duplicates, HTTP errors, and bad URLs."""
     directory = assemble_assets(tmp_path)
     monkeypatch.setenv("GH_TOKEN", "test-stage-token")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
@@ -282,6 +350,7 @@ def test_stage_parallel_readback_fails_closed_on_tampering_state_and_bad_api_url
         remote_bytes[target_name] = bytes([raw[0] ^ 1]) + raw[1:]
 
     attempts: dict[str, int] = {}
+    oversized_streams: list[_OversizedStreamResponse] = []
     lock = threading.Lock()
     opener_called = False
 
@@ -298,6 +367,15 @@ def test_stage_parallel_readback_fails_closed_on_tampering_state_and_bad_api_url
         if fault == "permanent-404" and name == target_name:
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
         data = remote_store[name]
+        if fault == "oversized-stream" and name == target_name:
+            stream = _OversizedStreamResponse(data + b"X" * 64)
+            with lock:
+                oversized_streams.append(stream)
+            return stream
+        if fault == "premature-eof" and name == target_name and count == 1:
+            return _FakeResponse(data[:-1], remaining_after_eof=1)
+        if fault == "premature-eof-exhausted" and name == target_name:
+            return _FakeResponse(data[:-1], remaining_after_eof=1)
         if fault == "corrupt-byte" and name == target_name:
             data = bytes([data[0] ^ 1]) + data[1:]
         elif fault == "truncated" and name == target_name:
@@ -313,10 +391,19 @@ def test_stage_parallel_readback_fails_closed_on_tampering_state_and_bad_api_url
         opener_fn=opener_fn,
     )
 
-    if fault == "transient-502":
+    if fault in {"transient-502", "premature-eof"}:
         release.stage(directory, TAG, SOURCE, "avibe-bot/avibe", updater_enabled=False)
         assert attempts[target_name] == 2
         assert gh_downloads == []
+    elif fault == "premature-eof-exhausted":
+        with pytest.raises(http.client.IncompleteRead):
+            release.stage(directory, TAG, SOURCE, "avibe-bot/avibe", updater_enabled=False)
+        assert attempts[target_name] == 3
+    elif fault == "oversized-stream":
+        with pytest.raises(ValueError, match=f"Uploaded desktop asset differs: {target_name}"):
+            release.stage(directory, TAG, SOURCE, "avibe-bot/avibe", updater_enabled=False)
+        assert attempts[target_name] == 1  # Never retries size-limit violation.
+        assert len(oversized_streams) == 1 and oversized_streams[0].reads == 1
     elif fault == "spoofed-api-url":
         # Never sends GH_TOKEN to an unvalidated host; falls back to gh release download.
         release.stage(directory, TAG, SOURCE, "avibe-bot/avibe", updater_enabled=False)
