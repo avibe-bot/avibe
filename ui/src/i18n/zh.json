@@ -4652,6 +4652,24 @@
     "validateToken": "验证令牌",
     "validationSuccess": "凭证验证成功",
     "validationFailed": "凭证验证失败",
+    "credentialHealth": {
+      "needsApprovalBadge": "等待确认",
+      "needsApprovalBody": "需要有人在运行 Avibe 的 Mac 前确认一次：那台 Mac 上会弹出钥匙串确认窗口，点「始终允许」后，该平台会自动恢复连接。",
+      "approveAction": "在那台 Mac 上弹出确认",
+      "askAdminApproval": "请联系所有者或管理者在运行 Avibe 的 Mac 上确认。",
+      "approvalFailed": {
+        "not_completed": "未完成确认。如果刚才点了拒绝或关闭了弹窗，macOS 会在约 2 分钟后才允许再次弹出，请稍后再试。",
+        "no_gui_session": "这台 Mac 当前无法弹出确认窗口，因为 Avibe 没有运行在已登录的桌面会话中。请登录那台 Mac 的桌面并在桌面启动 Avibe 后再试。",
+        "stale_login_session": "Avibe 仍运行在已结束的 macOS 登录会话中。请在那台 Mac 当前桌面重启 Avibe 后再试。",
+        "timed_out": "等待超时，未能及时在 Mac 上完成确认。请在可以操作那台 Mac 时再试一次。",
+        "avault_missing": "本地凭证组件尚未安装。请先到「设置 → 依赖」完成安装后再试。",
+        "avault_upgrade_required": "本地凭证组件版本过旧，请先到「设置 → 依赖」更新后再试。",
+        "failed": "权限确认失败，请再试一次。"
+      },
+      "needsReentryBadge": "需重新填写",
+      "needsReentryBody": "这个平台的令牌读不出来了，请重新填写。",
+      "reenterAction": "重新填写"
+    },
     "wechatCredentialHint": "微信使用扫码绑定，重新绑定和登录状态仍在微信设置流程中处理。",
     "slack": {
       "title": "Slack",

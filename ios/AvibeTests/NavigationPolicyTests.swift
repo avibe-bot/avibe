@@ -2196,6 +2196,178 @@ final class NavigationPolicyTests: XCTestCase {
     }
 
     @MainActor
+    func testWebViewTintColorFollowsPageColorScheme() async throws {
+        func sRGBHex(_ color: UIColor) -> String? {
+            var red: CGFloat = 0
+            var green: CGFloat = 0
+            var blue: CGFloat = 0
+            var alpha: CGFloat = 0
+            guard color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else {
+                return nil
+            }
+            XCTAssertEqual(alpha, 1, accuracy: 0.001)
+            return String(
+                format: "#%02X%02X%02X",
+                Int((red * 255).rounded()),
+                Int((green * 255).rounded()),
+                Int((blue * 255).rounded())
+            )
+        }
+
+        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+        let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
+        let assetAccent = try XCTUnwrap(UIColor(named: "AccentColor"))
+        let expectedLightHex = try XCTUnwrap(sRGBHex(assetAccent.resolvedColor(with: lightTraits)))
+        let expectedDarkHex = try XCTUnwrap(sRGBHex(assetAccent.resolvedColor(with: darkTraits)))
+        XCTAssertEqual(expectedLightHex, "#10B981")
+        XCTAssertEqual(expectedDarkHex, "#5BFFA0")
+
+        let instanceServer = try LocalHTTPServer { _ in
+            LocalHTTPResponse.html(FullBleedFixture.themedDocument)
+        }
+        let authServer = try LocalHTTPServer { _ in
+            LocalHTTPResponse.html(FullBleedFixture.ordinaryDocument(title: "Consent"))
+        }
+        let instanceBaseURL = try await instanceServer.start()
+        let authBaseURL = try await authServer.start()
+        defer {
+            instanceServer.stop()
+            authServer.stop()
+        }
+        let instanceOrigin = try XCTUnwrap(
+            WebOrigin(url: instanceBaseURL, requiresHTTPS: false)
+        )
+        let authOrigin = try XCTUnwrap(
+            WebOrigin(url: authBaseURL, requiresHTTPS: false)
+        )
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+        )
+        scene.traitOverrides.userInterfaceStyle = .dark
+        defer {
+            scene.traitOverrides.remove(UITraitUserInterfaceStyle.self)
+        }
+        let controller = makeRuntimeController(
+            instanceOrigin: instanceOrigin,
+            navigationPolicy: NavigationPolicy(
+                instanceOrigins: [instanceOrigin],
+                authenticationOrigins: [authOrigin]
+            )
+        )
+        let window = try await makeHomeIndicatorWindow(
+            rootViewController: controller
+        )
+        let inheritedTint = UIColor(
+            red: 0x33 / 255.0,
+            green: 0x4D / 255.0,
+            blue: 0x66 / 255.0,
+            alpha: 1
+        )
+        window.tintColor = inheritedTint
+        defer {
+            _ = controller.invalidateForAccountTransition()
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        let webView = try XCTUnwrap(
+            controller.view.subviews.compactMap { $0 as? WKWebView }.first
+        )
+        try await waitForTitle("Themed", in: webView)
+
+        func setTheme(_ theme: String?) async throws {
+            _ = try await webView.callAsyncJavaScript(
+                """
+                if (theme === null) {
+                  document.documentElement.removeAttribute("data-theme");
+                } else {
+                  document.documentElement.setAttribute("data-theme", theme);
+                }
+                return true;
+                """,
+                arguments: ["theme": theme ?? NSNull()],
+                in: nil,
+                contentWorld: .page
+            )
+        }
+
+        func expectTint(
+            page scheme: PageColorScheme,
+            hex expectedHex: String,
+            oppositeTraits: UITraitCollection,
+            systemDark: Bool,
+            line: UInt = #line
+        ) async throws {
+            let systemStyle: UIUserInterfaceStyle = systemDark ? .dark : .light
+            try await waitUntil {
+                let prefersDark = try? await webView.evaluateJavaScript(
+                    "matchMedia('(prefers-color-scheme: dark)').matches"
+                ) as? Bool
+                return controller.pageColorScheme == scheme
+                    && webView.traitCollection.userInterfaceStyle == systemStyle
+                    && prefersDark == systemDark
+            }
+            XCTAssertEqual(sRGBHex(webView.tintColor), expectedHex, line: line)
+            XCTAssertEqual(
+                sRGBHex(webView.tintColor.resolvedColor(with: oppositeTraits)),
+                expectedHex,
+                line: line
+            )
+            XCTAssertEqual(controller.overrideUserInterfaceStyle, .unspecified, line: line)
+            XCTAssertEqual(webView.overrideUserInterfaceStyle, .unspecified, line: line)
+        }
+
+        // Explicit light page under dark system appearance: calm emerald handles,
+        // while prefers-color-scheme still reflects the dark system.
+        try await setTheme("light")
+        try await expectTint(
+            page: .light,
+            hex: expectedLightHex,
+            oppositeTraits: darkTraits,
+            systemDark: true
+        )
+
+        // Live switch to dark page after load updates the tint (no stale value).
+        try await setTheme("dark")
+        try await expectTint(
+            page: .dark,
+            hex: expectedDarkHex,
+            oppositeTraits: lightTraits,
+            systemDark: true
+        )
+
+        // System flips to light while page stays dark, then page flips back to light.
+        scene.traitOverrides.userInterfaceStyle = .light
+        try await expectTint(
+            page: .dark,
+            hex: expectedDarkHex,
+            oppositeTraits: lightTraits,
+            systemDark: false
+        )
+        try await setTheme("light")
+        try await expectTint(
+            page: .light,
+            hex: expectedLightHex,
+            oppositeTraits: darkTraits,
+            systemDark: false
+        )
+
+        // Navigating to another origin clears pageColorScheme to nil, which resets
+        // webView.tintColor to nil so UIKit inherits the window's default tint.
+        webView.load(
+            URLRequest(url: authBaseURL.appendingPathComponent("consent"))
+        )
+        try await waitForTitle("Consent", in: webView)
+        try await waitUntil {
+            controller.pageColorScheme == nil
+        }
+        XCTAssertEqual(sRGBHex(webView.tintColor), "#334D66")
+        XCTAssertEqual(controller.overrideUserInterfaceStyle, .unspecified)
+        XCTAssertEqual(webView.overrideUserInterfaceStyle, .unspecified)
+    }
+
+    @MainActor
     func testBrowserRouteLetsThePrimaryWebViewReachTheWindowTopAndBottom() async throws {
         let server = try LocalHTTPServer { request in
             switch (request.method, request.path) {

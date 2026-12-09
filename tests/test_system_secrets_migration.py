@@ -313,3 +313,26 @@ async def test_platform_fault_isolation_health_and_cross_process_authorization_r
     assert controller.im_clients["slack"].config.bot_token == "xoxb-approval-fixture"
     assert controller.im_clients["discord"] is discord and controller.im_clients["avibe"] is web
     assert before == store.config_path.read_bytes()
+
+
+def test_maintain_config_credentials_migrates_model_hub_after_readiness(owner, monkeypatch):
+    from config import paths
+    from vibe.model_hub_runtime.state import EngineStateStore
+
+    _ = owner
+    model_hub_root = paths.get_runtime_dir() / "model-hub" / "state"
+    engine_store = EngineStateStore(model_hub_root)
+    with monkeypatch.context() as patch:
+        patch.setattr(secrets, "live_sealing_enabled", lambda: False)
+        ref = engine_store.store_api_key("sk-fixture-model-hub-secret", vendor="openai", protocol="openai_chat")
+    raw_before = (model_hub_root / "credentials" / f"{ref}.json").read_text(encoding="utf-8")
+    assert "sk-fixture-model-hub-secret" in raw_before
+
+    assert secrets.maintain_config_credentials() is False
+    assert "sk-fixture-model-hub-secret" in (model_hub_root / "credentials" / f"{ref}.json").read_text(encoding="utf-8")
+
+    runtime.mark_service_instance_started()
+    assert secrets.maintain_config_credentials() is True
+    raw_after = (model_hub_root / "credentials" / f"{ref}.json").read_text(encoding="utf-8")
+    assert "sk-fixture-model-hub-secret" not in raw_after
+    assert engine_store.read_api_key(ref) == "sk-fixture-model-hub-secret"

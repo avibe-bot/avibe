@@ -47,11 +47,17 @@ ISSUE_CALLSITES = (
     "page_classify", "loading", "awaiting", "consent_recheck", "wrapper", "row_tap", "composer_query", "nav_query", "other",
 )
 READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
+CONVERSATION_DIMENSIONS = ("window_w", "window_h", "web_w", "web_h")
+CONVERSATION_FRAMES = ("inbox_frame", "workbench_frame", "new1_frame", "new2_frame")
 CONVERSATION_FIELDS = (
     "nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total", "lookup_path",
     "center_tapped", "sheet_title_seen", "sheet_error_seen", "no_project_seen", "last_unmet",
     "plus_tap_returned", "sheet_ready", "back_tapped_first", "landing_by",
+    *CONVERSATION_DIMENSIONS, *CONVERSATION_FRAMES,
 )
+BOUNDED_GEOMETRY_INTEGER = rb"(?:0|[1-9][0-9]{0,2})"
+GEOMETRY_DIMENSION = rb"(unknown|" + BOUNDED_GEOMETRY_INTEGER + rb")"
+GEOMETRY_FRAME = rb"(unknown|" + rb",".join((BOUNDED_GEOMETRY_INTEGER,) * 4) + rb")"
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
     + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
@@ -72,13 +78,16 @@ LINE = re.compile(
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
     rb"(?: agent_bubble=(true|false|unknown))?"
-    rb"(?: nav_containers=([0-9]) inbox_items=([0-9]) workbench_links=([0-9]) new_in_bar=([0-9]) new_total=([0-9])"
-    rb" lookup_path=(semantic_nav|geometry|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
+    rb"(?: nav_containers=([0-9]) inbox_items=([0-9]) workbench_links=([0-9]) new_in_bar=([0-9]) new_total=(unknown|[0-9])"
+    rb" lookup_path=(name|semantic_nav|geometry|row_geometry|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
     rb" sheet_error_seen=(true|false) no_project_seen=(true|false)"
-    rb" last_unmet=(no_project|inbox_missing|plus_not_found|plus_ambiguous|plus_not_hittable|tap_not_returned|"
+    rb" last_unmet=(no_project|invalid_window|no_geometry_match|ambiguous|not_hittable|anchor_missing|tap_not_returned|"
     rb"sheet_title|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
     rb" plus_tap_returned=(true|false|unknown) sheet_ready=(true|false|unknown)"
-    rb" back_tapped_first=(true|false) landing_by=(tabbar|composer|unknown))?"
+    rb" back_tapped_first=(true|false) landing_by=(tabbar|composer|unknown)"
+    + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_DIMENSION for key in CONVERSATION_DIMENSIONS)
+    + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_FRAME for key in CONVERSATION_FRAMES)
+    + rb")?"
     rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
@@ -215,11 +224,20 @@ def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
     return kinds == [kind for kind in allowed if kind in kinds]
 
 
-CONVERSATION_BEFORE_TAP = {"no_project", "inbox_missing", "plus_not_found", "plus_ambiguous", "plus_not_hittable", "none"}
+CONVERSATION_BEFORE_TAP = {"no_project", "invalid_window", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "none"}
 
 
 def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
-    _, _, _, new_in_bar, _, lookup, tapped, title, error, no_project, unmet, returned, ready, _, landing_by = fields
+    (_, _, _, new_in_bar, new_total, lookup, tapped, title, error, no_project, unmet, returned, ready, _, landing_by,
+     window_w, window_h, web_w, web_h, *frames) = fields
+    if (window_w == "unknown") != (window_h == "unknown") or (web_w == "unknown") != (web_h == "unknown"):
+        return False
+    if window_w == "unknown" and any(frame != "unknown" for frame in frames):
+        return False
+    if unmet == "invalid_window" and (window_w != "unknown" or new_total != "unknown"):
+        return False
+    if lookup == "name" and (new_in_bar != "1" or new_total != "unknown" or window_w != "unknown" or web_w != "unknown"):
+        return False
     if prior_landing and landing_by != {"workbench": "composer", "workbench_member": "tabbar"}.get(prior_landing, "unknown"):
         return False
     if (no_project == "true") != (unmet == "no_project"):

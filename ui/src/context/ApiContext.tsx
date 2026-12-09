@@ -1261,6 +1261,8 @@ export type ApiContextType = {
   getAvaultAuthorization: () => Promise<AvaultAuthorizationStatus>;
   /** Starts the one-time macOS Keychain authorization, or joins the one already running. */
   authorizeAvault: () => Promise<AvaultAuthorizationStatus>;
+  /** Controller-owned 3-state platform credential health (GET /api/health). */
+  getSystemCredentialsHealth: () => Promise<SystemCredentialsHealth | null>;
   getVaultSandboxRootMetadata: () => Promise<VaultSandboxRootMetadataResult>;
   /** One batch of signed agent-delivery contexts for every protected member of a request (§7.1). */
   createVaultAgentBindingsBatch: (payload: {
@@ -2564,6 +2566,11 @@ export type AvaultAuthorizationStatus = {
   detected_at: string | null;
   attempt: AvaultAuthorizationAttempt | null;
   login_session_state?: MacOSLoginSessionStatus['state'];
+};
+
+export type SystemCredentialsHealth = {
+  state: 'ok' | 'needs_mac_approval' | 'needs_reentry';
+  affected_platforms: string[];
 };
 
 export type MacOSLoginSessionStatus = {
@@ -6010,6 +6017,25 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return res.json();
     },
     authorizeAvault: () => postJson('/api/vault/avault-authorization', {}),
+    getSystemCredentialsHealth: async () => {
+      const path = '/api/health';
+      const res = await apiFetch(path);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const health = data?.system_credentials;
+      if (
+        !data?.ok ||
+        !health ||
+        (health.state !== 'ok' && health.state !== 'needs_mac_approval' && health.state !== 'needs_reentry') ||
+        !Array.isArray(health.affected_platforms)
+      ) {
+        return null;
+      }
+      return {
+        state: health.state,
+        affected_platforms: health.affected_platforms.filter((id: unknown): id is string => typeof id === 'string'),
+      };
+    },
     getVaultSandboxRootMetadata: () => getCachedJson('/api/vault/sandbox/root-metadata', 1500, { handleError: false }),
     createVaultAgentBindingsBatch: (payload) =>
       postJson('/api/vault/agent-bindings:batch', payload, { handleError: false }),

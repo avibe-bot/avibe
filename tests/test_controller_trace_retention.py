@@ -472,3 +472,85 @@ def test_non_owner_or_unready_controller_does_not_expire_backups(monkeypatch, ow
 
     monkeypatch.setattr("storage.backups.expire_sqlite_migration_backups", unexpected)
     assert controller._run_sqlite_backup_expiry_pass()["status"] == ("not_ready" if owner else "not_owner")
+
+
+def test_retention_pass_invokes_scheduled_online_slim_and_respects_disabled_policy(monkeypatch) -> None:
+    controller = Controller.__new__(Controller)
+    slim_calls: list[dict] = []
+    sentinel_engine = object()
+    cancel_event = threading.Event()
+
+    class _FakeRetention:
+        @staticmethod
+        def run_skill_retention(engine, **kwargs):
+            return {"events": 0, "daily_rows": 0}
+
+        @staticmethod
+        def run_once(engine, *, retention_days, compact=True, **kwargs):
+            return {"status": "ok", "deleted_rows": 3}
+
+    def _fake_scheduled_slim(engine, *, policy, cancel_event=None, max_batches=None, **kwargs):
+        slim_calls.append(
+            {
+                "engine": engine,
+                "policy": policy,
+                "cancel_event": cancel_event,
+                "max_batches": max_batches,
+            }
+        )
+        return {"status": "ok", "modified_rows": 2, "saved_bytes": 1024, "incremental_reclaimed_pages": 4}
+
+    monkeypatch.setattr(storage, "agent_events_retention", _FakeRetention)
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: sentinel_engine)
+    monkeypatch.setattr("storage.sqlite_slimming.run_scheduled_online_slim", _fake_scheduled_slim)
+
+    # Enabled policy -> calls run_scheduled_online_slim with bounded max_batches=10.
+    monkeypatch.setattr(Controller, "_agent_events_retention_config", lambda self: {"days": 45})
+    summary = controller._run_agent_events_retention_pass(cancel_event=cancel_event)
+    assert summary == {"status": "ok", "deleted_rows": 3}
+    assert len(slim_calls) == 1
+    assert slim_calls[0]["engine"] is sentinel_engine
+    assert slim_calls[0]["policy"] == real_module.RetentionPolicy(enabled=True, days=45, recovered=False)
+    assert slim_calls[0]["cancel_event"] is cancel_event
+    assert slim_calls[0]["max_batches"] == 10
+
+    # Disabled / recovered policy -> fail-closed, never invokes slimming.
+    slim_calls.clear()
+    monkeypatch.setattr(Controller, "_agent_events_retention_config", lambda self: None)
+    assert controller._run_agent_events_retention_pass(cancel_event=cancel_event) == {"status": "disabled"}
+    assert slim_calls == []
+
+
+def test_retention_pass_swallows_slimming_exception_without_breaking_retention(monkeypatch, caplog) -> None:
+    import sqlite3
+    from sqlalchemy.exc import DatabaseError
+
+    controller = Controller.__new__(Controller)
+    private_text = "private-slimming-secret-7741"
+
+    class _FakeRetention:
+        @staticmethod
+        def run_skill_retention(engine, **kwargs):
+            return {"events": 0, "daily_rows": 0}
+
+        @staticmethod
+        def run_once(engine, *, retention_days, compact=True, **kwargs):
+            return {"status": "ok", "deleted_rows": 7}
+
+    def _boom(*args, **kwargs):
+        raise DatabaseError(
+            "UPDATE messages SET content_json = ?",
+            (private_text,),
+            sqlite3.OperationalError(private_text),
+        )
+
+    monkeypatch.setattr(Controller, "_agent_events_retention_config", lambda self: {"days": 30})
+    monkeypatch.setattr(storage, "agent_events_retention", _FakeRetention)
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
+    monkeypatch.setattr("storage.sqlite_slimming.run_scheduled_online_slim", _boom)
+
+    summary = controller._run_agent_events_retention_pass()
+    assert summary == {"status": "ok", "deleted_rows": 7}
+    assert "SQLite online slimming maintenance deferred (OperationalError" in caplog.text
+    assert private_text not in caplog.text
+    assert "UPDATE messages" not in caplog.text

@@ -4652,6 +4652,24 @@
     "validateToken": "Validate token",
     "validationSuccess": "Credential validation succeeded",
     "validationFailed": "Credential validation failed",
+    "credentialHealth": {
+      "needsApprovalBadge": "Needs approval",
+      "needsApprovalBody": "Someone at the Mac running Avibe needs to approve once: a Keychain dialog will appear on that Mac — choose Always Allow and this platform will reconnect automatically.",
+      "approveAction": "Show prompt on Mac",
+      "askAdminApproval": "Ask an Owner or Member to approve on the Mac running Avibe.",
+      "approvalFailed": {
+        "not_completed": "Approval did not complete. If you denied or closed the dialog, macOS waits about 2 minutes before showing it again — try again after that.",
+        "no_gui_session": "This Mac cannot show the approval dialog because Avibe is not running in a logged-in desktop session. Sign in to that Mac's desktop, start Avibe there, and try again.",
+        "stale_login_session": "Avibe is running in an ended macOS login session. Restart Avibe on that Mac's current desktop, then try again.",
+        "timed_out": "No one answered the approval dialog in time. Try again when you can reach the Mac running Avibe.",
+        "avault_missing": "The local credential helper is not installed yet. Install it under Settings → Dependencies, then try again.",
+        "avault_upgrade_required": "The local credential helper needs an update before it can be approved. Update it under Settings → Dependencies, then try again.",
+        "failed": "Approval did not succeed. Try again."
+      },
+      "needsReentryBadge": "Re-enter token",
+      "needsReentryBody": "Couldn't read this platform's token. Please enter it again.",
+      "reenterAction": "Re-enter token"
+    },
     "wechatCredentialHint": "WeChat uses QR binding. Rebinding and login status remain in the WeChat setup flow.",
     "slack": {
       "title": "Slack",

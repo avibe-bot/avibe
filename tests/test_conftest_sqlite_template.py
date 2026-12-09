@@ -67,6 +67,7 @@ def test_second_indirect_store_test_is_isolated_from_first(tmp_path):
 
 def test_lazy_seed_preserves_database_created_during_copy(monkeypatch):
     from contextlib import closing
+    import os
     import shutil
     import sqlite3
     from config import paths
@@ -85,6 +86,7 @@ def test_lazy_seed_preserves_database_created_during_copy(monkeypatch):
         # Force the interleaving without sleeps. A real connection owns the
         # destination (and its WAL) before the finished clone is published.
         copy(source, target)
+        os.chmod(target, 0o600)
         winner = sqlite3.connect(target)
         assert winner.execute("pragma journal_mode=WAL").fetchone() == ("wal",)
         winner.execute("create table competing_writer(value)")

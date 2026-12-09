@@ -711,8 +711,17 @@ def test_batch_budget_cancellation_and_lease_contention(slim_db) -> None:
     assert rest["truncated"] is False
 
 
+def _set_legacy_auto_vacuum_none(engine) -> None:
+    """Convert a fresh INCREMENTAL DB into a legacy auto_vacuum=NONE (0) DB."""
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.exec_driver_sql("PRAGMA auto_vacuum = NONE")
+        conn.exec_driver_sql("VACUUM")
+        assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
+
+
 def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrinks_online(slim_db) -> None:
     engine, db_path = slim_db
+    _set_legacy_auto_vacuum_none(engine)
     with engine.begin() as conn:
         # Simulate historical DB with the 3 orphan legacy indexes on agent_runs.
         conn.exec_driver_sql(
@@ -799,6 +808,7 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
 
 def test_retention_maybe_compact_also_upgrades_auto_vacuum_to_incremental(slim_db) -> None:
     engine, _ = slim_db
+    _set_legacy_auto_vacuum_none(engine)
     old_ts = _iso(_NOW - timedelta(days=90))
     with engine.begin() as conn:
         for i in range(40):
@@ -1177,6 +1187,7 @@ def test_pass_b2_skips_non_shrinking_empty_catalogs_and_rejects_nan() -> None:
 
 def test_offline_compact_defers_on_low_disk_without_dropping_orphan_indexes(slim_db) -> None:
     engine, _ = slim_db
+    _set_legacy_auto_vacuum_none(engine)
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_background_runs_status ON agent_runs (status)"
@@ -1291,6 +1302,40 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
         assert any("INTEGER PRIMARY KEY (rowid=?)" in step for step in sentinel_plan), sentinel_plan
         assert not any("TEMP B-TREE" in step for step in sentinel_plan), sentinel_plan
 
+        session_page_plan = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_A_SESSION_PAGE_SQL),
+                {"last_id": "", "limit": 50},
+            ).fetchall()
+        ]
+        assert any("SEARCH agent_sessions USING INDEX" in step and "id>?" in step for step in session_page_plan), (
+            session_page_plan
+        )
+        assert not any("TEMP B-TREE" in step for step in session_page_plan), session_page_plan
+
+        fork_rowid_plan = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._FORK_SESSIONS_ROWID_SQL),
+                {"lo": 0, "hi": 5000},
+            ).fetchall()
+        ]
+        assert any("INTEGER PRIMARY KEY (rowid>? AND rowid<?)" in step for step in fork_rowid_plan), fork_rowid_plan
+        assert not any("TEMP B-TREE" in step for step in fork_rowid_plan), fork_rowid_plan
+
+        latest_msg_plan = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_A_LATEST_MSG_CREATED_SQL),
+                {"sid": "s1"},
+            ).fetchall()
+        ]
+        assert any(
+            "COVERING INDEX ix_messages_session_created_id" in step for step in latest_msg_plan
+        ), latest_msg_plan
+        assert not any("TEMP B-TREE" in step for step in latest_msg_plan), latest_msg_plan
+
     # Verify Pass B3 SQL skips already-ref'd vault_audit rows directly in SQL.
     with engine.begin() as conn:
         conn.execute(
@@ -1306,10 +1351,11 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
     with engine.connect() as conn:
         assert list(sqlite_slimming._iter_vault_audit_candidates(conn)) == []
 
-    # 2. Switch DB to INCREMENTAL, allocate >100 free pages, and verify a single
-    # run_incremental_vacuum(max_pages=50) reclaims all 50 pages (not just 1).
-    res = sqlite_slimming.run_slim(engine, compact=True, free_space_margin_bytes=0, now=_NOW)
-    assert res["compaction"]["auto_vacuum_after"] == 2
+    # 2. Brand-new DBs already default to INCREMENTAL (2): allocate >100 free pages
+    # without any offline VACUUM, and verify a single run_incremental_vacuum(max_pages=50)
+    # reclaims all 50 pages (not just 1).
+    with engine.connect() as conn:
+        assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
 
     with engine.begin() as conn:
         for i in range(150):
@@ -1333,3 +1379,667 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
     assert inc["status"] == "reclaimed"
     assert inc["reclaimed_pages"] == 50
     assert inc["freelist_after"] == freelist_before - 50
+
+
+def test_fresh_databases_default_to_incremental_and_shrink_online_without_vacuum(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. Brand-new DB created via ensure_sqlite_state / run_migrations starts with INCREMENTAL (2).
+    home = tmp_path / "fresh-home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    importer.reset_ensured_sqlite_state()
+    db.dispose_cached_sqlite_engines()
+    importer.ensure_sqlite_state()
+    db_path = paths.get_sqlite_state_path()
+    engine = db.create_sqlite_engine(db_path)
+    try:
+        with engine.connect() as conn:
+            assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
+
+        # Grow the DB with archived thinking signatures and prove online slimming +
+        # incremental_vacuum shrinks the SQLite file on disk with ZERO offline VACUUM.
+        with engine.begin() as conn:
+            _insert_session(conn, "ses_fresh_inc", status="archived", last_active_at=_NOW)
+            for i in range(60):
+                _insert_message(
+                    conn,
+                    f"m_fresh_{i}",
+                    "ses_fresh_inc",
+                    context_seq=i + 1,
+                    content_json=_response_content_json(thinking_sig=f"F{i}_" + "X" * 8000),
+                )
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        size_after_growth = db_path.stat().st_size
+
+        def _forbid_offline_compact(*args, **kwargs):
+            pytest.fail("online slimming must never run offline VACUUM")
+
+        monkeypatch.setattr(sqlite_slimming, "_offline_compact", _forbid_offline_compact)
+        res = sqlite_slimming.run_slim(engine, compact=False, now=_NOW)
+        assert res["status"] == "ok"
+        assert res["modified_rows"] == 60
+        assert res["compaction"]["status"] == "not_attempted"
+        assert res["incremental_reclaimed_pages"] > 0
+        assert db_path.stat().st_size < size_after_growth
+    finally:
+        engine.dispose()
+        db.dispose_cached_sqlite_engines()
+        importer.reset_ensured_sqlite_state()
+
+    # 2. Brand-new DB created directly via create_sqlite_engine (missing or 0-byte) also gets INCREMENTAL (2).
+    for name, precreate_empty in (("direct_new.sqlite", False), ("direct_empty.sqlite", True)):
+        direct_path = tmp_path / name
+        if precreate_empty:
+            direct_path.touch()
+            assert direct_path.stat().st_size == 0
+        direct_engine = db.create_sqlite_engine(direct_path)
+        try:
+            with direct_engine.begin() as conn:
+                conn.exec_driver_sql("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.exec_driver_sql("INSERT INTO t (body) VALUES ('hello')")
+            with direct_engine.connect() as conn:
+                assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
+        finally:
+            direct_engine.dispose()
+
+
+def test_existing_auto_vacuum_none_db_left_untouched_on_open_and_readonly(slim_db) -> None:
+    from storage import migrations
+
+    engine, db_path = slim_db
+    _set_legacy_auto_vacuum_none(engine)
+    engine.dispose()
+    db.dispose_cached_sqlite_engines()
+
+    # Re-running migrations on an already-populated auto_vacuum=0 DB must not touch auto_vacuum.
+    migrations.run_migrations(db_path)
+
+    # Opening writable and read-only engines on an existing populated DB must leave auto_vacuum=0 untouched.
+    rw_engine = db.create_sqlite_engine(db_path)
+    ro_engine = db.create_sqlite_engine(db_path, read_only=True)
+    try:
+        with rw_engine.connect() as conn:
+            assert int(conn.exec_driver_sql("PRAGMA page_count").scalar() or 0) > 0
+            assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
+        with ro_engine.connect() as conn:
+            assert int(conn.exec_driver_sql("PRAGMA query_only").scalar() or 0) == 1
+            assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
+    finally:
+        rw_engine.dispose()
+        ro_engine.dispose()
+
+
+def test_run_scheduled_online_slim_fail_closed_throttle_and_bounded_budget(slim_db, monkeypatch) -> None:
+    engine, _ = slim_db
+    policy_cls = agent_events_retention.RetentionPolicy
+
+    with engine.begin() as conn:
+        # 20-day-old background session (must stay intact when policy.days=7 because floor is 30).
+        _insert_session(
+            conn,
+            "ses_bg_20d",
+            status="active",
+            visibility="background",
+            last_active_at=_NOW - timedelta(days=20),
+        )
+        _insert_message(
+            conn,
+            "m_bg_20d",
+            "ses_bg_20d",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="KEEP20_" + "A" * 500),
+        )
+        # 45-day-old background session (eligible when effective inactive_background_days=30,
+        # preserved when policy.days=60).
+        _insert_session(
+            conn,
+            "ses_bg_45d",
+            status="active",
+            visibility="background",
+            last_active_at=_NOW - timedelta(days=45),
+        )
+        _insert_message(
+            conn,
+            "m_bg_45d",
+            "ses_bg_45d",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="SLIM45_" + "B" * 500),
+        )
+
+    def _forbid_offline_compact(*args, **kwargs):
+        pytest.fail("scheduled online slimming must never run offline VACUUM")
+
+    monkeypatch.setattr(sqlite_slimming, "_offline_compact", _forbid_offline_compact)
+
+    # 1. Fail-closed checks: None, disabled, recovered, malformed days, pre-cancelled.
+    assert sqlite_slimming.run_scheduled_online_slim(engine, policy=None, now=_NOW) == {
+        "status": "disabled",
+        "reason": "policy_unavailable",
+    }
+    assert sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy_cls(enabled=False, days=30, recovered=False), now=_NOW
+    ) == {"status": "disabled", "reason": "policy_disabled"}
+    assert sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy_cls(enabled=True, days=30, recovered=True), now=_NOW
+    ) == {"status": "disabled", "reason": "policy_recovered"}
+    for bad_days in ("30", 0, -5, True, 1_000_000):
+        assert sqlite_slimming.run_scheduled_online_slim(
+            engine,
+            policy=SimpleNamespace(enabled=True, days=bad_days, recovered=False),
+            now=_NOW,
+        ) == {"status": "disabled", "reason": "invalid_policy_days"}
+
+    cancelled = threading.Event()
+    cancelled.set()
+    assert sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=30, recovered=False),
+        now=_NOW,
+        cancel_event=cancelled,
+    ) == {"status": "cancelled"}
+
+    with engine.connect() as conn:
+        assert sqlite_slimming.get_last_run(conn) is None
+        assert "SLIM45_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_bg_45d")).scalar_one()
+
+    # 2. policy.days=60 -> inactive_background_days=60, so 45-day-old session stays untouched,
+    # marker is written, and a repeat within 24h is throttled.
+    first = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=60, recovered=False),
+        now=_NOW,
+        max_batches=10,
+    )
+    assert first["status"] == "ok"
+    assert first["inactive_background_days"] == 60
+    assert first["modified_rows"] == 0
+    assert first["compaction"]["status"] == "not_attempted"
+
+    throttled = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=7, recovered=False),
+        now=_NOW + timedelta(hours=23),
+        max_batches=10,
+    )
+    assert throttled["status"] == "throttled"
+    assert throttled["last_run"] is not None
+
+    # 3. After 24h with policy.days=7 -> effective inactive_background_days=max(30, 7)=30:
+    # 45-day-old background session IS slimmed while 20-day-old stays intact!
+    next_day = _NOW + timedelta(hours=24, minutes=1)
+    second = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=7, recovered=False),
+        now=next_day,
+        max_batches=10,
+    )
+    assert second["status"] == "ok"
+    assert second["inactive_background_days"] == 30
+    assert second["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "KEEP20_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_bg_20d")).scalar_one()
+        assert "SLIM45_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_bg_45d")).scalar_one()
+
+    # 4. Bounded budget: max_batches caps work per scheduled run and records truncated=True.
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_budget", status="archived", last_active_at=_NOW)
+        for i in range(5):
+            _insert_message(
+                conn,
+                f"m_budget_{i}",
+                "ses_budget",
+                context_seq=i + 1,
+                content_json=_response_content_json(thinking_sig=f"BUDGET{i}_" + "C" * 500),
+            )
+    day_three = next_day + timedelta(hours=24, minutes=5)
+    real_run_slim = sqlite_slimming.run_slim
+
+    def _small_batch_run_slim(eng, **kwargs):
+        kwargs["batch_rows"] = 2
+        return real_run_slim(eng, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "run_slim", _small_batch_run_slim)
+    bounded = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=30, recovered=False),
+        now=day_three,
+        max_batches=1,
+    )
+    assert bounded["status"] == "ok"
+    assert bounded["batches"] == 1
+    assert bounded["modified_rows"] == 2
+    assert bounded["truncated"] is True
+    monkeypatch.setattr(sqlite_slimming, "run_slim", real_run_slim)
+
+    # 5. TOCTOU race: if another runner writes the marker right before lease acquisition,
+    # the post-lease recheck throttles cleanly and releases the lease.
+    day_four = day_three + timedelta(hours=24, minutes=5)
+    real_acquire = sqlite_slimming.try_acquire_lease
+
+    def _acquire_after_peer_finished(conn, *, now=None):
+        sqlite_slimming._write_meta(
+            conn,
+            sqlite_slimming.SLIM_MARKER_KEY,
+            {"finished_at": _iso(day_four - timedelta(minutes=1))},
+            now=day_four - timedelta(minutes=1),
+        )
+        return real_acquire(conn, now=now)
+
+    monkeypatch.setattr(sqlite_slimming, "try_acquire_lease", _acquire_after_peer_finished)
+    raced = sqlite_slimming.run_scheduled_online_slim(
+        engine,
+        policy=policy_cls(enabled=True, days=30, recovered=False),
+        now=day_four,
+    )
+    assert raced["status"] == "throttled"
+    with engine.connect() as conn:
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_LEASE_KEY) is None
+
+
+def test_scheduled_online_slim_bounds_read_scans_and_resumes_across_days(slim_db, monkeypatch) -> None:
+    """Scheduled online slimming bounds read scans + time even when 0 rows need rewriting,
+    resumes paginated session-rule discovery and B1/B2/B3 cursors across days, protects
+    live fork ancestors across pages, and avoids rescanning historical B1/B2/B3 rows.
+    """
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+
+    # Shrink page/window sizes so we exercise multi-page session discovery and multi-window B1
+    # scanning deterministically with small fixtures.
+    monkeypatch.setattr(sqlite_slimming, "SESSION_DISCOVERY_PAGE", 2)
+    monkeypatch.setattr(sqlite_slimming, "ROWID_WINDOW", 2)
+
+    with engine.begin() as conn:
+        # 5 sessions across 3 discovery pages:
+        # - ses_01: archived ancestor protected by live fork child ses_05 (must NOT be stripped!)
+        # - ses_02..ses_04: already-slimmed archived sessions + 1 dirty archived session (ses_04)
+        # - ses_05: live forked child of ses_01
+        _insert_session(conn, "ses_01", status="archived", last_active_at=_NOW)
+        _insert_message(
+            conn,
+            "m_anc_1",
+            "ses_01",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="KEEP_FORK_ANC_" + "A" * 300),
+        )
+        _insert_session(conn, "ses_02", status="archived", last_active_at=_NOW)
+        _insert_message(
+            conn,
+            "m_clean_2",
+            "ses_02",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig=None, answer_text="already slim"),
+        )
+        _insert_session(conn, "ses_03", status="archived", last_active_at=_NOW)
+        _insert_message(
+            conn,
+            "m_clean_3",
+            "ses_03",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig=None, answer_text="already slim"),
+        )
+        _insert_session(conn, "ses_04", status="archived", last_active_at=_NOW)
+        _insert_message(
+            conn,
+            "m_dirty_4",
+            "ses_04",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="STRIP_ME_4_" + "B" * 300),
+        )
+        _insert_session(
+            conn,
+            "ses_05",
+            status="active",
+            last_active_at=_NOW,
+            metadata={"fork_source_session_id": "ses_01", "fork_source_context_seq": 1},
+        )
+        # Seed a B1 cache-baseline row on a later message rowid (so B1 spans multiple ROWID_WINDOWs).
+        _insert_message(
+            conn,
+            "m_cache_5",
+            "ses_05",
+            context_seq=2,
+            content_json=_response_content_json(
+                thinking_sig=None,
+                cache=_cache_record(started_at=1700000000.0, context_seq=2),
+            ),
+        )
+
+    # 1. Zero-second deadline stops immediately with 0 scan chunks and truncated=True.
+    t0 = _NOW
+    timed_out = sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy, now=t0, max_batches=10, max_scan_chunks=32, max_seconds=0.0
+    )
+    assert timed_out["status"] == "ok"
+    assert timed_out["scan_chunks"] == 0
+    assert timed_out["truncated"] is True
+
+    # 2. Tight read-chunk budget (max_scan_chunks=2) bounds scanning even when 0 rows are modified!
+    # Run multiple "days" and verify progress advances step by step until full cycle completes,
+    # never exceeding max_scan_chunks=2 on any single day.
+    day = t0 + timedelta(hours=25)
+    total_modified = 0
+    saw_truncated_zero_writes = False
+    completed_full_cycle = False
+    for _step in range(15):
+        res = sqlite_slimming.run_scheduled_online_slim(
+            engine,
+            policy=policy,
+            now=day,
+            max_batches=10,
+            max_scan_chunks=2,
+            max_seconds=30.0,
+        )
+        assert res["status"] == "ok"
+        assert res["scan_chunks"] <= 2
+        total_modified += res["modified_rows"]
+        if res["truncated"] and res["modified_rows"] == 0:
+            saw_truncated_zero_writes = True
+        with engine.connect() as conn:
+            cursor = sqlite_slimming._load_cursor(conn)
+        if not res["truncated"] and cursor["phase"] == "pass_a" and cursor["pass_b1_rowid"] > 0:
+            completed_full_cycle = True
+            break
+        day += timedelta(hours=25)
+
+    assert saw_truncated_zero_writes, "read-chunk budget must cap scanning even when 0 rows need rewriting"
+    assert completed_full_cycle, "resumable scheduled passes must complete the full cycle across days"
+    assert total_modified == 2  # m_dirty_4 (Pass A) + m_cache_5 (Pass B1)
+
+    # Verify live fork ancestor protection held across paginated Pass A discovery, while ses_04 & m_cache_5 were slimmed.
+    with engine.connect() as conn:
+        assert "KEEP_FORK_ANC_" in conn.execute(
+            select(messages.c.content_json).where(messages.c.id == "m_anc_1")
+        ).scalar_one()
+        assert "STRIP_ME_4_" not in conn.execute(
+            select(messages.c.content_json).where(messages.c.id == "m_dirty_4")
+        ).scalar_one()
+        cache_json = conn.execute(select(messages.c.content_json).where(messages.c.id == "m_cache_5")).scalar_one()
+        assert "prefix" not in cache_json
+        cursor_after = sqlite_slimming._load_cursor(conn)
+        _, max_msg_rowid = sqlite_slimming._rowid_bounds(conn, "messages")
+        assert cursor_after["pass_b1_rowid"] == max_msg_rowid
+
+    # 3. Once caught up on an already-slimmed DB, Pass B1 does ZERO historical rowid scans
+    # AND unchanged archived sessions (ses_02, ses_03, ses_04) do ZERO content_json chunk reads!
+    b1_queries: list[int] = []
+    thinking_fetched_sids: list[str] = []
+    real_b1 = sqlite_slimming._run_pass_b1_cache_baselines
+    real_fetch = sqlite_slimming._fetch_thinking_chunk
+
+    def _spy_b1(eng, state, **kwargs):
+        before_chunks = state.scan_chunks
+        out = real_b1(eng, state, **kwargs)
+        b1_queries.append(state.scan_chunks - before_chunks)
+        return out
+
+    def _spy_fetch(conn, rule, **kwargs):
+        thinking_fetched_sids.append(rule.session_id)
+        return real_fetch(conn, rule, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "_run_pass_b1_cache_baselines", _spy_b1)
+    monkeypatch.setattr(sqlite_slimming, "_fetch_thinking_chunk", _spy_fetch)
+    day += timedelta(hours=25)
+    steady = sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy, now=day, max_batches=10, max_scan_chunks=32, max_seconds=30.0
+    )
+    assert steady["status"] == "ok"
+    assert steady["modified_rows"] == 0
+    assert b1_queries == [0], f"already-slimmed Pass B1 should scan 0 historical windows, got {b1_queries}"
+    assert thinking_fetched_sids == [], (
+        f"unchanged archived sessions should not read content_json chunks, got {thinking_fetched_sids}"
+    )
+
+    # 4. If an archived session is updated with a new message after the clean watermark,
+    # it IS scanned and stripped on the next daily cycle.
+    fresh_ts = _iso(day + timedelta(hours=1))
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update().where(agent_sessions.c.id == "ses_04").values(updated_at=fresh_ts)
+        )
+        _insert_message(
+            conn,
+            "m_dirty_4_new",
+            "ses_04",
+            context_seq=2,
+            created_at=day + timedelta(hours=1),
+            content_json=_response_content_json(thinking_sig="STRIP_NEW_4_" + "D" * 300),
+        )
+    day += timedelta(hours=25)
+    updated_run = sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy, now=day, max_batches=10, max_scan_chunks=32, max_seconds=30.0
+    )
+    assert updated_run["status"] == "ok"
+    assert updated_run["modified_rows"] == 1
+    assert "ses_04" in thinking_fetched_sids
+    with engine.connect() as conn:
+        assert "STRIP_NEW_4_" not in conn.execute(
+            select(messages.c.content_json).where(messages.c.id == "m_dirty_4_new")
+        ).scalar_one()
+
+
+def test_cancel_event_stops_session_rule_discovery_and_skips_incremental_vacuum(slim_db, monkeypatch) -> None:
+    engine, _ = slim_db
+    with engine.begin() as conn:
+        for i in range(5):
+            _insert_session(conn, f"ses_cancel_{i}", status="active", last_active_at=_NOW)
+
+    # 1. cancel_event stops _compute_thinking_session_rules mid-loop.
+    cancel = threading.Event()
+    visited = 0
+    real_floor = sqlite_slimming._latest_clean_compaction_floor
+
+    def _cancel_after_one(*args, **kwargs):
+        nonlocal visited
+        visited += 1
+        cancel.set()
+        return real_floor(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "_latest_clean_compaction_floor", _cancel_after_one)
+    res = sqlite_slimming.run_slim(engine, compact=False, now=_NOW, cancel_event=cancel)
+    assert res["status"] == "cancelled"
+    assert visited == 1
+    with engine.connect() as conn:
+        assert sqlite_slimming.get_last_run(conn) is None
+
+    # 2. cancel_event set right before incremental_vacuum skips vacuum cleanly.
+    monkeypatch.setattr(sqlite_slimming, "_latest_clean_compaction_floor", real_floor)
+    cancel_before_inc = threading.Event()
+    real_write_meta = sqlite_slimming._write_meta
+
+    def _cancel_on_marker(conn, key, payload, *, now):
+        real_write_meta(conn, key, payload, now=now)
+        if key == sqlite_slimming.SLIM_MARKER_KEY:
+            cancel_before_inc.set()
+
+    inc_called = False
+
+    def _forbid_inc(*args, **kwargs):
+        nonlocal inc_called
+        inc_called = True
+        pytest.fail("run_incremental_vacuum must not start after cancel_event is set")
+
+    monkeypatch.setattr(sqlite_slimming, "_write_meta", _cancel_on_marker)
+    monkeypatch.setattr(sqlite_slimming, "run_incremental_vacuum", _forbid_inc)
+    res2 = sqlite_slimming.run_slim(engine, compact=False, now=_NOW, cancel_event=cancel_before_inc)
+    assert res2["status"] == "ok"
+    assert res2["incremental_reclaimed_pages"] == 0
+    assert not inc_called
+
+
+def test_lease_heartbeat_during_zero_hit_scans_and_marker_commit_lease_loss(slim_db, monkeypatch) -> None:
+    engine, _ = slim_db
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_zero", status="archived", last_active_at=_NOW)
+        for i in range(6):
+            _insert_message(
+                conn,
+                f"m_zero_{i}",
+                "ses_zero",
+                context_seq=i + 1,
+                content_json=_response_content_json(thinking_sig=None, answer_text="clean"),
+            )
+
+    # 1. Periodic lease heartbeat during zero-hit read scans detects lease theft and aborts.
+    monkeypatch.setattr(sqlite_slimming, "ROWID_WINDOW", 2)
+    monkeypatch.setattr(sqlite_slimming, "LEASE_HEARTBEAT_SECONDS", 0)
+    renew_calls = 0
+    real_renew = sqlite_slimming.renew_lease
+
+    def _steal_on_second_renew(conn, token, *, now=None):
+        nonlocal renew_calls
+        renew_calls += 1
+        if renew_calls == 2:
+            # Simulate replacement runner taking over the lease while we were scanning.
+            sqlite_slimming._write_meta(
+                conn,
+                sqlite_slimming.SLIM_LEASE_KEY,
+                {"token": "other-owner", "expires_at": _iso(_NOW + timedelta(hours=1))},
+                now=_NOW,
+            )
+        return real_renew(conn, token, now=now)
+
+    def _forbid_inc(*args, **kwargs):
+        pytest.fail("must not run incremental_vacuum after lease loss")
+
+    monkeypatch.setattr(sqlite_slimming, "renew_lease", _steal_on_second_renew)
+    monkeypatch.setattr(sqlite_slimming, "run_incremental_vacuum", _forbid_inc)
+
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    lost_scan = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert lost_scan["status"] == "lease_lost"
+    assert renew_calls >= 2
+    with engine.connect() as conn:
+        assert sqlite_slimming.get_last_run(conn) is None
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_CURSOR_KEY) is None
+        # Replacement runner's lease must remain untouched.
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_LEASE_KEY)["token"] == "other-owner"
+
+    # 2. Lease lost right before SLIM_MARKER_KEY commit on a zero-hit run skips marker/cursor/vacuum.
+    with engine.begin() as conn:
+        sqlite_slimming.release_lease(conn)
+    monkeypatch.setattr(sqlite_slimming, "LEASE_HEARTBEAT_SECONDS", 60)
+
+    def _always_lost(conn, token, *, now=None):
+        return False
+
+    monkeypatch.setattr(sqlite_slimming, "renew_lease", _always_lost)
+    lost_commit = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert lost_commit["status"] == "lease_lost"
+    with engine.connect() as conn:
+        assert sqlite_slimming.get_last_run(conn) is None
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_CURSOR_KEY) is None
+
+
+@pytest.mark.parametrize("reuse_sentinel", [True, False], ids=["reuse_true", "reuse_false"])
+def test_scheduled_pass_a_invalidates_watermark_when_fork_child_deleted(slim_db, reuse_sentinel: bool) -> None:
+    """Deleting a fork child invalidates clean_watermark_at on both reuse=True (newer sentinel
+    intact) and reuse=False (fork child itself was the sentinel) so its previously capped
+    archived ancestor is stripped on the very next scheduled sweep.
+    """
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_anc", status="archived", last_active_at=_NOW - timedelta(days=10))
+        _insert_message(
+            conn,
+            "m_anc",
+            "ses_anc",
+            context_seq=1,
+            created_at=_NOW - timedelta(days=10),
+            content_json=_response_content_json(thinking_sig="CAPPED_ANC_" + "A" * 300),
+        )
+        _insert_session(
+            conn,
+            "ses_fork_child",
+            status="active",
+            last_active_at=_NOW - timedelta(days=10),
+            metadata={"fork_source_session_id": "ses_anc", "fork_source_context_seq": 1},
+        )
+        if reuse_sentinel:
+            # Add a higher-rowid sentinel session after ses_fork_child so deleting ses_fork_child
+            # keeps the sentinel intact (reuse=True path in _advance_resumable_fork_watch).
+            _insert_session(conn, "ses_tail_sentinel", status="active", last_active_at=_NOW - timedelta(days=10))
+
+    # Day 1: full clean sweep establishes clean_watermark_at while ses_anc is protected by ses_fork_child.
+    day1 = _NOW
+    res1 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day1)
+    assert res1["status"] == "ok"
+    assert res1["modified_rows"] == 0
+    with engine.connect() as conn:
+        assert "CAPPED_ANC_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_anc")).scalar_one()
+        assert sqlite_slimming._load_cursor(conn)["pass_a"]["clean_watermark_at"] is not None
+
+    # Delete ses_fork_child without touching ses_anc.
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.delete().where(agent_sessions.c.id == "ses_fork_child"))
+
+    # Day 2: watermark MUST be invalidated immediately in the same sweep so ses_anc is stripped!
+    day2 = day1 + timedelta(hours=25)
+    res2 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day2)
+    assert res2["status"] == "ok"
+    assert res2["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "CAPPED_ANC_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_anc")).scalar_one()
+
+
+def test_scheduled_pass_a_records_concurrent_open_turn_detected_under_write_lock(slim_db, monkeypatch) -> None:
+    """If a session starts a turn between snapshot discovery and _flush_thinking_batch,
+    recording it in sweep_skipped_open_sids ensures the next scheduled sweep does NOT
+    fast-skip it once the turn completes.
+    """
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_race", status="archived", last_active_at=_NOW - timedelta(days=10))
+        _insert_message(
+            conn,
+            "m_race",
+            "ses_race",
+            context_seq=1,
+            created_at=_NOW - timedelta(days=10),
+            content_json=_response_content_json(thinking_sig="RACE_SIG_" + "R" * 300),
+        )
+
+    # Simulate a concurrent turn becoming active right before _flush_thinking_batch runs.
+    real_flush = sqlite_slimming._flush_thinking_batch
+    flipped = {"done": False}
+
+    def _activate_turn_before_flush(eng, batch, state, **kwargs):
+        if not flipped["done"]:
+            flipped["done"] = True
+            with eng.begin() as conn:
+                conn.execute(
+                    agent_sessions.update()
+                    .where(agent_sessions.c.id == "ses_race")
+                    .values(agent_status="running")
+                )
+        return real_flush(eng, batch, state, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "_flush_thinking_batch", _activate_turn_before_flush)
+    day1 = _NOW
+    res1 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day1)
+    assert res1["status"] == "ok"
+    assert res1["modified_rows"] == 0
+    with engine.connect() as conn:
+        cursor = sqlite_slimming._load_cursor(conn)
+        assert "ses_race" in cursor["pass_a"]["prev_skipped_open_sids"]
+        assert "RACE_SIG_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_race")).scalar_one()
+
+    # Turn finishes (without changing updated_at): Day 2 MUST NOT fast-skip ses_race and strips m_race!
+    monkeypatch.setattr(sqlite_slimming, "_flush_thinking_batch", real_flush)
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "ses_race")
+            .values(agent_status="idle")
+        )
+    day2 = day1 + timedelta(hours=25)
+    res2 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day2)
+    assert res2["status"] == "ok"
+    assert res2["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "RACE_SIG_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_race")).scalar_one()

@@ -160,6 +160,9 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
             cursor.execute("PRAGMA query_only = ON")
         else:
             with loop_writers.track_autocommit_write(dbapi_connection):
+                page_count_row = cursor.execute("PRAGMA page_count").fetchone()
+                if page_count_row is not None and int(page_count_row[0] or 0) == 0:
+                    cursor.execute("PRAGMA auto_vacuum = INCREMENTAL")
                 cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA busy_timeout = 5000")

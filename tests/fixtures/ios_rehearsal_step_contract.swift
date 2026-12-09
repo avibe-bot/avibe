@@ -180,11 +180,19 @@ struct RehearsalStepContractFixture {
         sheetTitleSeen: false,
         sheetErrorSeen: false,
         noProjectSeen: false,
-        lastUnmet: .plusNotFound,
+        lastUnmet: .noGeometryMatch,
         plusTapReturned: .unknown,
         sheetReady: .unknown,
         backTappedFirst: false,
-        landingBy: .composer
+        landingBy: .composer,
+        windowW: .pt(440),
+        windowH: .pt(956),
+        webW: .pt(440),
+        webH: .pt(956),
+        inboxFrame: .rect(x: 11, y: 94, w: 70, h: 56),
+        workbenchFrame: .rect(x: 31, y: 94, w: 70, h: 56),
+        new1Frame: .rect(x: 50, y: 65, w: 64, h: 32),
+        new2Frame: .unknown
     )
 
     private static let defaultContinuedOpenConversationDiag = RehearsalOpenConversationDiagnostic(
@@ -192,7 +200,7 @@ struct RehearsalStepContractFixture {
         inboxItems: 1,
         workbenchLinks: 1,
         newInBar: 1,
-        newTotal: 1,
+        newTotal: nil,
         lookupPath: .semanticNav,
         centerTapped: true,
         sheetTitleSeen: true,
@@ -709,29 +717,36 @@ struct RehearsalStepContractFixture {
 
     private static func emitOpenConversationDiagnostics() {
         let maxCount = RehearsalRecordFormatter.maxOpenConversationCount
+        let maxMetric = RehearsalRecordFormatter.maxDiagMetric
         let countSamples = [0, 1, maxCount]
+        let minRect = RehearsalDiagFrame.rect(x: 0, y: 0, w: 0, h: 0)
+        let maxRect = RehearsalDiagFrame.rect(x: maxMetric, y: maxMetric, w: maxMetric, h: maxMetric)
 
         // 1. Pre-tap failures (`center_tapped=false`, `lookup_path=none`, `plus_tap_returned=unknown`,
         //    `sheet_ready=unknown`, `sheet_title_seen=false`, `sheet_error_seen=false`) across all
-        //    count bounds (0, 1, 9), `back_tapped_first`, `landing_by`, and every pre-tap `last_unmet`.
+        //    count bounds (0, 1, 9), `back_tapped_first`, `landing_by`, geometry bounds, and every
+        //    pre-tap `last_unmet` (`no_project`, `invalid_window`, `anchor_missing`,
+        //    `no_geometry_match`, `ambiguous`, `not_hittable`, `none`).
         let preTapGates: [(RehearsalOpenConversationUnmetGate, Bool, Int, Int)] = [
             (.noProject, true, 0, 0),
-            (.inboxMissing, false, 0, 0),
-            (.plusNotFound, false, 1, 0),
-            (.plusAmbiguous, false, 1, 2),
-            (.plusAmbiguous, false, maxCount, maxCount),
-            (.plusNotHittable, false, 1, 0),
+            (.invalidWindow, false, 0, 0),
+            (.anchorMissing, false, 0, 0),
+            (.noGeometryMatch, false, 1, 0),
+            (.ambiguous, false, 1, 2),
+            (.ambiguous, false, maxCount, maxCount),
+            (.notHittable, false, 1, 0),
             (.none, false, 0, 0),
         ]
         for (gate, noProject, inboxCount, newInBar) in preTapGates {
+            let hasValidWindow = gate != .invalidWindow && gate != .noProject && gate != .none
             for backTapped in [false, true] {
                 for landingBy in RehearsalOpenConversationLandingBy.allCases {
                     let diag = RehearsalOpenConversationDiagnostic(
-                        navContainers: gate == .inboxMissing ? 0 : maxCount,
+                        navContainers: gate == .anchorMissing || gate == .invalidWindow ? 0 : maxCount,
                         inboxItems: inboxCount,
-                        workbenchLinks: gate == .inboxMissing ? 0 : maxCount,
+                        workbenchLinks: gate == .anchorMissing || gate == .invalidWindow ? 0 : maxCount,
                         newInBar: newInBar,
-                        newTotal: maxCount,
+                        newTotal: hasValidWindow ? (backTapped ? maxCount : newInBar) : nil,
                         lookupPath: .none,
                         centerTapped: false,
                         sheetTitleSeen: false,
@@ -741,7 +756,15 @@ struct RehearsalStepContractFixture {
                         plusTapReturned: .unknown,
                         sheetReady: .unknown,
                         backTappedFirst: backTapped,
-                        landingBy: landingBy
+                        landingBy: landingBy,
+                        windowW: hasValidWindow ? .pt(backTapped ? maxMetric : 440) : .unknown,
+                        windowH: hasValidWindow ? .pt(backTapped ? maxMetric : 956) : .unknown,
+                        webW: gate == .invalidWindow ? (backTapped ? .pt(440) : .unknown) : (hasValidWindow ? .pt(backTapped ? 0 : 440) : .unknown),
+                        webH: gate == .invalidWindow ? (backTapped ? .pt(956) : .unknown) : (hasValidWindow ? .pt(backTapped ? 0 : 956) : .unknown),
+                        inboxFrame: hasValidWindow ? (backTapped ? maxRect : minRect) : .unknown,
+                        workbenchFrame: hasValidWindow ? (backTapped ? maxRect : .rect(x: 31, y: 94, w: 70, h: 56)) : .unknown,
+                        new1Frame: hasValidWindow ? (backTapped ? maxRect : .rect(x: 50, y: 65, w: 64, h: 32)) : .unknown,
+                        new2Frame: hasValidWindow ? (backTapped ? maxRect : .unknown) : .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
                         step: .openConversation,
@@ -768,16 +791,20 @@ struct RehearsalStepContractFixture {
         }
 
         // 2. Tap attempted but not returned (`center_tapped=true`, `plus_tap_returned=false`,
-        //    `sheet_ready=unknown`, `last_unmet=tap_not_returned`) across both active lookup paths.
-        for path in [RehearsalOpenConversationLookupPath.semanticNav, .geometry] {
+        //    `sheet_ready=unknown`, `last_unmet=tap_not_returned`) across active lookup paths
+        //    (`name`, `semantic_nav`, `row_geometry`) plus historical `geometry` enum coverage.
+        let nonNonePaths: [RehearsalOpenConversationLookupPath] = [.name, .semanticNav, .rowGeometry, .geometry]
+        for path in nonNonePaths {
+            let hasRowSnapshot = path == .rowGeometry
+            let hasTabAnchors = path == .semanticNav || path == .rowGeometry
             for backTapped in [false, true] {
                 for landingBy in RehearsalOpenConversationLandingBy.allCases {
                     let diag = RehearsalOpenConversationDiagnostic(
                         navContainers: path == .semanticNav ? 1 : 0,
-                        inboxItems: path == .semanticNav ? 1 : 0,
-                        workbenchLinks: path == .semanticNav ? 1 : 0,
+                        inboxItems: hasTabAnchors ? 1 : 0,
+                        workbenchLinks: hasTabAnchors ? 1 : 0,
                         newInBar: 1,
-                        newTotal: 1,
+                        newTotal: path == .rowGeometry ? 1 : (path == .geometry && !backTapped ? 1 : nil),
                         lookupPath: path,
                         centerTapped: true,
                         sheetTitleSeen: false,
@@ -787,7 +814,15 @@ struct RehearsalStepContractFixture {
                         plusTapReturned: .false,
                         sheetReady: .unknown,
                         backTappedFirst: backTapped,
-                        landingBy: landingBy
+                        landingBy: landingBy,
+                        windowW: hasRowSnapshot ? .pt(440) : .unknown,
+                        windowH: hasRowSnapshot ? .pt(956) : .unknown,
+                        webW: hasRowSnapshot ? .pt(440) : .unknown,
+                        webH: hasRowSnapshot ? .pt(956) : .unknown,
+                        inboxFrame: hasRowSnapshot ? .rect(x: 11, y: 94, w: 70, h: 56) : .unknown,
+                        workbenchFrame: hasRowSnapshot ? .rect(x: 31, y: 94, w: 70, h: 56) : .unknown,
+                        new1Frame: hasRowSnapshot ? .rect(x: 50, y: 94, w: 48, h: 48) : .unknown,
+                        new2Frame: .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
                         step: .openConversation,
@@ -811,11 +846,13 @@ struct RehearsalStepContractFixture {
             }
         }
 
-        // 3. Post-tap sheet failures (`center_tapped=true`, `plus_tap_returned=true`) across both
-        //    active lookup paths, all 8 coexistence combinations of `(sheet_title_seen,
-        //    sheet_error_seen, no_project_seen)`, every post-tap `last_unmet`, and `sheet_ready`
-        //    in `{false, unknown}` (never `true` on a failed record).
-        for path in [RehearsalOpenConversationLookupPath.semanticNav, .geometry] {
+        // 3. Post-tap sheet failures (`center_tapped=true`, `plus_tap_returned=true`) across
+        //    `name`, `semantic_nav`, `row_geometry`, and historical `geometry`, all 8 coexistence
+        //    combinations of `(sheet_title_seen, sheet_error_seen, no_project_seen)`, every
+        //    post-tap `last_unmet`, and `sheet_ready` in `{false, unknown}` (never `true` on fail).
+        for path in nonNonePaths {
+            let hasRowSnapshot = path == .rowGeometry
+            let hasTabAnchors = path == .semanticNav || path == .rowGeometry
             for mask in 0..<8 {
                 let titleSeen = (mask & 1) != 0
                 let errorSeen = (mask & 2) != 0
@@ -833,10 +870,10 @@ struct RehearsalStepContractFixture {
                 for gate in gates {
                     let diag = RehearsalOpenConversationDiagnostic(
                         navContainers: path == .semanticNav ? 1 : 0,
-                        inboxItems: path == .semanticNav ? 1 : 0,
-                        workbenchLinks: path == .semanticNav ? 1 : 0,
+                        inboxItems: hasTabAnchors ? 1 : 0,
+                        workbenchLinks: hasTabAnchors ? 1 : 0,
                         newInBar: 1,
-                        newTotal: path == .semanticNav ? 1 : 2,
+                        newTotal: hasRowSnapshot ? 2 : nil,
                         lookupPath: path,
                         centerTapped: true,
                         sheetTitleSeen: titleSeen,
@@ -846,7 +883,15 @@ struct RehearsalStepContractFixture {
                         plusTapReturned: .true,
                         sheetReady: .false,
                         backTappedFirst: false,
-                        landingBy: .composer
+                        landingBy: .composer,
+                        windowW: hasRowSnapshot ? .pt(440) : .unknown,
+                        windowH: hasRowSnapshot ? .pt(956) : .unknown,
+                        webW: hasRowSnapshot ? .pt(440) : .unknown,
+                        webH: hasRowSnapshot ? .pt(956) : .unknown,
+                        inboxFrame: hasRowSnapshot ? .rect(x: 11, y: 94, w: 70, h: 56) : .unknown,
+                        workbenchFrame: hasRowSnapshot ? .rect(x: 31, y: 94, w: 70, h: 56) : .unknown,
+                        new1Frame: hasRowSnapshot ? .rect(x: 50, y: 65, w: 64, h: 32) : .unknown,
+                        new2Frame: hasRowSnapshot ? .rect(x: 50, y: 94, w: 48, h: 48) : .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
                         step: .openConversation,
@@ -861,7 +906,7 @@ struct RehearsalStepContractFixture {
                         inboxItems: diag.inboxItems,
                         workbenchLinks: diag.workbenchLinks,
                         newInBar: diag.newInBar,
-                        newTotal: diag.newTotal,
+                        newTotal: hasRowSnapshot ? maxCount : nil,
                         lookupPath: diag.lookupPath,
                         centerTapped: diag.centerTapped,
                         sheetTitleSeen: diag.sheetTitleSeen,
@@ -871,7 +916,15 @@ struct RehearsalStepContractFixture {
                         plusTapReturned: diag.plusTapReturned,
                         sheetReady: diag.sheetReady,
                         backTappedFirst: true,
-                        landingBy: .tabbar
+                        landingBy: .tabbar,
+                        windowW: hasRowSnapshot ? .pt(maxMetric) : .unknown,
+                        windowH: hasRowSnapshot ? .pt(maxMetric) : .unknown,
+                        webW: .unknown,
+                        webH: .unknown,
+                        inboxFrame: hasRowSnapshot ? maxRect : .unknown,
+                        workbenchFrame: hasRowSnapshot ? maxRect : .unknown,
+                        new1Frame: hasRowSnapshot ? maxRect : .unknown,
+                        new2Frame: hasRowSnapshot ? maxRect : .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
                         step: .openConversation,
@@ -885,12 +938,13 @@ struct RehearsalStepContractFixture {
             }
             // Post-tap unsampled sheet timeout (`sheet_ready=unknown`, `last_unmet=none`) + max counts (9)
             for count in countSamples {
+                let isNamePath = path == .name
                 let diag = RehearsalOpenConversationDiagnostic(
-                    navContainers: count,
-                    inboxItems: count,
-                    workbenchLinks: count,
-                    newInBar: max(1, count),
-                    newTotal: count,
+                    navContainers: isNamePath ? 0 : count,
+                    inboxItems: isNamePath ? 0 : count,
+                    workbenchLinks: isNamePath ? 0 : count,
+                    newInBar: isNamePath ? 1 : max(1, count),
+                    newTotal: hasRowSnapshot ? max(1, count) : nil,
                     lookupPath: path,
                     centerTapped: true,
                     sheetTitleSeen: false,
@@ -900,7 +954,15 @@ struct RehearsalStepContractFixture {
                     plusTapReturned: .true,
                     sheetReady: .unknown,
                     backTappedFirst: count == maxCount,
-                    landingBy: .tabbar
+                    landingBy: .tabbar,
+                    windowW: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
+                    windowH: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
+                    webW: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
+                    webH: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
+                    inboxFrame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown,
+                    workbenchFrame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown,
+                    new1Frame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown,
+                    new2Frame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown
                 )
                 print(RehearsalRecordFormatter.formatRecord(
                     step: .openConversation,
