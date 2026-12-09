@@ -605,6 +605,69 @@ def test_concurrent_recovery_passes_rerun_a_cut_turn_once(isolated_state, tmp_pa
     assert turn["state"] == "active" and turn["runtime_key"] == f"runtime:{cut.session_id}"
 
 
+def test_later_recovery_pass_skips_a_bound_live_rerun(isolated_state, tmp_path, monkeypatch):
+    """MESSAGE-DELIVERY-327: a second pass reads the already-bound generation of a live rerun."""
+    from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+    from core.services.dispatch import TurnDispatchOutcome
+    from tests import hang_guard
+
+    cut = _accepted_turn(tmp_path, backend="vibey")
+    _previous_process("tool")(cut.engine, cut.session_id, cut.turn_id)
+    manager = cut.manager
+    del manager._run  # undo the seed fixture's fake; recovery must publish its own runner
+    manager._active_identity = lambda *_args: None  # exercise the runner fence, not adapter discovery
+    manager._transport_can_deliver = lambda _platform: True
+    manager.controller.set_agent_status = lambda *_args: None
+    manager.controller._session_id_from_context = lambda ctx: ctx.platform_specific["agent_session_id"]
+    sequence, dispatches = [], []
+
+    def snapshot():
+        with cut.engine.connect() as conn:
+            row = message_deliveries.get_turn(conn, cut.turn_id)
+        return row["version"], row["runtime_turn_id"]
+
+    async def recover():
+        bound, release = asyncio.Event(), asyncio.Event()
+        runners = set()
+
+        async def dispatch(_controller, ctx, _text, **_kwargs):
+            task = asyncio.current_task()
+            dispatches.append(ctx.platform_specific["turn_token"])
+            live = manager.in_flight.get(cut.session_id)
+            sequence.append(f"dispatch={len(dispatches)} in_flight={live is not None and live.task is task}")
+            manager.on_native_start(
+                ctx, backend="vibey", runtime_key="rerun-runtime", runtime_turn_id="rerun-native"
+            )
+            bound.set()
+            await release.wait()
+            return TurnDispatchOutcome(None, SETTLED_BY_TERMINAL_RESULT, True)
+
+        monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+        try:
+            sequence.append(f"pass=1 before={snapshot()}")
+            first = await manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
+            runner = manager.in_flight[cut.session_id]
+            runners.add(runner.task)
+            await hang_guard.within(bound.wait(), "first rerun to bind its native generation")
+            before = snapshot()
+            sequence.append(f"pass=1 recovered={first} bound={before}; pass=2 in_flight={not runner.task.done()}")
+            assert before[1] == "rerun-native" and not runner.task.done(), " -> ".join(sequence)
+            later = await manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
+            projected = manager.in_flight.get(cut.session_id)
+            if projected is not None:
+                runners.add(projected.task)
+            after = snapshot()
+            sequence.append(f"pass=2 recovered={later} after={after} same_runner={projected is runner}")
+        finally:
+            release.set()
+            if runners:
+                await asyncio.gather(*runners)
+        assert dispatches == [cut.turn_id], " -> ".join(sequence)
+        assert later == [] and after == before and projected is runner, " -> ".join(sequence)
+
+    asyncio.run(recover())
+
+
 def test_a_rerun_whose_setup_fails_is_retried_not_settled(isolated_state, tmp_path, monkeypatch):
     """MESSAGE-DELIVERY-327: a transient failure setting the rerun up (its routing context, here)
     is not the Turn's: the Turn stays open, recovery retries and reruns it, and the restart counts
