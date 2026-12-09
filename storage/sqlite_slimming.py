@@ -148,6 +148,12 @@ _PASS_B3_VAULT_ROWID_SQL = (
     "         ELSE 0 END "
     "ORDER BY rowid ASC"
 )
+_NEW_SESSIONS_SINCE_ROWID_SQL = (
+    "SELECT id, status, visibility, agent_status, last_active_at, updated_at, metadata_json "
+    "FROM agent_sessions NOT INDEXED "
+    "WHERE rowid > :snapshot_max_rowid "
+    "ORDER BY rowid ASC"
+)
 
 
 def validate_inactive_background_days(value: Any, *, field: str = "inactive background days") -> int:
@@ -442,6 +448,14 @@ class _SessionThinkingRule:
     strip_before_seq: Optional[int]
 
 
+@dataclass(frozen=True)
+class _ForkWatchState:
+    """Bounded fork-change witness captured on the read snapshot for Pass A."""
+
+    snapshot_max_rowid: int
+    watched_children_by_ancestor: dict[str, set[str]]
+
+
 def _open_turn_session_ids(
     conn: Connection,
     tables: set[str],
@@ -609,14 +623,18 @@ def _compute_thinking_session_rules(
     cutoff: datetime,
     tables: set[str],
     indexes: set[str],
-) -> list[_SessionThinkingRule]:
-    """Compute per-session stripping boundaries with active-fork protection."""
+) -> tuple[list[_SessionThinkingRule], _ForkWatchState]:
+    """Compute per-session stripping boundaries and a bounded fork-watch witness."""
+    empty_watch = _ForkWatchState(snapshot_max_rowid=0, watched_children_by_ancestor={})
     if "agent_sessions" not in tables or "messages" not in tables:
-        return []
+        return [], empty_watch
     open_turns = _open_turn_session_ids(conn, tables, indexes=indexes)
     has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
     has_events_table = "agent_events" in tables
 
+    snapshot_max_rowid = int(
+        conn.exec_driver_sql("SELECT COALESCE(MAX(rowid), 0) FROM agent_sessions").scalar() or 0
+    )
     session_rows = conn.execute(
         select(
             agent_sessions.c.id,
@@ -633,9 +651,13 @@ def _compute_thinking_session_rules(
     compaction_floors: dict[str, Optional[int]] = {}
     open_turn_sessions: set[str] = set()
     live_fork_children: list[tuple[str, str]] = []
+    all_fork_children: list[tuple[str, str]] = []
 
     for row in session_rows:
         sid = str(row["id"])
+        meta_raw = str(row["metadata_json"] or "")
+        if "fork_source_session_id" in meta_raw:
+            all_fork_children.append((sid, meta_raw))
         has_open_turn = sid in open_turns or str(row["agent_status"] or "") == "running"
         if has_open_turn:
             open_turn_sessions.add(sid)
@@ -659,9 +681,24 @@ def _compute_thinking_session_rules(
             else None
         )
         compaction_floors[sid] = floor
-        meta_raw = str(row["metadata_json"] or "")
         if "fork_source_session_id" in meta_raw:
             live_fork_children.append((sid, meta_raw))
+
+    # Index pre-existing fork children (dormant or live) by ancestor so
+    # _flush_thinking_batch only checks batch-scoped PKs under the write lock.
+    watched_children_by_ancestor: dict[str, set[str]] = {}
+    if all_fork_children:
+        from storage.agent_transcript import TranscriptError, _ancestry
+
+        for child_id, meta_raw in all_fork_children:
+            raw_source_id = _extract_raw_fork_source_id(meta_raw)
+            try:
+                chain = _ancestry(conn, child_id)
+                for ancestor_id, _bound in chain[1:]:
+                    watched_children_by_ancestor.setdefault(ancestor_id, set()).add(child_id)
+            except (TranscriptError, ValueError, TypeError):
+                if raw_source_id:
+                    watched_children_by_ancestor.setdefault(raw_source_id, set()).add(child_id)
 
     ancestor_caps = (
         _protect_live_fork_ancestors(
@@ -695,7 +732,10 @@ def _compute_thinking_session_rules(
         effective = floor if cap is None else min(floor, cap)
         if effective > 1:
             rules.append(_SessionThinkingRule(sid, strip_all=False, strip_before_seq=effective))
-    return rules
+    return rules, _ForkWatchState(
+        snapshot_max_rowid=snapshot_max_rowid,
+        watched_children_by_ancestor=watched_children_by_ancestor,
+    )
 
 
 def _strip_thinking_signatures_from_json(content_json: str) -> Optional[tuple[str, int]]:
@@ -933,7 +973,7 @@ def plan_slim(
         last_run = get_last_run(conn)
 
         # Pass A preview (bounded per eligible session via indexed keyset pagination).
-        rules = _compute_thinking_session_rules(conn, cutoff=cutoff, tables=tables, indexes=indexes)
+        rules, _fork_watch = _compute_thinking_session_rules(conn, cutoff=cutoff, tables=tables, indexes=indexes)
         thinking_rows = 0
         thinking_bytes = 0
         thinking_sessions_with_hits = 0
@@ -1118,6 +1158,7 @@ def _flush_thinking_batch(
     cutoff: datetime,
     tables: set[str],
     indexes: set[str],
+    fork_watch: _ForkWatchState,
 ) -> tuple[int, int]:
     """Re-verify eligibility under the write lock and strip thinking signatures."""
     if not batch:
@@ -1129,6 +1170,9 @@ def _flush_thinking_batch(
     compacted_sids = {item[1] for item in batch if not item[2]}
     has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
     has_events_table = "agent_events" in tables
+    watched_child_ids: set[str] = set()
+    for sid_val in batch_sids:
+        watched_child_ids.update(fork_watch.watched_children_by_ancestor.get(sid_val, ()))
     modified = 0
     saved_bytes = 0
     ownership = True
@@ -1166,27 +1210,42 @@ def _flush_thinking_batch(
                 if is_archived or is_stale_bg:
                     still_whole_eligible.add(sid_val)
 
-        # 2. Re-check live fork descendants (including forks created mid-run).
-        live_fork_rows = conn.execute(
-            select(
-                agent_sessions.c.id,
-                agent_sessions.c.visibility,
-                agent_sessions.c.agent_status,
-                agent_sessions.c.last_active_at,
-                agent_sessions.c.updated_at,
-                agent_sessions.c.metadata_json,
-            ).where(
-                agent_sessions.c.status != "archived",
-                agent_sessions.c.metadata_json.like("%fork_source_session_id%"),
-            )
+        # 2. Bounded live-fork revalidation (O(new sessions since snapshot) +
+        # O(pre-existing fork children of batch_sids)); never scans agent_sessions.
+        candidate_fork_rows = []
+        new_sess_rows = conn.execute(
+            text(_NEW_SESSIONS_SINCE_ROWID_SQL),
+            {"snapshot_max_rowid": fork_watch.snapshot_max_rowid},
         ).mappings().all()
+        for nrow in new_sess_rows:
+            if "fork_source_session_id" in str(nrow["metadata_json"] or ""):
+                candidate_fork_rows.append(nrow)
+        if watched_child_ids:
+            seen_ids = {str(r["id"]) for r in candidate_fork_rows}
+            remaining_watched = watched_child_ids - seen_ids
+            if remaining_watched:
+                watched_rows = conn.execute(
+                    select(
+                        agent_sessions.c.id,
+                        agent_sessions.c.status,
+                        agent_sessions.c.visibility,
+                        agent_sessions.c.agent_status,
+                        agent_sessions.c.last_active_at,
+                        agent_sessions.c.updated_at,
+                        agent_sessions.c.metadata_json,
+                    ).where(agent_sessions.c.id.in_(remaining_watched))
+                ).mappings().all()
+                candidate_fork_rows.extend(watched_rows)
+
         live_fork_children: list[tuple[str, str]] = []
-        if live_fork_rows:
-            fork_child_ids = {str(r["id"]) for r in live_fork_rows}
+        if candidate_fork_rows:
+            fork_child_ids = {str(r["id"]) for r in candidate_fork_rows}
             fork_open = _open_turn_session_ids(conn, tables, session_ids=fork_child_ids, indexes=indexes)
-            for frow in live_fork_rows:
+            for frow in candidate_fork_rows:
                 fid = str(frow["id"])
                 f_open = fid in fork_open or str(frow["agent_status"] or "") == "running"
+                if str(frow["status"] or "") == "archived" and not f_open:
+                    continue
                 f_act = _parse_iso(frow["last_active_at"]) or _parse_iso(frow["updated_at"])
                 f_stale_bg = (
                     str(frow["visibility"] or "") == "background"
@@ -1313,6 +1372,7 @@ def _run_pass_a_thinking(
     cutoff: datetime,
     tables: set[str],
     indexes: set[str],
+    fork_watch: _ForkWatchState,
 ) -> dict[str, int]:
     modified_rows = 0
     saved_bytes = 0
@@ -1340,7 +1400,13 @@ def _run_pass_a_thinking(
                 pending.append((row_id, rule.session_id, rule.strip_all, rule.strip_before_seq))
                 if len(pending) >= state.batch_rows:
                     m, s = _flush_thinking_batch(
-                        engine, pending, state, cutoff=cutoff, tables=tables, indexes=indexes
+                        engine,
+                        pending,
+                        state,
+                        cutoff=cutoff,
+                        tables=tables,
+                        indexes=indexes,
+                        fork_watch=fork_watch,
                     )
                     modified_rows += m
                     saved_bytes += s
@@ -1351,7 +1417,13 @@ def _run_pass_a_thinking(
                 break
     if pending and not state.stop_requested():
         m, s = _flush_thinking_batch(
-            engine, pending, state, cutoff=cutoff, tables=tables, indexes=indexes
+            engine,
+            pending,
+            state,
+            cutoff=cutoff,
+            tables=tables,
+            indexes=indexes,
+            fork_watch=fork_watch,
         )
         modified_rows += m
         saved_bytes += s
@@ -1809,12 +1881,18 @@ def run_slim(
             tables = _existing_tables(read_conn)
             indexes = _existing_indexes(read_conn)
             backfill = _compact_backfill_status(read_conn, tables, indexes)
-            thinking_rules = _compute_thinking_session_rules(
+            thinking_rules, fork_watch = _compute_thinking_session_rules(
                 read_conn, cutoff=cutoff, tables=tables, indexes=indexes
             )
 
         thinking_res = _run_pass_a_thinking(
-            engine, thinking_rules, state, cutoff=cutoff, tables=tables, indexes=indexes
+            engine,
+            thinking_rules,
+            state,
+            cutoff=cutoff,
+            tables=tables,
+            indexes=indexes,
+            fork_watch=fork_watch,
         )
 
         cache_res = {"modified_rows": 0, "saved_bytes": 0}

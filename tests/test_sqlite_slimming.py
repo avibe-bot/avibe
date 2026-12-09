@@ -974,7 +974,25 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
             content_json=_response_content_json(thinking_sig="SIG_MID_FORK_" + "b" * 300),
         )
 
-        # 3. Target compacted session for mid-run compaction invalidation TOCTOU test.
+        # 3. Target archived session with a pre-existing archived fork child (unarchived mid-run).
+        _insert_session(conn, "ses_unarch_parent", status="archived", visibility="foreground", last_active_at=stale_at)
+        _insert_message(
+            conn,
+            "m_unarch_parent",
+            "ses_unarch_parent",
+            context_seq=2,
+            content_json=_response_content_json(thinking_sig="SIG_UNARCH_PARENT_" + "d" * 300),
+        )
+        _insert_session(
+            conn,
+            "ses_unarch_child",
+            status="archived",
+            visibility="foreground",
+            last_active_at=stale_at,
+            metadata={"fork_source_session_id": "ses_unarch_parent", "fork_source_context_seq": 4},
+        )
+
+        # 4. Target compacted session for mid-run compaction invalidation TOCTOU test.
         _insert_session(conn, "ses_mid_cmp", status="active", visibility="foreground", last_active_at=recent_at)
         _insert_message(
             conn,
@@ -985,12 +1003,20 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
         )
         _insert_compaction(conn, "ev_mid_cmp", "ses_mid_cmp", context_seq=6, first_kept_seq=5)
 
-    # Verify fail-closed ancestry excluded ses_bad_parent right from planning.
+    # Verify fail-closed ancestry excluded ses_bad_parent right from planning,
+    # and capture the real read-snapshot ForkWatchState before mid-run changes.
     plan = sqlite_slimming.plan_slim(engine, inactive_background_days=30, now=_NOW)
-    assert plan["categories"]["thinking_signatures"]["eligible_rows"] == 2
+    assert plan["categories"]["thinking_signatures"]["eligible_rows"] == 3
+    with engine.connect() as conn:
+        tables = sqlite_slimming._existing_tables(conn)
+        indexes = sqlite_slimming._existing_indexes(conn)
+        _rules, fork_watch = sqlite_slimming._compute_thinking_session_rules(
+            conn, cutoff=_NOW - timedelta(days=30), tables=tables, indexes=indexes
+        )
 
     # Simulate TOCTOU: after planning, BEFORE _flush_thinking_batch acquires the write lock:
-    # - A new live fork child is created pointing to ses_mid_fork.
+    # - A new live fork child is inserted pointing to ses_mid_fork (rowid > snapshot_max_rowid).
+    # - Pre-existing archived fork child ses_unarch_child is unarchived (watched PK).
     # - ev_mid_cmp becomes invalid (empty non-reset summary).
     with engine.begin() as conn:
         _insert_session(
@@ -1000,6 +1026,11 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
             visibility="foreground",
             last_active_at=recent_at,
             metadata={"fork_source_session_id": "ses_mid_fork", "fork_source_context_seq": 4},
+        )
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "ses_unarch_child")
+            .values(status="active", last_active_at=_iso(recent_at))
         )
         bad_cmp = json.loads(
             conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_mid_cmp")).scalar_one()
@@ -1011,8 +1042,6 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
             .values(content_json=json.dumps(bad_cmp))
         )
         token = sqlite_slimming.try_acquire_lease(conn, now=_NOW)
-        tables = sqlite_slimming._existing_tables(conn)
-        indexes = sqlite_slimming._existing_indexes(conn)
 
     assert token is not None
     state = sqlite_slimming._RunState(batch_rows=10, max_batches=None, token=token, cancel_event=None)
@@ -1020,20 +1049,22 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
         engine,
         [
             ("m_mid_fork", "ses_mid_fork", True, None),
+            ("m_unarch_parent", "ses_unarch_parent", True, None),
             ("m_mid_cmp", "ses_mid_cmp", False, 5),
         ],
         state,
         cutoff=_NOW - timedelta(days=30),
         tables=tables,
         indexes=indexes,
+        fork_watch=fork_watch,
     )
     with engine.begin() as conn:
         sqlite_slimming.release_lease(conn, token)
     assert (m, s) == (0, 0)
 
-    # All 3 rows must still retain their thinking signatures.
+    # All 4 rows must still retain their thinking signatures.
     with engine.connect() as conn:
-        for mid in ("m_bad_parent", "m_mid_fork", "m_mid_cmp"):
+        for mid in ("m_bad_parent", "m_mid_fork", "m_unarch_parent", "m_mid_cmp"):
             raw = conn.execute(select(messages.c.content_json).where(messages.c.id == mid)).scalar_one()
             parsed = message_from_dict(json.loads(raw)["model"]["message"])
             tbs = [b for b in parsed.content if isinstance(b, ThinkingBlock)]
@@ -1142,6 +1173,16 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
         ]
         assert any("INTEGER PRIMARY KEY (rowid>? AND rowid<?)" in step for step in pass_b3), pass_b3
         assert not any("TEMP B-TREE" in step for step in pass_b3), pass_b3
+
+        new_sessions_plan = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._NEW_SESSIONS_SINCE_ROWID_SQL),
+                {"snapshot_max_rowid": 10},
+            ).fetchall()
+        ]
+        assert any("INTEGER PRIMARY KEY (rowid>?)" in step for step in new_sessions_plan), new_sessions_plan
+        assert not any("TEMP B-TREE" in step for step in new_sessions_plan), new_sessions_plan
 
     # Verify Pass B3 SQL skips already-ref'd vault_audit rows directly in SQL.
     with engine.begin() as conn:
