@@ -71,6 +71,10 @@ Non-goals:
 - 2026-12-09: the first fork build is `model-hub-engine-v8.1.12-2`.
 - 2026-12-09: the fork syncs upstream continuously; release branches receive
   upstream tags through PRs, never rebases.
+- 2026-12-09: patches 1-7 stay in `avibe/patches/model-hub-cpa-*` and are
+  applied by the engine build manifest; the fork carries patches 8 and 9 plus
+  the content profile. The engine source is the fork commit plus that patch
+  list, not the fork commit alone.
 
 ## 3. Configuration
 
@@ -264,8 +268,9 @@ Fork: `avibe-bot/CLIProxyAPI` (created 2026-12-09).
 Branches:
 
 - `main`: upstream `main` plus the Avibe `upstream-sync` workflow commit.
-- `avibe/v8.1.12`: release branch for the pinned engine base; the Avibe patch
-  series as commits plus the content profile.
+- `avibe/v8.1.12`: release branch for the pinned engine base; patches 8 and 9
+  plus the content profile. Patches 1-7 stay in `avibe/patches/` and are applied
+  by the engine build, so the branch stays close to upstream.
 - `feat/agy-content-profile`: feature branch off the release branch; merges
   into it after review.
 
@@ -288,6 +293,8 @@ Rules:
 - upstream tags are merged, not rebased, into `avibe/v8.1.12`;
 - patches 8 and 9 are still proposed upstream; if accepted, drop them from the
   fork;
+- patches 1-7 are not commits on the fork; the engine manifest lists them in
+  `build.patches` and the builder applies them to the fork checkout;
 - the engine manifest source changes from `router-for-me/CLIProxyAPI` to the
   fork commit; `model_hub_engine_release_guard` and provenance checks must be
   updated in the same change;
