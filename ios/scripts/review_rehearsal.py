@@ -43,23 +43,30 @@ PAGE_FIELDS = ("bar_kinds", "nav_kinds", "composer_exists", "keyboard_up", "list
 BAR_KINDS = ("back", "switch-bot", "actions", "attach", "voice", "send", "main-bot", "new", "inbox", "workbench",
              "projects", "capabilities", "apps", "settings", "account")
 NAV_KINDS = ("inbox", "workbench", "capabilities", "apps")
+ISSUE_CALLSITES = (
+    "page_classify", "loading", "awaiting", "consent_recheck", "wrapper", "row_tap", "composer_query", "nav_query", "other",
+)
+READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
-    + rb") result=(passed|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
+    + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
     rb"detail=(ok|config|not_hittable|not_signed_in|password_field_not_focused|not_found|wrong_landing|no_bubble|no_reply|"
     rb"no_echo|ax_unread|new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
     rb"after_failure|test_issue)"
     rb"(?: issue_phase=(none|row_lookup|tap|landing_probe|step_finalize)"
     rb" issue_type=(assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type|none)"
     rb"(?: issue_class=(snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
-    rb"keyboard_focus|assertion_text|unrecognized))?"
+    rb"keyboard_focus|assertion_text|unrecognized)"
+    rb" issue_line=(absent|[1-9][0-9]{0,4}) issue_in_test_file=(true|false|unknown)"
+    rb" issue_raw_type=([0-9]|1[0-5]|other) issue_callsite=(" + b"|".join(site.encode("ascii") for site in ISSUE_CALLSITES)
+    + rb"))?"
     rb" ax_issues=(0|[1-9][0-9]?)"
     rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
     rb"(?: landing=(workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
-    rb"(?: agent_bubble=(true|false|unknown))?"
+    rb"(?: agent_bubble=(true|false|unknown))?(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -70,7 +77,9 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
-STEP_LINE_LIMIT = 576  # The closed maximum with 15 bar and 4 nav tokens is 575 bytes including LF.
+# Longest legal failed landing_probe: the previous 575-byte row plus 97 bytes
+# for the four issue fields (including spaces). Continuation and later rows are shorter.
+STEP_LINE_LIMIT = 672
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
@@ -143,18 +152,24 @@ def note_withheld(counts: dict[str, int], reason: str) -> None:
 
 
 def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, issue_class: str, ax_issues: str,
-                      tapped: str, consent: str, reads: str, landing: str, account: str, observation: str) -> bool:
+                      tapped: str, consent: str, reads: str, landing: str, account: str, observation: str,
+                      callsite: str) -> bool:
     if not phase:
         return False  # Executed open_instance must include strict issue, AX count and consent evidence.
     if (phase in ("row_lookup", "tap") or detail == "not_hittable") and ax_issues != "0":
         return False  # Those paths do not enter the read-only main landing loop.
     if detail == "test_issue":
-        if phase == "none" or issue_type == "none" or not issue_class or bool(reads) != (phase == "landing_probe"):
+        expected_reads = phase == "landing_probe" and result == "failed"
+        if phase == "none" or issue_type == "none" or not issue_class or bool(reads) != expected_reads:
             return False
     elif phase != "none" or issue_type != "none" or issue_class or reads:
         return False
     if tapped == "true" and consent == "not_shown":
         return False
+    if result == "passed_with_issue":
+        return (detail == "test_issue" and phase == "landing_probe" and callsite in READ_ONLY_CALLSITES
+                and landing in WORKBENCH_LANDINGS and not account and observation == "valid"
+                and (tapped, consent) in {("false", "not_shown"), ("true", "passed")})
     if result == "passed":
         return (landing in WORKBENCH_LANDINGS and not (account or observation)
                 and (tapped, consent) in {("true", "passed"), ("false", "not_shown")})
@@ -194,6 +209,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
     # `last_index` advances only on an accepted row; a withheld row cannot set the failure latch.
     last_index = -1
     failed = False
+    continued = False
+    last_issues = 0
     for raw, reason in private_records(stream, STEP_LINE_LIMIT, prefix=PREFIX[:-1]):
         if reason or not raw.startswith(PREFIX):
             note_withheld(withheld, reason or "prefix")
@@ -202,10 +219,11 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         if match is None:
             note_withheld(withheld, "alphabet")
             continue
-        step, result, ms, detail, phase, kind, issue_class, ax_issues, tapped, consent, reads, landing, account, observation, *tail = (
+        (step, result, ms, detail, phase, kind, issue_class, issue_line, issue_in_test_file, issue_raw_type,
+         issue_callsite, ax_issues, tapped, consent, reads, landing, account, observation, *tail) = (
             (field or b"").decode("ascii") for field in match.groups()
         )
-        *page, agent_bubble = tail
+        *page, agent_bubble, issues_before = tail
         index = STEPS.index(step)
         if len(page) != len(PAGE_FIELDS) or index <= last_index:
             note_withheld(withheld, "other" if len(page) != len(PAGE_FIELDS) else "consistency")
@@ -217,13 +235,16 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = index > len(records)
         elif result == "passed":
             valid = detail == "ok"
+        elif result == "passed_with_issue":
+            valid = (step == "open_instance" and detail == "test_issue"
+                     and all(records.get(key, (None,))[0] == "passed" for key in STEPS[:2]))
         elif result == "failed":
             valid = detail == "test_issue" or detail in FAILURES[step].split()
         else:
             valid = step == "voice_consent" and detail in ("unavailable", "consent_state_unproven", "consent_granted")
         if step == "open_instance" and result != "skipped":
             valid = valid and valid_open_fields(result, detail, phase, kind, issue_class, ax_issues, tapped, consent,
-                                                reads, landing, account, observation)
+                                                reads, landing, account, observation, issue_callsite)
             if page[0]:
                 valid = (valid and result == "failed" and ordered_kinds(page[0], BAR_KINDS)
                          and ordered_kinds(page[1], NAV_KINDS))
@@ -234,18 +255,30 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = valid and bool(agent_bubble) and (expected_bubble is None or agent_bubble == expected_bubble)
         else:
             valid = valid and not agent_bubble
+        count = int(issues_before) if issues_before else 0
+        if continued:
+            valid = valid and count >= max(1, last_issues)
+            if (result, detail) not in (("failed", "test_issue"), ("skipped", "after_failure")):
+                # A second strict issue must stop the path, not permit another UI action.
+                valid = valid and count == 1
+        else:
+            valid = valid and not issues_before
         if not valid:
             note_withheld(withheld, "consistency")
             continue
+        continued |= result == "passed_with_issue"
+        last_issues = count
         failed |= result == "failed" or detail == "after_failure"
         last_index = index
         suffix = "".join(
             f" {key}={value}" for key, value in (
-                ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class), ("ax_issues", ax_issues),
+                ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class),
+                ("issue_line", issue_line), ("issue_in_test_file", issue_in_test_file), ("issue_raw_type", issue_raw_type),
+                ("issue_callsite", issue_callsite), ("ax_issues", ax_issues),
                 ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
-                ("agent_bubble", agent_bubble),
+                ("agent_bubble", agent_bubble), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
@@ -375,7 +408,7 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     for step in STEPS:
         result, ms, detail, observation = (records.get(step, ("failed", 0, "missing_evidence", "")) if ui_ran
                                            else ("skipped", 0, "after_failure", ""))
-        if result == "failed" and ui_failure == "none":
+        if result in ("failed", "passed_with_issue") and ui_failure == "none":
             ui_failure = step
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
     if withheld:
@@ -384,7 +417,9 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
             for reason in WITHHELD_REASONS:
                 if count := counts.get(reason, 0):
                     rows.append(f"[rehearsal] withheld_reason={reason} source={source} count={count}\n")
-    failed_step = VOICE_STEP if voice == "failed" else ui_failure
+    # A continued strict issue remains the run's failure even if later evidence is red too.
+    continued = records.get("open_instance", (None,))[0] == "passed_with_issue"
+    failed_step = VOICE_STEP if voice == "failed" and not continued else ui_failure
     if failed_step == "none" and preflight != "success":
         failed_step = "preflight_not_clean"
     if failed_step == "none" and voice_output_failed:

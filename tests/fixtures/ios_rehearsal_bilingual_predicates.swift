@@ -134,6 +134,45 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(RehearsalBarKind.allCases.map(\.rawValue) == P.barControls.map(\.token))
         precondition(RehearsalNavKind.allCases.map(\.rawValue) == P.navControls.map(\.token))
 
+        // 9. Strict-issue location / raw-type / callsite / issues_before range & format normalization
+        precondition(P.normalizeIssueLine(nil).rawValue == "absent")
+        precondition(P.normalizeIssueLine(-5).rawValue == "absent")
+        precondition(P.normalizeIssueLine(0).rawValue == "absent")
+        precondition(P.normalizeIssueLine(1).rawValue == "1")
+        precondition(P.normalizeIssueLine(42).rawValue == "42")
+        precondition(P.normalizeIssueLine(99_999).rawValue == "99999")
+        precondition(P.normalizeIssueLine(100_000).rawValue == "absent")
+
+        precondition(RehearsalIssueRawType.allCases.count == 17)
+        precondition(P.normalizeIssueRawType(nil).rawValue == "other")
+        precondition(P.normalizeIssueRawType(-1).rawValue == "other")
+        for code in 0...15 {
+            precondition(P.normalizeIssueRawType(code).rawValue == "\(code)")
+        }
+        precondition(P.normalizeIssueRawType(16).rawValue == "other")
+        precondition(P.normalizeIssueRawType(999).rawValue == "other")
+
+        precondition(P.classifyIssueInTestFile(fileURL: nil) == .unknown)
+        precondition(P.classifyIssueInTestFile(fileURL: URL(fileURLWithPath: "/tmp/ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift")) == .true)
+        precondition(P.classifyIssueInTestFile(fileURL: URL(fileURLWithPath: "/tmp/ios/AvibeRealGateUITests/RealInstanceGateUITests.swift")) == .false)
+        precondition(P.classifyIssueInTestFile(fileURL: URL(fileURLWithPath: "/")) == .unknown)
+        precondition(P.classifyIssueInTestFile(fileURL: URL(fileURLWithPath: "/tmp/dir/")) == .unknown)
+        precondition(P.classifyIssueInTestFile(fileURL: URL(string: "file://")) == .unknown)
+        precondition(P.classifyIssueInTestFile(fileURL: URL(string: "https://example.com/ReviewRehearsalUITests.swift")) == .unknown)
+
+        let recoverableCallsites: Set<RehearsalOpenIssueCallsite> = [
+            .pageClassify, .awaiting, .loading, .composerQuery, .navQuery,
+        ]
+        for callsite in RehearsalOpenIssueCallsite.allCases {
+            precondition(callsite.isRecoverableReadOnlySample == recoverableCallsites.contains(callsite))
+        }
+
+        precondition(RehearsalRecordFormatter.clampIssuesBefore(-1) == 0)
+        precondition(RehearsalRecordFormatter.clampIssuesBefore(0) == 0)
+        precondition(RehearsalRecordFormatter.clampIssuesBefore(1) == 1)
+        precondition(RehearsalRecordFormatter.clampIssuesBefore(99) == 99)
+        precondition(RehearsalRecordFormatter.clampIssuesBefore(150) == 99)
+
         print("bilingual-predicates=ok")
     }
 }
