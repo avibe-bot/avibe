@@ -86,16 +86,16 @@ const MetricCell: React.FC<{
   valueClassName?: string;
 }> = ({ label, value, sublabel, valueClassName }) => (
   <div className="flex min-w-0 flex-col gap-1 rounded-lg border border-edge bg-field px-3.5 py-3">
-    <span className="text-[11px] font-medium text-muted">{label}</span>
+    <span className="text-xs font-medium text-muted">{label}</span>
     <span
       className={cn(
-        'font-mono text-[18px] font-bold leading-tight tracking-[-0.3px] tabular-nums text-foreground',
+        'font-mono text-lg font-bold leading-tight tracking-tight tabular-nums text-foreground',
         valueClassName,
       )}
     >
       {value}
     </span>
-    <span className="text-[11px] leading-snug text-muted">{sublabel}</span>
+    <span className="text-xs leading-snug text-muted">{sublabel}</span>
   </div>
 );
 
@@ -193,7 +193,7 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
               label={d('数据库当前大小', 'Database size')}
               value={dbSizeLabel}
               sublabel={
-                <span className="inline-flex items-center gap-1.5 font-mono text-[10px]">
+                <span className="inline-flex items-center gap-1.5 font-mono text-2xs">
                   <span>auto_vacuum:</span>
                   <span className={clsx('font-semibold', isLegacy ? 'text-gold-ink' : 'text-mint-ink')}>
                     {autoVacuumMode}
@@ -260,7 +260,7 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
                 <div className="h-full bg-mint" style={{ width: `${clampedActive}%` }} />
                 <div className="h-full bg-gold" style={{ width: `${100 - clampedActive}%` }} />
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-muted">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="size-2 rounded-full bg-mint" />
                   {d(
@@ -284,10 +284,10 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
         {showBreakdown && (
           <div className="flex flex-col border-b border-border">
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-0.5 border-b border-border/60 bg-surface-2/40 px-5 py-2.5">
-              <h3 className="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-muted">
+              <h3 className="font-mono text-2xs font-bold uppercase tracking-widest text-muted">
                 {d('可回收空间构成', 'Reclaimable breakdown')}
               </h3>
-              <span className="text-[11px] text-muted">
+              <span className="text-xs text-muted">
                 {d('不删除聊天记录、搜索或 Vault 审计', 'Chats, search & Vault audit untouched')}
               </span>
             </div>
@@ -298,14 +298,14 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
                   className="flex items-start justify-between gap-4 px-5 py-2.5"
                 >
                   <div className="flex min-w-0 flex-col gap-0.5">
-                    <span className="text-[12.5px] font-medium text-foreground">
+                    <span className="text-sm font-medium text-foreground">
                       {d(item.zhLabel, item.enLabel)}
                     </span>
-                    <span className="text-[11px] leading-relaxed text-muted">
+                    <span className="text-xs leading-relaxed text-muted">
                       {d(item.zhDetail, item.enDetail)}
                     </span>
                   </div>
-                  <span className="shrink-0 pt-0.5 font-mono text-[12px] font-semibold tabular-nums text-foreground">
+                  <span className="shrink-0 pt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
                     {item.sizeLabel}
                   </span>
                 </div>
@@ -318,11 +318,11 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
         {state === 'running-online' && onlineProgress && (
           <div className="flex flex-col gap-3 border-b border-border px-5 py-4">
             <div className="flex items-center justify-between gap-4">
-              <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-foreground">
+              <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
                 <LoaderCircle className="size-3.5 shrink-0 text-cyan-ink motion-safe:animate-spin" />
                 <span className="truncate">{d(onlineProgress.zhStage, onlineProgress.enStage)}</span>
               </div>
-              <span className="shrink-0 font-mono text-[12px] font-bold tabular-nums text-cyan-ink">
+              <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-cyan-ink">
                 {onlineProgress.percent}%
               </span>
             </div>
@@ -338,12 +338,12 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
                 style={{ width: `${onlineProgress.percent}%` }}
               />
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
               <span className="inline-flex items-center gap-1.5">
                 <span className="size-1.5 rounded-full bg-mint shadow-glow-dot-mint" />
                 {d('Avibe 服务正常运行中，Agent 会话不受影响', 'Avibe service running normally; Agent sessions uninterrupted')}
               </span>
-              <span className="font-mono text-[10px]">
+              <span className="font-mono text-2xs">
                 {d(
                   `第 ${onlineProgress.batchesDone}/${onlineProgress.batchesTotal} 批`,
                   `Batch ${onlineProgress.batchesDone}/${onlineProgress.batchesTotal}`,
@@ -400,7 +400,7 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
                 {d('先在线清理（不重启）', 'Slim online (no restart)')}
               </Button>
             </div>
-            <div className="flex flex-col gap-1 text-[11px] leading-relaxed text-muted">
+            <div className="flex flex-col gap-1 text-xs leading-relaxed text-muted">
               <p>
                 <span className="font-medium text-foreground">{d('整理并回收：', 'Compact & reclaim: ')}</span>
                 {d(
@@ -424,7 +424,7 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
           <div className="flex flex-col gap-3 px-5 py-4">
             <div
               role="alert"
-              className="flex items-start gap-2.5 rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2.5 text-[12px] leading-relaxed"
+              className="flex items-start gap-2.5 rounded-lg border border-gold/40 bg-gold/10 px-3.5 py-2.5 text-xs leading-relaxed"
             >
               <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
               <div className="flex min-w-0 flex-col gap-0.5">
@@ -434,7 +434,7 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
                     `Not enough free disk space — offline compaction needs at least ${diskRequiredLabel}`,
                   )}
                 </span>
-                <span className="text-[11px] text-muted">
+                <span className="text-xs text-muted">
                   {d(
                     `当前剩余 ${diskFreeLabel}。可先使用下方「在线清理」立刻释放内部页并阻止继续增长；腾出磁盘空间后再执行离线压缩。`,
                     `${diskFreeLabel} free right now. Use online slimming below to free internal pages and stop growth, then compact once disk space is available.`,
@@ -459,7 +459,7 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
         {/* Action footer for running-online */}
         {state === 'running-online' && (
           <div className="flex flex-col gap-3 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-[11px] leading-relaxed text-muted">
+            <p className="text-xs leading-relaxed text-muted">
               {d(
                 '清理过程可随时安全取消，已释放的内部页会保留；你也可以直接离开本页。',
                 'Safe to cancel anytime — freed internal pages are kept, and you can leave this page.',
@@ -497,13 +497,13 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
             <div className="flex items-start gap-2.5 rounded-lg border border-mint/35 bg-mint-soft px-3.5 py-3">
               <ShieldCheck className="mt-0.5 size-4 shrink-0 text-mint-ink" />
               <div className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-[12.5px] font-semibold text-foreground">
+                <span className="text-sm font-semibold text-foreground">
                   {d(
                     '不删除任何聊天记录、搜索索引或 Vault 审计记录',
                     'Zero loss of chats, search indexes, or Vault audit records',
                   )}
                 </span>
-                <span className="text-[11px] leading-relaxed text-muted">
+                <span className="text-xs leading-relaxed text-muted">
                   {d(
                     '仅清理历史残留签名、重复缓存与旧版冗余索引，并压缩空闲页，全部业务数据原样保留。',
                     'Only removes residual signatures, duplicate caches, and legacy indexes while compacting free pages; all user data stays intact.',
@@ -518,19 +518,19 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
                 <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-mint-ink" />
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[12.5px] font-medium text-foreground">
+                    <span className="text-sm font-medium text-foreground">
                       {d('磁盘空间预检', 'Disk space check')}
                     </span>
                     <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[11px] text-muted tabular-nums">
+                      <span className="font-mono text-xs text-muted tabular-nums">
                         {d(`${diskFreeLabel} 可用 / 需 ${diskRequiredLabel}`, `${diskFreeLabel} free / ${diskRequiredLabel} req`)}
                       </span>
-                      <Badge variant="success" className="px-2 py-0 text-[10px]">
+                      <Badge variant="success" className="px-2 py-0 text-2xs">
                         {d('通过', 'Pass')}
                       </Badge>
                     </div>
                   </div>
-                  <span className="text-[11px] leading-relaxed text-muted">
+                  <span className="text-xs leading-relaxed text-muted">
                     {d(
                       '压缩时会创建临时副本确保断电安全，完成后自动清理临时文件。',
                       'Creates a crash-safe temporary copy during compaction and removes it automatically afterward.',
@@ -543,14 +543,14 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[12.5px] font-medium text-foreground">
+                    <span className="text-sm font-medium text-foreground">
                       {d('服务与运行中的 Agent 将短暂重启', 'Service & running agents will briefly restart')}
                     </span>
-                    <Badge variant="warning" className="px-2 py-0 text-[10px]">
+                    <Badge variant="warning" className="px-2 py-0 text-2xs">
                       {d('约 1–3 分钟', '~1–3 min')}
                     </Badge>
                   </div>
-                  <span className="text-[11px] leading-relaxed text-muted">
+                  <span className="text-xs leading-relaxed text-muted">
                     {d(
                       `当前有 ${runningAgentsCount} 个运行中的 Agent 会话。整理期间 Avibe 服务与 Web UI 会暂停约 1–3 分钟，完成后自动重新启动并恢复连接。`,
                       `${runningAgentsCount} Agent sessions are currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.`,
@@ -562,10 +562,10 @@ export const StorageSlimmingCard: React.FC<StorageSlimmingCardProps> = ({
               <div className="flex items-start gap-3 px-3.5 py-2.5">
                 <Sparkles className="mt-0.5 size-4 shrink-0 text-cyan-ink" />
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="text-[12.5px] font-medium text-foreground">
+                  <span className="text-sm font-medium text-foreground">
                     {d('一次性切换为自动在线回收', 'One-time switch to automatic online reclamation')}
                   </span>
-                  <span className="text-[11px] leading-relaxed text-muted">
+                  <span className="text-xs leading-relaxed text-muted">
                     {d(
                       '数据库将从 auto_vacuum=NONE 永久切换为 INCREMENTAL，之后每日在后台自动回收，不再需要手动停机压缩。',
                       'Switches auto_vacuum from NONE to INCREMENTAL permanently so future reclamation runs automatically online.',
