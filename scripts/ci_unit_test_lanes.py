@@ -646,6 +646,7 @@ def _run_child_test_file(
     close_fds: list[int],
     *,
     child_tmp: Path | None = None,
+    site_dir: Path | None = None,
 ) -> None:
     """Execute one test file inside a freshly forked OS process and exit."""
     for fd in close_fds:
@@ -697,10 +698,10 @@ def _run_child_test_file(
     if child_tmp is not None:
         argv.append(f"--basetemp={child_tmp / 'pytest'}")
     sys.argv = ["pytest", *argv]
-    metrics = FileMetrics(item.path, started_at)
-    failure_logs = _make_failure_info_log_plugin()
-    exit_code = int(pytest.main(argv, plugins=[metrics, failure_logs]))
-    metrics.emit(diagnostics, exit_code)
+    with FileMetrics(item.path, started_at, site_dir=site_dir) as metrics:
+        failure_logs = _make_failure_info_log_plugin()
+        exit_code = int(pytest.main(argv, plugins=[metrics, failure_logs]))
+        metrics.emit(diagnostics, exit_code)
     try:
         diagnostics.flush()
     except OSError:
@@ -820,7 +821,24 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
     coordinator_pid = os.getpid()
     tmpfs_root: Path | None = None
+    site_dir: Path | None = None
+    metrics_modules_enabled = os.environ.get("CI_TEST_METRICS_MODULES") == "1"
+    metrics_file_raw = os.environ.get("CI_TEST_METRICS_FILE", "").strip()
+    metrics_file = Path(os.path.abspath(metrics_file_raw)) if metrics_file_raw else None
     try:
+        if metrics_file is not None or metrics_modules_enabled:
+            from scripts.ci_pytest_metrics import (
+                create_child_sitecustomize_dir,
+                emit_prefork_baseline,
+                initialize_metrics_file,
+                loaded_repo_modules,
+            )
+
+            if metrics_file is not None:
+                initialize_metrics_file(metrics_file)
+            if metrics_modules_enabled:
+                emit_prefork_baseline(sys.stderr, loaded_repo_modules(), metrics_file=metrics_file)
+                site_dir = create_child_sitecustomize_dir()
         tmpfs_root = _create_tmpfs_root("avibe-ci-unit")
         if tmpfs_root is not None:
             print(
@@ -858,7 +876,14 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 started_at = time.monotonic()
                 pid = os.fork()
                 if pid == 0:
-                    _run_child_test_file(item, stdout_w, stderr_w, other_fds, child_tmp=child_tmp)
+                    _run_child_test_file(
+                        item,
+                        stdout_w,
+                        stderr_w,
+                        other_fds,
+                        child_tmp=child_tmp,
+                        site_dir=site_dir,
+                    )
                     os._exit(1)
 
                 os.close(stdout_w)
@@ -994,6 +1019,8 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     finally:
         if os.getpid() == coordinator_pid:
             selector.close()
+            if site_dir is not None:
+                _rmtree_best_effort(site_dir)
             if tmpfs_root is not None:
                 _rmtree_best_effort(tmpfs_root)
 
@@ -1073,6 +1100,19 @@ def _run_subprocess_lanes(shard_index: int, shard_total: int, lanes: int) -> int
             parsed = None
         if isinstance(parsed, list) and parsed:
             effective_lanes = max(1, min(lanes, len(parsed)))
+    metrics_modules_enabled = os.environ.get("CI_TEST_METRICS_MODULES") == "1"
+    metrics_file_raw = os.environ.get("CI_TEST_METRICS_FILE", "").strip()
+    metrics_file = Path(os.path.abspath(metrics_file_raw)) if metrics_file_raw else None
+    if metrics_file is not None or metrics_modules_enabled:
+        cwd = str(Path.cwd())
+        if cwd not in sys.path:
+            sys.path.insert(0, cwd)
+        from scripts.ci_pytest_metrics import emit_prefork_baseline, initialize_metrics_file
+
+        if metrics_file is not None:
+            initialize_metrics_file(metrics_file)
+        if metrics_modules_enabled:
+            emit_prefork_baseline(sys.stderr, [], metrics_file=metrics_file)
     output = sys.stdout.buffer
     output_lock = threading.Lock()
     processes = [

@@ -383,7 +383,14 @@ def test_rehearsal_contract_is_inside_the_required_change_job():
 
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():
     jobs = workflow()["jobs"]
-    assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof", "desktop-cache-maintenance"} | FAST | PR_TESTS | HEAVY | GATES.keys()
+    assert set(jobs) == {
+        "changes",
+        "master-full-backstop",
+        "fast-gate",
+        "sensitive-proof",
+        "desktop-cache-maintenance",
+        "publish-python-tia-map",
+    } | FAST | PR_TESTS | HEAVY | GATES.keys()
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
     for name in FAST | PR_TESTS | HEAVY:

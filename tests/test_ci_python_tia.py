@@ -655,7 +655,11 @@ def test_lint_workflow_wires_tia_outputs_and_master_only_module_telemetry() -> N
         if "scripts/ci_unit_test_lanes.py" in s.get("run", "")
     )
     assert run_step["env"]["CI_UNIT_TEST_SELECTED_FILES"] == "${{ needs.changes.outputs.unit_tia_files }}"
-    assert run_step["env"]["CI_TEST_METRICS_MODULES"] == "${{ github.event_name == 'push' && '1' || '' }}"
+    master_py312 = "github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12'"
+    assert run_step["env"]["CI_TEST_METRICS_MODULES"] == f"${{{{ {master_py312} && '1' || '' }}}}"
+    assert run_step["env"]["CI_TEST_METRICS_FILE"] == (
+        f"${{{{ {master_py312} && format('/tmp/ci-test-metrics-shard-{{0}}.jsonl', matrix.shard) || '' }}}}"
+    )
 
 
 def test_reverse_dependency_graph_ignores_scripts_routing_table_string_literals(tmp_path: Path) -> None:
