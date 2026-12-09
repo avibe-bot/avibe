@@ -71,6 +71,68 @@ def _seed_scope_settings(
     )
 
 
+@pytest.mark.parametrize("state", ["enabled", "disabled", "deleted", "disabled_then_deleted"])
+def test_new_im_thread_obeys_persisted_configured_default(tmp_path, state, request):
+    from core.controller import Controller
+    from core.vibe_agents import AgentUnavailableError, VibeAgentStore, instance_owner_context
+    from storage import configured_assistants as registry
+
+    # Real store + production controller resolver; only the IM transport is absent.
+    controller = object.__new__(Controller)
+    controller.primary_platform = "slack"
+    controller.platform_settings_managers = {"slack": SimpleNamespace(get_channel_routing=lambda _: None)}
+    store = controller.vibe_agent_store = VibeAgentStore()
+    request.addfinalizer(store.close)
+    controller.sqlite_engine = store.engine
+    controller.config = SimpleNamespace(platform="slack", claude=SimpleNamespace(cwd=None))
+    store.ensure_default_agent(backend="claude")
+    with controller.sqlite_engine.begin() as conn:
+        scope = upsert_scope(conn, platform="slack", scope_type="channel", native_id="C123",
+                             now="2026-06-04T05:00:00Z")
+        _seed_scope_settings(conn, scope, workdir=str(tmp_path))  # no channel Agent override
+        backend = registry.create(conn, name="Assistant", verified=registry.CheckedCommand("example", False, []))
+    store.set_default_agent_name(backend, user_context=instance_owner_context())
+    with controller.sqlite_engine.begin() as conn:
+        if state in {"disabled", "disabled_then_deleted"}:
+            registry.change(conn, backend, enabled=False)
+        if state in {"deleted", "disabled_then_deleted"}:
+            registry.remove(conn, backend)
+    ctx = MessageContext(platform="slack", channel_id="C123", thread_id="100.1", user_id="U1")
+    query = select(agent_sessions.c.agent_id, agent_sessions.c.agent_name, agent_sessions.c.agent_backend).where(
+        agent_sessions.c.scope_id == scope
+    )
+    if state == "disabled":
+        # Startup, settings saves and Agent listing all reconcile the built-ins.
+        # Make sure this repair pass cannot turn a refusal into a provider switch.
+        store.ensure_builtin_default_agents(["claude", "opencode"])
+        assert store.get_default_agent_name() == backend
+        from storage.model_selection_rename import _owner_lookup
+        from storage.source_filter_sessions import _settings_projection
+
+        with store.engine.connect() as conn:
+            query_for_settings, _ = _settings_projection(conn)
+            conn.execute(query_for_settings.limit(1)).all()
+            assert _owner_lookup(conn)({"agent_backend": "", "agent_name": None}) == backend
+        assert store.get_default_agent(for_projection=True).id == backend
+        with pytest.raises(AgentUnavailableError) as refused:
+            resolve_agent_run_target(ctx, controller=controller)
+        assert refused.value.reason == "disabled" and refused.value.agent_name == backend
+        with controller.sqlite_engine.connect() as conn:
+            assert conn.execute(query).first() is None
+    else:
+        explicit = store.get_default_agent_name()
+        if state == "enabled":
+            assert explicit == backend
+        else:
+            assert explicit and explicit != backend  # a persisted decision, not an implicit fallback
+        expected = store.require_enabled(explicit)
+        target = resolve_agent_run_target(ctx, controller=controller)
+        identity = (expected.id, expected.name, expected.backend)
+        assert (target.agent_id, target.agent_name, target.agent_backend) == identity
+        with controller.sqlite_engine.connect() as conn:
+            assert conn.execute(query).one() == identity
+
+
 def test_workbench_reserved_session_workdir_wins_over_process_cwd(tmp_path, monkeypatch):
     project_workdir = tmp_path / "vibe-remote-project"
     monkeypatch.chdir(tmp_path)

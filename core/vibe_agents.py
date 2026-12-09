@@ -122,6 +122,13 @@ class AgentArchiveError(ValueError):
         self.agent_name = str(agent_name)
 
 
+class AssistantSettingsRequired(AgentArchiveError):
+    """The configured assistant's identity and enabled state belong to Settings."""
+
+    def __init__(self, *, agent_name: str) -> None:
+        super().__init__(code="assistant_settings_required", agent_name=agent_name)
+
+
 class AgentArchivedEditError(ValueError):
     """An archived Agent is read-only on public mutation surfaces."""
 
@@ -571,13 +578,25 @@ def agent_reference_is_usable(
     return archived_at is not None and bool(archived_was_enabled)
 
 
-def resolve_effective_default_agent(connection, *, enabled_only: bool = True) -> VibeAgent | None:
+def resolve_effective_default_agent(connection, *, enabled_only: bool = True, for_projection: bool = False) -> VibeAgent | None:
     """Resolve the same instance-wide default used by runtime dispatch."""
 
     raw_name = connection.execute(
         select(state_meta.c.value_json).where(state_meta.c.key == DEFAULT_AGENT_META_KEY).limit(1)
     ).scalar_one_or_none()
+    from storage.configured_assistants import configured_id
+
     configured_name = _json_loads(raw_name, None)
+    if configured_id(configured_name):
+        # Defaults store a name. An ordinary Agent can already have a name in
+        # this namespace; only a Settings-owned row gets strict admission.
+        row = connection.execute(select(agents).where(agents.c.normalized_name == configured_name)).mappings().first()
+        if row is None or (row["source"] == "configured" and
+                           (row["id"] != configured_name or row["archived_at"] is not None)):
+            raise AgentUnavailableError("assistant_not_found", agent_name=configured_name, reason="missing")
+        if row["source"] == "configured":
+            agent = VibeAgentStore._from_row(row)
+            return VibeAgentStore._require_reference_agent(agent) if enabled_only and not for_projection else agent
     candidates = [configured_name, DEFAULT_AGENT_NAME]
     seen: set[str] = set()
     for candidate in candidates:
@@ -1191,6 +1210,8 @@ class VibeAgentStore:
             )
             if existing.archived_at is not None:
                 raise AgentArchivedEditError(agent_name=name)
+            if existing.source == "configured" and enabled is not _UNSET and bool(enabled) != existing.enabled:
+                raise AssistantSettingsRequired(agent_name=existing.name)
             if only_if_model_unset and _clean_optional(existing.model):
                 # Decided under the write lock, so a model chosen meanwhile stands.
                 return existing
@@ -1268,6 +1289,8 @@ class VibeAgentStore:
                 )
                 if agent.archived_at is not None:
                     raise AgentArchivedEditError(agent_name=name)
+                if agent.source == "configured":
+                    raise AssistantSettingsRequired(agent_name=agent.name)
                 if is_builtin_default_agent(agent):
                     raise ValueError(f"agent '{agent.name}' is built in and cannot be renamed")
                 if is_bot_agent(agent):
@@ -1342,6 +1365,8 @@ class VibeAgentStore:
                 agent,
                 user_context=user_context,
             )
+            if agent.source == "configured" and agent.archived_at is None:
+                raise AssistantSettingsRequired(agent_name=agent.name)
             if is_builtin_default_agent(agent):
                 raise AgentArchiveError(
                     code="agent_builtin",
@@ -1905,6 +1930,8 @@ class VibeAgentStore:
             self.ensure_main_bot_agent()
         except ValueError as exc:
             logger.warning("Skipping the main Bot's Agent: %s", exc)
+        from storage.configured_assistants import configured_id
+
         default_name = self.get_default_agent_name()
         default_agent = self.get(default_name) if default_name else None
         enabled_ensured = [agent for agent in ensured if agent.enabled]
@@ -1912,6 +1939,11 @@ class VibeAgentStore:
         # recorded is kept; only one that can no longer be used is replaced, by the replacement rank.
         if default_name is None:
             chosen = _first_default(enabled_ensured)
+        elif (default_agent is not None and default_agent.source == "configured" and default_agent.id == default_name
+              and configured_id(default_name) and default_agent.archived_at is None):
+            # Settings owns this choice even while disabled. Neither listing
+            # Agents nor starting the controller may rewrite it.
+            chosen = None
         elif default_agent is None or not default_agent.enabled:
             chosen = _implicit_default(enabled_ensured)
         else:
@@ -2050,9 +2082,9 @@ class VibeAgentStore:
             # instance-wide routing without widening the target Agent's ACL.
             self._write_default_agent_name(conn, agent.name, now=now)
 
-    def get_default_agent(self, *, enabled_only: bool = True) -> Optional[VibeAgent]:
+    def get_default_agent(self, *, enabled_only: bool = True, for_projection: bool = False) -> Optional[VibeAgent]:
         with self.engine.connect() as conn:
-            return resolve_effective_default_agent(conn, enabled_only=enabled_only)
+            return resolve_effective_default_agent(conn, enabled_only=enabled_only, for_projection=for_projection)
 
     @staticmethod
     def _from_row(row: Any) -> VibeAgent:

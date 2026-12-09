@@ -80,6 +80,20 @@ def display_names(conn: Connection, backends: set[str]) -> dict[str, str]:
     return dict(conn.execute(select(c.id, c.display_name).where(c.id.in_(ids))).tuples().all())
 
 
+def interruption_name(conn: Connection, backend: str) -> tuple[bool, str | None]:
+    """Resolve a configured backend's stop notice; the bool means removed."""
+    from core.vibe_agents import VibeAgentStore, archived_agent_original_name
+
+    live = display_names(conn, {backend}).get(backend)
+    if live is not None:
+        return False, live
+    row = conn.execute(select(agents).where(
+        agents.c.id == backend, agents.c.backend == backend,
+        agents.c.source == "configured", agents.c.archived_at.is_not(None),
+    )).mappings().one_or_none()
+    return True, archived_agent_original_name(VibeAgentStore._from_row(row)) if row is not None else None
+
+
 class ConfiguredAssistantRefusal(Exception):
     """Public reason and authorized display labels; never execution parameters."""
 
@@ -174,3 +188,18 @@ def remove(conn: Connection, backend: str) -> None:
     conn.execute(agents.update().where(c.backend == backend, c.archived_at.is_(None))
                  .values(enabled=0, archived_at=now, updated_at=now, metadata_json=archive))
     conn.execute(definitions.delete().where(definitions.c.id == backend))
+
+    # Only deletion rewrites an explicit default. Pick after archiving the whole
+    # backend so none of its variants can be the newly persisted default.
+    from core.vibe_agents import VibeAgentStore
+
+    default_name = VibeAgentStore._default_agent_name(conn)
+    if default_name:
+        retiring_default = conn.execute(select(agents).where(
+            c.backend == backend, c.name == default_name,
+        )).mappings().first()
+        if retiring_default is not None:
+            replacement = VibeAgentStore._archive_default_replacement(conn, VibeAgentStore._from_row(retiring_default))
+            if replacement is None:
+                raise ValueError("agent_no_default_replacement")  # roll back archive and removal together
+            VibeAgentStore._write_default_agent_name(conn, replacement.name, now=now)
