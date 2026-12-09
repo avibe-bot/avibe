@@ -298,3 +298,270 @@ def test_cli_vault_totp_standard_and_protected_one_time_default(vault_engine, mo
     assert len(agent_calls) == 1
     assert agent_calls[0]["name"] == "AWS_ROOT.totp"
     assert agent_calls[0]["tier"] == "protected"
+
+
+def test_update_secret_metadata_preserves_totp_type_and_field_types_change_expires_grants(vault_engine):
+    with vault_engine.begin() as conn:
+        meta = vs.create_secret(
+            conn,
+            name="TOTP_DEFAULT",
+            sealed=_sealed("seed"),
+            protection="protected",
+            default_field="totp",
+            field_types={"totp": "totp"},
+        )
+        # Metadata-only default_field rename preserves 'totp' classification.
+        renamed = vs.update_secret_metadata(conn, "TOTP_DEFAULT", default_field="mfa_code")
+        assert renamed["default_field"] == "mfa_code"
+        assert renamed["field_types"] == {"mfa_code": "totp"}
+
+        # Create an active grant on TOTP_DEFAULT, then toggle field_types only (no value change).
+        req = vs.create_access_request(
+            conn,
+            "TOTP_DEFAULT",
+            source_selector={"env": ["TOTP_DEFAULT"]},
+            purpose="run",
+        )
+        grant = vs.create_grant(
+            conn,
+            member_names=["TOTP_DEFAULT"],
+            source_selector={"env": ["TOTP_DEFAULT"]},
+            purpose="run",
+            request_id=req["id"],
+            grant_duration=300,
+        )
+        assert grant["status"] == "active"
+
+        downgraded = vs.update_secret_fields(
+            conn,
+            "TOTP_DEFAULT",
+            expected_updated_at=renamed["updated_at"],
+            field_types={"mfa_code": "secret"},
+        )
+        assert downgraded.get("field_types", {}) == {}
+        assert vs.find_active_grant_for_secret(conn, "TOTP_DEFAULT", purpose="run") is None
+        events = vs.list_audit(conn, limit=10)
+        assert any(
+            e["event"] == "metadata-updated"
+            and (
+                json.loads(e["delivery"]) if isinstance(e.get("delivery"), str) else (e.get("delivery") or {})
+            ).get("fields")
+            == ["field_types"]
+            for e in events
+        )
+
+
+def test_vault_fetch_and_resolve_secret_access_fail_closed_on_totp_boundaries(vault_engine):
+    with vault_engine.begin() as conn:
+        vs.create_secret(
+            conn,
+            name="API_WITH_TOTP",
+            sealed=_sealed("token"),
+            default_field="token",
+            fields=[{"name": "totp", "sealed": _sealed("seed")}],
+            field_types={"totp": "totp"},
+            policy={"allowed_hosts": ["api.example.com"], "auth": {"type": "bearer"}},
+        )
+        # delivery_mode='fetch' rejects TOTP fields so raw seeds are never sent over HTTP.
+        with pytest.raises(vs.InvalidRequestError, match="vault fetch"):
+            vs.get_secret_record_meta(conn, "API_WITH_TOTP.totp", delivery_mode="fetch")
+        # Regular field on the same secret still works for fetch.
+        token_meta = vs.get_secret_record_meta(conn, "API_WITH_TOTP.token", delivery_mode="fetch")
+        assert token_meta["field_type"] == "secret"
+        # resolve_secret_access(..., purpose='totp') rejects non-TOTP fields.
+        with pytest.raises(vs.InvalidRequestError, match="not configured as a TOTP field"):
+            vs.resolve_secret_access(conn, "API_WITH_TOTP.token", purpose="totp")
+
+    # _build_vault_fetch_request also fails closed if given a TOTP record_meta directly.
+    with pytest.raises(cli.TaskCliError) as exc:
+        cli._build_vault_fetch_request(
+            vault_engine,
+            name="API_WITH_TOTP.totp",
+            url="https://api.example.com/v1",
+            host="api.example.com",
+            method="GET",
+            headers={},
+            body=None,
+            help_command="vibe vault fetch --help",
+            record_meta={
+                "kind": "static",
+                "field_type": "totp",
+                "policy": {"allowed_hosts": ["api.example.com"], "auth": {"type": "bearer"}},
+            },
+        )
+    assert exc.value.code == "totp_fetch_not_supported"
+
+
+def test_avault_totp_version_and_resident_agent_binary_gates(monkeypatch):
+    # Installed avault <= 0.1.15 must fail closed pre-handoff on all TOTP paths.
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.15"})
+    monkeypatch.setattr(api, "_run_avault", lambda *a, **kw: pytest.fail("must not invoke old avault"))
+
+    with pytest.raises(api.AvaultPreHandoffError, match="0.1.16"):
+        api.avault_totp("GITHUB_LOGIN.totp", _sealed("seed"))
+    with pytest.raises(api.AvaultPreHandoffError, match="0.1.16"):
+        api.avault_deliver_run(
+            [{"name": "GITHUB_LOGIN.totp", "env": "TOTP", "envelope": _sealed("seed"), "totp": True}],
+            ["env"],
+        )
+    with pytest.raises(api.AvaultPreHandoffError, match="0.1.16"):
+        api.avault_deliver_inject(
+            "/tmp/out.env",
+            "dotenv",
+            [{"name": "GITHUB_LOGIN.totp", "key": "TOTP", "envelope": _sealed("seed"), "totp": True}],
+        )
+    with pytest.raises(api.AvaultPreHandoffError, match="0.1.16"):
+        api.avault_agent_totp(
+            grant_id="vgr_1",
+            name="AWS_ROOT.totp",
+            tier="protected",
+            envelope=_sealed("seed"),
+        )
+    with pytest.raises(api.AvaultPreHandoffError, match="0.1.16"):
+        api.avault_agent_deliver_run(
+            grant_id="vgr_1",
+            secrets=[{"name": "AWS_ROOT.totp", "env": "TOTP", "envelope": _sealed("seed"), "totp": True}],
+            command=["env"],
+        )
+    with pytest.raises(api.AvaultPreHandoffError, match="0.1.16"):
+        api.avault_agent_deliver_inject(
+            grant_id="vgr_1",
+            path="/tmp/out.env",
+            fmt="dotenv",
+            secrets=[{"name": "AWS_ROOT.totp", "key": "TOTP", "envelope": _sealed("seed"), "totp": True}],
+        )
+
+    # Even with avault 0.1.16 on disk, a stale resident agent binary must fail closed pre-handoff.
+    class StaleManager:
+        def serves_current_binary(self):
+            return False
+
+    reset_called: list[bool] = []
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.16"})
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: StaleManager())
+    monkeypatch.setattr(api, "_fail_closed_resident_agent_after_release_failure", lambda: reset_called.append(True))
+    with pytest.raises(api.AvaultPreHandoffError, match="predates"):
+        api.avault_agent_totp(
+            grant_id="vgr_1",
+            name="AWS_ROOT.totp",
+            tier="protected",
+            envelope=_sealed("seed"),
+        )
+    assert reset_called == [True]
+
+    # _validate_totp_result rejects non-ASCII digits and bool integers.
+    with pytest.raises(api.AvaultError):
+        api._validate_totp_result(
+            {"code": "١٢٣٤٥٦", "period": 30, "remaining_seconds": 10, "expires_at_unix": 1700000030},
+            source="test",
+        )
+    with pytest.raises(api.AvaultError):
+        api._validate_totp_result(
+            {"code": "123456", "period": True, "remaining_seconds": 10, "expires_at_unix": 1700000030},
+            source="test",
+        )
+
+
+def test_protected_totp_grant_scopes_unlock_material_and_bindings_to_totp_record_only(vault_engine, monkeypatch):
+    with vault_engine.begin() as conn:
+        vs.create_secret(
+            conn,
+            name="AWS_MULTI",
+            sealed=_sealed("pass"),
+            protection="protected",
+            default_field="password",
+            fields=[
+                {"name": "username", "sealed": _sealed("user")},
+                {"name": "totp", "sealed": _sealed("seed")},
+            ],
+            field_types={"totp": "totp"},
+        )
+        req = vs.create_access_request(
+            conn,
+            "AWS_MULTI",
+            source_selector={"env": ["AWS_MULTI.totp"]},
+            purpose="totp",
+        )
+        ui_req = vs.get_request(conn, req["id"], audience=vs.REQUEST_AUDIENCE_UI)
+        option = ui_req["card"]["grant_options"][0]
+        unlock_names = [item["name"] for item in option.get("unlock_material") or []]
+        # Only AWS_MULTI.totp is hydrated — never password (AWS_MULTI) or username.
+        assert unlock_names == ["AWS_MULTI.totp"]
+
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _f: None)
+    monkeypatch.setattr(
+        api,
+        "avault_agent_pubkey",
+        lambda: {"public_key": "AA==", "fingerprint": "fp_test"},
+    )
+    issued = api.create_vault_agent_bindings_batch({"request_id": req["id"], "grant_duration": "one-time"})
+    assert [item["name"] for item in issued["items"]] == ["AWS_MULTI.totp"]
+
+
+def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires(vault_engine, monkeypatch, capsys):
+    with vault_engine.begin() as conn:
+        prov = vs.create_provision_request(
+            conn,
+            name="TEMP_LOGIN",
+            reason="Need temporary login + 2FA",
+            temporary_minutes=15,
+            spec={"kind": "static", "default_field": "password", "fields": ["password", "totp"]},
+        )
+
+    monkeypatch.setattr(api, "avault_seal_blind_box", lambda name, _box: _sealed(name))
+    created = api.create_vault_secret(
+        {
+            "name": "TEMP_LOGIN",
+            "provision_request_id": prov["id"],
+            "blind_box": {"v": 1, "enc": "AA==", "ciphertext": "AA==", "nonce": "AA=="},
+            "default_field": "password",
+            "fields": [
+                {
+                    "name": "totp",
+                    "record": "TEMP_LOGIN.totp",
+                    "blind_box": {"v": 1, "enc": "AA==", "ciphertext": "AA==", "nonce": "AA=="},
+                },
+            ],
+            "field_types": {"totp": "totp"},
+        }
+    )
+    assert created["ok"] is True
+    assert created["secret"]["field_types"] == {"totp": "totp"}
+
+    # CLI cmd_vault_totp expires stale resident-agent grant when avault reports grant missing.
+    with vault_engine.begin() as conn:
+        vs.create_secret(
+            conn,
+            name="PROT_TOTP",
+            sealed=_sealed("seed"),
+            protection="protected",
+            default_field="totp",
+            field_types={"totp": "totp"},
+        )
+        req = vs.create_access_request(
+            conn,
+            "PROT_TOTP",
+            source_selector={"env": ["PROT_TOTP"]},
+            purpose="totp",
+        )
+        vs.create_grant(
+            conn,
+            member_names=["PROT_TOTP"],
+            source_selector={"env": ["PROT_TOTP"]},
+            purpose="totp",
+            request_id=req["id"],
+            grant_duration=300,
+        )
+
+    def fail_missing(**_kwargs):
+        raise api.AvaultError("grant is missing or expired")
+
+    monkeypatch.setattr(api, "avault_agent_totp", fail_missing)
+    parser = cli.build_parser()
+    args = parser.parse_args(["vault", "totp", "PROT_TOTP", "--no-approval-wait"])
+    assert cli.cmd_vault_totp(args) == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["code"] == "approval_required"
+    assert err["details"]["request_id"]
+    with vault_engine.connect() as conn:
+        assert vs.find_active_grant_for_secret(conn, "PROT_TOTP", purpose="totp") is None

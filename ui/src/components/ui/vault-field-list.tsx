@@ -325,14 +325,14 @@ export function VaultFieldRow({
               size="icon"
               disabled={disabled}
               aria-pressed={Boolean(isTotp)}
-              aria-label={isTotp ? t('vaults.totp.toggleUnmark') : t('vaults.totp.toggleMark')}
+              aria-label={t('vaults.totp.toggleAria')}
               title={isTotp ? t('vaults.totp.toggleUnmark') : t('vaults.totp.toggleMark')}
               onClick={onToggleTotp}
               className={cn(
                 'hidden size-7 shrink-0 focus-visible:opacity-100 @[25rem]/fields:inline-flex',
                 isTotp
                   ? 'bg-cyan-soft text-cyan-ink hover:bg-cyan/20'
-                  : 'text-muted opacity-0 hover:bg-cyan-soft hover:text-cyan-ink group-focus-within/field:opacity-100 group-hover/field:opacity-100',
+                  : 'text-muted opacity-60 hover:bg-cyan-soft hover:text-cyan-ink hover:opacity-100 group-focus-within/field:opacity-100 group-hover/field:opacity-100',
               )}
             >
               <Clock className="size-3.5" />

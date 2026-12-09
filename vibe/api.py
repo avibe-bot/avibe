@@ -2812,6 +2812,26 @@ def _vault_secret_record_names(meta: dict[str, Any]) -> list[str]:
     return [str(name) for name in vault_service.secret_record_names(meta)]
 
 
+def _vault_grant_record_names(
+    meta: dict[str, Any],
+    *,
+    purpose: str,
+    source_selector: dict[str, Any] | None,
+) -> list[str]:
+    """Expand one value-free secret meta into the protected records covered by a grant."""
+
+    from storage import vault_service
+
+    return [
+        str(name)
+        for name in vault_service.scoped_protected_record_names(
+            meta,
+            purpose=purpose,
+            source_selector=source_selector,
+        )
+    ]
+
+
 def _vault_record_meta(
     conn: Any,
     ref: str,
@@ -3502,7 +3522,9 @@ def create_vault_agent_bindings_batch(payload: dict) -> dict:
     expires_at_unix = int(expires_at.timestamp())
     display_members: list[dict[str, Any]] = []
     for meta in grantable_members:
-        for record_name in _vault_secret_record_names(meta):
+        for record_name in _vault_grant_record_names(
+            meta, purpose=option["purpose"], source_selector=option["source_selector"]
+        ):
             display_members.append({**meta, "name": record_name})
     display = _operation_context_display(request_payload, display_members, grant_ttl_seconds=ttl_seconds)
     agent = {
@@ -3515,7 +3537,9 @@ def create_vault_agent_bindings_batch(payload: dict) -> dict:
     items: list[dict[str, Any]] = []
     issued_items: list[dict[str, Any]] = []
     for meta in protected_metas:
-        for name in _vault_secret_record_names(meta):
+        for name in _vault_grant_record_names(
+            meta, purpose=option["purpose"], source_selector=option["source_selector"]
+        ):
             approval_nonce = os.urandom(16)
             context_request_id = f"vab_{uuid.uuid4().hex}"
             release = {
@@ -3628,6 +3652,15 @@ def create_vault_agent_binding(payload: dict) -> dict:
             meta = record_meta
             if meta.get("protection") != "protected":
                 raise VaultApiError("agent binding is only valid for protected secrets", code="not_protected", status=409)
+            if option["purpose"] == "totp":
+                secret_meta = vault_service.get_secret_meta(conn, base_name)
+                allowed_records = set(
+                    _vault_grant_record_names(
+                        secret_meta, purpose=option["purpose"], source_selector=option["source_selector"]
+                    )
+                )
+                if name not in allowed_records:
+                    raise vault_service.InvalidRequestError("record is not part of the TOTP approval request")
             # Revalidate the selected record and its static-only member set before
             # issuing a DEK context or discovering the resident custody agent.
             vault_service.get_protected_record_envelope(conn, name)
@@ -3884,11 +3917,22 @@ def generate_vault_totp_code(
         raise _vault_api_error_from_avault(exc, prefix="avault totp failed") from exc
 
     # Value-free audit trail only — never log the OTP code or seed.
+    auth_ctx = vault_service.resolve_resource_access_context(user_context)
+    requester: dict[str, Any] = {"source": "ui", "remote": bool(auth_ctx.is_remote)}
+    if auth_ctx.instance_role:
+        requester["role"] = auth_ctx.instance_role
+    if auth_ctx.subject:
+        requester["subject"] = auth_ctx.subject
+    if auth_ctx.email:
+        requester["email"] = auth_ctx.email
+    if auth_ctx.organization_member_id:
+        requester["organization_member_id"] = auth_ctx.organization_member_id
     with engine.begin() as conn:
         vault_service.audit(
             conn,
             "totp_code_issued",
             secret_name=secret_name,
+            requester=requester,
             delivery={
                 "field": field_name,
                 "record": record_name,
@@ -4394,7 +4438,7 @@ def create_vault_secret(
             # Only a Standard browser blind box can create the temporary value.
             # Ignore tags, tier, and signing or Protected setup inputs entirely.
             payload = {key: payload[key] for key in (
-                "name", "provision_request_id", "blind_box", "fields", "default_field", "description", "policy",
+                "name", "provision_request_id", "blind_box", "fields", "default_field", "field_types", "description", "policy",
             ) if key in payload}
             payload.update(protection="standard", kind="static")
     protected_hd = payload.get("signer_kind") == vault_hd.SIGNER_KIND and payload.get("protection") == "protected"
@@ -5941,7 +5985,9 @@ def create_vault_grant(payload: dict) -> dict:
         record_name
         for member in grantable_members
         if member.get("protection") == "protected"
-        for record_name in _vault_secret_record_names(member)
+        for record_name in _vault_grant_record_names(
+            member, purpose=purpose, source_selector=source_selector
+        )
     }
     needs_agent_deks = bool(protected_record_names)
     binding_grant_expires_at: str | None = None
@@ -10735,6 +10781,10 @@ AVAULT_KEYCHAIN_AUTHORIZATION_MIN_VERSION = "0.1.8"
 # master key an ad-hoc release created needs one "Authorize avault" after the
 # upgrade, and later signed releases read it without asking again.
 AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
+# TOTP code computation (`avault totp`, resident agent `totp`, and `totp: true`
+# in `deliver run`/`inject`) requires avault >= 0.1.16. Older binaries ignore
+# unknown fields on `deliver run`/`inject` and would inject the raw TOTP seed.
+AVAULT_TOTP_MIN_VERSION = "0.1.16"
 AVAULT_VERSION = "0.1.15"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
@@ -11434,6 +11484,29 @@ def _require_avault_fetch_surface(feature: str, *, floor: str | None = None) -> 
     )
 
 
+def _require_avault_totp_surface(feature: str, *, resident_agent: bool = False) -> None:
+    """Fail closed before handoff when the installed or running avault lacks TOTP support.
+
+    avault <= 0.1.15 ignores ``"totp": true`` on ``deliver run``/``inject`` and
+    would deliver the raw TOTP seed instead of a live code. Checking the binary
+    version (and, for resident-agent calls, verifying that the running agent
+    serves the current binary) ensures raw seeds are never leaked.
+    """
+    _require_avault_min_version(
+        feature,
+        AVAULT_TOTP_MIN_VERSION,
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
+    )
+    if resident_agent:
+        manager = _avault_agent_manager()
+        if not manager.serves_current_binary():
+            _fail_closed_resident_agent_after_release_failure()
+            raise AvaultPreHandoffError(
+                "resident avault agent predates the installed avault binary; "
+                "the grant is missing or expired and must be approved again"
+            )
+
+
 # ---------------------------------------------------------------------------
 # avault client — Avibe's only path to value cryptography.
 #
@@ -12012,6 +12085,8 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
     """
     if macos_login_session_state() == "stale_login_session":
         raise AvaultStaleLoginSessionBeforeHandoffError(backend_t("errors.staleLoginSession"))
+    if any(s.get("totp") for s in secrets):
+        _require_avault_totp_surface("TOTP code delivery (deliver run)")
     path = _require_avault_path()
     payload = json.dumps(
         [
@@ -12217,6 +12292,8 @@ def avault_agent_deliver_run(
     from vibe.avault_agent import AvaultAgentError
 
     _require_avault_grant_delivery_surface("resident agent deliver run")
+    if any(s.get("totp") for s in secrets):
+        _require_avault_totp_surface("resident agent TOTP delivery (deliver run)", resident_agent=True)
     try:
         result = _avault_agent_manager().client(timeout=None).deliver_run(
             grant_id=grant_id,
@@ -12285,6 +12362,8 @@ def avault_agent_deliver_inject(
     from vibe.avault_agent import AvaultAgentError
 
     _require_avault_grant_delivery_surface("resident agent deliver inject")
+    if any(s.get("totp") for s in secrets):
+        _require_avault_totp_surface("resident agent TOTP delivery (deliver inject)", resident_agent=True)
     try:
         result = _avault_agent_client().deliver_inject(
             grant_id=grant_id,
@@ -12331,13 +12410,14 @@ def _validate_totp_result(result: Any, *, source: str) -> dict:
     expires_at = result.get("expires_at_unix")
     if (
         not isinstance(code, str)
+        or not code.isascii()
         or not code.isdigit()
         or len(code) not in {6, 8}
-        or not isinstance(period, int)
+        or type(period) is not int
         or period < 1
-        or not isinstance(remaining, int)
+        or type(remaining) is not int
         or remaining < 0
-        or not isinstance(expires_at, int)
+        or type(expires_at) is not int
         or expires_at <= 0
     ):
         raise AvaultError(f"{source} returned malformed output")
@@ -12351,6 +12431,7 @@ def _validate_totp_result(result: Any, *, source: str) -> dict:
 
 def avault_totp(name: str, sealed, *, min_ttl_secs: int | None = None) -> dict:
     """Compute a live RFC 6238 TOTP code inside one-shot avault (Standard tier only)."""
+    _require_avault_totp_surface("TOTP code generation")
     req: dict[str, Any] = {
         "name": name,
         "tier": "standard",
@@ -12358,7 +12439,8 @@ def avault_totp(name: str, sealed, *, min_ttl_secs: int | None = None) -> dict:
     }
     if min_ttl_secs is not None:
         req["min_ttl_secs"] = min_ttl_secs
-    proc = _run_avault(["totp"], stdin=json.dumps(req).encode("utf-8"))
+    timeout = max(_AVAULT_TIMEOUT_SECONDS, float(min_ttl_secs or 0) + 20.0)
+    proc = _run_avault(["totp"], stdin=json.dumps(req).encode("utf-8"), timeout=timeout)
     if proc.returncode != 0:
         detail = _avault_detail(proc) or "avault totp failed"
         if "unrecognized subcommand 'totp'" in detail.lower() or "unknown subcommand" in detail.lower():
@@ -12383,8 +12465,10 @@ def avault_agent_totp(
     from vibe.avault_agent import AvaultAgentError
 
     _require_avault_grant_delivery_surface("resident agent totp")
+    _require_avault_totp_surface("resident agent totp", resident_agent=True)
+    timeout = max(_AVAULT_TIMEOUT_SECONDS, float(min_ttl_secs or 0) + 20.0)
     try:
-        result = _avault_agent_client().totp(
+        result = _avault_agent_manager().client(timeout=timeout).totp(
             grant_id=grant_id,
             name=name,
             tier=tier,
@@ -12404,6 +12488,8 @@ def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
 
     ``secrets`` is ``[{"name": <secret name>, "key": <file key>, "envelope": <Sealed>}]``.
     """
+    if any(s.get("totp") for s in secrets):
+        _require_avault_totp_surface("TOTP code delivery (deliver inject)")
     body = json.dumps(
         {
             "path": str(path),

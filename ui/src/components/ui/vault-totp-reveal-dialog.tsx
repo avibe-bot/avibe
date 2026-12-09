@@ -12,7 +12,7 @@ import {
   parseTotpInput,
   type ParsedTotpSpec,
 } from '@/lib/vaultTotp';
-import { cn } from '@/lib/utils';
+import { cn, copyTextToClipboard } from '@/lib/utils';
 
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
 import { Button } from './button';
@@ -74,28 +74,85 @@ export function TotpCountdownRing({
   );
 }
 
+type PreviewMeta =
+  | { hasInput: false }
+  | { hasInput: true; valid: false; errorCode: string }
+  | {
+      hasInput: true;
+      valid: true;
+      issuer: string | null;
+      account: string | null;
+      algorithmLabel: 'SHA1' | 'SHA256' | 'SHA512';
+      digits: 6 | 8;
+      period: number;
+    };
+
+function previewErrorKey(code: string) {
+  switch (code) {
+    case 'unsupported_otpauth_kind':
+      return 'vaults.totp.previewInvalidHotp' as const;
+    case 'unsupported_algorithm':
+      return 'vaults.totp.previewInvalidAlgorithm' as const;
+    case 'invalid_digits':
+      return 'vaults.totp.previewInvalidDigits' as const;
+    case 'invalid_period':
+      return 'vaults.totp.previewInvalidPeriod' as const;
+    default:
+      return 'vaults.totp.previewInvalid' as const;
+  }
+}
+
 /**
  * Click-to-copy live TOTP preview rendered inside creation/edit forms BEFORE saving.
  * Computes the code strictly in browser memory and wipes the parsed key bytes on change/unmount.
  */
 export function TotpLivePreviewCard({ rawValue }: { rawValue: string }) {
   const { t } = useTranslation();
-  const parsedResult = useMemo<{ spec: ParsedTotpSpec | null; hasInput: boolean }>(() => {
+  // Extract only non-secret display metadata in useMemo and immediately wipe key bytes.
+  // Live code generation parses its own fresh spec inside useEffect so React StrictMode
+  // double-invocation never reuses a zeroized Uint8Array.
+  const meta = useMemo<PreviewMeta>(() => {
     const trimmed = rawValue.trim();
-    if (!trimmed) return { spec: null, hasInput: false };
+    if (!trimmed) return { hasInput: false };
     try {
-      return { spec: parseTotpInput(trimmed), hasInput: true };
-    } catch {
-      return { spec: null, hasInput: true };
+      const parsed = parseTotpInput(trimmed);
+      const next: PreviewMeta = {
+        hasInput: true,
+        valid: true,
+        issuer: parsed.issuer,
+        account: parsed.account,
+        algorithmLabel: parsed.algorithmLabel,
+        digits: parsed.digits,
+        period: parsed.period,
+      };
+      disposeTotpSpec(parsed);
+      return next;
+    } catch (err: unknown) {
+      const code = err instanceof Error ? err.message : 'invalid';
+      return { hasInput: true, valid: false, errorCode: code };
     }
   }, [rawValue]);
 
   const [live, setLive] = useState<{ code: string; remaining: number; period: number } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    const spec = parsedResult.spec;
-    if (!spec) {
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    let spec: ParsedTotpSpec;
+    try {
+      spec = parseTotpInput(trimmed);
+    } catch {
       return undefined;
     }
     let cancelled = false;
@@ -131,35 +188,38 @@ export function TotpLivePreviewCard({ rawValue }: { rawValue: string }) {
       window.clearInterval(timer);
       disposeTotpSpec(spec);
     };
-  }, [parsedResult.spec]);
+  }, [rawValue]);
 
-  if (!parsedResult.hasInput) return null;
+  if (!meta.hasInput) return null;
 
-  if (!parsedResult.spec) {
+  if (!meta.valid) {
     return (
-      <div className="rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted">
-        {t('vaults.totp.previewInvalid')}
+      <div
+        role="alert"
+        className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive-ink"
+      >
+        {t(previewErrorKey(meta.errorCode))}
       </div>
     );
   }
 
-  const spec = parsedResult.spec;
   const heading =
-    spec.issuer && spec.account
-      ? t('vaults.totp.parsedWithAccount', { issuer: spec.issuer, account: spec.account })
-      : spec.issuer || spec.account
-        ? t('vaults.totp.parsedIssuerOnly', { label: spec.issuer ?? spec.account ?? '' })
+    meta.issuer && meta.account
+      ? t('vaults.totp.parsedWithAccount', { issuer: meta.issuer, account: meta.account })
+      : meta.issuer || meta.account
+        ? t('vaults.totp.parsedIssuerOnly', { label: meta.issuer ?? meta.account ?? '' })
         : t('vaults.totp.parsedBase32');
 
   const handleCopy = () => {
     if (!live?.code) return;
-    void navigator.clipboard?.writeText(live.code).then(
-      () => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1800);
-      },
-      () => undefined,
-    );
+    void copyTextToClipboard(live.code).then((ok) => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      setCopyState(ok ? 'copied' : 'failed');
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyState('idle');
+        copyTimerRef.current = null;
+      }, 1800);
+    });
   };
 
   return (
@@ -169,11 +229,13 @@ export function TotpLivePreviewCard({ rawValue }: { rawValue: string }) {
         <div className="flex min-w-0 flex-col">
           <span className="truncate text-xs font-medium text-foreground">{heading}</span>
           <span className="text-2xs text-muted">
-            {t('vaults.totp.previewMeta', {
-              algorithm: spec.algorithmLabel,
-              digits: spec.digits,
-              period: spec.period,
-            })}
+            {copyState === 'failed'
+              ? t('vaults.totp.copyFailed')
+              : t('vaults.totp.previewMeta', {
+                  algorithm: meta.algorithmLabel,
+                  digits: meta.digits,
+                  period: meta.period,
+                })}
           </span>
         </div>
       </div>
@@ -182,15 +244,22 @@ export function TotpLivePreviewCard({ rawValue }: { rawValue: string }) {
           type="button"
           onClick={handleCopy}
           disabled={!live?.code}
-          aria-label={t('vaults.totp.copyPreviewAria', { digits: spec.digits })}
+          aria-label={t('vaults.totp.copyPreviewAria', { digits: meta.digits })}
           className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-mint/40 bg-mint-soft/70 px-2.5 py-1 transition-colors hover:bg-mint-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         >
           <span className="font-mono text-lg font-bold tracking-wider text-foreground tabular-nums">
             {live?.code ? formatTotpCode(live.code) : t('vaults.totp.codePlaceholder')}
           </span>
-          {copied ? <Check className="size-3.5 text-mint-ink" /> : <Copy className="size-3.5 text-mint-ink" />}
+          {copyState === 'copied' ? <Check className="size-3.5 text-mint-ink" /> : <Copy className="size-3.5 text-mint-ink" />}
         </button>
-        <TotpCountdownRing remaining={live?.remaining ?? spec.period} period={spec.period} size={34} />
+        <TotpCountdownRing remaining={live?.remaining ?? meta.period} period={meta.period} size={34} />
+        <span className="sr-only" aria-live="polite">
+          {copyState === 'copied'
+            ? t('vaults.totp.copiedCode')
+            : copyState === 'failed'
+              ? t('vaults.totp.copyFailed')
+              : ''}
+        </span>
       </div>
     </div>
   );
@@ -207,6 +276,7 @@ export interface VaultTotpRevealViewProps {
   error: string | null;
   needsAvaultAuthorization?: boolean;
   copied: boolean;
+  copyFailed?: boolean;
   onCopy: () => void;
   onRetry: () => void;
 }
@@ -223,6 +293,7 @@ export function VaultTotpRevealDialogView({
   error,
   needsAvaultAuthorization = false,
   copied,
+  copyFailed = false,
   onCopy,
   onRetry,
 }: VaultTotpRevealViewProps) {
@@ -231,6 +302,7 @@ export function VaultTotpRevealDialogView({
   const clamped = Math.max(0, Math.min(safePeriod, remainingSeconds));
   const progressPct = Math.round((clamped / safePeriod) * 100);
   const urgent = clamped <= 5;
+  const canCopy = Boolean(code) && clamped > 0;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -283,7 +355,7 @@ export function VaultTotpRevealDialogView({
                 )}
               </div>
 
-              <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-border">
+              <div aria-hidden="true" className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-border">
                 <div
                   className={cn('h-full rounded-full transition-[width] duration-300', urgent ? 'bg-gold' : 'bg-mint')}
                   style={{ width: `${progressPct}%` }}
@@ -293,12 +365,18 @@ export function VaultTotpRevealDialogView({
               <Button
                 type="button"
                 className="w-full max-w-xs"
-                disabled={!code}
+                disabled={!canCopy}
                 onClick={onCopy}
               >
                 {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
                 {copied ? t('vaults.totp.copiedCode') : t('vaults.totp.copyCode')}
               </Button>
+              {copyFailed ? (
+                <p role="alert" className="text-xs text-destructive-ink">{t('vaults.totp.copyFailed')}</p>
+              ) : null}
+              <span className="sr-only" aria-live="polite">
+                {copied ? t('vaults.totp.copiedCode') : copyFailed ? t('vaults.totp.copyFailed') : ''}
+              </span>
             </div>
           )}
         </div>
@@ -328,14 +406,25 @@ export function VaultTotpRevealDialog({
   const [remainingSeconds, setRemainingSeconds] = useState(30);
   const [error, setError] = useState<string | null>(null);
   const [needsAuth, setNeedsAuth] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [fetchNonce, setFetchNonce] = useState(0);
 
   const inFlightRef = useRef(false);
   const openRef = useRef(open);
+  const tRef = useRef(t);
+  const copyTimerRef = useRef<number | null>(null);
   useEffect(() => {
     openRef.current = open;
   }, [open]);
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, []);
 
   const loadCode = useCallback(async () => {
     if (!openRef.current || !secretName || inFlightRef.current) return;
@@ -345,7 +434,9 @@ export function VaultTotpRevealDialog({
       if (!openRef.current) return;
       if (!res?.ok || !res.code) {
         setNeedsAuth(isAvaultAuthorizationRequired(res));
-        setError(vaultErrorMessage(t, res, t('vaults.totp.loadFailed')));
+        setCode(null);
+        setExpiresAtUnix(null);
+        setError(vaultErrorMessage(tRef.current, res, tRef.current('vaults.totp.loadFailed')));
         return;
       }
       const nextPeriod = typeof res.period === 'number' && res.period > 0 ? res.period : 30;
@@ -363,11 +454,13 @@ export function VaultTotpRevealDialog({
     } catch (err: unknown) {
       if (!openRef.current) return;
       setNeedsAuth(isAvaultAuthorizationRequired(err));
-      setError(vaultErrorMessage(t, err, t('vaults.totp.loadFailed')));
+      setCode(null);
+      setExpiresAtUnix(null);
+      setError(vaultErrorMessage(tRef.current, err, tRef.current('vaults.totp.loadFailed')));
     } finally {
       inFlightRef.current = false;
     }
-  }, [api, field, secretName, t]);
+  }, [api, field, secretName]);
 
   useEffect(() => {
     if (!open || !secretName) return undefined;
@@ -376,39 +469,47 @@ export function VaultTotpRevealDialog({
     }, 0);
     return () => {
       window.clearTimeout(handle);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
       setCode(null);
       setExpiresAtUnix(null);
       setError(null);
       setNeedsAuth(false);
-      setCopied(false);
+      setCopyState('idle');
     };
   }, [open, secretName, field, fetchNonce, loadCode]);
 
   useEffect(() => {
-    if (!open || !expiresAtUnix) return undefined;
+    if (!open || !expiresAtUnix || error) return undefined;
+    let timer = 0;
     const tick = () => {
       const nowSecs = Math.floor(Date.now() / 1000);
       const left = expiresAtUnix - nowSecs;
       if (left <= 0) {
+        window.clearInterval(timer);
+        setRemainingSeconds(0);
         void loadCode();
       } else {
         setRemainingSeconds(left);
       }
     };
-    const timer = window.setInterval(tick, 500);
+    timer = window.setInterval(tick, 500);
     return () => window.clearInterval(timer);
-  }, [open, expiresAtUnix, loadCode]);
+  }, [open, expiresAtUnix, error, loadCode]);
 
   const handleCopy = useCallback(() => {
-    if (!code) return;
-    void navigator.clipboard?.writeText(code).then(
-      () => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1800);
-      },
-      () => undefined,
-    );
-  }, [code]);
+    if (!code || remainingSeconds <= 0) return;
+    void copyTextToClipboard(code).then((ok) => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      setCopyState(ok ? 'copied' : 'failed');
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyState('idle');
+        copyTimerRef.current = null;
+      }, 1800);
+    });
+  }, [code, remainingSeconds]);
 
   const recordLabel = `${secretName}.${field}`;
   const loading = open && !code && !error;
@@ -424,7 +525,8 @@ export function VaultTotpRevealDialog({
       loading={loading}
       error={error}
       needsAvaultAuthorization={needsAuth}
-      copied={copied}
+      copied={copyState === 'copied'}
+      copyFailed={copyState === 'failed'}
       onCopy={handleCopy}
       onRetry={() => {
         setError(null);

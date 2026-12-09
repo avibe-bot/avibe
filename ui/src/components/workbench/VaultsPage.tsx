@@ -193,7 +193,15 @@ const SecretRow: React.FC<{
           <div className="flex flex-wrap gap-1">
             {fields.map((field) => {
               const isDefault = field === vaultDefaultField(s);
-              if (isVaultTotpField(s, field) && canUse && !isTemporary) {
+              if (isVaultTotpField(s, field) && !isTemporary) {
+                if (!canUse) {
+                  return (
+                    <Badge key={field} variant="info" className="gap-1 font-mono">
+                      <Clock className="size-3" />
+                      {field}
+                    </Badge>
+                  );
+                }
                 const handleTotpChip = () => {
                   if (isProtected) {
                     if (revealInBrowser) {
@@ -210,8 +218,9 @@ const SecretRow: React.FC<{
                     key={field}
                     type="button"
                     disabled={isProtected && revealBlocked}
+                    title={isProtected && revealBlocked ? t('vaults.totp.chipBlockedHint') : undefined}
                     onClick={handleTotpChip}
-                    aria-label={t('vaults.totp.chipAria', { name: s.name, field })}
+                    aria-label={t(isProtected ? 'vaults.totp.chipAriaProtected' : 'vaults.totp.chipAria', { name: s.name, field })}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Clock className="size-3" />

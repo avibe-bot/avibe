@@ -137,6 +137,7 @@ export function VaultSecretFieldsEditor({
   const [newValue, setNewValue] = useState('');
   const [newFieldType, setNewFieldType] = useState<VaultFieldType>('secret');
   const [fieldTypeOverrides, setFieldTypeOverrides] = useState<Map<string, VaultFieldType>>(() => new Map());
+  const [pendingUnmarkField, setPendingUnmarkField] = useState<string | null>(null);
   // Saved extra fields the user removed in this dialog; they go with the Save.
   const [removed, setRemoved] = useState<string[]>([]);
   const [focusedName, setFocusedName] = useState<'default' | 'new' | null>(null);
@@ -468,15 +469,26 @@ export function VaultSecretFieldsEditor({
   const showNameRule = focusedName !== null && focusedIssue !== 'nameInvalid' && focusedIssue !== 'nameTaken';
   const effectiveFieldType = (field: string): VaultFieldType =>
     fieldTypeOverrides.get(field) ?? (isVaultTotpField(current, field) ? 'totp' : 'secret');
-  const toggleSavedFieldType = (field: string) => {
+  const applySavedFieldType = (field: string, nextType: VaultFieldType) => {
     const baseType: VaultFieldType = isVaultTotpField(current, field) ? 'totp' : 'secret';
-    const nextType: VaultFieldType = effectiveFieldType(field) === 'totp' ? 'secret' : 'totp';
     setFieldTypeOverrides((prev) => {
       const next = new Map(prev);
       if (nextType === baseType) next.delete(field);
       else next.set(field, nextType);
       return next;
     });
+  };
+  const toggleSavedFieldType = (field: string) => {
+    const baseType: VaultFieldType = isVaultTotpField(current, field) ? 'totp' : 'secret';
+    const currentEffective = effectiveFieldType(field);
+    if (baseType === 'totp' && currentEffective === 'totp') {
+      // Un-marking a saved TOTP field exposes its raw seed to vault run/inject and expires grants:
+      // ask for explicit inline confirmation first.
+      setPendingUnmarkField((prev) => (prev === field ? null : field));
+      return;
+    }
+    setPendingUnmarkField((prev) => (prev === field ? null : prev));
+    applySavedFieldType(field, currentEffective === 'totp' ? 'secret' : 'totp');
   };
   const totpDraftValid = (raw: string): boolean => {
     if (!raw.trim()) return true;
@@ -489,8 +501,18 @@ export function VaultSecretFieldsEditor({
     }
   };
   const hasTypeChanges = [...fieldTypeOverrides.keys()].some((field) => !removed.includes(field));
+  // Any field converted from regular -> TOTP MUST provide a valid non-empty TOTP seed draft so we
+  // never mark an unverified regular password as TOTP. Existing TOTP fields only validate non-empty drafts.
   const totpDraftsOk =
-    [...drafts].every(([field, value]) => removed.includes(field) || effectiveFieldType(field) !== 'totp' || totpDraftValid(value)) &&
+    fields.every((field) => {
+      if (removed.includes(field)) return true;
+      if (effectiveFieldType(field) !== 'totp') return true;
+      const draftVal = drafts.get(field) ?? '';
+      if (!isVaultTotpField(current, field)) {
+        return Boolean(draftVal.trim()) && totpDraftValid(draftVal);
+      }
+      return totpDraftValid(draftVal);
+    }) &&
     (newField === null || newFieldType !== 'totp' || (Boolean(newValue.trim()) && totpDraftValid(newValue)));
   const renaming = defaultLabel !== defaultField;
   const hasValues = [...drafts].some(([field, value]) => Boolean(value) && !removed.includes(field));
@@ -572,8 +594,45 @@ export function VaultSecretFieldsEditor({
                 ) : undefined
               }
               note={
-                isTotp && draft ? (
+                pendingUnmarkField === field ? (
+                  <div
+                    role="alert"
+                    className="flex flex-col gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-foreground"
+                  >
+                    <span className="font-semibold text-destructive-ink">
+                      {t('vaults.totp.unmarkConfirmTitle', { field })}
+                    </span>
+                    <span className="text-muted">{t('vaults.totp.unmarkConfirmBody')}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="xs"
+                        disabled={fieldMutationLocked}
+                        onClick={() => {
+                          setPendingUnmarkField(null);
+                          applySavedFieldType(field, 'secret');
+                        }}
+                      >
+                        {t('vaults.totp.unmarkConfirmAction')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        disabled={fieldMutationLocked}
+                        onClick={() => setPendingUnmarkField(null)}
+                      >
+                        {t('vaults.totp.unmarkCancelAction')}
+                      </Button>
+                    </div>
+                  </div>
+                ) : isTotp && draft ? (
                   <TotpLivePreviewCard rawValue={draft} />
+                ) : isTotp && !isVaultTotpField(current, field) ? (
+                  <p role="alert" className="rounded-lg border border-gold/40 bg-gold/10 px-3 py-2 text-xs text-gold-ink">
+                    {t('vaults.totp.requireSeedHint')}
+                  </p>
                 ) : draft && generated.has(field) && generatorOpen !== field ? (
                   <VaultGeneratedBadge />
                 ) : undefined

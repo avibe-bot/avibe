@@ -13039,6 +13039,12 @@ def _build_vault_fetch_request(
         raise vault_service.KeypairNotValueDeliverableError(
             f"{name} is a signing key; use vault_sign instead of value delivery"
         )
+    if record_meta.get("field_type") == "totp":
+        raise TaskCliError(
+            f"field '{name}' is a TOTP 2FA secret and cannot be delivered via vault fetch; use 'vibe vault totp' instead",
+            code="totp_fetch_not_supported",
+            help_command=help_command,
+        )
     allowed = policy.get("allowed_hosts") or []
     if not allowed:
         raise TaskCliError(
@@ -13410,6 +13416,11 @@ def cmd_vault_totp(args):
     engine = None
     one_shot_grants: list[dict] = []
     handoff_started = False
+    grant: dict | None = None
+    tier = "standard"
+    record_name = ""
+    requester: dict | None = None
+    delivery: dict | None = None
     try:
         ref = str(getattr(args, "ref", None) or "").strip()
         if not ref:
@@ -13427,7 +13438,6 @@ def cmd_vault_totp(args):
             secret_name = str(row["name"])
             field_name = str(entry["field"])
             record_name = str(entry["name"])
-            tier = str(row.get("protection") or "standard")
         requester, delivery, _session_id = _vault_cli_delivery_context(
             args, mode="totp", command=["vibe", "vault", "totp", f"{secret_name}.{field_name}"]
         )
@@ -13461,7 +13471,8 @@ def cmd_vault_totp(args):
                 raise
         if one_shot_grant is not None:
             one_shot_grants.append(one_shot_grant)
-        handoff_started = True
+        # Re-read protection tier from the fresh post-approval capture to prevent TOCTOU.
+        tier = str(captured.metadata.get("protection") or "standard")
         if tier == "protected":
             if grant is None:
                 raise TaskCliError(
@@ -13469,6 +13480,7 @@ def cmd_vault_totp(args):
                     code="approval_required",
                     help_command=help_command,
                 )
+            handoff_started = True
             totp_result = api.avault_agent_totp(
                 grant_id=grant["id"],
                 name=record_name,
@@ -13477,8 +13489,9 @@ def cmd_vault_totp(args):
                 min_ttl_secs=min_ttl_secs,
             )
         else:
+            handoff_started = True
             totp_result = api.avault_totp(record_name, captured.envelope, min_ttl_secs=min_ttl_secs)
-        _consume_after_possible_use(one_shot_grants, reason="vault-totp-one-shot")
+        _consume_after_possible_use(one_shot_grants, reason="vault-totp-one-shot", engine=engine)
         try:
             with engine.begin() as conn:
                 vault_service.audit(
@@ -13526,11 +13539,32 @@ def cmd_vault_totp(args):
         _print_task_error(TaskCliError(str(exc), code="invalid_totp_target", help_command=help_command))
         return 1
     except api.AvaultError as exc:
+        if engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
+            if one_shot_grants:
+                _release_one_shot_reservations(engine, one_shot_grants)
+            req = _expire_agent_grant_after_missing(
+                engine,
+                grant["id"],
+                [record_name],
+                requester=requester,
+                delivery=delivery,
+                purpose="totp",
+            )
+            details = {"request_id": req.get("id")} if isinstance(req, dict) and req.get("id") else None
+            _print_task_error(
+                TaskCliError(
+                    f"protected TOTP grant for '{record_name}' is no longer cached in avault; fresh approval required",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
+            return 1
         if engine is not None and one_shot_grants:
             if not handoff_started or isinstance(exc, api.AvaultPreHandoffError):
                 _release_one_shot_reservations(engine, one_shot_grants)
             else:
-                _consume_after_possible_use(one_shot_grants, reason="vault-totp-failed")
+                _consume_after_possible_use(one_shot_grants, reason="vault-totp-failed", engine=engine)
         _print_task_error(TaskCliError(str(exc), code="avault_error", help_command=help_command))
         return 1
     except TaskCliError as exc:
@@ -13538,6 +13572,10 @@ def cmd_vault_totp(args):
             _release_one_shot_reservations(engine, one_shot_grants)
         _print_task_error(exc, help_command=help_command)
         return 1
+    except Exception:
+        if engine is not None and one_shot_grants and not handoff_started:
+            _release_one_shot_reservations(engine, one_shot_grants)
+        raise
 
 
 def cmd_vault_key_authorize(args):
@@ -23054,6 +23092,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("vault", "release"): "member",
     ("vault", "request"): "member",
     ("vault", "inject"): "member",
+    ("vault", "totp"): "member",
     ("vault", "export"): "member",
     ("vault", "generate"): "member",
     ("vault", "edit"): "member",

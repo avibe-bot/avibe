@@ -741,7 +741,7 @@ export const VaultApprovalCard: React.FC<{
               : isSign
                 ? t('vaults.approval.signSubtitle')
                 : isTotp
-                  ? t('vaults.totp.approvalSubtitle')
+                  ? t(effectiveGrantDuration === 'one-time' ? 'vaults.totp.approvalSubtitle' : 'vaults.totp.approvalSubtitleTimed')
                   : t('vaults.approval.accessSubtitle')}
           </span>
         </div>
@@ -764,7 +764,7 @@ export const VaultApprovalCard: React.FC<{
           {isTotp ? (
             <Badge variant="info" className="gap-1">
               <Clock className="size-3" />
-              {t('vaults.totp.approvalBadge')}
+              {t(effectiveGrantDuration === 'one-time' ? 'vaults.totp.approvalBadge' : 'vaults.totp.approvalBadgeTimed')}
             </Badge>
           ) : null}
           {isProtected ? (
@@ -966,7 +966,7 @@ export const VaultApprovalCard: React.FC<{
       {entryBlocked ? <VaultEntryNotice issue={entryIssue} /> : isTotp && !approveInBrowser ? (
         <span className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5 text-[11.5px] text-foreground">
           <ShieldCheck className="mt-0.5 size-[15px] shrink-0 text-mint-ink" />
-          {t('vaults.totp.approvalNotice')}
+          {t(effectiveGrantDuration === 'one-time' ? 'vaults.totp.approvalNotice' : 'vaults.totp.approvalNoticeTimed')}
         </span>
       ) : needsProtectedApproval ? (
         <span className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5 text-[11.5px] text-foreground">

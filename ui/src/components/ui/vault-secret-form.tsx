@@ -1570,7 +1570,11 @@ export const VaultSecretForm: React.FC<{
       </VaultFieldList>
       {hasTotpRow ? (
         <p className="rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs text-muted">
-          {t('vaults.totp.custodyNotice')}
+          {t(
+            protection === 'protected'
+              ? 'vaults.totp.custodyNoticeProtected'
+              : 'vaults.totp.custodyNoticeStandard',
+          )}
         </p>
       ) : null}
       <VaultFieldNameRule shown={showNameRule} />
