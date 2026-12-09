@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import site
 import subprocess
 import sys
 
@@ -16,6 +17,15 @@ from scripts.build_python_tia_runtime_map import (
     MetricsMapError,
     build_runtime_map,
     main as build_map_main,
+)
+from scripts.ci_pytest_metrics import (
+    CHILD_MODULES_DIR_ENV,
+    CHILD_PTH_PREFIX,
+    CHILD_PTH_SUFFIX,
+    REPO_ROOT_ENV,
+    collect_child_repo_modules,
+    install_child_telemetry_pth,
+    remove_child_telemetry_pth,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,6 +90,15 @@ def _parse_prefixed_records(stderr: str, prefix: str) -> list[dict]:
     ]
 
 
+def _telemetry_pth_files() -> set[Path]:
+    found: set[Path] = set()
+    for sp in site.getsitepackages():
+        p = Path(sp)
+        if p.is_dir():
+            found.update(p.glob(f"{CHILD_PTH_PREFIX}*{CHILD_PTH_SUFFIX}"))
+    return found
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="prefork requires POSIX os.fork")
 def test_prefork_captures_parent_child_grandchild_modules_baseline_and_jsonl(tmp_path: Path) -> None:
     """Parent, child, and nested grandchild imports merge into loaded_repo_modules and JSONL."""
@@ -97,14 +116,17 @@ def test_prefork_captures_parent_child_grandchild_modules_baseline_and_jsonl(tmp
                 "import os, subprocess, sys\n"
                 "import pkg.parent_only\n"
                 "def test_parent_child_and_grandchild():\n"
+                "    # Telemetry must never inject or mutate PYTHONPATH.\n"
+                "    assert 'PYTHONPATH' not in os.environ\n"
                 "    # Never import child_only or grandchild_only in the parent process.\n"
                 "    assert 'pkg.child_only' not in sys.modules\n"
                 "    assert 'pkg.grandchild_only' not in sys.modules\n"
                 "    child_code = (\n"
-                "        'import subprocess, sys, pkg.child_only; '\n"
+                "        'import os, subprocess, sys, pkg.child_only; '\n"
+                "        'assert \"PYTHONPATH\" not in os.environ; '\n"
                 "        'print(\"child-ok\"); '\n"
                 "        'r = subprocess.run([sys.executable, \"-c\", '\n"
-                "        '\"import pkg.grandchild_only; print(\\\\\"grandchild-ok\\\\\")\"], '\n"
+                "        '\"import os, pkg.grandchild_only; assert \\\\\"PYTHONPATH\\\\\" not in os.environ; print(\\\\\"grandchild-ok\\\\\")\"], '\n"
                 "        'capture_output=True, text=True, check=True); '\n"
                 "        'assert r.stdout == \"grandchild-ok\\\\n\", repr(r.stdout); '\n"
                 "        'assert r.stderr == \"\", repr(r.stderr)'\n"
@@ -125,13 +147,15 @@ def test_prefork_captures_parent_child_grandchild_modules_baseline_and_jsonl(tmp
                 "    assert 'CI_TEST_METRICS_MODULES' not in os.environ\n"
             ),
             "test_parent_only.py": (
-                "import pkg.parent_only\n"
+                "import os, pkg.parent_only\n"
                 "def test_ok():\n"
+                "    assert 'PYTHONPATH' not in os.environ\n"
                 "    assert pkg.parent_only.VALUE == 'parent'\n"
             ),
         },
     )
     metrics_jsonl = tmp_path / "metrics" / "shard-0.jsonl"
+    before_pth = _telemetry_pth_files()
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "2"],
         cwd=repo,
@@ -147,6 +171,7 @@ def test_prefork_captures_parent_child_grandchild_modules_baseline_and_jsonl(tmp
         timeout=45,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert _telemetry_pth_files() == before_pth
 
     baselines = _parse_prefixed_records(result.stderr, "CI_TEST_METRICS_BASELINE ")
     assert len(baselines) == 1
@@ -206,6 +231,7 @@ def test_shell_runner_preserves_existing_pythonpath_and_chains_sitecustomize(tmp
     extra_lib.mkdir()
     (extra_lib / "custom_helper.py").write_text("TOKEN = 42\n", encoding="utf-8")
 
+    orig_pp = f"{existing_site}{os.pathsep}{extra_lib}"
     repo = _setup_fixture_repo(
         tmp_path,
         product_sources={"pkg/__init__.py": "", "pkg/sub_mod.py": "X = 1\n"},
@@ -213,21 +239,22 @@ def test_shell_runner_preserves_existing_pythonpath_and_chains_sitecustomize(tmp
             "test_chain.py": (
                 "import os, subprocess, sys\n"
                 "def test_pythonpath_preserved_and_chained():\n"
-                "    pp = os.environ.get('PYTHONPATH', '')\n"
-                f"    assert {str(existing_site)!r} in pp.split(os.pathsep)\n"
-                f"    assert {str(extra_lib)!r} in pp.split(os.pathsep)\n"
+                f"    expected_pp = {orig_pp!r}\n"
+                "    assert os.environ.get('PYTHONPATH') == expected_pp\n"
                 "    code = (\n"
-                "        'import custom_helper, pkg.sub_mod, sitecustomize; '\n"
+                "        'import custom_helper, os, pkg.sub_mod, sitecustomize; '\n"
+                "        'assert os.environ.get(\"PYTHONPATH\") == os.environ[\"EXPECTED_PP\"]; '\n"
                 "        'assert custom_helper.TOKEN == 42; '\n"
                 "        'assert sitecustomize.CHAINED_SENTINEL == \"from-existing\"'\n"
                 "    )\n"
-                "    proc = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True)\n"
+                "    child_env = {**os.environ, 'EXPECTED_PP': expected_pp}\n"
+                "    proc = subprocess.run([sys.executable, '-c', code], env=child_env, capture_output=True, text=True, check=True)\n"
                 "    assert proc.stdout == '' and proc.stderr == ''\n"
             )
         },
     )
     metrics_jsonl = tmp_path / "shell-metrics.jsonl"
-    orig_pp = f"{existing_site}{os.pathsep}{extra_lib}"
+    before_pth = _telemetry_pth_files()
     result = subprocess.run(
         ["bash", str(ROOT / "scripts/ci_unit_tests.sh"), "0", "1"],
         cwd=repo,
@@ -243,6 +270,7 @@ def test_shell_runner_preserves_existing_pythonpath_and_chains_sitecustomize(tmp
         timeout=45,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert _telemetry_pth_files() == before_pth
     assert marker_file.read_text(encoding="utf-8") == "ran"
     records = _parse_prefixed_records(result.stderr, "CI_TEST_METRICS ")
     assert len(records) == 1
@@ -282,6 +310,78 @@ def test_disabled_module_telemetry_does_not_mutate_pythonpath_or_emit_modules(tm
     assert len(records) == 1
     assert "loaded_repo_modules" not in records[0]
     assert "child_process_count" not in records[0]
+
+
+def test_concurrent_pth_hooks_deduplicate_child_capture_and_isolate_cleanup(tmp_path: Path) -> None:
+    """Overlapping `.pth` hooks deduplicate per-child dumps, isolate removal, and degrade if unwritable."""
+    repo = _setup_fixture_repo(
+        tmp_path,
+        product_sources={
+            "pkg/__init__.py": "",
+            "pkg/alpha.py": "A = 1\n",
+            "pkg/beta.py": "B = 2\n",
+        },
+        test_sources={},
+    )
+    before_pth = _telemetry_pth_files()
+    pth_one: Path | None = None
+    pth_two: Path | None = None
+    try:
+        pth_one = install_child_telemetry_pth()
+        pth_two = install_child_telemetry_pth()
+        assert pth_one is not None and pth_two is not None
+        assert pth_one != pth_two
+        assert pth_one.is_file() and pth_two.is_file()
+
+        # Both hooks active simultaneously must register at most one atexit dump per child process.
+        out_one = tmp_path / "out_one"
+        out_one.mkdir()
+        proc_one = subprocess.run(
+            [sys.executable, "-c", "import os, pkg.alpha; assert 'PYTHONPATH' not in os.environ"],
+            cwd=repo,
+            env=_clean_env({CHILD_MODULES_DIR_ENV: str(out_one), REPO_ROOT_ENV: str(repo)}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc_one.stdout == "" and proc_one.stderr == ""
+        mods_one, count_one = collect_child_repo_modules(out_one, repo)
+        assert count_one == 1
+        assert "pkg/alpha.py" in mods_one
+
+        # Removing one owner's hook leaves the other owner's hook intact and functional.
+        remove_child_telemetry_pth(pth_one)
+        pth_one = None
+        assert pth_two.is_file()
+
+        out_two = tmp_path / "out_two"
+        out_two.mkdir()
+        proc_two = subprocess.run(
+            [sys.executable, "-c", "import pkg.beta"],
+            cwd=repo,
+            env=_clean_env({CHILD_MODULES_DIR_ENV: str(out_two), REPO_ROOT_ENV: str(repo)}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc_two.stdout == "" and proc_two.stderr == ""
+        mods_two, count_two = collect_child_repo_modules(out_two, repo)
+        assert count_two == 1
+        assert "pkg/beta.py" in mods_two
+    finally:
+        remove_child_telemetry_pth(pth_one)
+        remove_child_telemetry_pth(pth_two)
+    assert _telemetry_pth_files() == before_pth
+
+    # Unwritable site-packages degrades cleanly to None without raising.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        readonly_dir = tmp_path / "readonly_site"
+        readonly_dir.mkdir()
+        readonly_dir.chmod(0o555)
+        try:
+            assert install_child_telemetry_pth(site_dir=readonly_dir) is None
+        finally:
+            readonly_dir.chmod(0o755)
 
 
 def test_build_runtime_map_aggregates_shards_deduplicates_and_enforces_bounds(tmp_path: Path) -> None:
