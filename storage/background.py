@@ -283,7 +283,7 @@ def compute_next_run_at(
     disabled task, an unparseable schedule, or an ``at`` task whose time has
     already passed all yield ``None``.
     """
-    if not enabled:
+    if not enabled or schedule_type not in ("cron", "at"):
         return None
     try:
         tz = ZoneInfo(timezone_name or "UTC")
@@ -1089,7 +1089,149 @@ def task_schedule_generation_matches_definition() -> list[Any]:
     ]
 
 
-def definition_lifecycle_expression(definition_type: str):
+@contextmanager
+def _sqlite_read_snapshot(conn: Any):
+    """Pin one SQLite WAL read snapshot across multiple SELECTs on ``conn``.
+
+    Python's ``sqlite3`` driver leaves plain ``SELECT`` statements in autocommit
+    mode under its default ``isolation_level``, so separate reads on the same
+    connection can observe different committed states. Issuing a deferred
+    ``BEGIN`` and closing it with ``ROLLBACK`` directly on the DBAPI connection
+    holds one consistent read snapshot without taking a write lock or tripping
+    ``CensusConnection``'s write-transaction accounting.
+    """
+
+    raw = getattr(conn.connection, "driver_connection", None)
+    if raw is None or getattr(raw, "in_transaction", False):
+        yield
+        return
+    raw.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if getattr(raw, "in_transaction", False):
+            raw.execute("ROLLBACK")
+
+
+def _in_flight_definition_ids(conn: Any) -> Optional[tuple[str, ...]]:
+    """Return all definition IDs holding a live non-runtime Run, or ``None`` if oversized.
+
+    Scans only the small live-run set via ``ix_agent_runs_status_created`` /
+    ``ix_background_runs_status`` once per read instead of firing a correlated
+    ``EXISTS`` subquery per ``run_definitions`` row. Returns ``None`` when the
+    live set exceeds ``_MAX_BOUND_PARAMS`` so callers fall back to the
+    correlated ``EXISTS`` predicate without overflowing SQLite bound parameters.
+    """
+
+    rows = conn.execute(
+        select(agent_runs.c.definition_id)
+        .distinct()
+        .where(agent_runs.c.definition_id.is_not(None))
+        .where(
+            or_(
+                agent_runs.c.run_type.is_(None),
+                agent_runs.c.run_type != _WATCH_RUNTIME_RUN_TYPE,
+            )
+        )
+        .where(
+            agent_runs.c.status.in_(
+                [*_status_query_values("queued"), *_status_query_values("running")]
+            )
+        )
+        .limit(_MAX_BOUND_PARAMS + 1)
+    ).scalars().all()
+    if len(rows) > _MAX_BOUND_PARAMS:
+        return None
+    return tuple(rows)
+
+
+def _live_in_flight_definitions(
+    conn: Any, definition_type: str
+) -> Optional[list[tuple[str, int, Any]]]:
+    """Return ``(id, enabled, retired_at)`` for live definitions of ``definition_type`` in flight.
+
+    First fetches the tiny active-run ``definition_id`` set from ``agent_runs``,
+    then resolves those exact IDs by primary key on ``run_definitions`` (filtering
+    ``definition_type`` and ``deleted_at`` in Python so SQLite never abandons the
+    primary key for ``ix_run_definitions_live``). Returns ``None`` only when the
+    live-run set exceeds ``_MAX_BOUND_PARAMS``.
+    """
+
+    raw_ids = _in_flight_definition_ids(conn)
+    if raw_ids is None:
+        return None
+    if not raw_ids:
+        return []
+    rows = conn.execute(
+        select(
+            run_definitions.c.id,
+            run_definitions.c.definition_type,
+            run_definitions.c.deleted_at,
+            run_definitions.c.enabled,
+            run_definitions.c.retired_at,
+        ).where(run_definitions.c.id.in_(raw_ids))
+    ).all()
+    return [
+        (row[0], int(row[3] or 0), row[4])
+        for row in rows
+        if row[1] == definition_type and row[2] is None
+    ]
+
+
+def _in_flight_definition_id_set(conn: Any, definition_ids: Iterable[str]) -> set[str]:
+    """Return the subset of ``definition_ids`` with a live non-runtime Run."""
+
+    in_flight = _in_flight_definition_ids(conn)
+    if in_flight is not None:
+        return set(in_flight)
+    found: set[str] = set()
+    active_statuses = [*_status_query_values("queued"), *_status_query_values("running")]
+    for batch in _id_batches(definition_ids):
+        rows = conn.execute(
+            select(agent_runs.c.definition_id)
+            .distinct()
+            .where(agent_runs.c.definition_id.in_(batch))
+            .where(
+                or_(
+                    agent_runs.c.run_type.is_(None),
+                    agent_runs.c.run_type != _WATCH_RUNTIME_RUN_TYPE,
+                )
+            )
+            .where(agent_runs.c.status.in_(active_statuses))
+        ).scalars()
+        found.update(rows)
+    return found
+
+
+def _derive_definition_lifecycle_state(
+    definition_type: str,
+    *,
+    in_flight: bool,
+    enabled: bool,
+    retired_at: Any,
+    schedule_type: Any = None,
+    deleted_at: Any = None,
+) -> str:
+    """Derive ``definition_lifecycle_expression`` for one fetched row."""
+
+    if deleted_at is not None:
+        return "removed"
+    if in_flight:
+        return "running"
+    if definition_type == "watch":
+        ended = (not enabled) and (retired_at is not None)
+    else:
+        ended = (schedule_type == "at") and (retired_at is not None)
+    if ended:
+        return "finished"
+    return "waiting" if enabled else "paused"
+
+
+def definition_lifecycle_expression(
+    definition_type: str,
+    *,
+    in_flight_ids: Optional[Sequence[str]] = None,
+):
     """The single declaration of a task/watch lifecycle state, as SQL.
 
     The row select and the filter counts both read this expression, so a row can
@@ -1108,20 +1250,29 @@ def definition_lifecycle_expression(definition_type: str):
     Both ``ended`` branches read ``retired_at``, the fact written by whoever
     ends the definition. A history column or a deadline whose clock passed can
     look like retirement, but neither proves that the schedule was consumed.
+
+    When ``in_flight_ids`` is pre-fetched from the small live-run set, the
+    in-flight branch uses a direct primary-key membership test (or ``FALSE``
+    when empty) instead of a per-row correlated ``EXISTS`` subquery.
     """
 
-    in_flight = (
-        select(agent_runs.c.id)
-        .where(agent_runs.c.definition_id == run_definitions.c.id)
-        .where(
-            or_(
-                agent_runs.c.run_type.is_(None),
-                agent_runs.c.run_type != _WATCH_RUNTIME_RUN_TYPE,
+    if in_flight_ids is None:
+        in_flight = (
+            select(agent_runs.c.id)
+            .where(agent_runs.c.definition_id == run_definitions.c.id)
+            .where(
+                or_(
+                    agent_runs.c.run_type.is_(None),
+                    agent_runs.c.run_type != _WATCH_RUNTIME_RUN_TYPE,
+                )
             )
+            .where(agent_runs.c.status.in_([*_status_query_values("queued"), *_status_query_values("running")]))
+            .exists()
         )
-        .where(agent_runs.c.status.in_([*_status_query_values("queued"), *_status_query_values("running")]))
-        .exists()
-    )
+    elif in_flight_ids:
+        in_flight = run_definitions.c.id.in_(in_flight_ids)
+    else:
+        in_flight = literal(False)
     if definition_type == "watch":
         # Retirement is persisted only by the supervisor branch that switches
         # the watch off. Legacy rows have no marker and therefore read paused:
@@ -1149,7 +1300,95 @@ def definition_lifecycle_expression(definition_type: str):
     )
 
 
-def _successful_finished_definition_expression(definition_type: str, lifecycle: Any):
+def _definition_status_predicate(
+    definition_type: str,
+    status: str,
+    *,
+    in_flight_ids: Sequence[str],
+    include_removed: bool = False,
+) -> Any:
+    """Index-friendly SQL predicate equivalent to ``lifecycle IN states``.
+
+    Expanding the ``CASE`` expression lets SQLite use ``ix_run_definitions_live``
+    (for ``waiting``/``active``), ``sqlite_autoindex_run_definitions_1`` (for
+    ``running`` and the in-flight arm of ``active``), and
+    ``ix_definitions_armed_kind`` (for ``paused`` watches) instead of scanning
+    every non-deleted definition row.
+    """
+
+    in_flight = run_definitions.c.id.in_(in_flight_ids) if in_flight_ids else literal(False)
+    not_in_flight = (
+        run_definitions.c.id.not_in(in_flight_ids) if in_flight_ids else literal(True)
+    )
+    if status == "running":
+        return in_flight
+    base_live = [run_definitions.c.definition_type == definition_type]
+    if not include_removed:
+        base_live.append(run_definitions.c.deleted_at.is_(None))
+    if definition_type == "watch":
+        if status == "waiting":
+            return and_(run_definitions.c.enabled > 0, not_in_flight)
+        if status == "paused":
+            return and_(
+                run_definitions.c.enabled == 0,
+                run_definitions.c.retired_at.is_(None),
+                not_in_flight,
+            )
+        if status == "finished":
+            return and_(
+                run_definitions.c.enabled == 0,
+                run_definitions.c.retired_at.is_not(None),
+                not_in_flight,
+            )
+        if status == "active":
+            if not in_flight_ids:
+                return run_definitions.c.enabled > 0
+            if len(in_flight_ids) <= 32:
+                return or_(
+                    and_(*base_live, run_definitions.c.enabled > 0),
+                    *(and_(*base_live, run_definitions.c.id == rid) for rid in in_flight_ids),
+                )
+            return or_(
+                and_(*base_live, run_definitions.c.enabled > 0),
+                and_(*base_live, in_flight),
+            )
+    else:
+        not_ended = or_(
+            run_definitions.c.schedule_type.is_distinct_from("at"),
+            run_definitions.c.retired_at.is_(None),
+        )
+        ended = and_(
+            run_definitions.c.schedule_type == "at",
+            run_definitions.c.retired_at.is_not(None),
+        )
+        if status == "waiting":
+            return and_(run_definitions.c.enabled > 0, not_ended, not_in_flight)
+        if status == "paused":
+            return and_(run_definitions.c.enabled == 0, not_ended, not_in_flight)
+        if status == "finished":
+            return and_(ended, not_in_flight)
+        if status == "active":
+            if not in_flight_ids:
+                return and_(run_definitions.c.enabled > 0, not_ended)
+            if len(in_flight_ids) <= 32:
+                return or_(
+                    and_(*base_live, run_definitions.c.enabled > 0, not_ended),
+                    *(and_(*base_live, run_definitions.c.id == rid) for rid in in_flight_ids),
+                )
+            return or_(
+                and_(*base_live, run_definitions.c.enabled > 0, not_ended),
+                and_(*base_live, in_flight),
+            )
+    raise ValueError("status must be one of: " + ", ".join(DEFINITION_STATUS_FILTERS))
+
+
+def _successful_finished_definition_expression(
+    definition_type: str,
+    lifecycle: Any,
+    *,
+    in_flight_ids: Optional[Sequence[str]] = None,
+    include_removed: bool = False,
+):
     """Successful one-shot history hidden by the compact CLI lists.
 
     This predicate is deliberately anchored to the canonical lifecycle
@@ -1194,7 +1433,17 @@ def _successful_finished_definition_expression(definition_type: str, lifecycle: 
                 False,
             ),
         )
-    return and_(lifecycle == "finished", successful_one_shot)
+    is_finished = (
+        _definition_status_predicate(
+            definition_type,
+            "finished",
+            in_flight_ids=in_flight_ids,
+            include_removed=include_removed,
+        )
+        if in_flight_ids is not None
+        else (lifecycle == "finished")
+    )
+    return and_(is_finished, successful_one_shot)
 
 
 # One completed cycle's worth of state: when the row last ran, how that ending
@@ -3775,13 +4024,344 @@ class SQLiteBackgroundTaskStore:
                 )
             return record
 
-    def list_scheduled_tasks(self, *, include_retired: bool = True) -> list[dict[str, Any]]:
-        stmt = self._definitions_query("scheduled", include_retired=include_retired).order_by(
-            run_definitions.c.created_at, run_definitions.c.id
+    def _list_definitions(
+        self,
+        definition_type: str,
+        *,
+        converter: Callable[[Any], dict[str, Any]],
+        include_retired: bool = True,
+        enrich: bool = True,
+    ) -> list[dict[str, Any]]:
+        # Keep the primary resident/live SELECT first without correlated
+        # subqueries so SQLite scans ``ix_run_definitions_resident`` in index
+        # order; resolve in-flight state once afterward when enrichment runs.
+        stmt = self._definitions_query(
+            definition_type,
+            include_retired=include_retired,
+            columns=(run_definitions,),
+        ).order_by(run_definitions.c.created_at, run_definitions.c.id)
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+            raw_rows = list(conn.execute(stmt).mappings())
+            if not raw_rows:
+                return []
+            if not enrich:
+                rows = [converter(row) for row in raw_rows]
+                if not self._include_private_metadata:
+                    from storage.message_deliveries import public_message_metadata
+
+                    for row in rows:
+                        row["metadata"] = public_message_metadata(row.get("metadata") or {})
+                return rows
+            in_flight_set = _in_flight_definition_id_set(
+                conn, (row["id"] for row in raw_rows)
+            )
+            rows = []
+            for row in raw_rows:
+                item = converter(row)
+                item["lifecycle_state"] = _derive_definition_lifecycle_state(
+                    definition_type,
+                    in_flight=item["id"] in in_flight_set,
+                    enabled=bool(row["enabled"]),
+                    retired_at=row["retired_at"],
+                    schedule_type=row["schedule_type"],
+                    deleted_at=row["deleted_at"],
+                )
+                rows.append(item)
+            return self._enrich_definitions(rows, conn, definition_type=definition_type)
+
+    def _list_definitions_page(
+        self,
+        definition_type: str,
+        *,
+        activity: Any,
+        converter: Callable[[Any], dict[str, Any]],
+        status: Optional[str] = None,
+        query: Optional[str] = None,
+        session_id: Optional[str] = None,
+        page_request: PageRequest | None,
+        newest_first: bool = True,
+        include_successful_finished: bool = True,
+        enabled_first: bool = False,
+    ) -> PageResult[dict[str, Any]]:
+        if status and status != "all" and not DEFINITION_STATUS_FILTERS.get(status):
+            raise ValueError("status must be one of: " + ", ".join(DEFINITION_STATUS_FILTERS))
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+            # Resolve live in-flight IDs lazily: queries whose WHERE clause does
+            # not depend on lifecycle (such as default/unfiltered pages or the
+            # enabled partition of ``watch``) only evaluate ``lifecycle_state``
+            # for the <= (limit + 1) winning rows inside the outer PK join, so
+            # they need no upfront ``agent_runs`` query at all.
+            live_in_flight_loaded = False
+            in_flight_ids: Optional[tuple[str, ...]] = None
+            disabled_in_flight_ids: Optional[tuple[str, ...]] = None
+
+            def _ensure_live_in_flight() -> tuple[Optional[tuple[str, ...]], Optional[tuple[str, ...]]]:
+                nonlocal live_in_flight_loaded, in_flight_ids, disabled_in_flight_ids
+                if not live_in_flight_loaded:
+                    live_in_flight = _live_in_flight_definitions(conn, definition_type)
+                    if live_in_flight is not None:
+                        in_flight_ids = tuple(row[0] for row in live_in_flight)
+                        disabled_in_flight_ids = tuple(
+                            row[0] for row in live_in_flight if row[1] == 0
+                        )
+                    live_in_flight_loaded = True
+                return in_flight_ids, disabled_in_flight_ids
+
+            def _filter_params(
+                *,
+                partition_status: Optional[str],
+                partition_include_successful_finished: bool,
+                force_live_ids: Optional[Sequence[str]] = None,
+            ) -> tuple[Optional[str], Optional[Sequence[str]], Optional[Sequence[str]], Optional[Sequence[str]]]:
+                if force_live_ids is not None:
+                    cur_in_flight, _ = _ensure_live_in_flight()
+                    return None, cur_in_flight, cur_in_flight, force_live_ids
+                needs_lifecycle_filter = bool(
+                    (partition_status and partition_status != "all")
+                    or not partition_include_successful_finished
+                )
+                if not needs_lifecycle_filter:
+                    return partition_status, None, None, None
+                cur_in_flight, cur_disabled = _ensure_live_in_flight()
+                if partition_status == "running" and cur_in_flight is not None:
+                    return None, cur_in_flight, cur_in_flight, cur_in_flight
+                if partition_status == "active" and cur_in_flight is not None:
+                    active_ids = (
+                        cur_disabled if definition_type == "watch" else cur_in_flight
+                    )
+                    return "active", cur_in_flight, active_ids, None
+                return partition_status, cur_in_flight, cur_in_flight, None
+
+            if status == "running":
+                cur_in_flight, _ = _ensure_live_in_flight()
+                if cur_in_flight == ():
+                    return page_result_from_limit_plus_one([], page_request)
+
+            if page_request is None:
+                cur_in_flight, _ = _ensure_live_in_flight()
+                eff_status, q_in_flight, q_status_in_flight, q_match_ids = _filter_params(
+                    partition_status=status,
+                    partition_include_successful_finished=include_successful_finished,
+                )
+                stmt = self._definitions_query(
+                    definition_type,
+                    status=eff_status,
+                    query=query,
+                    session_id=session_id,
+                    include_successful_finished=include_successful_finished,
+                    in_flight_ids=cur_in_flight if q_in_flight is None else q_in_flight,
+                    status_in_flight_ids=q_status_in_flight,
+                    match_live_ids=q_match_ids,
+                )
+                if enabled_first:
+                    enabled_rank = case((run_definitions.c.enabled != 0, 0), else_=1)
+                    stmt = stmt.order_by(enabled_rank, activity.desc(), run_definitions.c.id.desc())
+                elif newest_first:
+                    stmt = stmt.order_by(activity.desc(), run_definitions.c.id.desc())
+                else:
+                    stmt = stmt.order_by(activity, run_definitions.c.id)
+                rows = [converter(row) for row in conn.execute(stmt).mappings()]
+                self._enrich_definitions(rows, conn, definition_type=definition_type)
+                return page_result_from_limit_plus_one(rows, None)
+
+            offset = page_request.offset
+            needed = page_request.limit + 1
+
+            def _fetch_page_slice(
+                *,
+                partition_status: Optional[str] = status,
+                partition_include_successful_finished: bool = include_successful_finished,
+                force_live_ids: Optional[Sequence[str]] = None,
+                extra_where: Sequence[Any] = (),
+                order_by: Sequence[Any],
+                slice_offset: int,
+                slice_limit: int,
+            ) -> list[dict[str, Any]]:
+                eff_status, q_in_flight, q_status_in_flight, q_match_ids = _filter_params(
+                    partition_status=partition_status,
+                    partition_include_successful_finished=partition_include_successful_finished,
+                    force_live_ids=force_live_ids,
+                )
+                # Inner subquery sorts only ``id`` in the temp B-tree before
+                # applying OFFSET/LIMIT so wide text/JSON columns never enter
+                # the sorter; outer PK join fetches full rows and evaluates
+                # ``lifecycle_state`` only for the <= (limit + 1) winners in one
+                # statement.
+                id_stmt = self._definitions_query(
+                    definition_type,
+                    status=eff_status,
+                    query=query,
+                    session_id=session_id,
+                    include_successful_finished=partition_include_successful_finished,
+                    columns=(run_definitions.c.id,),
+                    in_flight_ids=q_in_flight,
+                    status_in_flight_ids=q_status_in_flight,
+                    match_live_ids=q_match_ids,
+                )
+                for predicate in extra_where:
+                    id_stmt = id_stmt.where(predicate)
+                page_ids_subq = (
+                    id_stmt.order_by(*order_by)
+                    .offset(slice_offset)
+                    .limit(slice_limit)
+                    .subquery("page_ids")
+                )
+                lifecycle = definition_lifecycle_expression(
+                    definition_type, in_flight_ids=q_in_flight
+                )
+                fetch_stmt = (
+                    select(run_definitions, lifecycle.label("lifecycle_state"))
+                    .select_from(
+                        page_ids_subq.join(
+                            run_definitions,
+                            run_definitions.c.id == page_ids_subq.c.id,
+                        )
+                    )
+                    .order_by(*order_by)
+                )
+                return [converter(row) for row in conn.execute(fetch_stmt).mappings()]
+
+            def _count_partition(
+                *,
+                partition_status: Optional[str] = status,
+                partition_include_successful_finished: bool = include_successful_finished,
+                extra_where: Sequence[Any] = (),
+            ) -> int:
+                eff_status, q_in_flight, q_status_in_flight, q_match_ids = _filter_params(
+                    partition_status=partition_status,
+                    partition_include_successful_finished=partition_include_successful_finished,
+                )
+                count_stmt = self._definitions_query(
+                    definition_type,
+                    status=eff_status,
+                    query=query,
+                    session_id=session_id,
+                    include_successful_finished=partition_include_successful_finished,
+                    columns=(func.count(),),
+                    in_flight_ids=q_in_flight,
+                    status_in_flight_ids=q_status_in_flight,
+                    match_live_ids=q_match_ids,
+                )
+                for predicate in extra_where:
+                    count_stmt = count_stmt.where(predicate)
+                return int(conn.execute(count_stmt).scalar() or 0)
+
+            # Enabled rows lead, each group newest activity first, so the rows an
+            # Agent most likely means sit on page 1. Both keys are stored columns:
+            # lifecycle is derived and can change when the clock crosses run_at
+            # between page requests. Splitting into enabled (>0) then disabled (==0)
+            # lets page 1..N stay inside the tiny enabled index slice without
+            # scanning retired history until the enabled partition is exhausted.
+            if enabled_first and status != "running":
+                desc_order = (activity.desc(), run_definitions.c.id.desc())
+                if status == "paused" or (
+                    definition_type == "watch" and status == "finished"
+                ):
+                    rows = _fetch_page_slice(
+                        extra_where=(run_definitions.c.enabled == 0,),
+                        order_by=desc_order,
+                        slice_offset=offset,
+                        slice_limit=needed,
+                    )
+                else:
+                    # For watches, enabled>0 rows are never paused or finished, so
+                    # status="active" and include_successful_finished=False simplify
+                    # directly to the indexed enabled>0 slice without touching agent_runs.
+                    enabled_status = (
+                        None
+                        if (definition_type == "watch" and status == "active")
+                        else status
+                    )
+                    enabled_include_succ = (
+                        True
+                        if definition_type == "watch"
+                        else include_successful_finished
+                    )
+                    rows_enabled = _fetch_page_slice(
+                        partition_status=enabled_status,
+                        partition_include_successful_finished=enabled_include_succ,
+                        extra_where=(run_definitions.c.enabled > 0,),
+                        order_by=desc_order,
+                        slice_offset=offset,
+                        slice_limit=needed,
+                    )
+                    if len(rows_enabled) == needed or status == "waiting":
+                        rows = rows_enabled
+                    else:
+                        # Disabled rows can never be "waiting", so under status="active"
+                        # only in-flight ("running") disabled rows qualify.
+                        disabled_status = "running" if status == "active" else status
+                        disabled_match_ids: Optional[tuple[str, ...]] = None
+                        if disabled_status == "running":
+                            _, cur_disabled = _ensure_live_in_flight()
+                            if cur_disabled is not None:
+                                disabled_match_ids = cur_disabled
+                        if disabled_match_ids == ():
+                            rows = rows_enabled
+                        elif rows_enabled:
+                            rows_disabled = _fetch_page_slice(
+                                partition_status=disabled_status,
+                                force_live_ids=disabled_match_ids,
+                                extra_where=(
+                                    ()
+                                    if disabled_match_ids is not None
+                                    else (run_definitions.c.enabled == 0,)
+                                ),
+                                order_by=desc_order,
+                                slice_offset=0,
+                                slice_limit=needed - len(rows_enabled),
+                            )
+                            rows = rows_enabled + rows_disabled
+                        else:
+                            enabled_count = (
+                                0
+                                if offset == 0
+                                else _count_partition(
+                                    partition_status=enabled_status,
+                                    partition_include_successful_finished=enabled_include_succ,
+                                    extra_where=(run_definitions.c.enabled > 0,),
+                                )
+                            )
+                            rows = _fetch_page_slice(
+                                partition_status=disabled_status,
+                                force_live_ids=disabled_match_ids,
+                                extra_where=(
+                                    ()
+                                    if disabled_match_ids is not None
+                                    else (run_definitions.c.enabled == 0,)
+                                ),
+                                order_by=desc_order,
+                                slice_offset=max(0, offset - enabled_count),
+                                slice_limit=needed,
+                            )
+            else:
+                if enabled_first:
+                    enabled_rank = case((run_definitions.c.enabled != 0, 0), else_=1)
+                    order_by = (enabled_rank, activity.desc(), run_definitions.c.id.desc())
+                elif newest_first:
+                    order_by = (activity.desc(), run_definitions.c.id.desc())
+                else:
+                    order_by = (activity, run_definitions.c.id)
+                rows = _fetch_page_slice(
+                    order_by=order_by,
+                    slice_offset=offset,
+                    slice_limit=needed,
+                )
+
+            if not rows:
+                return page_result_from_limit_plus_one([], page_request)
+            self._enrich_definitions(rows, conn, definition_type=definition_type)
+        return page_result_from_limit_plus_one(rows, page_request)
+
+    def list_scheduled_tasks(
+        self, *, include_retired: bool = True, enrich: bool = True
+    ) -> list[dict[str, Any]]:
+        return self._list_definitions(
+            "scheduled",
+            converter=self._scheduled_task_from_row,
+            include_retired=include_retired,
+            enrich=enrich,
         )
-        with self.engine.connect() as conn:
-            rows = [self._scheduled_task_from_row(row) for row in conn.execute(stmt).mappings()]
-            return self._enrich_definitions(rows, conn, definition_type="scheduled")
 
     def list_scheduled_tasks_page(
         self,
@@ -3794,36 +4374,24 @@ class SQLiteBackgroundTaskStore:
         include_successful_finished: bool = True,
         enabled_first: bool = False,
     ) -> PageResult[dict[str, Any]]:
-        stmt = self._definitions_query(
-            "scheduled",
-            status=status,
-            query=query,
-            session_id=session_id,
-            include_successful_finished=include_successful_finished,
-        )
         activity = func.coalesce(
             run_definitions.c.last_run_at,
             run_definitions.c.updated_at,
             run_definitions.c.created_at,
             "",
         )
-        if enabled_first:
-            # Enabled rows lead, each group newest activity first, so the rows an
-            # Agent most likely means sit on page 1. Both keys are stored columns:
-            # lifecycle is derived and can change when the clock crosses run_at
-            # between page requests.
-            enabled_rank = case((run_definitions.c.enabled != 0, 0), else_=1)
-            stmt = stmt.order_by(enabled_rank, activity.desc(), run_definitions.c.id.desc())
-        elif newest_first:
-            stmt = stmt.order_by(activity.desc(), run_definitions.c.id.desc())
-        else:
-            stmt = stmt.order_by(activity, run_definitions.c.id)
-        if page_request is not None:
-            stmt = stmt.offset(page_request.offset).limit(page_request.limit + 1)
-        with self.engine.connect() as conn:
-            rows = [self._scheduled_task_from_row(row) for row in conn.execute(stmt).mappings()]
-            self._enrich_definitions(rows, conn, definition_type="scheduled")
-        return page_result_from_limit_plus_one(rows, page_request)
+        return self._list_definitions_page(
+            "scheduled",
+            activity=activity,
+            converter=self._scheduled_task_from_row,
+            status=status,
+            query=query,
+            session_id=session_id,
+            page_request=page_request,
+            newest_first=newest_first,
+            include_successful_finished=include_successful_finished,
+            enabled_first=enabled_first,
+        )
 
     def count_scheduled_tasks(
         self, *, query: Optional[str] = None, session_id: Optional[str] = None
@@ -4058,13 +4626,15 @@ class SQLiteBackgroundTaskStore:
             )
         return bool(result.rowcount)
 
-    def list_watches(self, *, include_retired: bool = True) -> list[dict[str, Any]]:
-        stmt = self._definitions_query("watch", include_retired=include_retired).order_by(
-            run_definitions.c.created_at, run_definitions.c.id
+    def list_watches(
+        self, *, include_retired: bool = True, enrich: bool = True
+    ) -> list[dict[str, Any]]:
+        return self._list_definitions(
+            "watch",
+            converter=self._watch_from_row,
+            include_retired=include_retired,
+            enrich=enrich,
         )
-        with self.engine.connect() as conn:
-            rows = [self._watch_from_row(row) for row in conn.execute(stmt).mappings()]
-            return self._enrich_definitions(rows, conn, definition_type="watch")
 
     def list_watches_page(
         self,
@@ -4077,13 +4647,6 @@ class SQLiteBackgroundTaskStore:
         include_successful_finished: bool = True,
         enabled_first: bool = False,
     ) -> PageResult[dict[str, Any]]:
-        stmt = self._definitions_query(
-            "watch",
-            status=status,
-            query=query,
-            session_id=session_id,
-            include_successful_finished=include_successful_finished,
-        )
         activity = func.coalesce(
             run_definitions.c.last_event_at,
             run_definitions.c.last_started_at,
@@ -4091,23 +4654,18 @@ class SQLiteBackgroundTaskStore:
             run_definitions.c.created_at,
             "",
         )
-        if enabled_first:
-            # Enabled rows lead, each group newest activity first, so the rows an
-            # Agent most likely means sit on page 1. Both keys are stored columns:
-            # lifecycle is derived and can change when the clock crosses run_at
-            # between page requests.
-            enabled_rank = case((run_definitions.c.enabled != 0, 0), else_=1)
-            stmt = stmt.order_by(enabled_rank, activity.desc(), run_definitions.c.id.desc())
-        elif newest_first:
-            stmt = stmt.order_by(activity.desc(), run_definitions.c.id.desc())
-        else:
-            stmt = stmt.order_by(activity, run_definitions.c.id)
-        if page_request is not None:
-            stmt = stmt.offset(page_request.offset).limit(page_request.limit + 1)
-        with self.engine.connect() as conn:
-            rows = [self._watch_from_row(row) for row in conn.execute(stmt).mappings()]
-            self._enrich_definitions(rows, conn, definition_type="watch")
-        return page_result_from_limit_plus_one(rows, page_request)
+        return self._list_definitions_page(
+            "watch",
+            activity=activity,
+            converter=self._watch_from_row,
+            status=status,
+            query=query,
+            session_id=session_id,
+            page_request=page_request,
+            newest_first=newest_first,
+            include_successful_finished=include_successful_finished,
+            enabled_first=enabled_first,
+        )
 
     def count_watches(
         self, *, query: Optional[str] = None, session_id: Optional[str] = None
@@ -5169,15 +5727,18 @@ class SQLiteBackgroundTaskStore:
         if definition_type not in {"scheduled", "watch"}:
             raise ValueError("definition_type must be scheduled or watch")
         row_limit = max(0, int(limit))
-        stmt = self._definitions_query(definition_type, session_id=session_id).where(
-            run_definitions.c.enabled != 0
-        )
         converter = (
             self._scheduled_task_from_row
             if definition_type == "scheduled"
             else self._watch_from_row
         )
         with self.engine.connect() as conn:
+            in_flight_ids = _in_flight_definition_ids(conn)
+            stmt = self._definitions_query(
+                definition_type,
+                session_id=session_id,
+                in_flight_ids=in_flight_ids,
+            ).where(run_definitions.c.enabled > 0)
             if definition_type == "scheduled":
                 # Cron next-fire instants are computed by APScheduler, so SQLite
                 # cannot order them correctly. Keep the response/enrichment bounded
@@ -5476,8 +6037,13 @@ class SQLiteBackgroundTaskStore:
         include_removed: bool = False,
         include_retired: bool = True,
         columns: Any = None,
+        in_flight_ids: Optional[Sequence[str]] = None,
+        status_in_flight_ids: Optional[Sequence[str]] = None,
+        match_live_ids: Optional[Sequence[str]] = None,
     ):
-        lifecycle = definition_lifecycle_expression(definition_type)
+        lifecycle = definition_lifecycle_expression(
+            definition_type, in_flight_ids=in_flight_ids
+        )
         if columns is not None:
             stmt = select(*columns) if isinstance(columns, tuple) else select(columns)
         else:
@@ -5494,9 +6060,29 @@ class SQLiteBackgroundTaskStore:
                     else_=lifecycle,
                 )
             stmt = select(run_definitions, state.label("lifecycle_state"))
-        stmt = stmt.where(run_definitions.c.definition_type == definition_type)
-        if not include_removed:
-            stmt = stmt.where(run_definitions.c.deleted_at.is_(None))
+        effective_status_in_flight = (
+            in_flight_ids if status_in_flight_ids is None else status_in_flight_ids
+        )
+        # When ``status="active"`` uses pre-validated live in-flight IDs for this
+        # ``definition_type``, ``_definition_status_predicate`` embeds ``definition_type``
+        # and ``deleted_at IS NULL`` inside its enabled arm while the in-flight arm
+        # seeks the primary key directly. Omitting the duplicate outer prefix lets
+        # SQLite execute a ``MULTI-INDEX OR`` instead of scanning all live rows.
+        active_multi_index_or = (
+            match_live_ids is None
+            and status == "active"
+            and bool(effective_status_in_flight)
+            and not include_removed
+        )
+        if match_live_ids is not None:
+            # Callers pass pre-validated live IDs of ``definition_type`` here so
+            # SQLite uses primary-key lookup ``id IN (...)`` rather than scanning
+            # ``ix_run_definitions_live (definition_type=?)`` across all rows.
+            stmt = stmt.where(run_definitions.c.id.in_(match_live_ids))
+        elif not active_multi_index_or:
+            stmt = stmt.where(run_definitions.c.definition_type == definition_type)
+            if not include_removed:
+                stmt = stmt.where(run_definitions.c.deleted_at.is_(None))
         if not include_retired:
             # Resident scheduler/supervisor mirrors need paused definitions too,
             # but not retirement history. The partial resident index bounds this
@@ -5520,10 +6106,25 @@ class SQLiteBackgroundTaskStore:
             states = DEFINITION_STATUS_FILTERS.get(status)
             if not states:
                 raise ValueError("status must be one of: " + ", ".join(DEFINITION_STATUS_FILTERS))
-            stmt = stmt.where(lifecycle.in_(states))
+            if effective_status_in_flight is not None:
+                stmt = stmt.where(
+                    _definition_status_predicate(
+                        definition_type,
+                        status,
+                        in_flight_ids=effective_status_in_flight,
+                        include_removed=include_removed,
+                    )
+                )
+            else:
+                stmt = stmt.where(lifecycle.in_(states))
         if not include_successful_finished:
             stmt = stmt.where(
-                ~_successful_finished_definition_expression(definition_type, lifecycle)
+                ~_successful_finished_definition_expression(
+                    definition_type,
+                    lifecycle,
+                    in_flight_ids=in_flight_ids,
+                    include_removed=include_removed,
+                )
             )
         if query:
             pattern = _like_contains_pattern(query)
@@ -5578,10 +6179,16 @@ class SQLiteBackgroundTaskStore:
         ids = [value for value in ids if value]
         owners: dict[str, dict[str, Any]] = {}
         for batch in _id_batches(ids):
+            # Filter ``source_kind`` in Python rather than SQL: a SQL equality on
+            # ``agent_runs.source_kind`` lets SQLite drive the join from
+            # ``ix_who_runs_outgoing`` (scanning every scheduler Run in history)
+            # instead of seeking ``run_definitions.id IN (...)`` and joining to
+            # ``agent_runs.id`` by primary key.
             rows = conn.execute(
                 select(
                     agent_runs.c.id,
                     run_definitions.c.id.label("definition_id"),
+                    agent_runs.c.source_kind,
                     agent_runs.c.status,
                     agent_runs.c.completed_at,
                     agent_runs.c.exit_code,
@@ -5596,11 +6203,12 @@ class SQLiteBackgroundTaskStore:
                 )
                 .where(run_definitions.c.id.in_(batch))
                 .where(agent_runs.c.definition_id == run_definitions.c.id)
-                .where(agent_runs.c.source_kind == "scheduler")
                 .where(func.json_valid(agent_runs.c.metadata_json) == 1)
                 .where(*task_schedule_generation_matches_definition())
             ).mappings()
             for row in rows:
+                if row["source_kind"] != "scheduler":
+                    continue
                 definition_id = str(row["definition_id"] or "")
                 metadata = _json_loads(row["metadata_json"], {})
                 owners[definition_id] = {
@@ -5620,15 +6228,75 @@ class SQLiteBackgroundTaskStore:
         query: Optional[str] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, int]:
-        lifecycle = definition_lifecycle_expression(definition_type)
-        stmt = self._definitions_query(
-            definition_type,
-            query=query,
-            session_id=session_id,
-            columns=(lifecycle.label("lifecycle_state"), func.count()),
-        ).group_by(lifecycle)
         counts = {key: 0 for key in DEFINITION_STATUS_COUNTS}
-        with self.engine.connect() as conn:
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+            live_in_flight = _live_in_flight_definitions(conn, definition_type)
+            in_flight_ids: Optional[tuple[str, ...]] = (
+                None
+                if live_in_flight is None
+                else tuple(row[0] for row in live_in_flight)
+            )
+            if (
+                definition_type == "watch"
+                and not query
+                and not session_id
+                and live_in_flight is not None
+            ):
+                # Count watch buckets directly from ``ix_run_definitions_live`` and
+                # ``ix_definitions_armed_kind`` without scanning the full table,
+                # then reclassify the tiny pre-resolved in-flight set to ``running``.
+                enabled_count = 0
+                disabled_count = 0
+                for enabled_val, cnt in conn.execute(
+                    select(run_definitions.c.enabled, func.count())
+                    .where(run_definitions.c.definition_type == "watch")
+                    .where(run_definitions.c.deleted_at.is_(None))
+                    .group_by(run_definitions.c.enabled)
+                ).all():
+                    value = int(cnt or 0)
+                    if enabled_val:
+                        enabled_count += value
+                    else:
+                        disabled_count += value
+                paused_base = int(
+                    conn.execute(
+                        select(func.count())
+                        .where(run_definitions.c.retired_at.is_(None))
+                        .where(run_definitions.c.definition_type == "watch")
+                        .where(run_definitions.c.enabled == 0)
+                        .where(run_definitions.c.deleted_at.is_(None))
+                    ).scalar()
+                    or 0
+                )
+                waiting = enabled_count
+                paused = paused_base
+                finished = max(0, disabled_count - paused_base)
+                running = 0
+                for _watch_id, enabled_val, retired_at in live_in_flight:
+                    running += 1
+                    if enabled_val:
+                        waiting = max(0, waiting - 1)
+                    elif retired_at is None:
+                        paused = max(0, paused - 1)
+                    else:
+                        finished = max(0, finished - 1)
+                counts["running"] = running
+                counts["waiting"] = waiting
+                counts["paused"] = paused
+                counts["finished"] = finished
+                counts["total"] = running + waiting + paused + finished
+                return counts
+
+            lifecycle = definition_lifecycle_expression(
+                definition_type, in_flight_ids=in_flight_ids
+            )
+            stmt = self._definitions_query(
+                definition_type,
+                query=query,
+                session_id=session_id,
+                columns=(lifecycle.label("lifecycle_state"), func.count()),
+                in_flight_ids=in_flight_ids,
+            ).group_by(lifecycle)
             for state, count in conn.execute(stmt).all():
                 value = int(count or 0)
                 if state in counts:
@@ -10148,10 +10816,14 @@ class SQLiteBackgroundTaskStore:
         for batch in _id_batches(watch_ids):
             # A watch has one heartbeat row, ``runtime:<watch id>``: read it by primary
             # key, so the lookup seeks those rows instead of walking every heartbeat a
-            # watch ever wrote (#2524).
+            # watch ever wrote (#2524). Filter ``run_type`` in Python rather than SQL:
+            # adding ``run_type = 'watch_runtime'`` in ``WHERE`` lets SQLite choose
+            # ``ix_agent_runs_type_status_created`` and scan every historical heartbeat
+            # row instead of seeking the primary key.
             rows = conn.execute(
                 select(
                     agent_runs.c.definition_id,
+                    agent_runs.c.run_type,
                     agent_runs.c.status,
                     agent_runs.c.pid,
                     agent_runs.c.started_at,
@@ -10159,9 +10831,10 @@ class SQLiteBackgroundTaskStore:
                     agent_runs.c.metadata_json,
                 )
                 .where(agent_runs.c.id.in_([_watch_runtime_run_id(watch_id) for watch_id in batch]))
-                .where(agent_runs.c.run_type == _WATCH_RUNTIME_RUN_TYPE)
             ).mappings()
             for row in rows:
+                if row["run_type"] != _WATCH_RUNTIME_RUN_TYPE:
+                    continue
                 payload = _json_loads(row["metadata_json"], {})
                 runtime = {
                     "pid": row["pid"],

@@ -388,7 +388,7 @@ class ManagedWatchStore:
             if self._sqlite is not None:
                 self._watches = {
                     item["id"]: ManagedWatch.from_dict(item)
-                    for item in self._sqlite.list_watches(include_retired=False)
+                    for item in self._sqlite.list_watches(include_retired=False, enrich=False)
                 }
                 self._reload_required = False
                 return
@@ -493,7 +493,7 @@ class ManagedWatchStore:
     def list_watches_for_recovery(self) -> list[ManagedWatch]:
         """Return a strict, current snapshot suitable for process recovery."""
         if self._sqlite is not None:
-            raw_watches = self._sqlite.list_watches()
+            raw_watches = self._sqlite.list_watches(enrich=False)
         elif not self.path.exists():
             raw_watches = []
         else:
