@@ -1930,3 +1930,116 @@ def test_lease_heartbeat_during_zero_hit_scans_and_marker_commit_lease_loss(slim
     with engine.connect() as conn:
         assert sqlite_slimming.get_last_run(conn) is None
         assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_CURSOR_KEY) is None
+
+
+@pytest.mark.parametrize("reuse_sentinel", [True, False], ids=["reuse_true", "reuse_false"])
+def test_scheduled_pass_a_invalidates_watermark_when_fork_child_deleted(slim_db, reuse_sentinel: bool) -> None:
+    """Deleting a fork child invalidates clean_watermark_at on both reuse=True (newer sentinel
+    intact) and reuse=False (fork child itself was the sentinel) so its previously capped
+    archived ancestor is stripped on the very next scheduled sweep.
+    """
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_anc", status="archived", last_active_at=_NOW - timedelta(days=10))
+        _insert_message(
+            conn,
+            "m_anc",
+            "ses_anc",
+            context_seq=1,
+            created_at=_NOW - timedelta(days=10),
+            content_json=_response_content_json(thinking_sig="CAPPED_ANC_" + "A" * 300),
+        )
+        _insert_session(
+            conn,
+            "ses_fork_child",
+            status="active",
+            last_active_at=_NOW - timedelta(days=10),
+            metadata={"fork_source_session_id": "ses_anc", "fork_source_context_seq": 1},
+        )
+        if reuse_sentinel:
+            # Add a higher-rowid sentinel session after ses_fork_child so deleting ses_fork_child
+            # keeps the sentinel intact (reuse=True path in _advance_resumable_fork_watch).
+            _insert_session(conn, "ses_tail_sentinel", status="active", last_active_at=_NOW - timedelta(days=10))
+
+    # Day 1: full clean sweep establishes clean_watermark_at while ses_anc is protected by ses_fork_child.
+    day1 = _NOW
+    res1 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day1)
+    assert res1["status"] == "ok"
+    assert res1["modified_rows"] == 0
+    with engine.connect() as conn:
+        assert "CAPPED_ANC_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_anc")).scalar_one()
+        assert sqlite_slimming._load_cursor(conn)["pass_a"]["clean_watermark_at"] is not None
+
+    # Delete ses_fork_child without touching ses_anc.
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.delete().where(agent_sessions.c.id == "ses_fork_child"))
+
+    # Day 2: watermark MUST be invalidated immediately in the same sweep so ses_anc is stripped!
+    day2 = day1 + timedelta(hours=25)
+    res2 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day2)
+    assert res2["status"] == "ok"
+    assert res2["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "CAPPED_ANC_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_anc")).scalar_one()
+
+
+def test_scheduled_pass_a_records_concurrent_open_turn_detected_under_write_lock(slim_db, monkeypatch) -> None:
+    """If a session starts a turn between snapshot discovery and _flush_thinking_batch,
+    recording it in sweep_skipped_open_sids ensures the next scheduled sweep does NOT
+    fast-skip it once the turn completes.
+    """
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_race", status="archived", last_active_at=_NOW - timedelta(days=10))
+        _insert_message(
+            conn,
+            "m_race",
+            "ses_race",
+            context_seq=1,
+            created_at=_NOW - timedelta(days=10),
+            content_json=_response_content_json(thinking_sig="RACE_SIG_" + "R" * 300),
+        )
+
+    # Simulate a concurrent turn becoming active right before _flush_thinking_batch runs.
+    real_flush = sqlite_slimming._flush_thinking_batch
+    flipped = {"done": False}
+
+    def _activate_turn_before_flush(eng, batch, state, **kwargs):
+        if not flipped["done"]:
+            flipped["done"] = True
+            with eng.begin() as conn:
+                conn.execute(
+                    agent_sessions.update()
+                    .where(agent_sessions.c.id == "ses_race")
+                    .values(agent_status="running")
+                )
+        return real_flush(eng, batch, state, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "_flush_thinking_batch", _activate_turn_before_flush)
+    day1 = _NOW
+    res1 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day1)
+    assert res1["status"] == "ok"
+    assert res1["modified_rows"] == 0
+    with engine.connect() as conn:
+        cursor = sqlite_slimming._load_cursor(conn)
+        assert "ses_race" in cursor["pass_a"]["prev_skipped_open_sids"]
+        assert "RACE_SIG_" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_race")).scalar_one()
+
+    # Turn finishes (without changing updated_at): Day 2 MUST NOT fast-skip ses_race and strips m_race!
+    monkeypatch.setattr(sqlite_slimming, "_flush_thinking_batch", real_flush)
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "ses_race")
+            .values(agent_status="idle")
+        )
+    day2 = day1 + timedelta(hours=25)
+    res2 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=day2)
+    assert res2["status"] == "ok"
+    assert res2["modified_rows"] == 1
+    with engine.connect() as conn:
+        assert "RACE_SIG_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_race")).scalar_one()

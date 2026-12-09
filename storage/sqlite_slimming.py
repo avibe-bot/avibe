@@ -1303,6 +1303,7 @@ def _flush_thinking_batch(
     tables: set[str],
     indexes: set[str],
     fork_watch: _ForkWatchState,
+    skipped_open_sids: Optional[set[str]] = None,
 ) -> tuple[int, int, bool]:
     """Re-verify eligibility under the write lock and strip thinking signatures.
 
@@ -1378,6 +1379,8 @@ def _flush_thinking_batch(
                     )
                     if is_archived or is_stale_bg:
                         still_whole_eligible.add(sid_val)
+            if skipped_open_sids is not None and running_sessions:
+                skipped_open_sids.update(running_sessions)
 
             # 2. Bounded live-fork revalidation (O(new sessions since snapshot) +
             # O(pre-existing fork children of batch_sids)); never scans agent_sessions.
@@ -2269,12 +2272,15 @@ def _advance_resumable_fork_watch(
     When budget is reached before finishing the fork scan, returns ``(None, [], set(), False)``
     so Pass A stops fail-closed and resumes from ``pa['fork_scan_rowid']`` on the next run.
     """
+    prev_fork_child_ids = set(pa["fork_child_ids"])
     with engine.connect() as read_conn:
         sentinel_row = read_conn.exec_driver_sql(
             "SELECT rowid, id, created_at FROM agent_sessions NOT INDEXED ORDER BY rowid DESC LIMIT 1"
         ).first()
         if sentinel_row is None:
             _reset_fork_scan_cursor(pa)
+            if prev_fork_child_ids:
+                pa["clean_watermark_at"] = None
             return None, [], set(), True
         snapshot_max_rowid = int(sentinel_row[0])
         sentinel_id = str(sentinel_row[1])
@@ -2338,6 +2344,7 @@ def _advance_resumable_fork_watch(
         open_turns = _open_turn_session_ids(read_conn, tables, indexes=indexes)
         watched_children_by_ancestor: dict[str, set[str]] = {}
         live_fork_children: list[tuple[str, str]] = []
+        existing_fork_ids: list[str] = []
         if fork_child_ids:
             from storage.agent_transcript import TranscriptError, _ancestry
 
@@ -2358,10 +2365,6 @@ def _advance_resumable_fork_watch(
                     ).mappings().all()
                 )
             existing_fork_ids = [str(row["id"]) for row in fork_rows]
-            if len(existing_fork_ids) < len(fork_child_ids):
-                # A previously tracked fork child disappeared; force full Pass A check on this cycle.
-                pa["clean_watermark_at"] = None
-            pa["fork_child_ids"] = existing_fork_ids
             for row in fork_rows:
                 fid = str(row["id"])
                 meta_raw = str(row["metadata_json"] or "")
@@ -2385,6 +2388,11 @@ def _advance_resumable_fork_watch(
                 )
                 if not f_archived and not f_stale_bg:
                     live_fork_children.append((fid, meta_raw))
+        if prev_fork_child_ids - set(existing_fork_ids):
+            # A previously tracked fork child disappeared (under either reuse=True or reuse=False);
+            # invalidate clean_watermark_at so previously capped ancestors are re-evaluated.
+            pa["clean_watermark_at"] = None
+        pa["fork_child_ids"] = existing_fork_ids
 
     watch = _ForkWatchState(
         snapshot_max_rowid=snapshot_max_rowid,
@@ -2582,6 +2590,8 @@ def _run_pass_a_resumable(
             return {"modified_rows": modified_rows, "saved_bytes": saved_bytes, "completed": True}
         if watch is None:
             return {"modified_rows": modified_rows, "saved_bytes": saved_bytes, "completed": False}
+        # Refresh watermark in case _advance_resumable_fork_watch invalidated it after a fork child vanished.
+        clean_watermark_dt = _parse_iso(pa.get("clean_watermark_at"))
 
         fork_compaction_floors: dict[str, Optional[int]] = {}
         witness_invalidated = False
@@ -2693,6 +2703,7 @@ def _run_pass_a_resumable(
                                 tables=tables,
                                 indexes=indexes,
                                 fork_watch=watch,
+                                skipped_open_sids=current_skipped_open,
                             )
                             modified_rows += m
                             saved_bytes += s
@@ -2712,6 +2723,7 @@ def _run_pass_a_resumable(
                                 tables=tables,
                                 indexes=indexes,
                                 fork_watch=watch,
+                                skipped_open_sids=current_skipped_open,
                             )
                             modified_rows += m
                             saved_bytes += s
