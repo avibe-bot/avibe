@@ -32,6 +32,20 @@ export function Fixture() {
       <div className="max-w-xl rounded-2xl border border-border bg-surface p-3">
         <Markdown content={BUBBLES[1]} />
       </div>
+      <pre data-testid="selection-code" className="max-w-xl rounded-xl border border-border bg-surface-2 p-3 font-mono text-xs text-foreground">
+        <code>const token = 'emerald';</code>
+      </pre>
+      <textarea
+        data-testid="selection-input"
+        aria-label="Draft input"
+        defaultValue="Draft text for selection"
+        className="w-full max-w-xl rounded-xl border border-border bg-surface p-2 text-foreground"
+      />
+      <div className="relative h-8 max-w-xl">
+        <div className="vr-pdf-text" style={{ ['--total-scale-factor' as string]: '1' }}>
+          <span data-testid="selection-pdf-span" style={{ ['--font-height' as string]: '14px' }}>PDF layer text</span>
+        </div>
+      </div>
       <SelectionQuoteToolbar containerRef={containerRef} onQuote={() => undefined} />
     </div>
   );
