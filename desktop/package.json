@@ -17,11 +17,11 @@
     "test:updater": "cargo test -p avibe-runtime-host update && cargo test -p avibe-desktop update"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.12.5"
+    "@tauri-apps/api": "^2.13.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
     "typescript": "~7.0.2",
-    "vite": "^8.4.0"
+    "vite": "^8.4.1"
   }
 }
