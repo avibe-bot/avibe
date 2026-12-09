@@ -5911,6 +5911,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
   // a move is theirs.
   const takebackRef = useRef<{ from: number; to: number; at: number } | null>(null);
   const lastWriteAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const pendingWriteScrollEndRef = useRef(false);
   const lastInputAtRef = useRef(Number.NEGATIVE_INFINITY);
   const pinWhenSettledRef = useRef(false);
   const setScrollNode = useCallback(
@@ -5924,6 +5925,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         bottomBounceRef.current = false;
         scrollingRef.current = false;
         pinWhenSettledRef.current = false;
+        pendingWriteScrollEndRef.current = false;
       }
     },
     [externalScrollRef],
@@ -6263,6 +6265,8 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const isShrinkClamp = useCallback(
     (drop: number, gap: number) => (
       touchesRef.current === 0
+      && !bottomBounceRef.current
+      && !takebackRef.current
       && lastInputAtRef.current <= lastWriteAtRef.current
       && drop > 0
       && drop <= SHRINK_CLAMP_MAX_PX
@@ -6307,6 +6311,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
               if (now.scrollHeight - now.clientHeight - now.scrollTop > 0.5) {
                 now.scrollTop = now.scrollHeight;
                 lastWriteAtRef.current = performance.now();
+                pendingWriteScrollEndRef.current = true;
               }
               lastScrollTopRef.current = Math.max(0, now.scrollTop);
             });
@@ -6314,6 +6319,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         } else {
           el.scrollTop = el.scrollHeight;
           lastWriteAtRef.current = performance.now();
+          pendingWriteScrollEndRef.current = true;
         }
       }
     } else {
@@ -6337,6 +6343,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
       const applied = el.scrollTop - before;
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;
+      pendingWriteScrollEndRef.current = true;
       // Held from here: the shift is compensated and must not be again. What
       // the scroll position could not take (a fraction of a device pixel) stays
       // owed, so fractions do not add up over a run of shifts; anything larger
@@ -6390,6 +6397,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
     if (el.scrollHeight - el.clientHeight - el.scrollTop > 0.5) {
       el.scrollTop = el.scrollHeight;
       lastWriteAtRef.current = performance.now();
+      pendingWriteScrollEndRef.current = true;
     }
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
     takebackRef.current = null;
@@ -6580,7 +6588,10 @@ export const Transcript: React.FC<TranscriptProps> = ({
     const ownWrite = el.scrollTop >= 0 && Math.abs(el.scrollTop - lastScrollTopRef.current) <= 0.5;
     const ownWritePending = ownWrite && lastWriteAtRef.current > lastInputAtRef.current;
     const shrinkClamp = pinnedRef.current && isShrinkClamp(drop, preDistance);
-    if (!ownWrite && !shrinkClamp) scrollingRef.current = true;
+    if (!ownWrite && !shrinkClamp) {
+      scrollingRef.current = true;
+      pendingWriteScrollEndRef.current = false;
+    }
     // If our own tail-pin write's queued scroll event (or a shrink-clamp
     // preceding async growth) lands after more content already grew
     // scrollHeight (e.g. images, activity chips, bootstrap, or expanded failure
@@ -6601,6 +6612,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         && Math.abs(takeback.to - takeback.from) >= 2 && Math.abs(el.scrollTop - takeback.from) < 2) {
         el.scrollTop = takeback.to;
         lastWriteAtRef.current = now;
+        pendingWriteScrollEndRef.current = true;
         lastScrollTopRef.current = Math.max(0, el.scrollTop);
         return;
       }
@@ -6717,11 +6729,24 @@ export const Transcript: React.FC<TranscriptProps> = ({
     scrollingRef.current = false;
     takebackRef.current = null;
     pinWhenSettledRef.current = false;
+    pendingWriteScrollEndRef.current = false;
     lastInputAtRef.current = Number.NEGATIVE_INFINITY;
     const el = scrollRef.current;
     lastScrollTopRef.current = el ? Math.max(0, el.scrollTop) : 0;
-    if (!jumpTarget) scrollToBottom();
-  }, [session.id, jumpTarget, scrollToBottom, setFollowingTail, stopGlideToLatest]);
+    if (!jumpTarget) {
+      scrollToBottom();
+      // If the scroller had no overflow yet at mount (e.g. hidden container or
+      // unmeasured layout), re-check once on the next frame without making a
+      // redundant write when already at the bottom.
+      if (!el || el.scrollHeight <= el.clientHeight) {
+        const id = requestAnimationFrame(() => {
+          if (pinnedRef.current) scrollToBottom();
+        });
+        return () => cancelAnimationFrame(id);
+      }
+    }
+    return undefined;
+  }, [session.id, jumpTarget, pinnedRef, scrollToBottom, setFollowingTail, stopGlideToLatest]);
 
   // Deep-link jump (P5): once ChatPage has put the target message into
   // ``messages`` (either it was already loaded or the around-window was fetched
@@ -7004,7 +7029,10 @@ export const Transcript: React.FC<TranscriptProps> = ({
           if (pinnedRef.current && event.target instanceof HTMLImageElement) restoreScrollPosition();
         }}
         onScrollEnd={() => {
-          if (performance.now() - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS) return;
+          if (pendingWriteScrollEndRef.current && performance.now() - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS) {
+            pendingWriteScrollEndRef.current = false;
+            return;
+          }
           scrollingRef.current = false;
           bottomBounceRef.current = false;
         }}
