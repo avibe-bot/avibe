@@ -718,7 +718,7 @@ class _Held:
         await _drain_worker()
 
 
-async def _drive_in_run_scope(request: ModelRequest, answer, store, *, cancel: CancelToken, stop, ready):
+async def _drive_in_run_scope(request: ModelRequest, answer, store, *, cancel: CancelToken, stop, ready, trace=None):
     """Read the adapter stream the way the Agent loop does, each step owned by ``RunScope.call``; ``stop`` is called
     once ``ready()`` says the driver waits on the held worker."""
 
@@ -743,6 +743,16 @@ async def _drive_in_run_scope(request: ModelRequest, answer, store, *, cancel: C
             while not ready() and not reading.done():
                 await asyncio.sleep(0.005)
             assert not reading.done()
+            if trace is not None:
+                chains = []
+                for task in scope._operations:
+                    awaitable = task.get_coro()
+                    names = []
+                    while awaitable is not None:
+                        names.append(getattr(awaitable, "__qualname__", type(awaitable).__name__))
+                        awaitable = getattr(awaitable, "cr_await", None) or getattr(awaitable, "ag_await", None)
+                    chains.append("/".join(names))
+                trace(f"stop_issued owned={','.join(chains)}")
             started = asyncio.get_running_loop().time()
             await stop(reading)
             try:
@@ -750,6 +760,8 @@ async def _drive_in_run_scope(request: ModelRequest, answer, store, *, cancel: C
             except (asyncio.CancelledError, RunAborted):
                 pass
             elapsed = asyncio.get_running_loop().time() - started
+            if trace is not None:
+                trace(f"joined={elapsed:.6f}")
     return events, elapsed
 
 
@@ -796,16 +808,26 @@ async def test_completed_post_survives_task_cancel_during_artifact_cleanup(store
     assert not _kept(store)
 
 
-@pytest.mark.parametrize("stop_kind", ["cancel_token", "task_cancel"])
-@pytest.mark.parametrize("phase", ["pending_write", "streaming", "final_write"])
+@pytest.mark.parametrize("phase,stop_kind", [
+    (phase, stop) for phase in ("pending_write", "streaming", "final_write")
+    for stop in ("cancel_token", "task_cancel")
+] + [("before_commit", "cancel_token")])
 async def test_a_stop_ends_at_once_while_the_artifact_worker_is_held(store, monkeypatch, stop_kind, phase):
     """With the worker held (a stalled filesystem), a Stop through the loop's owner ends the read at once, in every
     phase: a held pending write sends nothing; a stream cut mid-way only queues its ``unknown`` write; a held final
     write is left to run. Once the worker is free, every write lands and nothing stays active."""
 
+    from time import monotonic_ns
+    from core.agent_core.ai import _common
+
+    sequence = []
+    def trace(event):
+        sequence.append((monotonic_ns(), event))
+
     held = _Held()
     sent: list[httpx.Request] = []
     entered = threading.Event()
+    body_entered, resume_body = asyncio.Event(), asyncio.Event()
     if phase == "pending_write":
         begin = RequestArtifactStore.begin
 
@@ -816,9 +838,40 @@ async def test_a_stop_ends_at_once_while_the_artifact_worker_is_held(store, monk
 
         monkeypatch.setattr(RequestArtifactStore, "begin", gated)
         ready = entered.is_set
-    else:
-        # The failure's write is queued behind the held worker.
-        ready = lambda: request_artifacts._worker()._work_queue.qsize() > 0  # noqa: E731
+    elif phase in {"final_write", "before_commit"}:
+        queued, writing = [], []
+        fail, failed = store.fail, request_artifacts.RequestAttempt.failed
+        read_body = _common.read_response_body
+
+        async def observe_read(response, *args, **kwargs):
+            if phase == "before_commit":
+                trace("response_read_entered")
+                body_entered.set()
+                await resume_body.wait()
+            result = await read_body(response, *args, **kwargs)
+            trace(f"response_read={response.status_code}")
+            return result
+
+        def observe_failed(attempt, **kwargs):
+            future = failed(attempt, **kwargs)
+            trace(f"queued={attempt.id}:{kwargs['kind']}/{kwargs.get('status')}")
+            if (attempt.store is store and future is not None and kwargs['kind'] == 'http_error'
+                    and kwargs.get('status') == 400):
+                queued.append(attempt.id)
+            return future
+
+        def hold_write(artifact_id, outcome, capture):
+            trace(f"store_write_entered={artifact_id}:{outcome['state']}")
+            writing.append(artifact_id)
+            entered.set()
+            held.gate.wait(30)
+            return fail(artifact_id, outcome, capture)
+
+        monkeypatch.setattr(_common, "read_response_body", observe_read)
+        monkeypatch.setattr(request_artifacts.RequestAttempt, "failed", observe_failed)
+        monkeypatch.setattr(store, "fail", hold_write)
+        ready = (body_entered.is_set if phase == "before_commit" else
+                 lambda: entered.is_set() and len(queued) == 1 and queued == writing)
 
     started = threading.Event()
     if phase == "streaming":
@@ -826,8 +879,9 @@ async def test_a_stop_ends_at_once_while_the_artifact_worker_is_held(store, monk
 
     def answer(wire: httpx.Request) -> httpx.Response:
         sent.append(wire)
-        held.hold()  # every later write queues behind this
+        trace("mock_POST")
         if phase == "streaming":
+            held.hold()
             first = b'data: {"type": "message_start", "message": {"usage": {"input_tokens": 1}}}\n\n'
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Hanging(first, started))
         return httpx.Response(400, json=REFUSAL)
@@ -835,26 +889,38 @@ async def test_a_stop_ends_at_once_while_the_artifact_worker_is_held(store, monk
     cancel = CancelToken()
 
     async def stop(reading: asyncio.Task) -> None:
+        if phase == "before_commit":
+            resume_body.set()
         if stop_kind == "cancel_token":
             cancel.cancel("stop")
         else:
             reading.cancel()
 
-    _, elapsed = await _drive_in_run_scope(
-        _direct_request("anthropic"), answer, store, cancel=cancel, stop=stop, ready=ready
-    )
-
-    assert elapsed < 1.5
-    await held.release()
-    (meta,) = _kept(store)
-    assert meta["id"] not in request_artifacts._ACTIVE
-    if phase == "pending_write":
-        assert sent == [] and meta["state"] == "cancelled" and meta["outcome"]["kind"] == "not_sent"
-    elif phase == "streaming":
-        # Cut by the task (``unknown``), or by the driver's own CancelToken check first (``cancelled``).
-        assert len(sent) == 1 and meta["state"] in {"unknown", "cancelled"}
-    else:
-        assert len(sent) == 1 and meta["state"] == "failed" and meta["outcome"]["http_status"] == 400
+    try:
+        try:
+            _, elapsed = await _drive_in_run_scope(
+                _direct_request("anthropic"), answer, store, cancel=cancel, stop=stop, ready=ready, trace=trace
+            )
+            assert elapsed < 1.5
+        finally:
+            resume_body.set()
+            await held.release()
+        (meta,) = _kept(store)
+        trace(f"final_state={meta['id']}:{meta['state']}")
+        assert meta["id"] not in request_artifacts._ACTIVE
+        if phase == "pending_write":
+            assert sent == [] and meta["state"] == "cancelled" and meta["outcome"]["kind"] == "not_sent"
+        elif phase == "streaming":
+            assert len(sent) == 1 and meta["state"] in {"unknown", "cancelled"}
+        elif phase == "before_commit":
+            assert len(sent) == 1 and meta["state"] == "cancelled"
+        else:
+            assert len(sent) == 1 and meta["state"] == "failed" and meta["outcome"]["http_status"] == 400
+    except (AssertionError, TimeoutError, ValueError):
+        states = [(m['id'], m['state']) for m in _kept(store)]
+        trace(f"after_drain={states}")
+        print("stop sequence: " + " -> ".join(f"{t}:{event}" for t, event in sorted(sequence)))
+        raise
 
 
 async def test_a_consumer_that_closes_the_stream_never_waits_for_the_held_worker(store):

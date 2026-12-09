@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from pathlib import Path
 import shutil
 
-from alembic.script import ScriptDirectory
 from pytest import MonkeyPatch
 
 from tests.fixtures.registry_positions import parent_model_for_fault_graph
@@ -19,7 +18,7 @@ def cut_graph(root: Path, *, declares_device_boundary: bool = True):
     graph = root / 'alembic'
     shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns('__pycache__'))
     from storage.device_migration_target import device_boundary
-    installed = ScriptDirectory.from_config(ordinary_config())
+    installed = migrations._script_directory(ordinary_config())
     cut = device_boundary(installed)
     assert cut is not None
     parent = cut.down_revision

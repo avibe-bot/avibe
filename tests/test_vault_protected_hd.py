@@ -12,16 +12,22 @@ import copy
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
-from threading import Barrier
+import shutil
+import sqlite3
+from threading import Barrier, Lock
 from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select
 
+from config import paths
 from storage import resource_access_service, vault_hd, vault_protected_hd, vault_service, vault_setup
+from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
 from storage.models import resource_access_policies, state_meta, vault_audit, vault_auth_factors, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
+from tests._fast_sqlite_fixture import memoize_migration_policy
 from tests.ui_server_test_helpers import csrf_headers
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api, cli
@@ -29,6 +35,8 @@ from vibe import api, cli
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/vault_signing/protected-hd-codec-vectors.json").read_text())
 FINGERPRINTS = json.loads((Path(__file__).parent / "fixtures/vault_signing/protected-hd-fingerprint-vectors.json").read_text())
 ORIGIN = "https://sandbox.avibe.bot"
+_LEGACY_ROOT_META = WebAuthnTestCredential(rp_id="sandbox.avibe.bot", origin=ORIGIN).wrap_meta()
+_SEED_LEGACY_ROOT_DB = None
 
 
 def payload(case=0, *, setup=None):
@@ -64,20 +72,113 @@ def storage_create(conn, value, **extra):
         expected_account0=value["expected_account0"], **extra)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _accelerate_vault_protected_hd(tmp_path_factory, _sqlite_state_template_factory):
+    """Memoize pure valid public-key checks, per-inode vault engine ensures, and legacy-root template."""
+    orig_public_key = vault_hd._public_key
+    orig_vault_engine = api._vault_engine
+    valid_keys: set[tuple[str, str]] = set()
+    ensured_inodes: set[tuple[Path, int, int]] = set()
+    cache_lock = Lock()
+
+    # Build one checkpointed DB with the synthetic legacy root so each test clones
+    # its own isolated file instead of re-running an insert transaction 180+ times.
+    legacy_root_template = tmp_path_factory.mktemp("protected-hd-legacy-root") / "vibe.sqlite"
+    shutil.copy2(_sqlite_state_template_factory(), legacy_root_template)
+    legacy_root_template.chmod(0o600)
+    with closing(sqlite3.connect(legacy_root_template)) as conn:
+        conn.execute(
+            "INSERT INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
+            (
+                vault_setup.META_KEY,
+                json.dumps(
+                    {
+                        "v": 1,
+                        "wrap_meta": json.dumps(_LEGACY_ROOT_META),
+                        "source": "legacy-record",
+                        "factor_id": None,
+                    }
+                ),
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def cached_public_key(value, chain):
+        if type(value) is str and type(chain) is str:
+            key = (value, chain)
+            with cache_lock:
+                if key in valid_keys:
+                    return value
+            validated = orig_public_key(value, chain)
+            with cache_lock:
+                valid_keys.add(key)
+            return validated
+        return orig_public_key(value, chain)
+
+    def cached_vault_engine():
+        db_path = paths.get_sqlite_state_path().expanduser().resolve()
+        try:
+            st = db_path.stat()
+            key = (db_path, st.st_dev, st.st_ino) if st.st_size else None
+        except OSError:
+            key = None
+        if key is not None:
+            with cache_lock:
+                if key in ensured_inodes:
+                    return get_cached_sqlite_engine(db_path)
+        engine = orig_vault_engine()
+        try:
+            st = db_path.stat()
+            if st.st_size:
+                with cache_lock:
+                    ensured_inodes.add((db_path, st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        return engine
+
+    def seed_legacy_root_db(target: Path) -> None:
+        dispose_cached_sqlite_engines(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            sidecar = target.with_name(f"{target.name}{suffix}")
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink()
+        shutil.copyfile(legacy_root_template, target)
+        st = target.stat()
+        with cache_lock:
+            ensured_inodes.add((target.resolve(), st.st_dev, st.st_ino))
+
+    global _SEED_LEGACY_ROOT_DB
+    with memoize_migration_policy():
+        vault_hd._public_key = cached_public_key
+        api._vault_engine = cached_vault_engine
+        _SEED_LEGACY_ROOT_DB = seed_legacy_root_db
+        try:
+            yield
+        finally:
+            _SEED_LEGACY_ROOT_DB = None
+            vault_hd._public_key = orig_public_key
+            api._vault_engine = orig_vault_engine
+
+
 @pytest.fixture(autouse=True)
 def no_custody(monkeypatch, request):
     for name in ("_run_avault", "avault_status", "_hd_bitcoin_types_available", "avault_hd_seed_import",
                  "_require_avault_hd_seed_surface", "_require_avault_ed25519_surface", "avault_sign", "avault_sign_hd_seed"):
         monkeypatch.setattr(api, name, Mock(side_effect=AssertionError("protected HD must never discover/use avault")))
     monkeypatch.setattr(api, "_notify_vault_request_created", Mock())
-    if not request.node.name.startswith("test_failed_first_wallet"):
+    if not request.node.name.startswith(("test_failed_first_wallet", "test_shared_reconciliation_and_signing_fingerprint")):
         # Test-owned existing legacy root, deliberately without a policy factor.
         # Setup-ceremony cases below start empty and exercise the real owner.
-        root = WebAuthnTestCredential(rp_id="sandbox.avibe.bot", origin=ORIGIN).wrap_meta()
-        with api._vault_engine().begin() as conn:
-            conn.execute(state_meta.insert().values(key=vault_setup.META_KEY,
-                value_json=json.dumps({"v": 1, "wrap_meta": json.dumps(root), "source": "legacy-record", "factor_id": None}),
-                updated_at="2026-01-01T00:00:00+00:00"))
+        if _SEED_LEGACY_ROOT_DB is not None:
+            _SEED_LEGACY_ROOT_DB(paths.get_sqlite_state_path())
+        else:
+            with api._vault_engine().begin() as conn:
+                conn.execute(state_meta.insert().values(key=vault_setup.META_KEY,
+                    value_json=json.dumps({"v": 1, "wrap_meta": json.dumps(_LEGACY_ROOT_META), "source": "legacy-record", "factor_id": None}),
+                    updated_at="2026-01-01T00:00:00+00:00"))
 
 
 @pytest.mark.parametrize("case", range(5))

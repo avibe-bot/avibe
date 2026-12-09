@@ -37,6 +37,7 @@ def write_engine_config(
     generation: str = "0",
     engine_version: str | None = None,
     native_responses: bool = False,
+    antigravity_content_profile: bool = True,
 ) -> None:
     _secure_write_text(
         path,
@@ -51,6 +52,7 @@ def write_engine_config(
             generation=generation,
             engine_version=engine_version,
             native_responses=native_responses,
+            antigravity_content_profile=antigravity_content_profile,
         ),
     )
 
@@ -67,6 +69,7 @@ def render_engine_config(
     generation: str = "0",
     engine_version: str | None = None,
     native_responses: bool = False,
+    antigravity_content_profile: bool = True,
 ) -> str:
     """Render the engine YAML that ``path`` holds, for a start or a hot reload.
 
@@ -131,6 +134,18 @@ def render_engine_config(
         supports_server_id = False
     if supports_server_id:
         payload["server"] = {"server-id": runtime_secrets.server_id}
+    if antigravity_content_profile:
+        payload["oauth"] = {
+            "auth-dir": str(auth_dir),
+            "providers": {
+                "antigravity": {
+                    "client-profile": "cli",
+                    "content-profile": "agy",
+                    "agy-builtin-tools": "omit",
+                    "agy-tool-catalog": "compact",
+                }
+            }
+        }
     sources = tuple(source for source in sources if source.protocol != "search")
     keys = state_store.read_api_keys([source.credential_ref for source in sources])
     for source in sources:

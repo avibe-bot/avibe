@@ -19,6 +19,7 @@ Stdlib-only: runs in `changes` before third-party Python dependencies exist.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import io
 import json
 import lzma
@@ -36,6 +37,10 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.ci_python_tia import (
+    AST_DRIFT_GUARD_VERSION,
+    AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS,
+    has_identical_normalized_ast,
+    is_ast_drift_verifiable_product_module,
     is_hex_sha40,
     is_runtime_map_global_invalidator,
     validate_runtime_map_payload,
@@ -50,8 +55,21 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_RUN_ARTIFACT_PROBES = 5
 MAX_ZIP_BYTES = 10 * 1024 * 1024
 MAX_JSON_BYTES = 20 * 1024 * 1024
+MAX_AST_BLOB_BYTES = 10 * 1024 * 1024
+MAX_AST_VERIFIED_FILES = 64
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+
+
+@dataclass(frozen=True)
+class DriftedFileEntry:
+    """One file entry from `git diff --raw -z --no-renames` between two commits."""
+
+    path: str
+    status: str
+    old_mode: str
+    new_mode: str
 
 
 def _run_cmd(
@@ -266,7 +284,79 @@ def find_run_runtime_map_artifact(
     return candidates[0], ""
 
 
-def verify_ancestor_and_diff(
+def _parse_raw_diff_entries(raw: bytes) -> list[DriftedFileEntry] | None:
+    if not raw:
+        return []
+    if not raw.endswith(b"\0"):
+        return None
+    fields = raw[:-1].split(b"\0")
+    if len(fields) % 2:
+        return None
+
+    entries_by_path: dict[str, DriftedFileEntry] = {}
+    for header, raw_path in zip(fields[::2], fields[1::2]):
+        try:
+            meta = header.decode("ascii").split()
+            path = raw_path.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if len(meta) != 5 or not meta[0].startswith(":"):
+            return None
+        old_mode, new_mode, status = meta[0][1:], meta[1], meta[4]
+        # Fail closed on symlinks (120000), submodules (160000), or unexpected statuses.
+        if status not in {"A", "M", "D"} or {old_mode, new_mode} - {"000000", "100644", "100755"}:
+            return None
+        entries_by_path[path] = DriftedFileEntry(
+            path=path,
+            status=status,
+            old_mode=old_mode,
+            new_mode=new_mode,
+        )
+    return [entries_by_path[p] for p in sorted(entries_by_path)]
+
+
+def _resolve_pr_changed_paths(
+    repo_root: Path,
+    effective_base: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> tuple[frozenset[str] | None, str]:
+    """Return paths modified by the PR itself when `HEAD` is a synthetic 2-parent PR merge."""
+    parents_res = _git(repo_root, "rev-list", "--parents", "-n", "1", "HEAD", timeout=timeout)
+    if parents_res.returncode != 0:
+        return None, "unable to inspect HEAD parents for PR diff"
+    parts = parents_res.stdout.decode("ascii", errors="replace").strip().split()
+    if len(parts) != 3 or parts[1] != effective_base:
+        return frozenset(), ""
+
+    diff_res = _git(
+        repo_root,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        effective_base,
+        "HEAD",
+        "--",
+        timeout=timeout,
+    )
+    if diff_res.returncode != 0:
+        return None, "unable to inspect PR changed paths"
+    raw = diff_res.stdout
+    if not raw:
+        return frozenset(), ""
+    if not raw.endswith(b"\0"):
+        return None, "malformed PR changed paths output"
+    paths: set[str] = set()
+    for raw_path in raw[:-1].split(b"\0"):
+        try:
+            paths.add(raw_path.decode("utf-8"))
+        except UnicodeDecodeError:
+            return None, "non-UTF-8 path in PR diff"
+    return frozenset(paths), ""
+
+
+def verify_ancestor_and_diff_entries(
     repo_root: Path,
     source_commit: str,
     base_sha: str,
@@ -274,8 +364,8 @@ def verify_ancestor_and_diff(
     max_commit_distance: int = DEFAULT_MAX_COMMIT_DISTANCE,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     shallow_fetched: list[bool] | None = None,
-) -> tuple[int, list[str]] | None:
-    """Verify `source_commit` is an ancestor of `base_sha` within `max_commit_distance` and return drifted files."""
+) -> tuple[int, list[DriftedFileEntry]] | None:
+    """Verify `source_commit` is an ancestor of `base_sha` within `max_commit_distance` and return diff entries."""
     if not (is_hex_sha40(source_commit) and is_hex_sha40(base_sha)):
         return None
     if max_commit_distance < 0:
@@ -328,30 +418,96 @@ def verify_ancestor_and_diff(
     )
     if diff_res.returncode != 0:
         return None
-    raw = diff_res.stdout
-    if not raw:
-        return distance, []
-    if not raw.endswith(b"\0"):
+    entries = _parse_raw_diff_entries(diff_res.stdout)
+    if entries is None:
         return None
-    fields = raw[:-1].split(b"\0")
-    if len(fields) % 2:
-        return None
+    return distance, entries
 
-    drifted: set[str] = set()
-    for header, raw_path in zip(fields[::2], fields[1::2]):
-        try:
-            meta = header.decode("ascii").split()
-            path = raw_path.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-        if len(meta) != 5 or not meta[0].startswith(":"):
-            return None
-        old_mode, new_mode, status = meta[0][1:], meta[1], meta[4]
-        # Fail closed on symlinks (120000), submodules (160000), or unexpected statuses.
-        if status not in {"A", "M", "D"} or {old_mode, new_mode} - {"000000", "100644", "100755"}:
-            return None
-        drifted.add(path)
-    return distance, sorted(drifted)
+
+def verify_ancestor_and_diff(
+    repo_root: Path,
+    source_commit: str,
+    base_sha: str,
+    *,
+    max_commit_distance: int = DEFAULT_MAX_COMMIT_DISTANCE,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    shallow_fetched: list[bool] | None = None,
+) -> tuple[int, list[str]] | None:
+    """Verify `source_commit` is an ancestor of `base_sha` within `max_commit_distance` and return drifted files."""
+    verified = verify_ancestor_and_diff_entries(
+        repo_root,
+        source_commit,
+        base_sha,
+        max_commit_distance=max_commit_distance,
+        timeout=timeout,
+        shallow_fetched=shallow_fetched,
+    )
+    if verified is None:
+        return None
+    distance, entries = verified
+    return distance, [entry.path for entry in entries]
+
+
+def _read_git_blob(
+    repo_root: Path,
+    commit_sha: str,
+    rel_path: str,
+    *,
+    timeout: float,
+) -> tuple[bytes | None, str]:
+    try:
+        res = _git(repo_root, "show", f"{commit_sha}:{rel_path}", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"git show failed ({type(exc).__name__})"
+    if res.returncode != 0:
+        return None, "unreadable git blob"
+    if len(res.stdout) > MAX_AST_BLOB_BYTES:
+        return None, f"blob exceeds AST size cap ({len(res.stdout)} bytes)"
+    return res.stdout, ""
+
+
+def verify_product_module_exact_ast(
+    repo_root: Path,
+    source_commit: str,
+    base_sha: str,
+    entry: DriftedFileEntry,
+    *,
+    prefork_baseline: frozenset[str] = frozenset(),
+    pr_changed_paths: frozenset[str] | None = frozenset(),
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """Return `(True, reason)` iff a modified-in-place `.py` product module has an identical normalized AST.
+
+    Only comment/whitespace/formatting-only edits pass (`ast.dump(old, include_attributes=False)
+    == ast.dump(new, include_attributes=False)`), ensuring zero possible executable, import, or
+    failed-import behavior change. Any executable edit, syntax error, mode change, add/delete,
+    PR overlap, or unreadable blob fails closed.
+    """
+    if entry.status != "M":
+        return False, f"status={entry.status}"
+    if entry.old_mode != entry.new_mode or entry.old_mode not in _REGULAR_FILE_MODES:
+        return False, f"mode {entry.old_mode}->{entry.new_mode}"
+    if not is_ast_drift_verifiable_product_module(entry.path, prefork_baseline=prefork_baseline):
+        return False, "always-fail-closed path"
+    if pr_changed_paths is None:
+        return False, "PR changed paths unavailable"
+    if entry.path in pr_changed_paths:
+        return False, "also modified by PR"
+
+    old_blob, old_err = _read_git_blob(repo_root, source_commit, entry.path, timeout=timeout)
+    if old_blob is None:
+        return False, f"source {old_err}"
+    new_blob, new_err = _read_git_blob(repo_root, base_sha, entry.path, timeout=timeout)
+    if new_blob is None:
+        return False, f"base {new_err}"
+
+    try:
+        if has_identical_normalized_ast(old_blob, new_blob, rel_path=entry.path):
+            return True, "normalized AST unchanged"
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        return False, f"AST parse failed ({type(exc).__name__})"
+
+    return False, "normalized AST changed"
 
 
 def download_and_extract_artifact(
@@ -462,6 +618,11 @@ def fetch_runtime_map(
         effective_base, err = resolve_effective_base_sha(repo_root, base_sha, timeout=_remaining())
         if effective_base is None:
             return False, err
+        pr_changed_paths, _pr_diff_err = _resolve_pr_changed_paths(
+            repo_root,
+            effective_base,
+            timeout=_remaining(),
+        )
 
         runs, err = find_successful_master_runs(repo, env=active_env, timeout=_remaining())
         if not runs:
@@ -470,13 +631,13 @@ def fetch_runtime_map(
         shallow_fetched = [False]
         selected_cand: dict | None = None
         selected_distance = 0
-        selected_drifted: list[str] = []
+        selected_entries: list[DriftedFileEntry] = []
         probed_ancestor_runs = 0
 
         for run in runs:
             if time.monotonic() >= deadline:
                 return False, "timed out while verifying candidate master run ancestry"
-            verified = verify_ancestor_and_diff(
+            verified = verify_ancestor_and_diff_entries(
                 repo_root,
                 run["head_sha"],
                 effective_base,
@@ -502,7 +663,7 @@ def fetch_runtime_map(
                     "run_id": run["run_id"],
                     "head_sha": run["head_sha"],
                 }
-                selected_distance, selected_drifted = verified
+                selected_distance, selected_entries = verified
                 break
             if probed_ancestor_runs >= MAX_RUN_ARTIFACT_PROBES:
                 break
@@ -546,21 +707,77 @@ def fetch_runtime_map(
                 f"workflow run id ({selected_cand['run_id']})",
             )
 
-        unbounded_set = validated["unbounded_modules"] | validated["prefork_baseline_modules"]
-        for drifted_path in selected_drifted:
-            if is_runtime_map_global_invalidator(drifted_path, unbounded_set):
+        prefork_set = validated["prefork_baseline_modules"]
+        unbounded_set = validated["unbounded_modules"] | prefork_set
+        module_to_tests = validated["module_to_tests"]
+        selected_drifted = [entry.path for entry in selected_entries]
+        ast_exact_drifted: list[str] = []
+        ast_checked_count = 0
+        drift_range = f"{selected_cand['head_sha'][:12]}..{effective_base[:12]}"
+
+        for entry in selected_entries:
+            path = entry.path
+            is_product_py = path.startswith(AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS) and path.endswith(".py")
+            is_global_inv = is_runtime_map_global_invalidator(path, unbounded_set)
+
+            # Mode changes on any file, or additions/deletions/renames (emitted as
+            # D+A) on any product Python module, are always fail-closed.
+            if entry.status == "M" and entry.old_mode != entry.new_mode:
                 return (
                     False,
-                    f"global invalidator drifted between "
-                    f"{selected_cand['head_sha'][:12]}..{effective_base[:12]}: {drifted_path}",
+                    f"file mode changed ({entry.old_mode}->{entry.new_mode}) "
+                    f"between {drift_range}: {path}",
+                )
+            if is_product_py and entry.status != "M":
+                return (
+                    False,
+                    f"product module drifted ({entry.status} {entry.old_mode}->{entry.new_mode}) "
+                    f"between {drift_range}: {path}",
                 )
 
+            if is_global_inv:
+                if not is_ast_drift_verifiable_product_module(path, prefork_baseline=prefork_set):
+                    return (
+                        False,
+                        f"global invalidator drifted between {drift_range}: {path}",
+                    )
+                if time.monotonic() >= deadline:
+                    return (
+                        False,
+                        f"timed out while verifying AST drift between {drift_range}: {path}",
+                    )
+                if ast_checked_count >= MAX_AST_VERIFIED_FILES:
+                    return (
+                        False,
+                        f"AST drift verification cap ({MAX_AST_VERIFIED_FILES}) exceeded "
+                        f"between {drift_range}: {path}",
+                    )
+                ast_checked_count += 1
+                ast_ok, ast_reason = verify_product_module_exact_ast(
+                    repo_root,
+                    selected_cand["head_sha"],
+                    effective_base,
+                    entry,
+                    prefork_baseline=prefork_set,
+                    pr_changed_paths=pr_changed_paths,
+                    timeout=_remaining(),
+                )
+                if not ast_ok:
+                    return (
+                        False,
+                        f"global invalidator drifted between {drift_range}: {path} ({ast_reason})",
+                    )
+                ast_exact_drifted.append(path)
+
+        ast_exact_sorted = sorted(ast_exact_drifted)
         enriched = dict(payload)
         enriched["fetch_context"] = {
             "verified": True,
             "effective_base_sha": effective_base,
             "commit_distance": selected_distance,
             "drifted_files": selected_drifted,
+            "ast_drift_guard_version": AST_DRIFT_GUARD_VERSION,
+            "ast_exact_drifted_files": ast_exact_sorted,
             "artifact_id": selected_cand["artifact_id"],
             "run_id": selected_cand["run_id"],
         }
@@ -570,8 +787,8 @@ def fetch_runtime_map(
             True,
             f"fetched artifact {selected_cand['artifact_id']} from master run {selected_cand['run_id']} "
             f"(source_commit={selected_cand['head_sha'][:12]}, distance={selected_distance}, "
-            f"drifted={len(selected_drifted)}, bounded={len(validated['module_to_tests'])}, "
-            f"unbounded={len(unbounded_set)})",
+            f"drifted={len(selected_drifted)}, ast_exact={len(ast_exact_sorted)}, "
+            f"bounded={len(module_to_tests)}, unbounded={len(unbounded_set)})",
         )
     except Exception as exc:
         _remove_if_exists(out_path)

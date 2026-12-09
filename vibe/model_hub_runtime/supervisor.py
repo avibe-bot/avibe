@@ -5,6 +5,7 @@ import json
 import logging
 import signal
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -42,6 +43,7 @@ from vibe.model_hub_runtime.config import (
 )
 from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
+from config.paths import get_state_dir
 from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source, instance_opted_in
 from vibe.model_hub_runtime.state import EngineStateContentError, EngineStateStore, SourceRecord
 
@@ -442,6 +444,7 @@ class EngineSupervisor:
             generation=generation,
             engine_version=managed.get("version"),
             native_responses=self.native_responses_enabled,
+            antigravity_content_profile=antigravity_content_profile_enabled(),
         )
 
     @property
@@ -655,6 +658,7 @@ class EngineSupervisor:
                 runtime_secrets=runtime_secrets, sources=self.state_store.list_sources(), state_store=self.state_store,
                 generation=self._next_generation_locked(), engine_version=managed.get("version"),
                 native_responses=self.native_responses_enabled,
+                antigravity_content_profile=antigravity_content_profile_enabled(),
             )
         except BaseException:
             self._store_engine_records_locked([])
@@ -1068,6 +1072,23 @@ def _serialize_engine_record(record: _EngineRecord) -> dict[str, Any]:
     if record.identity is not None:
         return serialize_process_identity(record.identity)
     return {"worker_fingerprint": record.worker_fingerprint}
+
+
+def antigravity_content_profile_enabled() -> bool:
+    """The AGY content profile is on by default for Antigravity.
+
+    Leaving it off would send Avibe users through the Hub client identity, which
+    is the shape this profile exists to avoid; a user-facing choice would make
+    the unsafe state one click away. The marker below is an emergency kill switch
+    for debugging or rollback, not an ordinary setting. A running engine picks
+    the value up on its next render/restart.
+    """
+    try:
+        return not stat.S_ISREG(
+            (get_state_dir() / "disable-antigravity-content-profile").lstat().st_mode
+        )
+    except (OSError, RuntimeError):
+        return True
 
 
 def _allocate_loopback_port() -> int:
