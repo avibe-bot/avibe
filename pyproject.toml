@@ -61,7 +61,7 @@ dependencies = [
     "markdown-it-py>=4.2.0",
     # citation labels need non-transitional UTS #46; the standard library's
     # "idna" codec is IDNA 2003 and folds a different domain out of some hosts
-    "idna>=3.4",
+    "idna>=3.21",
     "markdown_to_mrkdwn>=0.2.0",
     "typing_extensions>=4.12.2",
     "PyYAML>=6.0",
@@ -106,7 +106,7 @@ dependencies = [
     "cryptography>=50.0.2; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     # keccak256 + ripemd160 for vault signing-key address derivation
     # (storage/vault_addresses.py); cryptography ships neither.
-    "pycryptodome>=4.3.0",
+    "pycryptodome>=4.7.0",
     "prometheus-client>=0.20.0",
     # MCP Hub client (docs/plans/mcp-hub-mvp.md); 2.x is the current stable line.
     "mcp>=2.3.0,<3",
