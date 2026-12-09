@@ -526,7 +526,9 @@ def maybe_compact(
             heartbeat = threading.Thread(target=_beat, daemon=True)
             heartbeat.start()
         try:
-            with engine.connect() as conn:
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                if int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0:
+                    conn.exec_driver_sql("PRAGMA auto_vacuum = INCREMENTAL")
                 conn.exec_driver_sql("VACUUM")
         finally:
             # Normal shutdown flips only "owned" so the thread exits; "lost"
@@ -550,11 +552,15 @@ def maybe_compact(
     if post_checkpoint and int(post_checkpoint[0]) != 0:
         return {"status": "deferred", "reason": "post_checkpoint_busy", **status}
     after = db_path.stat().st_size if db_path.exists() else 0
+    with engine.connect() as conn:
+        auto_vacuum_after = int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0)
+    auto_vacuum_modes = {0: "NONE", 1: "FULL", 2: "INCREMENTAL"}
     return {
         "status": "vacuumed",
         "database_bytes_before": before,
         "database_bytes_after": after,
         "reclaimed_bytes": max(before - after, 0),
+        "auto_vacuum_mode": auto_vacuum_modes.get(auto_vacuum_after, f"UNKNOWN({auto_vacuum_after})"),
         **status,
     }
 
@@ -715,6 +721,12 @@ def run_once(
                     "last_run": result_marker,
                     "compaction": compaction,
                 }
+        incremental_reclaimed_pages = 0
+        if not compact:
+            from storage.sqlite_slimming import INCREMENTAL_VACUUM_PAGES, run_incremental_vacuum
+
+            inc = run_incremental_vacuum(engine, max_pages=INCREMENTAL_VACUUM_PAGES)
+            incremental_reclaimed_pages = int(inc.get("reclaimed_pages") or 0)
         return {
             "status": "ok",
             "deleted_rows": result["deleted_rows"],
@@ -723,6 +735,7 @@ def run_once(
             "duration_seconds": round(time.monotonic() - started, 3),
             "last_run": result_marker,
             "compaction": compaction,
+            "incremental_reclaimed_pages": incremental_reclaimed_pages,
         }
     finally:
         with engine.begin() as conn:

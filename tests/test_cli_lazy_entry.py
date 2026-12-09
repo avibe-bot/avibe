@@ -31,7 +31,7 @@ _MISSING_SUBCOMMANDS = [
      "Run one of the vault subcommands below. Start with: vibe vault list"),
     (["vault", "key"], "{export,import,authorize}", "usage: vibe vault key [-h] {export,import,authorize} ...",
      "Run: vibe vault key export  |  vibe vault key import <file>  |  vibe vault key authorize"),
-    (["data"], "{query,cache,retention,skill-usage}", "usage: vibe data [-h] {query,cache,retention,skill-usage} ...", None),
+    (["data"], "{query,cache,retention,slim,skill-usage}", "usage: vibe data [-h] {query,cache,retention,slim,skill-usage} ...", None),
     (["task"], "{add,update,list,show,pause,resume,run,remove}",
      "usage: vibe task [-h] {add,update,list,show,pause,resume,run,remove} ...",
      "Run one of the task subcommands below. Use 'vibe task add --help' for task creation details."),

@@ -122,6 +122,7 @@ def only_read_connections(monkeypatch):
     (["show", "marks", "--session-id", _SESSION], _SESSION),
     (["data", "query", "--sql", "select name from agents"], _AGENT),
     (["data", "retention", "--json"], '"plan"'),
+    (["data", "slim", "--json"], '"plan"'),
     (["data", "skill-usage"], '"enabled"'),
 ])
 def test_current_cli_reads_never_open_writers(
