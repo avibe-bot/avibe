@@ -64,6 +64,13 @@ Non-goals:
   capture is the reference.
 - 2026-12-09: maintain the content profile in a fork, not in the Avibe patch
   series.
+- 2026-12-09: `<artifacts>` and `<messaging>` keep the captured text plus a
+  "no artifacts / no background messaging" guardrail in `<System Prompt>`.
+- 2026-12-09: the real-account smoke is deferred until the owner names an
+  account and environment.
+- 2026-12-09: the first fork build is `model-hub-engine-v8.1.12-2`.
+- 2026-12-09: the fork syncs upstream continuously; release branches receive
+  upstream tags through PRs, never rebases.
 
 ## 3. Configuration
 
@@ -256,11 +263,25 @@ Fork: `avibe-bot/CLIProxyAPI` (created 2026-12-09).
 
 Branches:
 
-- `main`: mirror of upstream `main`; manual sync.
-- `avibe/v8.1.12`: release branch for the pinned engine base; patches 1-9
-  plus the content profile.
-- `feat/agy-content-profile`: feature branch off `v8.1.12`; merges into the
-  release branch after review.
+- `main`: upstream `main` plus the Avibe `upstream-sync` workflow commit.
+- `avibe/v8.1.12`: release branch for the pinned engine base; the Avibe patch
+  series as commits plus the content profile.
+- `feat/agy-content-profile`: feature branch off the release branch; merges
+  into it after review.
+
+Upstream sync:
+
+- `.github/workflows/upstream-sync.yml` (fork `main`, commit `a7cfe9d`) runs
+  daily and on demand; GitHub Actions must be enabled on the fork for the
+  schedule to fire.
+- It merges `router-for-me/CLIProxyAPI:main` into the fork `main` (merge, not
+  rebase); a conflict fails the job and leaves the branch untouched.
+- For release branches it opens a PR from a `sync/upstream-<tag>` branch when a
+  newer upstream tag exists; the PR is merged only after CI and review.
+- Release branches receive upstream by merge, never rebase. The content
+  profile stays a small commit series so these merges stay tractable.
+- When the engine moves to a newer upstream tag, a new release branch/tag is
+  created; the old branch stays for the previous engine line.
 
 Rules:
 
@@ -290,11 +311,9 @@ Rules:
 
 ## 9. Open decisions
 
-1. `<artifacts>` and `<messaging>`: keep the captured text plus a
-   "no artifacts / no background messaging" guardrail in `<System Prompt>`
-   (recommended), or omit both sections to avoid dangling references to the
-   omitted `<user_information>` paths.
-2. Real-account verification: which test account and which isolated
-   environment will run the smoke, and who owns it.
-3. Fork release mechanics: exact manifest/tag/SHA and whether the first fork
-   build is `model-hub-engine-v8.1.12-2` or a new minor.
+1. Real-account verification: deferred until the owner names a test account
+   and isolated environment. The content profile cannot be called accepted
+   before this smoke runs.
+2. Fork release mechanics: first build is `model-hub-engine-v8.1.12-2`; the
+   manifest source becomes the fork commit and the release guard/provenance
+   checks must be updated in the same change.
