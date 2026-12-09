@@ -10630,16 +10630,16 @@ AVAULT_KEYCHAIN_AUTHORIZATION_MIN_VERSION = "0.1.8"
 # master key an ad-hoc release created needs one "Authorize avault" after the
 # upgrade, and later signed releases read it without asking again.
 AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
-AVAULT_VERSION = "0.1.14"
+AVAULT_VERSION = "0.1.15"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("845580bd22626692f70a5a83e609f014d3a122b7685f12243581c196d11d39e0", 3350081),
-    "linux-x64": ("a6a63b399f06401021e37739abee88edbfd86e0359af85a87acefaa8f0d76ca4", 3684886),
-    "macos-arm64": ("f54aee138183d8d1650b6e1b23f1d05275140399b1f8385e67e2943f243af123", 1595296),
-    "macos-x64": ("9967f8336a771b6947e8f407814b8886c73f944fae58912407ebb1d480c17223", 1724789),
-    "windows-arm64": ("aa3c2e930143a2bd90dbc333644be13dc017c7f60ce539e368576305450e0f19", 1404861),
-    "windows-x64": ("4a46a6c9e13e6db37e2f25df933d761a8261eca99901e5e6df749ea49c820461", 1490789),
+    "linux-arm64": ("a6e27e92479b45ede22d10dea37e2730891695e423948a8c7d99021557b1a3a3", 3410310),
+    "linux-x64": ("5ec638ff49daf750dd7ae092e56de7b14aabe2d67a71016edf28220bc3f87dcc", 3754614),
+    "macos-arm64": ("26cce2e8831f9faf8ea39fd711b512d812765b2f1dcee1641e933d430ab0443f", 1647144),
+    "macos-x64": ("d0b24c5525e5043bf29b197b1a27853dc9b35ab421c241abb0fab2e79add2820", 1788643),
+    "windows-arm64": ("39a514bdcb6b9bfb30016304ced402b8ad535e49e0154956296251a4529213b8", 1414746),
+    "windows-x64": ("07a48113f44ba76f73a718d6f4ed312db065d165d39b854844fffa839200d7f6", 1508507),
 }
 
 
