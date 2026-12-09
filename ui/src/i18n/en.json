@@ -4652,6 +4652,15 @@
     "validateToken": "Validate token",
     "validationSuccess": "Credential validation succeeded",
     "validationFailed": "Credential validation failed",
+    "credentialHealth": {
+      "needsApprovalBadge": "Needs approval",
+      "needsApprovalBody": "One-time permission on the Mac running Avibe is needed. This platform will reconnect automatically once approved.",
+      "approveAction": "Approve now",
+      "askAdminApproval": "Ask an admin to approve permission on the Mac running Avibe.",
+      "needsReentryBadge": "Re-enter token",
+      "needsReentryBody": "Couldn't read this platform's token. Please enter it again.",
+      "reenterAction": "Re-enter token"
+    },
     "wechatCredentialHint": "WeChat uses QR binding. Rebinding and login status remain in the WeChat setup flow.",
     "slack": {
       "title": "Slack",

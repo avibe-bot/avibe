@@ -4652,6 +4652,15 @@
     "validateToken": "验证令牌",
     "validationSuccess": "凭证验证成功",
     "validationFailed": "凭证验证失败",
+    "credentialHealth": {
+      "needsApprovalBadge": "等待确认",
+      "needsApprovalBody": "需要在运行 Avibe 的 Mac 上确认一次权限，确认后该平台会自动恢复连接。",
+      "approveAction": "立即确认",
+      "askAdminApproval": "请联系管理员在运行 Avibe 的 Mac 上确认权限。",
+      "needsReentryBadge": "需重新填写",
+      "needsReentryBody": "这个平台的令牌读不出来了，请重新填写。",
+      "reenterAction": "重新填写"
+    },
     "wechatCredentialHint": "微信使用扫码绑定，重新绑定和登录状态仍在微信设置流程中处理。",
     "slack": {
       "title": "Slack",

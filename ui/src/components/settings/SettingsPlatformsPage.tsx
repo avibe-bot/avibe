@@ -3,10 +3,11 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { Check, ChevronUp, Loader2, Pencil } from 'lucide-react';
+import { AlertCircle, Check, ChevronUp, KeyRound, Loader2, Pencil } from 'lucide-react';
 
 import { useApi } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
+import { useSystemCredentialsHealth } from '@/lib/useSystemCredentialsHealth';
 import {
   configChanges,
   updateEnabledPlatforms,
@@ -56,9 +57,16 @@ const tileStyle = (id: string) =>
 export const SettingsPlatformsPage: React.FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const canManageAccessMembers = capabilities.can_manage_access_members;
+  const canManageInstance = capabilities.can_manage_instance;
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
+  const {
+    health: credentialHealth,
+    refresh: refreshCredentialHealth,
+    approvalRunning,
+    approveMacPermission,
+  } = useSystemCredentialsHealth();
   const [config, setConfig] = useState<any>(null);
   // Platforms the user revealed to configure but has NOT enabled yet (no creds
   // saved). Frontend-only: these show a config card below but persist nothing
@@ -222,6 +230,7 @@ export const SettingsPlatformsPage: React.FC = () => {
         if (showApplyResult(savedConfig)) {
           setRevealed((prev) => prev.filter((p) => p !== platform));
           setOpenConfig((prev) => (prev === platform ? null : prev));
+          void refreshCredentialHealth();
         }
         return;
       }
@@ -236,6 +245,7 @@ export const SettingsPlatformsPage: React.FC = () => {
       if (showApplyResult(savedConfig)) {
         setRevealed((prev) => prev.filter((p) => p !== platform));
         setOpenConfig((prev) => (prev === platform ? null : prev));
+        void refreshCredentialHealth();
       }
     } finally {
       setRestartPhase('idle');
@@ -344,6 +354,13 @@ export const SettingsPlatformsPage: React.FC = () => {
           const tile = tileStyle(id);
           const runnable = platformHasRunnableConfig(config, id);
           const enabled = enabledPlatforms.includes(id);
+          const pausedState =
+            enabled &&
+            credentialHealth &&
+            credentialHealth.state !== 'ok' &&
+            credentialHealth.affected_platforms.includes(id)
+              ? credentialHealth.state
+              : null;
           // ``toggleTile`` opens a freshly-revealed platform's form (so settings
           // appear right when you check it); from then on the Configure/Close
           // toggle owns the state, so Close actually collapses the card.
@@ -353,6 +370,55 @@ export const SettingsPlatformsPage: React.FC = () => {
               key={id}
               expanded={open}
               onToggle={() => setOpenConfig((prev) => (prev === id ? null : id))}
+              notice={
+                pausedState === 'needs_mac_approval' ? (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-3 border-t border-gold/25 bg-gold/[0.08] px-5 py-3 text-[12.5px]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-2 text-foreground">
+                      <KeyRound size={15} className="mt-0.5 shrink-0 text-gold-ink" />
+                      <span className="leading-snug">{t('platform.credentialHealth.needsApprovalBody')}</span>
+                    </div>
+                    {canManageInstance ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="brand"
+                        disabled={approvalRunning}
+                        onClick={() => void approveMacPermission()}
+                      >
+                        {approvalRunning ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
+                        {t('platform.credentialHealth.approveAction')}
+                      </Button>
+                    ) : (
+                      <span className="text-[11.5px] text-muted">
+                        {t('platform.credentialHealth.askAdminApproval')}
+                      </span>
+                    )}
+                  </div>
+                ) : pausedState === 'needs_reentry' ? (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-3 border-t border-destructive/25 bg-destructive/[0.07] px-5 py-3 text-[12.5px]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-2 text-destructive-ink">
+                      <AlertCircle size={15} className="mt-0.5 shrink-0" />
+                      <span className="leading-snug">{t('platform.credentialHealth.needsReentryBody')}</span>
+                    </div>
+                    {!open && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setOpenConfig(id)}
+                      >
+                        {t('platform.credentialHealth.reenterAction')}
+                      </Button>
+                    )}
+                  </div>
+                ) : null
+              }
               header={
                 <div className="flex min-w-0 flex-1 items-center gap-3">
                   <span
@@ -367,7 +433,17 @@ export const SettingsPlatformsPage: React.FC = () => {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="text-[14px] font-semibold text-foreground">{label}</span>
-                      {runnable ? (
+                      {pausedState === 'needs_mac_approval' ? (
+                        <span className="inline-flex items-center gap-1 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-[10px] font-medium text-gold-ink">
+                          <KeyRound size={10} />
+                          {t('platform.credentialHealth.needsApprovalBadge')}
+                        </span>
+                      ) : pausedState === 'needs_reentry' ? (
+                        <span className="inline-flex items-center gap-1 rounded border border-destructive/35 bg-destructive/8 px-1.5 py-0.5 text-[10px] font-medium text-destructive-ink">
+                          <AlertCircle size={10} />
+                          {t('platform.credentialHealth.needsReentryBadge')}
+                        </span>
+                      ) : runnable ? (
                         <span className="inline-flex items-center gap-1 rounded border border-mint/30 bg-mint/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-mint-ink">
                           <Check size={10} />
                           {t('platform.validationSuccess')}
@@ -439,8 +515,9 @@ const PlatformCard: React.FC<{
   expanded: boolean;
   onToggle: () => void;
   header: React.ReactNode;
+  notice?: React.ReactNode;
   children: React.ReactNode;
-}> = ({ expanded, onToggle, header, children }) => {
+}> = ({ expanded, onToggle, header, notice, children }) => {
   const { t } = useTranslation();
   return (
     <section
@@ -474,6 +551,7 @@ const PlatformCard: React.FC<{
           )}
         </button>
       </div>
+      {notice}
       {expanded && <div className="border-t border-border bg-background/40">{children}</div>}
     </section>
   );

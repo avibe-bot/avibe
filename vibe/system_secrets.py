@@ -505,6 +505,17 @@ def maintain_config_credentials(cancel_event=None) -> bool:
                             logger.info("plaintext_deferred key=%s reason=field_not_committed", key)
     except Exception:
         logger.info("plaintext_deferred reason=preflight_unavailable")
+    if _automatic_sealing_allowed() and not (cancel_event and cancel_event.is_set()):
+        model_hub_root = paths.get_runtime_dir() / "model-hub" / "state"
+        if model_hub_root.is_dir() and service_credential_migration_ready():
+            from vibe.model_hub_runtime.state import EngineStateStore
+
+            try:
+                deferred = EngineStateStore(model_hub_root).migrate_plaintext_api_keys()
+                if deferred:
+                    logger.info("model_hub_plaintext_deferred count=%d", deferred)
+            except Exception:
+                logger.info("model_hub_plaintext_deferred reason=unavailable")
     if store.root.is_dir() and not (cancel_event and cancel_event.is_set()):
         try:
             store.gc_unreferenced_envelopes(grace_seconds=600)

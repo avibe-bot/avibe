@@ -6,19 +6,31 @@ import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
+const api = vi.hoisted(() => ({
+  getConfig: vi.fn(),
+  mutateConfig: vi.fn(),
+  getSystemCredentialsHealth: vi.fn(),
+  getAvaultAuthorization: vi.fn(),
+  authorizeAvault: vi.fn(),
+}));
+const authzState = vi.hoisted(() => ({
+  capabilities: { can_manage_access_members: true, can_manage_instance: true },
+}));
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => api }));
 vi.mock('../../context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { can_manage_access_members: true } }),
+  useInstanceAuthorization: () => authzState,
 }));
 vi.mock('./SettingsPageShell', () => ({
   SettingsPageShell: ({ children }: { children: React.ReactNode }) => children,
 }));
-vi.mock('./PlatformConfigEmbed', () => ({ PlatformConfigEmbed: () => null }));
+vi.mock('./PlatformConfigEmbed', () => ({
+  PlatformConfigEmbed: ({ platform }: { platform: string }) => <div data-testid={`embed-${platform}`} />,
+}));
 
 import { ToastProvider } from '../../context/ToastProvider';
 import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
 import { SettingsPlatformsPage } from './SettingsPlatformsPage';
 
 const renderPage = () => {
@@ -40,6 +52,7 @@ const renderPage = () => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  authzState.capabilities = { can_manage_access_members: true, can_manage_instance: true };
 });
 
 describe('config save whose restart the server refused', () => {
@@ -68,5 +81,77 @@ describe('config save whose restart the server refused', () => {
     expect(api.mutateConfig).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(en.settings.configRestartRefused)).toBeTruthy();
     expect(screen.queryByText(en.platform.restartedSuccess)).toBeNull();
+  });
+});
+
+describe('per-platform credential health cards', () => {
+  const twoPlatformConfig = {
+    platforms: { enabled: ['slack', 'discord'] },
+    slack: { has_bot_token: true },
+    discord: { has_bot_token: true },
+  };
+
+  it('shows no extra notices when system credential health is ok', async () => {
+    api.getConfig.mockResolvedValue(twoPlatformConfig);
+    api.getSystemCredentialsHealth.mockResolvedValue({ state: 'ok', affected_platforms: [] });
+    renderPage();
+
+    expect(await screen.findAllByText(en.platform.validationSuccess)).toHaveLength(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows needs_mac_approval notice and Approve button only on affected platform card', async () => {
+    api.getConfig.mockResolvedValue(twoPlatformConfig);
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: ['slack'],
+    });
+    api.authorizeAvault.mockResolvedValue({ ok: true, required: false, detected_at: null, attempt: null });
+    renderPage();
+
+    expect(await screen.findByText(en.platform.credentialHealth.needsApprovalBody)).toBeTruthy();
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getAllByText(en.platform.validationSuccess)).toHaveLength(1);
+
+    await userEvent.click(screen.getByRole('button', { name: en.platform.credentialHealth.approveAction }));
+    expect(api.authorizeAvault).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows admin hint instead of Approve button for non-admin viewers', async () => {
+    authzState.capabilities = { can_manage_access_members: false, can_manage_instance: false };
+    api.getConfig.mockResolvedValue(twoPlatformConfig);
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: ['slack'],
+    });
+    renderPage();
+
+    expect(await screen.findByText(en.platform.credentialHealth.askAdminApproval)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: en.platform.credentialHealth.approveAction })).toBeNull();
+  });
+
+  it('shows needs_reentry notice only on affected platform card and expands its form on click', async () => {
+    api.getConfig.mockResolvedValue(twoPlatformConfig);
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_reentry',
+      affected_platforms: ['discord'],
+    });
+    renderPage();
+
+    expect(await screen.findByText(en.platform.credentialHealth.needsReentryBody)).toBeTruthy();
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.queryByTestId('embed-discord')).toBeNull();
+
+    await userEvent.click(screen.getByRole('button', { name: en.platform.credentialHealth.reenterAction }));
+    expect(await screen.findByTestId('embed-discord')).toBeTruthy();
+  });
+
+  it('keeps user-facing copy free of internal component names in both EN and ZH', () => {
+    const banned = /avault|envelope|信封|\bAAD\b|vibe doctor|~\/\.avibe/i;
+    for (const bundle of [en.platform.credentialHealth, zh.platform.credentialHealth]) {
+      for (const value of Object.values(bundle)) {
+        expect(value).not.toMatch(banned);
+      }
+    }
   });
 });
