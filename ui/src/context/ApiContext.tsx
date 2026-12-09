@@ -127,6 +127,105 @@ export type { InstanceCapabilities, SessionInfo };
 export type { ShowPageAccess };
 export type { ConfigMutation };
 
+export type StorageSlimState =
+  | 'reclaimable'
+  | 'low-disk-blocked'
+  | 'running-online'
+  | 'compacting'
+  | 'healthy';
+
+export type StorageSlimBreakdownId =
+  | 'thinking_signatures'
+  | 'compact_backfill'
+  | 'legacy_indexes'
+  | 'freelist_pages';
+
+export interface StorageSlimBreakdownItem {
+  id: StorageSlimBreakdownId | string;
+  bytes: number;
+  count: number;
+}
+
+export interface StorageSlimOnlineJob {
+  status: 'idle' | 'running' | 'cancelling' | 'completed' | 'cancelled' | 'failed';
+  job_id: string | null;
+  stage:
+    | 'thinking_signatures'
+    | 'cache_baselines'
+    | 'skill_catalogs'
+    | 'vault_audit'
+    | 'incremental_vacuum'
+    | 'done'
+    | null;
+  batches_done: number;
+  batches_total: number;
+  percent: number;
+  freed_bytes: number;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+}
+
+export interface StorageSlimCompactJob {
+  status: 'idle' | 'scheduled' | 'running' | 'succeeded' | 'failed';
+  job_id: string | null;
+  stage: 'stopping' | 'compacting' | 'restarting' | 'done' | 'failed' | null;
+  before_bytes: number | null;
+  after_bytes: number | null;
+  freed_bytes: number | null;
+  auto_vacuum_after: 'NONE' | 'INCREMENTAL' | 'FULL' | null;
+  duration_seconds: number | null;
+  finished_at: string | null;
+  error: string | null;
+}
+
+export interface StorageSlimAutoInfo {
+  enabled: boolean;
+  last_run_at: string | null;
+  last_freed_bytes: number | null;
+  last_status: 'ok' | 'skipped' | 'error' | null;
+}
+
+export interface StorageSlimStatusResponse {
+  ok: boolean;
+  state: StorageSlimState;
+  db_bytes: number;
+  wal_bytes: number;
+  freelist_bytes: number;
+  auto_vacuum: 'NONE' | 'INCREMENTAL' | 'FULL';
+  reclaimable_bytes: number;
+  estimated_after_bytes: number;
+  active_percent: number;
+  disk_free_bytes: number;
+  disk_required_bytes: number;
+  disk_sufficient: boolean;
+  disk_shortfall_bytes: number;
+  running_agents_count: number;
+  breakdown: StorageSlimBreakdownItem[];
+  online_job: StorageSlimOnlineJob;
+  compact_job: StorageSlimCompactJob;
+  auto_slim: StorageSlimAutoInfo;
+  scanned_at: string | null;
+}
+
+export interface StorageSlimOnlineActionResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  online_job?: StorageSlimOnlineJob;
+}
+
+export interface StorageSlimCompactActionResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  restart?: unknown;
+  compact_job?: StorageSlimCompactJob;
+  disk_free_bytes?: number;
+  disk_required_bytes?: number;
+  disk_shortfall_bytes?: number;
+}
+
 // The workbench Dock API response shape ({ ok, dock, builtins? }); the Dock
 // document type itself lives with the DockProvider that owns reconciliation.
 export type DockResponse = { ok: boolean; dock: DockDoc; builtins?: string[] };
@@ -1056,6 +1155,10 @@ export type ApiContextType = {
   wechatStartLogin: () => Promise<any>;
   wechatPollLogin: (sessionKey: string, verifyCode?: string) => Promise<any>;
   doctor: (options?: { deep?: boolean }) => Promise<any>;
+  getStorageSlimStatus: (options?: { refresh?: boolean; signal?: AbortSignal }) => Promise<StorageSlimStatusResponse>;
+  startStorageSlimOnline: () => Promise<StorageSlimOnlineActionResult>;
+  cancelStorageSlimOnline: () => Promise<StorageSlimOnlineActionResult>;
+  startStorageSlimCompact: () => Promise<StorageSlimCompactActionResult>;
   opencodeOptions: (cwd: string) => Promise<any>;
   opencodeSetupPermission: () => Promise<{ ok: boolean; message: string; config_path: string }>;
   opencodePermissionStatus: () => Promise<{ ok: boolean; permission_allowed: boolean; config_path: string }>;
@@ -5410,6 +5513,97 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     wechatStartLogin: () => postJson('/api/wechat/qr_login/start', {}),
     wechatPollLogin: (sessionKey, verifyCode) => postJson('/api/wechat/qr_login/poll', { session_key: sessionKey, verify_code: verifyCode || undefined }),
     doctor: (options = {}) => postJson('/api/doctor', options.deep ? { deep: true } : {}),
+    getStorageSlimStatus: async (options = {}) => {
+      const path = options.refresh ? '/api/storage/slim?refresh=1' : '/api/storage/slim';
+      const res = await apiFetch(path, options.signal ? { signal: options.signal } : undefined);
+      const payload = await res.json().catch(() => null);
+      if (!res.ok) {
+        const message = typeof payload?.error === 'string' ? payload.error : `HTTP ${res.status}`;
+        const code = typeof payload?.code === 'string' ? payload.code : null;
+        throw new ApiError(message, res.status, code);
+      }
+      return payload as StorageSlimStatusResponse;
+    },
+    startStorageSlimOnline: async () => {
+      const { res, payloadJson } = await requestJson(
+        '/api/storage/slim/online',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        '/api/storage/slim/online',
+        { handleError: false },
+      );
+      if (res.ok) return payloadJson as StorageSlimOnlineActionResult;
+      if (res.status === 409) {
+        return {
+          ok: false,
+          code: typeof payloadJson?.code === 'string' ? payloadJson.code : undefined,
+          error: typeof payloadJson?.error === 'string' ? payloadJson.error : undefined,
+          online_job: payloadJson?.online_job as StorageSlimOnlineJob | undefined,
+        };
+      }
+      throw new ApiError(
+        typeof payloadJson?.error === 'string' ? payloadJson.error : `HTTP ${res.status}`,
+        res.status,
+        typeof payloadJson?.code === 'string' ? payloadJson.code : null,
+      );
+    },
+    cancelStorageSlimOnline: async () => {
+      const { res, payloadJson } = await requestJson(
+        '/api/storage/slim/cancel',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        '/api/storage/slim/cancel',
+        { handleError: false },
+      );
+      if (res.ok) return payloadJson as StorageSlimOnlineActionResult;
+      if (res.status === 409) {
+        return {
+          ok: false,
+          code: typeof payloadJson?.code === 'string' ? payloadJson.code : undefined,
+          error: typeof payloadJson?.error === 'string' ? payloadJson.error : undefined,
+          online_job: payloadJson?.online_job as StorageSlimOnlineJob | undefined,
+        };
+      }
+      throw new ApiError(
+        typeof payloadJson?.error === 'string' ? payloadJson.error : `HTTP ${res.status}`,
+        res.status,
+        typeof payloadJson?.code === 'string' ? payloadJson.code : null,
+      );
+    },
+    startStorageSlimCompact: async () => {
+      const { res, payloadJson } = await requestJson(
+        '/api/storage/slim/compact',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        '/api/storage/slim/compact',
+        { handleError: false },
+      );
+      if (res.ok) return payloadJson as StorageSlimCompactActionResult;
+      if (res.status === 409) {
+        return {
+          ok: false,
+          code: typeof payloadJson?.code === 'string' ? payloadJson.code : undefined,
+          error: typeof payloadJson?.error === 'string' ? payloadJson.error : undefined,
+          disk_free_bytes: typeof payloadJson?.disk_free_bytes === 'number' ? payloadJson.disk_free_bytes : undefined,
+          disk_required_bytes: typeof payloadJson?.disk_required_bytes === 'number' ? payloadJson.disk_required_bytes : undefined,
+          disk_shortfall_bytes: typeof payloadJson?.disk_shortfall_bytes === 'number' ? payloadJson.disk_shortfall_bytes : undefined,
+        };
+      }
+      throw new ApiError(
+        typeof payloadJson?.error === 'string' ? payloadJson.error : `HTTP ${res.status}`,
+        res.status,
+        typeof payloadJson?.code === 'string' ? payloadJson.code : null,
+      );
+    },
     opencodeOptions: (cwd) => postJson('/api/opencode/options', { cwd }),
     opencodeSetupPermission: () => postJson('/api/opencode/setup-permission', {}),
     opencodePermissionStatus: () => getJson('/api/opencode/permission-status'),

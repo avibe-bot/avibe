@@ -1,0 +1,427 @@
+/* @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  ApiError,
+  type StorageSlimCompactActionResult,
+  type StorageSlimOnlineActionResult,
+  type StorageSlimStatusResponse,
+} from '@/context/ApiContext';
+
+const apiMocks = vi.hoisted(() => ({
+  getStorageSlimStatus: vi.fn<(options?: { refresh?: boolean; signal?: AbortSignal }) => Promise<StorageSlimStatusResponse>>(),
+  startStorageSlimOnline: vi.fn<() => Promise<StorageSlimOnlineActionResult>>(),
+  cancelStorageSlimOnline: vi.fn<() => Promise<StorageSlimOnlineActionResult>>(),
+  startStorageSlimCompact: vi.fn<() => Promise<StorageSlimCompactActionResult>>(),
+}));
+
+vi.mock('@/context/ApiContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/context/ApiContext')>();
+  return {
+    ...actual,
+    useApi: () => apiMocks,
+  };
+});
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, params?: Record<string, unknown>) =>
+      params
+        ? `${key}:${Object.entries(params)
+            .map(([k, v]) => `${k}=${String(v)}`)
+            .join(',')}`
+        : key,
+    i18n: { language: 'en' },
+  }),
+}));
+
+import { StorageSlimmingCard } from './StorageSlimmingCard';
+import { formatAutoSlimTime, formatStorageBytes } from './storageSlimmingFormat';
+
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+
+function makeStatus(overrides: Partial<StorageSlimStatusResponse> = {}): StorageSlimStatusResponse {
+  return {
+    ok: true,
+    state: 'reclaimable',
+    db_bytes: Math.round(14.3 * GIB),
+    wal_bytes: 8 * MIB,
+    freelist_bytes: 0,
+    auto_vacuum: 'NONE',
+    reclaimable_bytes: Math.round(5.8 * GIB),
+    estimated_after_bytes: Math.round(8.5 * GIB),
+    active_percent: 59,
+    disk_free_bytes: Math.round(39.0 * GIB),
+    disk_required_bytes: Math.round(27.0 * GIB),
+    disk_sufficient: true,
+    disk_shortfall_bytes: 0,
+    running_agents_count: 2,
+    breakdown: [
+      { id: 'thinking_signatures', bytes: Math.round(3.4 * GIB), count: 4820 },
+      { id: 'compact_backfill', bytes: Math.round(1.8 * GIB), count: 1940 },
+      { id: 'legacy_indexes', bytes: Math.round(0.6 * GIB), count: 3 },
+    ],
+    online_job: {
+      status: 'idle',
+      job_id: null,
+      stage: null,
+      batches_done: 0,
+      batches_total: 0,
+      percent: 0,
+      freed_bytes: 0,
+      started_at: null,
+      finished_at: null,
+      error: null,
+    },
+    compact_job: {
+      status: 'idle',
+      job_id: null,
+      stage: null,
+      before_bytes: null,
+      after_bytes: null,
+      freed_bytes: null,
+      auto_vacuum_after: null,
+      duration_seconds: null,
+      finished_at: null,
+      error: null,
+    },
+    auto_slim: {
+      enabled: false,
+      last_run_at: null,
+      last_freed_bytes: null,
+      last_status: null,
+    },
+    scanned_at: '2026-12-09T12:00:00Z',
+    ...overrides,
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+beforeEach(() => {
+  window.sessionStorage.clear();
+  vi.clearAllMocks();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  window.sessionStorage.clear();
+});
+
+describe('storageSlimmingFormat', () => {
+  it('formats byte counts cleanly for zero, MB, and GB scales', () => {
+    expect(formatStorageBytes(0)).toBe('0 MB');
+    expect(formatStorageBytes(null)).toBe('0 MB');
+    expect(formatStorageBytes(42 * MIB)).toBe('42 MB');
+    expect(formatStorageBytes(Math.round(14.3 * GIB))).toBe('14.3 GB');
+    expect(formatStorageBytes(Math.round(5.8 * GIB))).toBe('5.8 GB');
+  });
+
+  it('formats same-day timestamps as Today/今天 and rejects invalid dates', () => {
+    const now = new Date(2026, 11, 9, 15, 30, 0);
+    const sameDay = new Date(2026, 11, 9, 3, 15, 0).toISOString();
+    expect(formatAutoSlimTime(sameDay, 'zh-CN', now)).toBe('今天 03:15');
+    expect(formatAutoSlimTime(sameDay, 'en-US', now)).toBe('Today 03:15');
+    expect(formatAutoSlimTime('not-a-date', 'en-US', now)).toBe('');
+    expect(formatAutoSlimTime(null, 'en-US', now)).toBe('');
+  });
+});
+
+describe('StorageSlimmingCard', () => {
+  it.each([403, 404])('degrades gracefully and renders nothing on HTTP %i', async (httpStatus) => {
+    apiMocks.getStorageSlimStatus.mockRejectedValueOnce(new ApiError('denied', httpStatus, null));
+
+    const { container } = render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(container.textContent).toBe('');
+  });
+
+  it('renders reclaimable breakdown and runs online slimming with polling, cancel, and completion refresh', async () => {
+    vi.useFakeTimers();
+
+    const initial = makeStatus();
+    const runningJob = {
+      ...initial.online_job,
+      status: 'running' as const,
+      job_id: 'online_1',
+      stage: 'cache_baselines' as const,
+      batches_done: 12,
+      batches_total: 24,
+      percent: 50,
+      freed_bytes: Math.round(1.9 * GIB),
+    };
+    const cancellingJob = { ...runningJob, status: 'cancelling' as const };
+    const completedStatus = makeStatus({
+      online_job: {
+        ...runningJob,
+        status: 'completed',
+        stage: 'done',
+        batches_done: 24,
+        percent: 100,
+        freed_bytes: Math.round(2.4 * GIB),
+      },
+    });
+    const refreshedStatus = makeStatus({
+      reclaimable_bytes: Math.round(3.4 * GIB),
+    });
+
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(makeStatus({ state: 'running-online', online_job: runningJob }))
+      .mockResolvedValueOnce(completedStatus)
+      .mockResolvedValueOnce(refreshedStatus);
+    apiMocks.startStorageSlimOnline.mockResolvedValueOnce({ ok: true, online_job: runningJob });
+    apiMocks.cancelStorageSlimOnline.mockResolvedValueOnce({ ok: true, online_job: cancellingJob });
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(screen.getByText('14.3 GB')).toBeTruthy();
+    expect(screen.getByText('~5.8 GB')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.breakdown.items.thinking_signatures.label')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.breakdown.items.legacy_indexes.label:count=3')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.slimOnline' }));
+    await flushMicrotasks();
+
+    expect(apiMocks.startStorageSlimOnline).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('settings.storageSlim.online.percent:percent=50')).toBeTruthy();
+
+    // Advance 1.5s poll while still running
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenCalledTimes(2);
+
+    // Click cancel
+    const cancelBtn = screen.getByRole('button', { name: 'settings.storageSlim.online.cancelButton' });
+    fireEvent.click(cancelBtn);
+    await flushMicrotasks();
+    expect(apiMocks.cancelStorageSlimOnline).toHaveBeenCalledTimes(1);
+    expect(
+      (screen.getByRole('button', { name: 'settings.storageSlim.online.cancellingButton' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Next 1.5s poll returns completed -> triggers refresh=1 and shows notice
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    await flushMicrotasks();
+
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+    expect(screen.getByText('settings.storageSlim.notices.onlineCompleted:freed=2.4 GB')).toBeTruthy();
+  });
+
+  it('disables offline compaction when disk space is low while keeping online slimming enabled', async () => {
+    apiMocks.getStorageSlimStatus.mockResolvedValueOnce(
+      makeStatus({
+        state: 'low-disk-blocked',
+        disk_free_bytes: Math.round(12.4 * GIB),
+        disk_sufficient: false,
+        disk_shortfall_bytes: Math.round(14.6 * GIB),
+      }),
+    );
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    const compactBtn = screen.getByRole('button', {
+      name: 'settings.storageSlim.actions.compact',
+    }) as HTMLButtonElement;
+    const onlineBtn = screen.getByRole('button', {
+      name: 'settings.storageSlim.actions.slimOnlineFallback',
+    }) as HTMLButtonElement;
+
+    expect(compactBtn.disabled).toBe(true);
+    expect(onlineBtn.disabled).toBe(false);
+    expect(screen.getByText('12.4 GB')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.lowDisk.title:required=27.0 GB')).toBeTruthy();
+  });
+
+  it('opens compact confirmation, survives transient 503 during restart, and shows post-restart completion banner', async () => {
+    vi.useFakeTimers();
+
+    const initial = makeStatus();
+    const afterCompact = makeStatus({
+      state: 'healthy',
+      db_bytes: Math.round(8.1 * GIB),
+      auto_vacuum: 'INCREMENTAL',
+      reclaimable_bytes: 0,
+      estimated_after_bytes: Math.round(8.1 * GIB),
+      active_percent: 100,
+      breakdown: [],
+      compact_job: {
+        status: 'succeeded',
+        job_id: 'compact_42',
+        stage: 'done',
+        before_bytes: Math.round(14.3 * GIB),
+        after_bytes: Math.round(8.1 * GIB),
+        freed_bytes: Math.round(6.2 * GIB),
+        auto_vacuum_after: 'INCREMENTAL',
+        duration_seconds: 94,
+        finished_at: '2026-12-09T12:05:00Z',
+        error: null,
+      },
+      auto_slim: {
+        enabled: true,
+        last_run_at: '2026-12-09T03:15:00Z',
+        last_freed_bytes: 42 * MIB,
+        last_status: 'ok',
+      },
+    });
+
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(initial)
+      // Transient downtime during restart
+      .mockRejectedValueOnce(new ApiError('Service Unavailable', 503, null))
+      // Back online!
+      .mockResolvedValueOnce(afterCompact);
+    apiMocks.startStorageSlimCompact.mockResolvedValueOnce({
+      ok: true,
+      compact_job: {
+        ...initial.compact_job,
+        status: 'scheduled',
+        job_id: 'compact_42',
+        stage: 'stopping',
+      },
+    });
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    // Open confirmation dialog
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
+    expect(screen.getByText('settings.storageSlim.confirm.safetyTitle')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.confirm.restartDetailWithAgents:count=2')).toBeTruthy();
+
+    // Confirm compact & restart
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
+    await flushMicrotasks();
+
+    expect(apiMocks.startStorageSlimCompact).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem('avibe:storage-slim:pending-compact-job')).toBe('compact_42');
+    expect(screen.getByText('settings.storageSlim.badgeCompacting')).toBeTruthy();
+
+    // First reconnect poll hits 503 -> silently keeps compacting state
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await flushMicrotasks();
+    expect(screen.getByText('settings.storageSlim.badgeCompacting')).toBeTruthy();
+
+    // Second reconnect poll succeeds -> shows healthy card + dismissible completion banner
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await flushMicrotasks();
+
+    expect(window.sessionStorage.getItem('avibe:storage-slim:pending-compact-job')).toBeNull();
+    expect(screen.getByText('settings.storageSlim.badgeHealthy')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.notices.compactSucceededTitle:freed=6.2 GB')).toBeTruthy();
+
+    // Dismiss completion banner
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.notices.dismiss' }));
+    expect(screen.queryByText('settings.storageSlim.notices.compactSucceededTitle:freed=6.2 GB')).toBeNull();
+  });
+
+  it('surfaces 409 restart_refused conflict on compact and refreshes status', async () => {
+    const initial = makeStatus();
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(initial);
+    apiMocks.startStorageSlimCompact.mockResolvedValueOnce({
+      ok: false,
+      code: 'restart_refused',
+      error: 'cannot restart',
+    });
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
+    await flushMicrotasks();
+
+    expect(screen.getByText('settings.storageSlim.notices.errorRestartRefused')).toBeTruthy();
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+  });
+
+  it('recovers from page reload mid-restart and shows non-fatal warning when compact failed', async () => {
+    vi.useFakeTimers();
+    window.sessionStorage.setItem('avibe:storage-slim:pending-compact-job', 'compact_99');
+
+    const failedAfterRestart = makeStatus({
+      compact_job: {
+        status: 'failed',
+        job_id: 'compact_99',
+        stage: 'failed',
+        before_bytes: Math.round(14.3 * GIB),
+        after_bytes: null,
+        freed_bytes: null,
+        auto_vacuum_after: null,
+        duration_seconds: 12,
+        finished_at: '2026-12-09T12:06:00Z',
+        error: 'disk full',
+      },
+    });
+
+    apiMocks.getStorageSlimStatus
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(failedAfterRestart);
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(screen.getByText('settings.storageSlim.badgeCompacting')).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await flushMicrotasks();
+
+    expect(window.sessionStorage.getItem('avibe:storage-slim:pending-compact-job')).toBeNull();
+    expect(screen.getByText('settings.storageSlim.notices.compactFailedTitle')).toBeTruthy();
+    expect(screen.getByText('settings.storageSlim.notices.compactFailedDetail:error=disk full')).toBeTruthy();
+  });
+
+  it('supports manual rescan from healthy state', async () => {
+    const healthy = makeStatus({
+      state: 'healthy',
+      db_bytes: Math.round(8.1 * GIB),
+      auto_vacuum: 'INCREMENTAL',
+      reclaimable_bytes: 0,
+      estimated_after_bytes: Math.round(8.1 * GIB),
+      active_percent: 100,
+      breakdown: [],
+      auto_slim: {
+        enabled: true,
+        last_run_at: new Date().toISOString(),
+        last_freed_bytes: 42 * MIB,
+        last_status: 'ok',
+      },
+    });
+
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(healthy)
+      .mockResolvedValueOnce(healthy);
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(screen.getByText('settings.storageSlim.badgeHealthy')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.healthy.rescanButton' }));
+    await flushMicrotasks();
+
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenLastCalledWith({ refresh: true });
+  });
+});
