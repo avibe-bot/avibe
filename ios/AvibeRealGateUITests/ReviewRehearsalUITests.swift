@@ -1308,276 +1308,6 @@ enum RehearsalPostTapNav: String, CaseIterable, Equatable {
     case unknown
 }
 
-/// Closed-vocabulary single-line ASCII sanitizer for `XCTIssue.compactDescription` when the
-/// run-wide first strict issue has `type == .unknownType`. Streams scalar-by-scalar with bounded
-/// scratch buffers and stops parsing as soon as the 200-byte output cap is reached. Preserves ONLY
-/// lowercase words in the static 280-word English diagnostic `vocabulary`, pure ASCII digit runs as
-/// `<n>`, allowed punctuation `. , : ( ) ' -` (collapsing consecutive colons so `::` can never
-/// survive), and collapsed single spaces (1...200 ASCII bytes, never truncating a token). Any URL,
-/// path, query, email, fragment, or double-quoted/backticked chunk is consumed wholesale as `<w>`
-/// so allowlisted path/query words cannot escape via punctuation; contiguous Unicode runs likewise
-/// map wholesale to `<w>` without slicing inner words.
-struct RehearsalSanitizedIssueText: Equatable {
-    static let maxBytes = 200
-    static let maxInputScalars = 4_096
-    static let withheldToken = "<w>"
-    static let numberToken = "<n>"
-
-    // BEGIN REHEARSAL ISSUE TEXT VOCAB
-    static let vocabularyList: [String] = [
-        "a", "accessibility", "action", "after", "all", "already", "an", "and",
-        "any", "app", "application", "are", "as", "assert", "assertion", "at",
-        "attribute", "attributes", "ax", "background", "be", "because", "before", "being",
-        "between", "but", "button", "by", "can", "canceled", "cancelled", "cannot",
-        "code", "condition", "connection", "control", "coordinate", "could", "count", "crashed",
-        "current", "daemon", "deadline", "default", "descendant", "description", "determine", "device",
-        "dialog", "did", "disabled", "disappeared", "dismiss", "do", "does", "domain",
-        "during", "element", "elements", "empty", "enabled", "error", "evaluate", "evaluating",
-        "event", "exceeded", "exception", "exist", "exists", "expected", "expired", "fail",
-        "failed", "failure", "false", "field", "find", "finding", "first", "focus",
-        "focused", "for", "foreground", "found", "frame", "from", "get", "getting",
-        "has", "have", "hierarchy", "hit", "hittable", "illegal", "in", "index",
-        "input", "instance", "internal", "interrupted", "into", "invalid", "ipc", "is",
-        "issue", "it", "its", "kaxerror", "kaxerroractionunsupported", "kaxerrorapidisabled", "kaxerrorattributeunsupported", "kaxerrorcannotcomplete",
-        "kaxerrorfailure", "kaxerrorillegalargument", "kaxerrorinvalidelement", "kaxerrorinvaliduielement", "kaxerrornoerror", "kaxerrornotenoughprecision", "kaxerrornotificationnotregistered", "kaxerrornotificationunsupported",
-        "kaxerrornotimplemented", "kaxerrorparameterizedattributeunsupported", "kaxerrorsuccess", "keyboard", "label", "launch", "limit", "link",
-        "list", "load", "loading", "lost", "main", "match", "matched", "matches",
-        "matching", "maximum", "message", "missing", "multiple", "navigation", "neither", "nil",
-        "no", "none", "nor", "not", "nserror", "nsexception", "null", "object",
-        "obstructed", "of", "offscreen", "on", "one", "only", "open", "operation",
-        "or", "out", "over", "page", "performance", "pid", "point", "predicate",
-        "process", "query", "quiesce", "quiescence", "ready", "regression", "run", "running",
-        "runtime", "screen", "scroll", "seconds", "server", "simulator", "snapshot", "springboard",
-        "stalled", "start", "started", "starting", "state", "static", "status", "step",
-        "still", "stop", "stopped", "string", "succeeded", "success", "support", "supported",
-        "suspended", "synthesize", "synthesizing", "system", "tab", "tap", "tapped", "tapping",
-        "target", "task", "terminate", "terminated", "termination", "test", "text", "that",
-        "the", "there", "this", "thread", "threw", "thrown", "time", "timed",
-        "timeout", "title", "to", "too", "touch", "tree", "true", "type",
-        "typing", "ui", "uiautomation", "unable", "uncaught", "under", "unexpected", "unknown",
-        "unmatched", "unresponsive", "unsupported", "until", "update", "updating", "valid", "value",
-        "verify", "view", "views", "visible", "wait", "waited", "waiting", "was",
-        "web", "webview", "were", "when", "while", "window", "windows", "with",
-        "within", "without", "xcassertion", "xctassert", "xctassertequal", "xctassertfalse", "xctassertnil", "xctassertnotnil",
-        "xctasserttrue", "xcterror", "xctest", "xctfail", "xctissue", "xcui", "xcuielement", "zero",
-    ]
-    // END REHEARSAL ISSUE TEXT VOCAB
-
-    static let vocabulary: Set<String> = Set(vocabularyList)
-    static let maxVocabularyWordLength: Int = vocabularyList.map(\.utf8.count).max() ?? 41
-
-    let value: String
-
-    init(sanitizing raw: String) {
-        self.value = Self.sanitize(raw)
-    }
-
-    private enum SegmentKind {
-        case empty
-        case digits
-        case letters
-        case other
-    }
-
-    private static func isASCIIWhitespace(_ scalar: UnicodeScalar) -> Bool {
-        switch scalar.value {
-        case 0x20, 0x09, 0x0A, 0x0D, 0x0B, 0x0C:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isAllowedPunctuation(_ scalar: UnicodeScalar) -> Bool {
-        switch scalar.value {
-        case 0x2E, 0x2C, 0x3A, 0x28, 0x29, 0x27, 0x2D: // . , : ( ) ' -
-            return true
-        default:
-            return false
-        }
-    }
-
-    /// URL, path, query, email, fragment, percent-encoding, and quote/backtick markers force the
-    /// entire whitespace-delimited chunk to collapse to a single `<w>` so allowlisted words inside
-    /// path/query/quoted segments cannot escape via `.` / `-` / `:`.
-    private static func isWholesaleWithholdTrigger(_ scalar: UnicodeScalar) -> Bool {
-        switch scalar.value {
-        case 0x2F, 0x5C, 0x3F, 0x26, 0x3D, 0x40, 0x25, 0x7E, 0x23, 0x22, 0x60:
-            // / \ ? & = @ % ~ # " `
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isASCIIDigit(_ scalar: UnicodeScalar) -> Bool {
-        scalar.value >= 0x30 && scalar.value <= 0x39
-    }
-
-    private static func isASCIILetter(_ scalar: UnicodeScalar) -> Bool {
-        (scalar.value >= 0x41 && scalar.value <= 0x5A)
-            || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-    }
-
-    static func sanitize(_ raw: String) -> String {
-        var result = ""
-        result.reserveCapacity(maxBytes)
-
-        var inChunk = false
-        var chunkWholesale = false
-        var chunkTooLong = false
-        var chunkOut = ""
-        chunkOut.reserveCapacity(maxBytes)
-        var segmentKind: SegmentKind = .empty
-        var letterBuffer: [UInt8] = []
-        letterBuffer.reserveCapacity(maxVocabularyWordLength)
-
-        func currentChunkLimit() -> Int {
-            result.isEmpty ? maxBytes : max(0, maxBytes - result.utf8.count - 1)
-        }
-
-        func appendChunkToken(_ token: String) {
-            guard !chunkWholesale, !chunkTooLong else { return }
-            if chunkOut.utf8.count + token.utf8.count > currentChunkLimit() {
-                chunkTooLong = true
-                chunkOut.removeAll(keepingCapacity: true)
-                return
-            }
-            chunkOut += token
-        }
-
-        func appendChunkPunctuation(_ scalar: UnicodeScalar) {
-            guard !chunkWholesale, !chunkTooLong else { return }
-            // Collapse consecutive colons to a single colon so `::` (GitHub workflow command
-            // delimiter) can never survive anywhere in sanitized output.
-            if scalar.value == 0x3A, chunkOut.utf8.last == 0x3A {
-                return
-            }
-            if chunkOut.utf8.count + 1 > currentChunkLimit() {
-                chunkTooLong = true
-                chunkOut.removeAll(keepingCapacity: true)
-                return
-            }
-            chunkOut.unicodeScalars.append(scalar)
-        }
-
-        func flushSegment() {
-            switch segmentKind {
-            case .empty:
-                return
-            case .digits:
-                appendChunkToken(numberToken)
-            case .letters:
-                let word = String(decoding: letterBuffer, as: UTF8.self)
-                appendChunkToken(vocabulary.contains(word) ? word : withheldToken)
-            case .other:
-                appendChunkToken(withheldToken)
-            }
-            segmentKind = .empty
-            letterBuffer.removeAll(keepingCapacity: true)
-        }
-
-        func flushChunk() -> Bool {
-            guard inChunk else { return true }
-            defer {
-                inChunk = false
-                chunkWholesale = false
-                chunkTooLong = false
-                chunkOut.removeAll(keepingCapacity: true)
-                segmentKind = .empty
-                letterBuffer.removeAll(keepingCapacity: true)
-            }
-            if !chunkWholesale {
-                flushSegment()
-            }
-            let word: String
-            if chunkWholesale {
-                word = withheldToken
-            } else if chunkTooLong || chunkOut.isEmpty {
-                return false
-            } else {
-                word = chunkOut
-            }
-            let needed = result.isEmpty ? word.utf8.count : (result.utf8.count + 1 + word.utf8.count)
-            if needed > maxBytes {
-                return false
-            }
-            if !result.isEmpty {
-                result += " "
-            }
-            result += word
-            return result.utf8.count < maxBytes - 1
-        }
-
-        var scannedScalars = 0
-        var hitScanLimit = false
-        for scalar in raw.unicodeScalars {
-            if scannedScalars >= maxInputScalars {
-                hitScanLimit = true
-                break
-            }
-            scannedScalars += 1
-            if isASCIIWhitespace(scalar) {
-                if !flushChunk() {
-                    break
-                }
-                continue
-            }
-            inChunk = true
-            if chunkWholesale {
-                continue
-            }
-            if isWholesaleWithholdTrigger(scalar) {
-                chunkWholesale = true
-                chunkTooLong = false
-                chunkOut.removeAll(keepingCapacity: true)
-                segmentKind = .empty
-                letterBuffer.removeAll(keepingCapacity: true)
-                continue
-            }
-            if isAllowedPunctuation(scalar) {
-                flushSegment()
-                appendChunkPunctuation(scalar)
-                continue
-            }
-            if isASCIIDigit(scalar) {
-                switch segmentKind {
-                case .empty, .digits:
-                    segmentKind = .digits
-                case .letters, .other:
-                    segmentKind = .other
-                    letterBuffer.removeAll(keepingCapacity: true)
-                }
-            } else if isASCIILetter(scalar) {
-                let lowered = scalar.value >= 0x41 && scalar.value <= 0x5A
-                    ? UInt8(scalar.value + 32)
-                    : UInt8(scalar.value)
-                switch segmentKind {
-                case .empty, .letters:
-                    if letterBuffer.count < maxVocabularyWordLength {
-                        segmentKind = .letters
-                        letterBuffer.append(lowered)
-                    } else {
-                        segmentKind = .other
-                        letterBuffer.removeAll(keepingCapacity: true)
-                    }
-                case .digits, .other:
-                    segmentKind = .other
-                    letterBuffer.removeAll(keepingCapacity: true)
-                }
-            } else {
-                segmentKind = .other
-                letterBuffer.removeAll(keepingCapacity: true)
-            }
-        }
-        if hitScanLimit && inChunk {
-            chunkWholesale = true
-        }
-        _ = flushChunk()
-        return result.isEmpty ? withheldToken : result
-    }
-}
-
 /// Run-wide first strict issue snapshot (latched once per `testReviewerPath()` run; never
 /// overwritten by subsequent strict issues and never alters `issueCount`, recovery, or verdicts).
 struct RehearsalRunFirstIssueRecord: Equatable {
@@ -1587,30 +1317,10 @@ struct RehearsalRunFirstIssueRecord: Equatable {
     let issueClass: RehearsalOpenIssueClass
     let rawType: RehearsalIssueRawType
     let rawValue: RehearsalIssueRawValue
-    let sanitizedUnknownText: RehearsalSanitizedIssueText?
-
-    init(
-        step: RehearsalFirstIssueStep,
-        phase: RehearsalFirstIssuePhase,
-        type: RehearsalOpenIssueType,
-        issueClass: RehearsalOpenIssueClass,
-        rawType: RehearsalIssueRawType,
-        rawValue: RehearsalIssueRawValue,
-        sanitizedUnknownText: RehearsalSanitizedIssueText? = nil
-    ) {
-        self.step = step
-        self.phase = phase
-        self.type = type
-        self.issueClass = issueClass
-        self.rawType = rawType
-        self.rawValue = rawValue
-        self.sanitizedUnknownText = type == .unknownType ? sanitizedUnknownText : nil
-    }
 }
 
 struct RehearsalRunFirstIssueLatch: Equatable {
     private(set) var first: RehearsalRunFirstIssueRecord?
-    private(set) var emittedIssueText = false
 
     mutating func recordIfFirst(_ record: RehearsalRunFirstIssueRecord) {
         if first == nil {
@@ -1618,23 +1328,8 @@ struct RehearsalRunFirstIssueLatch: Equatable {
         }
     }
 
-    /// Consumes the sanitized `compactDescription` at most once per run, ONLY when the run-wide
-    /// first strict issue has `type == .unknownType`. If the run-wide first strict issue was a
-    /// known type, returns `nil` forever (never emits text for a later `unknown_type` issue).
-    mutating func consumeIssueTextForStepIfEligible() -> RehearsalSanitizedIssueText? {
-        guard !emittedIssueText,
-              let first,
-              first.type == .unknownType,
-              let text = first.sanitizedUnknownText else {
-            return nil
-        }
-        emittedIssueText = true
-        return text
-    }
-
     mutating func reset() {
         first = nil
-        emittedIssueText = false
     }
 }
 
@@ -2114,16 +1809,6 @@ enum RehearsalRecordFormatter {
         let issuesBeforeSuffix = issuesBefore.map { " issues_before=\(clampIssuesBefore($0))" } ?? ""
         return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(issuesBeforeSuffix)"
     }
-
-    /// Formats the standalone `[rehearsal] issue_text` protocol record emitted immediately after
-    /// the step line carrying the run-wide first strict issue (at most once per run, ONLY when
-    /// that run-wide first strict issue has `issue_type=unknown_type`).
-    static func formatIssueTextRecord(
-        step: RehearsalStep,
-        text: RehearsalSanitizedIssueText
-    ) -> String {
-        "[rehearsal] issue_text step=\(step.rawValue) text=\(text.value)"
-    }
 }
 // END REHEARSAL RECORD FORMATTER
 
@@ -2261,7 +1946,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let rawType: RehearsalIssueRawType
         let rawValue: RehearsalIssueRawValue
         let callsite: RehearsalOpenIssueCallsite
-        let sanitizedUnknownText: RehearsalSanitizedIssueText?
     }
 
     private struct FirstOpenStrictIssue {
@@ -2374,10 +2058,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
     }
 
-    private func summarizeStrictIssue(
-        _ issue: XCTIssue,
-        captureUnknownText: Bool
-    ) -> StrictIssueSummary {
+    private func summarizeStrictIssue(_ issue: XCTIssue) -> StrictIssueSummary {
         let type = Self.mapIssueType(issue.type)
         let issueClass = RehearsalInstancePredicates.classifyOpenIssueClass(
             compactDescription: issue.compactDescription,
@@ -2392,12 +2073,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let rawInt = Int(issue.type.rawValue)
         let rawType = RehearsalInstancePredicates.normalizeIssueRawType(rawInt)
         let rawValue = RehearsalInstancePredicates.normalizeIssueRawValue(rawInt)
-        // Only sanitize `compactDescription` (never `detailedDescription` or stack) when no
-        // run-wide first strict issue has been latched yet AND `type == .unknownType`.
-        let sanitizedUnknownText: RehearsalSanitizedIssueText? =
-            (captureUnknownText && type == .unknownType)
-            ? RehearsalSanitizedIssueText(sanitizing: issue.compactDescription)
-            : nil
         return StrictIssueSummary(
             type: type,
             issueClass: issueClass,
@@ -2405,8 +2080,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             inTestFile: inTestFile,
             rawType: rawType,
             rawValue: rawValue,
-            callsite: activeOpenIssueCallsite,
-            sanitizedUnknownText: sanitizedUnknownText
+            callsite: activeOpenIssueCallsite
         )
     }
 
@@ -2442,8 +2116,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 type: first.type,
                 issueClass: first.issueClass,
                 rawType: first.rawType,
-                rawValue: first.rawValue,
-                sanitizedUnknownText: first.sanitizedUnknownText
+                rawValue: first.rawValue
             ))
         }
         if needStepFirst {
@@ -2468,17 +2141,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     override func record(_ issue: XCTIssue) {
         switch activeObservationScope {
         case .none:
-            recordStrictIssue(summarizeStrictIssue(issue, captureUnknownText: runFirstIssue.first == nil))
+            recordStrictIssue(summarizeStrictIssue(issue))
         case .diagnostic(let flag):
             flag.raised = true
         case .mainPageSample(let tracker):
             if Self.isToleratedOpenInstanceAXIssue(issue) {
                 tracker.markTolerated()
             } else {
-                let captureText = runFirstIssue.first == nil && !tracker.strictIssueSeen
-                let first = tracker.markStrictFromRecordOverride(
-                    summarizeStrictIssue(issue, captureUnknownText: captureText)
-                )
+                let first = tracker.markStrictFromRecordOverride(summarizeStrictIssue(issue))
                 recordStrictIssue(first)
             }
         }
@@ -3115,11 +2785,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             agentBubble: agentBubble(outcome),
             issuesBefore: recordIssuesBefore
         ))
-        let carriesGlobalFirst = (step == .openInstance && outcome.0 != .skipped && resolvedObservation?.issueClass != nil)
-            || (step != .openInstance && outcome.0 == .failed && outcome.1 == .testIssue)
-        if carriesGlobalFirst, let issueText = runFirstIssue.consumeIssueTextForStepIfEligible() {
-            print(RehearsalRecordFormatter.formatIssueTextRecord(step: step, text: issueText))
-        }
     }
 
     private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
@@ -3758,8 +3423,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 tracker.markTolerated()
                 return true
             }
-            let captureText = self.runFirstIssue.first == nil && !tracker.strictIssueSeen
-            tracker.markStrictFromMatcher(self.summarizeStrictIssue(issue, captureUnknownText: captureText))
+            tracker.markStrictFromMatcher(self.summarizeStrictIssue(issue))
             return false
         }
         let continuing = continueAfterFailure

@@ -30,7 +30,6 @@ struct RehearsalStepContractFixture {
         case fingerprintBars = "fingerprint_bars"
         case fingerprintNavBools = "fingerprint_nav_bools"
         case lateTestIssuePromotions = "late_test_issue_promotions"
-        case issueText = "issue_text"
     }
 
     private struct PostFailureProfile {
@@ -167,8 +166,6 @@ struct RehearsalStepContractFixture {
             emitFingerprintNavBools()
         case .lateTestIssuePromotions:
             emitLateTestIssuePromotions()
-        case .issueText:
-            emitIssueText()
         }
     }
 
@@ -1499,122 +1496,5 @@ struct RehearsalStepContractFixture {
                 ))
             }
         }
-    }
-
-    /// Emits real step lines carrying run-wide first strict `unknown_type` issue fields, each
-    /// immediately followed by its standalone `[rehearsal] issue_text step=<name> text=<...>`
-    /// line produced through `RehearsalSanitizedIssueText` and
-    /// `RehearsalRecordFormatter.formatIssueTextRecord(step:text:)`. Uses synthetic inputs only
-    /// covering short codes, URL query params, JWT, `sb_publishable`, 64-char hex, Chinese/Unicode
-    /// runs, quotes+newlines, overlong >200B inputs, and the exact 200-byte maximal line.
-    private static func emitIssueText() {
-        let exact200Raw = Array(repeating: "failed", count: 28).joined(separator: " ") + " fail"
-        let overlongRaw = Array(repeating: "failed", count: 40).joined(separator: " ")
-        let syntheticSamples: [(RehearsalStep, String)] = [
-            (.signinPassword, "Error getting main window -25204"),
-            (.signinPassword, "Failed to continue (code: Ab3dE9fK)"),
-            (.signinPassword, "Hello! Please reply with the code rehearsal-a1b2c3d4."),
-            (.signinPassword, "Code AB12CD / 948271 / x9K2"),
-            (.signinPassword, "Failed https://demo-app.avibe.bot/open/error-timeout?code=SynthCode99&state=failed.123 /Users/alice/app/error-timeout.swift"),
-            (.listInstance, "Error eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aCJ9.SynthSig0123456789"),
-            (.listInstance, "Failed sb_publishable_SynthKey0123456789abcdef"),
-            (.openConversation, "Hash 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
-            (.sendMessage, "新建会话失败 错误error失败 点击失败：按钮未找到 timeout"),
-            (.agentReply, "Failed to tap \"Synth-app-secret\"\r\n\tLine 2 'MyLabel'"),
-            (.accountAndData, "::error:: Failed to tap ::error file=ReviewRehearsalUITests.swift,line=42::Synthetic message"),
-            (.voiceConsent, overlongRaw),
-            (.deleteAccountEntry, exact200Raw),
-        ]
-        for (step, raw) in syntheticSamples {
-            let diag = RehearsalStepIssueDiagnostic(
-                issueType: .unknownType,
-                issueClass: .unrecognized,
-                issueRawType: .other,
-                issueRawValue: .value(16),
-                firstStep: RehearsalFirstIssueStep(step: step),
-                firstPhase: .stepBody
-            )
-            print(RehearsalRecordFormatter.formatRecord(
-                step: step,
-                result: .failed,
-                ms: 42,
-                detail: .testIssue,
-                stepIssue: diag,
-                agentBubble: step == .agentReply ? .unknown : nil
-            ))
-            print(RehearsalRecordFormatter.formatIssueTextRecord(
-                step: step,
-                text: RehearsalSanitizedIssueText(sanitizing: raw)
-            ))
-        }
-
-        // `open_instance` failed/test_issue + `passed_with_issue/test_issue` paired with `issue_text`
-        let openFailedObs = RehearsalOpenInstanceObservation(
-            issuePhase: .landingProbe,
-            issueType: .unknownType,
-            issueClass: .unrecognized,
-            issueLine: .line(2068),
-            issueInTestFile: .true,
-            issueRawType: .other,
-            issueRawValue: .value(16),
-            issueCallsite: .pageClassify,
-            issueFirstStep: .openInstance,
-            issueFirstPhase: .landingProbe,
-            axIssues: 0,
-            consentTapped: false,
-            consentOutcome: .notShown,
-            rowTapReturned: true,
-            postTapNav: .stillList,
-            landingReads: 1,
-            landing: .welcomeOrList,
-            accountSignedIn: .true,
-            observation: .valid,
-            fingerprint: nil
-        )
-        print(RehearsalRecordFormatter.formatRecord(
-            step: .openInstance,
-            result: .failed,
-            ms: 1200,
-            detail: .testIssue,
-            observation: openFailedObs
-        ))
-        print(RehearsalRecordFormatter.formatIssueTextRecord(
-            step: .openInstance,
-            text: RehearsalSanitizedIssueText(sanitizing: "Failed to get matching snapshot: Error kAXErrorCannotComplete")
-        ))
-
-        let openRecoveredObs = RehearsalOpenInstanceObservation(
-            issuePhase: .landingProbe,
-            issueType: .unknownType,
-            issueClass: .unrecognized,
-            issueLine: .line(2068),
-            issueInTestFile: .true,
-            issueRawType: .other,
-            issueRawValue: .value(16),
-            issueCallsite: .pageClassify,
-            issueFirstStep: .openInstance,
-            issueFirstPhase: .landingProbe,
-            axIssues: 0,
-            consentTapped: false,
-            consentOutcome: .notShown,
-            rowTapReturned: true,
-            postTapNav: .leftList,
-            landingReads: nil,
-            landing: .workbenchMember,
-            accountSignedIn: nil,
-            observation: .valid,
-            fingerprint: nil
-        )
-        print(RehearsalRecordFormatter.formatRecord(
-            step: .openInstance,
-            result: .passedWithIssue,
-            ms: 3400,
-            detail: .testIssue,
-            observation: openRecoveredObs
-        ))
-        print(RehearsalRecordFormatter.formatIssueTextRecord(
-            step: .openInstance,
-            text: RehearsalSanitizedIssueText(sanitizing: exact200Raw)
-        ))
     }
 }

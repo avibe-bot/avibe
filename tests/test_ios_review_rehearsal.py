@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
-import io
 import importlib.util
 import json
 import os
@@ -1259,83 +1258,6 @@ def test_credential_step_publishes_nonzero_main_ax_count_verbatim(credential_ste
     assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
     assert report.splitlines(keepends=True)[1:-1] == [VOICE_PASS, *rows]
     assert MARKER.encode() not in run.stdout
-    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
-
-
-def _first_issue_rows(*, kind=b"unknown_type"):
-    failure = (b"[rehearsal] step=signin_password result=failed ms=42 detail=test_issue issue_type=" + kind
-               + b" issue_class=unrecognized issue_raw_type=other issue_raw_value=16"
-               b" issue_first_step=signin_password issue_first_phase=step_body\n")
-    tail = [_step_row(step, "skipped", "after_failure") for step in STEPS[1:]]
-    return failure, tail
-
-
-def _issue_text(step=b"signin_password", text=b"failed: tap <w> (<n>)"):
-    return b"[rehearsal] issue_text step=" + step + b" text=" + text + b"\n"
-
-
-@pytest.mark.parametrize("raw", [
-    b"Failed to continue (code: Ab3dE9fK)", b"failed (code: Ab3dE9fK)",
-    b"failed https://demo.invalid/callback?code=Ab3dE9fK", b"failed /path/session",
-    b"failed eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aCJ9.SynthSig0123456789",
-    b"failed sb_publishable_SynthKey0123456789abcdef", b"failed " + b"a1" * 32,
-    "failed 中文".encode(), b"failed 1", b"failed 123456", b"failed \"query\"", b"failed\r\nerror",
-    b"failed <withheld>", b"failed::error", b"failed<n>", b"<n><w>", b" failed", b"failed  query", b"failed ",
-    b"failed " * 28 + b"query", b"", b"failed!", b"failed blockedhere",
-])
-def test_issue_text_reader_rejects_unsanitized_or_noncanonical_records(raw):
-    assert rehearsal.parse_issue_text(_issue_text(text=raw)[:-1]) is None
-
-
-@pytest.mark.parametrize("variant", ["orphan", "wrong_step", "known_type", "malformed_parent", "intervening_row", "duplicate",
-                                     "later_after_known", "missing_predecessor"])
-def test_issue_text_is_bound_to_first_accepted_strict_unknown(variant):
-    failure, tail = _first_issue_rows(kind=b"system" if variant in {"known_type", "later_after_known"} else b"unknown_type")
-    text = _issue_text()
-    examples = {
-        "orphan": [text, failure],
-        "wrong_step": [failure, _issue_text(step=b"list_instance")],
-        "known_type": [failure, text],
-        "malformed_parent": [failure.replace(b"issue_first_phase=step_body", b"issue_first_phase=tap"), text],
-        "intervening_row": [failure, tail[0], text],
-        "duplicate": [failure, text, text],
-        "later_after_known": [failure, failure.replace(b"signin_password", b"list_instance").replace(b"type=system", b"type=unknown_type"),
-                              _issue_text(step=b"list_instance")],
-        "missing_predecessor": [failure.replace(b"signin_password", b"list_instance"), _issue_text(step=b"list_instance")],
-    }
-    _, withheld, admitted = rehearsal.read_steps(io.BytesIO(b"".join(examples[variant])))
-    assert withheld["consistency"] >= 1
-    assert (admitted is not None) == (variant == "duplicate")
-
-
-def test_issue_text_may_bind_a_strict_issue_between_steps():
-    failure, _ = _first_issue_rows()
-    failure = failure.replace(b"step=signin_password", b"step=list_instance", 1).replace(
-        b"issue_first_step=signin_password issue_first_phase=step_body", b"issue_first_step=between_steps issue_first_phase=between_steps"
-    )
-    rows, withheld, text = rehearsal.read_steps(io.BytesIO(CANDIDATES[0] + failure + _issue_text(step=b"list_instance")))
-    assert not withheld and rows["list_instance"][0] == "failed"
-    assert text == ("list_instance", "failed: tap <w> (<n>)")
-
-
-@pytest.mark.parametrize(("password", "text"), [(MARKER, b"failed: tap <w> (<n>)"), ("failed: tap", b"failed: tap <w> (<n>)"),
-                                                  ("failed%3A", b"failed: tap"), ("error", b"failed: error")])
-def test_credential_issue_text_uses_only_the_exact_scanned_report(credential_step, password, text):
-    env, sign_in, _ = credential_step
-    env["XCODE_STATUS"] = "65"
-    env["TEST_RUNNER_REHEARSAL_PASSWORD"] = password
-    failure, tail = _first_issue_rows()
-    row = _issue_text(text=text)
-    Path(env["UI_ROWS"]).write_bytes(failure + row + b"".join(tail))
-    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    assert (run.returncode, run.stderr) == (1, b"")
-    if password in {"failed: tap", "error"}:
-        assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n"
-        assert not Path(env["SCANNED"]).exists()
-    else:
-        report = Path(env["SCANNED"]).read_bytes()
-        assert report.splitlines(keepends=True)[1:-1] == [VOICE_PASS, failure, row, *tail]
-        assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
 
 

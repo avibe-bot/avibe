@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import io
 from pathlib import Path
-import re
 import runpy
 import subprocess
 import sys
@@ -64,10 +63,8 @@ def verify(executable: Path) -> tuple[int, int]:
                     prefix = FIRST_FAILURE if after_failure else b""
                 # In an isolated after_failure example with a continued prefix, a missing
                 # resumed step may have hard-failed; the full sequence has its own tests.
-                if raw.startswith(reader["ISSUE_TEXT_PREFIX"]):
-                    raise ValueError("Standalone text must be exercised as a complete protocol sequence")
-                rows, withheld, issue_text = read_steps(io.BytesIO(prefix + raw))
-                if withheld or issue_text is not None or len(rows) != prefix.count(b"\n") + 1:
+                rows, withheld = read_steps(io.BytesIO(prefix + raw))
+                if withheld or len(rows) != prefix.count(b"\n") + 1:
                     raise ValueError(f"Swift record {count} rejected: {withheld}")
                 step, (result, ms, detail, suffix) = next(reversed(rows.items()))
                 if raw != f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode("ascii"):
@@ -95,8 +92,8 @@ def verify(executable: Path) -> tuple[int, int]:
     print(f"Conversation diagnostics: longest fixture {longest_conversation} bytes (budget {CONVERSATION_LINE_BUDGET})")
     if longest != reader["STEP_LINE_LIMIT"]:
         raise ValueError(f"The longest Swift record ({longest} bytes) must exercise the exact physical line limit")
-    rows, withheld, issue_text = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
-    if rows or issue_text is not None or withheld != {"length": 1}:
+    rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
+    if rows or withheld != {"length": 1}:
         raise ValueError("A Swift row grown one byte beyond the bound must be rejected before parsing")
     verify_maximum_publication(reader, longest_row)
     return count, longest
@@ -128,56 +125,6 @@ def verify_maximum_publication(reader: dict, row: bytes) -> None:
                     raise ValueError("Maximal Swift record was not preserved below the public report bound")
 
 
-def verify_issue_text(executable: Path, source: str) -> None:
-    reader = runpy.run_path(str(READER))
-    read_steps = reader["read_steps"]
-    begin, end = "// BEGIN REHEARSAL ISSUE TEXT VOCAB", "// END REHEARSAL ISSUE TEXT VOCAB"
-    if source.count(begin) != 1 or source.count(end) != 1:
-        raise ValueError("Expected one fixed Swift issue text vocabulary")
-    source_vocab = re.findall(r'"([a-z]+)"', source.split(begin, 1)[1].split(end, 1)[0])
-    if len(source_vocab) != len(set(source_vocab)) or not 150 <= len(source_vocab) <= 300:
-        raise ValueError("Swift issue text vocabulary is duplicated or exceeds its budget")
-    if {word.encode("ascii") for word in source_vocab} != reader["ISSUE_TEXT_VOCAB"]:
-        raise ValueError("Swift and Python issue text vocabularies diverged")
-    examples = subprocess.check_output([str(executable), "--mode", "issue_text"], timeout=10).splitlines(keepends=True)
-    if len(examples) < 24 or len(examples) % 2:
-        raise ValueError("Missing paired Swift step and issue text cases")
-    steps = reader["STEPS"]
-    longest = b""
-    longest_raw = b""
-    for step_row, text_row in zip(examples[::2], examples[1::2]):
-        step = step_row.split(b" ", 2)[1].removeprefix(b"step=").decode("ascii")
-        prior = b"".join(
-            f"[rehearsal] step={name} result=passed ms=0 detail=ok".encode("ascii")
-            + (b" issue_phase=none issue_type=none ax_issues=0 consent_tapped=false consent_outcome=not_shown"
-               b" row_tap_returned=true post_tap_nav=left_list landing=workbench" if name == "open_instance"
-               else b" agent_bubble=unknown" if name == "agent_reply" else b"") + b"\n"
-            for name in steps[:steps.index(step)]
-        )
-        raw = prior + step_row + text_row
-        rows, withheld, text = read_steps(io.BytesIO(raw))
-        if withheld or step not in rows or text is None or text[0] != step:
-            raise ValueError(f"Swift issue text rejected for {step}: {withheld}")
-        if text_row != f"[rehearsal] issue_text step={step} text={text[1]}\n".encode("ascii"):
-            raise ValueError("Swift issue text did not round-trip byte for byte")
-        if len(text_row) > len(longest):
-            longest, longest_raw = text_row, raw
-    if len(longest) != reader["ISSUE_TEXT_LINE_LIMIT"]:
-        raise ValueError(f"The longest Swift issue text ({len(longest)} bytes) must exercise the exact physical limit")
-    _, withheld, text = read_steps(io.BytesIO(longest_raw[:-1] + b".\n"))
-    if text is not None or withheld != {"length": 1}:
-        raise ValueError("One byte over the text record limit must be rejected")
-    with tempfile.TemporaryDirectory() as tmp:
-        directory = Path(tmp)
-        (directory / "raw-rehearsal.log").write_bytes(longest_raw)
-        candidate = reader["render_report"](directory, "success", "failed")
-        if longest not in candidate.splitlines(keepends=True):
-            raise ValueError("Maximal Swift issue text was not preserved in the report")
-        if reader["scan_publication"](candidate, "failed failed") != "true":
-            raise ValueError("Swift issue text must be included in the exact report password scan")
-    print(f"Swift issue text: {len(examples) // 2} sequences accepted (max {len(longest)} bytes)")
-
-
 def main() -> int:
     source = SOURCE.read_text(encoding="utf-8")
     if source.count(BEGIN) != 1 or source.count(END) != 1:
@@ -196,7 +143,6 @@ def main() -> int:
             subprocess.run(["swiftc", "-Onone", str(block), str(FIXTURE), "-o", str(executable)], check=True, timeout=180)
         finally:
             print(f"[contract] swiftc elapsed_s={time.monotonic() - compile_started:.1f}", flush=True)
-        verify_issue_text(executable, source)
         count, longest = verify(executable)
         print(f"Swift/Python rehearsal contract: {count} records accepted and reconstructed exactly (max {longest} bytes)")
     return 0
