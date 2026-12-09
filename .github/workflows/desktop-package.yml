@@ -170,7 +170,7 @@ jobs:
           prune-cache: true
 
       # Cargo artifacts and a prepared Cua Driver are reused only from the same
-      # compiler and Apple SDK; a toolchain change starts a new cache entry.
+      # compiler and platform toolchain; a toolchain change starts a new cache entry.
       - name: Resolve build cache identity
         id: toolchain
         shell: bash
@@ -179,9 +179,15 @@ jobs:
           fingerprint() {
             python -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:16])'
           }
-          echo "rustc=$(rustc -vV | fingerprint)" >> "$GITHUB_OUTPUT"
+          rustc_id="$(rustc -vV | fingerprint)"
+          echo "rustc=$rustc_id" >> "$GITHUB_OUTPUT"
           if [ "$RUNNER_OS" = macOS ]; then
-            echo "apple=$({ xcodebuild -version; xcrun --sdk macosx --show-sdk-build-version; } | fingerprint)" >> "$GITHUB_OUTPUT"
+            apple_id="$({ xcodebuild -version; xcrun --sdk macosx --show-sdk-build-version; } | fingerprint)"
+            echo "apple=$apple_id" >> "$GITHUB_OUTPUT"
+          elif [ "$RUNNER_OS" = Windows ]; then
+            : "${ImageVersion:?}"
+            windows_id="$({ rustc -vV; printf '%s\n' "${ImageOS:-}/${ImageVersion}" "${RUSTFLAGS:-}"; } | fingerprint)"
+            echo "windows=$windows_id" >> "$GITHUB_OUTPUT"
           fi
 
       # Cargo's dependency output for the Tauri build: bundles and final
@@ -317,6 +323,26 @@ jobs:
             desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.provenance.json
           key: cua-driver-${{ matrix.target }}-${{ steps.toolchain.outputs.apple }}-default-target-${{ hashFiles('desktop/cua-driver/**', 'desktop/scripts/prepare-cua-driver.py') }}
 
+      - name: Restore prepared Windows Cua Driver
+        id: windows-cua-driver-cache
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.exe
+            desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.exe.provenance.json
+          key: cua-driver-${{ matrix.target }}-${{ steps.toolchain.outputs.windows }}-${{ hashFiles('desktop/cua-driver/**', 'desktop/scripts/prepare-cua-driver.py') }}
+
+      # Only an exact hit may reach verification; discard any prefix match before
+      # prepare-cua-driver.py runs.
+      - name: Discard an inexact Windows Cua Driver cache match
+        if: runner.os == 'Windows' && steps.windows-cua-driver-cache.outputs.cache-hit != 'true' && steps.windows-cua-driver-cache.outputs.cache-matched-key != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rm -f "desktop/src-tauri/binaries/cua-driver-$TARGET.exe" "desktop/src-tauri/binaries/cua-driver-$TARGET.exe.provenance.json"
+
       # A release that misses rebuilds from source, which is correct and slow:
       # the driver alone takes 9 to 17 minutes. The warning names the cause on
       # the run page instead of leaving a long build to be explained later.
@@ -326,7 +352,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           TARGET: ${{ matrix.target }}
           RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
-          DRIVER_CACHE_HIT: ${{ steps.cua-driver-cache.outputs.cache-hit }}
+          MACOS_DRIVER_CACHE_HIT: ${{ steps.cua-driver-cache.outputs.cache-hit }}
+          WINDOWS_DRIVER_CACHE_HIT: ${{ steps.windows-cua-driver-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           printf '%s\n' "| Target | Cache | State |" "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
@@ -341,7 +368,11 @@ jobs:
             echo "| $TARGET | $name | $state |" >> "$GITHUB_STEP_SUMMARY"
           }
           report "Rust build" "$RUST_CACHE_HIT"
-          if [ "$RUNNER_OS" = macOS ]; then report "prepared Cua Driver" "$DRIVER_CACHE_HIT"; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            report "prepared Cua Driver" "$MACOS_DRIVER_CACHE_HIT"
+          elif [ "$RUNNER_OS" = Windows ]; then
+            report "prepared Cua Driver" "$WINDOWS_DRIVER_CACHE_HIT"
+          fi
 
       # A restored driver that fails verification is rebuilt, never used. That
       # should not happen to an entry the warm-up wrote, so it is reported.
@@ -378,11 +409,22 @@ jobs:
         id: prepared_driver
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          DRIVER_CACHE_HIT: ${{ steps.windows-cua-driver-cache.outputs.cache-hit }}
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: "PyYAML==6.0.3"
           $driver = "desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.exe"
-          python desktop/scripts/prepare-cua-driver.py --target "${{ matrix.target }}" --defer-windows-contract
+          $restored = if ((Test-Path -LiteralPath $driver -PathType Leaf) -and -not (Get-Item -LiteralPath $driver).LinkType) {
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $driver).Hash.ToLowerInvariant()
+          } else { '' }
+          python desktop/scripts/prepare-cua-driver.py --target "${{ matrix.target }}" --defer-windows-contract --reuse-verified
           if ($LASTEXITCODE -ne 0) { throw "Windows Cua Driver preparation failed" }
+          if ($env:DRIVER_CACHE_HIT -eq 'true') {
+            $prepared = (Get-FileHash -Algorithm SHA256 -LiteralPath $driver).Hash.ToLowerInvariant()
+            if ($restored -ne $prepared) {
+              Write-Output "::warning title=Cua Driver cache rejected::The restored ${{ matrix.target }} driver failed verification and was rebuilt from source."
+            }
+          }
           $evidence = Join-Path $env:RUNNER_TEMP 'avibe-windows-driver-package-evidence'
           # Capture tools/list and dump-docs from the staged EXE. The same fixture
           # also runs 11 native selectors in separate source-built test binaries;
@@ -414,6 +456,15 @@ jobs:
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $driver).Hash.ToLowerInvariant()
             "driver_sha256=$hash" >> $env:GITHUB_OUTPUT
           }
+
+      - name: Save prepared Windows Cua Driver
+        if: runner.os == 'Windows' && !inputs.release_tag && env.DESKTOP_CACHE_WARMUP == 'true' && steps.windows-cua-driver-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.exe
+            desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.exe.provenance.json
+          key: ${{ steps.windows-cua-driver-cache.outputs.cache-primary-key }}
 
       # Seal generated inputs while they still describe the verified driver and
       # Runtime, before running the shell build or any of its Cargo build scripts.
