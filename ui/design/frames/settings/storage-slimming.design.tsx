@@ -1,4 +1,4 @@
-// Proposed Settings · Diagnostics: Local Database Storage Maintenance & One-Click Slimming
+// Approved Settings · Diagnostics: Local Database Storage Maintenance & One-Click Slimming
 // (ui/design: settings/storage-slimming/*). Renders inside the shipped SettingsLayout and
 // SettingsPageShell alongside DiagnosticsSectionTabs and LocalStoreDiagnosticsView so reviewers
 // see exact alignment with the existing Diagnostics surface in both Light and Dark themes.
@@ -61,7 +61,7 @@ const designFrames = frames([
     title: '设置 · 诊断 · 存储维护 · 旧库可回收（14.3 GB）',
     width: 1440,
     height: 1080,
-    status: 'proposed',
+    status: 'approved',
     route,
     fixtures: settingsFixtures(),
     render: renderDiagnosticsStorage(reclaimableProps),
@@ -71,7 +71,7 @@ const designFrames = frames([
     title: '设置 · 诊断 · 存储维护 · 离线压缩确认弹窗',
     width: 1440,
     height: 980,
-    status: 'proposed',
+    status: 'approved',
     route,
     fixtures: settingsFixtures(),
     render: renderDiagnosticsStorage({ ...reclaimableProps, confirmOpen: true }),
@@ -81,7 +81,7 @@ const designFrames = frames([
     title: '设置 · 诊断 · 存储维护 · 磁盘空间不足阻止离线压缩',
     width: 1440,
     height: 1120,
-    status: 'proposed',
+    status: 'approved',
     route,
     fixtures: settingsFixtures(),
     render: renderDiagnosticsStorage({
@@ -97,7 +97,7 @@ const designFrames = frames([
     title: '设置 · 诊断 · 存储维护 · 在线清理进行中（不重启）',
     width: 1440,
     height: 860,
-    status: 'proposed',
+    status: 'approved',
     route,
     fixtures: settingsFixtures(),
     render: renderDiagnosticsStorage({
@@ -121,7 +121,7 @@ const designFrames = frames([
     title: '设置 · 诊断 · 存储维护 · 自动在线回收已开启（健康状态）',
     width: 1440,
     height: 880,
-    status: 'proposed',
+    status: 'approved',
     route,
     fixtures: settingsFixtures(),
     render: renderDiagnosticsStorage({
@@ -140,7 +140,7 @@ const designFrames = frames([
     title: '设置 · 诊断 · 存储维护 · 手机视图（390 宽）',
     width: 390,
     height: 1420,
-    status: 'proposed',
+    status: 'approved',
     route,
     fixtures: settingsFixtures(),
     render: renderDiagnosticsStorage(reclaimableProps),
