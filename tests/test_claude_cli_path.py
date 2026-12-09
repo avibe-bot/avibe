@@ -686,7 +686,34 @@ def test_session_handler_turns_thinking_off_only_when_the_model_declares_none(
 def test_cached_claude_rechecks_effective_reasoning_and_preserves_resume(
     monkeypatch, tmp_path, channel, subagent, waiting, before, after, next_model, expected,
 ) -> None:
+    from hashlib import sha256
+
+    from core import system_prompt_injection
     from modules.agents.model_hub import ModelHubLaunch
+
+    # This tests reasoning changes, not late publication of the built-in Skills.
+    catalog = tmp_path / "fixture-catalog"
+    skill = catalog / "fixture"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: fixture\ndescription: Fixture skill.\n---\nFixture.\n")
+    monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", str(catalog))
+    builds = []
+    render = system_prompt_injection.build_system_prompt_blocks
+
+    def observe_blocks(**kwargs):
+        blocks = render(**kwargs)
+        builds.append({b.module_id: sha256(b.text.encode()).hexdigest()[:12] for b in blocks})
+        return blocks
+
+    monkeypatch.setattr(system_prompt_injection, "build_system_prompt_blocks", observe_blocks)
+
+    def prompt_delta():
+        before_blocks, after_blocks = builds[:2]
+        return "prompt builds 1 -> 2: " + ", ".join(
+            f"{name}={before_blocks.get(name, 'absent')}->{after_blocks.get(name, 'absent')}"
+            for name in sorted(before_blocks.keys() | after_blocks.keys())
+            if before_blocks.get(name) != after_blocks.get(name)
+        )
 
     clients = []
     catalogs = {
@@ -740,7 +767,7 @@ def test_cached_claude_rechecks_effective_reasoning_and_preserves_resume(
     async def run():
         kwargs = {"subagent_name": "reviewer"} if subagent else {}
         first = await handler.get_or_create_claude_session(context, **kwargs)
-        assert await handler.get_or_create_claude_session(context, **kwargs) is first
+        assert await handler.get_or_create_claude_session(context, **kwargs) is first, prompt_delta()
         routing.model = next_model
         routing.reasoning_effort = after
         if waiting:
