@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 from pathlib import Path, PurePosixPath
+import subprocess
 import sys
 
 if __name__ == "__main__":
@@ -653,12 +654,36 @@ def check_desktop_mobile_boundary(repo_root: Path) -> list[str]:
     return problems
 
 
+def _resolve_pr_base_sha(repo_root: Path, scope: Scope | None) -> str | None:
+    if scope is None or not scope.routable or not scope.verified_checkout:
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", f"{scope.verified_checkout}^1"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip() or None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument('--portfolio-gate', choices=['fast-gate', 'sensitive-proof'])
     commands.add_argument("--gate", choices=[*GATES, "master-full-backstop"])
     commands.add_argument("--check-desktop-mobile-boundary", action="store_true")
+    parser.add_argument(
+        "--python-tia-runtime-map",
+        type=Path,
+        default=None,
+        help="Optional verified master Python TIA runtime map JSON for fast PRs.",
+    )
     args = parser.parse_args()
     event_name, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
     try:
@@ -703,12 +728,16 @@ def main() -> int:
         from scripts.ci_fast_pr import browser_smoke_routes
         main_flow_smoke, u1_update_check = browser_smoke_routes(mode, scope, plan['docs_only'])
         from scripts.ci_python_tia import select_unit_tests
+        use_runtime_map = mode == "PR" and portfolio and args.python_tia_runtime_map is not None
         tia = select_unit_tests(
             mode=mode,
             portfolio=portfolio,
             unit_job_route=dispatch['unit-test-shards'],
             scope=scope,
             repo_root=Path.cwd(),
+            runtime_map_path=args.python_tia_runtime_map if use_runtime_map else None,
+            expected_base_sha=_resolve_pr_base_sha(Path.cwd(), scope) if use_runtime_map else None,
+            require_verified_fetch=use_runtime_map,
         )
         shards = unit_shards(portfolio, mode=mode, tia_mode=tia.mode)
         tia_files = (

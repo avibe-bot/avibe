@@ -71,6 +71,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
       desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
@@ -92,6 +93,19 @@ jobs:
         with:
           # Synthetic PR merge + both parents, without downloading all history.
           fetch-depth: 2
+      - name: Fetch latest master Python TIA runtime map
+        if: >-
+          github.event_name == 'pull_request'
+          && vars.FAST_PR_ENABLED == 'true'
+          && github.event.pull_request.base.ref == 'master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >-
+          python3 scripts/fetch_python_tia_runtime_map.py
+          --repo "$GITHUB_REPOSITORY"
+          --base-sha "$PR_BASE_SHA"
+          --out /tmp/python-tia-runtime-map.json
       - name: Classify the complete change
         id: scope
         env:
@@ -99,7 +113,12 @@ jobs:
           RC_CANDIDATE_SHA: ${{ inputs.rc_candidate_sha }}
           GITHUB_ACTOR_ID: ${{ github.actor_id }}
           GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
-        run: python3 scripts/ci_scope.py
+        run: |
+          if [ -f /tmp/python-tia-runtime-map.json ]; then
+            python3 scripts/ci_scope.py --python-tia-runtime-map /tmp/python-tia-runtime-map.json
+          else
+            python3 scripts/ci_scope.py
+          fi
       - name: Verify Swift rehearsal records against the Python reader
         if: steps.scope.outputs.rehearsal_contract == 'run'
         run: python3 -I tests/check_ios_rehearsal_swift_contract.py
