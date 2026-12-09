@@ -547,7 +547,7 @@ def test_voice_telemetry_rejects_a_malformed_capture_trace():
 def test_voice_telemetry_logs_how_a_hold_ended(caplog):
     client = app.test_client()
     with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
-        for outcome in ("sent", "too_short", "no_frames", "muted", "denied", "asking", "kept", "interrupted", "cancelled"):
+        for outcome in ("sent", "hold_tap", "too_short", "no_frames", "muted", "denied", "asking", "kept", "interrupted", "cancelled"):
             response = client.post(
                 "/api/asr/telemetry",
                 json={
@@ -568,7 +568,7 @@ def test_voice_telemetry_logs_how_a_hold_ended(caplog):
         if record.message.startswith("voice_reliability ")
     ]
     assert [metric["outcome"] for metric in metrics] == [
-        "sent", "too_short", "no_frames", "muted", "denied", "asking", "kept", "interrupted", "cancelled",
+        "sent", "hold_tap", "too_short", "no_frames", "muted", "denied", "asking", "kept", "interrupted", "cancelled",
     ]
     assert all(metric["entry"] == "hold" and metric["captureClass"] == "no_frames" for metric in metrics)
 

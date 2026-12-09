@@ -1222,16 +1222,26 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   });
 
   /** Release (or Esc, or tap, or the system, or 5-min cap) decides how the take ends. */
-  const finishTake = useCallback((how: 'send' | 'edit' | 'cancel' | 'system' | 'cap') => {
+  const finishTake = useCallback((how: 'send' | 'edit' | 'cancel' | 'system' | 'cap', opts?: { plainRelease?: boolean }) => {
     const current = take.current;
     if (!current || current.ending !== 'none') return;
     current.ending = how;
+    const pressStartedAt = press.current?.startedAt ?? null;
+    const hasPrefix = Boolean(current.prefixText.trim() || current.priorPromise);
+    const shortPlainRelease = Boolean(
+      opts?.plainRelease
+      && how === 'send'
+      && !current.locked
+      && !hasPrefix
+      && pressStartedAt !== null
+      && Date.now() - pressStartedAt < HOLD_MIN_TAKE_MS,
+    );
     releasePointer();
     if (!current.started && how !== 'cancel') {
       // Undo-resumed locked take ended (Send, Edit, or interruption) while the replacement
       // microphone was still opening: abort only the unstarted replacement and settle/preserve the
       // restored prior words instead of discarding them as a slip.
-      if (current.prefixText.trim() || current.priorPromise) {
+      if (hasPrefix) {
         stopClock();
         armed.current = false;
         setOver('home');
@@ -1278,6 +1288,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       // once the microphone has been idle for about a minute.
       current.ending = 'cancel';
       current.dictation.abort();
+      if (shortPlainRelease && (current.granted || micOpenedBefore())) {
+        // Plain release within 500 ms of the press after crossing the hold threshold (not a
+        // permission prompt): convert to a tap with no too-short note.
+        reportHold('hold_tap', current);
+        end(null);
+        latest.current.onTap?.();
+        return;
+      }
       end(how === 'system' || !current.granted ? 'asking' : 'too-short');
       return;
     }
@@ -1289,11 +1307,16 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       return;
     }
     const elapsedMs = Date.now() - current.startedAt;
-    const hasPrefix = Boolean(current.prefixText.trim() || current.priorPromise);
     const hasHeard = Boolean(`${current.heard.text}${current.heard.stash}`.trim());
     if (how === 'send' && !hasPrefix && elapsedMs < HOLD_MIN_TAKE_MS) {
       current.ending = 'cancel';
       current.dictation.abort();
+      if (shortPlainRelease) {
+        reportHold('hold_tap', current);
+        end(null);
+        latest.current.onTap?.();
+        return;
+      }
       end('too-short');
       return;
     }
@@ -1846,6 +1869,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
           holdSurface: latest.current.holdSurface,
           holdStart: current.holdStart,
         });
+      } else if (
+        current.reached
+        && availableRef.current !== false
+        && voiceConsentForPress() === 'granted'
+        && Date.now() - current.startedAt < HOLD_MIN_TAKE_MS
+      ) {
+        reportHold('hold_tap', null);
       }
       // Released before the hold: a tap, handled inside the gesture so it may focus.
       end(null);
@@ -1858,7 +1888,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (finalOver === 'cancel' || finalOver === 'away') finishTake('cancel');
     else if (finalOver === 'lock') lockTake();
     else if (finalOver === 'edit') finishTake('edit');
-    else finishTake('send');
+    else finishTake('send', { plainRelease: true });
   }, [end, finishTake, lockTake]);
 
   const onPointerCancel = useCallback((event: Pick<PointerAt, 'pointerId'>) => {
