@@ -71,9 +71,12 @@ Non-goals:
 - 2026-12-09: the first fork build is `model-hub-engine-v8.1.12-2`.
 - 2026-12-09: the fork syncs upstream continuously; release branches receive
   upstream tags through PRs, never rebases.
-- 2026-12-10: the AGY content profile is on by default, not a user-facing
-  opt-in; default-off would leave users on the Hub identity and exposed to
-  account risk. An internal kill-switch marker remains for rollback/debugging.
+- 2026-12-10: CPA keeps the AGY content profile opt-in (default off) for the
+  generic, upstreamable surface; Avibe's Model Hub gateway writes it by default
+  for Antigravity. Default-off in Avibe would leave users on the Hub identity
+  and exposed to account risk. An internal kill-switch marker remains for
+  rollback/debugging. If the upstream accepts the profile, revisit making it
+  the CPA default then; not before.
 - 2026-12-09: patches 1-7 stay in `avibe/patches/model-hub-cpa-*` and are
   applied by the engine build manifest; the fork carries patches 8 and 9 plus
   the content profile. The engine source is the fork commit plus that patch
@@ -86,7 +89,7 @@ oauth:
   providers:
     antigravity:
       client-profile: cli        # patch 9; required by content-profile
-      content-profile: agy       # default on; see Avibe enablement
+      content-profile: agy       # opt-in in CPA; Avibe writes it by default
       agy-builtin-tools: omit    # omit (default) | client
       agy-mcp-server-name: tools # default tools
       agy-tool-catalog: compact  # compact (default) | off | full
@@ -101,11 +104,15 @@ Validation:
 - Changing `agy-builtin-tools` changes the request shape; it requires a new
   conversation. Document this.
 
-Avibe enablement: Avibe renders this block for every Antigravity source by
-default. Leaving the profile off keeps the Hub client identity, which is the
-shape this profile exists to avoid, so it is not a user-facing choice. The
-marker `<state-dir>/disable-antigravity-content-profile` is an emergency kill
-switch only; a running engine reads it on its next config render/restart.
+Layering: CPA is the generic engine and keeps `content-profile` opt-in
+(default `off`) and `client-profile` default `hub`, so an upstream user is never
+forced into the AGY identity. Avibe's Model Hub gateway is the caller that
+writes this block for every Antigravity source by default: leaving it off there
+keeps users on the Hub identity, the shape this profile exists to avoid, so it
+is not a user-facing choice. If the CPA upstream accepts the profile, revisit a
+CPA-wide default; until then it stays opt-in. The marker
+`<state-dir>/disable-antigravity-content-profile` is an emergency kill switch
+only; a running engine reads it on its next config render/restart.
 `agy-user-information` remains reserved and is not rendered.
 
 ## 4. Request transformation
