@@ -17,10 +17,24 @@ const apiMock = vi.hoisted(() => ({
 }));
 
 const protectedVaultMock = vi.hoisted(() => ({
-  createProtectedSecrets: vi.fn(),
-  status: 'unlocked' as const,
+  status: 'unlocked' as 'loading' | 'needs-setup' | 'locked' | 'unlocked' | 'error',
+  error: null as string | null,
+  busy: false,
   refresh: vi.fn(),
+  setupPasskey: vi.fn(),
+  unlock: vi.fn(),
+  sealValue: vi.fn(),
+  afterCreated: vi.fn(),
+  discardAndRefresh: vi.fn(),
   hasPasskey: () => true,
+  lockNow: vi.fn(),
+  remainingMs: 60_000,
+}));
+
+vi.mock('./vault-protected-unlock', () => ({
+  VaultProtectedUnlock: ({ vault }: { vault: { status: string } }) => (
+    <div data-testid="protected-unlock-gate" data-status={vault.status} />
+  ),
 }));
 
 vi.mock('@/context/ApiContext', async (loadOriginal) => {
@@ -70,6 +84,7 @@ const existingSecret: VaultSecret = {
 };
 
 beforeEach(() => {
+  protectedVaultMock.status = 'unlocked';
   apiMock.getVaultPubkey.mockResolvedValue({ pubkey_b64: 'pk', fingerprint: 'fp' });
   apiMock.createVaultSecret.mockImplementation(
     async (payload: { name: string; default_field?: string; fields?: Array<{ name: string }> }) => ({
@@ -91,6 +106,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 function renderDialog(existing: VaultSecret[] = [], canUpdateExisting = true) {
@@ -168,5 +184,41 @@ describe('VaultEnvImportDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: /1/ }));
     const updateRadio = screen.getByRole('radio', { name: 'Update existing' }) as HTMLButtonElement;
     expect(updateRadio.disabled).toBe(true);
+  });
+
+  it('shows Will overwrite immediately when re-selecting an existing field under Keep policy', () => {
+    renderDialog([existingSecret]);
+    fireEvent.change(screen.getByRole('textbox'), {
+      target: { value: 'DATABASE_URL=postgres://new/app\nNEW_KEY=val123456\n' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /2/ }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Update existing' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Keep' }));
+
+    const dbCheckbox = screen.getByRole('checkbox', { name: 'database_url' });
+    expect(dbCheckbox.getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByText('Unchanged')).toBeTruthy();
+    expect(screen.queryByText('Will overwrite')).toBeNull();
+
+    // Manually re-check existing field: warning must match the destructive write.
+    fireEvent.click(dbCheckbox);
+    expect(dbCheckbox.getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('Will overwrite')).toBeTruthy();
+  });
+
+  it('prepares the Protected Vault via refresh() and blocks submit until unlocked', async () => {
+    vi.stubGlobal('isSecureContext', true);
+    protectedVaultMock.status = 'locked';
+    renderDialog([existingSecret]);
+    fireEvent.change(screen.getByRole('textbox'), {
+      target: { value: 'DATABASE_URL=postgres://new/app\n' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /1/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Protected/ }));
+
+    await waitFor(() => expect(protectedVaultMock.refresh).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('protected-unlock-gate').getAttribute('data-status')).toBe('locked');
+    const submit = screen.getByRole('button', { name: /APP_ENV/ }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
   });
 });

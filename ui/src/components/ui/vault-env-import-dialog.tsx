@@ -2,7 +2,7 @@
 // Parses `.env` files strictly in browser memory, seals every field client-side (blind box for
 // Standard; single-Passkey sandbox session for Protected), and saves into ONE multi-field Vault
 // secret (new or incrementally updated) so projects never collide on shared env names.
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -53,6 +53,7 @@ import { Select } from './select';
 import { TagInput } from './tag-input';
 import { Textarea } from './textarea';
 import { VaultEntryNotice } from './vault-entry-notice';
+import { VaultProtectedUnlock } from './vault-protected-unlock';
 
 export type EnvImportStep = 1 | 2 | 3;
 export type EnvImportMode = 'create' | 'update';
@@ -91,6 +92,10 @@ export type VaultEnvImportViewProps = {
   error: string | null;
   done: EnvImportDoneSummary | null;
   copiedCommand: boolean;
+  /** Whether Protected sealing is unlocked & ready (defaults to true in static design frames). */
+  protectedReady?: boolean;
+  /** Live Protected setup/unlock gate rendered inside Step 2 when the effective tier is Protected. */
+  protectedGate?: React.ReactNode;
   onRawTextChange: (next: string) => void;
   onFileSelected: (file: File) => void;
   onStepChange: (step: EnvImportStep) => void;
@@ -169,6 +174,8 @@ export function VaultEnvImportDialogView({
   error,
   done,
   copiedCommand,
+  protectedReady = true,
+  protectedGate,
   onRawTextChange,
   onFileSelected,
   onStepChange,
@@ -486,7 +493,17 @@ export function VaultEnvImportDialogView({
               )}
 
               {effectiveProtection === 'protected' ? (
-                protectedIssue ? (
+                protectedGate ? (
+                  <>
+                    {protectedGate}
+                    {protectedReady ? (
+                      <div role="note" className="flex items-start gap-2.5 rounded-lg border border-gold/40 bg-gold/10 px-3 py-2.5 text-xs leading-snug text-foreground">
+                        <Lock className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+                        <span>{t('vaults.envImport.protectedBatchNotice')}</span>
+                      </div>
+                    ) : null}
+                  </>
+                ) : protectedIssue ? (
                   <VaultEntryNotice issue={protectedIssue} />
                 ) : (
                   <div role="note" className="flex items-start gap-2.5 rounded-lg border border-gold/40 bg-gold/10 px-3 py-2.5 text-xs leading-snug text-foreground">
@@ -517,12 +534,16 @@ export function VaultEnvImportDialogView({
                 <ul className="divide-y divide-border">
                   {entries.map((entry) => {
                     const checked = !entry.isEmpty && selectedIds.has(entry.id);
-                    const diff: EnvFieldDiffKind | null =
+                    const baseDiff: EnvFieldDiffKind | null =
                       mode === 'update'
                         ? classifyEnvUpdateField(entry, targetExistingFields, conflictPolicy)
                         : entry.isEmpty
                           ? 'empty'
                           : null;
+                    // Reflect the actual submission outcome: an existing field re-checked under
+                    // Keep will overwrite the stored value, so always show the overwrite warning.
+                    const diff: EnvFieldDiffKind | null =
+                      baseDiff === 'keep' && checked ? 'overwrite' : baseDiff;
                     const isDefault = mode === 'create' && entry.id === firstSelectedId;
                     return (
                       <li
@@ -602,7 +623,12 @@ export function VaultEnvImportDialogView({
                 </Button>
                 <Button
                   type="button"
-                  disabled={submitting || selectedEntries.length === 0 || Boolean(protectedIssue)}
+                  disabled={
+                    submitting ||
+                    selectedEntries.length === 0 ||
+                    Boolean(protectedIssue) ||
+                    (effectiveProtection === 'protected' && !protectedReady)
+                  }
                   onClick={onSubmit}
                 >
                   {submitting ? (
@@ -756,6 +782,23 @@ export function VaultEnvImportDialog({
   const [copiedCommand, setCopiedCommand] = useState(false);
 
   const parsed = useMemo(() => parseEnvContent(rawText), [rawText]);
+  const targetSecret = useMemo(
+    () => updatableSecrets.find((s) => s.name === targetSecretName) ?? updatableSecrets[0] ?? null,
+    [updatableSecrets, targetSecretName],
+  );
+  const effectiveProtection: EnvImportTier =
+    mode === 'update' && targetSecret
+      ? (targetSecret.protection === 'protected' ? 'protected' : 'standard')
+      : protection;
+  const entryIssue = vaultEntryIssue();
+  const protectedReady = !entryIssue && protectedVault.status === 'unlocked';
+  const refreshProtectedVault = protectedVault.refresh;
+
+  useEffect(() => {
+    if (open && step === 2 && effectiveProtection === 'protected' && !entryIssue) {
+      void refreshProtectedVault();
+    }
+  }, [open, step, effectiveProtection, entryIssue, refreshProtectedVault]);
 
   const resetAll = useCallback(() => {
     setStep(1);
@@ -921,6 +964,10 @@ export function VaultEnvImportDialog({
         return;
       }
 
+      if (protection === 'protected' && !protectedReady) {
+        return;
+      }
+
       setSubmitting(true);
       try {
         const defaultEntry = selectedEntries[0];
@@ -972,8 +1019,16 @@ export function VaultEnvImportDialog({
           { handleError: false },
         );
         if (!res?.ok) {
+          if (protection === 'protected' && res?.code === 'vault_already_initialized') {
+            const rawWrapMeta =
+              defaultCrypto && 'sealed' in defaultCrypto ? defaultCrypto.sealed?.wrap_meta : undefined;
+            await protectedVault.discardAndRefresh(typeof rawWrapMeta === 'string' ? rawWrapMeta : undefined);
+            setError(t('vaults.protectedUnlock.errors.alreadyInitialized'));
+            return;
+          }
           throw new Error(vaultErrorMessage(t, res, t('vaults.envImport.errors.failed')));
         }
+        if (protection === 'protected') protectedVault.afterCreated();
         const savedFields = res.secret ? vaultFieldNames(res.secret) : selectedEntries.map((e) => e.fieldName);
         setDone({
           mode: 'create',
@@ -1005,6 +1060,9 @@ export function VaultEnvImportDialog({
       return;
     }
     const targetTier: EnvImportTier = target.protection === 'protected' ? 'protected' : 'standard';
+    if (targetTier === 'protected' && !protectedReady) {
+      return;
+    }
     const existingFieldSet = new Set(vaultFieldNames(target));
     const finalCount = new Set([...existingFieldSet, ...selectedEntries.map((e) => e.fieldName)]).size;
     const maxFields = vaultMaxFields(targetTier);
@@ -1117,6 +1175,16 @@ export function VaultEnvImportDialog({
       error={error}
       done={done}
       copiedCommand={copiedCommand}
+      protectedReady={protectedReady}
+      protectedGate={
+        effectiveProtection === 'protected' ? (
+          <VaultProtectedUnlock
+            warnDraftDiscard
+            vault={protectedVault}
+            secretName={mode === 'update' ? targetSecret?.name : (secretName.trim() || undefined)}
+          />
+        ) : null
+      }
       onRawTextChange={setRawText}
       onFileSelected={handleFileSelected}
       onStepChange={handleStepChange}

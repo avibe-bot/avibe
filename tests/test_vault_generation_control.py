@@ -189,7 +189,7 @@ def test_invalid_target_or_metadata_is_rejected_before_custody(engine, monkeypat
 def test_case_conflicting_name_and_full_field_set_refuse_without_custody(engine, monkeypatch):
     with engine.begin() as conn:
         vs.create_secret(conn, name="LOGIN", sealed=Sealed("opaque", "nonce", "wrap"),
-                         fields=[{"name": f"field{i}", "sealed": Sealed("opaque", "nonce", "wrap")} for i in range(31)])
+                         fields=[{"name": f"field{i}", "sealed": Sealed("opaque", "nonce", "wrap")} for i in range(vs.MAX_SECRET_FIELDS - 1)])
     custody = Mock()
     monkeypatch.setattr(api, "avault_generate_secret", custody)
     before = _counts(engine)

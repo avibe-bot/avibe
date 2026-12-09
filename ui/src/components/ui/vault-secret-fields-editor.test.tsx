@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type VaultSecret } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+import { MAX_VAULT_FIELDS } from '@/lib/vaultFields';
 import { VaultSecretFieldsEditor, type VaultFieldsCommit } from './vault-secret-fields-editor';
 
 const api = vi.hoisted(() => ({
@@ -100,7 +101,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
   const extraId = (name: string) => `extra:${name}`;
   const fieldName = (id: string, store: Store) => id === 'bare' ? store.label : id.slice(6);
   const copyStore = (store: Store): Store => ({ ...store, values: new Map(store.values) });
-  const initialCount = [1, 31, 32][seed % 3];
+  const initialCount = [1, MAX_VAULT_FIELDS - 1, MAX_VAULT_FIELDS][seed % 3];
   let store: Store = { label: 'password', values: new Map([['bare', 'original']]), version: 1 };
   for (let i = 1; i < initialCount; i++) store.values.set(extraId(`f${i}`), 'original');
   let truth = copyStore(store);
@@ -136,7 +137,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     for (const field of plan.remove ?? []) {
       if (field === finalLabel || field === store.label || !next.values.delete(extraId(field))) throw Error('oracle_invalid_removal');
     }
-    if (next.values.size > 32) throw Error('oracle_capacity');
+    if (next.values.size > MAX_VAULT_FIELDS) throw Error('oracle_capacity');
     next.label = finalLabel;
     if ((plan.values?.length ?? 0) + (plan.remove?.length ?? 0)) next.version++;
     store = next;
@@ -156,7 +157,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     const meaningful = [...drafts].some(([id, value]) => value !== '' && !removals.has(id));
     const dirty = meaningful || label !== truth.label || removals.size > 0 || Boolean(addition && (addition.name || addition.value));
     const count = truth.values.size - removals.size + (addition ? 1 : 0);
-    const valid = !dirty || (count <= 32 && validName(label) && !extraNames.includes(label)
+    const valid = !dirty || (count <= MAX_VAULT_FIELDS && validName(label) && !extraNames.includes(label)
       && (!addition || (validName(addition.name) && Boolean(addition.value) && addition.name !== label && !extraNames.includes(addition.name))));
     return { dirty, valid };
   };
@@ -187,7 +188,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
       // A same-value DOM change is not an edit event; edit intent begins on an actual change.
       if (nextLabel !== label) labelEdited = true;
       label = nextLabel; change('Default field name', label);
-    } else if (action === 3 && !addition && visible.length < 32) {
+    } else if (action === 3 && !addition && visible.length < MAX_VAULT_FIELDS) {
       const button = screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement;
       expect(button.disabled, evidence).toBe(false); fireEvent.click(button); addition = { name: '', value: '' };
     } else if (action === 4 && addition) {
@@ -206,7 +207,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
         const id = extras[pick(extras.length)]; store.values.delete(id); store.label = id.slice(6); store.version++;
       } else {
         const name = `external${step}`;
-        if (pick(2) && store.values.size < 32) { store.values.set(extraId(name), 'external'); store.version++; }
+        if (pick(2) && store.values.size < MAX_VAULT_FIELDS) { store.values.set(extraId(name), 'external'); store.version++; }
         else store.label = name; // Label-only rename deliberately leaves the CAS timestamp unchanged.
       }
       reconcile();
@@ -225,7 +226,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
       if (expected.dirty && expected.valid) {
         expect(store.label === accepted.label && store.values.size === accepted.values.size
           && [...accepted.values].every(([id, value]) => store.values.get(id) === value), evidence).toBe(true);
-        expect(store.values.size <= 32 && store.values.has('bare'), evidence).toBe(true);
+        expect(store.values.size <= MAX_VAULT_FIELDS && store.values.has('bare'), evidence).toBe(true);
         if (label !== truth.label) labelEdited = false;
         truth = copyStore(store); drafts.clear(); removals.clear(); addition = null; label = truth.label;
       } else {
@@ -361,7 +362,7 @@ it('can undo a staged removal before saving, with the field’s draft intact', a
 });
 
 it('lets a staged removal free a place for an addition at the field limit', async () => {
-  const full = { ...secret, fields: ['password', ...Array.from({ length: 31 }, (_, i) => `f${i}`)] };
+  const full = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
   renderEditor(full);
   expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: 'Remove f0' }));
@@ -469,7 +470,7 @@ it.each([
 
 // Admission at Add is not enough: Undo and live truth can both grow the final layout.
 it.each(['undo', 'refetch'] as const)('blocks over-capacity drafts after %s before sealing and preserves a way to resolve them', async (transition) => {
-  const full = { ...secret, fields: ['password', ...Array.from({ length: 31 }, (_, i) => `f${i}`)] };
+  const full = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
   renderEditor(transition === 'undo' ? full : { ...full, fields: full.fields.slice(0, -1) });
   if (transition === 'undo') {
     fireEvent.click(screen.getByRole('button', { name: 'Remove f0' }));
@@ -500,7 +501,7 @@ it.each(['undo', 'refetch'] as const)('blocks over-capacity drafts after %s befo
 });
 
 it('revalidates capacity before resealing on a record-mismatch retry', async () => {
-  const full = { ...secret, fields: ['password', ...Array.from({ length: 31 }, (_, i) => `f${i}`)] };
+  const full = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
   renderEditor({ ...full, fields: full.fields.slice(0, -1) });
   fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
   change('New field name', 'replacement');
