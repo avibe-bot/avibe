@@ -33,6 +33,7 @@ def _reset_storage_ui_state() -> None:
         ui_server._STORAGE_SLIM_ONLINE_DB_KEY = None
         ui_server._STORAGE_SLIM_ONLINE_JOB = ui_server._default_storage_online_job()
         ui_server._STORAGE_SLIM_ONLINE_CANCEL_EVENT = None
+        ui_server._STORAGE_SLIM_ONLINE_THREAD = None
         ui_server._STORAGE_SLIM_SCAN_IN_FLIGHT.clear()
 
 
@@ -870,5 +871,117 @@ def test_running_agents_and_status_queries_explain_query_plan(slim_api):
         fast = sqlite_slimming.build_storage_status_snapshot(engine, db_path, fast_only=True)
         assert fast["running_agents_count"] == 2
         assert fast["auto_vacuum"] == "INCREMENTAL"
+    finally:
+        engine.dispose()
+
+
+def test_plan_slim_deadline_bounds_session_rule_preparation(slim_api, monkeypatch):
+    _connect, db_path = slim_api
+    _seed_archived_thinking_rows(db_path, count=2, sig_size=2048)
+    _seed_cache_baseline_row(db_path, baseline_size=1024)
+
+    compaction_lookups = {"count": 0}
+    real_floor = sqlite_slimming._latest_clean_compaction_floor
+
+    def spy_floor(*args, **kwargs):
+        compaction_lookups["count"] += 1
+        return real_floor(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "_latest_clean_compaction_floor", spy_floor)
+
+    engine = db.create_sqlite_engine(db_path=db_path, read_only=True)
+    try:
+        bounded = sqlite_slimming.plan_slim(engine, max_seconds=0.0)
+        assert bounded["estimated"] is True
+        assert compaction_lookups["count"] == 0
+    finally:
+        engine.dispose()
+
+
+def test_get_storage_slim_single_flight_publishes_cache_before_waking_waiters(slim_api, monkeypatch):
+    _connect, _db_path = slim_api
+    scan_entered = threading.Event()
+    release_scan = threading.Event()
+    calls = {"count": 0}
+    real_scan = ui_server._scan_storage_slim_snapshot
+
+    def gated_scan(db_path, *, fast_only):
+        calls["count"] += 1
+        scan_entered.set()
+        release_scan.wait(timeout=5.0)
+        return real_scan(db_path, fast_only=fast_only)
+
+    monkeypatch.setattr(ui_server, "_scan_storage_slim_snapshot", gated_scan)
+
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            results.append(ui_server._get_storage_slim_status(force_refresh=False))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    threads[0].start()
+    assert scan_entered.wait(timeout=5.0)
+    for t in threads[1:]:
+        t.start()
+    # Give waiters time to block on the in-flight scan event before releasing.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        time.sleep(0.02)
+        if calls["count"] == 1:
+            break
+    time.sleep(0.05)
+    release_scan.set()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert not errors
+    assert len(results) == 4
+    assert calls["count"] == 1
+
+
+def test_shutdown_drains_online_slimming_worker_and_releases_lease(slim_api, monkeypatch):
+    connect, db_path = slim_api
+    _seed_archived_thinking_rows(db_path, count=3, sig_size=4096)
+    entered = threading.Event()
+    real_run = sqlite_slimming.run_slim
+
+    def gated_run(engine, **kwargs):
+        cancel_event = kwargs.get("cancel_event")
+        on_progress = kwargs.get("on_progress")
+
+        def wrapped_progress(snap):
+            if on_progress:
+                on_progress(snap)
+            if snap.get("batches_done", 0) >= 1 and not entered.is_set():
+                entered.set()
+                if cancel_event is not None:
+                    cancel_event.wait(timeout=5.0)
+
+        kwargs["batch_rows"] = 1
+        kwargs["on_progress"] = wrapped_progress
+        return real_run(engine, **kwargs)
+
+    monkeypatch.setattr(sqlite_slimming, "run_slim", gated_run)
+
+    resp = connect("member")("POST", "/api/storage/slim/online")
+    assert resp.status_code == 200
+    assert entered.wait(timeout=5.0)
+
+    drained = ui_server.drain_storage_slimming_on_shutdown(timeout_seconds=5.0)
+    assert drained is True
+
+    # Confirm persistent lease in state_meta was released cleanly.
+    engine = db.create_sqlite_engine(db_path=db_path)
+    try:
+        with engine.connect() as conn:
+            lease = sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_LEASE_KEY)
+            assert lease is None
+        # Subsequent slimming run succeeds immediately instead of returning busy.
+        follow_up = real_run(engine, compact=False, max_batches=10, db_path=db_path)
+        assert follow_up["status"] == "ok"
     finally:
         engine.dispose()

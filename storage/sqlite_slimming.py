@@ -751,6 +751,7 @@ def _protect_live_fork_ancestors(
     has_compaction_index: bool,
     has_events_table: bool,
     target_ancestors: Optional[set[str]] = None,
+    deadline: Optional[float] = None,
 ) -> dict[str, int]:
     """Compute per-ancestor upper caps protecting live forked descendants.
 
@@ -762,6 +763,8 @@ def _protect_live_fork_ancestors(
 
     ancestor_caps: dict[str, int] = {}
     for child_id, meta_raw in live_fork_children:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         raw_source_id = _extract_raw_fork_source_id(meta_raw)
         try:
             chain = _ancestry(conn, child_id)
@@ -797,6 +800,9 @@ def _compute_thinking_session_rules(
     tables: set[str],
     indexes: set[str],
     cancel_event: Optional[threading.Event] = None,
+    deadline: Optional[float] = None,
+    include_fork_watch: bool = True,
+    stats_out: Optional[dict[str, Any]] = None,
 ) -> tuple[list[_SessionThinkingRule], _ForkWatchState]:
     """Compute per-session stripping boundaries and a bounded fork-watch witness."""
     empty_watch = _ForkWatchState(
@@ -810,6 +816,10 @@ def _compute_thinking_session_rules(
         or "messages" not in tables
         or (cancel_event is not None and cancel_event.is_set())
     ):
+        return [], empty_watch
+    if deadline is not None and time.monotonic() >= deadline:
+        if stats_out is not None:
+            stats_out.update({"total_sessions": 0, "processed_sessions": 0, "truncated": True})
         return [], empty_watch
     open_turns = _open_turn_session_ids(conn, tables, indexes=indexes)
     has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
@@ -835,15 +845,24 @@ def _compute_thinking_session_rules(
         ).order_by(agent_sessions.c.id)
     ).mappings().all()
 
+    total_sessions = len(session_rows)
+    iter_rows = _strided_order(list(session_rows)) if deadline is not None else session_rows
+    processed_rows: list[Any] = []
+    truncated = False
+
     whole_eligible: set[str] = set()
     compaction_floors: dict[str, Optional[int]] = {}
     open_turn_sessions: set[str] = set()
     live_fork_children: list[tuple[str, str]] = []
     all_fork_children: list[tuple[str, str]] = []
 
-    for row in session_rows:
+    for row in iter_rows:
         if cancel_event is not None and cancel_event.is_set():
             return [], empty_watch
+        if deadline is not None and time.monotonic() >= deadline:
+            truncated = True
+            break
+        processed_rows.append(row)
         sid = str(row["id"])
         meta_raw = str(row["metadata_json"] or "")
         if "fork_source_session_id" in meta_raw:
@@ -876,8 +895,9 @@ def _compute_thinking_session_rules(
 
     # Index pre-existing fork children (dormant or live) by ancestor so
     # _flush_thinking_batch only checks batch-scoped PKs under the write lock.
+    # Read-only planning omits this loop via include_fork_watch=False.
     watched_children_by_ancestor: dict[str, set[str]] = {}
-    if all_fork_children:
+    if include_fork_watch and all_fork_children:
         from storage.agent_transcript import TranscriptError, _ancestry
 
         for child_id, meta_raw in all_fork_children:
@@ -902,13 +922,14 @@ def _compute_thinking_session_rules(
             compaction_floors=compaction_floors,
             has_compaction_index=has_compaction_index,
             has_events_table=has_events_table,
+            deadline=deadline,
         )
-        if live_fork_children
+        if live_fork_children and (deadline is None or time.monotonic() < deadline)
         else {}
     )
 
     rules: list[_SessionThinkingRule] = []
-    for row in session_rows:
+    for row in processed_rows:
         if cancel_event is not None and cancel_event.is_set():
             return [], empty_watch
         sid = str(row["id"])
@@ -929,6 +950,14 @@ def _compute_thinking_session_rules(
         effective = floor if cap is None else min(floor, cap)
         if effective > 1:
             rules.append(_SessionThinkingRule(sid, strip_all=False, strip_before_seq=effective))
+    if stats_out is not None:
+        stats_out.update(
+            {
+                "total_sessions": total_sessions,
+                "processed_sessions": len(processed_rows),
+                "truncated": truncated,
+            }
+        )
     return rules, _ForkWatchState(
         snapshot_max_rowid=snapshot_max_rowid,
         sentinel_id=sentinel_id,
@@ -1178,7 +1207,8 @@ def plan_slim(
     cutoff_text = _iso(cutoff)
     started = time.monotonic()
     overall_deadline = started + float(max_seconds) if max_seconds is not None else None
-    pass_a_deadline = started + float(max_seconds) * 0.55 if max_seconds is not None else None
+    prep_deadline = started + float(max_seconds) * 0.25 if max_seconds is not None else None
+    pass_a_deadline = started + float(max_seconds) * 0.65 if max_seconds is not None else None
     estimated = False
 
     with engine.connect() as conn:
@@ -1193,8 +1223,19 @@ def plan_slim(
             conn, tables, orphans, int(stats.get("page_size") or 4096)
         )
 
-        # Pass A preview (bounded per eligible session via indexed keyset pagination).
-        rules, _fork_watch = _compute_thinking_session_rules(conn, cutoff=cutoff, tables=tables, indexes=indexes)
+        # Pass A preview (deadline-bounded rule prep + indexed keyset pagination).
+        prep_stats: dict[str, Any] = {}
+        rules, _fork_watch = _compute_thinking_session_rules(
+            conn,
+            cutoff=cutoff,
+            tables=tables,
+            indexes=indexes,
+            deadline=prep_deadline,
+            include_fork_watch=False,
+            stats_out=prep_stats,
+        )
+        if prep_stats.get("truncated"):
+            estimated = True
         thinking_rows = 0
         thinking_bytes = 0
         thinking_sessions_with_hits = 0
@@ -1237,6 +1278,16 @@ def plan_slim(
             elif pass_a_truncated:
                 estimated = True
 
+        total_sessions = int(prep_stats.get("total_sessions") or 0)
+        processed_sessions = int(prep_stats.get("processed_sessions") or 0)
+        if prep_stats.get("truncated") and 0 < processed_sessions < total_sessions:
+            prep_scale = total_sessions / processed_sessions
+            thinking_rows = round(thinking_rows * prep_scale)
+            thinking_bytes = round(thinking_bytes * prep_scale)
+            thinking_sessions_with_hits = min(
+                total_sessions, round(thinking_sessions_with_hits * prep_scale)
+            )
+
         # Pass B preview (read-only scans in bounded chunks).
         cache_rows = 0
         cache_bytes = 0
@@ -1248,7 +1299,7 @@ def plan_slim(
         if backfill["eligible"]:
             if "messages" in tables:
                 pass_b1_deadline = (
-                    min(overall_deadline, time.monotonic() + float(max_seconds) * 0.30)
+                    min(overall_deadline, time.monotonic() + float(max_seconds) * 0.25)
                     if overall_deadline is not None and max_seconds is not None
                     else None
                 )

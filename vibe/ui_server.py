@@ -9357,6 +9357,7 @@ def _default_storage_compact_job() -> dict[str, Any]:
 _STORAGE_SLIM_ONLINE_DB_KEY: str | None = None
 _STORAGE_SLIM_ONLINE_JOB: dict[str, Any] = _default_storage_online_job()
 _STORAGE_SLIM_ONLINE_CANCEL_EVENT: threading.Event | None = None
+_STORAGE_SLIM_ONLINE_THREAD: threading.Thread | None = None
 
 
 def _storage_db_key(db_path: Path) -> str:
@@ -9603,21 +9604,26 @@ def _get_storage_slim_status(*, force_refresh: bool = False) -> dict[str, Any]:
             continue
 
         assert my_event is not None
+        fresh_snapshot: dict[str, Any] | None = None
+        fresh_scanned_at: str | None = None
         try:
             fresh_snapshot = _scan_storage_slim_snapshot(db_path, fast_only=False)
             fresh_scanned_at = _storage_now_iso()
         finally:
             with _STORAGE_SLIM_LOCK:
+                if (
+                    fresh_snapshot is not None
+                    and fresh_scanned_at is not None
+                    and _STORAGE_SLIM_CACHE_GENERATION == scan_gen
+                ):
+                    _STORAGE_SLIM_CACHE_ENTRY = {
+                        "db_key": db_key,
+                        "scanned_at_monotonic": time.monotonic(),
+                        "scanned_at": fresh_scanned_at,
+                        "snapshot": fresh_snapshot,
+                    }
                 _STORAGE_SLIM_SCAN_IN_FLIGHT.pop(db_key, None)
                 my_event.set()
-        with _STORAGE_SLIM_LOCK:
-            if _STORAGE_SLIM_CACHE_GENERATION == scan_gen:
-                _STORAGE_SLIM_CACHE_ENTRY = {
-                    "db_key": db_key,
-                    "scanned_at_monotonic": time.monotonic(),
-                    "scanned_at": fresh_scanned_at,
-                    "snapshot": fresh_snapshot,
-                }
         snapshot = dict(fresh_snapshot)
         scanned_at = fresh_scanned_at
 
@@ -9744,10 +9750,42 @@ def _run_storage_online_slim_worker(
     finally:
         if engine is not None:
             engine.dispose()
+        with _STORAGE_SLIM_LOCK:
+            if _STORAGE_SLIM_ONLINE_JOB.get("job_id") == job_id:
+                global _STORAGE_SLIM_ONLINE_THREAD
+                _STORAGE_SLIM_ONLINE_THREAD = None
+
+
+def drain_storage_slimming_on_shutdown(*, timeout_seconds: float = 5.0) -> bool:
+    """Cancel and drain any active online storage slimming worker before exit.
+
+    Ensures ``sqlite_slimming.run_slim()`` reaches its ``finally`` block and
+    releases its persistent ``state_meta`` lease instead of leaving subsequent
+    slimming or offline compaction blocked as busy for up to an hour.
+    Safe when invoked from ``handle_exit`` (signal context) as well as lifespan
+    shutdown: signals ``cancel_event`` without requiring ``_STORAGE_SLIM_LOCK``.
+    """
+    cancel_event = _STORAGE_SLIM_ONLINE_CANCEL_EVENT
+    worker = _STORAGE_SLIM_ONLINE_THREAD
+    if cancel_event is not None:
+        cancel_event.set()
+    if _STORAGE_SLIM_LOCK.acquire(blocking=False):
+        try:
+            if _STORAGE_SLIM_ONLINE_JOB["status"] == "running":
+                _STORAGE_SLIM_ONLINE_JOB["status"] = "cancelling"
+        finally:
+            _STORAGE_SLIM_LOCK.release()
+    if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+        worker.join(timeout=timeout_seconds)
+        if worker.is_alive():
+            logger.warning("Online storage slimming worker did not exit within %.1fs during shutdown", timeout_seconds)
+            return False
+    return True
 
 
 def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
-    global _STORAGE_SLIM_ONLINE_DB_KEY, _STORAGE_SLIM_ONLINE_JOB, _STORAGE_SLIM_ONLINE_CANCEL_EVENT
+    global _STORAGE_SLIM_ONLINE_DB_KEY, _STORAGE_SLIM_ONLINE_JOB
+    global _STORAGE_SLIM_ONLINE_CANCEL_EVENT, _STORAGE_SLIM_ONLINE_THREAD
     import uuid
 
     db_path = paths.get_sqlite_state_path()
@@ -9776,8 +9814,15 @@ def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
                 )
             job_id = uuid.uuid4().hex[:12]
             cancel_event = threading.Event()
+            worker = threading.Thread(
+                target=_run_storage_online_slim_worker,
+                args=(job_id, db_path, cancel_event),
+                name=f"avibe-storage-slim-{job_id}",
+                daemon=True,
+            )
             _STORAGE_SLIM_ONLINE_DB_KEY = db_key
             _STORAGE_SLIM_ONLINE_CANCEL_EVENT = cancel_event
+            _STORAGE_SLIM_ONLINE_THREAD = worker
             _STORAGE_SLIM_ONLINE_JOB = {
                 "status": "running",
                 "job_id": job_id,
@@ -9792,12 +9837,6 @@ def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
             }
             snapshot = dict(_STORAGE_SLIM_ONLINE_JOB)
 
-    worker = threading.Thread(
-        target=_run_storage_online_slim_worker,
-        args=(job_id, db_path, cancel_event),
-        name=f"avibe-storage-slim-{job_id}",
-        daemon=True,
-    )
     try:
         worker.start()
     except Exception as exc:  # noqa: BLE001
@@ -9806,6 +9845,7 @@ def _start_storage_online_slim() -> tuple[dict[str, Any], int]:
                 _STORAGE_SLIM_ONLINE_JOB["status"] = "failed"
                 _STORAGE_SLIM_ONLINE_JOB["finished_at"] = _storage_now_iso()
                 _STORAGE_SLIM_ONLINE_JOB["error"] = str(exc)
+                _STORAGE_SLIM_ONLINE_THREAD = None
         return ({"ok": False, "code": "slim_start_failed", "error": str(exc)}, 500)
 
     return ({"ok": True, "online_job": snapshot}, 200)
@@ -23913,6 +23953,7 @@ def drain_desktop_backend_installs_on_shutdown() -> None:
 # SIGKILL well before a long-lived stream closes. Exits that set should_exit
 # directly still pass through lifespan shutdown.
 app.add_event_handler("shutdown", drain_desktop_backend_installs_on_shutdown)
+app.add_event_handler("shutdown", drain_storage_slimming_on_shutdown)
 
 
 def _create_ui_server(config):
@@ -23925,6 +23966,7 @@ def _create_ui_server(config):
             broker.close_all()
             super().handle_exit(sig, frame)
             drain_desktop_backend_installs_on_shutdown()
+            drain_storage_slimming_on_shutdown()
 
     return _UIServer(config)
 
