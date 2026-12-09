@@ -4,10 +4,14 @@ This module owns three zero-feature-loss storage reclamation passes:
 
 * Pass A — Strip dead ``thinking.signature`` blobs from ``messages.content_json``
   only for pre-compaction context rows (strictly before the session's latest
-  clean compaction ``first_kept_seq``) or archived / stale background sessions
-  with no open turns and no live forked descendants. Redacted thinking blocks
-  (``redacted=True``), text/tool_call blocks, and ``context_compaction`` rows
-  are never modified.
+  clean compaction ``first_kept_seq`` on settled sessions with no open turns)
+  or archived / stale background sessions with no open turns and no live forked
+  descendants. Redacted thinking blocks (``redacted=True``), text/tool_call
+  blocks, and ``context_compaction`` rows are never modified.
+  Known-by-design: product forks always cut at the settled head (past the
+  latest clean compaction) and existing live forked descendants are protected;
+  the internal-only ``as_of`` fork parameter has no product callers, and
+  unsigned ``ThinkingBlock`` rows still deserialize and degrade gracefully.
 * Pass B — Historical Epoch-3/4 compact backfill (only when the stored
   ``compatibility_epoch`` is supported and ``>= 3`` and the compact tables
   exist):
@@ -33,15 +37,16 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Collection, Optional
 
-from sqlalchemy import Engine, select, text
+from sqlalchemy import Engine, bindparam, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -54,7 +59,6 @@ from storage.models import (
     agent_events,
     agent_sessions,
     messages,
-    session_turns,
     skill_catalogs,
     state_meta,
     vault_audit,
@@ -92,7 +96,10 @@ _REQUIRED_COMPACT_TABLES = frozenset(
 )
 _AUDIT_ACCESS_SNAPSHOT_KEY = "_resource_access_snapshot"
 _AUTO_VACUUM_MODES: dict[int, str] = {0: "NONE", 1: "FULL", 2: "INCREMENTAL"}
-_OPEN_TURN_STATES = ("waiting", "starting", "active")
+_OPEN_TURN_QUERIES: tuple[tuple[str, str], ...] = (
+    ("uq_session_turns_live_session", "state IN ('starting', 'active')"),
+    ("uq_session_turns_waiting_successor", "state = 'waiting'"),
+)
 
 
 def validate_inactive_background_days(value: Any, *, field: str = "inactive background days") -> int:
@@ -249,13 +256,22 @@ def run_incremental_vacuum(
                     "auto_vacuum_mode": "INCREMENTAL",
                     "reclaimed_pages": 0,
                 }
-            conn.exec_driver_sql(f"PRAGMA incremental_vacuum({max_pages})")
+            # SQLite's ``PRAGMA incremental_vacuum(N)`` yields between pages;
+            # SQLAlchemy's ``exec_driver_sql`` closes 0-column statements after
+            # a single step. Step the raw DBAPI cursor to completion so up to
+            # ``max_pages`` pages are actually reclaimed.
+            raw_conn = conn.connection.driver_connection
+            cursor = raw_conn.execute(f"PRAGMA incremental_vacuum({max_pages})")
+            try:
+                cursor.fetchall()
+            finally:
+                cursor.close()
             freelist_after = int(conn.exec_driver_sql("PRAGMA freelist_count").scalar() or 0)
             reclaimed_pages = max(freelist_before - freelist_after, 0)
             if reclaimed_pages > 0:
                 try:
                     conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)")
-                except OperationalError:
+                except (OperationalError, sqlite3.OperationalError):
                     pass
             return {
                 "status": "reclaimed" if reclaimed_pages > 0 else "no_change",
@@ -265,7 +281,7 @@ def run_incremental_vacuum(
                 "freelist_after": freelist_after,
                 "reclaimed_pages": reclaimed_pages,
             }
-    except OperationalError as exc:
+    except (OperationalError, sqlite3.OperationalError) as exc:
         return {
             "status": "deferred",
             "reason": f"incremental_vacuum_failed: {exc.__class__.__name__}",
@@ -378,15 +394,42 @@ class _SessionThinkingRule:
     strip_before_seq: Optional[int]
 
 
-def _open_turn_session_ids(conn: Connection, tables: set[str]) -> set[str]:
+def _open_turn_session_ids(
+    conn: Connection,
+    tables: set[str],
+    *,
+    session_ids: Optional[Collection[str]] = None,
+    indexes: Optional[set[str]] = None,
+) -> set[str]:
+    """Find sessions with a live or waiting turn via the partial unique indexes.
+
+    Splitting ``('starting', 'active')`` and ``'waiting'`` lets SQLite use
+    ``uq_session_turns_live_session`` and ``uq_session_turns_waiting_successor``
+    instead of scanning turn history. When ``session_ids`` is given, the lookup
+    is restricted to those exact batch sessions.
+    """
     if "session_turns" not in tables:
         return set()
-    rows = conn.execute(
-        select(session_turns.c.session_id)
-        .where(session_turns.c.state.in_(_OPEN_TURN_STATES))
-        .distinct()
-    ).scalars()
-    return {str(sid) for sid in rows if sid}
+    scoped_ids: Optional[list[str]] = None
+    if session_ids is not None:
+        scoped_ids = sorted({str(sid) for sid in session_ids if sid})
+        if not scoped_ids:
+            return set()
+    present_indexes = indexes if indexes is not None else _existing_indexes(conn)
+    found: set[str] = set()
+    for index_name, predicate in _OPEN_TURN_QUERIES:
+        hint = f"INDEXED BY {index_name} " if index_name in present_indexes else ""
+        if scoped_ids is not None:
+            stmt = text(
+                f"SELECT session_id FROM session_turns {hint}"
+                f"WHERE {predicate} AND session_id IN :sids"
+            ).bindparams(bindparam("sids", expanding=True))
+            rows = conn.execute(stmt, {"sids": scoped_ids}).scalars()
+        else:
+            stmt = text(f"SELECT session_id FROM session_turns {hint}WHERE {predicate}")
+            rows = conn.execute(stmt).scalars()
+        found.update(str(sid) for sid in rows if sid)
+    return found
 
 
 def _latest_clean_compaction_floor(
@@ -462,7 +505,7 @@ def _compute_thinking_session_rules(
     """Compute per-session stripping boundaries with active-fork protection."""
     if "agent_sessions" not in tables or "messages" not in tables:
         return []
-    open_turns = _open_turn_session_ids(conn, tables)
+    open_turns = _open_turn_session_ids(conn, tables, indexes=indexes)
     has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
     has_events_table = "agent_events" in tables
 
@@ -480,11 +523,14 @@ def _compute_thinking_session_rules(
 
     whole_eligible: set[str] = set()
     compaction_floors: dict[str, Optional[int]] = {}
+    open_turn_sessions: set[str] = set()
     live_fork_children: list[str] = []
 
     for row in session_rows:
         sid = str(row["id"])
         has_open_turn = sid in open_turns or str(row["agent_status"] or "") == "running"
+        if has_open_turn:
+            open_turn_sessions.add(sid)
         status = str(row["status"] or "")
         visibility = str(row["visibility"] or "")
         activity_dt = _parse_iso(row["last_active_at"]) or _parse_iso(row["updated_at"])
@@ -530,6 +576,10 @@ def _compute_thinking_session_rules(
     rules: list[_SessionThinkingRule] = []
     for row in session_rows:
         sid = str(row["id"])
+        if sid in open_turn_sessions:
+            # Never strip while a turn is in flight: a live user fork trims the
+            # active turn and could land before a compaction written inside it.
+            continue
         cap = ancestor_caps.get(sid)
         if sid in whole_eligible:
             if cap is None:
@@ -1006,36 +1056,44 @@ def _flush_thinking_batch(
     state: _RunState,
     *,
     cutoff: datetime,
+    tables: set[str],
+    indexes: set[str],
 ) -> tuple[int, int]:
     """Re-read by PK and strip non-redacted thinking signatures in one short write tx."""
     if not batch:
         return 0, 0
     ids = [item[0] for item in batch]
     rules_by_id = {item[0]: (item[1], item[2], item[3]) for item in batch}
+    batch_sids = {item[1] for item in batch}
     whole_sids = {item[1] for item in batch if item[2]}
     modified = 0
     saved_bytes = 0
     ownership = True
     with engine.begin() as conn:
         reserve_write_lock(conn)
-        # Re-check open turns and session state for whole-session targets inside the write snapshot.
-        open_sessions = _open_turn_session_ids(conn, _existing_tables(conn)) if whole_sids else set()
+        # Re-check open turns and session state strictly for batch sessions via
+        # the partial unique indexes (never scans session_turns history).
+        open_sessions = _open_turn_session_ids(
+            conn, tables, session_ids=batch_sids, indexes=indexes
+        )
+        running_sessions: set[str] = set()
         still_whole_eligible: set[str] = set()
-        if whole_sids:
-            sess_rows = conn.execute(
-                select(
-                    agent_sessions.c.id,
-                    agent_sessions.c.status,
-                    agent_sessions.c.visibility,
-                    agent_sessions.c.agent_status,
-                    agent_sessions.c.last_active_at,
-                    agent_sessions.c.updated_at,
-                ).where(agent_sessions.c.id.in_(whole_sids))
-            ).mappings().all()
-            for srow in sess_rows:
-                sid_val = str(srow["id"])
-                if sid_val in open_sessions or str(srow["agent_status"] or "") == "running":
-                    continue
+        sess_rows = conn.execute(
+            select(
+                agent_sessions.c.id,
+                agent_sessions.c.status,
+                agent_sessions.c.visibility,
+                agent_sessions.c.agent_status,
+                agent_sessions.c.last_active_at,
+                agent_sessions.c.updated_at,
+            ).where(agent_sessions.c.id.in_(batch_sids))
+        ).mappings().all()
+        for srow in sess_rows:
+            sid_val = str(srow["id"])
+            if sid_val in open_sessions or str(srow["agent_status"] or "") == "running":
+                running_sessions.add(sid_val)
+                continue
+            if sid_val in whole_sids:
                 is_archived = str(srow["status"] or "") == "archived"
                 activity_dt = _parse_iso(srow["last_active_at"]) or _parse_iso(srow["updated_at"])
                 is_stale_bg = (
@@ -1052,7 +1110,7 @@ def _flush_thinking_batch(
         ).all()
         for row_id, sid, ctx_seq, content_json in rows:
             expected_sid, strip_all, strip_before = rules_by_id[str(row_id)]
-            if str(sid or "") != expected_sid:
+            if str(sid or "") != expected_sid or expected_sid in running_sessions:
                 continue
             if strip_all:
                 if expected_sid not in still_whole_eligible:
@@ -1137,6 +1195,8 @@ def _run_pass_a_thinking(
     state: _RunState,
     *,
     cutoff: datetime,
+    tables: set[str],
+    indexes: set[str],
 ) -> dict[str, int]:
     modified_rows = 0
     saved_bytes = 0
@@ -1163,7 +1223,9 @@ def _run_pass_a_thinking(
                     continue
                 pending.append((row_id, rule.session_id, rule.strip_all, rule.strip_before_seq))
                 if len(pending) >= state.batch_rows:
-                    m, s = _flush_thinking_batch(engine, pending, state, cutoff=cutoff)
+                    m, s = _flush_thinking_batch(
+                        engine, pending, state, cutoff=cutoff, tables=tables, indexes=indexes
+                    )
                     modified_rows += m
                     saved_bytes += s
                     pending = []
@@ -1172,7 +1234,9 @@ def _run_pass_a_thinking(
             if done:
                 break
     if pending and not state.stop_requested():
-        m, s = _flush_thinking_batch(engine, pending, state, cutoff=cutoff)
+        m, s = _flush_thinking_batch(
+            engine, pending, state, cutoff=cutoff, tables=tables, indexes=indexes
+        )
         modified_rows += m
         saved_bytes += s
     return {"modified_rows": modified_rows, "saved_bytes": saved_bytes}
@@ -1655,7 +1719,9 @@ def run_slim(
                 read_conn, cutoff=cutoff, tables=tables, indexes=indexes
             )
 
-        thinking_res = _run_pass_a_thinking(engine, thinking_rules, state, cutoff=cutoff)
+        thinking_res = _run_pass_a_thinking(
+            engine, thinking_rules, state, cutoff=cutoff, tables=tables, indexes=indexes
+        )
 
         cache_res = {"modified_rows": 0, "saved_bytes": 0}
         skill_res = {"modified_rows": 0, "saved_bytes": 0}

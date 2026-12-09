@@ -369,6 +369,24 @@ def test_pass_a_strips_dead_thinking_signatures_and_preserves_live_and_redacted(
             metadata={"fork_source_session_id": "ses_fork_parent", "fork_source_context_seq": 5},
         )
 
+        # 7. Compacted active session with an in-flight running turn -> skipped until settled!
+        _insert_session(
+            conn,
+            "ses_compacted_running",
+            status="active",
+            visibility="foreground",
+            agent_status="running",
+            last_active_at=recent_at,
+        )
+        _insert_message(
+            conn,
+            "m_running_pre",
+            "ses_compacted_running",
+            context_seq=2,
+            content_json=_response_content_json(thinking_sig="SIG_RUNNING_PRE_" + "j" * 400),
+        )
+        _insert_compaction(conn, "ev_cmp_run", "ses_compacted_running", context_seq=6, first_kept_seq=5)
+
     plan = sqlite_slimming.plan_slim(engine, inactive_background_days=30, now=_NOW)
     assert plan["categories"]["thinking_signatures"]["eligible_rows"] == 3
     assert plan["categories"]["thinking_signatures"]["eligible_sessions"] == 3
@@ -409,8 +427,8 @@ def test_pass_a_strips_dead_thinking_signatures_and_preserves_live_and_redacted(
         transcript, _pubs = agent_runtime_transcript.read_runtime(conn, "ses_compacted")
         assert any(e.row_id == "m_post" for e in transcript.entries)
 
-        # Kept window, post-compaction, open-turn stale bg, recent bg, and fork parent all preserved!
-        for preserved_id in ("m_kept_window", "m_post", "m_stale_open", "m_recent_bg", "m_fork_parent"):
+        # Kept window, post-compaction, open-turn stale bg, recent bg, fork parent, and running compacted session preserved!
+        for preserved_id in ("m_kept_window", "m_post", "m_stale_open", "m_recent_bg", "m_fork_parent", "m_running_pre"):
             parsed = message_from_dict(json.loads(rows[preserved_id]["content_json"])["model"]["message"])
             tbs = [b for b in parsed.content if isinstance(b, ThinkingBlock)]
             assert tbs[0].signature is not None, preserved_id
@@ -915,3 +933,47 @@ def test_offline_compact_defers_on_low_disk_without_dropping_orphan_indexes(slim
     with engine.connect() as conn:
         assert "ix_background_runs_status" in sqlite_slimming._orphan_legacy_indexes_present(conn)
         assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
+
+
+def test_incremental_vacuum_steps_full_page_budget_and_open_turn_plan_uses_partial_indexes(slim_db) -> None:
+    engine, _ = slim_db
+    # 1. Pin EXPLAIN QUERY PLAN for the in-transaction open-turn check so it
+    # never scans session_turns history while holding SQLite's write lock.
+    with engine.connect() as conn:
+        for index_name, predicate in sqlite_slimming._OPEN_TURN_QUERIES:
+            plan = [
+                str(row[3])
+                for row in conn.exec_driver_sql(
+                    f"EXPLAIN QUERY PLAN SELECT session_id FROM session_turns "
+                    f"INDEXED BY {index_name} WHERE {predicate} AND session_id IN ('s1', 's2')"
+                ).fetchall()
+            ]
+            assert any("SEARCH session_turns USING" in step and index_name in step for step in plan), plan
+
+    # 2. Switch DB to INCREMENTAL, allocate >100 free pages, and verify a single
+    # run_incremental_vacuum(max_pages=50) reclaims all 50 pages (not just 1).
+    res = sqlite_slimming.run_slim(engine, compact=True, free_space_margin_bytes=0, now=_NOW)
+    assert res["compaction"]["auto_vacuum_after"] == 2
+
+    with engine.begin() as conn:
+        for i in range(150):
+            agent_events_service.append(
+                conn,
+                scope_id=None,
+                session_id=None,
+                platform="avibe",
+                event_type="tool_call",
+                text=f"inc-{i}-" + "V" * 4000,
+                visibility="trace",
+            )
+    with engine.begin() as conn:
+        conn.execute(agent_events.delete().where(agent_events.c.event_type == "tool_call"))
+
+    with engine.connect() as conn:
+        freelist_before = int(conn.exec_driver_sql("PRAGMA freelist_count").scalar() or 0)
+    assert freelist_before >= 100
+
+    inc = sqlite_slimming.run_incremental_vacuum(engine, max_pages=50)
+    assert inc["status"] == "reclaimed"
+    assert inc["reclaimed_pages"] == 50
+    assert inc["freelist_after"] == freelist_before - 50
