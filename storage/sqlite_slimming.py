@@ -613,6 +613,24 @@ def count_running_agents(
     return len(_open_turn_session_ids(conn, present_tables, indexes=indexes))
 
 
+def _logical_database_bytes(db_path: Path) -> int:
+    """Return SQLite's logical database size (``page_count * page_size``) read-only."""
+    if not db_path.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+    except (sqlite3.Error, OSError, ValueError):
+        return 0
+    try:
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0] or 0)
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+        return max(0, page_size * page_count)
+    except (sqlite3.Error, TypeError, ValueError, IndexError):
+        return 0
+    finally:
+        conn.close()
+
+
 def compact_disk_space_preflight(
     db_path: Path,
     *,
@@ -622,16 +640,19 @@ def compact_disk_space_preflight(
 ) -> dict[str, Any]:
     """Check whether free disk space satisfies offline ``VACUUM`` requirements.
 
-    Shared by ``_offline_compact``, ``GET /api/storage/slim``, and
-    ``POST /api/storage/slim/compact`` so threshold calculations never drift.
+    Uses the logical SQLite size (``max(file_bytes, page_count * page_size)``)
+    so WAL-resident growth is accounted for consistently across
+    ``_offline_compact``, ``GET /api/storage/slim``, and
+    ``POST /api/storage/slim/compact``.
     """
     if database_bytes is not None:
         db_bytes = max(int(database_bytes), 0)
     else:
         try:
-            db_bytes = db_path.stat().st_size if db_path.exists() else 0
+            file_bytes = db_path.stat().st_size if db_path.exists() else 0
         except OSError:
-            db_bytes = 0
+            file_bytes = 0
+        db_bytes = max(file_bytes, _logical_database_bytes(db_path))
     wal_bytes = _wal_size(db_path)
     effective_db_bytes = max(db_bytes, 1)
     required_bytes = 2 * effective_db_bytes + wal_bytes + free_space_margin_bytes
@@ -1546,7 +1567,7 @@ def build_storage_status_snapshot(
         file_bytes = db_path.stat().st_size if db_path.exists() else 0
     except OSError:
         file_bytes = 0
-    db_bytes = file_bytes if file_bytes > 0 else int(stats.get("database_bytes") or 0)
+    db_bytes = max(file_bytes, int(stats.get("database_bytes") or 0))
     preflight = compact_disk_space_preflight(
         db_path,
         database_bytes=db_bytes,
@@ -1693,7 +1714,7 @@ def _scan_cache_baseline_candidates(
     ordered_windows = _strided_order(windows) if deadline is not None else windows
     cache_rows = 0
     cache_bytes = 0
-    scanned_windows = 0
+    scanned_windows = 0.0
     truncated = False
     for w_lo, w_hi in ordered_windows:
         if deadline is not None and time.monotonic() >= deadline:
@@ -1706,13 +1727,22 @@ def _scan_cache_baseline_candidates(
                 truncated = True
                 break
             raise
-        for _row_id, _session_id, content_json in rows:
+        row_count = len(rows)
+        for row_idx, (_row_id, _session_id, content_json) in enumerate(rows):
+            if deadline is not None and time.monotonic() >= deadline:
+                truncated = True
+                if row_count > 0:
+                    scanned_windows += row_idx / row_count
+                break
             stripped = _strip_cache_baselines_from_json(str(content_json))
             if stripped is not None:
                 cache_rows += 1
                 cache_bytes += stripped[2]
-        scanned_windows += 1
-    if truncated and scanned_windows > 0 and scanned_windows < len(ordered_windows):
+        else:
+            scanned_windows += 1.0
+        if truncated:
+            break
+    if truncated and scanned_windows > 0.0 and scanned_windows < len(ordered_windows):
         scale = len(ordered_windows) / scanned_windows
         return round(cache_rows * scale), round(cache_bytes * scale), True
     return cache_rows, cache_bytes, truncated

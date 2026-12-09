@@ -1141,3 +1141,134 @@ def test_status_snapshot_clamps_reclaimable_bytes_to_db_bytes(slim_api, monkeypa
         assert sum(item["bytes"] for item in snap["breakdown"]) <= snap["db_bytes"]
     finally:
         engine.dispose()
+
+
+def test_compact_disk_space_preflight_uses_logical_database_size_under_wal(tmp_path):
+    wal_db = tmp_path / "wal_growth.sqlite"
+    conn = sqlite3.connect(str(wal_db))
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA wal_autocheckpoint = 0")
+        conn.execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)")
+        # Write ~1 MiB into WAL without checkpointing into main file.
+        conn.executemany("INSERT INTO blobs (body) VALUES (?)", [("X" * 16384,) for _ in range(80)])
+        conn.commit()
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        logical_bytes = page_size * page_count
+        file_bytes = wal_db.stat().st_size
+        assert logical_bytes > file_bytes * 4
+
+        preflight = sqlite_slimming.compact_disk_space_preflight(
+            wal_db,
+            disk_usage=lambda _p: SimpleNamespace(total=10**12, used=0, free=10**12),
+        )
+        assert preflight["db_bytes"] == logical_bytes
+        expected_required = 2 * logical_bytes + preflight["wal_bytes"] + sqlite_slimming.VACUUM_FREE_SPACE_MARGIN_BYTES
+        assert preflight["disk_required_bytes"] == expected_required
+    finally:
+        conn.close()
+
+
+def test_scan_cache_baseline_candidates_enforces_deadline_inside_row_loop(slim_api, monkeypatch):
+    _connect, db_path = slim_api
+    # Seed 4 cache-bearing rows in a single rowid window.
+    engine = db.create_sqlite_engine(db_path=db_path)
+    try:
+        stamp = _iso(_NOW)
+        with engine.begin() as conn:
+            conn.execute(
+                agent_sessions.insert().values(
+                    id="ses_cache_deadline",
+                    scope_id=None,
+                    agent_id=None,
+                    agent_name="vibey",
+                    agent_backend="vibey",
+                    agent_variant="vibey",
+                    session_anchor="anchor-ses_cache_deadline",
+                    native_session_id="native-ses_cache_deadline",
+                    title="Cache deadline",
+                    status="active",
+                    visibility="foreground",
+                    pinned=0,
+                    agent_status="idle",
+                    metadata_json="{}",
+                    created_at=stamp,
+                    updated_at=stamp,
+                    last_active_at=stamp,
+                )
+            )
+            for idx in range(4):
+                payload = json.dumps(
+                    {
+                        "model": {
+                            "version": 1,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": f"reply {idx}"}],
+                                "origin": {"provider": "anthropic", "api": "anthropic", "model": "claude-sonnet"},
+                                "stop_reason": "stop",
+                            },
+                            "cache": {
+                                "version": 1,
+                                "started_at": 2000.0 + idx,
+                                "provider": "anthropic",
+                                "protocol": "anthropic",
+                                "model": "claude-sonnet",
+                                "source_id": "src_12345678",
+                                "via_hub": False,
+                                "route": "r" * 64,
+                                "route_hashes": ["h" * 64 for _ in range(9)],
+                                "prefix": [["sys", 0, 128], ["u1", 1, 2048]],
+                                "tool_hashes": {"read": "t" * 64, "write": "u" * 64},
+                                "context_seq": idx + 1,
+                                "lifetime_s": 300,
+                                "input_tokens": 1200,
+                                "causes": [],
+                                "writes_by_ttl": {},
+                                "cache_write_basis": "reported",
+                            },
+                        }
+                    }
+                )
+                conn.execute(
+                    messages.insert().values(
+                        id=f"msg_cache_dl_{idx:02d}",
+                        scope_id=None,
+                        session_id="ses_cache_deadline",
+                        platform="avibe",
+                        author="agent",
+                        type="assistant",
+                        content_text=f"reply {idx}",
+                        content_json=payload,
+                        metadata_json="{}",
+                        created_at=stamp,
+                        updated_at=stamp,
+                        context_seq=idx + 1,
+                    )
+                )
+
+        # Advance clock past deadline after transforming the first 2 rows inside the window.
+        transforms = {"count": 0}
+        real_strip = sqlite_slimming._strip_cache_baselines_from_json
+        clock = {"now": 100.0}
+
+        def counting_strip(raw_json):
+            transforms["count"] += 1
+            if transforms["count"] >= 2:
+                clock["now"] = 200.0
+            return real_strip(raw_json)
+
+        monkeypatch.setattr(sqlite_slimming, "_strip_cache_baselines_from_json", counting_strip)
+        monkeypatch.setattr(sqlite_slimming.time, "monotonic", lambda: clock["now"])
+
+        with engine.connect() as conn:
+            est_rows, est_bytes, estimated = sqlite_slimming._scan_cache_baseline_candidates(
+                conn, deadline=150.0
+            )
+        assert estimated is True
+        assert transforms["count"] == 2
+        assert est_rows == 4
+        assert est_bytes > 0
+    finally:
+        engine.dispose()
