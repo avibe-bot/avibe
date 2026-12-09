@@ -1539,6 +1539,39 @@ def test_runtime_map_propagates_dynamic_imports_and_nested_subprocess_launchers(
     assert "tests/test_leaf_d.py" in plan4d.selected_files
     assert "tests/test_inline_child.py" in plan4d.selected_files
 
+    # Also verify: (e) shell-form subprocess `-m` invocation (`sys.executable + " -m core.shell_worker"`).
+    repo5 = _make_mini_repo(tmp_path / "shell_dash_m")
+    _write(repo5, "core/leaf_e.py", "E = 5\n")
+    _write(repo5, "core/shell_worker.py", "from core.leaf_e import E\nprint(E)\n")
+    _write(
+        repo5,
+        "core/shell_launcher.py",
+        "import subprocess, sys\n"
+        "def run_shell():\n"
+        "    return subprocess.check_output(sys.executable + ' -m core.shell_worker', shell=True)\n",
+    )
+    _write(repo5, "tests/test_leaf_e.py", "from core.leaf_e import E\ndef test_e():\n    assert E == 5\n")
+    _write(
+        repo5,
+        "tests/test_shell_launcher.py",
+        "from core.shell_launcher import run_shell\ndef test_sl():\n    assert callable(run_shell)\n",
+    )
+    disc5 = sorted(p.relative_to(repo5).as_posix() for p in discover_unit_test_files(repo5 / "tests"))
+    _write_runtime_map(
+        repo5,
+        measured=disc5,
+        module_to_tests={
+            "core/leaf_e.py": ["tests/test_leaf_e.py"],
+            "core/shell_launcher.py": ["tests/test_shell_launcher.py"],
+        },
+    )
+    plan5 = select_unit_tests(
+        mode="PR", portfolio=True, unit_job_route="run", scope=_scope("core/leaf_e.py"), repo_root=repo5
+    )
+    assert plan5.mode == "selected", plan5.reason
+    assert "tests/test_leaf_e.py" in plan5.selected_files
+    assert "tests/test_shell_launcher.py" in plan5.selected_files
+
 
 def test_real_repo_runtime_map_integrity_and_hybrid_selection() -> None:
     """Checked-in runtime map validates cleanly and unlocks bounded product files while failing closed on hubs."""

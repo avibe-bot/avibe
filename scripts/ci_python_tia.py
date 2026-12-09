@@ -244,9 +244,15 @@ _REPO_DOTTED_MOD_RE = re.compile(
 _INLINE_IMPORT_RE = re.compile(
     r"\b(?:from|import)\s+((?:core|modules|vibe|storage|config|ios|scripts)\.[A-Za-z_][A-Za-z0-9_.]*)"
 )
+_INLINE_IMPORT_LIST_RE = re.compile(
+    r"\bimport\s+([A-Za-z0-9_.,\s]+)"
+)
 _INLINE_FROM_IMPORT_RE = re.compile(
     r"\bfrom\s+((?:core|modules|vibe|storage|config|ios|scripts)(?:\.[A-Za-z_][A-Za-z0-9_.]*)?)"
-    r"\s+import\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"\s+import\s+\(?([A-Za-z0-9_,\s]+)\)?"
+)
+_INLINE_DASH_M_RE = re.compile(
+    r"(?:^|[\s'\"])-m\s+['\"]?((?:core|modules|vibe|storage|config|ios|scripts)(?:\.[A-Za-z_][A-Za-z0-9_.]*)?)"
 )
 _SCENARIO_TEST_CITE_RE = re.compile(r"tests/[A-Za-z0-9_./-]+\.py")
 
@@ -625,6 +631,21 @@ def _build_dependency_graphs(
                         (exec_target, "full")
                     )
 
+        def _record_dash_m_target(mod_name: str) -> None:
+            exact_target = module_to_file.get(mod_name)
+            if exact_target is None:
+                return
+            if PurePosixPath(exact_target).name == "__init__.py":
+                # `python -m pkg` initializes `pkg/__init__.py` and
+                # executes `pkg/__main__.py` per runpy.
+                pkg_main = PurePosixPath(exact_target).with_name("__main__.py").as_posix()
+                if pkg_main in all_targets:
+                    _record_exec_module(mod_name, pkg_main)
+                else:
+                    _record_exec_module(mod_name, exact_target)
+            else:
+                _record_exec_module(mod_name, exact_target)
+
         # ast.walk traverses in BFS order, so parent Module/ClassDef/FunctionDef
         # nodes register their docstring ast.Constant ids before those constants
         # are visited.
@@ -664,18 +685,7 @@ def _build_dependency_graphs(
                         and isinstance(nxt.value, str)
                     ):
                         resolved = _resolve_mod(nxt.value)
-                        exact_target = module_to_file.get(nxt.value)
-                        if exact_target is not None:
-                            if PurePosixPath(exact_target).name == "__init__.py":
-                                # `python -m pkg` initializes `pkg/__init__.py` and
-                                # executes `pkg/__main__.py` per runpy.
-                                pkg_main = PurePosixPath(exact_target).with_name("__main__.py").as_posix()
-                                if pkg_main in all_targets:
-                                    _record_exec_module(nxt.value, pkg_main)
-                                else:
-                                    _record_exec_module(nxt.value, exact_target)
-                            else:
-                                _record_exec_module(nxt.value, exact_target)
+                        _record_dash_m_target(nxt.value)
                         all_deps.update(resolved)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 # CI routing scripts (scripts/ci_*.py) list repo paths in static
@@ -720,13 +730,30 @@ def _build_dependency_graphs(
                             exact_target = module_to_file.get(inline_mod)
                             if exact_target is not None:
                                 _record_exec_module(inline_mod, exact_target)
+                        for import_clause in _INLINE_IMPORT_LIST_RE.findall(text):
+                            for item in import_clause.split(","):
+                                mod_tok = item.strip().split()[0] if item.strip() else ""
+                                exact_target = module_to_file.get(mod_tok)
+                                if exact_target is not None:
+                                    _record_exec_module(mod_tok, exact_target)
+                if is_exec_str and "-m" in text:
+                    for dash_m_mod in _INLINE_DASH_M_RE.findall(text):
+                        _record_dash_m_target(dash_m_mod)
+                        all_deps.update(_resolve_mod(dash_m_mod))
                 if is_exec_str and "import " in text:
-                    for base_mod, imported_name in _INLINE_FROM_IMPORT_RE.findall(text):
-                        sub_mod = f"{base_mod}.{imported_name}"
-                        sub_target = module_to_file.get(sub_mod)
-                        if sub_target is not None:
-                            _record_exec_module(sub_mod, sub_target)
-                        else:
+                    for base_mod, names_clause in _INLINE_FROM_IMPORT_RE.findall(text):
+                        matched_sub = False
+                        for raw_item in names_clause.split(","):
+                            parts_item = raw_item.strip().split()
+                            if not parts_item:
+                                continue
+                            imported_name = parts_item[0]
+                            sub_mod = f"{base_mod}.{imported_name}"
+                            sub_target = module_to_file.get(sub_mod)
+                            if sub_target is not None:
+                                _record_exec_module(sub_mod, sub_target)
+                                matched_sub = True
+                        if not matched_sub:
                             base_target = module_to_file.get(base_mod)
                             if base_target is not None:
                                 _record_exec_module(base_mod, base_target)
