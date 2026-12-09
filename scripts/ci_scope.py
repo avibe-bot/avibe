@@ -31,6 +31,7 @@ REHEARSAL_CONTRACT_FILES = frozenset({
     ".github/workflows/ios-review-rehearsal.yml",
     ".github/workflows/lint.yml",
     "scripts/ci_scope.py",
+    "scripts/ci_fast_pr.py",
 })
 
 
@@ -46,7 +47,7 @@ MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
     "ruff", "show-router-integration",
     "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
-    "ui-checks", "manifest-consistency", "python-smoke",
+    "ui-checks", "manifest-consistency", "python-smoke", "rehearsal-contract",
 )
 PR_TEST_JOBS = ("unit-test-shards", "ui-tests", "scenario-evidence", "model-hub-hosted-wire")
 HEAVY_JOBS = (
@@ -62,6 +63,7 @@ GATES = {
         "python-smoke", "desktop-shell",
         "ruff", "show-router-integration",
         "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
+        "rehearsal-contract",
     ),
     "install-upgrade-regression": ("install-upgrade-shards",),
     "windows-install-smoke": (
@@ -725,6 +727,9 @@ def main() -> int:
         )
         if portfolio and not plan['docs_only'] and desktop_bootstrap == 'run':
             dispatch = {**dispatch, 'ui-checks': 'run'}
+        rehearsal_contract = rehearsal_contract_route(scope)
+        if portfolio and not plan['docs_only'] and rehearsal_contract == 'run':
+            dispatch = {**dispatch, 'rehearsal-contract': 'run'}
         from scripts.ci_fast_pr import browser_smoke_routes
         main_flow_smoke, u1_update_check = browser_smoke_routes(mode, scope, plan['docs_only'])
         from scripts.ci_python_tia import select_unit_tests
@@ -759,7 +764,7 @@ def main() -> int:
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
-                stream.write(f"rehearsal_contract={rehearsal_contract_route(scope)}\n")
+                stream.write(f"rehearsal_contract={rehearsal_contract}\n")
                 stream.write(f"main_flow_smoke={main_flow_smoke}\nu1_update_check={u1_update_check}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
