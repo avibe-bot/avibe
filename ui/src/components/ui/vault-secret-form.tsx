@@ -620,10 +620,13 @@ export const VaultSecretForm: React.FC<{
   const totpAllowed = protection === 'protected'
     ? Boolean(vaultCapabilities.totp_protected)
     : Boolean(vaultCapabilities.totp_standard);
+  const hasStagedTotpRow = Boolean(fieldRows?.some((row) => row.fieldType === 'totp'));
+  const hasUnsupportedTotpDraft = !totpAllowed && hasStagedTotpRow;
   const staticFieldsOverLimit = Boolean(fieldRows && fieldRows.length > vaultMaxFields(protection));
   const staticValueReady = fieldRows
     ? !staticFieldsOverLimit &&
-      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name) && (!totpAllowed || isValidTotpDraft(field))) &&
+      !hasUnsupportedTotpDraft &&
+      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name) && isValidTotpDraft(field)) &&
       new Set(fieldRows.map((field) => field.name)).size === fieldRows.length
     : staticSource === 'file' ? selectedFile != null && selectedFile.size > 0 : Boolean(value);
   const valueReady = isHd
@@ -1218,7 +1221,11 @@ export const VaultSecretForm: React.FC<{
         const pubkey = await api.getVaultPubkey();
         cryptoFields = { blind_box: await sealBlindBox(plaintext, pubkey, standardCreateBlindBoxContext(secretName)) };
       }
-      const totpFieldTypes = !isKeypair && totpAllowed && fieldRows
+      if (!isKeypair && hasUnsupportedTotpDraft) {
+        setError(t('vaults.totp.tierUnsupportedNotice'));
+        return;
+      }
+      const totpFieldTypes = !isKeypair && fieldRows
         ? Object.fromEntries(fieldRows.filter((row) => row.fieldType === 'totp').map((row) => [row.name, 'totp' as const]))
         : {};
       const created = await api.createVaultSecret(
@@ -1471,15 +1478,20 @@ export const VaultSecretForm: React.FC<{
   const focusedNameIssue = fieldNameIssues[fieldRows?.findIndex((row) => row.id === focusedNameId) ?? -1];
   const showNameRule = focusedNameId !== null && focusedNameIssue !== 'nameInvalid' && focusedNameIssue !== 'nameTaken';
 
-  const hasTotpRow = totpAllowed && Boolean(fieldRows?.some((row) => row.fieldType === 'totp'));
+  const hasTotpRow = totpAllowed && hasStagedTotpRow;
   const staticFields = fieldRows ? (
     <div className="flex flex-col gap-2">
       <VaultFieldsHeader count={fieldRows.length} />
       {staticFieldsOverLimit && <p role="alert" className="text-xs text-destructive-ink">{t('errors.too_many_fields')}</p>}
+      {hasUnsupportedTotpDraft && (
+        <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive-ink">
+          {t('vaults.totp.tierUnsupportedNotice')}
+        </p>
+      )}
       <VaultFieldList onAdd={addFieldRow} addDisabled={submitting || fieldRows.length >= vaultMaxFields(protection)}>
         {fieldRows.map((row, index) => {
           const label = row.name || String(index + 1);
-          const isTotp = totpAllowed && row.fieldType === 'totp';
+          const isTotp = row.fieldType === 'totp';
           const nameIssue = fieldNameIssues[index];
           // A blank name or value only counts as an error once the user has been there.
           const issue = nameIssue === 'nameRequired'
@@ -1523,7 +1535,7 @@ export const VaultSecretForm: React.FC<{
                 generated: !isTotp && Boolean(row.value && row.generated),
               }}
               action={
-                isTotp ? (
+                totpAllowed && isTotp ? (
                   <VaultTotpQrButton
                     disabled={formBusy}
                     onDecoded={(decoded) => {

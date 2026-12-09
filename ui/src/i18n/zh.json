@@ -7502,6 +7502,7 @@
       "copyFailed": "复制失败，请重试。",
       "custodyNoticeStandard": "标准档下，原始 2FA 密钥加密保存在本地凭证组件中；Agent 调用时只拿到短期有效的 2FA 动态码，拿不到原始密钥。",
       "custodyNoticeProtected": "保护档下，原始 2FA 密钥由 Passkey 加密保护，仅在 sandbox.avibe.bot 安全窗口内解密；Agent 获取短期动态码前需经你的 Passkey 批准。",
+      "tierUnsupportedNotice": "当前保护级别在此设备上不支持 2FA 动态码字段，请切换保护级别或移除该 2FA 字段后再保存。",
       "requireSeedHint": "请填入有效的 otpauth://totp 链接或 Base32 密钥后再保存为 2FA 动态码字段。",
       "unmarkConfirmTitle": "确定将 {{field}} 改为普通字段？",
       "unmarkConfirmBody": "改为普通字段后，命令（vault run / inject）将下发原始密钥值而非 2FA 动态码，且该密钥当前生效的授权会自动失效。",

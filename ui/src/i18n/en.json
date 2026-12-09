@@ -7502,6 +7502,7 @@
       "copyFailed": "Couldn't copy. Try again.",
       "custodyNoticeStandard": "In Standard tier, the 2FA seed stays encrypted inside the local credential helper. Agents receive only a short-lived code, never the seed.",
       "custodyNoticeProtected": "In Protected tier, the 2FA seed stays wrapped by your Passkey and is decrypted only inside sandbox.avibe.bot. Agents require your Passkey approval to get a short-lived code.",
+      "tierUnsupportedNotice": "2FA fields aren't available for this protection tier on this machine. Switch protection tier or remove the 2FA field to save.",
       "requireSeedHint": "Enter an otpauth://totp URI or Base32 secret to save this field as a 2FA code.",
       "unmarkConfirmTitle": "Switch {{field}} to a regular field?",
       "unmarkConfirmBody": "Regular fields deliver their raw stored value to commands (vault run / inject) instead of generating 2FA codes, and active grants for this secret will expire.",
