@@ -2798,9 +2798,6 @@ def _vault_api_error_from_avault(exc: "AvaultError", *, prefix: str) -> VaultApi
     return VaultApiError(f"{prefix}: {message}", code="avault_failed")
 
 
-_VAULT_MAX_FIELDS = 128
-
-
 def _vault_validate_field_name(value: Any, *, field: str = "field") -> str:
     from storage import vault_service
 

@@ -30,6 +30,7 @@ import {
 } from '@/context/ApiContext';
 import { useProtectedVault } from '@/lib/useProtectedVault';
 import { cn, copyTextToClipboard } from '@/lib/utils';
+import { openVaultsInBrowser } from '@/lib/vaultBrowserHandoff';
 import { sealBlindBox, standardCreateBlindBoxContext } from '@/lib/vaultCrypto';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import {
@@ -40,10 +41,18 @@ import {
   type ParsedEnvEntry,
 } from '@/lib/vaultEnvImport';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
-import { MAX_VAULT_FIELDS, vaultDefaultField, vaultFieldNames, vaultMaxFields, vaultRecordName } from '@/lib/vaultFields';
+import {
+  MAX_PROTECTED_VAULT_FIELDS,
+  MAX_VAULT_FIELDS,
+  vaultDefaultField,
+  vaultFieldNames,
+  vaultMaxFields,
+  vaultRecordName,
+} from '@/lib/vaultFields';
 import { nameIssueAmong } from '@/lib/vaultNameCheck';
 import { isTemporaryVaultSecret } from '@/lib/vaultTemporary';
 
+import { AvaultAuthorizationNotice } from './avault-authorization-notice';
 import { Badge } from './badge';
 import { Button } from './button';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
@@ -80,6 +89,8 @@ export type VaultEnvImportViewProps = {
   fileName: string | null;
   entries: ParsedEnvEntry[];
   commentLines: number;
+  ignoredLines?: number;
+  unterminatedQuoteLine?: number | null;
   mode: EnvImportMode;
   secretName: string;
   protection: EnvImportTier;
@@ -96,6 +107,8 @@ export type VaultEnvImportViewProps = {
   protectedReady?: boolean;
   /** Live Protected setup/unlock gate rendered inside Step 2 when the effective tier is Protected. */
   protectedGate?: React.ReactNode;
+  /** Rendered inside the dialog when macOS avault needs its one-time Keychain authorization. */
+  avaultAuthorizationNotice?: React.ReactNode;
   onRawTextChange: (next: string) => void;
   onFileSelected: (file: File) => void;
   onStepChange: (step: EnvImportStep) => void;
@@ -129,7 +142,7 @@ function EnvImportStepper({ step }: { step: EnvImportStep }) {
         const done = n < step;
         const current = n === step;
         return (
-          <li key={label} className="flex min-w-0 flex-1 items-center gap-2">
+          <li key={label} aria-current={current ? 'step' : undefined} className="flex min-w-0 flex-1 items-center gap-2">
             <span
               className={cn(
                 'flex size-5 shrink-0 items-center justify-center rounded-full text-2xs font-semibold',
@@ -162,6 +175,8 @@ export function VaultEnvImportDialogView({
   fileName,
   entries,
   commentLines,
+  ignoredLines = 0,
+  unterminatedQuoteLine = null,
   mode,
   secretName,
   protection,
@@ -176,6 +191,7 @@ export function VaultEnvImportDialogView({
   copiedCommand,
   protectedReady = true,
   protectedGate,
+  avaultAuthorizationNotice,
   onRawTextChange,
   onFileSelected,
   onStepChange,
@@ -211,6 +227,15 @@ export function VaultEnvImportDialogView({
     () => entries.filter((entry) => !entry.isEmpty && selectedIds.has(entry.id)),
     [entries, selectedIds],
   );
+  const maxFieldsForTier = vaultMaxFields(effectiveProtection);
+  const projectedFieldCount = useMemo(
+    () =>
+      mode === 'update'
+        ? new Set([...targetExistingFields, ...selectedEntries.map((entry) => entry.fieldName)]).size
+        : selectedEntries.length,
+    [mode, selectedEntries, targetExistingFields],
+  );
+  const overFieldLimit = projectedFieldCount > maxFieldsForTier;
   const diffCounts = useMemo(() => {
     if (mode !== 'update') return { added: 0, overwritten: 0 };
     let added = 0;
@@ -251,6 +276,7 @@ export function VaultEnvImportDialogView({
             <span className="min-w-0 flex-1">{error}</span>
           </div>
         ) : null}
+        {avaultAuthorizationNotice}
 
         {step === 1 ? (
           <div className="flex min-w-0 flex-col gap-4">
@@ -295,7 +321,10 @@ export function VaultEnvImportDialogView({
                     : t('vaults.envImport.dropTitle')}
                 </span>
                 <span className="text-xs text-muted">
-                  {t('vaults.envImport.dropHint', { max: MAX_VAULT_FIELDS })}
+                  {t('vaults.envImport.dropHint', {
+                    standardMax: MAX_VAULT_FIELDS,
+                    protectedMax: MAX_PROTECTED_VAULT_FIELDS,
+                  })}
                 </span>
               </div>
               <Button
@@ -315,15 +344,25 @@ export function VaultEnvImportDialogView({
                 <span className="text-sm font-medium text-foreground">
                   {t('vaults.envImport.pasteLabel')}
                 </span>
-                {entries.length > 0 ? (
-                  <span className="font-mono text-2xs text-mint-ink">
-                    {commentLines > 0
-                      ? t('vaults.envImport.parsedSummaryWithComments', { count: entries.length, comments: commentLines })
-                      : t('vaults.envImport.parsedSummary', { count: entries.length })}
-                  </span>
+                {entries.length > 0 || ignoredLines > 0 ? (
+                  <div className="flex flex-wrap items-center justify-end gap-2 font-mono text-2xs">
+                    {entries.length > 0 ? (
+                      <span className="text-mint-ink">
+                        {commentLines > 0
+                          ? t('vaults.envImport.parsedSummaryWithComments', { count: entries.length, comments: commentLines })
+                          : t('vaults.envImport.parsedSummary', { count: entries.length })}
+                      </span>
+                    ) : null}
+                    {ignoredLines > 0 ? (
+                      <span className="text-gold-ink">
+                        {t('vaults.envImport.parsedSummaryIgnored', { ignored: ignoredLines })}
+                      </span>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
               <Textarea
+                aria-label={t('vaults.envImport.pasteLabel')}
                 value={rawText}
                 onChange={(event) => onRawTextChange(event.target.value)}
                 rows={7}
@@ -332,6 +371,12 @@ export function VaultEnvImportDialogView({
                 placeholder={t('vaults.envImport.pastePlaceholder')}
                 className="font-mono text-xs leading-5"
               />
+              {unterminatedQuoteLine !== null ? (
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-gold/40 bg-gold/10 px-3 py-2 text-xs text-foreground">
+                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-gold-ink" />
+                  <span>{t('vaults.envImport.unterminatedQuoteWarning', { line: unterminatedQuoteLine })}</span>
+                </div>
+              ) : null}
             </div>
 
             <div role="note" className="flex items-start gap-2.5 rounded-lg border border-edge bg-surface-2 px-3 py-2.5 text-xs leading-snug text-muted">
@@ -383,6 +428,7 @@ export function VaultEnvImportDialogView({
                         {t('vaults.envImport.secretName')}
                       </span>
                       <Input
+                        aria-label={t('vaults.envImport.secretName')}
                         value={secretName}
                         onChange={(event) => onSecretNameChange(event.target.value)}
                         spellCheck={false}
@@ -512,6 +558,18 @@ export function VaultEnvImportDialogView({
                   </div>
                 )
               ) : null}
+              {overFieldLimit ? (
+                <div role="alert" className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive-ink">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                  <span>
+                    {t('vaults.envImport.errors.tooManyFields', {
+                      tier: t(effectiveProtection === 'protected' ? 'vaults.protected' : 'vaults.standard'),
+                      max: maxFieldsForTier,
+                      total: projectedFieldCount,
+                    })}
+                  </span>
+                </div>
+              ) : null}
             </div>
 
             {/* Parsed fields checklist */}
@@ -545,6 +603,8 @@ export function VaultEnvImportDialogView({
                     const diff: EnvFieldDiffKind | null =
                       baseDiff === 'keep' && checked ? 'overwrite' : baseDiff;
                     const isDefault = mode === 'create' && entry.id === firstSelectedId;
+                    const badgeId = `env-import-badges-${entry.id}`;
+                    const hasBadges = Boolean(isDefault || entry.normalizedFrom || diff);
                     return (
                       <li
                         key={entry.id}
@@ -560,6 +620,7 @@ export function VaultEnvImportDialogView({
                           role="checkbox"
                           aria-checked={checked}
                           aria-label={entry.fieldName}
+                          aria-describedby={hasBadges ? badgeId : undefined}
                           disabled={entry.isEmpty || submitting}
                           onClick={() => onToggleEntry(entry.id)}
                           className={cn(
@@ -573,7 +634,7 @@ export function VaultEnvImportDialogView({
                           {checked ? <Check className="size-3" strokeWidth={3} /> : null}
                         </button>
 
-                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                        <div id={hasBadges ? badgeId : undefined} className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                           <span className={cn('truncate font-mono text-sm font-semibold', checked ? 'text-foreground' : 'text-muted')}>
                             {entry.fieldName}
                           </span>
@@ -626,6 +687,7 @@ export function VaultEnvImportDialogView({
                   disabled={
                     submitting ||
                     selectedEntries.length === 0 ||
+                    overFieldLimit ||
                     Boolean(protectedIssue) ||
                     (effectiveProtection === 'protected' && !protectedReady)
                   }
@@ -774,10 +836,11 @@ export function VaultEnvImportDialog({
   const [protection, setProtection] = useState<EnvImportTier>('standard');
   const [tags, setTags] = useState<string[]>([]);
   const [targetSecretName, setTargetSecretName] = useState('');
-  const [conflictPolicy, setConflictPolicy] = useState<EnvImportConflictPolicy>('overwrite');
+  const [conflictPolicy, setConflictPolicy] = useState<EnvImportConflictPolicy>('keep');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [needsAvaultAuthorization, setNeedsAvaultAuthorization] = useState(false);
   const [done, setDone] = useState<EnvImportDoneSummary | null>(null);
   const [copiedCommand, setCopiedCommand] = useState(false);
 
@@ -810,20 +873,22 @@ export function VaultEnvImportDialog({
     setProtection('standard');
     setTags([]);
     setTargetSecretName('');
-    setConflictPolicy('overwrite');
+    setConflictPolicy('keep');
     setSelectedIds(new Set());
     setSubmitting(false);
     setError(null);
+    setNeedsAvaultAuthorization(false);
     setDone(null);
     setCopiedCommand(false);
   }, []);
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
+      if (!next && submitting) return;
       if (!next) resetAll();
       onOpenChange(next);
     },
-    [onOpenChange, resetAll],
+    [onOpenChange, resetAll, submitting],
   );
 
   const applySelectionForMode = useCallback(
@@ -930,6 +995,8 @@ export function VaultEnvImportDialog({
 
   const handleSubmit = useCallback(async () => {
     setError(null);
+    setNeedsAvaultAuthorization(false);
+    const totalParsedCount = parsed.entries.length;
     const selectedEntries = parsed.entries.filter((e) => !e.isEmpty && selectedIds.has(e.id));
     if (selectedEntries.length === 0) {
       setError(t('vaults.envImport.errors.noFieldsSelected'));
@@ -985,7 +1052,10 @@ export function VaultEnvImportDialog({
             const valueRef = { current: entry.value };
             const sealed = await protectedVault.sealValue(record, 'static', {
               valueRef,
-              clear: () => { valueRef.current = ''; },
+              clear: () => {
+                valueRef.current = '';
+                setRawText('');
+              },
             });
             fieldCrypto = { sealed: sealed.envelope };
             establishingVmk ||= sealed.establishingVmk;
@@ -1004,7 +1074,7 @@ export function VaultEnvImportDialog({
             name: trimmedName,
             kind: 'static',
             protection,
-            description: fileName ? `Imported from ${fileName}` : undefined,
+            description: fileName ? t('vaults.envImport.importedDescription', { filename: fileName }) : undefined,
             tags: tags.length ? tags : undefined,
             default_field: defaultField,
             ...(defaultCrypto ?? {}),
@@ -1026,7 +1096,14 @@ export function VaultEnvImportDialog({
             setError(t('vaults.protectedUnlock.errors.alreadyInitialized'));
             return;
           }
-          throw new Error(vaultErrorMessage(t, res, t('vaults.envImport.errors.failed')));
+          if (res?.code === 'avault_authorization_required') {
+            setNeedsAvaultAuthorization(true);
+            return;
+          }
+          throw Object.assign(
+            new Error(vaultErrorMessage(t, res, t('vaults.envImport.errors.failed'))),
+            res?.code ? { code: res.code } : {},
+          );
         }
         if (protection === 'protected') protectedVault.afterCreated();
         const savedFields = res.secret ? vaultFieldNames(res.secret) : selectedEntries.map((e) => e.fieldName);
@@ -1038,7 +1115,7 @@ export function VaultEnvImportDialog({
           defaultField,
           fields: savedFields,
           savedCount: selectedEntries.length,
-          skippedCount: parsed.entries.length - selectedEntries.length,
+          skippedCount: Math.max(0, totalParsedCount - selectedEntries.length),
           sourceFilename: fileName,
         });
         // Clear plaintext from browser state immediately after sealing & saving.
@@ -1046,6 +1123,10 @@ export function VaultEnvImportDialog({
         setStep(3);
         onImported(trimmedName);
       } catch (err: unknown) {
+        if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'avault_authorization_required') {
+          setNeedsAvaultAuthorization(true);
+          return;
+        }
         setError(vaultErrorMessage(t, err, err instanceof Error ? err.message : t('vaults.envImport.errors.failed')));
       } finally {
         setSubmitting(false);
@@ -1088,7 +1169,10 @@ export function VaultEnvImportDialog({
           const valueRef = { current: entry.value };
           const sealed = await protectedVault.sealValue(record, 'static', {
             valueRef,
-            clear: () => { valueRef.current = ''; },
+            clear: () => {
+              valueRef.current = '';
+              setRawText('');
+            },
           });
           values.push({ field: entry.fieldName, record, sealed: sealed.envelope });
         } else {
@@ -1105,7 +1189,14 @@ export function VaultEnvImportDialog({
         { handleError: false },
       );
       if (!res?.ok) {
-        throw new Error(vaultErrorMessage(t, res, t('vaults.envImport.errors.failed')));
+        if (res?.code === 'avault_authorization_required') {
+          setNeedsAvaultAuthorization(true);
+          return;
+        }
+        throw Object.assign(
+          new Error(vaultErrorMessage(t, res, t('vaults.envImport.errors.failed'))),
+          res?.code ? { code: res.code } : {},
+        );
       }
       const updatedFields = res.secret
         ? vaultFieldNames(res.secret)
@@ -1118,13 +1209,17 @@ export function VaultEnvImportDialog({
         defaultField,
         fields: updatedFields,
         savedCount: selectedEntries.length,
-        skippedCount: parsed.entries.length - selectedEntries.length,
+        skippedCount: Math.max(0, totalParsedCount - selectedEntries.length),
         sourceFilename: fileName,
       });
       setRawText('');
       setStep(3);
       onImported(target.name);
     } catch (err: unknown) {
+      if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'avault_authorization_required') {
+        setNeedsAvaultAuthorization(true);
+        return;
+      }
       setError(vaultErrorMessage(t, err, err instanceof Error ? err.message : t('vaults.envImport.errors.failed')));
     } finally {
       setSubmitting(false);
@@ -1163,6 +1258,8 @@ export function VaultEnvImportDialog({
       fileName={fileName}
       entries={parsed.entries}
       commentLines={parsed.commentLines}
+      ignoredLines={parsed.ignoredLines}
+      unterminatedQuoteLine={parsed.unterminatedQuoteLine}
       mode={mode}
       secretName={secretName}
       protection={protection}
@@ -1182,9 +1279,11 @@ export function VaultEnvImportDialog({
             warnDraftDiscard
             vault={protectedVault}
             secretName={mode === 'update' ? targetSecret?.name : (secretName.trim() || undefined)}
+            onContinueInBrowser={() => openVaultsInBrowser({ kind: 'import' })}
           />
         ) : null
       }
+      avaultAuthorizationNotice={needsAvaultAuthorization ? <AvaultAuthorizationNotice forceVisible /> : null}
       onRawTextChange={setRawText}
       onFileSelected={handleFileSelected}
       onStepChange={handleStepChange}

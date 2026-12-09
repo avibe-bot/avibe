@@ -368,7 +368,10 @@ function describeGrant(g: VaultGrant, t: TFunction): { Icon: typeof KeyRound; la
 
   const selector = g.source_selector ?? {};
   const { tags, skills } = partitionTags(selector.tags);
-  const env = [...(selector.env ?? []), ...(selector.env_from ?? [])];
+  const env = [
+    ...(selector.env ?? []),
+    ...(selector.env_from ?? []).map((name) => t('vaults.approval.sourceEnvFrom', { name })),
+  ];
   const tokens = [...skills, ...tags, ...env];
   if (tokens.length) {
     // Icon reflects the primary bucket, but the label spans all of them.
@@ -626,8 +629,9 @@ export const VaultsPage: React.FC<{
   }, [setSearchParams]);
 
   useEffect(() => {
-    if (!canUseVaultSecrets || step?.kind !== 'add') return;
-    setAdding({ name: step.name, startProtected: true, desktopHandoff: true });
+    if (!canUseVaultSecrets || (step?.kind !== 'add' && step?.kind !== 'import')) return;
+    if (step.kind === 'add') setAdding({ name: step.name, startProtected: true, desktopHandoff: true });
+    else setImporting(true);
     clearStep();
   }, [canUseVaultSecrets, step, clearStep]);
 

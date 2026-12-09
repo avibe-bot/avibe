@@ -590,8 +590,10 @@ export const VaultSecretForm: React.FC<{
     };
   }, [signingKey, api]);
 
+  const staticFieldsOverLimit = Boolean(fieldRows && fieldRows.length > vaultMaxFields(protection));
   const staticValueReady = fieldRows
-    ? fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name)) &&
+    ? !staticFieldsOverLimit &&
+      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name)) &&
       new Set(fieldRows.map((field) => field.name)).size === fieldRows.length
     : staticSource === 'file' ? selectedFile != null && selectedFile.size > 0 : Boolean(value);
   const valueReady = isHd
@@ -1429,6 +1431,7 @@ export const VaultSecretForm: React.FC<{
   const staticFields = fieldRows ? (
     <div className="flex flex-col gap-2">
       <VaultFieldsHeader count={fieldRows.length} />
+      {staticFieldsOverLimit && <p role="alert" className="text-xs text-destructive-ink">{t('errors.too_many_fields')}</p>}
       <VaultFieldList onAdd={addFieldRow} addDisabled={submitting || fieldRows.length >= vaultMaxFields(protection)}>
         {fieldRows.map((row, index) => {
           const label = row.name || String(index + 1);

@@ -23,6 +23,7 @@ describe('parseEnvContent', () => {
     const result = parseEnvContent(sample);
     expect(result.commentLines).toBe(1);
     expect(result.ignoredLines).toBe(0);
+    expect(result.unterminatedQuoteLine).toBeNull();
     expect(result.entries.map((e) => [e.fieldName, e.value, e.isEmpty, e.normalizedFrom])).toEqual([
       ['database_url', 'postgres://dev:demo_pass@localhost:5432/myapp', false, undefined],
       ['openai_api_key', 'sk-demo-0000000000009f3a', false, undefined],
@@ -44,13 +45,19 @@ describe('parseEnvContent', () => {
       ['f_123key', 'val'],
     ]);
   });
+  it('reports unterminated quotes and ignored lines without crashing', () => {
+    const result = parseEnvContent('not-a-key-value-line\nGOOD=value\nBROKEN="unclosed\nNEXT=1');
+    expect(result.ignoredLines).toBe(1);
+    expect(result.unterminatedQuoteLine).toBe(3);
+  });
 });
 
 describe('maskEnvValue & suggestSecretNameFromFilename & classifyEnvUpdateField', () => {
   it('masks short and long values safely', () => {
     expect(maskEnvValue('')).toBe('');
-    expect(maskEnvValue('abc')).toBe('••••');
-    expect(maskEnvValue('abcdef')).toBe('ab••ef');
+    expect(maskEnvValue('abc')).toBe('••••••••');
+    expect(maskEnvValue('abcdef')).toBe('••••••••');
+    expect(maskEnvValue('12charsecret')).toBe('••••••••');
     expect(maskEnvValue('postgres://localhost/myapp')).toBe('post••••yapp');
   });
 

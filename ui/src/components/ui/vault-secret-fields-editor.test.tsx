@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type VaultSecret } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
-import { MAX_VAULT_FIELDS } from '@/lib/vaultFields';
+import { MAX_PROTECTED_VAULT_FIELDS, MAX_VAULT_FIELDS } from '@/lib/vaultFields';
 import { VaultSecretFieldsEditor, type VaultFieldsCommit } from './vault-secret-fields-editor';
 
 const api = vi.hoisted(() => ({
@@ -101,7 +101,10 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
   const extraId = (name: string) => `extra:${name}`;
   const fieldName = (id: string, store: Store) => id === 'bare' ? store.label : id.slice(6);
   const copyStore = (store: Store): Store => ({ ...store, values: new Map(store.values) });
-  const initialCount = [1, MAX_VAULT_FIELDS - 1, MAX_VAULT_FIELDS][seed % 3];
+  // Exercise capacity transitions at the 32-field Protected cap so 8x40 transitions finish quickly
+  // under CI's per-test timeout; a dedicated Standard test below verifies the 128-field Standard cap.
+  const seededBase: VaultSecret = { ...secret, protection: 'protected' };
+  const initialCount = [1, MAX_PROTECTED_VAULT_FIELDS - 1, MAX_PROTECTED_VAULT_FIELDS][seed % 3];
   let store: Store = { label: 'password', values: new Map([['bare', 'original']]), version: 1 };
   for (let i = 1; i < initialCount; i++) store.values.set(extraId(`f${i}`), 'original');
   let truth = copyStore(store);
@@ -110,13 +113,15 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
   let labelEdited = false;
   let addition: { name: string; value: string } | null = null;
   let removals = new Set<string>();
-  const payload = (value: Store): VaultSecret => ({ ...secret, default_field: value.label,
+  const payload = (value: Store): VaultSecret => ({ ...seededBase, default_field: value.label,
     fields: [...value.values.keys()].map((id) => fieldName(id, value)), updated_at: `v${value.version}` });
   const boxes = new Map<string, { value: string; record: string }>();
-  sealBlindBox.mockImplementation(async (value?: unknown, _key?: unknown, context?: unknown) => {
+  vault.sealValue.mockImplementation(async (record: string, _kind: string, input?: { valueRef?: { current: string }; clear?: () => void }) => {
     const ct = `box-${boxes.size}`;
-    boxes.set(ct, { value: String(value), record: (context as { name: string }).name });
-    return { ...box, ct };
+    const raw = input?.valueRef?.current ?? '';
+    input?.clear?.();
+    boxes.set(ct, { value: raw, record });
+    return { envelope: { ciphertext: ct, nonce: 'n', wrap_meta: '{}' } };
   });
   // Independent backend effect ledger: validate/apply atomically, without reconciling UI drafts.
   api.updateVaultSecretFields.mockImplementation(async (_name, plan) => {
@@ -130,14 +135,14 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
       changed.add(value.field);
       const id = value.field === finalLabel ? 'bare' : extraId(value.field);
       const expectedRecord = id === 'bare' ? 'LOGIN' : `LOGIN.${value.field}`;
-      const sealed = boxes.get(value.blind_box.ct);
+      const sealed = boxes.get(value.sealed.ciphertext);
       if (!sealed || value.record !== expectedRecord || sealed.record !== expectedRecord) throw Error('oracle_record_mismatch');
       next.values.set(id, sealed.value);
     }
     for (const field of plan.remove ?? []) {
       if (field === finalLabel || field === store.label || !next.values.delete(extraId(field))) throw Error('oracle_invalid_removal');
     }
-    if (next.values.size > MAX_VAULT_FIELDS) throw Error('oracle_capacity');
+    if (next.values.size > MAX_PROTECTED_VAULT_FIELDS) throw Error('oracle_capacity');
     next.label = finalLabel;
     if ((plan.values?.length ?? 0) + (plan.remove?.length ?? 0)) next.version++;
     store = next;
@@ -157,7 +162,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     const meaningful = [...drafts].some(([id, value]) => value !== '' && !removals.has(id));
     const dirty = meaningful || label !== truth.label || removals.size > 0 || Boolean(addition && (addition.name || addition.value));
     const count = truth.values.size - removals.size + (addition ? 1 : 0);
-    const valid = !dirty || (count <= MAX_VAULT_FIELDS && validName(label) && !extraNames.includes(label)
+    const valid = !dirty || (count <= MAX_PROTECTED_VAULT_FIELDS && validName(label) && !extraNames.includes(label)
       && (!addition || (validName(addition.name) && Boolean(addition.value) && addition.name !== label && !extraNames.includes(addition.name))));
     return { dirty, valid };
   };
@@ -177,7 +182,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     trace.push(actions[action]);
     const evidence = `seed=${seed}; prefix=${trace.join(',')}`;
     const before = api.updateVaultSecretFields.mock.calls.length;
-    const beforeSeal = sealBlindBox.mock.calls.length;
+    const beforeSeal = vault.sealValue.mock.calls.length;
     const visible = [...truth.values.keys()].filter((id) => !removals.has(id));
     if (action <= 1) {
       const id = visible[pick(visible.length)];
@@ -188,7 +193,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
       // A same-value DOM change is not an edit event; edit intent begins on an actual change.
       if (nextLabel !== label) labelEdited = true;
       label = nextLabel; change('Default field name', label);
-    } else if (action === 3 && !addition && visible.length < MAX_VAULT_FIELDS) {
+    } else if (action === 3 && !addition && visible.length < MAX_PROTECTED_VAULT_FIELDS) {
       const button = screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement;
       expect(button.disabled, evidence).toBe(false); fireEvent.click(button); addition = { name: '', value: '' };
     } else if (action === 4 && addition) {
@@ -207,7 +212,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
         const id = extras[pick(extras.length)]; store.values.delete(id); store.label = id.slice(6); store.version++;
       } else {
         const name = `external${step}`;
-        if (pick(2) && store.values.size < MAX_VAULT_FIELDS) { store.values.set(extraId(name), 'external'); store.version++; }
+        if (pick(2) && store.values.size < MAX_PROTECTED_VAULT_FIELDS) { store.values.set(extraId(name), 'external'); store.version++; }
         else store.label = name; // Label-only rename deliberately leaves the CAS timestamp unchanged.
       }
       reconcile();
@@ -226,12 +231,12 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
       if (expected.dirty && expected.valid) {
         expect(store.label === accepted.label && store.values.size === accepted.values.size
           && [...accepted.values].every(([id, value]) => store.values.get(id) === value), evidence).toBe(true);
-        expect(store.values.size <= MAX_VAULT_FIELDS && store.values.has('bare'), evidence).toBe(true);
+        expect(store.values.size <= MAX_PROTECTED_VAULT_FIELDS && store.values.has('bare'), evidence).toBe(true);
         if (label !== truth.label) labelEdited = false;
         truth = copyStore(store); drafts.clear(); removals.clear(); addition = null; label = truth.label;
       } else {
         expect(api.updateVaultSecretFields.mock.calls.length, evidence).toBe(before);
-        expect(sealBlindBox.mock.calls.length, evidence).toBe(beforeSeal);
+        expect(vault.sealValue.mock.calls.length, evidence).toBe(beforeSeal);
       }
     } else if (action === 11) {
       view.unmount(); truth = copyStore(store); drafts = new Map(); removals = new Set(); addition = null; label = truth.label; labelEdited = false;
@@ -254,7 +259,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     }
     if (action !== 10) {
       expect(api.updateVaultSecretFields.mock.calls.length, evidence).toBe(before);
-      expect(sealBlindBox.mock.calls.length, evidence).toBe(beforeSeal);
+      expect(vault.sealValue.mock.calls.length, evidence).toBe(beforeSeal);
     }
   }
 // Forty rendered transitions at up to 32 fields are a scenario, not a single interaction.
@@ -362,7 +367,12 @@ it('can undo a staged removal before saving, with the field’s draft intact', a
 });
 
 it('lets a staged removal free a place for an addition at the field limit', async () => {
-  const full = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
+  vault.sealValue.mockResolvedValue({ envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: '{}' } });
+  const full = {
+    ...secret,
+    protection: 'protected' as const,
+    fields: ['password', ...Array.from({ length: MAX_PROTECTED_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)],
+  };
   renderEditor(full);
   expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: 'Remove f0' }));
@@ -373,6 +383,17 @@ it('lets a staged removal free a place for an addition at the field limit', asyn
   change('New field value', 'seed');
   expect(await save()).toBe(true);
   expect(batch()[1]).toMatchObject({ values: [{ field: 'replacement' }], remove: ['f0'] });
+});
+
+it('allows Standard secrets above 32 fields and enforces the 128-field Standard cap', () => {
+  const above32 = { ...secret, fields: ['password', ...Array.from({ length: 32 }, (_, i) => `f${i}`)] };
+  const first = renderEditor(above32);
+  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(false);
+  first.unmount();
+
+  const fullStandard = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
+  renderEditor(fullStandard);
+  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 it('does not send a staged-removed field’s draft', async () => {
@@ -470,7 +491,12 @@ it.each([
 
 // Admission at Add is not enough: Undo and live truth can both grow the final layout.
 it.each(['undo', 'refetch'] as const)('blocks over-capacity drafts after %s before sealing and preserves a way to resolve them', async (transition) => {
-  const full = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
+  vault.sealValue.mockResolvedValue({ envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: '{}' } });
+  const full = {
+    ...secret,
+    protection: 'protected' as const,
+    fields: ['password', ...Array.from({ length: MAX_PROTECTED_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)],
+  };
   renderEditor(transition === 'undo' ? full : { ...full, fields: full.fields.slice(0, -1) });
   if (transition === 'undo') {
     fireEvent.click(screen.getByRole('button', { name: 'Remove f0' }));
@@ -501,7 +527,12 @@ it.each(['undo', 'refetch'] as const)('blocks over-capacity drafts after %s befo
 });
 
 it('revalidates capacity before resealing on a record-mismatch retry', async () => {
-  const full = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
+  vault.sealValue.mockResolvedValue({ envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: '{}' } });
+  const full = {
+    ...secret,
+    protection: 'protected' as const,
+    fields: ['password', ...Array.from({ length: MAX_PROTECTED_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)],
+  };
   renderEditor({ ...full, fields: full.fields.slice(0, -1) });
   fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
   change('New field name', 'replacement');
@@ -509,7 +540,7 @@ it('revalidates capacity before resealing on a record-mismatch retry', async () 
   api.updateVaultSecretFields.mockResolvedValueOnce({ ok: false, code: 'record_mismatch' });
   api.listVaultSecrets.mockResolvedValueOnce({ ok: true, secrets: [{ ...full, updated_at: 'version-2' }] });
   expect(await save()).toBe(false);
-  expect(sealBlindBox).toHaveBeenCalledOnce();
+  expect(vault.sealValue).toHaveBeenCalledOnce();
   expect(api.updateVaultSecretFields).toHaveBeenCalledOnce();
   expect(lastState().valid).toBe(false);
 });

@@ -22,22 +22,23 @@ export type EnvParseResult = {
   entries: ParsedEnvEntry[];
   commentLines: number;
   ignoredLines: number;
+  /** 1-based line number of the first unterminated quoted value, if any. */
+  unterminatedQuoteLine: number | null;
 };
 
 export type EnvFieldDiffKind = 'add' | 'overwrite' | 'keep' | 'empty';
 
 const MAX_FIELD_NAME_LEN = 64;
 
-/** Produce a compact masked preview without exposing sensitive middle characters. */
+/**
+ * Produce a compact masked preview without exposing short or medium secrets.
+ * Values shorter than 20 characters are fully masked; longer values show 4+4 edge chars only.
+ */
 export function maskEnvValue(value: string): string {
   if (!value) return '';
-  if (value.length >= 12) {
-    return `${value.slice(0, 4)}••••${value.slice(-4)}`;
-  }
-  if (value.length >= 6) {
-    return `${value.slice(0, 2)}••${value.slice(-2)}`;
-  }
-  return '••••';
+  const singleLine = value.replace(/\r?\n/g, ' ');
+  if (singleLine.length < 20) return '••••••••';
+  return `${singleLine.slice(0, 4)}••••${singleLine.slice(-4)}`;
 }
 
 /** Normalize an arbitrary `.env` key into a valid Vault field name (`^[a-z][a-z0-9_]{0,63}$`). */
@@ -104,6 +105,7 @@ export function parseEnvContent(text: string): EnvParseResult {
   const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
   let commentLines = 0;
   let ignoredLines = 0;
+  let unterminatedQuoteLine: number | null = null;
   const rawOrder: string[] = [];
   const rawByKey = new Map<string, { envKey: string; value: string }>();
 
@@ -135,12 +137,12 @@ export function parseEnvContent(text: string): EnvParseResult {
       i += 1;
       continue;
     }
+    const startLine = i + 1;
     const rest = withoutExport.slice(eqIndex + 1).trimStart();
     let value: string;
     if (rest.startsWith('"')) {
       // Double-quoted value (supports escapes and multiline values).
       let acc = rest.slice(1);
-      let closed = false;
       const findUnescapedQuote = (s: string) => {
         for (let j = 0; j < s.length; j += 1) {
           if (s[j] === '\\') { j += 1; continue; }
@@ -155,12 +157,11 @@ export function parseEnvContent(text: string): EnvParseResult {
         closingIndex = findUnescapedQuote(acc);
       }
       if (closingIndex >= 0) {
-        closed = true;
         value = unescapeDoubleQuoted(acc.slice(0, closingIndex));
       } else {
+        unterminatedQuoteLine ??= startLine;
         value = unescapeDoubleQuoted(acc);
       }
-      void closed;
     } else if (rest.startsWith("'")) {
       // Single-quoted literal value (supports multiline).
       let acc = rest.slice(1);
@@ -170,7 +171,12 @@ export function parseEnvContent(text: string): EnvParseResult {
         acc += `\n${lines[i]}`;
         closingIndex = acc.indexOf("'");
       }
-      value = closingIndex >= 0 ? acc.slice(0, closingIndex) : acc;
+      if (closingIndex >= 0) {
+        value = acc.slice(0, closingIndex);
+      } else {
+        unterminatedQuoteLine ??= startLine;
+        value = acc;
+      }
     } else {
       value = stripUnquotedInlineComment(rest);
     }
@@ -197,7 +203,7 @@ export function parseEnvContent(text: string): EnvParseResult {
     };
   });
 
-  return { entries, commentLines, ignoredLines };
+  return { entries, commentLines, ignoredLines, unterminatedQuoteLine };
 }
 
 /** Suggest a valid Vault secret name from an uploaded `.env` filename. */

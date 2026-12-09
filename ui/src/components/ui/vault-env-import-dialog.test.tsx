@@ -32,8 +32,24 @@ const protectedVaultMock = vi.hoisted(() => ({
 }));
 
 vi.mock('./vault-protected-unlock', () => ({
-  VaultProtectedUnlock: ({ vault }: { vault: { status: string } }) => (
-    <div data-testid="protected-unlock-gate" data-status={vault.status} />
+  VaultProtectedUnlock: ({
+    vault,
+    onContinueInBrowser,
+  }: {
+    vault: { status: string };
+    onContinueInBrowser?: () => void;
+  }) => (
+    <div
+      data-testid="protected-unlock-gate"
+      data-status={vault.status}
+      data-has-browser-handoff={String(Boolean(onContinueInBrowser))}
+    />
+  ),
+}));
+
+vi.mock('./avault-authorization-notice', () => ({
+  AvaultAuthorizationNotice: ({ forceVisible }: { forceVisible?: boolean }) => (
+    <div data-testid="avault-auth-notice" data-force={String(Boolean(forceVisible))} />
   ),
 }));
 
@@ -162,6 +178,9 @@ describe('VaultEnvImportDialog', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /2/ }));
     fireEvent.click(screen.getByRole('radio', { name: 'Update existing' }));
+    // Safe default is Keep; explicitly opt into Overwrite to replace existing database_url.
+    expect(screen.getByRole('checkbox', { name: 'database_url' }).getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(screen.getByRole('radio', { name: 'Overwrite' }));
 
     fireEvent.click(screen.getByRole('button', { name: /EXISTING_APP/ }));
 
@@ -217,8 +236,26 @@ describe('VaultEnvImportDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: /Protected/ }));
 
     await waitFor(() => expect(protectedVaultMock.refresh).toHaveBeenCalledTimes(1));
-    expect(screen.getByTestId('protected-unlock-gate').getAttribute('data-status')).toBe('locked');
+    const gate = screen.getByTestId('protected-unlock-gate');
+    expect(gate.getAttribute('data-status')).toBe('locked');
+    expect(gate.getAttribute('data-has-browser-handoff')).toBe('true');
     const submit = screen.getByRole('button', { name: /APP_ENV/ }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
+  });
+
+  it('shows AvaultAuthorizationNotice inline when avault requires Keychain authorization', async () => {
+    apiMock.createVaultSecret.mockResolvedValueOnce({
+      ok: false,
+      code: 'avault_authorization_required',
+      message: 'Authorize avault',
+    });
+    renderDialog();
+    fireEvent.change(screen.getByRole('textbox'), {
+      target: { value: 'API_KEY=demo_value_12345678901234\n' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /1/ }));
+    fireEvent.click(screen.getByRole('button', { name: /APP_ENV/ }));
+
+    await waitFor(() => expect(screen.getByTestId('avault-auth-notice')).toBeTruthy());
   });
 });

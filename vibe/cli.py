@@ -10493,11 +10493,7 @@ def _source_selector_env_from(source_selector: dict | None) -> list[str]:
 
 
 def _needs_protected_selector_set(protected_names: list[str], source_selector: dict | None) -> bool:
-    return bool(protected_names) and (
-        len(protected_names) > 1
-        or bool(_source_selector_tags(source_selector))
-        or bool(_source_selector_env_from(source_selector))
-    )
+    return bool(protected_names) and (len(protected_names) > 1 or bool(_source_selector_tags(source_selector)))
 
 
 def _always_ask_names(metas: dict[str, dict], names: list[str]) -> list[str]:
@@ -11700,7 +11696,9 @@ def _resolve_vault_run_delivery(
                         req = vault_service.create_access_request(
                             conn,
                             None if needs_selector_set else protected_names[0],
-                            source_selector=source_selector if needs_selector_set else None,
+                            source_selector=source_selector
+                            if (needs_selector_set or _source_selector_env_from(source_selector))
+                            else None,
                             requester=requester,
                             delivery=request_delivery,
                             purpose="run",
