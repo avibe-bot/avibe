@@ -12,6 +12,8 @@ process instead, with the same state and answers.
 
 from __future__ import annotations
 
+import base64
+import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +43,8 @@ class FakeAvault:
             path.unlink(missing_ok=True)
 
     def bind_in_process(self, monkeypatch) -> None:
-        """Answer this avault's ``version``, ``pubkey`` and ``key authorize`` without a process.
+        """Answer this avault's ``version``, ``pubkey``, ``key authorize`` and
+        ``system seal``/``unseal`` without a process.
 
         Same state and answers as the script, minus ``hold``. Any other command
         still reaches the suite's own ``subprocess.run``, so its guard stands.
@@ -56,14 +59,18 @@ class FakeAvault:
                 command = command[2:]
             with (self.state / "calls").open("a") as calls:
                 calls.write(" ".join(command) + "\n")
-            status, stdout, stderr = self._answer(command)
-            if not kwargs.get("text"):
-                stdout, stderr = stdout.encode(), stderr.encode()
+            status, stdout, stderr = self._answer(command, kwargs.get("input"))
+            if kwargs.get("text"):
+                stdout = stdout.decode() if isinstance(stdout, bytes) else stdout
+                stderr = stderr.decode() if isinstance(stderr, bytes) else stderr
+            else:
+                stdout = stdout.encode() if isinstance(stdout, str) else stdout
+                stderr = stderr.encode() if isinstance(stderr, str) else stderr
             return subprocess.CompletedProcess(argv, status, stdout, stderr)
 
         monkeypatch.setattr(subprocess, "run", run)
 
-    def _answer(self, command: list[str]) -> tuple[int, str, str]:
+    def _answer(self, command: list[str], stdin_data: bytes | str | None = None) -> tuple[int, bytes | str, str]:
         authorized = (self.state / "authorized").exists()
         if command == ["version"]:
             return 0, f"avault {self.version}\n", ""
@@ -76,6 +83,26 @@ class FakeAvault:
                 return 70, "", "avault: Keychain read failed: User canceled the operation."
             self.flag("authorized")
             return 0, '{"ok":true}', ""
+        if len(command) == 4 and command[0] == "system" and command[2] == "--key":
+            operation, key = command[1], command[3]
+            if not authorized:
+                return self.unauthorized_status, "", _UNAUTHORIZED
+            raw = stdin_data.encode() if isinstance(stdin_data, str) else (stdin_data or b"")
+            if operation == "seal":
+                envelope = {
+                    "domain": "system",
+                    "key": key,
+                    "ciphertext": base64.b64encode(raw).decode("ascii"),
+                }
+                return 0, json.dumps(envelope).encode("utf-8"), ""
+            if operation == "unseal":
+                try:
+                    envelope = json.loads(raw.decode("utf-8"))
+                except (UnicodeError, ValueError):
+                    return 70, "", "avault: invalid system envelope"
+                if envelope.get("domain") != "system" or envelope.get("key") != key:
+                    return 70, "", "avault: system envelope mismatch"
+                return 0, base64.b64decode(envelope["ciphertext"]), ""
         return 70, "", f"avault: fake has no in-process answer for {' '.join(command)}"
 
 

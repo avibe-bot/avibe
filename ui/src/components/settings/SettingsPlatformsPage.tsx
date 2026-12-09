@@ -65,6 +65,7 @@ export const SettingsPlatformsPage: React.FC = () => {
     health: credentialHealth,
     refresh: refreshCredentialHealth,
     approvalRunning,
+    approvalFailure,
     approveMacPermission,
   } = useSystemCredentialsHealth();
   const [config, setConfig] = useState<any>(null);
@@ -377,28 +378,37 @@ export const SettingsPlatformsPage: React.FC = () => {
                 pausedState === 'needs_mac_approval' ? (
                   <div
                     role="alert"
-                    className="flex flex-wrap items-center justify-between gap-3 border-t border-gold/25 bg-gold/[0.08] px-5 py-3 text-[12.5px]"
+                    className="flex flex-col gap-2.5 border-t border-gold/25 bg-gold/[0.08] px-5 py-3 text-[12.5px]"
                   >
-                    <div className="flex min-w-0 flex-1 items-start gap-2 text-foreground">
-                      <KeyRound size={15} className="mt-0.5 shrink-0 text-gold-ink" />
-                      <span className="leading-snug">{t('platform.credentialHealth.needsApprovalBody')}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-start gap-2 text-foreground">
+                        <KeyRound size={15} className="mt-0.5 shrink-0 text-gold-ink" />
+                        <span className="leading-snug">{t('platform.credentialHealth.needsApprovalBody')}</span>
+                      </div>
+                      {canManageInstance ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="brand"
+                          disabled={approvalRunning}
+                          onClick={() => void approveMacPermission()}
+                        >
+                          {approvalRunning ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
+                          {t('platform.credentialHealth.approveAction')}
+                        </Button>
+                      ) : (
+                        <span className="text-[11.5px] text-muted">
+                          {t('platform.credentialHealth.askAdminApproval')}
+                        </span>
+                      )}
                     </div>
-                    {canManageInstance ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="brand"
-                        disabled={approvalRunning}
-                        onClick={() => void approveMacPermission()}
-                      >
-                        {approvalRunning ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
-                        {t('platform.credentialHealth.approveAction')}
-                      </Button>
-                    ) : (
-                      <span className="text-[11.5px] text-muted">
-                        {t('platform.credentialHealth.askAdminApproval')}
-                      </span>
-                    )}
+                    {approvalFailure ? (
+                      <div className="rounded-lg border border-destructive/30 bg-destructive/[0.06] px-3 py-2 text-[12px] leading-snug text-destructive-ink">
+                        {t(`platform.credentialHealth.approvalFailed.${approvalFailure.reason}`, {
+                          defaultValue: t('platform.credentialHealth.approvalFailed.failed'),
+                        })}
+                      </div>
+                    ) : null}
                   </div>
                 ) : pausedState === 'needs_reentry' ? (
                   <div

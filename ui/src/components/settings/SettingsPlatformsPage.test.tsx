@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { createInstance } from 'i18next';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -100,21 +100,133 @@ describe('per-platform credential health cards', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('shows needs_mac_approval notice and Approve button only on affected platform card', async () => {
-    api.getConfig.mockResolvedValue(twoPlatformConfig);
-    api.getSystemCredentialsHealth.mockResolvedValue({
-      state: 'needs_mac_approval',
-      affected_platforms: ['slack'],
-    });
-    api.authorizeAvault.mockResolvedValue({ ok: true, required: false, detected_at: null, attempt: null });
-    renderPage();
+  it('AUTH-SETUP-940 completes approval polling and clears the paused Slack notice once health recovers', async () => {
+    vi.useFakeTimers();
+    try {
+      api.getConfig.mockResolvedValue(twoPlatformConfig);
+      api.getSystemCredentialsHealth.mockResolvedValue({
+        state: 'needs_mac_approval',
+        affected_platforms: ['slack'],
+      });
+      api.authorizeAvault.mockResolvedValue({
+        ok: true,
+        required: true,
+        detected_at: '2026-12-09T00:00:00Z',
+        attempt: { id: 'a1', state: 'running', started_at: '2026-12-09T00:00:01Z' },
+      });
+      api.getAvaultAuthorization.mockResolvedValue({
+        ok: true,
+        required: false,
+        detected_at: null,
+        attempt: { id: 'a1', state: 'succeeded', started_at: '2026-12-09T00:00:01Z', finished_at: '2026-12-09T00:00:02Z', reason: 'authorized' },
+      });
 
-    expect(await screen.findByText(en.platform.credentialHealth.needsApprovalBody)).toBeTruthy();
-    expect(screen.getAllByRole('alert')).toHaveLength(1);
-    expect(screen.getAllByText(en.platform.validationSuccess)).toHaveLength(1);
+      renderPage();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
 
-    await userEvent.click(screen.getByRole('button', { name: en.platform.credentialHealth.approveAction }));
-    expect(api.authorizeAvault).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(en.platform.credentialHealth.needsApprovalBody)).toBeTruthy();
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getAllByText(en.platform.validationSuccess)).toHaveLength(1);
+
+      const approveButton = screen.getByRole('button', { name: en.platform.credentialHealth.approveAction }) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(approveButton);
+        await Promise.resolve();
+      });
+
+      expect(api.authorizeAvault).toHaveBeenCalledTimes(1);
+      expect(approveButton.disabled).toBe(true);
+
+      // Simulate controller reconciliation restoring Slack health after authorization succeeds.
+      api.getSystemCredentialsHealth.mockResolvedValue({ state: 'ok', affected_platforms: [] });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+
+      expect(api.getAvaultAuthorization).toHaveBeenCalled();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getAllByText(en.platform.validationSuccess)).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('surfaces actionable failure guidance when authorization finishes failed (immediate and polled)', async () => {
+    vi.useFakeTimers();
+    try {
+      api.getConfig.mockResolvedValue(twoPlatformConfig);
+      api.getSystemCredentialsHealth.mockResolvedValue({
+        state: 'needs_mac_approval',
+        affected_platforms: ['slack'],
+      });
+      api.authorizeAvault.mockResolvedValueOnce({
+        ok: true,
+        required: true,
+        detected_at: '2026-12-09T00:00:00Z',
+        login_session_state: 'stale_login_session',
+        attempt: {
+          id: 'a-stale',
+          state: 'failed',
+          started_at: '2026-12-09T00:00:01Z',
+          finished_at: '2026-12-09T00:00:01Z',
+          reason: 'stale_login_session',
+        },
+      });
+
+      renderPage();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const approveButton = screen.getByRole('button', { name: en.platform.credentialHealth.approveAction }) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(approveButton);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText(en.platform.credentialHealth.approvalFailed.stale_login_session)).toBeTruthy();
+      expect(approveButton.disabled).toBe(false);
+
+      // Next attempt starts running, then finishes failed via poll (e.g. timed_out).
+      api.authorizeAvault.mockResolvedValueOnce({
+        ok: true,
+        required: true,
+        detected_at: '2026-12-09T00:00:00Z',
+        attempt: { id: 'a-timeout', state: 'running', started_at: '2026-12-09T00:01:00Z' },
+      });
+      api.getAvaultAuthorization.mockResolvedValueOnce({
+        ok: true,
+        required: true,
+        detected_at: '2026-12-09T00:00:00Z',
+        attempt: {
+          id: 'a-timeout',
+          state: 'failed',
+          started_at: '2026-12-09T00:01:00Z',
+          finished_at: '2026-12-09T00:11:00Z',
+          reason: 'timed_out',
+        },
+      });
+
+      await act(async () => {
+        fireEvent.click(approveButton);
+        await Promise.resolve();
+      });
+      expect(screen.queryByText(en.platform.credentialHealth.approvalFailed.stale_login_session)).toBeNull();
+      expect(approveButton.disabled).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500);
+      });
+      expect(screen.getByText(en.platform.credentialHealth.approvalFailed.timed_out)).toBeTruthy();
+      expect(approveButton.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shows admin hint instead of Approve button for non-admin viewers', async () => {
@@ -143,13 +255,20 @@ describe('per-platform credential health cards', () => {
     expect(screen.queryByTestId('embed-discord')).toBeNull();
 
     await userEvent.click(screen.getByRole('button', { name: en.platform.credentialHealth.reenterAction }));
-    expect(await screen.findByTestId('embed-discord')).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId('embed-discord')).toBeTruthy());
   });
 
   it('keeps user-facing copy free of internal component names in both EN and ZH', () => {
     const banned = /avault|envelope|信封|\bAAD\b|vibe doctor|~\/\.avibe/i;
+    const collectStrings = (node: unknown): string[] => {
+      if (typeof node === 'string') return [node];
+      if (node && typeof node === 'object') return Object.values(node).flatMap(collectStrings);
+      return [];
+    };
     for (const bundle of [en.platform.credentialHealth, zh.platform.credentialHealth]) {
-      for (const value of Object.values(bundle)) {
+      const strings = collectStrings(bundle);
+      expect(strings.length).toBeGreaterThan(7);
+      for (const value of strings) {
         expect(value).not.toMatch(banned);
       }
     }
