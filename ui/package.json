@@ -95,7 +95,7 @@
     "dompurify": "3.5.1",
     "framer-motion": "^14.14.0",
     "frimousse": "^0.4.0",
-    "i18next": "^26.7.2",
+    "i18next": "^27.2.11",
     "i18next-browser-languagedetector": "^8.3.1",
     "lexical": "^0.54.0",
     "lexical-beautiful-mentions": "^0.1.48",
