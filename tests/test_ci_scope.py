@@ -24,6 +24,7 @@ from scripts.ci_scope import (
     make_plan,
     mode_for_event,
     rehearsal_contract_route,
+    ui_test_shards,
     unit_python_versions,
     unit_shards,
     validate_plan,
@@ -116,6 +117,7 @@ def fixture(mode, gate, paths=("ui/src/App.tsx",)):
     plan = make_plan(mode, scope(*paths))
     jobs = FAST | PR_TESTS | HEAVY | GATES.keys() if gate == "master-full-backstop" else GATES[gate]
     shards = unit_shards(mode=mode)
+    ui_shards = ui_test_shards(mode=mode)
     needs = {
         "changes": {
             "result": "success",
@@ -126,6 +128,9 @@ def fixture(mode, gate, paths=("ui/src/App.tsx",)):
                 "unit_shards": json.dumps(shards),
                 "unit_total": json.dumps([len(shards)]),
                 "unit_python": json.dumps(unit_python_versions(mode)),
+                "ui_test_mode": "full",
+                "ui_test_shards": json.dumps(ui_shards),
+                "ui_test_selected_files": "[]",
             },
         }
     }
@@ -236,6 +241,9 @@ def test_master_unit_shards_route_8_per_python_and_rollups_reject_missing_or_dup
     assert json.loads(routed["unit_python"]) == ["3.12", "3.15"]
     assert json.loads(routed["unit_shards"]) == list(range(8))
     assert json.loads(routed["unit_total"]) == [8]
+    assert routed["ui_test_mode"] == "full"
+    assert json.loads(routed["ui_test_shards"]) == [1, 2, 3]
+    assert json.loads(routed["ui_test_selected_files"]) == []
 
     for gate in ("unit-tests", "master-full-backstop"):
         _, needs = fixture("MASTER_FULL", gate)
@@ -273,6 +281,16 @@ def test_master_unit_shards_route_8_per_python_and_rollups_reject_missing_or_dup
         forged_portfolio = copy.deepcopy(needs)
         forged_portfolio["changes"]["outputs"]["portfolio"] = "true"
         assert any("portfolio" in problem for problem in check_gate(gate, forged_portfolio, **kwargs))
+
+        # Master cannot narrow or drop UI Vitest shards
+        forged_ui = copy.deepcopy(needs)
+        forged_ui["changes"]["outputs"]["ui_test_shards"] = json.dumps([1, 2])
+        assert any("ui_test_shards" in problem for problem in check_gate(gate, forged_ui, **kwargs))
+        forged_ui_mode = copy.deepcopy(needs)
+        forged_ui_mode["changes"]["outputs"]["ui_test_mode"] = "selected"
+        forged_ui_mode["changes"]["outputs"]["ui_test_shards"] = json.dumps([1])
+        forged_ui_mode["changes"]["outputs"]["ui_test_selected_files"] = json.dumps(["src/components/Foo.test.tsx"])
+        assert any("ui_test_mode" in problem for problem in check_gate(gate, forged_ui_mode, **kwargs))
 
 
 def test_pr_synchronize_workflows_cancel_superseded_runs_without_cancelling_master_or_dispatch():
@@ -510,6 +528,9 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     assert {k for k, v in json.loads(routed["dispatch_jobs"]).items() if v == "run"} == expected_dispatch
     assert json.loads(routed["unit_shards"]) == list(range(8))
     assert json.loads(routed["unit_total"]) == [8]
+    assert routed["ui_test_mode"] == "full"
+    assert json.loads(routed["ui_test_shards"]) == [1, 2, 3]
+    assert json.loads(routed["ui_test_selected_files"]) == []
     assert json.loads(routed["unit_python"]) == ["3.12"]
     assert "advisory_ios" not in routed
     assert "ios_fast_native" not in routed
@@ -1033,6 +1054,9 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
             'unit_shards': json.dumps(unit_shards(True)),
             'unit_total': json.dumps([len(unit_shards(True))]),
             'unit_python': json.dumps(unit_python_versions('PR')),
+            'ui_test_mode': 'full',
+            'ui_test_shards': json.dumps(ui_test_shards(True, mode='PR')),
+            'ui_test_selected_files': '[]',
         },
     }
     assert set(workflow()['jobs'][gate]['needs']) == set(needs)
@@ -1048,6 +1072,10 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
             ('unit_shards', json.dumps([0, *range(7)])),
             ('unit_total', json.dumps([5])),
             ('unit_python', json.dumps(['3.15'])),
+            ('ui_test_shards', json.dumps([1, 2])),
+            ('ui_test_shards', json.dumps([1, 1, 2])),
+            ('ui_test_mode', 'partial'),
+            ('ui_test_selected_files', json.dumps(['src/a.test.tsx'])),
         ):
             mutated = copy.deepcopy(needs)
             mutated['changes']['outputs'][key] = bad_value
@@ -2810,6 +2838,7 @@ def test_cross_domain_file_reads_have_no_routing_drift():
         "tests/test_ci_pipeline.py",
         "tests/test_ci_manifest_guard.py",
         "tests/test_ci_python_tia.py",
+        "tests/test_ci_ui_vitest_tia.py",
         "tests/test_incus_regression.py",
     }
     missing_py_contracts: dict[str, set[str]] = {}

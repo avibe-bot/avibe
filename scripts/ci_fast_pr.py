@@ -588,7 +588,7 @@ def _is_verified_docs_only_portfolio(outputs: dict, routed: dict) -> bool:
 
 def verify(gate: str, needs: dict) -> None:
     import json
-    from scripts.ci_scope import validate_unit_matrix
+    from scripts.ci_scope import validate_ui_test_matrix, validate_unit_matrix
 
     changes = needs['changes']
     if changes['result'] != 'success':
@@ -617,3 +617,11 @@ def verify(gate: str, needs: dict) -> None:
         problems = validate_unit_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
         if problems:
             raise ValueError('; '.join(problems))
+    if (
+        gate == 'fast-gate'
+        and routed.get('ui-tests') == 'run'
+        and any(k in outputs for k in ('ui_test_mode', 'ui_test_shards', 'ui_test_selected_files'))
+    ):
+        ui_problems = validate_ui_test_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
+        if ui_problems:
+            raise ValueError('; '.join(ui_problems))

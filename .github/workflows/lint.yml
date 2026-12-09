@@ -79,6 +79,9 @@ jobs:
       unit_total: ${{ steps.scope.outputs.unit_total }}
       unit_tia_mode: ${{ steps.scope.outputs.unit_tia_mode }}
       unit_tia_files: ${{ steps.scope.outputs.unit_tia_files }}
+      ui_test_mode: ${{ steps.scope.outputs.ui_test_mode }}
+      ui_test_shards: ${{ steps.scope.outputs.ui_test_shards }}
+      ui_test_selected_files: ${{ steps.scope.outputs.ui_test_selected_files }}
       dispatch_jobs: ${{ steps.scope.outputs.dispatch_jobs }}
       unit_python: ${{ steps.scope.outputs.unit_python }}
       mode: ${{ steps.scope.outputs.mode }}
@@ -395,7 +398,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.changes.outputs.ui_test_shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -405,9 +408,57 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: Run Vitest
         working-directory: ui
+        env:
+          UI_TEST_MODE: ${{ needs.changes.outputs.ui_test_mode }}
+          UI_TEST_SELECTED_FILES: ${{ needs.changes.outputs.ui_test_selected_files }}
+          UI_TEST_SHARD: ${{ matrix.shard }}
+          UI_TEST_TOTAL: ${{ strategy.job-total }}
         run: |
           npm ci
-          npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          if [ "${UI_TEST_MODE:-full}" = "selected" ]; then
+            node --input-type=module <<'JS'
+          import { spawnSync } from 'node:child_process';
+          import { existsSync, realpathSync } from 'node:fs';
+          import path from 'node:path';
+
+          if (process.env.UI_TEST_SHARD !== '1' || process.env.UI_TEST_TOTAL !== '1') {
+            console.error(`Invalid selected UI shard matrix: ${process.env.UI_TEST_SHARD}/${process.env.UI_TEST_TOTAL}`);
+            process.exit(2);
+          }
+          const raw = process.env.UI_TEST_SELECTED_FILES ?? '';
+          const files = JSON.parse(raw);
+          const root = realpathSync(process.cwd());
+          if (
+            !Array.isArray(files)
+            || files.length === 0
+            || new Set(files).size !== files.length
+            || files.some((f) => (
+              typeof f !== 'string'
+              || !/^[A-Za-z0-9_./-]+$/.test(f)
+              || f.startsWith('-')
+              || f.startsWith('/')
+              || f.includes('..')
+              || !existsSync(f)
+              || !realpathSync(f).startsWith(`${root}${path.sep}`)
+            ))
+          ) {
+            console.error('Invalid UI_TEST_SELECTED_FILES:', raw);
+            process.exit(2);
+          }
+          console.log(`Running ${files.length} TIA-selected Vitest file(s): ${files.join(', ')}`);
+          const res = spawnSync('npx', ['--no-install', 'vitest', 'run', ...files], { stdio: 'inherit' });
+          if (res.error) {
+            console.error(res.error);
+            process.exit(1);
+          }
+          process.exit(res.status ?? 1);
+          JS
+          elif [ "${UI_TEST_MODE:-full}" = "full" ]; then
+            npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          else
+            echo "Invalid UI_TEST_MODE: ${UI_TEST_MODE}" >&2
+            exit 2
+          fi
 
   ui-browser-checks:
     needs: changes
