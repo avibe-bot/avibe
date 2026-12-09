@@ -131,8 +131,12 @@ def render_engine_config(
         supports_server_id = False
     if supports_server_id:
         payload["server"] = {"server-id": runtime_secrets.server_id}
+    sources = tuple(source for source in sources if source.protocol != "search")
+    keys = state_store.read_api_keys([source.credential_ref for source in sources])
     for source in sources:
-        _append_source(payload, source, state_store, generation, native=native_responses and eligible_source(source))
+        if source.credential_ref in keys:  # OAuth grants are watched auth files, not YAML values.
+            _append_source(payload, source, state_store, generation, api_key=keys[source.credential_ref],
+                           native=native_responses and eligible_source(source))
     return yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
 
 
@@ -162,6 +166,7 @@ def _append_source(
     generation: str = "0",
     *,
     native: bool = False,
+    api_key: str | None = None,
 ) -> None:
     if source.protocol == "search":
         # Tool-only Sources are owned by Model Hub's search adapter, never by
@@ -171,7 +176,8 @@ def _append_source(
     if credential["kind"] == "oauth":
         # OAuth credentials are engine auth files, not YAML credential values.
         return
-    api_key = store.read_api_key(source.credential_ref)
+    if api_key is None:
+        api_key = store.read_api_key(source.credential_ref)
     try:
         validate_api_key_auth_scheme(
             source.vendor, source.protocol, source.base_url, api_key, credential.get("auth_scheme"),
