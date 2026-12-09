@@ -26,11 +26,11 @@ struct RehearsalBilingualPredicatesFixture {
     }
 
     static func main() {
-        // 1. Center `+` ("New" / "新建") label + tight vertical/horizontal tab-bar geometry
-        for ok in ["New", "新建"] {
+        // 1. Center `+` ("New chat" / "新建会话") label + tight vertical/horizontal tab-bar geometry
+        for ok in ["New chat", "新建会话"] {
             checkLabel(P.newSessionCenterLabel, label: ok, expected: true, context: "center-new")
         }
-        for bad in ["New project", "新项目", "New chat", "新建会话", "Close", "New "] {
+        for bad in ["New project", "新建项目", "新项目", "New", "新建", "Close", "New chat "] {
             checkLabel(P.newSessionCenterLabel, label: bad, expected: false, context: "center-new-reject")
         }
         // ProjectPicker `New` chip hovering 12pt above the bottom tab bar must be rejected.
