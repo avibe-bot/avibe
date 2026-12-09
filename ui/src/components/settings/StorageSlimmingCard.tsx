@@ -326,8 +326,12 @@ export const StorageSlimmingCardView: React.FC<StorageSlimmingCardViewProps> = (
   const isRescanning = busyAction === 'rescan';
 
   const lastAutoRunMeta = (() => {
-    const formattedTime = formatAutoSlimTime(status.auto_slim.last_run_at, i18n.language, now);
-    if (!formattedTime) return undefined;
+    const parsedTime = formatAutoSlimTime(status.auto_slim.last_run_at, i18n.language, now);
+    if (!parsedTime) return undefined;
+    const formattedTime =
+      parsedTime.kind === 'today'
+        ? t('settings.storageSlim.healthy.autoLastRunToday', { time: parsedTime.time })
+        : parsedTime.value;
     if (status.auto_slim.last_freed_bytes && status.auto_slim.last_freed_bytes > 0) {
       return t('settings.storageSlim.healthy.autoLastRunFreed', {
         time: formattedTime,
@@ -1252,25 +1256,55 @@ export const StorageSlimmingCard: React.FC = () => {
   const isCompactPolling =
     !unavailable && !compactTimedOut && (reconnectingCompact || status?.state === 'compacting');
 
-  // Resilient auto-reconnect poll loop during offline compact + restart (3s chained timeout, bounded)
+  // Resilient auto-reconnect poll loop during offline compact + restart (3s chained timeout,
+  // bounded by an independent 5-minute deadline timer that also aborts pending fetches).
   useEffect(() => {
     if (!isCompactPolling) return;
     let cancelled = false;
     let timerId: number | null = null;
+    let deadlineTimerId: number | null = null;
+    let activeController: AbortController | null = null;
+
+    const triggerTimeout = () => {
+      if (cancelled || !aliveRef.current) return;
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      activeController?.abort();
+      setReconnectingCompact(false);
+      setCompactTimedOut(true);
+    };
+
+    const remainingMs = COMPACT_RECONNECT_TIMEOUT_MS - (Date.now() - reconnectStartedAtRef.current);
+    if (remainingMs <= 0) {
+      deadlineTimerId = window.setTimeout(triggerTimeout, 0);
+      return () => {
+        cancelled = true;
+        if (deadlineTimerId !== null) window.clearTimeout(deadlineTimerId);
+      };
+    }
+
+    deadlineTimerId = window.setTimeout(triggerTimeout, remainingMs);
 
     const tick = async () => {
+      if (cancelled || !aliveRef.current) return;
+      const controller = new AbortController();
+      activeController = controller;
       try {
-        const next = await api.getStorageSlimStatus({ refresh: true });
+        const next = await api.getStorageSlimStatus({ refresh: true, signal: controller.signal });
         if (cancelled || !aliveRef.current) return;
         const stillCompacting =
           next.state === 'compacting' ||
           next.compact_job.status === 'scheduled' ||
           next.compact_job.status === 'running';
         applyStatusUpdate(next, { fromReconnect: true });
-        if (!stillCompacting) return;
+        if (!stillCompacting) {
+          if (deadlineTimerId !== null) window.clearTimeout(deadlineTimerId);
+          return;
+        }
       } catch (err: unknown) {
         if (cancelled || !aliveRef.current) return;
         if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          if (deadlineTimerId !== null) window.clearTimeout(deadlineTimerId);
           pendingCompactRef.current = null;
           writePendingCompactRecord(null);
           setReconnectingCompact(false);
@@ -1279,12 +1313,15 @@ export const StorageSlimmingCard: React.FC = () => {
           return;
         }
         // Other transient network / 502 / 503 errors are expected while Avibe restarts.
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
       }
 
       if (!cancelled && aliveRef.current) {
         if (Date.now() - reconnectStartedAtRef.current >= COMPACT_RECONNECT_TIMEOUT_MS) {
-          setReconnectingCompact(false);
-          setCompactTimedOut(true);
+          triggerTimeout();
           return;
         }
         timerId = window.setTimeout(() => {
@@ -1300,6 +1337,8 @@ export const StorageSlimmingCard: React.FC = () => {
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
+      if (deadlineTimerId !== null) window.clearTimeout(deadlineTimerId);
+      activeController?.abort();
     };
   }, [api, applyStatusUpdate, isCompactPolling]);
 
@@ -1552,13 +1591,29 @@ export const StorageSlimmingCard: React.FC = () => {
     setReconnectingCompact(true);
   }, []);
 
-  const handleDismissReconnectTimeout = useCallback(() => {
+  const handleDismissReconnectTimeout = useCallback(async () => {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     pendingCompactRef.current = null;
     writePendingCompactRecord(null);
-    setCompactTimedOut(false);
     setReconnectingCompact(false);
-    void refreshStatusQuietly();
-  }, [refreshStatusQuietly]);
+    try {
+      const refreshed = await api.getStorageSlimStatus({ refresh: true });
+      if (!aliveRef.current) return;
+      setCompactTimedOut(false);
+      applyStatusUpdate(refreshed);
+    } catch {
+      if (!aliveRef.current) return;
+      setCompactTimedOut(false);
+      // Server is still unreachable after dismiss: hide the card cleanly instead of
+      // re-entering polling (`status.state === 'compacting'`) or freezing on fallback.
+      if (!status || status.state === 'compacting') {
+        setUnavailable(true);
+      }
+    } finally {
+      actionInFlightRef.current = false;
+    }
+  }, [api, applyStatusUpdate, status]);
 
   if (unavailable) return null;
 
@@ -1606,7 +1661,7 @@ export const StorageSlimmingCard: React.FC = () => {
       onRescan={() => void handleRescan()}
       onDismissNotice={() => setNotice(null)}
       onRetryReconnect={handleRetryReconnect}
-      onDismissReconnectTimeout={handleDismissReconnectTimeout}
+      onDismissReconnectTimeout={() => void handleDismissReconnectTimeout()}
     />
   );
 };

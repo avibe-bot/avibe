@@ -1688,6 +1688,7 @@
       "healthy": {
         "autoTitle": "每日后台自动在线回收",
         "autoDescription": "系统每日自动在低负载时段按批释放内部空闲页，持续保持数据库紧凑，无需重启服务。",
+        "autoLastRunToday": "今天 {{time}}",
         "autoLastRunFreed": "上次自动维护：{{time}} · 释放 {{size}} 内部空闲页",
         "autoLastRunClean": "上次自动维护：{{time}} · 已保持紧凑",
         "autoEnabled": "已启用",

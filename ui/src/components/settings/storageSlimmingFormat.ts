@@ -6,6 +6,10 @@ const MIB = KIB * 1024;
 const GIB = MIB * 1024;
 const TIB = GIB * 1024;
 
+export type FormattedAutoSlimTime =
+  | { kind: 'today'; time: string }
+  | { kind: 'formatted'; value: string };
+
 /** Format byte counts cleanly for storage maintenance cards (e.g. "14.3 GB", "42 MB", "0 MB"). */
 export function formatStorageBytes(bytes?: number | null): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return '0 MB';
@@ -24,15 +28,19 @@ export function formatStorageBytes(bytes?: number | null): string {
   return `${(bytes / TIB).toFixed(1)} TB`;
 }
 
-/** Format an ISO-8601 timestamp for the daily automatic slimming metadata line. */
+/**
+ * Parse an ISO-8601 timestamp for the daily automatic slimming metadata line.
+ * Same-day timestamps return `{ kind: 'today', time: 'HH:mm' }` so the caller
+ * localizes the same-day label through the i18n catalogs.
+ */
 export function formatAutoSlimTime(
   iso: string | null | undefined,
   language: string,
   now: Date = new Date(),
-): string {
-  if (!iso) return '';
+): FormattedAutoSlimTime | null {
+  if (!iso) return null;
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
+  if (Number.isNaN(date.getTime())) return null;
 
   const isZh = language.toLowerCase().startsWith('zh');
   const hh = String(date.getHours()).padStart(2, '0');
@@ -43,18 +51,24 @@ export function formatAutoSlimTime(
     date.getDate() === now.getDate();
 
   if (sameLocalDay) {
-    return isZh ? `今天 ${hh}:${mm}` : `Today ${hh}:${mm}`;
+    return { kind: 'today', time: `${hh}:${mm}` };
   }
 
   try {
-    return new Intl.DateTimeFormat(isZh ? 'zh-CN' : 'en-US', {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(date);
+    return {
+      kind: 'formatted',
+      value: new Intl.DateTimeFormat(isZh ? 'zh-CN' : 'en-US', {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(date),
+    };
   } catch {
-    return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
+    return {
+      kind: 'formatted',
+      value: `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`,
+    };
   }
 }

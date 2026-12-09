@@ -1688,6 +1688,7 @@
       "healthy": {
         "autoTitle": "Daily automatic background slimming",
         "autoDescription": "Automatically frees internal pages in batches during daily low-load windows without restarting.",
+        "autoLastRunToday": "Today {{time}}",
         "autoLastRunFreed": "Last auto-run: {{time}} · Freed {{size}} internal pages",
         "autoLastRunClean": "Last auto-run: {{time}} · Already compact",
         "autoEnabled": "Enabled",

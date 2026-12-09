@@ -126,13 +126,13 @@ describe('storageSlimmingFormat', () => {
     expect(formatStorageBytes(Math.round(5.8 * GIB))).toBe('5.8 GB');
   });
 
-  it('formats same-day timestamps as Today/今天 and rejects invalid dates', () => {
+  it('returns structured today time for same-day timestamps and rejects invalid dates', () => {
     const now = new Date(2026, 11, 9, 15, 30, 0);
     const sameDay = new Date(2026, 11, 9, 3, 15, 0).toISOString();
-    expect(formatAutoSlimTime(sameDay, 'zh-CN', now)).toBe('今天 03:15');
-    expect(formatAutoSlimTime(sameDay, 'en-US', now)).toBe('Today 03:15');
-    expect(formatAutoSlimTime('not-a-date', 'en-US', now)).toBe('');
-    expect(formatAutoSlimTime(null, 'en-US', now)).toBe('');
+    expect(formatAutoSlimTime(sameDay, 'zh-CN', now)).toEqual({ kind: 'today', time: '03:15' });
+    expect(formatAutoSlimTime(sameDay, 'en-US', now)).toEqual({ kind: 'today', time: '03:15' });
+    expect(formatAutoSlimTime('not-a-date', 'en-US', now)).toBeNull();
+    expect(formatAutoSlimTime(null, 'en-US', now)).toBeNull();
   });
 });
 
@@ -443,6 +443,54 @@ describe('StorageSlimmingCard', () => {
     expect(screen.queryByText('settings.storageSlim.title')).toBeNull();
   });
 
+  it('enforces the 5-minute reconnect deadline even while a fetch remains pending', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T12:00:00Z'));
+
+    const initial = makeStatus();
+    let capturedSignal: AbortSignal | undefined;
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce((opts) => {
+        capturedSignal = opts?.signal;
+        return new Promise<StorageSlimStatusResponse>(() => {
+          // Never settles: simulates a hung socket during restart
+        });
+      });
+    apiMocks.startStorageSlimCompact.mockResolvedValueOnce({
+      ok: true,
+      compact_job: {
+        ...initial.compact_job,
+        status: 'scheduled',
+        job_id: 'compact_hung_fetch',
+        stage: 'running',
+      },
+    });
+
+    render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
+    await flushMicrotasks();
+
+    // Advance 3s to kick off the hung reconnect fetch
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Advance to the 5-minute deadline: timer must abort the hung request and show Retry/Dismiss
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    });
+    await flushMicrotasks();
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(screen.getByRole('button', { name: 'settings.storageSlim.compacting.retryButton' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'settings.storageSlim.compacting.dismissButton' })).toBeTruthy();
+  });
+
   it('expires stale pending compact entries older than 30 minutes on mount', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-09T12:40:00Z'));
@@ -457,6 +505,78 @@ describe('StorageSlimmingCard', () => {
 
     expect(window.sessionStorage.getItem(PENDING_COMPACT_KEY)).toBeNull();
     expect(container.textContent).toBe('');
+  });
+
+  it('hides cleanly on Dismiss after same-session reconnect timeout when server stays unreachable', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T12:00:00Z'));
+
+    const initial = makeStatus();
+    apiMocks.getStorageSlimStatus
+      .mockResolvedValueOnce(initial)
+      .mockRejectedValue(new ApiError('Service Unavailable', 503, null));
+    apiMocks.startStorageSlimCompact.mockResolvedValueOnce({
+      ok: true,
+      compact_job: {
+        ...initial.compact_job,
+        status: 'scheduled',
+        job_id: 'compact_dismiss_same',
+        stage: 'running',
+      },
+    });
+
+    const { container } = render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.actions.compact' }));
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.confirm.submit' }));
+    await flushMicrotasks();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 3000);
+    });
+    await flushMicrotasks();
+
+    const callsBeforeDismiss = apiMocks.getStorageSlimStatus.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.compacting.dismissButton' }));
+    await flushMicrotasks();
+
+    expect(window.sessionStorage.getItem(PENDING_COMPACT_KEY)).toBeNull();
+    expect(container.textContent).toBe('');
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenCalledTimes(callsBeforeDismiss + 1);
+
+    // Ensure no further reconnect polling restarts after Dismiss
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenCalledTimes(callsBeforeDismiss + 1);
+  });
+
+  it('hides cleanly on Dismiss after post-reload reconnect timeout when server stays unreachable', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T12:10:00Z'));
+    window.sessionStorage.setItem(
+      PENDING_COMPACT_KEY,
+      JSON.stringify({ jobId: 'compact_dismiss_reload', startedAt: Date.now() - 6 * 60 * 1000 }),
+    );
+    apiMocks.getStorageSlimStatus.mockRejectedValue(new TypeError('Failed to fetch'));
+
+    const { container } = render(<StorageSlimmingCard />);
+    await flushMicrotasks();
+
+    expect(screen.getByRole('button', { name: 'settings.storageSlim.compacting.dismissButton' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.storageSlim.compacting.dismissButton' }));
+    await flushMicrotasks();
+
+    expect(window.sessionStorage.getItem(PENDING_COMPACT_KEY)).toBeNull();
+    expect(container.textContent).toBe('');
+
+    // Ensure it never freezes on a fallback spinner or resumes polling
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(apiMocks.getStorageSlimStatus).toHaveBeenCalledTimes(2);
   });
 
   it('gates legacy-only copy on auto_vacuum=NONE and omits fake bar when reclaimable_bytes is 0', async () => {
