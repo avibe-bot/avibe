@@ -932,7 +932,8 @@ def test_existing_definition_enqueue_pins_the_post_archive_agent_identity(tmp_pa
         agent_store.close()
 
 
-def test_existing_definition_enqueue_uses_one_current_definition_snapshot(tmp_path) -> None:
+@pytest.mark.parametrize("session_policy", ["existing", "create_per_run"])
+def test_existing_definition_enqueue_uses_one_current_definition_snapshot(tmp_path, session_policy) -> None:
     db_path = tmp_path / "state" / "vibe.sqlite"
     agent_store = VibeAgentStore(db_path)
     background = SQLiteBackgroundTaskStore(db_path)
@@ -947,7 +948,7 @@ def test_existing_definition_enqueue_uses_one_current_definition_snapshot(tmp_pa
                     definition_type="scheduled",
                     name="current snapshot",
                     agent_name=agent.name,
-                    session_policy="create_per_run",
+                    session_policy=session_policy,
                     session_id="ses-current",
                     legacy_session_key="slack::channel::current",
                     post_to="scope",
@@ -979,9 +980,9 @@ def test_existing_definition_enqueue_uses_one_current_definition_snapshot(tmp_pa
         expected = {
             "agent_name": agent.name,
             "agent_id": agent.id,
-            "session_policy": "create_per_run",
-            "session_id": "ses-current",
-            "session_key": "slack::channel::current",
+            "session_policy": session_policy,
+            "session_id": "ses-current" if session_policy == "existing" else None,
+            "session_key": "slack::channel::current" if session_policy == "existing" else None,
             "post_to": "scope",
             "deliver_key": "slack::channel::C2",
             "prompt": "current prompt",

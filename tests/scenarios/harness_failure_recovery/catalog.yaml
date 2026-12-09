@@ -4358,6 +4358,8 @@ scenarios:
     # A create-per-run row starts without a Session. Its first durable Delivery
     # atomically records the runtime reservation while mismatched bound Runs stay
     # protected by the existing hard refusal.
+    # The companion two-fire test covers both CLI conversion and definitions
+    # saved with stale bindings by earlier releases.
     test: tests/test_internal_server.py::test_hfr_482_create_per_run_delivery_adopts_reserved_session
   - id: HFR-483
     name: a registered cron fire enqueues from its own scheduler arguments

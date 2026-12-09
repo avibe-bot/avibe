@@ -323,6 +323,8 @@ def reclaim_bound_definitions(
         TASK_OWNER_UNAVAILABLE_REASON_CODE,
         TASK_PAUSED_AFTER_CONSUMPTION,
         TASK_RETIREMENT_SCHEDULE_CONSUMED,
+        definition_binding_column,
+        definition_bound_to_session_expression,
         definition_owner_session_id,
         scheduled_definition_reclaimable_by_session_expression,
     )
@@ -330,7 +332,7 @@ def reclaim_bound_definitions(
     definition_binding = or_(
         and_(
             run_definitions.c.definition_type == "watch",
-            run_definitions.c.session_id == sid,
+            definition_bound_to_session_expression(sid),
         ),
         and_(
             run_definitions.c.definition_type == "scheduled",
@@ -352,7 +354,7 @@ def reclaim_bound_definitions(
                 run_definitions.c.definition_type,
                 run_definitions.c.enabled,
                 run_definitions.c.retirement_reason,
-                run_definitions.c.session_id,
+                definition_binding_column(run_definitions.c.session_id).label("session_id"),
                 run_definitions.c.metadata_json,
             )
             .where(*live)
@@ -411,7 +413,7 @@ def reclaim_bound_definitions(
             changed = True
         # Keep the live binding explicit in the UPDATE as well as in the locked read.
         current_binding = (
-            run_definitions.c.session_id == sid
+            definition_bound_to_session_expression(sid)
             if row["definition_type"] == "watch"
             else scheduled_definition_reclaimable_by_session_expression(sid)
         )

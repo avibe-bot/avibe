@@ -1881,12 +1881,15 @@ def count_bound_resources(conn: Connection, session_id: str) -> dict[str, int]:
     broader than the owner-first banner projection so the archive preview matches
     teardown and no Task survives with a dead execution target.
     """
-    from storage.background import scheduled_definition_reclaimable_by_session_expression
+    from storage.background import (
+        definition_bound_to_session_expression,
+        scheduled_definition_reclaimable_by_session_expression,
+    )
 
     definition_binding = or_(
         and_(
             run_definitions.c.definition_type == "watch",
-            run_definitions.c.session_id == session_id,
+            definition_bound_to_session_expression(session_id),
         ),
         and_(
             run_definitions.c.definition_type == "scheduled",
@@ -2044,7 +2047,10 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
     # not soft-deleted to count as ongoing background work for the session. The
     # Task owner expression is shared with the Harness session filter so a
     # row remains discoverable after the banner navigates to that filtered page.
-    from storage.background import scheduled_definition_owned_by_session_expression
+    from storage.background import (
+        definition_bound_to_session_expression,
+        scheduled_definition_owned_by_session_expression,
+    )
 
     definition_rows = (
         conn.execute(
@@ -2062,7 +2068,7 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
                 or_(
                     and_(
                         run_definitions.c.definition_type == "watch",
-                        run_definitions.c.session_id == session_id,
+                        definition_bound_to_session_expression(session_id),
                     ),
                     and_(
                         run_definitions.c.definition_type == "scheduled",

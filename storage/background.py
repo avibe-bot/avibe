@@ -483,6 +483,27 @@ def definition_owner_session_id_expression() -> Any:
     )
 
 
+def definition_bound_to_session_expression(session_id: str) -> Any:
+    """Match execution bindings, excluding stale bindings on per-run definitions."""
+
+    return and_(
+        run_definitions.c.session_id == session_id,
+        run_definitions.c.session_policy.is_distinct_from("create_per_run"),
+    )
+
+
+def _definition_binding_value(session_policy: Any, value: Any) -> Any:
+    """Per-run definitions have a placement policy, never a session binding."""
+
+    return None if session_policy == "create_per_run" else value
+
+
+def definition_binding_column(column: Any) -> Any:
+    """The SQL equivalent for readers and guards comparing effective bindings."""
+
+    return case((run_definitions.c.session_policy == "create_per_run", None), else_=column)
+
+
 def scheduled_definition_owned_by_session_expression(session_id: str) -> Any:
     """Return the owner-first Session predicate for scheduled Task projections.
 
@@ -504,7 +525,7 @@ def scheduled_definition_owned_by_session_expression(session_id: str) -> Any:
         and_(owner_session_id == session_id, owner_session_is_live),
         and_(
             or_(owner_session_id.is_(None), ~owner_session_is_live),
-            run_definitions.c.session_id == session_id,
+            definition_bound_to_session_expression(session_id),
         ),
     )
 
@@ -525,7 +546,7 @@ def scheduled_definition_reclaimable_by_session_expression(session_id: str) -> A
     owner_session_id = definition_owner_session_id_expression()
     return or_(
         owner_session_id == session_id,
-        run_definitions.c.session_id == session_id,
+        definition_bound_to_session_expression(session_id),
     )
 
 
@@ -783,7 +804,7 @@ def clear_task_resume_blocks_for_available_owner(
         conn.execute(
             select(
                 run_definitions.c.id,
-                run_definitions.c.session_id,
+                definition_binding_column(run_definitions.c.session_id).label("session_id"),
                 run_definitions.c.metadata_json,
             )
             .where(run_definitions.c.definition_type == "scheduled")
@@ -949,11 +970,13 @@ def definition_state_unchanged(expect: DefinitionWriteExpectation) -> list[Any]:
     NULL handling: these are nullable TEXT columns and a bare ``col == value`` over
     a NULL evaluates to NULL, not false, so without ``COALESCE`` the guard stops
     guarding exactly the rows most likely to be raced on (an unbound definition, a
-    row with no snapshot). ``enabled`` is ``NOT NULL INTEGER`` and needs none.
+    row with no snapshot). Compare the effective binding so a per-run row with
+    obsolete binding columns can still be edited. ``enabled`` is ``NOT NULL
+    INTEGER`` and needs none.
     """
 
     return [
-        unchanged_text(run_definitions.c.session_id, expect.session_id),
+        unchanged_text(definition_binding_column(run_definitions.c.session_id), expect.session_id),
         unchanged_text(
             case((func.json_valid(run_definitions.c.metadata_json) == 1,
                   func.json_extract(run_definitions.c.metadata_json, f"$.{TASK_PAUSED_AFTER_CONSUMPTION}"))),
@@ -978,7 +1001,7 @@ def definition_binding_authority_unchanged(
     """
 
     return [
-        unchanged_text(run_definitions.c.session_id, expect.session_id),
+        unchanged_text(definition_binding_column(run_definitions.c.session_id), expect.session_id),
         unchanged_text(run_definitions.c.deleted_at, expect.deleted_at),
         unchanged_text(_RECLAIM_SNAPSHOT_MARKER_SQL, expect.snapshot_captured_at),
         unchanged_text(_AGENT_BINDING_REVISION_SQL, expect.agent_binding_revision),
@@ -3941,7 +3964,7 @@ class SQLiteBackgroundTaskStore:
                             run_definitions.c.schedule_type,
                             run_definitions.c.retired_at,
                             run_definitions.c.enabled,
-                            run_definitions.c.session_id,
+                            definition_binding_column(run_definitions.c.session_id).label("session_id"),
                             run_definitions.c.metadata_json,
                         )
                         .where(run_definitions.c.id == definition_id)
@@ -4520,7 +4543,7 @@ class SQLiteBackgroundTaskStore:
                 .where(run_definitions.c.definition_type == "scheduled")
                 .where(
                     unchanged_text(
-                        run_definitions.c.legacy_session_key,
+                        definition_binding_column(run_definitions.c.legacy_session_key),
                         expected_session_key,
                     )
                 )
@@ -4811,13 +4834,14 @@ class SQLiteBackgroundTaskStore:
                 else:
                     metadata.pop(COMMAND_SNAPSHOT_METADATA_KEY, None)
                 run_prompt = definition["prompt"] or message
+                session_policy = definition["session_policy"]
                 values.update(
                     agent_name=identity["name"] if identity else current_name,
                     agent_id=identity["id"] if identity else None,
                     agent_backend=identity["backend"] if identity else None,
-                    session_policy=definition["session_policy"],
-                    session_id=definition["session_id"],
-                    legacy_session_key=definition["legacy_session_key"],
+                    session_policy=session_policy,
+                    session_id=_definition_binding_value(session_policy, definition["session_id"]),
+                    legacy_session_key=_definition_binding_value(session_policy, definition["legacy_session_key"]),
                     post_to=definition["post_to"],
                     deliver_key=definition["deliver_key"],
                     prompt=run_prompt,
@@ -5491,7 +5515,7 @@ class SQLiteBackgroundTaskStore:
             else:
                 # A Watch is an event callback surface: its callback target, not
                 # the Session that created the definition, owns its banner row.
-                stmt = stmt.where(run_definitions.c.session_id == session_id)
+                stmt = stmt.where(definition_bound_to_session_expression(session_id))
         if status and status != "all":
             states = DEFINITION_STATUS_FILTERS.get(status)
             if not states:
@@ -5507,8 +5531,8 @@ class SQLiteBackgroundTaskStore:
                 run_definitions.c.id,
                 run_definitions.c.name,
                 run_definitions.c.agent_name,
-                run_definitions.c.session_id,
-                run_definitions.c.legacy_session_key,
+                definition_binding_column(run_definitions.c.session_id),
+                definition_binding_column(run_definitions.c.legacy_session_key),
                 run_definitions.c.message,
             ]
             if definition_type == "scheduled":
@@ -7976,14 +8000,15 @@ class SQLiteBackgroundTaskStore:
                 if definition is None:
                     continue
                 run_session_id = str(row["session_id"] or "").strip() or None
+                definition_policy = definition["session_policy"]
                 definition_session_id = (
-                    str(definition["session_id"] or "").strip() or None
+                    str(_definition_binding_value(definition_policy, definition["session_id"]) or "").strip() or None
                 )
                 run_session_key = (
                     str(row["legacy_session_key"] or "").strip() or None
                 )
                 definition_session_key = (
-                    str(definition["legacy_session_key"] or "").strip() or None
+                    str(_definition_binding_value(definition_policy, definition["legacy_session_key"]) or "").strip() or None
                 )
                 if (
                     definition_session_id != run_session_id
@@ -7991,7 +8016,7 @@ class SQLiteBackgroundTaskStore:
                 ):
                     continue
                 expectation = DefinitionWriteExpectation.from_read(
-                    session_id=definition["session_id"],
+                    session_id=definition_session_id,
                     enabled=definition["enabled"],
                     deleted_at=definition["deleted_at"],
                     metadata=_json_loads(definition["metadata_json"], {}),
@@ -8013,7 +8038,7 @@ class SQLiteBackgroundTaskStore:
                     .where(*definition_state_unchanged(expectation))
                     .where(
                         unchanged_text(
-                            run_definitions.c.legacy_session_key,
+                            definition_binding_column(run_definitions.c.legacy_session_key),
                             definition_session_key,
                         )
                     )
@@ -9572,14 +9597,15 @@ class SQLiteBackgroundTaskStore:
             return {"watches": watches}
 
     def _scheduled_task_values(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_policy = payload.get("session_policy") or ("existing" if payload.get("session_id") or payload.get("session_key") else None)
         return {
             "id": payload["id"],
             "definition_type": "scheduled",
             "name": payload.get("name"),
             "agent_name": payload.get("agent_name"),
-            "session_policy": payload.get("session_policy") or ("existing" if payload.get("session_id") or payload.get("session_key") else None),
-            "session_id": payload.get("session_id"),
-            "legacy_session_key": payload.get("session_key") or None,
+            "session_policy": session_policy,
+            "session_id": _definition_binding_value(session_policy, payload.get("session_id")),
+            "legacy_session_key": _definition_binding_value(session_policy, payload.get("session_key") or None),
             "prompt": payload.get("prompt") or payload.get("message") or "",
             "message": payload.get("message") or payload.get("prompt") or "",
             "message_payload_json": self._message_payload_json(payload),
@@ -9622,14 +9648,15 @@ class SQLiteBackgroundTaskStore:
     def _watch_values(self, payload: dict[str, Any]) -> dict[str, Any]:
         # A job Watch has no waiter: its command is the job's, kept in the target only.
         job_target = watch_job_target(payload.get("metadata"))
+        session_policy = payload.get("session_policy") or ("existing" if payload.get("session_id") or payload.get("session_key") else None)
         return {
             "id": payload["id"],
             "definition_type": "watch",
             "name": payload.get("name"),
             "agent_name": payload.get("agent_name"),
-            "session_policy": payload.get("session_policy") or ("existing" if payload.get("session_id") or payload.get("session_key") else None),
-            "session_id": payload.get("session_id"),
-            "legacy_session_key": payload.get("session_key") or None,
+            "session_policy": session_policy,
+            "session_id": _definition_binding_value(session_policy, payload.get("session_id")),
+            "legacy_session_key": _definition_binding_value(session_policy, payload.get("session_key") or None),
             "prompt": None,
             "message": payload.get("message") or payload.get("prefix"),
             "message_payload_json": self._message_payload_json(payload),
@@ -9724,13 +9751,15 @@ class SQLiteBackgroundTaskStore:
     @staticmethod
     def _scheduled_task_from_row(row: Any) -> dict[str, Any]:
         metadata = _json_loads(row["metadata_json"], {})
+        session_policy = row["session_policy"]
+        session_id = _definition_binding_value(session_policy, row["session_id"])
         return {
             "id": row["id"],
             "name": row["name"],
             "agent_name": row["agent_name"],
-            "session_policy": row["session_policy"],
-            "session_key": row["legacy_session_key"] or "",
-            "session_id": row["session_id"],
+            "session_policy": session_policy,
+            "session_key": _definition_binding_value(session_policy, row["legacy_session_key"]) or "",
+            "session_id": session_id,
             "prompt": row["prompt"] or "",
             "message": row["message"] or row["prompt"] or "",
             "message_payload": _json_loads(row["message_payload_json"], None),
@@ -9754,7 +9783,7 @@ class SQLiteBackgroundTaskStore:
             "retirement_reason": row["retirement_reason"],
             "last_error": row["last_error"],
             "metadata": metadata,
-            "resume_blocked": task_resume_block(metadata, row["session_id"]),
+            "resume_blocked": task_resume_block(metadata, session_id),
             "lifecycle_state": _row_lifecycle_state(row),
             **_removed_at_field(row),
         }
@@ -9763,13 +9792,14 @@ class SQLiteBackgroundTaskStore:
     def _watch_from_row(row: Any) -> dict[str, Any]:
         metadata = _json_loads(row["metadata_json"], {})
         job_target = watch_job_target(metadata)
+        session_policy = row["session_policy"]
         return {
             "id": row["id"],
             "name": row["name"],
             "agent_name": row["agent_name"],
-            "session_policy": row["session_policy"],
-            "session_key": row["legacy_session_key"] or "",
-            "session_id": row["session_id"],
+            "session_policy": session_policy,
+            "session_key": _definition_binding_value(session_policy, row["legacy_session_key"]) or "",
+            "session_id": _definition_binding_value(session_policy, row["session_id"]),
             # A job Watch reads as the command it waits on, on every surface.
             "command": [] if job_target else _json_loads(row["command_json"], []),
             "shell_command": (str(job_target.get("command") or "") or None) if job_target else row["shell_command"],
