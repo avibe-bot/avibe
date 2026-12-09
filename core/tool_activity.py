@@ -14,7 +14,16 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
-from core.agent_core.messages import AssistantMessage, HostedToolBlock, ToolCallBlock, ToolResultMessage, message_from_dict
+from core.agent_core.hosted_continuations import pending_hosted
+from core.agent_core.messages import (
+    PROTOCOLS,
+    STOP_REASONS,
+    AssistantMessage,
+    HostedToolBlock,
+    ToolCallBlock,
+    ToolResultMessage,
+    message_from_dict,
+)
 from core.hosted_activity import hosted_line, native_activities, proxy_activity
 from core.reply_enhancer import strip_silent_blocks
 
@@ -22,6 +31,174 @@ PROJECTION_KEY = "tool_projection"
 SOURCE_KEY = "tool_call_source"
 PROJECTION_VERSION = 1
 ACTIVITY_FIELDS = ("order_micros", "order_index", "status", "started_at", "ended_at", "duration_ms")
+
+_ASSISTANT_SUMMARY_KEYS = frozenset(
+    {"role", "content", "origin", "stop_reason", "usage", "error_message", "source_identity"}
+)
+_ORIGIN_KEYS = frozenset({"provider", "api", "model"})
+_USAGE_REQUIRED_KEYS = frozenset(
+    {"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"}
+)
+_USAGE_ALLOWED_KEYS = _USAGE_REQUIRED_KEYS | frozenset({"reasoning_tokens"})
+_TOOL_CALL_KEYS = frozenset({"type", "id", "name", "arguments", "native_id", "signature"})
+_TEXT_SIMPLE_KEYS = frozenset({"type", "text"})
+_THINKING_SIMPLE_KEYS = frozenset({"type", "text", "signature"})
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _fast_summary_calls(model_msg: dict[str, Any]) -> list[tuple[int, str, bool]] | None:
+    """Validate a JSON-decoded non-hosted AssistantMessage dict without deepcopy.
+
+    Returns ``[(order_index, call_id, is_native), ...]`` when every field satisfies
+    ``message_from_dict``'s exact invariants, or ``None`` so the caller falls back
+    to ``message_from_dict`` (hosted blocks, hosted_summary, refs/citations,
+    redacted thinking, or any non-standard/malformed shape).
+    """
+    if not (model_msg.keys() <= _ASSISTANT_SUMMARY_KEYS):
+        return None
+    stop_reason = model_msg.get("stop_reason")
+    if type(stop_reason) is not str or stop_reason not in STOP_REASONS:
+        return None
+    origin = model_msg.get("origin")
+    if type(origin) is not dict or origin.keys() != _ORIGIN_KEYS:
+        return None
+    provider = origin["provider"]
+    api = origin["api"]
+    model = origin["model"]
+    if (
+        type(provider) is not str
+        or not provider
+        or type(model) is not str
+        or not model
+        or type(api) is not str
+        or api not in PROTOCOLS
+    ):
+        return None
+    if "error_message" in model_msg:
+        err = model_msg["error_message"]
+        if type(err) is not str or not err:
+            return None
+    if "source_identity" in model_msg:
+        source_identity = model_msg["source_identity"]
+        if type(source_identity) is not str or not source_identity:
+            return None
+    if "usage" in model_msg:
+        usage = model_msg["usage"]
+        if type(usage) is not dict or not (_USAGE_REQUIRED_KEYS <= usage.keys() <= _USAGE_ALLOWED_KEYS):
+            return None
+        for count in usage.values():
+            if type(count) is not int or count < 0:
+                return None
+
+    calls: list[tuple[int, str, bool]] = []
+    for index, block in enumerate(model_msg["content"]):
+        if type(block) is not dict:
+            return None
+        kind = block.get("type")
+        if kind == "tool_call":
+            if not (block.keys() <= _TOOL_CALL_KEYS):
+                return None
+            call_id = block.get("id")
+            name = block.get("name")
+            arguments = block.get("arguments")
+            if (
+                type(call_id) is not str
+                or not call_id
+                or type(name) is not str
+                or not name
+                or type(arguments) is not dict
+            ):
+                return None
+            if "native_id" in block and (type(block["native_id"]) is not str or not block["native_id"]):
+                return None
+            if "signature" in block and (type(block["signature"]) is not str or not block["signature"]):
+                return None
+            if name != "reply":
+                calls.append((index, call_id, False))
+        elif kind == "thinking":
+            if not (block.keys() <= _THINKING_SIMPLE_KEYS) or type(block.get("text")) is not str:
+                return None
+            if "signature" in block and (type(block["signature"]) is not str or not block["signature"]):
+                return None
+        elif kind == "text":
+            if block.keys() != _TEXT_SIMPLE_KEYS or type(block.get("text")) is not str:
+                return None
+        else:
+            return None
+    return calls
+
+
+def project_response_summary(
+    *,
+    row_id: str,
+    created_at: str | None,
+    context_seq: Any,
+    metadata: Mapping[str, Any],
+    model_message_raw: Any,
+) -> list[dict[str, Any]]:
+    """Lightweight summary projection for ``list_turn_groups`` (no tool_result or formatting).
+
+    Emits the exact same step identities, response anchors, timestamps, and order
+    keys as ``project_response`` filtered by ``name != "reply"``, while skipping
+    tool-result settlement, formatter rendering, and media resolution that
+    group summaries never consume.
+    """
+    if capability(metadata) is None or context_seq is None or not model_message_raw:
+        return []
+    from_json_str = isinstance(model_message_raw, str)
+    if from_json_str:
+        try:
+            model_msg = json.loads(model_message_raw, parse_constant=_reject_nonfinite_json)
+        except (ValueError, TypeError):
+            return []
+    else:
+        model_msg = model_message_raw
+    if type(model_msg) is not dict or model_msg.get("role") != "assistant":
+        return []
+    raw_content = model_msg.get("content")
+    if type(raw_content) is not list:
+        return []
+    if not any(type(block) is dict and block.get("type") in ("tool_call", "hosted_tool") for block in raw_content):
+        return []
+
+    calls = _fast_summary_calls(model_msg) if from_json_str else None
+    if calls is None:
+        try:
+            message = message_from_dict(model_msg)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return []
+        if not isinstance(message, AssistantMessage):
+            return []
+        calls = []
+        deferred: dict[str, HostedToolBlock] | None = None
+        for index, block in enumerate(message.content):
+            if isinstance(block, ToolCallBlock):
+                if block.name != "reply":
+                    calls.append((index, block.id, False))
+            elif isinstance(block, HostedToolBlock):
+                if deferred is None:
+                    deferred = pending_hosted(message)
+                if block.id not in deferred and block.tool != "reply":
+                    calls.append((index, block.id, True))
+
+    if not calls:
+        return []
+    clock = response_clock(row_id, created_at or "")
+    turn_id = metadata.get("turn_id")
+    return [
+        {
+            "id": step_id(row_id, call_id),
+            "turn_id": turn_id,
+            "created_at": created_at,
+            "response_id": row_id,
+            "order_micros": clock + (-1 if is_native else 1),
+            "order_index": index,
+        }
+        for index, call_id, is_native in calls
+    ]
 
 
 def object_value(value: Any) -> dict:
@@ -191,7 +368,8 @@ def project_response(
         else:
             text = formatter.format_toolcall(block.name, dict(block.arguments), get_relative_path=relative_to(str(cap.get("cwd") or "")))
             hosted = None
-        text = strip_silent_blocks(text)
+        if "<silent" in text.lower():
+            text = strip_silent_blocks(text)
         if not text.strip():
             continue
         facts = {
