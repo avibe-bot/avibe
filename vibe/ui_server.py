@@ -18852,7 +18852,11 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         needs_resolve = (
             author in {"agent", "harness"}
             and isinstance(text, str)
-            and any(extract_mention_candidates(text, include_bare_sessions=True))
+            and any(
+                extract_mention_candidates(
+                    text, include_bare_sessions=True, unwrap_mention_code_spans=True
+                )
+            )
         ) or has_refs
         if needs_resolve:
             try:
@@ -18886,13 +18890,18 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         data = envelope.get("data") if isinstance(envelope, dict) else None
         preview = data.get("preview_text") if isinstance(data, dict) else None
         if not isinstance(preview, str) or not any(
-            extract_mention_candidates(preview, include_bare_sessions=True)
+            extract_mention_candidates(
+                preview, include_bare_sessions=True, unwrap_mention_code_spans=True
+            )
         ):
             return payload
         try:
             with _projects_engine().connect() as conn:
                 rendered = render_plain_mentions_in_conn(
-                    conn, preview, authorization_context=context
+                    conn,
+                    preview,
+                    authorization_context=context,
+                    unwrap_mention_code_spans=True,
                 )
         except Exception:
             logger.debug("workbench event: inbox preview mention render failed", exc_info=True)

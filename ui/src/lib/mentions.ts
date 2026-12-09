@@ -119,6 +119,65 @@ const LIST_ITEM_LINE_RE = /^ {0,3}(?:[-*+]|\d+[.)])[ \t]/;
 const LIST_MARKER_RE = /^(?:[-*+]|\d+[.)])[ \t]/;
 const INLINE_CODE_SPAN_RE = /(?<!`)(`+)(?!`)(?:(?!\r?\n\r?\n)[\s\S])*?(?<!`)\1(?!`)/g;
 const MARKER_LINK_DEST_RE = /^\(([#@])<([^>\n]+)>\)$/;
+const SINGLE_BRACKETED_MENTION_RE = /^([@#])<([^><\n]+)>$/;
+const SINGLE_BARE_SESSION_RE =
+  /^#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))$/;
+
+type CodeSpanMention =
+  | { kind: 'bracketed'; trigger: '@' | '#'; inner: string }
+  | { kind: 'bare_session'; sessionId: string };
+
+/** If a single-line inline code span's entire CommonMark content is exactly one
+ *  mention token (`#<id>`, `@<bot:handle>`, `@<agent:name>`, legacy `@<name>`
+ *  in non-agentReply mode, or bare `#ses...` in agentReply mode), return that
+ *  token so callers can unwrap it and render identically to outside code.
+ *  Mixed spans, multiline spans, and empty/invalid markers return null. */
+function extractSingleMentionCodeSpan(
+  seg: string,
+  btLen: number,
+  agentReply: boolean,
+): CodeSpanMention | null {
+  const rawInner = seg.slice(btLen, seg.length - btLen);
+  if (!rawInner || rawInner.includes('\n') || rawInner.includes('\r')) return null;
+  // CommonMark strips one leading and one trailing space when both are present
+  // and the span is not all spaces (e.g. `` ` #<ses...> ` ``).
+  const content =
+    rawInner.length >= 2 &&
+    rawInner[0] === ' ' &&
+    rawInner[rawInner.length - 1] === ' ' &&
+    /[^ ]/.test(rawInner)
+      ? rawInner.slice(1, -1)
+      : rawInner;
+  const bracketed = SINGLE_BRACKETED_MENTION_RE.exec(content);
+  if (bracketed) {
+    const trigger = bracketed[1] as '@' | '#';
+    const inner = bracketed[2];
+    const trimmed = inner.trim();
+    if (!trimmed) return null;
+    if (trigger === '#') {
+      // Session ids are token-safe without whitespace; rejecting spaces keeps
+      // code inspect strings like `#<User id: 1>` as literal code.
+      if (/\s/.test(inner)) return null;
+      return { kind: 'bracketed', trigger, inner };
+    }
+    if (inner.startsWith('bot:')) {
+      const handle = inner.slice(4).trim();
+      return handle && !/\s/.test(handle) ? { kind: 'bracketed', trigger, inner } : null;
+    }
+    if (inner.startsWith('agent:')) {
+      const name = inner.slice(6).trim();
+      return name ? { kind: 'bracketed', trigger, inner } : null;
+    }
+    // Untyped `@<name>` is a legacy Agent mention on composer/legacy messages
+    // (`!agentReply`); Agent replies require typed `@<agent:name>` even outside code.
+    return !agentReply ? { kind: 'bracketed', trigger, inner } : null;
+  }
+  if (agentReply) {
+    const bare = SINGLE_BARE_SESSION_RE.exec(content);
+    if (bare) return { kind: 'bare_session', sessionId: bare[1] };
+  }
+  return null;
+}
 
 function parseMarkerLinkDestination(linkDest: string): { kind: MentionTarget; value: string } | null {
   const m = MARKER_LINK_DEST_RE.exec(linkDest);
@@ -157,7 +216,7 @@ export function normalizeAgentKey(name: string): string {
 // 6. Bare link destinations (`](dest)` fallback when a label contains nested
 //    brackets).
 const SKIP_SEGMENT_RE =
-  /(?<lineFence>(?:^|\n)[ \t]*(`{3,})[^`\n]*(?:\n(?:(?:[\s\S]*?\n)??[ \t]*\2`*[ \t\r]*(?=\n|$)|[\s\S]*$)|$)|(?:^|\n)[ \t]*(~{3,})[^\n]*(?:\n(?:(?:[\s\S]*?\n)??[ \t]*\3~*[ \t\r]*(?=\n|$)|[\s\S]*$)|$))|(~{3,})(?:(?!\r?\n\r?\n)[\s\S])*?\4|(?<!`)(`+)(?!`)(?:(?!\r?\n\r?\n)[\s\S])*?(?<!`)\5(?!`)|<https?:\/\/[^>\s]+>|(?<linkLabel>\[[^\]\n]*\])(?<linkDest>\((?:[^()\s]|(?:\([^()\s]*\)))*\))|\]\((?:[^()\s]|(?:\([^()\s]*\)))*\)/g;
+  /(?<lineFence>(?:^|\n)[ \t]*(`{3,})[^`\n]*(?:\n(?:(?:[\s\S]*?\n)??[ \t]*\2`*[ \t\r]*(?=\n|$)|[\s\S]*$)|$)|(?:^|\n)[ \t]*(~{3,})[^\n]*(?:\n(?:(?:[\s\S]*?\n)??[ \t]*\3~*[ \t\r]*(?=\n|$)|[\s\S]*$)|$))|(~{3,})(?:(?!\r?\n\r?\n)[\s\S])*?\4|(?<codeSpan>(?<!`)(?<codeSpanBt>`+)(?!`)(?:(?!\r?\n\r?\n)[\s\S])*?(?<!`)\k<codeSpanBt>(?!`))|<https?:\/\/[^>\s]+>|(?<linkLabel>\[[^\]\n]*\])(?<linkDest>\((?:[^()\s]|(?:\([^()\s]*\)))*\))|\]\((?:[^()\s]|(?:\([^()\s]*\)))*\)/g;
 
 /**
  * Rewrite `@<…>` / `#<…>` (and, in Agent replies, resolved bare `#ses...`)
@@ -198,24 +257,64 @@ export function linkifyMentions(
     agentRefNames.get(raw) ?? agentRefNames.get(normalizeAgentKey(raw));
   const edits: TextEdit[] = [];
 
+  const formatLegacyBracketed = (trigger: '@' | '#', inner: string): string => {
+    let kind: MentionTarget = 'session';
+    let value = inner;
+    let label: string;
+    if (trigger === '@') {
+      const marker = parseAtMarker(inner);
+      kind = marker.target;
+      value = marker.name;
+      // A Bot's chip shows its display name (the marker keeps the handle, so a
+      // rename never alters old messages); the renderer refreshes it from the
+      // live Bot when there is one.
+      label = escapeMarkdownLabel(`@${kind === 'bot' ? botNames.get(value) || value : value}`);
+    } else {
+      const sessionRef = sessionRefs.get(inner);
+      label = escapeMarkdownLabel(`#${sessionRef?.title || inner}`);
+    }
+    return `[${label}](${MENTION_LINK_SCHEME}:${kind}:${encodeURIComponent(value)})`;
+  };
+
+  const formatAgentBracketed = (trigger: '@' | '#', inner: string): string => {
+    if (trigger === '#') {
+      const sid = inner.trim();
+      const ref = sessionRefs.get(sid);
+      if (ref && ref.openable !== false) {
+        const label = escapeMarkdownLabel(`#${ref.title || sid}`);
+        return `[${label}](${MENTION_LINK_SCHEME}:session:${encodeURIComponent(sid)})`;
+      }
+      // Unresolved `#<...>`: escape `<` so CommonMark renders it as literal
+      // plain text instead of dropping `<ses...>` as raw inline HTML.
+      return `${trigger}\\<${inner}>`;
+    }
+    const marker = parseAtMarker(inner);
+    if (marker.target === 'bot') {
+      const handle = marker.name.trim();
+      if (botRefHandles.has(handle)) {
+        const label = escapeMarkdownLabel(`@${botNames.get(handle) || handle}`);
+        return `[${label}](${MENTION_LINK_SCHEME}:bot:${encodeURIComponent(handle)})`;
+      }
+    } else if (inner.startsWith('agent:')) {
+      const agentName = resolveAgentName(marker.name.trim());
+      if (agentName) {
+        const label = escapeMarkdownLabel(`@${agentName}`);
+        return `[${label}](${MENTION_LINK_SCHEME}:agent:${encodeURIComponent(agentName)})`;
+      }
+    }
+    return `${trigger}\\<${inner}>`;
+  };
+
+  const formatAgentBareSession = (bareSession: string): string | null => {
+    const ref = sessionRefs.get(bareSession);
+    if (!ref || ref.openable === false) return null;
+    const label = escapeMarkdownLabel(`#${ref.title || bareSession}`);
+    return `[${label}](${MENTION_LINK_SCHEME}:session:${encodeURIComponent(bareSession)})`;
+  };
+
   const rewriteLegacy = (segment: string, base: number): string =>
     segment.replace(MENTION_MARKER_RE, (full: string, trigger: string, inner: string, at: number) => {
-      let kind: MentionTarget = 'session';
-      let value = inner;
-      let label: string;
-      if (trigger === '@') {
-        const marker = parseAtMarker(inner);
-        kind = marker.target;
-        value = marker.name;
-        // A Bot's chip shows its display name (the marker keeps the handle, so a
-        // rename never alters old messages); the renderer refreshes it from the
-        // live Bot when there is one.
-        label = escapeMarkdownLabel(`@${kind === 'bot' ? botNames.get(value) || value : value}`);
-      } else {
-        const sessionRef = sessionRefs.get(inner);
-        label = escapeMarkdownLabel(`#${sessionRef?.title || inner}`);
-      }
-      const link = `[${label}](${MENTION_LINK_SCHEME}:${kind}:${encodeURIComponent(value)})`;
+      const link = formatLegacyBracketed(trigger as '@' | '#', inner);
       edits.push({ start: base + at, end: base + at + full.length, inserted: link.length });
       return link;
     });
@@ -225,50 +324,15 @@ export function linkifyMentions(
       AGENT_MENTION_RE,
       (full: string, trigger: string | undefined, inner: string | undefined, bareSession: string | undefined, at: number) => {
         if (bareSession) {
-          const ref = sessionRefs.get(bareSession);
-          if (!ref || ref.openable === false) return full;
-          const label = escapeMarkdownLabel(`#${ref.title || bareSession}`);
-          const link = `[${label}](${MENTION_LINK_SCHEME}:session:${encodeURIComponent(bareSession)})`;
+          const link = formatAgentBareSession(bareSession);
+          if (!link) return full;
           edits.push({ start: base + at, end: base + at + full.length, inserted: link.length });
           return link;
         }
         if (!trigger || inner === undefined) return full;
-        if (trigger === '#') {
-          const sid = inner.trim();
-          const ref = sessionRefs.get(sid);
-          if (ref && ref.openable !== false) {
-            const label = escapeMarkdownLabel(`#${ref.title || sid}`);
-            const link = `[${label}](${MENTION_LINK_SCHEME}:session:${encodeURIComponent(sid)})`;
-            edits.push({ start: base + at, end: base + at + full.length, inserted: link.length });
-            return link;
-          }
-          // Unresolved `#<...>`: escape `<` so CommonMark renders it as literal
-          // plain text instead of dropping `<ses...>` as raw inline HTML.
-          const escaped = `${trigger}\\<${inner}>`;
-          edits.push({ start: base + at, end: base + at + full.length, inserted: escaped.length });
-          return escaped;
-        }
-        const marker = parseAtMarker(inner);
-        if (marker.target === 'bot') {
-          const handle = marker.name.trim();
-          if (botRefHandles.has(handle)) {
-            const label = escapeMarkdownLabel(`@${botNames.get(handle) || handle}`);
-            const link = `[${label}](${MENTION_LINK_SCHEME}:bot:${encodeURIComponent(handle)})`;
-            edits.push({ start: base + at, end: base + at + full.length, inserted: link.length });
-            return link;
-          }
-        } else if (inner.startsWith('agent:')) {
-          const agentName = resolveAgentName(marker.name.trim());
-          if (agentName) {
-            const label = escapeMarkdownLabel(`@${agentName}`);
-            const link = `[${label}](${MENTION_LINK_SCHEME}:agent:${encodeURIComponent(agentName)})`;
-            edits.push({ start: base + at, end: base + at + full.length, inserted: link.length });
-            return link;
-          }
-        }
-        const escaped = `${trigger}\\<${inner}>`;
-        edits.push({ start: base + at, end: base + at + full.length, inserted: escaped.length });
-        return escaped;
+        const replacement = formatAgentBracketed(trigger as '@' | '#', inner);
+        edits.push({ start: base + at, end: base + at + full.length, inserted: replacement.length });
+        return replacement;
       },
     );
 
@@ -376,8 +440,11 @@ export function linkifyMentions(
     const seg = m[0];
     const linkLabel = m.groups?.linkLabel;
     const linkDest = m.groups?.linkDest;
+    const codeSpanBt = m.groups?.codeSpanBt;
     const isImage = m.index > 0 && text[m.index - 1] === '!';
-    if (agentReply && linkLabel !== undefined && linkDest !== undefined && !currentLineIsCode) {
+    const atLineStart = m.index === 0 || text[m.index - 1] === '\n';
+    const onCodeLine = currentLineIsCode && !atLineStart;
+    if (agentReply && linkLabel !== undefined && linkDest !== undefined && !onCodeLine) {
       let replacedLink: string | null = null;
       if (!isImage) {
         const destTarget = parseMarkerLinkDestination(linkDest);
@@ -405,6 +472,24 @@ export function linkifyMentions(
         result += replacedLink;
       } else {
         result += escapeLinkLabel(linkLabel, m.index) + linkDest;
+      }
+    } else if (codeSpanBt !== undefined && !onCodeLine) {
+      const spanMention = extractSingleMentionCodeSpan(seg, codeSpanBt.length, agentReply);
+      let replacement: string | null = null;
+      if (spanMention?.kind === 'bracketed') {
+        replacement = agentReply
+          ? formatAgentBracketed(spanMention.trigger, spanMention.inner)
+          : formatLegacyBracketed(spanMention.trigger, spanMention.inner);
+      } else if (spanMention?.kind === 'bare_session') {
+        // Only unwrap bare `#ses...` when it actually resolves to an openable
+        // Session so CSS ids / anchors like `#session` keep their code styling.
+        replacement = formatAgentBareSession(spanMention.sessionId);
+      }
+      if (replacement !== null) {
+        edits.push({ start: m.index, end: m.index + seg.length, inserted: replacement.length });
+        result += replacement;
+      } else {
+        result += seg;
       }
     } else {
       result += seg;
@@ -529,9 +614,29 @@ export function formatMentionsPlainText(
   for (let m = SKIP_SEGMENT_RE.exec(text); m; m = SKIP_SEGMENT_RE.exec(text)) {
     if (m.index > last) out += replaceSegment(text.slice(last, m.index));
     const linkDest = m.groups?.linkDest;
+    const codeSpanBt = m.groups?.codeSpanBt;
     const isImage = m.index > 0 && text[m.index - 1] === '!';
-    const destTarget = linkDest && !isImage ? parseMarkerLinkDestination(linkDest) : null;
-    const formatted = destTarget ? formatTarget(destTarget.kind, destTarget.value) : null;
+    let formatted: string | null = null;
+    if (linkDest && !isImage) {
+      const destTarget = parseMarkerLinkDestination(linkDest);
+      formatted = destTarget ? formatTarget(destTarget.kind, destTarget.value) : null;
+    } else if (codeSpanBt !== undefined) {
+      const spanMention = extractSingleMentionCodeSpan(m[0], codeSpanBt.length, true);
+      if (spanMention?.kind === 'bare_session') {
+        formatted = formatTarget('session', spanMention.sessionId);
+      } else if (spanMention?.kind === 'bracketed') {
+        if (spanMention.trigger === '#') {
+          formatted = formatTarget('session', spanMention.inner.trim());
+        } else {
+          const marker = parseAtMarker(spanMention.inner);
+          if (marker.target === 'bot') {
+            formatted = formatTarget('bot', marker.name.trim());
+          } else if (spanMention.inner.startsWith('agent:')) {
+            formatted = formatTarget('agent', marker.name.trim());
+          }
+        }
+      }
+    }
     out += formatted ?? m[0];
     last = m.index + m[0].length;
   }
