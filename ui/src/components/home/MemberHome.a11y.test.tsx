@@ -187,8 +187,8 @@ describe('phone Workbench accessible names', () => {
   }) => {
     const { container } = renderPhoneWorkbench(lang);
 
-    const centerPlus = screen.getByTestId('mobile-tab-bar-new-chat');
-    expect(accessibleName(centerPlus)).toBe(centerName);
+    const centerPlus = screen.getByRole('button', { name: centerName });
+    expect(centerPlus.dataset.testid).toBe('mobile-tab-bar-new-chat');
 
     const newProjectBtn = screen.getByRole('button', { name: projectName });
     expect(newProjectBtn.textContent?.trim()).toBe(visibleProjectLabel);

@@ -232,8 +232,8 @@ describe('WorkbenchMobileTabBar', () => {
     renderBar(bots({ enabled: false, bots: [], mainBot: null }), {}, onNewSession);
 
     expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();
-    const center = screen.getByTestId('mobile-tab-bar-new-chat');
-    expect(center).toBe(screen.getByRole('button', { name: 'appShell.newSession' }));
+    const center = screen.getByRole('button', { name: 'appShell.newSession' });
+    expect(center.dataset.testid).toBe('mobile-tab-bar-new-chat');
     fireEvent.click(center);
     expect(onNewSession).toHaveBeenCalledTimes(1);
   });
@@ -327,8 +327,8 @@ describe('WorkbenchMobileTabBar', () => {
     );
 
     expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();
-    const center = screen.getByTestId('mobile-tab-bar-new-chat');
-    expect(center).toBe(screen.getByRole('button', { name: 'appShell.newSession' }));
+    const center = screen.getByRole('button', { name: 'appShell.newSession' });
+    expect(center.dataset.testid).toBe('mobile-tab-bar-new-chat');
     fireEvent.click(center);
     expect(onNewSession).toHaveBeenCalledTimes(1);
   });

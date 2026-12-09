@@ -63,13 +63,7 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
   return <NavLink to={item.to ?? '#'} className={className}>{inner}</NavLink>;
 };
 
-export type CenterButton = {
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-  to?: string;
-  onClick?: () => void;
-  testId?: string;
-};
+export type CenterButton = { label: string; icon: React.ComponentType<{ className?: string }>; to?: string; onClick?: () => void };
 
 /** Where a press on the center is (ui/design: mobile/main-bot-voice/*): resting, pressed (not
  *  yet a hold), recording, away (finger slid onto an arc target), armed (mouse off-box cancel),
@@ -259,7 +253,7 @@ const NewSessionCenter: React.FC<{ center: CenterButton }> = ({ center }) => {
           variant="brand"
           onClick={center.onClick}
           aria-label={center.label}
-          data-testid={center.testId}
+          data-testid="mobile-tab-bar-new-chat"
           className="size-12 -translate-y-1 rounded-full p-0"
         >
           <CenterIcon className="size-6" />
@@ -270,7 +264,7 @@ const NewSessionCenter: React.FC<{ center: CenterButton }> = ({ center }) => {
           variant="brand"
           className="size-12 -translate-y-1 rounded-full p-0"
         >
-          <Link to={center.to ?? '/'} aria-label={center.label} data-testid={center.testId}>
+          <Link to={center.to ?? '/'} aria-label={center.label} data-testid="mobile-tab-bar-new-chat">
             <CenterIcon className="size-6" />
           </Link>
         </Button>
