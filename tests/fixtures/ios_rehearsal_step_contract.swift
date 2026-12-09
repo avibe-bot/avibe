@@ -251,13 +251,25 @@ struct RehearsalStepContractFixture {
                     (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
                     ? defaultOpenConversationDiag
                     : nil
+                let stepIssue: RehearsalStepIssueDiagnostic? =
+                    (result == .failed && detail == .testIssue)
+                    ? RehearsalStepIssueDiagnostic(
+                        issueType: .system,
+                        issueClass: .snapshotTimeout,
+                        issueRawType: .code(2),
+                        issueRawValue: .value(2),
+                        firstStep: RehearsalFirstIssueStep(step: step),
+                        firstPhase: .stepBody
+                    )
+                    : nil
                 for ms in msBounds {
                     print(RehearsalRecordFormatter.formatRecord(
                         step: step,
                         result: result,
                         ms: ms,
                         detail: detail,
-                        openConversationDiagnostic: openConvDiag
+                        openConversationDiagnostic: openConvDiag,
+                        stepIssue: stepIssue
                     ))
                 }
             }
@@ -265,6 +277,14 @@ struct RehearsalStepContractFixture {
 
         // `agent_reply` closed set (synthetic inputs covering `true`/`false`/`unknown`; current
         // XCTest emits `unknown` -> `ax_unread` on timeout because `ChatPage.tsx` has no AX bubble role).
+        let agentStepIssue = RehearsalStepIssueDiagnostic(
+            issueType: .unknownType,
+            issueClass: .unrecognized,
+            issueRawType: .other,
+            issueRawValue: .value(16),
+            firstStep: .agentReply,
+            firstPhase: .stepBody
+        )
         for bubble in RehearsalAgentBubble.allCases {
             for ms in msBounds {
                 print(RehearsalRecordFormatter.formatRecord(
@@ -286,6 +306,7 @@ struct RehearsalStepContractFixture {
                     result: .failed,
                     ms: ms,
                     detail: .testIssue,
+                    stepIssue: agentStepIssue,
                     agentBubble: bubble
                 ))
             }
@@ -329,6 +350,8 @@ struct RehearsalStepContractFixture {
                         axIssues: ax,
                         consentTapped: tapped,
                         consentOutcome: outcome,
+                        rowTapReturned: true,
+                        postTapNav: .leftList,
                         landingReads: nil,
                         landing: landing,
                         accountSignedIn: nil,
@@ -349,6 +372,8 @@ struct RehearsalStepContractFixture {
                 axIssues: 0,
                 consentTapped: false,
                 consentOutcome: .notShown,
+                rowTapReturned: false,
+                postTapNav: .unknown,
                 landingReads: nil,
                 landing: nil,
                 accountSignedIn: nil,
@@ -368,10 +393,15 @@ struct RehearsalStepContractFixture {
                     issueLine: .absent,
                     issueInTestFile: .unknown,
                     issueRawType: .other,
+                    issueRawValue: .absent,
                     issueCallsite: .other,
+                    issueFirstStep: .openInstance,
+                    issueFirstPhase: .rowLookup,
                     axIssues: 0,
                     consentTapped: false,
                     consentOutcome: .notShown,
+                    rowTapReturned: false,
+                    postTapNav: .unknown,
                     landingReads: nil,
                     landing: nil,
                     accountSignedIn: nil,
@@ -394,6 +424,8 @@ struct RehearsalStepContractFixture {
                         axIssues: ax,
                         consentTapped: false,
                         consentOutcome: .notPassed,
+                        rowTapReturned: true,
+                        postTapNav: .leftList,
                         landingReads: nil,
                         landing: landing,
                         accountSignedIn: nil,
@@ -412,6 +444,13 @@ struct RehearsalStepContractFixture {
         }
 
         // 5. Non-workbench `wrong_landing` x full `ax_issues` 0...99 x absent/max fp
+        func representativePostTapNav(for landing: RehearsalOpenLanding) -> RehearsalPostTapNav {
+            switch landing {
+            case .welcomeOrList: return .stillList
+            case .unread: return .unknown
+            default: return .leftList
+            }
+        }
         for profile in postFailureProfiles(allowWorkbench: false, allowConsentTap: true) {
             for fp in fingerprints {
                 let ms = fp == nil ? 0 : RehearsalRecordFormatter.maxMilliseconds
@@ -423,6 +462,8 @@ struct RehearsalStepContractFixture {
                         axIssues: ax,
                         consentTapped: profile.consentTapped,
                         consentOutcome: profile.consentOutcome,
+                        rowTapReturned: true,
+                        postTapNav: representativePostTapNav(for: profile.landing),
                         landingReads: nil,
                         landing: profile.landing,
                         accountSignedIn: profile.accountSignedIn,
@@ -453,10 +494,15 @@ struct RehearsalStepContractFixture {
                             issueLine: .absent,
                             issueInTestFile: .unknown,
                             issueRawType: .other,
+                            issueRawValue: .absent,
                             issueCallsite: .rowTap,
+                            issueFirstStep: .openInstance,
+                            issueFirstPhase: .tap,
                             axIssues: 0,
                             consentTapped: profile.consentTapped,
                             consentOutcome: profile.consentOutcome,
+                            rowTapReturned: true,
+                            postTapNav: representativePostTapNav(for: profile.landing),
                             landingReads: nil,
                             landing: profile.landing,
                             accountSignedIn: profile.accountSignedIn,
@@ -492,10 +538,15 @@ struct RehearsalStepContractFixture {
                                     issueLine: .absent,
                                     issueInTestFile: .unknown,
                                     issueRawType: .other,
+                                    issueRawValue: .absent,
                                     issueCallsite: .consentRecheck,
+                                    issueFirstStep: .openInstance,
+                                    issueFirstPhase: .landingProbe,
                                     axIssues: ax,
                                     consentTapped: profile.consentTapped,
                                     consentOutcome: profile.consentOutcome,
+                                    rowTapReturned: true,
+                                    postTapNav: representativePostTapNav(for: profile.landing),
                                     landingReads: reads,
                                     landing: profile.landing,
                                     accountSignedIn: profile.accountSignedIn,
@@ -532,10 +583,15 @@ struct RehearsalStepContractFixture {
                                 issueLine: .absent,
                                 issueInTestFile: .unknown,
                                 issueRawType: .other,
+                                issueRawValue: .absent,
                                 issueCallsite: .composerQuery,
+                                issueFirstStep: .openInstance,
+                                issueFirstPhase: .landingProbe,
                                 axIssues: ax,
                                 consentTapped: tapped,
                                 consentOutcome: outcome,
+                                rowTapReturned: true,
+                                postTapNav: .leftList,
                                 landingReads: nil,
                                 landing: landing,
                                 accountSignedIn: nil,
@@ -557,12 +613,20 @@ struct RehearsalStepContractFixture {
         }
     }
 
-    /// Factorized sweep of all 17 `issue_raw_type` x 3 `issue_in_test_file` x 3 `issue_line`
-    /// (`absent`, `1`, `99999`) x 9 `issue_callsite` on the widest `landing_probe` failure core,
-    /// plus representative `row_lookup`, `tap`, `step_finalize`, and `passed_with_issue` shapes.
+    /// Factorized sweep of all 17 `issue_raw_type` (with consistent `issue_raw_value`) x
+    /// 3 `issue_in_test_file` x 3 `issue_line` (`absent`, `1`, `99999`) x 9 `issue_callsite` on
+    /// the widest `landing_probe` failure core, plus dedicated sweeps of `issue_raw_value`
+    /// boundaries (`0`, `16`, `9999`, out-of-range `-1`/`10000`/`nil` -> `none`), `row_tap_returned`
+    /// / `post_tap_nav` tri-state combinations, run-wide `issue_first_step`/`issue_first_phase`,
+    /// and the maximal closed-set `open_instance` line.
     private static func emitIssueDiagnostics() {
         let lineReps: [RehearsalIssueLine] = [.absent, .line(1), .line(99_999)]
         for rawType in RehearsalIssueRawType.allCases {
+            let matchingRawValue: RehearsalIssueRawValue
+            switch rawType {
+            case .code(let v): matchingRawValue = .value(v)
+            case .other: matchingRawValue = .absent
+            }
             for inTestFile in RehearsalIssueInTestFile.allCases {
                 for line in lineReps {
                     for callsite in RehearsalOpenIssueCallsite.allCases {
@@ -573,10 +637,15 @@ struct RehearsalStepContractFixture {
                             issueLine: line,
                             issueInTestFile: inTestFile,
                             issueRawType: rawType,
+                            issueRawValue: matchingRawValue,
                             issueCallsite: callsite,
+                            issueFirstStep: .openInstance,
+                            issueFirstPhase: .landingProbe,
                             axIssues: RehearsalRecordFormatter.maxAXIssues,
                             consentTapped: false,
                             consentOutcome: .notPassed,
+                            rowTapReturned: true,
+                            postTapNav: .stillList,
                             landingReads: 3,
                             landing: .welcomeOrList,
                             accountSignedIn: .unknown,
@@ -594,6 +663,152 @@ struct RehearsalStepContractFixture {
                 }
             }
         }
+        // `issue_raw_value` boundary sweep (`0`, `16`, `9999`, `-1`, `10000`, `nil`) including
+        // maximal reachable closed-set `landing_probe` line (`raw_value=9999` + widest reachable
+        // tokens + `maxFingerprint`).
+        let rawSamples: [Int?] = [0, 16, 9_999, -1, 10_000, nil]
+        for raw in rawSamples {
+            let obs = RehearsalOpenInstanceObservation(
+                issuePhase: .landingProbe,
+                issueType: raw == 9_999 ? .unmatchedExpected : .unknownType,
+                issueClass: .axCannotComplete,
+                issueLine: .absent,
+                issueInTestFile: .unknown,
+                issueRawType: RehearsalIssueRawType(validating: raw),
+                issueRawValue: RehearsalIssueRawValue(validating: raw),
+                issueCallsite: .consentRecheck,
+                issueFirstStep: .openInstance,
+                issueFirstPhase: .landingProbe,
+                axIssues: RehearsalRecordFormatter.maxAXIssues,
+                consentTapped: false,
+                consentOutcome: .notPassed,
+                rowTapReturned: true,
+                postTapNav: .stillList,
+                landingReads: 3,
+                landing: .welcomeOrList,
+                accountSignedIn: .unknown,
+                observation: .axIssue,
+                fingerprint: maxFingerprint
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .failed,
+                ms: RehearsalRecordFormatter.maxMilliseconds,
+                detail: .testIssue,
+                observation: obs
+            ))
+        }
+        // `row_tap_returned` / `post_tap_nav` tri-state coverage on `tap` and `wrong_landing`
+        let tapNavCombos: [(Bool, RehearsalPostTapNav)] = [
+            (false, .unknown),
+            (true, .leftList),
+            (true, .stillList),
+            (true, .unknown),
+        ]
+        for (tapReturned, nav) in tapNavCombos {
+            let obs = RehearsalOpenInstanceObservation(
+                issuePhase: .tap,
+                issueType: .unknownType,
+                issueClass: .unrecognized,
+                issueLine: .line(2033),
+                issueInTestFile: .true,
+                issueRawType: .other,
+                issueRawValue: .value(16),
+                issueCallsite: .rowTap,
+                issueFirstStep: .openInstance,
+                issueFirstPhase: .tap,
+                axIssues: 0,
+                consentTapped: false,
+                consentOutcome: .notShown,
+                rowTapReturned: tapReturned,
+                postTapNav: nav,
+                landingReads: nil,
+                landing: nav == .stillList ? .welcomeOrList : (nav == .unknown ? .unread : .other),
+                accountSignedIn: .unknown,
+                observation: nav == .unknown ? .axIssue : .valid,
+                fingerprint: nil
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .failed,
+                ms: 42,
+                detail: .testIssue,
+                observation: obs
+            ))
+        }
+        // Temporally valid coverage of all 12 `issue_first_step` and all 7 `issue_first_phase`
+        // values: each non-`open_instance` step owning its own first issue (`step_body`),
+        // `between_steps` arriving before `list_instance` and `open_instance` (`step_finalize`),
+        // and fallback `unknown`/`unknown`.
+        let nonOpenSteps = RehearsalStep.allCases.filter { $0 != .openInstance }
+        for (idx, step) in nonOpenSteps.enumerated() {
+            let raw = rawSamples[idx % rawSamples.count]
+            let diag = RehearsalStepIssueDiagnostic(
+                issueType: idx == 0 ? .unknownType : .system,
+                issueClass: .unrecognized,
+                issueRawType: RehearsalIssueRawType(validating: raw),
+                issueRawValue: RehearsalIssueRawValue(validating: raw),
+                firstStep: RehearsalFirstIssueStep(step: step),
+                firstPhase: .stepBody
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: step,
+                result: .failed,
+                ms: 120,
+                detail: .testIssue,
+                stepIssue: diag,
+                agentBubble: step == .agentReply ? .unknown : nil
+            ))
+        }
+        for (firstStep, firstPhase) in [
+            (RehearsalFirstIssueStep.betweenSteps, RehearsalFirstIssuePhase.betweenSteps),
+            (.unknown, .unknown),
+        ] {
+            let diag = RehearsalStepIssueDiagnostic(
+                issueType: .assertion,
+                issueClass: .assertionText,
+                issueRawType: .code(0),
+                issueRawValue: .value(0),
+                firstStep: firstStep,
+                firstPhase: firstPhase
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .listInstance,
+                result: .failed,
+                ms: 5,
+                detail: .testIssue,
+                stepIssue: diag
+            ))
+            let openBetweenObs = RehearsalOpenInstanceObservation(
+                issuePhase: .stepFinalize,
+                issueType: .unknownType,
+                issueClass: .unrecognized,
+                issueLine: .absent,
+                issueInTestFile: .unknown,
+                issueRawType: .other,
+                issueRawValue: .absent,
+                issueCallsite: .other,
+                issueFirstStep: firstStep,
+                issueFirstPhase: firstPhase,
+                axIssues: 0,
+                consentTapped: false,
+                consentOutcome: .notShown,
+                rowTapReturned: false,
+                postTapNav: .unknown,
+                landingReads: nil,
+                landing: nil,
+                accountSignedIn: nil,
+                observation: nil,
+                fingerprint: nil
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .failed,
+                ms: 5,
+                detail: .testIssue,
+                observation: openBetweenObs
+            ))
+        }
         // Representative recoverable callsites on `passed_with_issue`
         for callsite in RehearsalOpenIssueCallsite.allCases where callsite.isRecoverableReadOnlySample {
             let obs = RehearsalOpenInstanceObservation(
@@ -603,10 +818,15 @@ struct RehearsalStepContractFixture {
                 issueLine: .line(1234),
                 issueInTestFile: .true,
                 issueRawType: .code(0),
+                issueRawValue: .value(0),
                 issueCallsite: callsite,
+                issueFirstStep: .openInstance,
+                issueFirstPhase: .landingProbe,
                 axIssues: 0,
                 consentTapped: false,
                 consentOutcome: .notShown,
+                rowTapReturned: true,
+                postTapNav: .leftList,
                 landingReads: nil,
                 landing: .workbenchMember,
                 accountSignedIn: nil,
@@ -636,15 +856,28 @@ struct RehearsalStepContractFixture {
             issueLine: .line(1234),
             issueInTestFile: .true,
             issueRawType: .code(0),
+            issueRawValue: .value(0),
             issueCallsite: .pageClassify,
+            issueFirstStep: .openInstance,
+            issueFirstPhase: .landingProbe,
             axIssues: 0,
             consentTapped: false,
             consentOutcome: .notShown,
+            rowTapReturned: true,
+            postTapNav: .leftList,
             landingReads: nil,
             landing: .workbenchMember,
             accountSignedIn: nil,
             observation: .valid,
             fingerprint: nil
+        )
+        let continuedStepIssue = RehearsalStepIssueDiagnostic(
+            issueType: .system,
+            issueClass: .snapshotTimeout,
+            issueRawType: .code(2),
+            issueRawValue: .value(2),
+            firstStep: .openInstance,
+            firstPhase: .landingProbe
         )
         print(RehearsalRecordFormatter.formatRecord(
             step: .openInstance,
@@ -682,12 +915,15 @@ struct RehearsalStepContractFixture {
                     (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
                     ? defaultContinuedOpenConversationDiag
                     : nil
+                let stepIssue: RehearsalStepIssueDiagnostic? =
+                    (result == .failed && detail == .testIssue) ? continuedStepIssue : nil
                 print(RehearsalRecordFormatter.formatRecord(
                     step: step,
                     result: result,
                     ms: 10,
                     detail: detail,
                     openConversationDiagnostic: openConvDiag,
+                    stepIssue: stepIssue,
                     issuesBefore: 1
                 ))
             }
@@ -702,16 +938,16 @@ struct RehearsalStepContractFixture {
                 agentBubble: bubble,
                 issuesBefore: 1
             ))
-            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .failed, ms: 10, detail: .testIssue, agentBubble: bubble, issuesBefore: 1))
+            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .failed, ms: 10, detail: .testIssue, stepIssue: continuedStepIssue, agentBubble: bubble, issuesBefore: 1))
         }
         print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .skipped, ms: 0, detail: .afterFailure, agentBubble: nil, issuesBefore: 1))
 
         // A second strict issue allows only a hard-failure or subsequent skip row.
         for count in 1...RehearsalRecordFormatter.maxIssuesBefore {
             let ms = count == 1 ? 0 : RehearsalRecordFormatter.maxMilliseconds
-            print(RehearsalRecordFormatter.formatRecord(step: .openConversation, result: .failed, ms: ms, detail: .testIssue, issuesBefore: count))
-            print(RehearsalRecordFormatter.formatRecord(step: .sendMessage, result: .failed, ms: ms, detail: .testIssue, issuesBefore: count))
-            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .failed, ms: ms, detail: .testIssue, agentBubble: .unknown, issuesBefore: count))
+            print(RehearsalRecordFormatter.formatRecord(step: .openConversation, result: .failed, ms: ms, detail: .testIssue, stepIssue: continuedStepIssue, issuesBefore: count))
+            print(RehearsalRecordFormatter.formatRecord(step: .sendMessage, result: .failed, ms: ms, detail: .testIssue, stepIssue: continuedStepIssue, issuesBefore: count))
+            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .failed, ms: ms, detail: .testIssue, stepIssue: continuedStepIssue, agentBubble: .unknown, issuesBefore: count))
             print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .skipped, ms: 0, detail: .afterFailure, agentBubble: nil, issuesBefore: count))
             print(RehearsalRecordFormatter.formatRecord(step: .deleteAccountEntry, result: .skipped, ms: 0, detail: .afterFailure, issuesBefore: count))
         }
@@ -1028,6 +1264,14 @@ struct RehearsalStepContractFixture {
 
         // 4. Verify presence guard: `open_conversation` passed/test_issue/skipped NEVER emit the
         //    diagnostic group even if a non-nil diagnostic struct is passed to `formatRecord`.
+        let guardStepIssue = RehearsalStepIssueDiagnostic(
+            issueType: .system,
+            issueClass: .snapshotTimeout,
+            issueRawType: .code(2),
+            issueRawValue: .value(2),
+            firstStep: .openConversation,
+            firstPhase: .stepBody
+        )
         for (result, detail) in [
             (RehearsalResult.passed, RehearsalDetail.ok),
             (.failed, .testIssue),
@@ -1039,6 +1283,7 @@ struct RehearsalStepContractFixture {
                 ms: 42,
                 detail: detail,
                 openConversationDiagnostic: defaultOpenConversationDiag,
+                stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
             ))
         }
@@ -1070,10 +1315,15 @@ struct RehearsalStepContractFixture {
                 issueLine: .absent,
                 issueInTestFile: .unknown,
                 issueRawType: .other,
+                issueRawValue: .absent,
                 issueCallsite: .consentRecheck,
+                issueFirstStep: .openInstance,
+                issueFirstPhase: .landingProbe,
                 axIssues: RehearsalRecordFormatter.maxAXIssues,
                 consentTapped: false,
                 consentOutcome: .notPassed,
+                rowTapReturned: true,
+                postTapNav: .stillList,
                 landingReads: 3,
                 landing: .welcomeOrList,
                 accountSignedIn: .unknown,
@@ -1117,10 +1367,15 @@ struct RehearsalStepContractFixture {
                     issueLine: .absent,
                     issueInTestFile: .unknown,
                     issueRawType: .other,
+                    issueRawValue: .absent,
                     issueCallsite: .consentRecheck,
+                    issueFirstStep: .openInstance,
+                    issueFirstPhase: .landingProbe,
                     axIssues: RehearsalRecordFormatter.maxAXIssues,
                     consentTapped: false,
                     consentOutcome: .notPassed,
+                    rowTapReturned: true,
+                    postTapNav: .stillList,
                     landingReads: 3,
                     landing: .welcomeOrList,
                     accountSignedIn: .unknown,
@@ -1144,61 +1399,71 @@ struct RehearsalStepContractFixture {
             // Late issue after passed `workbench_member` with consent passed -> downgraded to `not_passed`, no `observation`/`landing_reads`
             RehearsalOpenInstanceObservation(
                 issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 3,
-                consentTapped: true, consentOutcome: .passed, landingReads: nil,
-                landing: .workbenchMember, accountSignedIn: nil, observation: nil, fingerprint: nil
+                consentTapped: true, consentOutcome: .passed, rowTapReturned: true, postTapNav: .leftList,
+                landingReads: nil, landing: .workbenchMember, accountSignedIn: nil, observation: nil, fingerprint: nil
             ),
             // Late issue after passed `workbench` without consent -> stays `not_shown`, no `observation`/`landing_reads`
             RehearsalOpenInstanceObservation(
                 issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 0,
-                consentTapped: false, consentOutcome: .notShown, landingReads: nil,
-                landing: .workbench, accountSignedIn: nil, observation: nil, fingerprint: nil
+                consentTapped: false, consentOutcome: .notShown, rowTapReturned: true, postTapNav: .leftList,
+                landingReads: nil, landing: .workbench, accountSignedIn: nil, observation: nil, fingerprint: nil
             ),
             // Late issue after transient-consent fail-closed `wrong_landing` (absent + max fp)
             RehearsalOpenInstanceObservation(
                 issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 2,
-                consentTapped: false, consentOutcome: .notPassed, landingReads: nil,
-                landing: .workbenchMember, accountSignedIn: nil, observation: .valid, fingerprint: nil
+                consentTapped: false, consentOutcome: .notPassed, rowTapReturned: true, postTapNav: .leftList,
+                landingReads: nil, landing: .workbenchMember, accountSignedIn: nil, observation: .valid, fingerprint: nil
             ),
             RehearsalOpenInstanceObservation(
                 issuePhase: .none, issueType: .none, issueClass: nil, axIssues: RehearsalRecordFormatter.maxAXIssues,
-                consentTapped: false, consentOutcome: .notPassed, landingReads: nil,
-                landing: .workbench, accountSignedIn: nil, observation: .valid, fingerprint: maxFingerprint
+                consentTapped: false, consentOutcome: .notPassed, rowTapReturned: true, postTapNav: .leftList,
+                landingReads: nil, landing: .workbench, accountSignedIn: nil, observation: .valid, fingerprint: maxFingerprint
             ),
             // Late issue after non-workbench `wrong_landing` (`valid` + max fp, and `ax_issue` + absent fp)
             RehearsalOpenInstanceObservation(
                 issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 2,
-                consentTapped: false, consentOutcome: .notShown, landingReads: nil,
-                landing: .other, accountSignedIn: .true, observation: .valid, fingerprint: maxFingerprint
+                consentTapped: false, consentOutcome: .notShown, rowTapReturned: true, postTapNav: .stillList,
+                landingReads: nil, landing: .other, accountSignedIn: .true, observation: .valid, fingerprint: maxFingerprint
             ),
             RehearsalOpenInstanceObservation(
                 issuePhase: .none, issueType: .none, issueClass: nil, axIssues: RehearsalRecordFormatter.maxAXIssues,
-                consentTapped: true, consentOutcome: .notPassed, landingReads: nil,
-                landing: .unread, accountSignedIn: .unknown, observation: .axIssue, fingerprint: nil
+                consentTapped: true, consentOutcome: .notPassed, rowTapReturned: true, postTapNav: .unknown,
+                landingReads: nil, landing: .unread, accountSignedIn: .unknown, observation: .axIssue, fingerprint: nil
             ),
             // Late issue after pre-tap `not_hittable` -> no `landing`/`account`/`observation`/`fingerprint`
             RehearsalOpenInstanceObservation(
                 issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 0,
-                consentTapped: false, consentOutcome: .notShown, landingReads: nil,
-                landing: nil, accountSignedIn: nil, observation: nil, fingerprint: nil
+                consentTapped: false, consentOutcome: .notShown, rowTapReturned: false, postTapNav: .unknown,
+                landingReads: nil, landing: nil, accountSignedIn: nil, observation: nil, fingerprint: nil
             ),
             // Late issue demoting a `passed_with_issue` observation into `step_finalize`
             RehearsalOpenInstanceObservation(
                 issuePhase: .landingProbe, issueType: .unknownType, issueClass: .unrecognized,
-                issueLine: .line(42), issueInTestFile: .true, issueRawType: .code(2), issueCallsite: .pageClassify,
-                axIssues: 1, consentTapped: true, consentOutcome: .passed, landingReads: nil,
-                landing: .workbenchMember, accountSignedIn: nil, observation: .valid, fingerprint: nil
+                issueLine: .line(42), issueInTestFile: .true, issueRawType: .code(2), issueRawValue: .value(2),
+                issueCallsite: .pageClassify, issueFirstStep: .openInstance, issueFirstPhase: .landingProbe,
+                axIssues: 1, consentTapped: true, consentOutcome: .passed, rowTapReturned: true, postTapNav: .leftList,
+                landingReads: nil, landing: .workbenchMember, accountSignedIn: nil, observation: .valid, fingerprint: nil
             ),
         ]
         for (idx, obs) in sources.enumerated() {
             let kind = nonNoneIssueTypes[idx % nonNoneIssueTypes.count]
             let cls = RehearsalOpenIssueClass.allCases[idx % RehearsalOpenIssueClass.allCases.count]
+            let rawType = RehearsalIssueRawType.allCases[idx % RehearsalIssueRawType.allCases.count]
+            let rawVal: RehearsalIssueRawValue
+            switch rawType {
+            case .code(let v): rawVal = .value(v)
+            case .other: rawVal = .absent
+            }
             let promoted = obs.promotedForLateTestIssue(
                 issueType: kind,
                 issueClass: cls,
                 issueLine: idx == 0 ? .absent : .line(idx + 1),
                 issueInTestFile: RehearsalIssueInTestFile.allCases[idx % RehearsalIssueInTestFile.allCases.count],
-                issueRawType: RehearsalIssueRawType.allCases[idx % RehearsalIssueRawType.allCases.count],
-                issueCallsite: RehearsalOpenIssueCallsite.allCases[idx % RehearsalOpenIssueCallsite.allCases.count]
+                issueRawType: rawType,
+                issueRawValue: rawVal,
+                issueCallsite: RehearsalOpenIssueCallsite.allCases[idx % RehearsalOpenIssueCallsite.allCases.count],
+                issueFirstStep: .openInstance,
+                issueFirstPhase: .stepFinalize
             )
             print(RehearsalRecordFormatter.formatRecord(
                 step: .openInstance,
@@ -1217,7 +1482,10 @@ struct RehearsalStepContractFixture {
                     issueLine: .absent,
                     issueInTestFile: .unknown,
                     issueRawType: .other,
-                    issueCallsite: .other
+                    issueRawValue: .absent,
+                    issueCallsite: .other,
+                    issueFirstStep: .openInstance,
+                    issueFirstPhase: .stepFinalize
                 )
                 print(RehearsalRecordFormatter.formatRecord(
                     step: .openInstance,

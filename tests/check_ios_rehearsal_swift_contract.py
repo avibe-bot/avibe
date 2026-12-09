@@ -1,6 +1,7 @@
 """Compile the production Swift formatter and check its synthetic rows with the real reader."""
 from __future__ import annotations
 
+import hashlib
 import io
 from pathlib import Path
 import runpy
@@ -16,7 +17,11 @@ READER = ROOT / "ios/scripts/review_rehearsal.py"
 BEGIN = "// BEGIN REHEARSAL RECORD FORMATTER\n"
 END = "// END REHEARSAL RECORD FORMATTER\n"
 # A real predecessor failure permits after_failure; an absent predecessor is not needed here.
-FIRST_FAILURE = b"[rehearsal] step=signin_password result=failed ms=0 detail=test_issue\n"
+FIRST_FAILURE = (
+    b"[rehearsal] step=signin_password result=failed ms=0 detail=test_issue issue_type=unknown_type"
+    b" issue_class=unrecognized issue_raw_type=other issue_raw_value=none"
+    b" issue_first_step=signin_password issue_first_phase=step_body\n"
+)
 SIGNIN_PREFIX = (
     b"[rehearsal] step=signin_password result=passed ms=0 detail=ok\n"
     b"[rehearsal] step=list_instance result=passed ms=0 detail=ok\n"
@@ -90,7 +95,34 @@ def verify(executable: Path) -> tuple[int, int]:
     rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
     if rows or withheld != {"length": 1}:
         raise ValueError("A Swift row grown one byte beyond the bound must be rejected before parsing")
+    verify_maximum_publication(reader, longest_row)
     return count, longest
+
+
+def verify_maximum_publication(reader: dict, row: bytes) -> None:
+    # Feed the actual longest Swift row through the report builder and the same
+    # credential scan/attestation command used by the workflow.
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        (directory / "raw-rehearsal.log").write_bytes(SIGNIN_PREFIX + row)
+        report_path = directory / "public-report.log"
+        for password, matched in (("synthetic-control-not-in-the-protocol", False), ("post_tap_nav=still_list", True)):
+            scan = subprocess.run(
+                [sys.executable, "-I", str(READER), "scan-password", tmp, "failed"],
+                env={"TEST_RUNNER_REHEARSAL_PASSWORD": password, "PREFLIGHT": "success"},
+                capture_output=True, check=False, timeout=10,
+            )
+            if matched:
+                if (scan.returncode, scan.stdout, scan.stderr) != (1, b"true\n", b"") or report_path.exists():
+                    raise ValueError("Maximal Swift record was not withheld on a password match")
+            else:
+                report = report_path.read_bytes()
+                digest = hashlib.sha256(report).hexdigest().encode("ascii")
+                report_path.unlink()
+                if (scan.returncode, scan.stdout, scan.stderr) != (0, b"false " + digest + b"\n", b""):
+                    raise ValueError("Maximal Swift record did not produce a clean, attested report")
+                if row not in report.splitlines(keepends=True) or len(report) >= reader["PUBLIC_REPORT_LIMIT"]:
+                    raise ValueError("Maximal Swift record was not preserved below the public report bound")
 
 
 def main() -> int:

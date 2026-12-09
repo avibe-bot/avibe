@@ -47,6 +47,13 @@ ISSUE_CALLSITES = (
     "page_classify", "loading", "awaiting", "consent_recheck", "wrapper", "row_tap", "composer_query", "nav_query", "other",
 )
 READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
+ISSUE_KIND = rb"assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type"
+ISSUE_CLASS = rb"snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|keyboard_focus|assertion_text|unrecognized"
+ISSUE_RAW = rb" issue_raw_type=([0-9]|1[0-5]|other) issue_raw_value=(none|0|[1-9][0-9]{0,3})"
+STEP_NAME = b"|".join(step.encode("ascii") for step in STEPS)
+FIRST_ISSUE = (rb" issue_first_step=(" + STEP_NAME + rb"|between_steps|unknown)"
+               rb" issue_first_phase=(row_lookup|tap|landing_probe|step_finalize|step_body|between_steps|unknown)")
+POST_TAP = rb" row_tap_returned=(true|false) post_tap_nav=(left_list|still_list|unknown)"
 CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
 CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
 CONVERSATION_DIMENSIONS = ("window_w", "window_h", "web_w", "web_h")
@@ -61,20 +68,21 @@ BOUNDED_GEOMETRY_INTEGER = rb"(?:0|[1-9][0-9]{0,2})"
 GEOMETRY_DIMENSION = rb"(unknown|" + BOUNDED_GEOMETRY_INTEGER + rb")"
 GEOMETRY_FRAME = rb"(unknown|" + rb",".join((BOUNDED_GEOMETRY_INTEGER,) * 4) + rb")"
 LINE = re.compile(
-    rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
+    rb"\[rehearsal\] step=(" + STEP_NAME
     + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
     rb"detail=(ok|config|not_hittable|not_signed_in|password_field_not_focused|not_found|wrong_landing|no_bubble|no_reply|"
     rb"no_echo|ax_unread|new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
     rb"after_failure|test_issue)"
     rb"(?: issue_phase=(none|row_lookup|tap|landing_probe|step_finalize)"
-    rb" issue_type=(assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type|none)"
-    rb"(?: issue_class=(snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
-    rb"keyboard_focus|assertion_text|unrecognized)"
+    rb" issue_type=(" + ISSUE_KIND + rb"|none)"
+    rb"(?: issue_class=(" + ISSUE_CLASS + rb")"
     rb" issue_line=(absent|[1-9][0-9]{0,4}) issue_in_test_file=(true|false|unknown)"
-    rb" issue_raw_type=([0-9]|1[0-5]|other) issue_callsite=(" + b"|".join(site.encode("ascii") for site in ISSUE_CALLSITES)
-    + rb"))?"
+    + ISSUE_RAW + rb" issue_callsite=(" + b"|".join(site.encode("ascii") for site in ISSUE_CALLSITES) + rb")"
+    + FIRST_ISSUE + rb")?"
     rb" ax_issues=(0|[1-9][0-9]?)"
-    rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
+    rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)" + POST_TAP
+    + rb"(?: landing_reads=([1-3]))?)?"
+    rb"(?: issue_type=(" + ISSUE_KIND + rb") issue_class=(" + ISSUE_CLASS + rb")" + ISSUE_RAW + FIRST_ISSUE + rb")?"
     rb"(?: landing=(workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
@@ -102,9 +110,8 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
-# The full failed landing_probe fingerprint is still longest; its fields are
-# mutually exclusive with the shorter open_conversation diagnostics group.
-STEP_LINE_LIMIT = 672
+# Failed open_instance carries the full fingerprint, strict issue and tap evidence.
+STEP_LINE_LIMIT = 802
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
@@ -282,6 +289,19 @@ def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
     return unmet in {"composer_not_ready", "send_not_disabled", "send_elsewhere"}
 
 
+def valid_issue_source(raw_type: str, raw_value: str, first_step: str, first_phase: str, current_step: str) -> bool:
+    legacy = raw_value if raw_value != "none" and int(raw_value) <= 15 else "other"
+    if raw_type != legacy:
+        return False
+    if first_step in {"between_steps", "unknown"}:
+        return first_step == first_phase
+    if first_phase in {"between_steps", "unknown"} or STEPS.index(first_step) > STEPS.index(current_step):
+        return False
+    if first_step == "open_instance":
+        return first_phase in {"row_lookup", "tap", "landing_probe", "step_finalize"}
+    return first_phase == "step_body"
+
+
 def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
@@ -301,7 +321,9 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             note_withheld(withheld, "alphabet")
             continue
         (step, result, ms, detail, phase, kind, issue_class, issue_line, issue_in_test_file, issue_raw_type,
-         issue_callsite, ax_issues, tapped, consent, reads, landing, account, observation, *tail) = (
+         issue_raw_value, issue_callsite, first_step, first_phase, ax_issues, tapped, consent, row_returned, post_tap,
+         reads, other_kind, other_class, other_raw_type, other_raw_value, other_first_step, other_first_phase,
+         landing, account, observation, *tail) = (
             (field or b"").decode("ascii") for field in match.groups()
         )
         page = tail[:len(PAGE_FIELDS)]
@@ -327,11 +349,24 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         if step == "open_instance" and result != "skipped":
             valid = valid and valid_open_fields(result, detail, phase, kind, issue_class, ax_issues, tapped, consent,
                                                 reads, landing, account, observation, issue_callsite)
+            valid = valid and not other_kind
+            if issue_raw_value:
+                valid = valid and valid_issue_source(issue_raw_type, issue_raw_value, first_step, first_phase, step)
+            if result in {"passed", "passed_with_issue"}:
+                valid = valid and (row_returned, post_tap) == ("true", "left_list")
+            if row_returned == "false":
+                valid = valid and post_tap == "unknown"
+            if phase == "row_lookup" or detail == "not_hittable":
+                valid = valid and row_returned == "false"
             if page[0]:
                 valid = (valid and result == "failed" and ordered_kinds(page[0], BAR_KINDS)
                          and ordered_kinds(page[1], NAV_KINDS))
         else:
-            valid = valid and not (phase or landing)  # The regex nests all other fields under these two.
+            valid = valid and not (phase or landing)  # The regex nests other open-instance fields under these two.
+            needs_issue = (result, detail) == ("failed", "test_issue") and step != "open_instance"
+            valid = valid and bool(other_kind) == needs_issue
+            if other_kind:
+                valid = valid and valid_issue_source(other_raw_type, other_raw_value, other_first_step, other_first_phase, step)
         if step == "agent_reply" and result != "skipped":
             expected_bubble = {"no_reply": "false", "no_echo": "true", "ax_unread": "unknown"}.get(detail)
             valid = valid and bool(agent_bubble) and (expected_bubble is None or agent_bubble == expected_bubble)
@@ -362,9 +397,13 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             f" {key}={value}" for key, value in (
                 ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class),
                 ("issue_line", issue_line), ("issue_in_test_file", issue_in_test_file), ("issue_raw_type", issue_raw_type),
-                ("issue_callsite", issue_callsite), ("ax_issues", ax_issues),
+                ("issue_raw_value", issue_raw_value), ("issue_callsite", issue_callsite),
+                ("issue_first_step", first_step), ("issue_first_phase", first_phase), ("ax_issues", ax_issues),
                 ("consent_tapped", tapped), ("consent_outcome", consent),
-                ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
+                ("row_tap_returned", row_returned), ("post_tap_nav", post_tap), ("landing_reads", reads),
+                ("issue_type", other_kind), ("issue_class", other_class), ("issue_raw_type", other_raw_type),
+                ("issue_raw_value", other_raw_value), ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
+                ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation), ("issues_before", issues_before),
             ) if value

@@ -922,6 +922,55 @@ enum RehearsalInstancePredicates {
         RehearsalIssueRawType(validating: rawValue)
     }
 
+    static func normalizeIssueRawValue(_ rawValue: Int?) -> RehearsalIssueRawValue {
+        RehearsalIssueRawValue(validating: rawValue)
+    }
+
+    /// Single-pass positive-evidence classifier for `post_tap_nav` (`left_list|still_list|unknown`).
+    /// Never infers navigation from Inbox/Workbench tab-bar links. When a WebView exists, checks
+    /// BOTH left-list markers and still-list/welcome evidence so a transitional AX snapshot carrying
+    /// conflicting signals fails closed to `.unknown` instead of short-circuiting to `.leftList`.
+    /// Only when no WebView exists does a native open/recovery/loading/error marker alone prove
+    /// `.leftList`. Any diagnostic AX issue or deadline expiry (`shouldContinue() == false`) returns
+    /// `.unknown`.
+    static func classifyPostTapNav(
+        shouldContinue: () -> Bool,
+        hasNativeOpenOrRecoveryMarker: () -> Bool,
+        webExists: () -> Bool,
+        hasWebLeftListMarker: () -> Bool,
+        isWelcomeScreen: () -> Bool,
+        isInstanceListScreen: () -> Bool
+    ) -> RehearsalPostTapNav {
+        guard shouldContinue() else { return .unknown }
+        let nativeLeft = hasNativeOpenOrRecoveryMarker()
+        guard shouldContinue() else { return .unknown }
+
+        let hasWeb = webExists()
+        guard shouldContinue() else { return .unknown }
+        if !hasWeb {
+            return nativeLeft ? .leftList : .unknown
+        }
+
+        let webLeft = hasWebLeftListMarker()
+        guard shouldContinue() else { return .unknown }
+        let welcome = isWelcomeScreen()
+        guard shouldContinue() else { return .unknown }
+        let onList = isInstanceListScreen()
+        guard shouldContinue() else { return .unknown }
+
+        let sawLeft = nativeLeft || webLeft
+        if sawLeft && (onList || welcome) {
+            return .unknown
+        }
+        if sawLeft {
+            return .leftList
+        }
+        if welcome {
+            return .unknown
+        }
+        return onList ? .stillList : .unknown
+    }
+
     /// Compares a file URL's basename against `ReviewRehearsalUITests.swift` without logging or
     /// exposing the URL/basename. Non-file URLs, directory URLs, or missing/empty basenames map
     /// to `.unknown`.
@@ -1186,6 +1235,126 @@ enum RehearsalIssueRawType: Equatable {
     }
 }
 
+enum RehearsalIssueRawValue: Equatable {
+    case value(Int)
+    case absent
+
+    static let validRange = 0...9_999
+
+    init(validating rawValue: Int?) {
+        if let rawValue, Self.validRange.contains(rawValue) {
+            self = .value(rawValue)
+        } else {
+            self = .absent
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .value(let code):
+            return Self.validRange.contains(code) ? "\(code)" : "none"
+        case .absent:
+            return "none"
+        }
+    }
+}
+
+enum RehearsalFirstIssueStep: String, CaseIterable, Equatable {
+    case signinPassword = "signin_password"
+    case listInstance = "list_instance"
+    case openInstance = "open_instance"
+    case openConversation = "open_conversation"
+    case sendMessage = "send_message"
+    case agentReply = "agent_reply"
+    case voiceConsent = "voice_consent"
+    case accountAndData = "account_and_data"
+    case privacyPolicy = "privacy_policy"
+    case deleteAccountEntry = "delete_account_entry"
+    case betweenSteps = "between_steps"
+    case unknown
+
+    init(step: RehearsalStep?) {
+        guard let step else {
+            self = .betweenSteps
+            return
+        }
+        self = RehearsalFirstIssueStep(rawValue: step.rawValue) ?? .unknown
+    }
+}
+
+enum RehearsalFirstIssuePhase: String, CaseIterable, Equatable {
+    case rowLookup = "row_lookup"
+    case tap
+    case landingProbe = "landing_probe"
+    case stepFinalize = "step_finalize"
+    case stepBody = "step_body"
+    case betweenSteps = "between_steps"
+    case unknown
+
+    init(openPhase: RehearsalOpenIssuePhase) {
+        switch openPhase {
+        case .rowLookup: self = .rowLookup
+        case .tap: self = .tap
+        case .landingProbe: self = .landingProbe
+        case .stepFinalize: self = .stepFinalize
+        case .none: self = .unknown
+        }
+    }
+}
+
+enum RehearsalPostTapNav: String, CaseIterable, Equatable {
+    case leftList = "left_list"
+    case stillList = "still_list"
+    case unknown
+}
+
+/// Run-wide first strict issue snapshot (latched once per `testReviewerPath()` run; never
+/// overwritten by subsequent strict issues and never alters `issueCount`, recovery, or verdicts).
+struct RehearsalRunFirstIssueRecord: Equatable {
+    let step: RehearsalFirstIssueStep
+    let phase: RehearsalFirstIssuePhase
+    let type: RehearsalOpenIssueType
+    let issueClass: RehearsalOpenIssueClass
+    let rawType: RehearsalIssueRawType
+    let rawValue: RehearsalIssueRawValue
+}
+
+struct RehearsalRunFirstIssueLatch: Equatable {
+    private(set) var first: RehearsalRunFirstIssueRecord?
+
+    mutating func recordIfFirst(_ record: RehearsalRunFirstIssueRecord) {
+        if first == nil {
+            first = record
+        }
+    }
+
+    mutating func reset() {
+        first = nil
+    }
+}
+
+/// Closed diagnostic group emitted inline on non-`open_instance` steps ONLY when
+/// `result=failed detail=test_issue`, immediately after `detail=test_issue` and before any
+/// `agent_bubble=...` or `issues_before=...`.
+struct RehearsalStepIssueDiagnostic: Equatable {
+    let issueType: RehearsalOpenIssueType
+    let issueClass: RehearsalOpenIssueClass
+    let issueRawType: RehearsalIssueRawType
+    let issueRawValue: RehearsalIssueRawValue
+    let firstStep: RehearsalFirstIssueStep
+    let firstPhase: RehearsalFirstIssuePhase
+
+    var suffix: String {
+        let effectiveType: RehearsalOpenIssueType = issueType == .none ? .unknownType : issueType
+        return " issue_type=\(effectiveType.rawValue)"
+            + " issue_class=\(issueClass.rawValue)"
+            + " issue_raw_type=\(issueRawType.rawValue)"
+            + " issue_raw_value=\(issueRawValue.rawValue)"
+            + " issue_first_step=\(firstStep.rawValue)"
+            + " issue_first_phase=\(firstPhase.rawValue)"
+    }
+}
+
 enum RehearsalOpenIssueCallsite: String, CaseIterable, Equatable {
     case pageClassify = "page_classify"
     case loading
@@ -1228,10 +1397,15 @@ struct RehearsalOpenInstanceObservation: Equatable {
     let issueLine: RehearsalIssueLine?
     let issueInTestFile: RehearsalIssueInTestFile?
     let issueRawType: RehearsalIssueRawType?
+    let issueRawValue: RehearsalIssueRawValue?
     let issueCallsite: RehearsalOpenIssueCallsite?
+    let issueFirstStep: RehearsalFirstIssueStep?
+    let issueFirstPhase: RehearsalFirstIssuePhase?
     let axIssues: Int
     let consentTapped: Bool
     let consentOutcome: RehearsalConsentOutcome
+    let rowTapReturned: Bool
+    let postTapNav: RehearsalPostTapNav
     let landingReads: Int?
     let landing: RehearsalOpenLanding?
     let accountSignedIn: RehearsalAccountSignedIn?
@@ -1245,10 +1419,15 @@ struct RehearsalOpenInstanceObservation: Equatable {
         issueLine: RehearsalIssueLine? = nil,
         issueInTestFile: RehearsalIssueInTestFile? = nil,
         issueRawType: RehearsalIssueRawType? = nil,
+        issueRawValue: RehearsalIssueRawValue? = nil,
         issueCallsite: RehearsalOpenIssueCallsite? = nil,
+        issueFirstStep: RehearsalFirstIssueStep? = nil,
+        issueFirstPhase: RehearsalFirstIssuePhase? = nil,
         axIssues: Int,
         consentTapped: Bool,
         consentOutcome: RehearsalConsentOutcome,
+        rowTapReturned: Bool = false,
+        postTapNav: RehearsalPostTapNav = .unknown,
         landingReads: Int?,
         landing: RehearsalOpenLanding?,
         accountSignedIn: RehearsalAccountSignedIn?,
@@ -1261,10 +1440,15 @@ struct RehearsalOpenInstanceObservation: Equatable {
         self.issueLine = issueLine
         self.issueInTestFile = issueInTestFile
         self.issueRawType = issueRawType
+        self.issueRawValue = issueRawValue
         self.issueCallsite = issueCallsite
+        self.issueFirstStep = issueFirstStep
+        self.issueFirstPhase = issueFirstPhase
         self.axIssues = axIssues
         self.consentTapped = consentTapped
         self.consentOutcome = consentOutcome
+        self.rowTapReturned = rowTapReturned
+        self.postTapNav = postTapNav
         self.landingReads = landingReads
         self.landing = landing
         self.accountSignedIn = accountSignedIn
@@ -1279,11 +1463,16 @@ struct RehearsalOpenInstanceObservation: Equatable {
                 + " issue_line=\((issueLine ?? .absent).rawValue)"
                 + " issue_in_test_file=\((issueInTestFile ?? .unknown).rawValue)"
                 + " issue_raw_type=\((issueRawType ?? .other).rawValue)"
+                + " issue_raw_value=\((issueRawValue ?? .absent).rawValue)"
                 + " issue_callsite=\((issueCallsite ?? .other).rawValue)"
+                + " issue_first_step=\((issueFirstStep ?? .unknown).rawValue)"
+                + " issue_first_phase=\((issueFirstPhase ?? .unknown).rawValue)"
         }
         parts += " ax_issues=\(axIssues)"
             + " consent_tapped=\(consentTapped ? "true" : "false")"
             + " consent_outcome=\(consentOutcome.rawValue)"
+            + " row_tap_returned=\(rowTapReturned ? "true" : "false")"
+            + " post_tap_nav=\(postTapNav.rawValue)"
         if let landingReads {
             parts += " landing_reads=\(landingReads)"
         }
@@ -1305,15 +1494,19 @@ struct RehearsalOpenInstanceObservation: Equatable {
     /// `passed_with_issue` observation) into an honest closed-set `step_finalize` record when
     /// `step(...)`'s final hard-issue check detects a late out-of-band XCTest issue recorded after
     /// the closure built `openObservation`. Preserves all already-observed independent fields
-    /// without fabricating `landing_reads`, `landing`, `account_signed_in`, or `observation`;
-    /// only downgrades `consent_outcome=passed` to `not_passed` because the step failed.
+    /// (including `row_tap_returned` and `post_tap_nav`) without fabricating `landing_reads`,
+    /// `landing`, `account_signed_in`, or `observation`; only downgrades `consent_outcome=passed`
+    /// to `not_passed` because the step failed.
     func promotedForLateTestIssue(
         issueType: RehearsalOpenIssueType,
         issueClass: RehearsalOpenIssueClass,
         issueLine: RehearsalIssueLine = .absent,
         issueInTestFile: RehearsalIssueInTestFile = .unknown,
         issueRawType: RehearsalIssueRawType = .other,
-        issueCallsite: RehearsalOpenIssueCallsite = .other
+        issueRawValue: RehearsalIssueRawValue = .absent,
+        issueCallsite: RehearsalOpenIssueCallsite = .other,
+        issueFirstStep: RehearsalFirstIssueStep = .unknown,
+        issueFirstPhase: RehearsalFirstIssuePhase = .unknown
     ) -> RehearsalOpenInstanceObservation {
         let shouldPromote = issuePhase == .none || (issuePhase == .landingProbe && landingReads == nil)
         guard shouldPromote else { return self }
@@ -1326,10 +1519,15 @@ struct RehearsalOpenInstanceObservation: Equatable {
             issueLine: issueLine,
             issueInTestFile: issueInTestFile,
             issueRawType: issueRawType,
+            issueRawValue: issueRawValue,
             issueCallsite: issueCallsite,
+            issueFirstStep: issueFirstStep,
+            issueFirstPhase: issueFirstPhase,
             axIssues: axIssues,
             consentTapped: consentTapped,
             consentOutcome: nextConsentOutcome,
+            rowTapReturned: rowTapReturned,
+            postTapNav: postTapNav,
             landingReads: landingReads,
             landing: landing,
             accountSignedIn: accountSignedIn,
@@ -1586,6 +1784,7 @@ enum RehearsalRecordFormatter {
         detail: RehearsalDetail,
         observation: RehearsalOpenInstanceObservation? = nil,
         openConversationDiagnostic: RehearsalOpenConversationDiagnostic? = nil,
+        stepIssue: RehearsalStepIssueDiagnostic? = nil,
         agentBubble: RehearsalAgentBubble? = nil,
         issuesBefore: Int? = nil
     ) -> String {
@@ -1598,6 +1797,10 @@ enum RehearsalRecordFormatter {
                   detail == .newConversationUnavailable,
                   let openConversationDiagnostic {
             suffix = openConversationDiagnostic.suffix
+        } else if step != .openInstance, result == .failed, detail == .testIssue {
+            let issueSuffix = stepIssue?.suffix ?? ""
+            let bubbleSuffix = (step == .agentReply ? agentBubble.map { " agent_bubble=\($0.rawValue)" } : nil) ?? ""
+            suffix = issueSuffix + bubbleSuffix
         } else if step == .agentReply, result != .skipped, let agentBubble {
             suffix = " agent_bubble=\(agentBubble.rawValue)"
         } else {
@@ -1725,10 +1928,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private var passedOpenWithIssue = false
     private var issueCount = 0
     private var lastStepEndIssueCount = 0
+    private var activeStep: Step?
     private var activeStepIssueBaseline: Int?
     private var activeObservationScope: ObservationScope?
     private var activeOpenIssuePhase: OpenIssuePhase?
     private var activeOpenIssueCallsite: RehearsalOpenIssueCallsite = .other
+    private var runFirstIssue = RehearsalRunFirstIssueLatch()
+    private var firstStepStrictIssue: StrictIssueSummary?
+    private var pendingBetweenStepsStrictIssue: StrictIssueSummary?
     private var firstOpenStrictIssue: FirstOpenStrictIssue?
 
     private struct StrictIssueSummary {
@@ -1737,6 +1944,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let line: RehearsalIssueLine
         let inTestFile: RehearsalIssueInTestFile
         let rawType: RehearsalIssueRawType
+        let rawValue: RehearsalIssueRawValue
         let callsite: RehearsalOpenIssueCallsite
     }
 
@@ -1747,6 +1955,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let line: RehearsalIssueLine
         let inTestFile: RehearsalIssueInTestFile
         let rawType: RehearsalIssueRawType
+        let rawValue: RehearsalIssueRawValue
         let callsite: RehearsalOpenIssueCallsite
     }
 
@@ -1861,13 +2070,16 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let location = issue.sourceCodeContext.location
         let line = RehearsalInstancePredicates.normalizeIssueLine(location?.lineNumber)
         let inTestFile = RehearsalInstancePredicates.classifyIssueInTestFile(fileURL: location?.fileURL)
-        let rawType = RehearsalInstancePredicates.normalizeIssueRawType(Int(issue.type.rawValue))
+        let rawInt = Int(issue.type.rawValue)
+        let rawType = RehearsalInstancePredicates.normalizeIssueRawType(rawInt)
+        let rawValue = RehearsalInstancePredicates.normalizeIssueRawValue(rawInt)
         return StrictIssueSummary(
             type: type,
             issueClass: issueClass,
             line: line,
             inTestFile: inTestFile,
             rawType: rawType,
+            rawValue: rawValue,
             callsite: activeOpenIssueCallsite
         )
     }
@@ -1882,8 +2094,37 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private func recordStrictIssue(_ summary: @autoclosure () -> StrictIssueSummary, count: Int = 1) {
         guard count > 0 else { return }
         issueCount += count
-        if firstOpenStrictIssue == nil, let phase = activeOpenIssuePhase {
-            let first = summary()
+        let needRunFirst = runFirstIssue.first == nil
+        let needStepFirst = activeStep != nil && firstStepStrictIssue == nil
+        let needBetweenFirst = activeStep == nil && pendingBetweenStepsStrictIssue == nil
+        let needOpenFirst = firstOpenStrictIssue == nil && activeOpenIssuePhase != nil
+        guard needRunFirst || needStepFirst || needBetweenFirst || needOpenFirst else { return }
+        let first = summary()
+        if needRunFirst {
+            let firstStep = RehearsalFirstIssueStep(step: activeStep)
+            let firstPhase: RehearsalFirstIssuePhase
+            if activeStep == .openInstance {
+                firstPhase = activeOpenIssuePhase.map(RehearsalFirstIssuePhase.init(openPhase:)) ?? .stepFinalize
+            } else if activeStep != nil {
+                firstPhase = .stepBody
+            } else {
+                firstPhase = .betweenSteps
+            }
+            runFirstIssue.recordIfFirst(RehearsalRunFirstIssueRecord(
+                step: firstStep,
+                phase: firstPhase,
+                type: first.type,
+                issueClass: first.issueClass,
+                rawType: first.rawType,
+                rawValue: first.rawValue
+            ))
+        }
+        if needStepFirst {
+            firstStepStrictIssue = first
+        } else if needBetweenFirst {
+            pendingBetweenStepsStrictIssue = first
+        }
+        if needOpenFirst, let phase = activeOpenIssuePhase {
             firstOpenStrictIssue = FirstOpenStrictIssue(
                 phase: phase,
                 type: first.type,
@@ -1891,6 +2132,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 line: first.line,
                 inTestFile: first.inTestFile,
                 rawType: first.rawType,
+                rawValue: first.rawValue,
                 callsite: first.callsite
             )
         }
@@ -1949,6 +2191,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     func testReviewerPath() {
         print("[rehearsal-lifecycle] event=test_entered")
         continueAfterFailure = true // Convert a recorded XCTest issue to a closed step failure.
+        runFirstIssue.reset()
+        firstStepStrictIssue = nil
+        pendingBetweenStepsStrictIssue = nil
+        activeStep = nil
         let env = ProcessInfo.processInfo.environment
         let app = XCUIApplication(bundleIdentifier: avibeBundleID)
         let web = app.webViews.firstMatch
@@ -1976,32 +2222,43 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         step(
             .openInstance,
             observation: { outcome in
+                let firstStep = runFirstIssue.first?.step ?? .unknown
+                let firstPhase = runFirstIssue.first?.phase ?? .unknown
+                let fallbackSummary = firstStepStrictIssue ?? pendingBetweenStepsStrictIssue
                 if let obs = openObservation {
                     guard outcome.0 == .failed, outcome.1 == .testIssue,
                           obs.issuePhase == .none || (obs.issuePhase == .landingProbe && obs.landingReads == nil) else {
                         return obs
                     }
                     return obs.promotedForLateTestIssue(
-                        issueType: firstOpenStrictIssue?.type ?? .unknownType,
-                        issueClass: firstOpenStrictIssue?.issueClass ?? .unrecognized,
-                        issueLine: firstOpenStrictIssue?.line ?? .absent,
-                        issueInTestFile: firstOpenStrictIssue?.inTestFile ?? .unknown,
-                        issueRawType: firstOpenStrictIssue?.rawType ?? .other,
-                        issueCallsite: firstOpenStrictIssue?.callsite ?? .other
+                        issueType: firstOpenStrictIssue?.type ?? fallbackSummary?.type ?? .unknownType,
+                        issueClass: firstOpenStrictIssue?.issueClass ?? fallbackSummary?.issueClass ?? .unrecognized,
+                        issueLine: firstOpenStrictIssue?.line ?? fallbackSummary?.line ?? .absent,
+                        issueInTestFile: firstOpenStrictIssue?.inTestFile ?? fallbackSummary?.inTestFile ?? .unknown,
+                        issueRawType: firstOpenStrictIssue?.rawType ?? fallbackSummary?.rawType ?? .other,
+                        issueRawValue: firstOpenStrictIssue?.rawValue ?? fallbackSummary?.rawValue ?? .absent,
+                        issueCallsite: firstOpenStrictIssue?.callsite ?? fallbackSummary?.callsite ?? .other,
+                        issueFirstStep: firstStep,
+                        issueFirstPhase: firstPhase
                     )
                 }
                 guard outcome.0 == .failed, outcome.1 == .testIssue else { return nil }
                 return OpenInstanceObservation(
                     issuePhase: .stepFinalize,
-                    issueType: firstOpenStrictIssue?.type ?? .unknownType,
-                    issueClass: firstOpenStrictIssue?.issueClass ?? .unrecognized,
-                    issueLine: firstOpenStrictIssue?.line ?? .absent,
-                    issueInTestFile: firstOpenStrictIssue?.inTestFile ?? .unknown,
-                    issueRawType: firstOpenStrictIssue?.rawType ?? .other,
-                    issueCallsite: firstOpenStrictIssue?.callsite ?? .other,
+                    issueType: firstOpenStrictIssue?.type ?? fallbackSummary?.type ?? .unknownType,
+                    issueClass: firstOpenStrictIssue?.issueClass ?? fallbackSummary?.issueClass ?? .unrecognized,
+                    issueLine: firstOpenStrictIssue?.line ?? fallbackSummary?.line ?? .absent,
+                    issueInTestFile: firstOpenStrictIssue?.inTestFile ?? fallbackSummary?.inTestFile ?? .unknown,
+                    issueRawType: firstOpenStrictIssue?.rawType ?? fallbackSummary?.rawType ?? .other,
+                    issueRawValue: firstOpenStrictIssue?.rawValue ?? fallbackSummary?.rawValue ?? .absent,
+                    issueCallsite: firstOpenStrictIssue?.callsite ?? fallbackSummary?.callsite ?? .other,
+                    issueFirstStep: firstStep,
+                    issueFirstPhase: firstPhase,
                     axIssues: 0,
                     consentTapped: false,
                     consentOutcome: .notShown,
+                    rowTapReturned: false,
+                    postTapNav: .unknown,
                     landingReads: nil,
                     landing: nil,
                     accountSignedIn: nil,
@@ -2024,6 +2281,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             var consent = OAuthConsentTrace()
             var axIssues = 0
             var tapInitiated = false
+            var rowTapReturned = false
             _ = awaitCondition(30) {
                 guard let row = instanceRow(in: web, onlineOnly: true), hittable(row) else { return false }
                 guard issueCount == beforeTapIssues else { return false }
@@ -2032,6 +2290,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 withOpenIssueCallsite(.rowTap) {
                     row.tap()
                 }
+                // Synchronous return of `row.tap()` only proves the call returned, not that the tap succeeded.
+                rowTapReturned = true
                 return true
             }
             guard tapInitiated else {
@@ -2046,10 +2306,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     issueLine: hadIssue ? (firstOpenStrictIssue?.line ?? .absent) : nil,
                     issueInTestFile: hadIssue ? (firstOpenStrictIssue?.inTestFile ?? .unknown) : nil,
                     issueRawType: hadIssue ? (firstOpenStrictIssue?.rawType ?? .other) : nil,
+                    issueRawValue: hadIssue ? (firstOpenStrictIssue?.rawValue ?? .absent) : nil,
                     issueCallsite: hadIssue ? (firstOpenStrictIssue?.callsite ?? .other) : nil,
+                    issueFirstStep: hadIssue ? (runFirstIssue.first?.step ?? .unknown) : nil,
+                    issueFirstPhase: hadIssue ? (runFirstIssue.first?.phase ?? .unknown) : nil,
                     axIssues: 0,
                     consentTapped: false,
                     consentOutcome: .notShown,
+                    rowTapReturned: false,
+                    postTapNav: .unknown,
                     landingReads: nil,
                     landing: nil,
                     accountSignedIn: nil,
@@ -2092,6 +2357,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                         axIssues: axIssues,
                         consentTapped: consent.tapped,
                         consentOutcome: .notPassed,
+                        rowTapReturned: rowTapReturned,
+                        postTapNav: rowTapReturned ? .leftList : .unknown,
                         landingReads: nil,
                         landing: settledWorkbench,
                         accountSignedIn: nil,
@@ -2108,6 +2375,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     axIssues: axIssues,
                     consentTapped: consent.tapped,
                     consentOutcome: consentOutcome,
+                    rowTapReturned: rowTapReturned,
+                    postTapNav: rowTapReturned ? .leftList : .unknown,
                     landingReads: nil,
                     landing: settledWorkbench,
                     accountSignedIn: nil,
@@ -2126,7 +2395,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             let issueLine: RehearsalIssueLine? = hadIssue ? (firstOpenStrictIssue?.line ?? .absent) : nil
             let issueInTestFile: RehearsalIssueInTestFile? = hadIssue ? (firstOpenStrictIssue?.inTestFile ?? .unknown) : nil
             let issueRawType: RehearsalIssueRawType? = hadIssue ? (firstOpenStrictIssue?.rawType ?? .other) : nil
+            let issueRawValue: RehearsalIssueRawValue? = hadIssue ? (firstOpenStrictIssue?.rawValue ?? .absent) : nil
             let issueCallsite: RehearsalOpenIssueCallsite? = hadIssue ? (firstOpenStrictIssue?.callsite ?? .other) : nil
+            let issueFirstStep: RehearsalFirstIssueStep? = hadIssue ? (runFirstIssue.first?.step ?? .unknown) : nil
+            let issueFirstPhase: RehearsalFirstIssuePhase? = hadIssue ? (runFirstIssue.first?.phase ?? .unknown) : nil
 
             // After a single strict `landing_probe` issue from a read-only sampling callsite
             // (already delivered to XCTest unabsorbed), attempt one fresh read-only 3s stability
@@ -2161,10 +2433,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                             issueLine: issueLine,
                             issueInTestFile: issueInTestFile,
                             issueRawType: issueRawType,
+                            issueRawValue: issueRawValue,
                             issueCallsite: issueCallsite,
+                            issueFirstStep: issueFirstStep,
+                            issueFirstPhase: issueFirstPhase,
                             axIssues: axIssues,
                             consentTapped: consent.tapped,
                             consentOutcome: consentOutcome,
+                            rowTapReturned: rowTapReturned,
+                            postTapNav: rowTapReturned ? .leftList : .unknown,
                             landingReads: nil,
                             landing: recoveredWorkbench,
                             accountSignedIn: nil,
@@ -2175,6 +2452,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     }
                 }
             }
+
+            // Single read-only post-tap navigation check on the untouched failure screen before any
+            // post-failure Cancel/Account observation can navigate. Never taps, waits, switches
+            // consent, or alters the already-established failure.
+            let postTapNav: RehearsalPostTapNav = rowTapReturned
+                ? observePostTapNavOnce(in: app, web: web)
+                : .unknown
 
             // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
             // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
@@ -2217,10 +2501,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 issueLine: issueLine,
                 issueInTestFile: issueInTestFile,
                 issueRawType: issueRawType,
+                issueRawValue: issueRawValue,
                 issueCallsite: issueCallsite,
+                issueFirstStep: issueFirstStep,
+                issueFirstPhase: issueFirstPhase,
                 axIssues: axIssues,
                 consentTapped: consent.tapped,
                 consentOutcome: consent.outcome(reachedStableWorkbench: false),
+                rowTapReturned: rowTapReturned,
+                postTapNav: postTapNav,
                 landingReads: landingReads,
                 landing: landing,
                 accountSignedIn: signedIn,
@@ -2436,6 +2725,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let before = issueCount
         let alreadyFailed = failed
         let recordIssuesBefore: Int? = passedOpenWithIssue ? before : nil
+        let betweenStepsIssue = pendingBetweenStepsStrictIssue
+        firstStepStrictIssue = nil
         var outcome: Outcome
         if alreadyFailed {
             outcome = (.skipped, .afterFailure)
@@ -2444,8 +2735,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             // fail closed as `test_issue` and latch `failed = true` for all later steps.
             outcome = (.failed, .testIssue)
         } else {
+            pendingBetweenStepsStrictIssue = nil
+            activeStep = step
             activeStepIssueBaseline = before
-            defer { activeStepIssueBaseline = nil }
+            defer {
+                activeStep = nil
+                activeStepIssueBaseline = nil
+            }
             outcome = run()
             let allowedPassedWithIssue = step == .openInstance
                 && outcome.0 == .passedWithIssue
@@ -2462,13 +2758,30 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let ms = RehearsalRecordFormatter.clampMilliseconds(
             Int((ProcessInfo.processInfo.systemUptime - start) * 1_000)
         )
+        let resolvedObservation = observation(outcome)
+        pendingBetweenStepsStrictIssue = nil
+        let stepIssue: RehearsalStepIssueDiagnostic?
+        if step != .openInstance, outcome.0 == .failed, outcome.1 == .testIssue {
+            let local = firstStepStrictIssue ?? betweenStepsIssue
+            stepIssue = RehearsalStepIssueDiagnostic(
+                issueType: local?.type ?? .unknownType,
+                issueClass: local?.issueClass ?? .unrecognized,
+                issueRawType: local?.rawType ?? .other,
+                issueRawValue: local?.rawValue ?? .absent,
+                firstStep: runFirstIssue.first?.step ?? .unknown,
+                firstPhase: runFirstIssue.first?.phase ?? .unknown
+            )
+        } else {
+            stepIssue = nil
+        }
         print(RehearsalRecordFormatter.formatRecord(
             step: step,
             result: outcome.0,
             ms: ms,
             detail: outcome.1,
-            observation: observation(outcome),
+            observation: resolvedObservation,
             openConversationDiagnostic: openConversationDiagnostic(outcome),
+            stepIssue: stepIssue,
             agentBubble: agentBubble(outcome),
             issuesBefore: recordIssuesBefore
         ))
@@ -3170,6 +3483,59 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return body(flag)
         }
         return (flag.raised ? fallback : result, flag.raised)
+    }
+
+    /// Runs at most one isolated read-only observation of whether the app left the bundled
+    /// instance list after `row.tap()` returned. Runs before any post-failure Cancel/Account
+    /// navigation, never taps/waits/switches consent, and never infers navigation from Inbox or
+    /// Workbench tab-bar links. Any diagnostic AX issue, deadline expiry, or missing positive
+    /// evidence returns `.unknown`.
+    private func observePostTapNavOnce(
+        in app: XCUIApplication,
+        web: XCUIElement
+    ) -> RehearsalPostTapNav {
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        let read = runDiagnosticObservation(fallback: RehearsalPostTapNav.unknown) { flag in
+            func active() -> Bool {
+                !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
+            }
+            let nativeLeftListIds = [
+                "listener-recovery-failure",
+                "runtime-open-timeout-notice",
+                "runtime-open-awaiting-user",
+                "runtime-open-progress",
+                "listener-recovery-progress",
+                "held-retry-progress",
+                "runtime-skeleton",
+            ]
+            return RehearsalInstancePredicates.classifyPostTapNav(
+                shouldContinue: active,
+                hasNativeOpenOrRecoveryMarker: {
+                    for id in nativeLeftListIds {
+                        guard active() else { return false }
+                        if shows(id, in: app) { return true }
+                    }
+                    return false
+                },
+                webExists: { web.exists },
+                hasWebLeftListMarker: {
+                    if hasWebOpenError(in: web) { return true }
+                    guard active() else { return false }
+                    if hasOAuthConsentMarker(in: web) { return true }
+                    guard active() else { return false }
+                    if isWebLoginPage(in: web) { return true }
+                    guard active() else { return false }
+                    return workbenchComposer(in: web, shouldContinue: active) != nil
+                },
+                isWelcomeScreen: { isBundledWelcomeScreen(in: web) },
+                isInstanceListScreen: {
+                    if isOnInstancesOrEmptyScreen(in: web) { return true }
+                    guard active() else { return false }
+                    return instanceRow(in: web) != nil
+                }
+            )
+        }
+        return read.hadIssue ? .unknown : read.value
     }
 
     private func observePostFailureOnce(

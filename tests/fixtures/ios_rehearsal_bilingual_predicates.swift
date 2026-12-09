@@ -732,6 +732,211 @@ struct RehearsalBilingualPredicatesFixture {
             precondition(!line.contains("nav_containers=") && !line.contains("window_w="), line)
         }
 
+        // 12. Closed issue diagnostics: `issue_raw_value` (`0...9999` / `none`), run-wide
+        //     `RehearsalRunFirstIssueLatch` first-only semantics, `classifyPostTapNav` positive-only
+        //     tri-state + short-circuiting, and exact formatter wire slots (without `issue_text`).
+        precondition(P.normalizeIssueRawValue(0) == .value(0) && P.normalizeIssueRawValue(0).rawValue == "0")
+        precondition(P.normalizeIssueRawValue(15) == .value(15) && P.normalizeIssueRawType(15).rawValue == "15")
+        precondition(P.normalizeIssueRawValue(16) == .value(16) && P.normalizeIssueRawType(16).rawValue == "other")
+        precondition(P.normalizeIssueRawValue(9_999) == .value(9_999) && P.normalizeIssueRawValue(9_999).rawValue == "9999")
+        precondition(P.normalizeIssueRawValue(-1) == .absent && P.normalizeIssueRawValue(-1).rawValue == "none")
+        precondition(P.normalizeIssueRawValue(10_000) == .absent && P.normalizeIssueRawValue(10_000).rawValue == "none")
+        precondition(P.normalizeIssueRawValue(nil) == .absent && P.normalizeIssueRawValue(nil).rawValue == "none")
+        precondition(RehearsalIssueRawValue.value(-5).rawValue == "none")
+        precondition(RehearsalIssueRawValue.value(10_000).rawValue == "none")
+
+        var latch = RehearsalRunFirstIssueLatch()
+        precondition(latch.first == nil)
+        let firstRec = RehearsalRunFirstIssueRecord(
+            step: .signinPassword,
+            phase: .stepBody,
+            type: .system,
+            issueClass: .snapshotTimeout,
+            rawType: .code(2),
+            rawValue: .value(2)
+        )
+        let secondRec = RehearsalRunFirstIssueRecord(
+            step: .openInstance,
+            phase: .landingProbe,
+            type: .unknownType,
+            issueClass: .unrecognized,
+            rawType: .other,
+            rawValue: .value(16)
+        )
+        latch.recordIfFirst(firstRec)
+        latch.recordIfFirst(secondRec)
+        precondition(latch.first == firstRec, "Run-wide first issue latch must never be overwritten")
+        latch.reset()
+        precondition(latch.first == nil)
+        latch.recordIfFirst(secondRec)
+        precondition(latch.first == secondRec)
+
+        // Absent WebView: native open/recovery/loading marker alone proves `.leftList` without
+        // querying web markers/list; absent WebView with no native marker yields `.unknown`.
+        var absentWebMarkersQueried = false
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { true },
+            webExists: { false },
+            hasWebLeftListMarker: { absentWebMarkersQueried = true; return false },
+            isWelcomeScreen: { absentWebMarkersQueried = true; return false },
+            isInstanceListScreen: { absentWebMarkersQueried = true; return true }
+        ) == .leftList && !absentWebMarkersQueried)
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { false },
+            webExists: { false },
+            hasWebLeftListMarker: { true },
+            isWelcomeScreen: { false },
+            isInstanceListScreen: { true }
+        ) == .unknown)
+
+        // Present WebView with unambiguous left-list markers (native or web) and NO list/welcome
+        // evidence -> `.leftList`.
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { true },
+            webExists: { true },
+            hasWebLeftListMarker: { false },
+            isWelcomeScreen: { false },
+            isInstanceListScreen: { false }
+        ) == .leftList)
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { false },
+            webExists: { true },
+            hasWebLeftListMarker: { true },
+            isWelcomeScreen: { false },
+            isInstanceListScreen: { false }
+        ) == .leftList)
+
+        // Conflicting transitional snapshots (both left-list AND still-list/welcome signals)
+        // MUST fail closed to `.unknown` instead of short-circuiting to `.leftList`.
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { true },
+            webExists: { true },
+            hasWebLeftListMarker: { false },
+            isWelcomeScreen: { false },
+            isInstanceListScreen: { true }
+        ) == .unknown)
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { true },
+            webExists: { true },
+            hasWebLeftListMarker: { false },
+            isWelcomeScreen: { true },
+            isInstanceListScreen: { false }
+        ) == .unknown)
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { false },
+            webExists: { true },
+            hasWebLeftListMarker: { true },
+            isWelcomeScreen: { false },
+            isInstanceListScreen: { true }
+        ) == .unknown)
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { false },
+            webExists: { true },
+            hasWebLeftListMarker: { true },
+            isWelcomeScreen: { true },
+            isInstanceListScreen: { false }
+        ) == .unknown)
+
+        // Welcome screen, pure still-list, and unreadable/empty WebView.
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { false },
+            webExists: { true },
+            hasWebLeftListMarker: { false },
+            isWelcomeScreen: { true },
+            isInstanceListScreen: { true }
+        ) == .unknown)
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { false },
+            webExists: { true },
+            hasWebLeftListMarker: { false },
+            isWelcomeScreen: { false },
+            isInstanceListScreen: { true }
+        ) == .stillList)
+        precondition(P.classifyPostTapNav(
+            shouldContinue: { true },
+            hasNativeOpenOrRecoveryMarker: { false },
+            webExists: { true },
+            hasWebLeftListMarker: { false },
+            isWelcomeScreen: { false },
+            isInstanceListScreen: { false }
+        ) == .unknown)
+        do {
+            var active = true
+            var listQueried = false
+            let abortedNav = P.classifyPostTapNav(
+                shouldContinue: { active },
+                hasNativeOpenOrRecoveryMarker: { active = false; return true },
+                webExists: { listQueried = true; return true },
+                hasWebLeftListMarker: { false },
+                isWelcomeScreen: { false },
+                isInstanceListScreen: { listQueried = true; return true }
+            )
+            precondition(abortedNav == .unknown && !listQueried)
+        }
+
+        let openStrictObs = RehearsalOpenInstanceObservation(
+            issuePhase: .tap,
+            issueType: .unknownType,
+            issueClass: .unrecognized,
+            issueLine: .line(2033),
+            issueInTestFile: .true,
+            issueRawType: .other,
+            issueRawValue: .value(16),
+            issueCallsite: .rowTap,
+            issueFirstStep: .openInstance,
+            issueFirstPhase: .tap,
+            axIssues: 0,
+            consentTapped: false,
+            consentOutcome: .notShown,
+            rowTapReturned: true,
+            postTapNav: .stillList,
+            landingReads: nil,
+            landing: .welcomeOrList,
+            accountSignedIn: .true,
+            observation: .valid,
+            fingerprint: nil
+        )
+        let openStrictLine = RehearsalRecordFormatter.formatRecord(
+            step: .openInstance, result: .failed, ms: 42, detail: .testIssue, observation: openStrictObs
+        )
+        precondition(openStrictLine.contains(
+            " issue_raw_type=other issue_raw_value=16 issue_callsite=row_tap issue_first_step=open_instance issue_first_phase=tap ax_issues=0 consent_tapped=false consent_outcome=not_shown row_tap_returned=true post_tap_nav=still_list landing=welcome_or_list"
+        ), openStrictLine)
+        precondition(!openStrictLine.contains("issue_text"), openStrictLine)
+
+        let promotedObs = RehearsalOpenInstanceObservation(
+            issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 1,
+            consentTapped: false, consentOutcome: .notShown, rowTapReturned: true, postTapNav: .stillList,
+            landingReads: nil, landing: .welcomeOrList, accountSignedIn: .true, observation: .valid, fingerprint: nil
+        ).promotedForLateTestIssue(
+            issueType: .unknownType, issueClass: .unrecognized, issueLine: .absent,
+            issueInTestFile: .unknown, issueRawType: .other, issueRawValue: .value(9_999),
+            issueCallsite: .other, issueFirstStep: .openInstance, issueFirstPhase: .stepFinalize
+        )
+        precondition(promotedObs.rowTapReturned == true && promotedObs.postTapNav == .stillList)
+        precondition(promotedObs.issueRawValue == .value(9_999))
+        precondition(promotedObs.issueFirstStep == .openInstance && promotedObs.issueFirstPhase == .stepFinalize)
+
+        let agentStrictDiag = RehearsalStepIssueDiagnostic(
+            issueType: .unknownType, issueClass: .unrecognized, issueRawType: .other,
+            issueRawValue: .value(16), firstStep: .openInstance, firstPhase: .landingProbe
+        )
+        let agentStrictLine = RehearsalRecordFormatter.formatRecord(
+            step: .agentReply, result: .failed, ms: 10, detail: .testIssue,
+            stepIssue: agentStrictDiag, agentBubble: .unknown, issuesBefore: 1
+        )
+        precondition(agentStrictLine == "[rehearsal] step=agent_reply result=failed ms=10 detail=test_issue issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16 issue_first_step=open_instance issue_first_phase=landing_probe agent_bubble=unknown issues_before=1", agentStrictLine)
+
         print("bilingual-predicates=ok")
     }
 }
