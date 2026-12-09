@@ -219,7 +219,7 @@ SEALED_SCHEDULE_TABLES = {
 HEAD_TABLES = (
     (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"})
     | SEALED_SCHEDULE_TABLES
-    | {"vault_temporary_lifetimes"}
+    | {"vault_temporary_lifetimes", "payload_blobs"}
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",

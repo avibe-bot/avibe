@@ -23,6 +23,7 @@ from core.agent_core.harness.runtime import RunTranscript, compact_runtime, is_a
 from core.agent_core.harness.store import ContextEntry
 from storage.carry_projection import CarryProjection, read_projection
 from storage.models import agent_events, messages
+from storage.payload_blobs import PayloadBlobError, hydrate_event_rows
 
 CAPSULE_KEY = "vibey_runtime"
 CAPSULE_VERSION = 1
@@ -59,7 +60,10 @@ def _range(conn: Connection, chain: Chain, after: int = 0, *, projection: CarryP
             conditions = [table.c.session_id == member, table.c.context_seq > after]
             if bound is not None:
                 conditions.append(table.c.context_seq <= bound)
-            for row in conn.execute(select(table).where(*conditions)).mappings():
+            rows = list(conn.execute(select(table).where(*conditions)).mappings())
+            if table is agent_events:
+                rows = hydrate_event_rows(conn, rows)
+            for row in rows:
                 entries.append(decode(member, row))
     return list(projection.apply(_ordered(entries)))
 
@@ -195,18 +199,32 @@ def _cached(
         )):
             return None
         refs = groups[0] if not include_anchor or _new_anchor(suffix) else [*groups[0], *groups[1]]
-        entries = []
+        fetched: list[tuple[str, str, Mapping[str, Any]]] = []
+        event_positions: list[int] = []
+        event_rows: list[Mapping[str, Any]] = []
         for kind, member, seq, row_id in refs:
-            table, decode = ((messages, _message_entry) if kind in {"input", "response"}
-                             else (agent_events, _event_entry))
+            table = messages if kind in {"input", "response"} else agent_events
             row = conn.execute(select(table).where(table.c.id == row_id)).mappings().first()
             if row is None or row["session_id"] != member or row["context_seq"] != seq:
                 return None
+            if table is agent_events:
+                event_positions.append(len(fetched))
+                event_rows.append(row)
+            fetched.append((kind, member, row))
+        if event_rows:
+            for pos, hydrated_row in zip(event_positions, hydrate_event_rows(conn, event_rows)):
+                kind, member, _ = fetched[pos]
+                fetched[pos] = (kind, member, hydrated_row)
+        entries = []
+        for kind, member, row in fetched:
+            decode = _message_entry if kind in {"input", "response"} else _event_entry
             entry = decode(member, row)
             if entry.kind != kind:
                 return None
             entries.append(entry)
         return RunTranscript(tuple(projection.apply(_ordered(entries))), clocks, tuple(records), changes)
+    except PayloadBlobError:
+        raise
     except (KeyError, TypeError, ValueError, OverflowError, TranscriptError):
         # Optional metadata never converts canonical corruption into success:
         # the canonical rebuild below still validates the original rows.

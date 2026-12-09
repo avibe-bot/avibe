@@ -14,6 +14,7 @@ from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_v
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.db import try_read_index
 from storage.models import agent_events, media_objects, messages, session_turns
+from storage.payload_blobs import hydrate_event_rows
 
 
 # Keep each compound SELECT and its bindings below SQLite's portable limits.
@@ -38,42 +39,51 @@ def _response_results(conn, rows: list[Mapping[str, Any]]) -> dict[str, list[dic
             counts[row["id"]] = count
     wanted = [row for row in rows if row["id"] in counts]
     results: dict[str, list[dict]] = {row["id"]: [] for row in rows}
+    if not wanted:
+        return results
     next_response = messages.alias("next_response")
     following = select(next_response.c.context_seq).where(
         next_response.c.session_id == messages.c.session_id,
         next_response.c.context_seq > messages.c.context_seq,
         next_response.c.author == "agent", next_response.c.type.in_(RESPONSE_TYPES),
     ).order_by(next_response.c.context_seq).limit(1).correlate(messages).scalar_subquery()
-    for start in range(0, len(wanted), _READ_BATCH_SIZE):
-        batch = wanted[start:start + _READ_BATCH_SIZE]
-        boundaries = dict(conn.execute(select(messages.c.id, following).where(
-            messages.c.id.in_([row["id"] for row in batch]),
-        )).all())
-        queries = []
-        for row in batch:
-            if row["id"] not in boundaries:
-                # A concurrent delete may retire a response after the window was
-                # read. Missing is not an open interval: never borrow a retry's
-                # result when that response can no longer bound its own calls.
+    with conn.begin_nested():
+        for start in range(0, len(wanted), _READ_BATCH_SIZE):
+            batch = wanted[start:start + _READ_BATCH_SIZE]
+            boundaries = dict(conn.execute(select(messages.c.id, following).where(
+                messages.c.id.in_([row["id"] for row in batch]),
+            )).all())
+            queries = []
+            for row in batch:
+                if row["id"] not in boundaries:
+                    # A concurrent delete may retire a response after the window was
+                    # read. Missing is not an open interval: never borrow a retry's
+                    # result when that response can no longer bound its own calls.
+                    continue
+                query = select(
+                    literal(row["id"]).label("response_id"), agent_events.c.id,
+                    agent_events.c.content_json, agent_events.c.metadata_json,
+                    agent_events.c.created_at, agent_events.c.context_seq,
+                ).where(
+                    agent_events.c.session_id == row["session_id"],
+                    agent_events.c.context_seq > row["context_seq"],
+                    agent_events.c.event_type == "tool_result", agent_events.c.visibility == "context",
+                )
+                end = boundaries.get(row["id"])
+                if end is not None:
+                    query = query.where(agent_events.c.context_seq < end)
+                queries.append(select(query.order_by(agent_events.c.context_seq).limit(counts[row["id"]]).subquery()))
+            if not queries:
                 continue
-            query = select(
-                literal(row["id"]).label("response_id"), agent_events.c.id,
-                agent_events.c.content_json, agent_events.c.metadata_json,
-                agent_events.c.created_at, agent_events.c.context_seq,
-            ).where(
-                agent_events.c.session_id == row["session_id"],
-                agent_events.c.context_seq > row["context_seq"],
-                agent_events.c.event_type == "tool_result", agent_events.c.visibility == "context",
-            )
-            end = boundaries.get(row["id"])
-            if end is not None:
-                query = query.where(agent_events.c.context_seq < end)
-            queries.append(select(query.order_by(agent_events.c.context_seq).limit(counts[row["id"]]).subquery()))
-        if not queries:
-            continue
-        for result in conn.execute(union_all(*queries)).mappings():
-            value = dict(result)
-            results[value.pop("response_id")].append(value)
+            for result in conn.execute(union_all(*queries)).mappings():
+                value = dict(result)
+                results[value.pop("response_id")].append(value)
+        flat = [value for values in results.values() for value in values]
+        if flat:
+            hydrated = hydrate_event_rows(conn, flat, tool_result_only=False)
+            for orig, updated in zip(flat, hydrated):
+                if updated is not orig:
+                    orig["content_json"] = updated["content_json"]
     for values in results.values():
         values.sort(key=lambda value: value["context_seq"])
     return results

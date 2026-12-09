@@ -146,6 +146,7 @@ from storage.agent_transcript import (
 )
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_events, agent_runs, agent_sessions, agents, message_deliveries, messages, session_turns
+from storage.payload_blobs import hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.i18n import t as i18n_t
 
@@ -2618,9 +2619,11 @@ class VibeyAgent(BaseAgent):
     def _committed_tool_result(self, event_id: str) -> Optional[ToolResultMessage]:
         """The tool result a ``ToolFinished`` names: one row, by primary key."""
         with self._engine.connect() as conn:
-            raw = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == event_id)).scalar()
-        if not raw:
-            return None
+            with conn.begin_nested():
+                raw = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == event_id)).scalar()
+                if not raw:
+                    return None
+                raw = hydrate_tool_result(conn, raw)
         payload = json.loads(raw) or {}
         message = message_from_dict(payload.get("message") or {})
         if isinstance(message, ToolResultMessage) and message.hosted is not None:
