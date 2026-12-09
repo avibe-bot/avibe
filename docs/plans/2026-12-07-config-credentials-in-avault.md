@@ -1,6 +1,6 @@
 # System Credentials in Avibe Vault (`config.json` & Model Hub Migration)
 
-**Status:** Proposed design (updated after Codex & Product review; pending Phase 0 macOS measurement)  
+**Status:** Implemented (Phase 1–3c + Phase 0 empirical macOS proof & Incus 7-stage regression completed 2026-12-09)
 **Related:** `avibe-bot/avibe#4696`, `avault/docs/DESIGN.md`, `docs/plans/avault-custody-core.md`, `docs/plans/config-cross-process-write-serialization.md`  
 **Repositories:** `avibe-bot/avault` (custody contract), `avibe-bot/avibe` (store, config, migration, degraded UX)  
 **Target release:** Post-3.2.12 (single complete external release; not split across compatibility-only releases)
@@ -250,6 +250,27 @@ Before implementing cutover for Remote Access or unattended IM credentials, run 
 - If Phase 0 shows **any** unattended scenario where the Keychain-backed store fails or requires interactive approval:
   - Remote Access credentials **must not depend on a Keychain-gated master key**. Either (a) system credentials use an unattended-guaranteed custody backing proven prompt-free across all 6 scenarios, or (b) `remote.vibe_cloud` remains **unmigrated** in this release and is documented plainly as "not migrated" until an unattended-safe backing exists.
 - The same unattended auto-update bar applies to IM channels: an automatic update must not leave IM bots silent overnight.
+
+**Measured Phase 0 results (2026-12-09 — isolated Tart macOS 15.7.7 Sequoia arm64 guest, official Developer ID signed & notarized `avault 0.1.14` and `0.1.15`, real `login.keychain-db`):**
+
+| # | Scenario | Result | Empirical evidence |
+| --- | --- | --- | --- |
+| 1 | Fresh signed install (`0.1.15`, Aqua session) | **Pass (zero prompt)** | `system seal` / `unseal` exit `0`, master key stored in `login.keychain-db` (no `machine.key`), `unseal` `1.7 ms` |
+| 2 | Signed upgrade (`0.1.14` → `0.1.15`, Aqua session) | **Pass (zero prompt)** | Same Developer ID Team ID reads `0.1.14` master key with identical fingerprint, `seal`/`unseal` exit `0`. Control 2b (ad-hoc → Developer ID `0.1.15`) accurately exited `77` |
+| 3 | Avibe auto-update (`gen-1` → `gen-2` + resident `avault agent` restart, Aqua locked screen) | **Pass (zero prompt)** | Cold batched unseal of 6 credentials `621.8 ms`, warm `652.1 ms`, exact byte match, zero errors |
+| 4 | Machine reboot before desktop user login (`autoLoginUser` removed, `who` shows no `console`) | **Fail (unreachable)** | `LaunchDaemon (System)` exit `70` (`item could not be found`); pre-login SSH (`Background`) exit `77` |
+| 5 | Locked screen (`SACLockScreenImmediate`, `CGSSessionScreenIsLocked=Yes`) | **Conditional** | 5a default Keychain (`no-timeout`): exit `0`, zero prompt (including resident restart). 5b user-locked Keychain (`security lock-keychain`): exit `77`, recovers immediately on unlock |
+| 6 | `launchd` outside GUI session (`Background` / `System`) | **Fail (unreachable)** | SSH (`Background`) exit `77`; `launchd user/501 Background` exit `77`; `LaunchDaemon (System)` exit `70` |
+
+**Incus Linux regression proof (2026-12-09 — isolated Incus Linux arm64 container, sanitized 6 config + 4 Model Hub API-key + 2 OAuth + 3 Remote Access + 1 pre-upgrade User Vault secret, real `avault 0.1.14` → `0.1.15`):**
+
+- `0.1.14` cold start `2.07 s` (no-op, zero `.bak`); rollback-window check before readiness leaves all plaintext untouched; post-readiness background migration seals all 6 config fields + 4 Model Hub API keys (10 envelopes), leaves 3 Remote Access + 2 OAuth untouched, strips `runtime-secrets.json` to `server_id` only, and cleans `config.yaml` on stop; `GET /api/vault/secrets` exposes zero `sys.*` items; `avault deliver` rejects system envelopes (`rc=70`); pre-upgrade `0.1.14` User Vault secret SHA-256 matches under `0.1.15`; migrated `systemctl restart` ready in `3.35 s` with 6-credential batched unseal in **`370.7 ms`** (`<= 10 s` budget); corrupted Slack envelope pauses only Slack (`needs_reentry`) and `POST /api/config` hot-recovers to `ok` without service restart.
+
+**Binding decisions enacted from Phase 0:**
+
+1. **`remote.vibe_cloud` (`tunnel_token`, `instance_secret`, `session_secret`) remains unmigrated in this release** (Scenarios 4, 5b, and 6 prove Keychain is unreachable outside a logged-in unlocked Aqua session; Remote Access must never lock the user out).
+2. **Active IM, Agent, and Model Hub credentials enable automatic migration** on Linux, Windows, and **healthy Aqua GUI macOS sessions** (`api.macos_login_session_state() == "healthy"`). Default macOS installs (`vibe/login_autostart.py` `LimitLoadToSessionType = Aqua` and Desktop App) run inside Aqua; non-default headless/SSH/LaunchDaemon macOS processes skip automatic migration.
+3. **Rollback boundary:** Automatic update rollback (during the pre-confirmation boot window) remains 100% safe because migration has not run yet. Manual downgrade *after* Model Hub migration back to pre-`#5080` builds (such as `3.2.12rc10`) is one-way for Model Hub API keys (`3.2.12rc10` already contains `#5051` for `config.json` `*_ref` reads, but predates `#5080`'s sealed Model Hub reader).
 
 ### 5.2 Migration Timing — Off the Startup Path & After Update Health Confirmation
 

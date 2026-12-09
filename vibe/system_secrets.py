@@ -450,8 +450,17 @@ def consumer_value(config: V2Config, key: str) -> str:
 
 
 def _automatic_sealing_allowed() -> bool:
-    # Phase 0: no unattended Keychain dependency until all signed guest cases pass.
-    return sys.platform != "darwin"
+    if sys.platform != "darwin":
+        return True
+    # Phase 0 signed macOS guest proof: Keychain-backed custody is prompt-free
+    # inside a healthy Aqua GUI session (default LaunchAgent / Desktop App)
+    # across fresh installs, signed avault upgrades, auto-update restarts, and
+    # default locked screens, but unreachable outside a GUI session (SSH /
+    # LaunchDaemon / pre-login boot). Never auto-seal outside a healthy Aqua
+    # session; Remote Access fields remain excluded from ACTIVE_FIELDS.
+    from vibe import api
+
+    return api.macos_login_session_state() == "healthy"
 
 
 def live_sealing_enabled() -> bool:

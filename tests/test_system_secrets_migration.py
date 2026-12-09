@@ -75,7 +75,7 @@ def test_migration_waits_for_supervisor_then_collects_only_retired_generations(o
             assert store.path(item.key, gen).is_file()
 
 
-@pytest.mark.parametrize("mode", ["mac", "unavailable", "probe-failed", "repaired", "unpinned", "bad-config"])
+@pytest.mark.parametrize("mode", ["mac-headless", "unavailable", "probe-failed", "repaired", "unpinned", "bad-config"])
 def test_deferred_plaintext_is_silent_and_untouched(owner, monkeypatch, caplog, mode):
     from logging import INFO
 
@@ -89,25 +89,52 @@ def test_deferred_plaintext_is_silent_and_untouched(owner, monkeypatch, caplog, 
     monkeypatch.setattr(api, "avault_supports_system_secrets", supported)
     monkeypatch.setattr(api, "ensure_avault_installed", repair)
     monkeypatch.setattr(api, "AVAULT_VERSION", "0.1.14" if mode == "unpinned" else "0.1.15")
-    if mode == "mac":
+    if mode == "mac-headless":
         monkeypatch.setattr(secrets, "sys", SimpleNamespace(platform="darwin"))
+        monkeypatch.setattr(api, "macos_login_session_state", lambda: "no_gui_session")
     if mode == "probe-failed":
         monkeypatch.setattr(api, "avault_system_unseal", lambda *a: b"wrong-value")
     with caplog.at_level(INFO):
         assert secrets.maintain_config_credentials()
     assert repair.call_count == int(mode in {"unavailable", "repaired"})
-    assert supported.call_count == {"mac": 0, "bad-config": 0, "repaired": 2, "unavailable": 2}.get(mode, 1)
+    assert supported.call_count == {"mac-headless": 0, "bad-config": 0, "repaired": 2, "unavailable": 2}.get(mode, 1)
     assert "xoxb-deferred-fixture" not in caplog.text
     assert not list(owner.config_path.parent.glob("*.bak*"))
     if mode == "repaired":
         assert V2Config.load().slack.bot_token_ref == SLACK
     else:
         assert owner.config_path.read_bytes() == before and not owner.root.exists()
-        if mode != "mac":
+        if mode != "mac-headless":
             assert "plaintext_deferred" in caplog.text
         if mode != "bad-config":
             assert secrets.controller_config(V2Config.load()).system_credentials.summary() == {
                 "state": "ok", "affected_platforms": []}
+
+
+@pytest.mark.parametrize(
+    ("session_state", "expected"),
+    [
+        ("healthy", True),
+        ("no_gui_session", False),
+        ("outside_gui_session", False),
+        ("stale_login_session", False),
+        ("unknown", False),
+    ],
+)
+def test_macos_automatic_sealing_requires_healthy_aqua_session(owner, monkeypatch, session_state, expected):
+    runtime.mark_service_instance_started()
+    update_config_fields(lambda cfg: setattr(cfg.slack, "bot_token", "xoxb-macos-aqua-fixture"))
+    monkeypatch.setattr(secrets, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(api, "macos_login_session_state", lambda: session_state)
+    assert secrets._automatic_sealing_allowed() is expected
+    assert secrets.maintain_config_credentials() is True
+    loaded = V2Config.load()
+    if expected:
+        assert loaded.slack.bot_token == ""
+        assert loaded.slack.bot_token_ref == SLACK
+    else:
+        assert loaded.slack.bot_token == "xoxb-macos-aqua-fixture"
+        assert loaded.slack.bot_token_ref is None
 
 
 def test_migration_skips_a_field_edited_after_preflight(owner, monkeypatch):
