@@ -48,7 +48,11 @@ LINE = re.compile(
     rb"detail=(ok|config|not_hittable|not_signed_in|password_field_not_focused|not_found|wrong_landing|no_bubble|no_reply|"
     rb"new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
     rb"after_failure|test_issue)"
-    rb"(?: issue_phase=(none|row_lookup|tap|landing_probe) issue_type=(assertion|thrown|system|timeout|other|none)"
+    rb"(?: issue_phase=(none|row_lookup|tap|landing_probe)"
+    rb" issue_type=(assertion|thrown|system|uncaught|unmatched_expected|performance|none)"
+    rb"(?: issue_class=(snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
+    rb"keyboard_focus|assertion_text|unrecognized))?"
+    rb" ax_issues=(0|[1-9][0-9]?)"
     rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
     rb"(?: landing=(workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
@@ -64,7 +68,7 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
-STEP_LINE_LIMIT = 576  # The closed maximum with 15 bar and 4 nav tokens is 519 bytes including LF.
+STEP_LINE_LIMIT = 576  # The closed maximum with 15 bar and 4 nav tokens is 575 bytes including LF.
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
@@ -124,14 +128,16 @@ def private_lines(stream: BinaryIO, limit: int = LINE_LIMIT, *, records_only: bo
             yield raw.removesuffix(b"\n") if raw.endswith(b"\n") else b""
 
 
-def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tapped: str, consent: str, reads: str,
-                      landing: str, account: str, observation: str) -> bool:
+def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, issue_class: str, ax_issues: str,
+                      tapped: str, consent: str, reads: str, landing: str, account: str, observation: str) -> bool:
     if not phase:
-        return False  # Executed open_instance must always include phase, issue type and consent state.
+        return False  # Executed open_instance must include strict issue, AX count and consent evidence.
+    if (phase in ("row_lookup", "tap") or detail == "not_hittable") and ax_issues != "0":
+        return False  # Those paths do not enter the read-only main landing loop.
     if detail == "test_issue":
-        if phase == "none" or issue_type == "none" or bool(reads) != (phase == "landing_probe"):
+        if phase == "none" or issue_type == "none" or not issue_class or bool(reads) != (phase == "landing_probe"):
             return False
-    elif phase != "none" or issue_type != "none" or reads:
+    elif phase != "none" or issue_type != "none" or issue_class or reads:
         return False
     if tapped == "true" and consent == "not_shown":
         return False
@@ -174,7 +180,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         if match is None:
             withheld = min(99, withheld + 1)
             continue
-        step, result, ms, detail, phase, kind, tapped, consent, reads, landing, account, observation, *page = (
+        step, result, ms, detail, phase, kind, issue_class, ax_issues, tapped, consent, reads, landing, account, observation, *page = (
             (field or b"").decode("ascii") for field in match.groups()
         )
         index = STEPS.index(step)
@@ -193,8 +199,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         else:
             valid = step == "voice_consent" and detail in ("unavailable", "consent_state_unproven", "consent_granted")
         if step == "open_instance" and result != "skipped":
-            valid = valid and valid_open_fields(result, detail, phase, kind, tapped, consent, reads,
-                                                landing, account, observation)
+            valid = valid and valid_open_fields(result, detail, phase, kind, issue_class, ax_issues, tapped, consent,
+                                                reads, landing, account, observation)
             if page[0]:
                 valid = (valid and result == "failed" and ordered_kinds(page[0], BAR_KINDS)
                          and ordered_kinds(page[1], NAV_KINDS))
@@ -207,7 +213,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         last_index = index
         suffix = "".join(
             f" {key}={value}" for key, value in (
-                ("issue_phase", phase), ("issue_type", kind), ("consent_tapped", tapped), ("consent_outcome", consent),
+                ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class), ("ax_issues", ax_issues),
+                ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
             ) if value

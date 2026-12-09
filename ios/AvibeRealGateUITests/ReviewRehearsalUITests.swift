@@ -219,6 +219,203 @@ enum RehearsalInstancePredicates {
         return true
     }
 
+    /// Maximum saturated `ax_issues` count reported by `open_instance`.
+    static let maxIsolatedAXIssues = 99
+
+    /// Saturating addition for `open_instance`'s tolerated bad-sample count (`0...99`).
+    static func saturatingAddAXIssues(_ current: Int, delta: Int) -> Int {
+        guard delta > 0 else { return min(maxIsolatedAXIssues, max(0, current)) }
+        return min(maxIsolatedAXIssues, max(0, current) + min(maxIsolatedAXIssues, delta))
+    }
+
+    private static func hasBoundaryAfterToken(_ remainder: Substring) -> Bool {
+        guard let next = remainder.unicodeScalars.first else { return true }
+        switch next {
+        case " ", "\t", "\n", "\r", ".", ",", ":", ";", ")", "]":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func matchesTokenPrefix(_ text: Substring, _ token: String) -> Bool {
+        guard text.hasPrefix(token) else { return false }
+        return hasBoundaryAfterToken(text.dropFirst(token.count))
+    }
+
+    /// Strict in-process whitelist for explicitly identifiable transient XCUITest AX snapshot /
+    /// UI-query timeout `compactDescription` templates (anchored at string start with token/word
+    /// boundaries so page text, shared prefixes like `queryable`/`-252040`, generic AX prefixes,
+    /// server-not-found, invalid element, `-25205`, or crashes never match). Never log or expose
+    /// the inspected string.
+    static func isToleratedAXSnapshotCompactDescription(_ compactDescription: String) -> Bool {
+        func isExactUIQueryTimeout(_ text: Substring) -> Bool {
+            let token = "Timed out while evaluating UI query"
+            guard text.hasPrefix(token) else { return false }
+            let rest = text.dropFirst(token.count)
+            return rest.isEmpty || rest == "." || rest.hasPrefix(". ") || rest.hasPrefix(".\n")
+        }
+
+        func isCannotCompleteCode(_ text: Substring) -> Bool {
+            matchesTokenPrefix(text, "kAXErrorCannotComplete")
+                || matchesTokenPrefix(text, "Error kAXErrorCannotComplete")
+                || matchesTokenPrefix(text, "AX error -25204")
+        }
+
+        func isMainWindowCannotComplete(_ text: Substring) -> Bool {
+            let prefix = "Error getting main window "
+            guard text.hasPrefix(prefix) else { return false }
+            let tail = text.dropFirst(prefix.count)
+            return matchesTokenPrefix(tail, "kAXErrorCannotComplete")
+                || matchesTokenPrefix(tail, "-25204")
+        }
+
+        let full = compactDescription[...]
+        if isExactUIQueryTimeout(full) { return true }
+        if isMainWindowCannotComplete(full) { return true }
+
+        let snapshotBody: Substring
+        if full.hasPrefix("Failed to get matching snapshot: ") {
+            snapshotBody = full.dropFirst("Failed to get matching snapshot: ".count)
+        } else if full.hasPrefix("Failed to get matching snapshots: ") {
+            snapshotBody = full.dropFirst("Failed to get matching snapshots: ".count)
+        } else {
+            return false
+        }
+        return isExactUIQueryTimeout(snapshotBody)
+            || isMainWindowCannotComplete(snapshotBody)
+            || isCannotCompleteCode(snapshotBody)
+    }
+
+    /// Classifies an `XCTIssue`'s in-process `compactDescription` (preferred) /
+    /// `detailedDescription` (fallback) into a closed diagnostic token without logging, storing,
+    /// or exposing raw text, and without inspecting exception names or `associatedError`.
+    /// Completely independent of `isToleratedAXSnapshotCompactDescription`: returning a snapshot
+    /// or AX class here never authorizes retrying the issue.
+    static func classifyOpenIssueClass(
+        compactDescription: String,
+        detailedDescription: String? = nil,
+        isAssertionFailure: Bool = false
+    ) -> RehearsalOpenIssueClass {
+        func isUIQueryTimeout(_ text: Substring) -> Bool {
+            let token = "Timed out while evaluating UI query"
+            guard text.hasPrefix(token) else { return false }
+            let rest = text.dropFirst(token.count)
+            return rest.isEmpty || rest == "." || rest.hasPrefix(". ") || rest.hasPrefix(".\n")
+        }
+
+        func isAppNotRunning(_ text: Substring) -> Bool {
+            if text.hasPrefix("Lost connection to the application")
+                || text.hasPrefix("Lost connection to application")
+                || text.hasPrefix("Target application is not running")
+            {
+                return true
+            }
+            if text.hasPrefix("Application ") {
+                return text.contains(" is not running") || text.contains(" crashed")
+            }
+            return false
+        }
+
+        func isKeyboardFocus(_ text: Substring) -> Bool {
+            text.hasPrefix("Neither element nor any descendant has keyboard focus")
+                || text.hasPrefix("Failed to synthesize event: Neither element nor any descendant has keyboard focus")
+                || text.hasPrefix("The element does not have keyboard focus")
+        }
+
+        func isNotHittable(_ text: Substring) -> Bool {
+            if text.hasPrefix("Failed to scroll to visible")
+                || text.hasPrefix("Failed to find hittable point")
+                || text.hasPrefix("Could not determine hit point")
+            {
+                return true
+            }
+            if text.hasPrefix("Hit point ") || text.hasPrefix("Element ") {
+                return text.contains(" is not hittable") || text.contains(" not hittable")
+            }
+            return false
+        }
+
+        func isNoMatch(_ text: Substring) -> Bool {
+            if text.hasPrefix("No matches found for ")
+                || text.hasPrefix("Multiple matching elements found for ")
+                || text.hasPrefix("Failed to find matching element")
+            {
+                return true
+            }
+            if text.hasPrefix("Element at index ") {
+                return text.contains(" disappeared") || text.contains(" does not exist")
+            }
+            return false
+        }
+
+        func isExplicitAssertion(_ text: Substring) -> Bool {
+            text.hasPrefix("XCTAssert")
+                || text.hasPrefix("Assertion Failure")
+                || text.hasPrefix("Assertion failed")
+                || text.hasPrefix("failed - ")
+        }
+
+        func classifyTemplate(_ raw: String) -> RehearsalOpenIssueClass {
+            let full = raw[...]
+            guard !full.isEmpty else { return .unrecognized }
+
+            // Explicit assertion prefixes take precedence so assertion messages quoting XCUITest
+            // templates are classified as `assertion_text`, never as AX/snapshot/app errors.
+            if isExplicitAssertion(full) { return .assertionText }
+
+            let hasSnapshotWrapper: Bool
+            let body: Substring
+            if full.hasPrefix("Failed to get matching snapshot: ") {
+                hasSnapshotWrapper = true
+                body = full.dropFirst("Failed to get matching snapshot: ".count)
+            } else if full.hasPrefix("Failed to get matching snapshots: ") {
+                hasSnapshotWrapper = true
+                body = full.dropFirst("Failed to get matching snapshots: ".count)
+            } else {
+                hasSnapshotWrapper = false
+                body = full
+            }
+
+            // Stable priority inside or outside a snapshot shell: specific causes before generic
+            // snapshot fallback.
+            if isKeyboardFocus(body) { return .keyboardFocus }
+            if isAppNotRunning(body) { return .appNotRunning }
+            if isNotHittable(body) { return .notHittable }
+            if isNoMatch(body) { return .noMatch }
+            if body.hasPrefix("Error getting main window ") { return .mainWindow }
+            if matchesTokenPrefix(body, "kAXErrorCannotComplete")
+                || matchesTokenPrefix(body, "Error kAXErrorCannotComplete")
+                || matchesTokenPrefix(body, "AX error -25204")
+            {
+                return .axCannotComplete
+            }
+            if isUIQueryTimeout(body) { return .snapshotTimeout }
+            if hasSnapshotWrapper
+                || body.hasPrefix("Failed to get snapshot")
+                || body.hasPrefix("Snapshot request for ")
+            {
+                return .snapshotTimeout
+            }
+            return .unrecognized
+        }
+
+        let compactClass = classifyTemplate(compactDescription)
+        if compactClass != .unrecognized { return compactClass }
+
+        if let detailed = detailedDescription, !detailed.isEmpty {
+            let detailedClass = classifyTemplate(detailed)
+            if detailedClass != .unrecognized { return detailedClass }
+        }
+
+        if isAssertionFailure,
+           !compactDescription.isEmpty || !(detailedDescription?.isEmpty ?? true)
+        {
+            return .assertionText
+        }
+        return .unrecognized
+    }
+
     /// Fixed canonical order of `AppShell` mobile nav tabs.
     static var navControls: [(token: String, predicate: NSPredicate)] {
         [
@@ -272,6 +469,80 @@ enum RehearsalInstancePredicates {
                     + RehearsalInstanceCopy.switchInstanceLabel
             )),
         ]
+    }
+}
+
+/// Closed diagnostic classification of the first strict `XCTIssue` in `open_instance`.
+/// Independent of the retry whitelist: classifying a template here never permits retrying it.
+enum RehearsalOpenIssueClass: String, Equatable {
+    case snapshotTimeout = "snapshot_timeout"
+    case mainWindow = "main_window"
+    case axCannotComplete = "ax_cannot_complete"
+    case noMatch = "no_match"
+    case notHittable = "not_hittable"
+    case appNotRunning = "app_not_running"
+    case keyboardFocus = "keyboard_focus"
+    case assertionText = "assertion_text"
+    case unrecognized
+}
+
+/// Pure-Foundation stability timer and shared-deadline gate used directly by `open_instance`'s
+/// main wait loop (extractable for Darwin fixture tests without XCTest).
+struct RehearsalOpenInstanceStability {
+    let deadline: TimeInterval
+    let requiredStableSeconds: TimeInterval
+    private(set) var stableLanding: String?
+    private(set) var stableSince: TimeInterval?
+
+    init(deadline: TimeInterval, requiredStableSeconds: TimeInterval) {
+        self.deadline = deadline
+        self.requiredStableSeconds = requiredStableSeconds
+    }
+
+    /// Returns `true` strictly before `deadline`.
+    func hasBudget(at now: TimeInterval) -> Bool {
+        now.isFinite && deadline.isFinite && now < deadline
+    }
+
+    /// Resets the continuous stability streak (called on bad AX samples, non-workbench screens,
+    /// loading/awaiting overlays, consent/error screens, strict issues, or deadline expiry).
+    mutating func reset() {
+        stableLanding = nil
+        stableSince = nil
+    }
+
+    /// Records a clean sample completed at `now`. Returns the settled landing token only when
+    /// `now` is still strictly before `deadline`, `landing` is non-nil, neither `loading` nor
+    /// `awaiting` is true, and the same landing has held continuously for `requiredStableSeconds`.
+    mutating func recordCleanSample(
+        landing: String?,
+        loading: Bool,
+        awaiting: Bool,
+        at now: TimeInterval
+    ) -> String? {
+        guard hasBudget(at: now), requiredStableSeconds.isFinite, requiredStableSeconds >= 0 else {
+            reset()
+            return nil
+        }
+        guard let landing, !loading, !awaiting else {
+            reset()
+            return nil
+        }
+        if stableLanding != landing {
+            stableLanding = landing
+            stableSince = now
+        } else if stableSince == nil {
+            stableSince = now
+        }
+        if let since = stableSince, now - since >= requiredStableSeconds {
+            return landing
+        }
+        return nil
+    }
+
+    /// Returns `true` only when a strict OAuth Continue verification/tap is still before `deadline`.
+    func canTapStrictContinue(at now: TimeInterval) -> Bool {
+        hasBudget(at: now)
     }
 }
 // END REHEARSAL INSTANCE PREDICATES
@@ -363,8 +634,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         case assertion
         case thrown
         case system
-        case timeout
-        case other
+        case uncaught
+        case unmatchedExpected = "unmatched_expected"
+        case performance
     }
 
     private enum ConsentOutcome: String {
@@ -398,6 +670,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private struct OpenInstanceObservation {
         let issuePhase: OpenIssuePhase
         let issueType: OpenIssueType
+        let issueClass: RehearsalOpenIssueClass?
+        let axIssues: Int
         let consentTapped: Bool
         let consentOutcome: ConsentOutcome
         let landingReads: Int?
@@ -408,6 +682,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         var suffix: String {
             var parts = " issue_phase=\(issuePhase.rawValue) issue_type=\(issueType.rawValue)"
+            if let issueClass {
+                parts += " issue_class=\(issueClass.rawValue)"
+            }
+            parts += " ax_issues=\(axIssues)"
                 + " consent_tapped=\(consentTapped ? "true" : "false")"
                 + " consent_outcome=\(consentOutcome.rawValue)"
             if let landingReads {
@@ -442,18 +720,91 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private static let keyboardFocusPredicate = NSPredicate(format: "hasKeyboardFocus == true")
     private var failed = false
     private var issueCount = 0
-    private var diagnosticObservationActive = false
+    private var activeObservationScope: ObservationScope?
     private var activeOpenIssuePhase: OpenIssuePhase?
-    private var firstOpenIssuePhase: OpenIssuePhase?
-    private var firstOpenIssueType: OpenIssueType?
+    private var firstOpenStrictIssue: FirstOpenStrictIssue?
+
+    private struct StrictIssueSummary {
+        let type: OpenIssueType
+        let issueClass: RehearsalOpenIssueClass
+    }
+
+    private struct FirstOpenStrictIssue {
+        let phase: OpenIssuePhase
+        let type: OpenIssueType
+        let issueClass: RehearsalOpenIssueClass
+    }
+
+    private enum ObservationScope {
+        case diagnostic(IssueFlag)
+        case mainPageSample(MainSampleTracker)
+    }
 
     private final class IssueFlag: @unchecked Sendable {
         var raised = false
     }
 
+    private final class MainSampleTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _toleratedIssueSeen = false
+        private var _strictIssueSeen = false
+        private var _strictIssueRecordedInOverride = false
+        private var _firstStrictIssue: StrictIssueSummary?
+
+        var toleratedIssueSeen: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _toleratedIssueSeen
+        }
+
+        var strictIssueSeen: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _strictIssueSeen
+        }
+
+        var shouldContinue: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !_toleratedIssueSeen && !_strictIssueSeen
+        }
+
+        func markTolerated() {
+            lock.lock()
+            _toleratedIssueSeen = true
+            lock.unlock()
+        }
+
+        func markStrictFromMatcher(_ summary: StrictIssueSummary) {
+            lock.lock()
+            _strictIssueSeen = true
+            if _firstStrictIssue == nil { _firstStrictIssue = summary }
+            lock.unlock()
+        }
+
+        func markStrictFromRecordOverride(_ summary: StrictIssueSummary) -> StrictIssueSummary {
+            lock.lock()
+            defer { lock.unlock() }
+            _strictIssueSeen = true
+            _strictIssueRecordedInOverride = true
+            let first = _firstStrictIssue ?? summary
+            _firstStrictIssue = first
+            return first
+        }
+
+        func strictFallbackIfMissedByRecordOverride() -> StrictIssueSummary? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard _strictIssueSeen, !_strictIssueRecordedInOverride else { return nil }
+            return _firstStrictIssue
+        }
+    }
+
     private static func mapIssueType(_ type: XCTIssue.IssueType) -> OpenIssueType {
-        // Apple's public `XCTIssue.IssueType` has no dedicated timeout or snapshot case.
-        // Never infer from issue descriptions, associatedError, or rawValue.
+        // Map all six public Apple `XCTIssue.IssueType` cases verbatim. Never alias a future
+        // `@unknown default` case onto one of the six known types: return `.none` as an
+        // impossible-to-represent sentinel while keeping the hard `test_issue` failure (the
+        // Python parser withholds `detail=test_issue` records whose `issue_type` is `none`).
         switch type {
         case .assertionFailure:
             return .assertion
@@ -461,19 +812,58 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return .thrown
         case .system:
             return .system
-        case .performanceRegression, .uncaughtException, .unmatchedExpectedFailure:
-            return .other
+        case .uncaughtException:
+            return .uncaught
+        case .unmatchedExpectedFailure:
+            return .unmatchedExpected
+        case .performanceRegression:
+            return .performance
         @unknown default:
-            return .other
+            return .none
+        }
+    }
+
+    private static func summarizeStrictIssue(_ issue: XCTIssue) -> StrictIssueSummary {
+        let type = mapIssueType(issue.type)
+        let issueClass = RehearsalInstancePredicates.classifyOpenIssueClass(
+            compactDescription: issue.compactDescription,
+            detailedDescription: issue.detailedDescription,
+            isAssertionFailure: type == .assertion
+        )
+        return StrictIssueSummary(type: type, issueClass: issueClass)
+    }
+
+    private static func isToleratedOpenInstanceAXIssue(_ issue: XCTIssue) -> Bool {
+        // Require `.system` + exact anchored AX snapshot / UI-query timeout prefix in-process only.
+        // Never tolerate assertions, thrown errors, unknown types, generic timeouts, or app crashes.
+        guard issue.type == .system else { return false }
+        return RehearsalInstancePredicates.isToleratedAXSnapshotCompactDescription(issue.compactDescription)
+    }
+
+    private func recordStrictIssue(_ summary: @autoclosure () -> StrictIssueSummary) {
+        issueCount += 1
+        if firstOpenStrictIssue == nil, let phase = activeOpenIssuePhase {
+            let first = summary()
+            firstOpenStrictIssue = FirstOpenStrictIssue(
+                phase: phase,
+                type: first.type,
+                issueClass: first.issueClass
+            )
         }
     }
 
     override func record(_ issue: XCTIssue) {
-        if !diagnosticObservationActive {
-            issueCount += 1
-            if firstOpenIssuePhase == nil, let phase = activeOpenIssuePhase {
-                firstOpenIssuePhase = phase
-                firstOpenIssueType = Self.mapIssueType(issue.type)
+        switch activeObservationScope {
+        case .none:
+            recordStrictIssue(Self.summarizeStrictIssue(issue))
+        case .diagnostic(let flag):
+            flag.raised = true
+        case .mainPageSample(let tracker):
+            if Self.isToleratedOpenInstanceAXIssue(issue) {
+                tracker.markTolerated()
+            } else {
+                let first = tracker.markStrictFromRecordOverride(Self.summarizeStrictIssue(issue))
+                recordStrictIssue(first)
             }
         }
         super.record(issue)
@@ -537,12 +927,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var openObservation: OpenInstanceObservation?
         step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
             let beforeTapIssues = issueCount
-            firstOpenIssuePhase = nil
-            firstOpenIssueType = nil
+            firstOpenStrictIssue = nil
             activeOpenIssuePhase = .rowLookup
             defer { activeOpenIssuePhase = nil }
 
             var consent = OAuthConsentTrace()
+            var axIssues = 0
             var tapInitiated = false
             _ = awaitCondition(30) {
                 guard let row = instanceRow(in: web, onlineOnly: true), hittable(row) else { return false }
@@ -554,11 +944,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             guard tapInitiated else {
                 let hadIssue = issueCount != beforeTapIssues
-                let phase: OpenIssuePhase = hadIssue ? (firstOpenIssuePhase ?? .rowLookup) : .none
-                let issueType: OpenIssueType = hadIssue ? (firstOpenIssueType ?? .other) : .none
+                let phase: OpenIssuePhase = hadIssue ? (firstOpenStrictIssue?.phase ?? .rowLookup) : .none
+                let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .none) : .none
+                let issueClass: RehearsalOpenIssueClass? = hadIssue ? (firstOpenStrictIssue?.issueClass ?? .unrecognized) : nil
                 openObservation = OpenInstanceObservation(
                     issuePhase: phase,
                     issueType: issueType,
+                    issueClass: issueClass,
+                    axIssues: 0,
                     consentTapped: false,
                     consentOutcome: .notShown,
                     landingReads: nil,
@@ -575,7 +968,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             if issueCount == beforeTapIssues {
                 activeOpenIssuePhase = .landingProbe
                 enteredLandingProbe = true
-                settledWorkbench = waitForOpenInstanceWorkbench(app, consent: &consent)
+                settledWorkbench = waitForOpenInstanceWorkbench(app, consent: &consent, axIssues: &axIssues)
             } else {
                 settledWorkbench = nil
             }
@@ -594,6 +987,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     openObservation = OpenInstanceObservation(
                         issuePhase: .none,
                         issueType: .none,
+                        issueClass: nil,
+                        axIssues: axIssues,
                         consentTapped: consent.tapped,
                         consentOutcome: .notPassed,
                         landingReads: nil,
@@ -607,6 +1002,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 openObservation = OpenInstanceObservation(
                     issuePhase: .none,
                     issueType: .none,
+                    issueClass: nil,
+                    axIssues: axIssues,
                     consentTapped: consent.tapped,
                     consentOutcome: consentOutcome,
                     landingReads: nil,
@@ -620,9 +1017,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
             let hadIssue = issueCount != beforeTapIssues
             let phase: OpenIssuePhase = hadIssue
-                ? (firstOpenIssuePhase ?? (enteredLandingProbe ? .landingProbe : .tap))
+                ? (firstOpenStrictIssue?.phase ?? (enteredLandingProbe ? .landingProbe : .tap))
                 : .none
-            let issueType: OpenIssueType = hadIssue ? (firstOpenIssueType ?? .other) : .none
+            let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .none) : .none
+            let issueClass: RehearsalOpenIssueClass? = hadIssue ? (firstOpenStrictIssue?.issueClass ?? .unrecognized) : nil
 
             // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
             // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
@@ -661,6 +1059,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             openObservation = OpenInstanceObservation(
                 issuePhase: phase,
                 issueType: issueType,
+                issueClass: issueClass,
+                axIssues: axIssues,
                 consentTapped: consent.tapped,
                 consentOutcome: consent.outcome(reachedStableWorkbench: false),
                 landingReads: landingReads,
@@ -866,21 +1266,39 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         case other
     }
 
-    private func classifyOpenInstanceScreen(in app: XCUIApplication, web: XCUIElement) -> OpenScreenState {
+    private func classifyOpenInstanceScreen(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> OpenScreenState {
         // Priority: native failure -> web error -> OAuth consent -> sign-in/welcome/list ->
         // member tab-bar workbench (even when a MemberHome composer is also present) -> legacy
         // composer workbench.
-        if shows("listener-recovery-failure", in: app) || shows("runtime-open-timeout-notice", in: app) {
-            return .error
-        }
-        guard web.exists else { return .other }
+        guard shouldContinue() else { return .other }
+        if shows("listener-recovery-failure", in: app) { return .error }
+        guard shouldContinue() else { return .other }
+        if shows("runtime-open-timeout-notice", in: app) { return .error }
+        guard shouldContinue() else { return .other }
+        guard web.exists, shouldContinue() else { return .other }
         if hasWebOpenError(in: web) { return .error }
+        guard shouldContinue() else { return .other }
         if hasOAuthConsentMarker(in: web) { return .consent }
+        guard shouldContinue() else { return .other }
         if isWebLoginPage(in: web) { return .signIn }
-        if isOnInstancesOrEmptyScreen(in: web) || isBundledWelcomeScreen(in: web) { return .welcomeOrList }
+        guard shouldContinue() else { return .other }
+        if isOnInstancesOrEmptyScreen(in: web) { return .welcomeOrList }
+        guard shouldContinue() else { return .other }
+        if isBundledWelcomeScreen(in: web) { return .welcomeOrList }
+        guard shouldContinue() else { return .other }
         if hasOtherSignInControls(in: web) { return .signIn }
-        if memberTabBarCenterNewButton(in: web) != nil { return .workbenchMember }
-        if workbenchComposer(in: web) != nil { return .workbench }
+        guard shouldContinue() else { return .other }
+        if memberTabBarCenterNewButton(in: web, shouldContinue: shouldContinue) != nil {
+            return .workbenchMember
+        }
+        guard shouldContinue() else { return .other }
+        if workbenchComposer(in: web, shouldContinue: shouldContinue) != nil {
+            return .workbench
+        }
         return .other
     }
 
@@ -912,12 +1330,22 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return workbench && issueCount == beforeIssues
     }
 
+    private enum OpenInstanceSample {
+        case error
+        case consent
+        case regular(screen: OpenScreenState, awaiting: Bool, loading: Bool)
+    }
+
     private func waitForOpenInstanceWorkbench(
         _ app: XCUIApplication,
-        consent: inout OAuthConsentTrace
+        consent: inout OAuthConsentTrace,
+        axIssues: inout Int
     ) -> OpenLanding? {
-        var stableLanding: OpenLanding?
-        var stableSince: TimeInterval?
+        let deadline = ProcessInfo.processInfo.systemUptime + 60
+        var stability = RehearsalOpenInstanceStability(
+            deadline: deadline,
+            requiredStableSeconds: GateEvidence.stableWorkbenchSeconds
+        )
         var signInSince: TimeInterval?
         var consentTappedAt: TimeInterval?
         var leftConsentAfterTap = false
@@ -925,18 +1353,58 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var settledWorkbench: OpenLanding?
         let web = app.webViews.firstMatch
         let beforeIssues = issueCount
-        _ = awaitCondition(60) {
-            let screen = classifyOpenInstanceScreen(in: app, web: web)
-            guard issueCount == beforeIssues else { return false }
+        while stability.hasBudget(at: ProcessInfo.processInfo.systemUptime)
+            && issueCount == beforeIssues
+            && !terminal
+            && settledWorkbench == nil
+        {
+            let sampleRead = runOpenInstancePageSample(axIssues: &axIssues) { tracker -> OpenInstanceSample? in
+                let keepGoing = { tracker.shouldContinue }
+                let screen = classifyOpenInstanceScreen(in: app, web: web, shouldContinue: keepGoing)
+                guard keepGoing() else { return nil }
+                switch screen {
+                case .error:
+                    return .error
+                case .consent:
+                    return .consent
+                case .signIn, .welcomeOrList, .workbenchMember, .workbench, .other:
+                    let awaiting = shows("runtime-open-awaiting-user", in: app)
+                    guard keepGoing() else { return nil }
+                    let loading = ["runtime-open-progress", "listener-recovery-progress", "held-retry-progress", "runtime-skeleton"]
+                        .contains { keepGoing() && shows($0, in: app) }
+                    guard keepGoing() else { return nil }
+                    return .regular(screen: screen, awaiting: awaiting, loading: loading)
+                }
+            }
+            guard !sampleRead.hadStrictIssue, issueCount == beforeIssues else {
+                // Short-circuit immediately on any strict / non-whitelisted issue.
+                stability.reset()
+                signInSince = nil
+                break
+            }
+            guard !sampleRead.discardedByAXIssue, let sample = sampleRead.value else {
+                // Tolerated transient AX snapshot failure: discard the entire round (never update
+                // landing or consent) and reset stability so bad samples cannot bridge 3s.
+                stability.reset()
+                signInSince = nil
+                if stability.hasBudget(at: ProcessInfo.processInfo.systemUptime) {
+                    Thread.sleep(forTimeInterval: 0.4)
+                }
+                continue
+            }
             let now = ProcessInfo.processInfo.systemUptime
-            switch screen {
+            guard stability.hasBudget(at: now) else {
+                // A synchronous sample that completed at or past `deadline` must never pass
+                // stability or trigger an OAuth Continue tap.
+                stability.reset()
+                break
+            }
+            switch sample {
             case .error:
-                stableLanding = nil
-                stableSince = nil
+                stability.reset()
                 terminal = true
             case .consent:
-                stableLanding = nil
-                stableSince = nil
+                stability.reset()
                 signInSince = nil
                 consent.shown = true
                 if let tappedAt = consentTappedAt {
@@ -945,68 +1413,75 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                         terminal = true
                     }
                 } else {
-                    // Tap Continue at most once only when the same WebView still shows the known
-                    // consent marker (`GateEvidence.consentMarker`), names the exact approved host
-                    // (`consentNames(host: Self.host, in: web)`), has a uniquely hittable Continue
-                    // button, and no XCTest issue has been recorded.
+                    // OAuth host check, unique Continue lookup, hittable check, safety
+                    // re-verification, and the single Continue tap all remain strictly outside the
+                    // AX tolerance scope (never crossing any controller tap), and every stage
+                    // re-checks the same explicit wait `deadline` before tapping.
                     let hostMatches = consentNames(host: Self.host, in: web)
-                    guard issueCount == beforeIssues else { return false }
+                    guard issueCount == beforeIssues,
+                          stability.canTapStrictContinue(at: ProcessInfo.processInfo.systemUptime) else {
+                        break
+                    }
                     guard hostMatches else {
                         terminal = true
-                        return true
+                        break
                     }
                     let continues = web.buttons.matching(NSPredicate(format: "label == %@", "Continue"))
                     let continueCount = continues.count
-                    guard issueCount == beforeIssues else { return false }
+                    guard issueCount == beforeIssues,
+                          stability.canTapStrictContinue(at: ProcessInfo.processInfo.systemUptime) else {
+                        break
+                    }
                     if continueCount > 1 {
                         terminal = true
                     } else if continueCount == 1 {
                         let button = continues.firstMatch
                         if hittable(button) {
                             guard issueCount == beforeIssues,
+                                  stability.canTapStrictContinue(at: ProcessInfo.processInfo.systemUptime),
                                   web.exists,
                                   workbenchComposer(in: web) == nil,
                                   hasOAuthConsentMarker(in: web),
                                   consentNames(host: Self.host, in: web),
                                   continues.count == 1,
                                   hittable(button),
-                                  issueCount == beforeIssues else { return false }
+                                  issueCount == beforeIssues else {
+                                break
+                            }
+                            let tapNow = ProcessInfo.processInfo.systemUptime
+                            guard stability.canTapStrictContinue(at: tapNow) else {
+                                break
+                            }
                             consent.tapped = true
-                            consentTappedAt = ProcessInfo.processInfo.systemUptime
+                            consentTappedAt = tapNow
                             button.tap()
                         }
                     }
                 }
-            case .signIn, .welcomeOrList, .workbenchMember, .workbench, .other:
+            case .regular(let screen, let awaiting, let loading):
                 if consentTappedAt != nil { leftConsentAfterTap = true }
-                let awaiting = shows("runtime-open-awaiting-user", in: app)
                 signInSince = awaiting || screen == .signIn ? signInSince ?? now : nil
                 terminal = signInSince.map { now - $0 >= GateEvidence.awaitingUserSeconds } ?? false
-                let loading = ["runtime-open-progress", "listener-recovery-progress", "held-retry-progress", "runtime-skeleton"]
-                    .contains { shows($0, in: app) }
                 let observedWorkbench: OpenLanding?
                 switch screen {
                 case .workbenchMember: observedWorkbench = .workbenchMember
                 case .workbench: observedWorkbench = .workbench
                 default: observedWorkbench = nil
                 }
-                if let observedWorkbench, !loading, !awaiting {
-                    // Switching between `workbench_member` and `workbench` resets the 3s timer.
-                    if stableLanding != observedWorkbench {
-                        stableLanding = observedWorkbench
-                        stableSince = now
-                    } else if stableSince == nil {
-                        stableSince = now
-                    }
-                    if let since = stableSince, now - since >= GateEvidence.stableWorkbenchSeconds {
-                        settledWorkbench = observedWorkbench
-                    }
-                } else {
-                    stableLanding = nil
-                    stableSince = nil
+                if let settledRaw = stability.recordCleanSample(
+                    landing: observedWorkbench?.rawValue,
+                    loading: loading,
+                    awaiting: awaiting,
+                    at: now
+                ) {
+                    settledWorkbench = OpenLanding(rawValue: settledRaw)
                 }
             }
-            return terminal || settledWorkbench != nil
+            if !terminal && settledWorkbench == nil && issueCount == beforeIssues
+                && stability.hasBudget(at: ProcessInfo.processInfo.systemUptime)
+            {
+                Thread.sleep(forTimeInterval: 0.4)
+            }
         }
         return issueCount == beforeIssues ? settledWorkbench : nil
     }
@@ -1199,8 +1674,56 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             && web.buttons["Account and data"].firstMatch.exists
     }
 
+    /// Runs a single pure page-sampling pass in `open_instance`'s main wait loop under a narrow
+    /// synchronous non-strict `XCTExpectFailure` scope that tolerates ONLY whitelisted transient
+    /// XCUITest AX snapshot / UI-query timeout `.system` issues. Non-whitelisted issues return
+    /// `false` from `issueMatcher`, record into hard `issueCount` once regardless of `record(_:)`
+    /// vs `issueMatcher` routing order, and immediately short-circuit the pass. Tolerated bad
+    /// samples increment `axIssues` at most once per round (saturated at 99).
+    private func runOpenInstancePageSample<T>(
+        axIssues: inout Int,
+        _ body: (MainSampleTracker) -> T?
+    ) -> (value: T?, discardedByAXIssue: Bool, hadStrictIssue: Bool) {
+        let tracker = MainSampleTracker()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { issue in
+            if Self.isToleratedOpenInstanceAXIssue(issue) {
+                tracker.markTolerated()
+                return true
+            }
+            tracker.markStrictFromMatcher(Self.summarizeStrictIssue(issue))
+            return false
+        }
+        let continuing = continueAfterFailure
+        continueAfterFailure = true
+        defer { continueAfterFailure = continuing }
+        let result = XCTExpectFailure(
+            "open_instance main wait page sample tolerates only whitelisted transient AX snapshot issues",
+            options: options
+        ) {
+            let previousScope = activeObservationScope
+            activeObservationScope = .mainPageSample(tracker)
+            defer { activeObservationScope = previousScope }
+            return body(tracker)
+        }
+        if let missed = tracker.strictFallbackIfMissedByRecordOverride() {
+            recordStrictIssue(missed)
+        }
+        let hadStrictIssue = tracker.strictIssueSeen
+        let tolerated = tracker.toleratedIssueSeen
+        if tolerated && !hadStrictIssue {
+            axIssues = RehearsalInstancePredicates.saturatingAddAXIssues(axIssues, delta: 1)
+        }
+        if hadStrictIssue || tolerated {
+            return (nil, tolerated && !hadStrictIssue, hadStrictIssue)
+        }
+        return (result, false, false)
+    }
+
     /// Runs a failure-only read-only AX observation in a narrow non-strict `XCTExpectFailure`
     /// scope so diagnostic query issues never overwrite an already established `wrong_landing`.
+    /// Diagnostic re-reads and failure fingerprints do not contribute to `ax_issues`.
     private func runDiagnosticObservation<T>(fallback: T, _ body: (IssueFlag) -> T) -> (value: T, hadIssue: Bool) {
         let flag = IssueFlag()
         let options = XCTExpectedFailure.Options()
@@ -1210,18 +1733,16 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return true
         }
         let continuing = continueAfterFailure
-        let previousDiagnostic = diagnosticObservationActive
         continueAfterFailure = true
-        diagnosticObservationActive = true
-        defer {
-            diagnosticObservationActive = previousDiagnostic
-            continueAfterFailure = continuing
-        }
+        defer { continueAfterFailure = continuing }
         let result = XCTExpectFailure(
             "open_instance post-failure landing/account observation is diagnostic only",
             options: options
         ) {
-            body(flag)
+            let previousScope = activeObservationScope
+            activeObservationScope = .diagnostic(flag)
+            defer { activeObservationScope = previousScope }
+            return body(flag)
         }
         return (flag.raised ? fallback : result, flag.raised)
     }
@@ -1555,7 +2076,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     /// same tab bar (never ProjectPicker's `New` chip or global labels). Prefers a semantic `<nav>`
     /// container and fails closed whenever one is identified; falls back to the tight horizontal
     /// Inbox band only when WKWebView does not expose a semantic `<nav>` tab bar.
-    private func memberTabBarCenterNewButton(in web: XCUIElement) -> XCUIElement? {
+    private func memberTabBarCenterNewButton(
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> XCUIElement? {
+        guard shouldContinue() else { return nil }
         let inboxPredicate = RehearsalInstancePredicates.inboxTabLabel
         let workbenchPredicate = RehearsalInstancePredicates.workbenchNavLabel
         let newPredicate = RehearsalInstancePredicates.newSessionCenterLabel
@@ -1564,14 +2089,25 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         // semantic tab-bar container is identified, fail closed on missing/ambiguous controls —
         // never fall through to global web lookup.
         let navContainers = web.descendants(matching: .navigationBar).allElementsBoundByIndex
+        guard shouldContinue() else { return nil }
         var tabBarContainers: [(nav: XCUIElement, inboxItems: [XCUIElement], workbenchLinks: [XCUIElement])] = []
         for nav in navContainers {
-            let inboxLinks = nav.links.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
+            guard shouldContinue() else { return nil }
+            let inboxLinks = nav.links.matching(inboxPredicate).allElementsBoundByIndex.filter {
+                shouldContinue() && hittable($0)
+            }
+            guard shouldContinue() else { return nil }
             let inboxItems = inboxLinks.isEmpty
-                ? nav.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
+                ? nav.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter {
+                    shouldContinue() && hittable($0)
+                }
                 : inboxLinks
+            guard shouldContinue() else { return nil }
             guard !inboxItems.isEmpty else { continue }
-            let workbenchLinks = nav.links.matching(workbenchPredicate).allElementsBoundByIndex.filter(hittable)
+            let workbenchLinks = nav.links.matching(workbenchPredicate).allElementsBoundByIndex.filter {
+                shouldContinue() && hittable($0)
+            }
+            guard shouldContinue() else { return nil }
             guard !workbenchLinks.isEmpty else { continue }
             tabBarContainers.append((nav: nav, inboxItems: inboxItems, workbenchLinks: workbenchLinks))
         }
@@ -1582,14 +2118,20 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 return nil
             }
             let tabBar = tabBarContainers[0]
-            let newButtons = tabBar.nav.buttons.matching(newPredicate).allElementsBoundByIndex.filter(hittable)
-            guard newButtons.count == 1 else { return nil }
+            let newButtons = tabBar.nav.buttons.matching(newPredicate).allElementsBoundByIndex.filter {
+                shouldContinue() && hittable($0)
+            }
+            guard shouldContinue(), newButtons.count == 1 else { return nil }
             let candidate = newButtons[0]
             let candidateFrame = candidate.frame
+            guard shouldContinue() else { return nil }
             let inboxFrame = tabBar.inboxItems[0].frame
+            guard shouldContinue() else { return nil }
             let navFrame = tabBar.nav.frame
+            guard shouldContinue() else { return nil }
             let barBounds = validFrame(navFrame) ? navFrame : web.frame
-            guard validFrame(candidateFrame), validFrame(inboxFrame),
+            guard shouldContinue(),
+                  validFrame(candidateFrame), validFrame(inboxFrame),
                   isCenterTabPosition(candidateFrame, inboxFrame: inboxFrame, barBounds: barBounds) else {
                 return nil
             }
@@ -1598,29 +2140,36 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         // 2. Fallback only when WKWebView flattens `<nav>`: require unique hittable Inbox, exact
         // `Workbench` nav link, and unique hittable center `New` button all in the same bottom band.
-        let inboxLinks = web.links.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
+        guard shouldContinue() else { return nil }
+        let inboxLinks = web.links.matching(inboxPredicate).allElementsBoundByIndex.filter {
+            shouldContinue() && hittable($0)
+        }
+        guard shouldContinue() else { return nil }
         let inboxItems = inboxLinks.isEmpty
-            ? web.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter(hittable)
+            ? web.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter {
+                shouldContinue() && hittable($0)
+            }
             : inboxLinks
-        guard inboxItems.count == 1 else { return nil }
+        guard shouldContinue(), inboxItems.count == 1 else { return nil }
         let barFrame = inboxItems[0].frame
-        guard validFrame(barFrame) else { return nil }
+        guard shouldContinue(), validFrame(barFrame) else { return nil }
         let bandMinY = barFrame.minY - 24
         let bandMaxY = barFrame.maxY + 24
 
         let workbenchLinks = web.links.matching(workbenchPredicate)
             .allElementsBoundByIndex.filter { link in
-                guard hittable(link) else { return false }
+                guard shouldContinue(), hittable(link), shouldContinue() else { return false }
                 let frame = link.frame
-                return validFrame(frame) && frame.midY >= bandMinY && frame.midY <= bandMaxY
+                return shouldContinue() && validFrame(frame) && frame.midY >= bandMinY && frame.midY <= bandMaxY
             }
-        guard workbenchLinks.count == 1 else { return nil }
+        guard shouldContinue(), workbenchLinks.count == 1 else { return nil }
 
         let candidates: [(button: XCUIElement, frame: CGRect)] = web.buttons.matching(newPredicate)
             .allElementsBoundByIndex.compactMap { button in
-                guard hittable(button) else { return nil }
+                guard shouldContinue(), hittable(button), shouldContinue() else { return nil }
                 let frame = button.frame
-                guard validFrame(frame),
+                guard shouldContinue(),
+                      validFrame(frame),
                       RehearsalInstancePredicates.isWithinTabVerticalBounds(
                           candidateMidY: Double(frame.midY),
                           inboxMinY: Double(barFrame.minY),
@@ -1628,9 +2177,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                       ) else { return nil }
                 return (button, frame)
             }
-        guard candidates.count == 1 else { return nil }
+        guard shouldContinue(), candidates.count == 1 else { return nil }
         let candidate = candidates[0]
-        guard isCenterTabPosition(candidate.frame, inboxFrame: barFrame, barBounds: web.frame) else {
+        let webFrame = web.frame
+        guard shouldContinue(),
+              isCenterTabPosition(candidate.frame, inboxFrame: barFrame, barBounds: webFrame) else {
             return nil
         }
         return candidate.button

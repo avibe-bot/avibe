@@ -41,7 +41,11 @@ LINE = re.compile(
     r"detail=(?:ok|unavailable|after_failure|config|not_hittable|not_signed_in|not_found|wrong_landing|"
     r"consent_state_unproven|consent_granted|no_bubble|no_reply|test_issue|missing_evidence|"
     r"password_field_not_focused|new_conversation_unavailable)"
-    r"(?: issue_phase=(?:none|row_lookup|tap|landing_probe) issue_type=(?:assertion|thrown|system|timeout|other|none)"
+    r"(?: issue_phase=(?:none|row_lookup|tap|landing_probe)"
+    r" issue_type=(?:assertion|thrown|system|uncaught|unmatched_expected|performance|none)"
+    r"(?: issue_class=(?:snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
+    r"keyboard_focus|assertion_text|unrecognized))?"
+    r" ax_issues=(?:0|[1-9][0-9]?)"
     r" consent_tapped=(?:true|false) consent_outcome=(?:passed|not_passed|not_shown)(?: landing_reads=[1-3])?)?"
     r"(?: landing=(?:workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     r"(?: account_signed_in=(?:true|false|unknown))?(?: observation=(?:valid|ax_issue)"
@@ -57,7 +61,7 @@ VOICE_LINE = re.compile(
     r"\[rehearsal\] step=voice_transcribe result=(?:passed|failed|skipped) http=(?:0|[1-5][0-9]{2}) "
     r"chars=[0-9]{1,3} words_match=(?:true|false) ms=[0-9]{1,6} detail=[a-z_]+"
 )
-NO_ISSUE = " issue_phase=none issue_type=none consent_tapped=false consent_outcome=not_shown"
+NO_ISSUE = " issue_phase=none issue_type=none ax_issues=0 consent_tapped=false consent_outcome=not_shown"
 CANDIDATES = [
     f"[rehearsal] step={step} result=passed ms=42 detail=ok"
     f"{NO_ISSUE + ' landing=workbench' if step == 'open_instance' else ''}\n".encode()
@@ -109,7 +113,7 @@ def test_pass_and_optional_voice_skip(tmp_path, detail):
 @pytest.mark.parametrize("account", ("true", "false", "unknown"))
 def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landing, account, preflight):
     suffix = NO_ISSUE if phase == "none" else (
-        " issue_phase=landing_probe issue_type=system consent_tapped=false consent_outcome=not_shown landing_reads=3"
+        " issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=false consent_outcome=not_shown landing_reads=3"
     )
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail={detail}{suffix}"
            f" landing={landing} account_signed_in={account} observation=valid\n").encode()
@@ -128,12 +132,12 @@ def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landi
 
 
 @pytest.mark.parametrize("needle", (
-    "issue_phase=landing_probe", "issue_type=system", "consent_tapped=true", "consent_outcome=not_passed",
-    "landing_reads=3", "consent_page account_signed_in=unknown", "observation=ax_issue",
+    "issue_phase=landing_probe", "issue_type=system", "issue_class=snapshot_timeout", "ax_issues=2",
+    "consent_tapped=true", "consent_outcome=not_passed", "landing_reads=3", "consent_page account_signed_in=unknown", "observation=ax_issue",
 ))
 def test_password_scan_covers_instance_observation_suffix(tmp_path, needle):
     row = (b"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue"
-           b" issue_phase=landing_probe issue_type=system consent_tapped=true consent_outcome=not_passed"
+           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=true consent_outcome=not_passed"
            b" landing_reads=3 landing=consent_page account_signed_in=unknown observation=ax_issue\n")
     (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
     (tmp_path / "voice.log").write_bytes(VOICE_PASS)
@@ -147,13 +151,13 @@ def test_password_scan_covers_instance_observation_suffix(tmp_path, needle):
 
 
 @pytest.mark.parametrize("field", (
-    b"issue_phase", b"issue_type", b"consent_tapped", b"consent_outcome", b"landing_reads", b"landing",
+    b"issue_phase", b"issue_type", b"issue_class", b"ax_issues", b"consent_tapped", b"consent_outcome", b"landing_reads", b"landing",
     b"account_signed_in", b"observation",
 ))
 @pytest.mark.parametrize("poison", POISONS + (b"tap\n::warning::private",))
 def test_instance_observation_rejects_poison(tmp_path, field, poison):
     row = (b"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue"
-           b" issue_phase=landing_probe issue_type=system consent_tapped=true consent_outcome=not_passed"
+           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=true consent_outcome=not_passed"
            b" landing_reads=3 landing=consent_page account_signed_in=unknown observation=ax_issue\n")
     bad = re.sub(rb"(?<= " + field + rb"=)[a-z0-9_]+", lambda _: poison, row)
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + bad)
@@ -161,7 +165,20 @@ def test_instance_observation_rejects_poison(tmp_path, field, poison):
     assert lines[OPEN_INSTANCE] == "[rehearsal] step=open_instance result=failed ms=0 detail=missing_evidence"
 
 
-INSTANCE_ISSUE = " issue_phase=landing_probe issue_type=system consent_tapped=false consent_outcome=not_shown"
+@pytest.mark.parametrize("replacement", (
+    b"", b" ax_issues=", b" ax_issues=-1", b" ax_issues=+1", b" ax_issues=00", b" ax_issues=09",
+    b" ax_issues=100", b" ax_issues=3 ax_issues=4", b" ax_issues=3\n::warning::private",
+))
+def test_main_ax_count_rejects_missing_or_noncanonical_values(tmp_path, replacement):
+    rows = CANDIDATES.copy()
+    rows[OPEN_INSTANCE] = rows[OPEN_INSTANCE].replace(b" ax_issues=0", replacement)
+    rc, lines = _run_report(tmp_path, b"".join(rows))
+    assert rc == 1
+    assert lines[OPEN_INSTANCE].endswith("detail=missing_evidence")
+    assert "::warning::private" not in "\n".join(lines)
+
+
+INSTANCE_ISSUE = " issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=false consent_outcome=not_shown"
 
 
 PAGE_IDENTITY = (
@@ -171,16 +188,19 @@ PAGE_IDENTITY = (
 )
 MAX_OPEN_FAILURE = (
     "[rehearsal] step=open_instance result=failed ms=999999 detail=test_issue"
-    " issue_phase=landing_probe issue_type=assertion consent_tapped=false consent_outcome=not_passed"
+    " issue_phase=landing_probe issue_type=unmatched_expected issue_class=ax_cannot_complete"
+    " ax_issues=99 consent_tapped=false consent_outcome=not_passed"
     " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"
-    + PAGE_IDENTITY
+    + PAGE_IDENTITY.replace("=true", "=false")
 )
 
 
+@pytest.mark.parametrize("ax_issues", (0, 1, 99))
 @pytest.mark.parametrize("approved", (False, True))
-def test_member_workbench_passes_with_or_without_previously_granted_oauth(tmp_path, approved):
+def test_member_workbench_passes_with_or_without_previously_granted_oauth(tmp_path, approved, ax_issues):
     rows = CANDIDATES.copy()
     row = rows[OPEN_INSTANCE].replace(b"landing=workbench", b"landing=workbench_member")
+    row = row.replace(b"ax_issues=0", f"ax_issues={ax_issues}".encode())
     if approved:
         row = row.replace(b"consent_tapped=false consent_outcome=not_shown", b"consent_tapped=true consent_outcome=passed")
     rows[OPEN_INSTANCE] = row
@@ -193,21 +213,23 @@ def test_member_workbench_passes_with_or_without_previously_granted_oauth(tmp_pa
     ("back,switch-bot", "switch-bot,back"), ("back,switch-bot", "back,back"), ("back,switch-bot", "logout"),
     ("back,switch-bot", "none,back"), ("inbox,workbench,capabilities,apps composer", "workbench,inbox composer"),
     ("inbox,workbench,capabilities,apps composer", "inbox,projects composer"),
-    ("composer_exists=true", "composer_exists=unknown"), ("keyboard_up=false", "keyboard_up=1"),
-    ("listener_failure=true", "listener_failure=host.private"), ("open_timeout=false", "open_timeout=12"),
-    ("web_error=true", "web_error=::warning::private"), (" open_timeout=false", ""),
+    ("composer_exists=false", "composer_exists=unknown"), ("keyboard_up=false", "keyboard_up=1"),
+    ("listener_failure=false", "listener_failure=host.private"), ("open_timeout=false", "open_timeout=12"),
+    ("web_error=false", "web_error=::warning::private"), (" open_timeout=false", ""),
     ("bar_kinds=back", "bar_kinds=private@example.invalid"), ("observation=ax_issue ", ""),
 ])
 def test_failed_open_page_identity_rejects_poison_or_ambiguous_lists(tmp_path, old, new):
-    bad = MAX_OPEN_FAILURE.replace(old, new)
+    assert MAX_OPEN_FAILURE.count(old) == 1  # Each poison must actually replace exactly one field.
+    bad = MAX_OPEN_FAILURE.replace(old, new, 1)
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + bad.encode() + b"\n")
     assert rc == 1 and lines[OPEN_INSTANCE].endswith("detail=missing_evidence")
 
 
-@pytest.mark.parametrize("password", (MARKER, "nav_kinds=inbox,workbench,capabilities,apps"))
+@pytest.mark.parametrize("password", (MARKER, "nav_kinds=inbox,workbench,capabilities,apps", "ax_issues=99",
+                                      "issue_type=unmatched_expected", "issue_class=ax_cannot_complete"))
 def test_maximal_open_identity_fits_the_scanned_candidate(tmp_path, password):
     row = MAX_OPEN_FAILURE.encode() + b"\n"
-    assert len(row) > 256
+    assert len(row) == 575 <= rehearsal.STEP_LINE_LIMIT
     raw = tmp_path / "raw-rehearsal.log"
     voice = tmp_path / "voice.log"
     raw.write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
@@ -224,6 +246,17 @@ def test_maximal_open_identity_fits_the_scanned_candidate(tmp_path, password):
 
 
 @pytest.mark.parametrize(("result", "detail", "suffix"), [
+    ("failed", "test_issue", INSTANCE_ISSUE.replace(" issue_class=snapshot_timeout", "")
+     + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"),
+    ("failed", "test_issue", INSTANCE_ISSUE.replace("issue_type=system", "issue_type=none")
+     + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"),
+    ("failed", "test_issue", INSTANCE_ISSUE.replace("issue_type=system", "issue_type=other")
+     + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"),
+    ("passed", "ok", NO_ISSUE.replace("ax_issues=0", "issue_class=unrecognized ax_issues=0") + " landing=workbench"),
+    ("failed", "not_hittable", NO_ISSUE.replace("ax_issues=0", "ax_issues=3")),
+    ("failed", "test_issue", " issue_phase=row_lookup issue_type=uncaught issue_class=unrecognized ax_issues=1 consent_tapped=false consent_outcome=not_shown"),
+    ("failed", "test_issue", " issue_phase=tap issue_type=uncaught issue_class=unrecognized ax_issues=1 consent_tapped=false consent_outcome=not_shown"
+     " landing=workbench_member observation=valid"),
     ("passed", "ok", " landing=workbench"),
     ("passed", "ok", NO_ISSUE + " landing=workbench account_signed_in=true"),
     ("passed", "ok", NO_ISSUE + " landing=consent_page"),
@@ -252,7 +285,7 @@ def test_instance_observation_rejects_inconsistent_outcomes(tmp_path, result, de
     assert rc == 1 and lines[OPEN_INSTANCE].endswith("ms=0 detail=missing_evidence")
 
 
-@pytest.mark.parametrize("suffix", (NO_ISSUE.encode(), b" landing=workbench",
+@pytest.mark.parametrize("suffix", (NO_ISSUE.encode(), b" ax_issues=3", b" issue_class=unrecognized", b" landing=workbench",
                                     b" landing=other account_signed_in=unknown observation=valid" + PAGE_IDENTITY.encode()))
 def test_instance_observation_rejects_fields_on_other_steps(tmp_path, suffix):
     first = CANDIDATES[0].rstrip(b"\n") + suffix + b"\n"
@@ -260,18 +293,28 @@ def test_instance_observation_rejects_fields_on_other_steps(tmp_path, suffix):
     assert rc == 1 and lines[0].endswith("ms=0 detail=missing_evidence")
 
 
+def test_skipped_open_instance_cannot_carry_ax_count(tmp_path):
+    rows = CANDIDATES[:1] + [b"[rehearsal] step=list_instance result=failed ms=42 detail=not_found\n"]
+    rows.append(b"[rehearsal] step=open_instance result=skipped ms=0 detail=after_failure" + NO_ISSUE.encode() + b"\n")
+    rc, lines = _run_report(tmp_path, b"".join(rows), "failed")
+    assert rc == 1
+    assert "ax_issues=" not in lines[OPEN_INSTANCE]
+    assert lines[OPEN_INSTANCE].endswith("detail=missing_evidence")
+
+
 @pytest.mark.parametrize(("phase", "kind", "observation"), [
     ("row_lookup", "assertion", ""), ("tap", "thrown", " landing=workbench observation=valid"),
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=unknown observation=ax_issue"),
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=true observation=ax_issue"),
-    ("landing_probe", "timeout", " landing_reads=2 landing=sign_in_page account_signed_in=unknown observation=valid"),
-    ("landing_probe", "other", " landing_reads=2 landing=workbench_member observation=valid" + PAGE_IDENTITY),
+    ("landing_probe", "system", " landing_reads=2 landing=sign_in_page account_signed_in=unknown observation=valid"),
+    ("landing_probe", "uncaught", " landing_reads=2 landing=workbench_member observation=valid" + PAGE_IDENTITY),
     ("landing_probe", "assertion", " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"),
-    ("landing_probe", "other", " landing_reads=3 landing=unread account_signed_in=unknown observation=valid"),
+    ("landing_probe", "unmatched_expected", " landing_reads=3 landing=unread account_signed_in=unknown observation=valid"),
 ])
 def test_open_instance_preserves_test_issue_and_observation(tmp_path, phase, kind, observation):
+    ax_issues = 2 if phase == "landing_probe" else 0
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue issue_phase={phase} issue_type={kind}"
-           f" consent_tapped=false consent_outcome=not_shown{observation}")
+           f" issue_class=unrecognized ax_issues={ax_issues} consent_tapped=false consent_outcome=not_shown{observation}")
     tail = [f"[rehearsal] step={step} result=skipped ms=0 detail=after_failure\n".encode()
             for step in STEPS[OPEN_INSTANCE + 1:]]
     rc, lines = _run_report(tmp_path, b"".join([*CANDIDATES[:OPEN_INSTANCE], row.encode() + b"\n", *tail]), "failed")
@@ -532,23 +575,28 @@ def test_exact_swift_step_outcomes_cross_the_report_boundary(tmp_path):
 
     tail = [_step_row(step, "skipped", "after_failure") for step in STEPS[OPEN_INSTANCE + 1:]]
     open_rows = [("failed", "not_hittable", NO_ISSUE)]
-    for issue_type in ("assertion", "thrown", "system", "other"):
-        open_rows.append(("failed", "test_issue", f" issue_phase=row_lookup issue_type={issue_type}"
+    for issue_type in ("assertion", "thrown", "system", "uncaught", "unmatched_expected", "performance"):
+        open_rows.append(("failed", "test_issue", f" issue_phase=row_lookup issue_type={issue_type} issue_class=unrecognized ax_issues=0"
                           " consent_tapped=false consent_outcome=not_shown"))
         for landing in ("workbench", "workbench_member"):
-            open_rows.append(("failed", "test_issue", f" issue_phase=tap issue_type={issue_type}"
+            open_rows.append(("failed", "test_issue", f" issue_phase=tap issue_type={issue_type} issue_class=unrecognized ax_issues=0"
                               f" consent_tapped=false consent_outcome=not_shown landing={landing} observation=valid"))
+    for issue_class in ("snapshot_timeout", "main_window", "ax_cannot_complete", "no_match", "not_hittable",
+                        "app_not_running", "keyboard_focus", "assertion_text", "unrecognized"):
+        open_rows.append(("failed", "test_issue", INSTANCE_ISSUE.replace("snapshot_timeout", issue_class)
+                          + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"))
     approved = NO_ISSUE.replace("tapped=false", "tapped=true").replace("not_shown", "passed")
     tapped_failure = approved.replace("outcome=passed", "outcome=not_passed")
     for landing in ("workbench", "workbench_member"):
-        open_rows += [("passed", "ok", consent + f" landing={landing}") for consent in (NO_ISSUE, approved)]
+        open_rows += [("passed", "ok", consent.replace("ax_issues=0", f"ax_issues={count}") + f" landing={landing}")
+                      for consent in (NO_ISSUE, approved) for count in (0, 3, 99)]
         open_rows.append(("failed", "wrong_landing", NO_ISSUE.replace("not_shown", "not_passed")
                           + f" landing={landing} observation=valid" + PAGE_IDENTITY))
         open_rows.append(("failed", "test_issue", INSTANCE_ISSUE + f" landing_reads=2 landing={landing} observation=valid"))
     for landing in ("sign_in_page", "welcome_or_list", "other", "unread", "consent_page"):
         consent = tapped_failure if landing == "consent_page" else NO_ISSUE
-        open_rows.append(("failed", "wrong_landing", consent
-                          + f" landing={landing} account_signed_in=unknown observation=valid"))
+        open_rows.extend(("failed", "wrong_landing", consent.replace("ax_issues=0", f"ax_issues={count}")
+                          + f" landing={landing} account_signed_in=unknown observation=valid") for count in (0, 99))
         for reads in (1, 2, 3):
             issue = INSTANCE_ISSUE.replace("not_shown", "not_passed") if landing == "consent_page" else INSTANCE_ISSUE
             open_rows.append(("failed", "test_issue", issue
@@ -572,7 +620,9 @@ def test_system_python_scans_and_publishes_member_and_voice(tmp_path):
     if not python:
         pytest.skip("Python 3.9 is not installed; the static compat test still runs")
     rows = CANDIDATES.copy()
-    rows[OPEN_INSTANCE] = rows[OPEN_INSTANCE].replace(b"landing=workbench", b"landing=workbench_member")
+    rows[OPEN_INSTANCE] = rows[OPEN_INSTANCE].replace(b"landing=workbench", b"landing=workbench_member").replace(
+        b"ax_issues=0", b"ax_issues=99"
+    )
     (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(rows))
     voice = b"[rehearsal] step=voice_transcribe result=skipped http=200 chars=0 words_match=false ms=42 detail=consent_not_granted\n"
     (tmp_path / "voice.log").write_bytes(voice)
@@ -1126,6 +1176,22 @@ def test_credential_step_only_publishes_verified_bytes_after_cleanup(credential_
         assert (private / "Rehearsal.xcresult/private").read_text() == MARKER + "\n"
     else:
         assert {p.name for p in private.iterdir()} == {"report.py"}
+
+
+def test_credential_step_publishes_nonzero_main_ax_count_verbatim(credential_step):
+    env, sign_in, _ = credential_step
+    rows = CANDIDATES.copy()
+    rows[OPEN_INSTANCE] = rows[OPEN_INSTANCE].replace(b"ax_issues=0", b"ax_issues=99").replace(
+        b"landing=workbench", b"landing=workbench_member"
+    )
+    Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    report = Path(env["SCANNED"]).read_bytes()
+    assert (run.returncode, run.stderr) == (0, b"")
+    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    assert report.splitlines(keepends=True)[1:-1] == [VOICE_PASS, *rows]
+    assert MARKER.encode() not in run.stdout
+    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
 
 
 @pytest.mark.parametrize("voice_fault", ("missing", "unreadable", "command_file"))
