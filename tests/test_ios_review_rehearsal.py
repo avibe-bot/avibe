@@ -37,21 +37,23 @@ STEPS = (
     "delete_account_entry",
 )
 LINE = re.compile(
-    r"\[rehearsal\] step=(?:" + "|".join(STEPS) + r") result=(?:passed|failed|skipped) ms=[0-9]{1,6} "
+    r"\[rehearsal\] step=(?:" + "|".join(STEPS) + r") result=(?:passed|passed_with_issue|failed|skipped) ms=[0-9]{1,6} "
     r"detail=(?:ok|unavailable|after_failure|config|not_hittable|not_signed_in|not_found|wrong_landing|"
     r"consent_state_unproven|consent_granted|no_bubble|no_reply|no_echo|ax_unread|test_issue|missing_evidence|"
     r"password_field_not_focused|new_conversation_unavailable)"
     r"(?: issue_phase=(?:none|row_lookup|tap|landing_probe|step_finalize)"
     r" issue_type=(?:assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type|none)"
     r"(?: issue_class=(?:snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
-    r"keyboard_focus|assertion_text|unrecognized))?"
+    r"keyboard_focus|assertion_text|unrecognized) issue_line=(?:absent|[1-9][0-9]{0,4})"
+    r" issue_in_test_file=(?:true|false|unknown) issue_raw_type=(?:[0-9]|1[0-5]|other)"
+    r" issue_callsite=(?:page_classify|loading|awaiting|consent_recheck|wrapper|row_tap|composer_query|nav_query|other))?"
     r" ax_issues=(?:0|[1-9][0-9]?)"
     r" consent_tapped=(?:true|false) consent_outcome=(?:passed|not_passed|not_shown)(?: landing_reads=[1-3])?)?"
     r"(?: landing=(?:workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     r"(?: account_signed_in=(?:true|false|unknown))?(?: observation=(?:valid|ax_issue)"
     r"(?: bar_kinds=[a-z,-]+ nav_kinds=[a-z,]+ composer_exists=(?:true|false) keyboard_up=(?:true|false)"
     r" listener_failure=(?:true|false) open_timeout=(?:true|false) web_error=(?:true|false))?)?)?"
-    r"(?: agent_bubble=(?:true|false|unknown))?"
+    r"(?: agent_bubble=(?:true|false|unknown))?(?: issues_before=[1-9][0-9]?)?"
 )
 SUMMARY = re.compile(
     r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|preflight_not_clean|test_error|lines_withheld|"
@@ -63,6 +65,8 @@ VOICE_LINE = re.compile(
     r"chars=[0-9]{1,3} words_match=(?:true|false) ms=[0-9]{1,6} detail=[a-z_]+"
 )
 NO_ISSUE = " issue_phase=none issue_type=none ax_issues=0 consent_tapped=false consent_outcome=not_shown"
+ISSUE_SOURCE = " issue_line=1500 issue_in_test_file=true issue_raw_type=7 issue_callsite=page_classify"
+MAX_ISSUE_SOURCE = " issue_line=absent issue_in_test_file=unknown issue_raw_type=other issue_callsite=consent_recheck"
 CANDIDATES = [
     f"[rehearsal] step={step} result=passed ms=42 detail=ok"
     f"{NO_ISSUE + ' landing=workbench' if step == 'open_instance' else ' agent_bubble=unknown' if step == 'agent_reply' else ''}\n".encode()
@@ -117,7 +121,8 @@ def test_pass_and_optional_voice_skip(tmp_path, detail):
 @pytest.mark.parametrize("account", ("true", "false", "unknown"))
 def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landing, account, preflight):
     suffix = NO_ISSUE if phase == "none" else (
-        " issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=false consent_outcome=not_shown landing_reads=3"
+        " issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout" + ISSUE_SOURCE
+        + " ax_issues=2 consent_tapped=false consent_outcome=not_shown landing_reads=3"
     )
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail={detail}{suffix}"
            f" landing={landing} account_signed_in={account} observation=valid\n").encode()
@@ -137,11 +142,13 @@ def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landi
 
 @pytest.mark.parametrize("needle", (
     "issue_phase=landing_probe", "issue_type=system", "issue_class=snapshot_timeout", "ax_issues=2",
+    "issue_line=1500", "issue_in_test_file=true", "issue_raw_type=7", "issue_callsite=page_classify",
     "consent_tapped=true", "consent_outcome=not_passed", "landing_reads=3", "consent_page account_signed_in=unknown", "observation=ax_issue",
 ))
 def test_password_scan_covers_instance_observation_suffix(tmp_path, needle):
     row = (b"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue"
-           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=true consent_outcome=not_passed"
+           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout" + ISSUE_SOURCE.encode()
+           + b" ax_issues=2 consent_tapped=true consent_outcome=not_passed"
            b" landing_reads=3 landing=consent_page account_signed_in=unknown observation=ax_issue\n")
     (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
     (tmp_path / "voice.log").write_bytes(VOICE_PASS)
@@ -156,14 +163,16 @@ def test_password_scan_covers_instance_observation_suffix(tmp_path, needle):
 
 @pytest.mark.parametrize("field", (
     b"issue_phase", b"issue_type", b"issue_class", b"ax_issues", b"consent_tapped", b"consent_outcome", b"landing_reads", b"landing",
-    b"account_signed_in", b"observation",
+    b"account_signed_in", b"observation", b"issue_line", b"issue_in_test_file", b"issue_raw_type", b"issue_callsite",
 ))
 @pytest.mark.parametrize("poison", POISONS + (b"tap\n::warning::private",))
 def test_instance_observation_rejects_poison(tmp_path, field, poison):
     row = (b"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue"
-           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=true consent_outcome=not_passed"
+           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout" + ISSUE_SOURCE.encode()
+           + b" ax_issues=2 consent_tapped=true consent_outcome=not_passed"
            b" landing_reads=3 landing=consent_page account_signed_in=unknown observation=ax_issue\n")
     bad = re.sub(rb"(?<= " + field + rb"=)[a-z0-9_]+", lambda _: poison, row)
+    assert bad != row
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + bad)
     assert rc == 1
     assert lines[OPEN_INSTANCE] == "[rehearsal] step=open_instance result=failed ms=0 detail=missing_evidence"
@@ -182,7 +191,8 @@ def test_main_ax_count_rejects_missing_or_noncanonical_values(tmp_path, replacem
     assert "::warning::private" not in "\n".join(lines)
 
 
-INSTANCE_ISSUE = " issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=false consent_outcome=not_shown"
+INSTANCE_ISSUE = (" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout" + ISSUE_SOURCE
+                  + " ax_issues=2 consent_tapped=false consent_outcome=not_shown")
 
 
 PAGE_IDENTITY = (
@@ -193,7 +203,7 @@ PAGE_IDENTITY = (
 MAX_OPEN_FAILURE = (
     "[rehearsal] step=open_instance result=failed ms=999999 detail=test_issue"
     " issue_phase=landing_probe issue_type=unmatched_expected issue_class=ax_cannot_complete"
-    " ax_issues=99 consent_tapped=false consent_outcome=not_passed"
+    + MAX_ISSUE_SOURCE + " ax_issues=99 consent_tapped=false consent_outcome=not_passed"
     " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"
     + PAGE_IDENTITY.replace("=true", "=false")
 )
@@ -233,7 +243,7 @@ def test_failed_open_page_identity_rejects_poison_or_ambiguous_lists(tmp_path, o
                                       "issue_type=unmatched_expected", "issue_class=ax_cannot_complete"))
 def test_maximal_open_identity_fits_the_scanned_candidate(tmp_path, password):
     row = MAX_OPEN_FAILURE.encode() + b"\n"
-    assert len(row) == 575 <= rehearsal.STEP_LINE_LIMIT
+    assert len(row) == 672 == rehearsal.STEP_LINE_LIMIT
     raw = tmp_path / "raw-rehearsal.log"
     voice = tmp_path / "voice.log"
     raw.write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
@@ -324,7 +334,7 @@ def test_skipped_open_instance_cannot_carry_ax_count(tmp_path):
 def test_open_instance_preserves_test_issue_and_observation(tmp_path, phase, kind, observation):
     ax_issues = 2 if phase == "landing_probe" else 0
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue issue_phase={phase} issue_type={kind}"
-           f" issue_class=unrecognized ax_issues={ax_issues} consent_tapped=false consent_outcome=not_shown{observation}")
+           f" issue_class=unrecognized{ISSUE_SOURCE} ax_issues={ax_issues} consent_tapped=false consent_outcome=not_shown{observation}")
     tail = [f"[rehearsal] step={step} result=skipped ms=0 detail=after_failure\n".encode()
             for step in STEPS[OPEN_INSTANCE + 1:]]
     rc, lines = _run_report(tmp_path, b"".join([*CANDIDATES[:OPEN_INSTANCE], row.encode() + b"\n", *tail]), "failed")
@@ -1186,6 +1196,76 @@ def test_credential_step_publishes_nonzero_main_ax_count_verbatim(credential_ste
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
 
 
+def _continued_rows():
+    row = ("[rehearsal] step=open_instance result=passed_with_issue ms=42 detail=test_issue"
+           + INSTANCE_ISSUE + " landing=workbench_member observation=valid\n").encode()
+    return [*CANDIDATES[:OPEN_INSTANCE], row, *(tail[:-1] + b" issues_before=1\n" for tail in CANDIDATES[OPEN_INSTANCE + 1:])]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (b"phase=landing_probe", b"phase=tap"), (b"page_classify", b"wrapper"),
+    (b"page_classify", b"consent_recheck"), (b"not_shown", b"not_passed"),
+    (b"workbench_member", b"unread"), (b"workbench_member", b"consent_page"),
+    (b"workbench_member", b"sign_in_page"), (b"workbench_member", b"other"),
+    (b"observation=valid", b"observation=ax_issue"), (b" landing=", b" landing_reads=3 landing="),
+    (b"issue_line=1500", b"issue_line=0"), (b"issue_line=1500", b"issue_line=100000"),
+    (b"issue_line=1500", b"issue_line=01500"), (b"issue_raw_type=7", b"issue_raw_type=16"),
+    (b"issue_raw_type=7", b"issue_raw_type=-1"), (b"issue_raw_type=7", b"issue_raw_type=07"),
+    (b"issue_in_test_file=true", b"issue_in_test_file=ReviewRehearsalUITests.swift"),
+])
+def test_invalid_continuation_cannot_publish(tmp_path, old, new):
+    rows = _continued_rows()
+    assert old in rows[OPEN_INSTANCE]
+    rows[OPEN_INSTANCE] = rows[OPEN_INSTANCE].replace(old, new)
+    rc, lines = _run_report(tmp_path, b"".join(rows))
+    assert rc == 1 and lines[OPEN_INSTANCE].endswith("detail=missing_evidence")
+    assert not any("issues_before=" in line for line in lines)
+
+
+@pytest.mark.parametrize("value", (b"", b" issues_before=0", b" issues_before=01", b" issues_before=2", b" issues_before=100"))
+def test_continued_action_requires_first_issue_count(tmp_path, value):
+    rows = _continued_rows()
+    index = OPEN_INSTANCE + 1
+    assert b" issues_before=1" in rows[index]
+    rows[index] = rows[index].replace(b" issues_before=1", value)
+    rc, lines = _run_report(tmp_path, b"".join(rows))
+    assert rc == 1 and lines[index].endswith("detail=missing_evidence")
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=open_instance"
+
+
+def test_new_strict_issue_before_next_step_prevents_action(tmp_path):
+    rows = _continued_rows()
+    index = OPEN_INSTANCE + 1
+    failure = b"[rehearsal] step=open_conversation result=failed ms=0 detail=test_issue issues_before=2\n"
+    next_step = STEPS[index + 1]
+    skip = f"[rehearsal] step={next_step} result=skipped ms=0 detail=after_failure issues_before=2\n".encode()
+    rows[index:index + 2] = [failure, skip]
+    rc, lines = _run_report(tmp_path, b"".join(rows))
+    assert rc == 1 and lines[index:index + 2] == [failure.decode().rstrip(), skip.decode().rstrip()]
+    assert lines[index + 2].endswith("detail=missing_evidence")
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=open_instance"
+
+
+@pytest.mark.parametrize(("landing", "consent", "source"), [
+    (b"workbench_member", b"false consent_outcome=not_shown", ISSUE_SOURCE.encode()),
+    (b"workbench", b"true consent_outcome=passed",
+     b" issue_line=absent issue_in_test_file=false issue_raw_type=15 issue_callsite=nav_query"),
+])
+@pytest.mark.parametrize("xcode_status", ("0", "65"))
+def test_credential_continuation_publishes_scanned_rows_but_stays_red(credential_step, xcode_status, landing, consent, source):
+    env, sign_in, _ = credential_step
+    env["XCODE_STATUS"] = xcode_status
+    rows = _continued_rows()
+    rows[OPEN_INSTANCE] = (rows[OPEN_INSTANCE].replace(b"workbench_member", landing)
+                           .replace(b"false consent_outcome=not_shown", consent).replace(ISSUE_SOURCE.encode(), source))
+    Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    report = Path(env["SCANNED"]).read_bytes()
+    assert (run.returncode, run.stderr) == (1, b"")
+    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    assert report.splitlines(keepends=True)[1:] == [VOICE_PASS, *rows, b"[rehearsal] overall=failed failed_step=open_instance\n"]
+
+
 @pytest.mark.parametrize(("markers", "expected"), [
     (b"", ("unknown", "unknown")),
     (rehearsal.LIFECYCLE_ENTERED + b"\n", ("true", "unknown")),
@@ -1229,7 +1309,7 @@ def test_credential_rejection_counts_are_scanned_and_do_not_echo_private_records
         b"noise " + secret + b"\n" + b"x" * 4096 + b"[rehearsal] noise\n",
         *CANDIDATES[:OPEN_INSTANCE], wrong,
         b"[rehearsal]\t" + secret + b"\n",
-        b"[rehearsal] " + b"x" * 557 + b"[rehearsal] " + secret + b"\n",
+        b"[rehearsal] " + b"x" * rehearsal.STEP_LINE_LIMIT + b"[rehearsal] " + secret + b"\n",
         b"[rehearsal] " + secret + b"\n", b"[rehearsal] truncated " + secret,
     ]))
     (Path(env["PRIVATE_DIR"]) / "voice.log").write_bytes(VOICE_PASS + secret + b"\n")
