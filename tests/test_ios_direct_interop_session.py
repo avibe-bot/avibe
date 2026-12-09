@@ -277,11 +277,15 @@ async def test_runner_reaps_residual_group_after_leader_exit(tmp_path, leader_st
         "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
     )
     leader_code = f'''
-import pathlib, subprocess, sys, time
+import os, pathlib, subprocess, sys, time
 child = subprocess.Popen([sys.executable, "-c", {child_code!r}, {str(ready)!r}])
 while not pathlib.Path({str(ready)!r}).exists():
     time.sleep(0.01)
-pathlib.Path({str(published)!r}).write_text(str(child.pid))
+# write_text creates the file before it writes: publish the complete file in one step,
+# so a reader that sees the name never sees it empty.
+staging = pathlib.Path({str(published)!r} + ".tmp")
+staging.write_text(str(child.pid))
+os.replace(staging, {str(published)!r})
 if {leader_state!r} == "already_exited":
     sys.exit(0)
 time.sleep(60)
