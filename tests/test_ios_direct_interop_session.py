@@ -175,13 +175,28 @@ for line in sys.stdin:
                 await asyncio.sleep(0.01)
         # The serving task is already in Case.close -> Sidecar.close. Closing
         # the host cancels that task; also cancel Host.close itself twice.
+        close_entered = asyncio.Event()
+        resume_close = asyncio.Event()
+        real_close = supervisor._close
+
+        async def held_close():
+            close_entered.set()
+            await resume_close.wait()
+            await real_close()
+
+        monkeypatch.setattr(supervisor, "_close", held_close)
         closing = asyncio.create_task(supervisor.close())
-        await asyncio.sleep(0.01)
-        closing.cancel()
-        await asyncio.sleep(0.01)
-        closing.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.wait_for(asyncio.shield(closing), 12)
+        try:
+            async with asyncio.timeout(12):
+                await close_entered.wait()
+                closing.cancel()
+                # The first cancellation wakes the shield join before this callback.
+                asyncio.get_running_loop().call_soon(closing.cancel)
+                asyncio.get_running_loop().call_soon(resume_close.set)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(closing)
+        finally:
+            resume_close.set()
         process = cases[0].sidecar.process
         assert process.returncode is not None, "recorded sidecar PID survived cancelled cleanup"
         assert process.returncode == -signal.SIGKILL
