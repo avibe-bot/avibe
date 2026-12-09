@@ -472,7 +472,8 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert desktop_step["run"].splitlines() == ["npm ci", "npm run build"]
     assert checks["steps"].index(desktop_step) > checks["steps"].index(ui_check_steps[0])
     # Static checks and Vitest run independently. Only the former is in MG_THIN.
-    shared = "\n".join(step["run"] for step in ui_check_steps).splitlines()
+    shared_text = "\n".join(step["run"] for step in ui_check_steps)
+    shared = [line.strip() for line in shared_text.splitlines()]
     assert "npm ci" in shared
     vitest = jobs["ui-tests"]
     assert vitest["strategy"]["matrix"]["shard"] == "${{ fromJSON(needs.changes.outputs.ui_test_shards) }}"
@@ -483,14 +484,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert not vitest["strategy"]["fail-fast"] and not vitest.get("continue-on-error")
     assert "ui-tests" in jobs["fast-gate"]["needs"]
     assert all(not step.get("if") and not step.get("continue-on-error") for step in vitest["steps"])
-    test_commands = [line.strip() for step in vitest["steps"] for line in step.get("run", "").splitlines()]
-    check_commands = shared + test_commands
+    test_text = "\n".join(step.get("run", "") for step in vitest["steps"])
+    check_text = f"{shared_text}\n{test_text}"
     build_commands = "\n".join(step["run"] for step in build_steps).splitlines()
     for command in (
         "npm run validate:theme", "npm run lint", "npm run typecheck:tests",
-        "npm run typecheck:design", "npm run typecheck:e2e", "npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}",
+        "npm run typecheck:design", "npm run typecheck:e2e", "npm run test:dev-event-proxy",
+        'node scripts/ci_vitest_shard.mjs --shard "${UI_TEST_SHARD}" --total "${UI_TEST_TOTAL}" --run',
     ):
-        assert check_commands.count(command) == 1
+        assert check_text.count(command) == 1
         assert command not in build_commands
     # Suites no browser lane runs are type-checked only through this script.
     ui_scripts = json.loads((ROOT / "ui/package.json").read_text(encoding="utf-8"))["scripts"]
@@ -3743,3 +3745,213 @@ def test_python_tia_runtime_telemetry_artifact_is_master_only_and_ungated_on_prs
     for gate in ("fast-gate", "sensitive-proof", "unit-tests", "master-full-backstop"):
         needs = jobs[gate].get("needs", [])
         assert "publish-python-tia-map" not in ([needs] if isinstance(needs, str) else needs)
+
+
+@pytest.mark.parametrize(
+    "failing_script",
+    [
+        None,
+        "validate:theme",
+        "typecheck:tests",
+        "typecheck:design",
+        "test:dev-event-proxy",
+        "lint",
+        "typecheck:e2e",
+    ],
+)
+def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
+    tmp_path: Path,
+    failing_script: str | None,
+) -> None:
+    """Every static check in ui-checks (static) runs and fails closed without swallowing errors."""
+    bash = shutil.which("bash")
+    assert bash, "ui-checks runs with bash on ubuntu-latest"
+    step, = [
+        s for s in _jobs()["ui-checks"]["steps"]
+        if s.get("name") == "Validate UI types and static contracts"
+    ]
+    script_body = step["run"]
+    subprocess.run([bash, "-n"], input=script_body, text=True, check=True)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log_file = tmp_path / "npm-calls.log"
+    fake_npm = fake_bin / "npm"
+    fake_npm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(log_file))}\n'
+        'if [ "$1" = "run" ] && [ "${2:-}" = "validate:theme" ]; then\n'
+        '  echo "THEME_OUTPUT_MARKER"\n'
+        "fi\n"
+        'if [ "$1" = "run" ] && [ "${2:-}" = "${FAIL_SCRIPT:-}" ]; then\n'
+        '  echo "FAILING_${2}" >&2\n'
+        "  exit 17\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_npm.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "FAIL_SCRIPT": failing_script or "",
+    }
+    res = subprocess.run(
+        [bash, "-e", "-c", script_body],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert "THEME_OUTPUT_MARKER" in res.stdout
+    called = log_file.read_text(encoding="utf-8").splitlines()
+    if failing_script is None:
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert set(called) == {
+            "ci",
+            "run validate:theme",
+            "run typecheck:tests",
+            "run typecheck:design",
+            "run test:dev-event-proxy",
+            "run lint",
+            "run typecheck:e2e",
+        }
+    else:
+        assert res.returncode != 0, f"Expected failure when {failing_script} fails"
+        assert f"FAILING_{failing_script}" in (res.stdout + res.stderr)
+
+
+def test_manifest_consistency_lanes_run_concurrently_and_fail_closed(tmp_path: Path) -> None:
+    """manifest-consistency runs its 15 contract files in parallel with strict fail-closed checks."""
+    mc_steps = _jobs()["manifest-consistency"]["steps"]
+    exercise_step, = [
+        s for s in mc_steps
+        if s.get("name") == "Exercise routing, required contexts and workflow contracts"
+    ]
+    run_cmd = exercise_step["run"]
+    assert "scripts/ci_manifest_consistency_lanes.py" in run_cmd
+    assert "--workers 4" in run_cmd
+    assert "-k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'" in run_cmd
+    for expected_file in (
+        "tests/test_ci_scope.py",
+        "tests/test_ci_manifest_guard.py",
+        "tests/test_ci_native_pr_tests.py",
+        "tests/test_ci_rc_candidate_full.py",
+        "tests/test_ci_release_backstop.py",
+        "tests/test_ci_docs_only.py",
+        "tests/test_ci_scenario_evidence.py",
+        "tests/test_ios_method_gate.py",
+        "tests/test_ios_candidate_proof.py",
+        "tests/test_ios_workflow_shell_syntax.py",
+        "tests/test_testflight_source_gate.py",
+        "tests/test_workflow_call_permissions.py",
+        "tests/test_workflow_runner_isolation.py",
+        "tests/test_repository_guidance.py",
+        "tests/test_ci_pipeline.py",
+    ):
+        assert expected_file in run_cmd, expected_file
+
+    # Exercise true concurrency + unique JUnit XML + fail-closed behaviors in an isolated directory.
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    barrier_dir = tmp_path / "barrier"
+    barrier_src = (
+        "import pathlib, time\n"
+        f"BARRIER = pathlib.Path({str(barrier_dir)!r})\n"
+        "def test_meet():\n"
+        "    BARRIER.mkdir(exist_ok=True)\n"
+        "    (BARRIER / '{me}').touch()\n"
+        "    deadline = time.monotonic() + 10\n"
+        "    while not (BARRIER / '{other}').exists():\n"
+        "        assert time.monotonic() < deadline, 'sibling worker never ran concurrently'\n"
+        "        time.sleep(0.05)\n"
+    )
+    (tdir / "test_a.py").write_text(barrier_src.format(me="a", other="b"), encoding="utf-8")
+    (tdir / "test_b.py").write_text(barrier_src.format(me="b", other="a"), encoding="utf-8")
+    (tdir / "test_skip.py").write_text(
+        "import pytest\ndef test_ok():\n    assert True\ndef test_s():\n    pytest.skip('platform')\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_fail.py").write_text("def test_boom():\n    assert False\n", encoding="utf-8")
+    (tdir / "test_empty.py").write_text("def test_filtered():\n    assert True\n", encoding="utf-8")
+
+    runner = str(ROOT / "scripts/ci_manifest_consistency_lanes.py")
+    base_env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""}
+
+    # 1. Parallel execution succeeds and emits unique JUnit XML files when AVIBE_CI_JUNIT_DIR is set.
+    junit_dir = tmp_path / "junit"
+    ok_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/test_a.py", "tests/test_b.py", "tests/test_skip.py"],
+        cwd=tmp_path,
+        env={**base_env, "AVIBE_CI_JUNIT_DIR": str(junit_dir)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+    assert "PASS 3/3 target(s)" in ok_res.stdout
+    assert len(list(junit_dir.glob("*.xml"))) == 3
+
+    # 2. Assertion failure fails closed.
+    fail_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/test_a.py", "tests/test_b.py", "tests/test_fail.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert fail_res.returncode == 1
+    assert "tests/test_fail.py" in fail_res.stderr
+
+    # 3. --fail-on-skip rejects skipped tests.
+    skip_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "--fail-on-skip", "tests/test_skip.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert skip_res.returncode == 1
+    assert "disallowed skip" in (skip_res.stdout + skip_res.stderr)
+
+    # 4. Target whose tests are all deselected fails closed (pytest exit code 5 / zero passed).
+    empty_res = subprocess.run(
+        [sys.executable, runner, "--workers", "1", "-k", "not filtered", "tests/test_empty.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert empty_res.returncode == 1
+
+    # 5. Duplicate or missing target fails closed with exit code 2.
+    dup_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/test_skip.py", "tests/test_skip.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert dup_res.returncode == 2
+    missing_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/does_not_exist.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert missing_res.returncode == 2
