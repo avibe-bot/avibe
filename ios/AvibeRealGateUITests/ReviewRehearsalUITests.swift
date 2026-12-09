@@ -3571,14 +3571,24 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return ((.failed, .newConversationUnavailable), diag)
         }
         guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        // Phase 1: lookup loop bounded by one shared absolute monotonic 15s deadline + fixed
+        // strict-issue baseline. `lookupActive` is threaded into `locateOpenConversationCenterNewButton`
+        // and re-checked after every read, before committing a sample, and immediately before
+        // initiating `center.tap()`. If a synchronous tap initiated before `lookupDeadline` returns
+        // late without a strict issue, `plusTapReturned` records `.true` and `sheetReady` gets its
+        // own independent 15s window.
+        let lookupDeadline = ProcessInfo.processInfo.systemUptime + 15
+        let lookupActive: () -> Bool = {
+            self.issueCount == baseline && ProcessInfo.processInfo.systemUptime < lookupDeadline
+        }
         var lastCompleteLookupSample: OpenConversationLookupSample?
         var centerTapped = false
         var plusTapReturned: RehearsalTriState = .unknown
         var abortLookupEarly = false
-        _ = awaitCondition(15, abort: { self.issueCount != baseline || abortLookupEarly }) {
-            guard self.issueCount == baseline else { return false }
-            if self.text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists {
-                guard self.issueCount == baseline else { return false }
+        while lookupActive() && !abortLookupEarly {
+            let noProject = text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists
+            guard lookupActive() else { break }
+            if noProject {
                 lastCompleteLookupSample = OpenConversationLookupSample(
                     navContainers: 0,
                     inboxItems: 0,
@@ -3589,29 +3599,35 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     lastUnmet: .noProject
                 )
                 abortLookupEarly = true
-                return false
+                break
             }
-            guard self.issueCount == baseline,
-                  let probe = self.locateOpenConversationCenterNewButton(
-                      in: app,
-                      web: web,
-                      shouldContinue: { self.issueCount == baseline }
-                  ),
-                  self.issueCount == baseline else {
-                return false
+            guard let probe = locateOpenConversationCenterNewButton(
+                in: app,
+                web: web,
+                shouldContinue: lookupActive
+            ), lookupActive() else {
+                // Deadline expired or strict issue occurred mid-probe: discard incomplete/late
+                // sample and retain any prior complete in-budget sample.
+                break
+            }
+            if let center = probe.target {
+                // Re-check deadline & strict-issue baseline immediately before committing the
+                // winning route and initiating tap so expiry right before tap never commits a
+                // `lookup_path != none` sample with `center_tapped=false`.
+                guard lookupActive() else { break }
+                lastCompleteLookupSample = probe.sample
+                centerTapped = true
+                plusTapReturned = .false
+                center.tap()
+                guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+                plusTapReturned = .true
+                break
             }
             lastCompleteLookupSample = probe.sample
-            guard let center = probe.target, self.issueCount == baseline else {
-                return false
+            let remaining = lookupDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 && issueCount == baseline {
+                Thread.sleep(forTimeInterval: min(0.4, remaining))
             }
-            centerTapped = true
-            plusTapReturned = .false
-            center.tap()
-            guard self.issueCount == baseline else {
-                return false
-            }
-            plusTapReturned = .true
-            return true
         }
         guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
         guard centerTapped, plusTapReturned == .true else {
@@ -3636,20 +3652,33 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             )
             return ((.failed, .newConversationUnavailable), diag)
         }
-        // `NewSessionSheet` automatically selects `projects[0]` and the default agent once loaded;
-        // if no project is available or loading fails, fail closed instead of guessing.
+        // Phase 2: `NewSessionSheet` readiness bounded by its own independent shared absolute
+        // monotonic 15s deadline + fixed strict-issue baseline (`NewSessionSheet` automatically
+        // selects `projects[0]` and the default agent once loaded; fail closed on any doubt).
+        let sheetDeadline = ProcessInfo.processInfo.systemUptime + 15
+        let sheetActive: () -> Bool = {
+            self.issueCount == baseline && ProcessInfo.processInfo.systemUptime < sheetDeadline
+        }
         var lastCompleteSheetSample: NewSessionSheetState?
-        let sheetReady = awaitCondition(15, abort: { self.issueCount != baseline }) {
-            guard self.issueCount == baseline,
-                  let state = self.inspectNewSessionSheet(
-                      in: web,
-                      shouldContinue: { self.issueCount == baseline }
-                  ),
-                  self.issueCount == baseline else {
-                return false
+        var sheetReady = false
+        while sheetActive() && !sheetReady {
+            guard let state = inspectNewSessionSheet(
+                in: web,
+                shouldContinue: sheetActive
+            ), sheetActive() else {
+                // Deadline expired or strict issue occurred mid-probe: discard incomplete/late
+                // sample (even if `isReady` was true) and retain any prior complete sample.
+                break
             }
             lastCompleteSheetSample = state
-            return state.isReady
+            if state.isReady {
+                sheetReady = true
+                break
+            }
+            let remaining = sheetDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 && issueCount == baseline {
+                Thread.sleep(forTimeInterval: min(0.4, remaining))
+            }
         }
         guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
         if sheetReady {
