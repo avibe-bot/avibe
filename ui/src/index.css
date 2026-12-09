@@ -701,20 +701,22 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   /* Legacy alias for any page still using --bg-page directly. */
   --bg-page: var(--gradient-console);
 
-  /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay). */
-  --voice-target-halo-bg: rgba(210, 230, 255, 0.055);
-  --voice-disc-bg: rgba(255, 255, 255, 0.11);
-  --voice-disc-border: rgba(255, 255, 255, 0.24);
+  /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay).
+     Low-alpha glass tints let blurred conversation shapes read through clearly at rest
+     (no opaque fill or grey wash), while crisp specular inner rims keep each disc distinct. */
+  --voice-target-halo-bg: rgba(210, 230, 255, 0.03);
+  --voice-disc-bg: rgba(255, 255, 255, 0.07);
+  --voice-disc-border: rgba(255, 255, 255, 0.28);
   --voice-disc-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.28),
-    inset 0 -1px 2px rgba(0, 0, 0, 0.26),
-    0 8px 24px rgba(0, 0, 0, 0.34);
-  --voice-disc-cancel-bg: rgba(255, 107, 107, 0.14);
-  --voice-disc-cancel-border: rgba(255, 107, 107, 0.44);
-  --voice-disc-lock-bg: rgba(63, 224, 229, 0.12);
-  --voice-disc-lock-border: rgba(63, 224, 229, 0.42);
-  --voice-disc-send-bg: rgba(91, 255, 160, 0.18);
-  --voice-disc-warn-bg: rgba(251, 191, 36, 0.18);
+    inset 0 1px 1px rgba(255, 255, 255, 0.34),
+    inset 0 -1px 2px rgba(0, 0, 0, 0.28),
+    0 8px 24px rgba(0, 0, 0, 0.36);
+  --voice-disc-cancel-bg: rgba(255, 107, 107, 0.09);
+  --voice-disc-cancel-border: rgba(255, 107, 107, 0.48);
+  --voice-disc-lock-bg: rgba(63, 224, 229, 0.08);
+  --voice-disc-lock-border: rgba(63, 224, 229, 0.46);
+  --voice-disc-send-bg: rgba(91, 255, 160, 0.12);
+  --voice-disc-warn-bg: rgba(251, 191, 36, 0.12);
 }
 
 @media (prefers-color-scheme: light) {
@@ -894,19 +896,19 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --bot-selected-edge: #2ee6a6;
 
     /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay). */
-    --voice-target-halo-bg: rgba(255, 255, 255, 0.22);
-    --voice-disc-bg: rgba(255, 255, 255, 0.42);
-    --voice-disc-border: rgba(255, 255, 255, 0.85);
+    --voice-target-halo-bg: rgba(255, 255, 255, 0.08);
+    --voice-disc-bg: rgba(255, 255, 255, 0.18);
+    --voice-disc-border: rgba(255, 255, 255, 0.88);
     --voice-disc-shadow:
-      inset 0 1px 1px rgba(255, 255, 255, 0.94),
-      inset 0 -1px 2px rgba(8, 8, 18, 0.05),
-      0 8px 22px rgba(8, 8, 18, 0.11);
-    --voice-disc-cancel-bg: rgba(255, 236, 240, 0.44);
-    --voice-disc-cancel-border: rgba(225, 29, 72, 0.38);
-    --voice-disc-lock-bg: rgba(232, 250, 255, 0.44);
-    --voice-disc-lock-border: rgba(8, 145, 178, 0.38);
-    --voice-disc-send-bg: rgba(226, 252, 241, 0.48);
-    --voice-disc-warn-bg: rgba(254, 243, 199, 0.50);
+      inset 0 1px 1.5px rgba(255, 255, 255, 0.96),
+      inset 0 -1px 2px rgba(8, 8, 18, 0.06),
+      0 8px 24px rgba(8, 8, 18, 0.12);
+    --voice-disc-cancel-bg: rgba(255, 228, 234, 0.20);
+    --voice-disc-cancel-border: rgba(225, 29, 72, 0.42);
+    --voice-disc-lock-bg: rgba(220, 248, 255, 0.20);
+    --voice-disc-lock-border: rgba(8, 145, 178, 0.42);
+    --voice-disc-send-bg: rgba(212, 252, 236, 0.24);
+    --voice-disc-warn-bg: rgba(254, 243, 199, 0.26);
   }
 }
 
@@ -1072,19 +1074,19 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
   /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay) -
      mirrors the prefers-color-scheme light block above. */
-  --voice-target-halo-bg: rgba(255, 255, 255, 0.22);
-  --voice-disc-bg: rgba(255, 255, 255, 0.42);
-  --voice-disc-border: rgba(255, 255, 255, 0.85);
+  --voice-target-halo-bg: rgba(255, 255, 255, 0.08);
+  --voice-disc-bg: rgba(255, 255, 255, 0.18);
+  --voice-disc-border: rgba(255, 255, 255, 0.88);
   --voice-disc-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.94),
-    inset 0 -1px 2px rgba(8, 8, 18, 0.05),
-    0 8px 22px rgba(8, 8, 18, 0.11);
-  --voice-disc-cancel-bg: rgba(255, 236, 240, 0.44);
-  --voice-disc-cancel-border: rgba(225, 29, 72, 0.38);
-  --voice-disc-lock-bg: rgba(232, 250, 255, 0.44);
-  --voice-disc-lock-border: rgba(8, 145, 178, 0.38);
-  --voice-disc-send-bg: rgba(226, 252, 241, 0.48);
-  --voice-disc-warn-bg: rgba(254, 243, 199, 0.50);
+    inset 0 1px 1.5px rgba(255, 255, 255, 0.96),
+    inset 0 -1px 2px rgba(8, 8, 18, 0.06),
+    0 8px 24px rgba(8, 8, 18, 0.12);
+  --voice-disc-cancel-bg: rgba(255, 228, 234, 0.20);
+  --voice-disc-cancel-border: rgba(225, 29, 72, 0.42);
+  --voice-disc-lock-bg: rgba(220, 248, 255, 0.20);
+  --voice-disc-lock-border: rgba(8, 145, 178, 0.42);
+  --voice-disc-send-bg: rgba(212, 252, 236, 0.24);
+  --voice-disc-warn-bg: rgba(254, 243, 199, 0.26);
 }
 
 /* The system asks for more contrast: a field's and a card's edge come back as
@@ -1964,18 +1966,18 @@ pre,
    Root that cuts off `backdrop-filter` from the conversation underneath. */
 .voice-target-halo {
   position: absolute;
-  inset: -32px;
+  inset: -34px;
   border-radius: 9999px;
   pointer-events: none;
   background: var(--voice-target-halo-bg);
-  -webkit-backdrop-filter: blur(12px) saturate(160%);
-  backdrop-filter: blur(12px) saturate(160%);
+  -webkit-backdrop-filter: blur(8px) saturate(160%);
+  backdrop-filter: blur(8px) saturate(160%);
   --voice-target-halo-mask: radial-gradient(
     closest-side,
-    #000 54%,
-    rgb(0 0 0 / 0.78) 68%,
-    rgb(0 0 0 / 0.42) 81%,
-    rgb(0 0 0 / 0.14) 92%,
+    #000 50%,
+    rgb(0 0 0 / 0.72) 66%,
+    rgb(0 0 0 / 0.36) 80%,
+    rgb(0 0 0 / 0.10) 92%,
     transparent 100%
   );
   -webkit-mask-image: var(--voice-target-halo-mask);
@@ -1987,8 +1989,8 @@ pre,
   background: var(--voice-disc-bg);
   border: 1px solid var(--voice-disc-border);
   box-shadow: var(--voice-disc-shadow);
-  -webkit-backdrop-filter: blur(16px) saturate(180%);
-  backdrop-filter: blur(16px) saturate(180%);
+  -webkit-backdrop-filter: blur(10px) saturate(185%);
+  backdrop-filter: blur(10px) saturate(185%);
 }
 .voice-target-disc-cancel {
   background: var(--voice-disc-cancel-bg);
@@ -2009,19 +2011,19 @@ pre,
   box-shadow: var(--voice-disc-shadow), var(--shadow-glow-md-gold);
 }
 .voice-target-disc-active-cancel {
-  background: color-mix(in srgb, var(--destructive) 26%, var(--voice-disc-bg));
+  background: color-mix(in srgb, var(--destructive) 32%, var(--voice-disc-bg));
   border: 2px solid var(--destructive);
-  box-shadow: var(--voice-disc-shadow), 0 8px 24px color-mix(in srgb, var(--destructive) 28%, transparent);
+  box-shadow: var(--voice-disc-shadow), 0 8px 28px color-mix(in srgb, var(--destructive) 36%, transparent);
 }
 .voice-target-disc-active-lock {
-  background: color-mix(in srgb, var(--cyan) 24%, var(--voice-disc-bg));
+  background: color-mix(in srgb, var(--cyan) 30%, var(--voice-disc-bg));
   border: 2px solid var(--cyan);
-  box-shadow: var(--voice-disc-shadow), 0 8px 24px color-mix(in srgb, var(--cyan) 26%, transparent);
+  box-shadow: var(--voice-disc-shadow), 0 8px 28px color-mix(in srgb, var(--cyan) 34%, transparent);
 }
 .voice-target-disc-active-edit {
-  background: color-mix(in srgb, var(--foreground) 16%, var(--voice-disc-bg));
-  border: 2px solid color-mix(in srgb, var(--foreground) 72%, transparent);
-  box-shadow: var(--voice-disc-shadow);
+  background: color-mix(in srgb, var(--foreground) 22%, var(--voice-disc-bg));
+  border: 2px solid color-mix(in srgb, var(--foreground) 78%, transparent);
+  box-shadow: var(--voice-disc-shadow), 0 8px 24px color-mix(in srgb, var(--foreground) 18%, transparent);
 }
 /* The cancel target (a 56px ×, 8px gap, a 16px hint line) has one halo made of two ellipses
    joined: one around the ×, set a little above it and wide, so the page's header beside and above

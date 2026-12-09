@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { MobileBotCenter } from '../../src/components/MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from '../../src/components/voice/MainBotVoice';
+import { VoiceArcOverlay } from '../../src/components/voice/VoiceArcOverlay';
+import { fallbackVoiceArc, viewportArcRoot } from '../../src/components/voice/voiceArc';
 import { VoiceCard } from '../../src/components/voice/VoiceCard';
 import { useHoldToTalk } from '../../src/components/voice/useHoldToTalk';
 import { BotHoldProvider } from '../../src/components/workbench/bots/BotHold';
@@ -271,6 +273,42 @@ function VoiceCardHeaderHarness() {
   );
 }
 
+/** Isolated hold-to-talk frosted glass harness (`?surface=glass&theme=light|dark&phase=recording|locked|armed`)
+ *  rendered over dense high-contrast conversation text at 390×844 so both Chromium and WebKit
+ *  can assert Backdrop-Root freedom and Chromium can verify live backdrop-filter blur pixels. */
+function VoiceGlassHarness() {
+  const params = new URLSearchParams(location.search);
+  const theme = params.get('theme') === 'light' ? 'light' : 'dark';
+  const rawPhase = params.get('phase');
+  const phase = rawPhase === 'locked' || rawPhase === 'armed' ? rawPhase : 'recording';
+  const over = phase === 'armed' ? 'cancel' : 'home';
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+  const geo = fallbackVoiceArc('composer', viewportArcRoot());
+  return (
+    <div data-theme={theme} className="min-h-dvh w-[390px] bg-background p-4 text-[15px] leading-relaxed text-foreground">
+      <div className="space-y-3 pt-44">
+        {Array.from({ length: 12 }, (_, idx) => (
+          <div key={idx} className="rounded-2xl border border-mint/25 bg-mint-soft/40 p-3 font-semibold text-foreground">
+            明白，已把 avault 签名与密钥边界相关的提交单独分组，并在每一条后面附上本地回归记录与影响范围说明，方便你直接对照检查。
+          </div>
+        ))}
+      </div>
+      <VoiceArcOverlay
+        geo={geo}
+        phase={phase}
+        over={over}
+        pointer="touch"
+        seconds={8}
+        heard
+        card={<VoiceCard to={{ name: '首席安全官' }} phase={phase} text="令牌刷新那条先修吧" seconds={8} />}
+        dialogLabel="Voice glass check"
+      />
+    </div>
+  );
+}
+
 const params = new URLSearchParams(location.search);
 const surface = params.get('surface');
 if (params.get('lang') === 'zh') await i18n.changeLanguage('zh');
@@ -279,13 +317,15 @@ await loadDeferredParts();
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ToastProvider>
-      {surface === 'card-header'
-        ? <VoiceCardHeaderHarness />
-        : surface === 'center'
-          ? <MainBotCenterHarness />
-          : surface === 'strip'
-            ? <BotStripHarness />
-            : <VoiceShortcutHarness />}
+      {surface === 'glass'
+        ? <VoiceGlassHarness />
+        : surface === 'card-header'
+          ? <VoiceCardHeaderHarness />
+          : surface === 'center'
+            ? <MainBotCenterHarness />
+            : surface === 'strip'
+              ? <BotStripHarness />
+              : <VoiceShortcutHarness />}
     </ToastProvider>
   </StrictMode>,
 );

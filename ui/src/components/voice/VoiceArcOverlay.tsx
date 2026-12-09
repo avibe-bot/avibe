@@ -227,7 +227,11 @@ export function VoiceArcOverlay({
                     : key === 'lock'
                       ? 'voice-target-disc-lock text-foreground'
                       : 'text-foreground',
-                dimmed && 'opacity-50',
+                // Never put `opacity < 1` on the `.voice-target-disc` glass shell itself:
+                // doing so creates a WebKit Backdrop Root and makes untargeted discs read
+                // as "more glass" than resting ones. Instead keep the glass shell intact and
+                // gently step back scale + foreground ink when another target is armed.
+                dimmed && 'scale-[0.94]',
                 editDisabled && 'opacity-40',
               );
 
@@ -238,6 +242,8 @@ export function VoiceArcOverlay({
                   : key === 'lock'
                     ? 'text-cyan-ink'
                     : 'text-foreground';
+
+              const labelTone = dimmed ? 'opacity-65' : undefined;
 
               if (isTapMode) {
                 return (
@@ -253,8 +259,8 @@ export function VoiceArcOverlay({
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
                     <span className={faceClass}>
-                      <span className={iconTone}>{icon}</span>
-                      <span>{label}</span>
+                      <span className={clsx(iconTone, labelTone)}>{icon}</span>
+                      <span className={labelTone}>{label}</span>
                     </span>
                   </button>
                 );
@@ -270,8 +276,8 @@ export function VoiceArcOverlay({
                 >
                   <span className="voice-target-halo" aria-hidden="true" />
                   <div className={faceClass}>
-                    <span className={iconTone}>{icon}</span>
-                    <span>{label}</span>
+                    <span className={clsx(iconTone, labelTone)}>{icon}</span>
+                    <span className={labelTone}>{label}</span>
                   </div>
                 </div>
               );
