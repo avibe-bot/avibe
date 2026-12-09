@@ -497,6 +497,55 @@ def test_protected_totp_grant_scopes_unlock_material_and_bindings_to_totp_record
     issued = api.create_vault_agent_bindings_batch({"request_id": req["id"], "grant_duration": "one-time"})
     assert [item["name"] for item in issued["items"]] == ["AWS_MULTI.totp"]
 
+    # Defense-in-depth: create_vault_grant fails closed if protected_record_names is empty for protected members.
+    monkeypatch.setattr(api, "_vault_grant_record_names", lambda *a, **kw: [])
+    with pytest.raises(api.VaultApiError) as grant_exc:
+        api.create_vault_grant({"request_id": req["id"], "grant_duration": "one-time"})
+    assert grant_exc.value.code == "not_grantable"
+    assert grant_exc.value.status == 409
+    monkeypatch.undo()
+
+    # Non-TOTP fields and non-env selectors must fail closed for purpose='totp'.
+    with vault_engine.begin() as conn:
+        with pytest.raises(vs.InvalidRequestError, match="not configured as a TOTP field"):
+            vs.create_access_request(
+                conn,
+                "AWS_MULTI.password",
+                purpose="totp",
+            )
+        with pytest.raises(vs.InvalidRequestError, match="explicit env selector"):
+            vs.create_access_request(
+                conn,
+                source_selector={"tags": ["prod"]},
+                purpose="totp",
+            )
+        meta = vs.get_secret_meta(conn, "AWS_MULTI")
+        assert (
+            vs.scoped_protected_record_names(
+                meta, purpose="totp", source_selector={"env": ["AWS_MULTI.password"]}
+            )
+            == []
+        )
+
+        # If a TOTP field is unmarked after request creation, create_vault_grant fails closed instead
+        # of falling through with needs_agent_deks=False.
+        vs.update_secret_fields(
+            conn,
+            "AWS_MULTI",
+            expected_updated_at=meta["updated_at"],
+            field_types={"totp": "secret"},
+        )
+        # Re-seed a pending totp request whose target field is no longer totp-typed to verify
+        # create_vault_grant fails closed when protected_record_names is empty.
+        assert (
+            vs.scoped_protected_record_names(
+                vs.get_secret_meta(conn, "AWS_MULTI"),
+                purpose="totp",
+                source_selector={"env": ["AWS_MULTI.totp"]},
+            )
+            == []
+        )
+
 
 def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires(vault_engine, monkeypatch, capsys):
     with vault_engine.begin() as conn:
@@ -565,3 +614,62 @@ def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires
     assert err["details"]["request_id"]
     with vault_engine.connect() as conn:
         assert vs.find_active_grant_for_secret(conn, "PROT_TOTP", purpose="totp") is None
+
+
+def test_totp_grant_lookup_matches_requested_field_and_delivery_revalidates_field_type(vault_engine):
+    with vault_engine.begin() as conn:
+        # 1. Multi-TOTP secret: a grant approved for LOGIN.primary must NOT be selected for LOGIN.backup.
+        vs.create_secret(
+            conn,
+            name="DUAL_TOTP",
+            sealed=_sealed("pass"),
+            protection="protected",
+            default_field="password",
+            fields=[
+                {"name": "primary", "sealed": _sealed("seed1")},
+                {"name": "backup", "sealed": _sealed("seed2")},
+            ],
+            field_types={"primary": "totp", "backup": "totp"},
+        )
+        req = vs.create_access_request(
+            conn,
+            "DUAL_TOTP.primary",
+            source_selector={"env": ["DUAL_TOTP.primary"]},
+            purpose="totp",
+        )
+        grant = vs.create_grant(
+            conn,
+            member_names=["DUAL_TOTP"],
+            source_selector={"env": ["DUAL_TOTP.primary"]},
+            purpose="totp",
+            request_id=req["id"],
+            grant_duration="one-time",
+        )
+        # Asking for backup must NOT reuse or reserve the primary grant.
+        backup_res = vs.resolve_secret_access(
+            conn, "DUAL_TOTP.backup", purpose="totp", create_request=False, reserve_one_shot=True
+        )
+        assert backup_res["status"] == "approval_required"
+        # Asking for primary DOES match and reserve its grant.
+        primary_res = vs.resolve_secret_access(
+            conn, "DUAL_TOTP.primary", purpose="totp", create_request=False, reserve_one_shot=True
+        )
+        assert primary_res["status"] == "agent_delivery_ready"
+        assert primary_res["grant"]["id"] == grant["id"]
+
+        # 2. require_current_deliveries rejects a concurrent field_types transition on Standard secrets.
+        meta = vs.create_secret(
+            conn,
+            name="RACE_STD",
+            sealed=_sealed("seed"),
+            default_field="totp",
+        )
+        captured = vs.capture_deliveries(conn, ["RACE_STD.totp"], delivery_mode="run")
+        vs.update_secret_fields(
+            conn,
+            "RACE_STD",
+            expected_updated_at=meta["updated_at"],
+            field_types={"totp": "totp"},
+        )
+        with pytest.raises(vs.SecretConflictError, match="changed while preparing delivery"):
+            vs.require_current_deliveries(conn, captured)

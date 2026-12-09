@@ -5989,6 +5989,8 @@ def create_vault_grant(payload: dict) -> dict:
             member, purpose=purpose, source_selector=source_selector
         )
     }
+    if protected_member_names and not protected_record_names:
+        raise VaultApiError("grant has no grantable protected records", code="not_grantable", status=409)
     needs_agent_deks = bool(protected_record_names)
     binding_grant_expires_at: str | None = None
     binding_operation_ttl_seconds: int | None = None

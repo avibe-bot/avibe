@@ -1052,10 +1052,17 @@ def scoped_protected_record_names(
     secret_name = str(secret.get("name") or "")
     if isinstance(secret.get("fields"), list):
         default_field = str(secret.get("default_field") or _default_field_name(secret))
+        raw_fields = [str(f) for f in secret["fields"]]
         all_records = secret_record_names(secret)
+        record_field_pairs = [
+            (secret_name if f == default_field else f"{secret_name}.{f}", f)
+            for f in raw_fields
+        ]
     else:
         default_field = _default_field_name(secret)
-        all_records = [str(entry["name"]) for entry in _record_entries(secret)]
+        entries = _record_entries(secret)
+        all_records = [str(entry["name"]) for entry in entries]
+        record_field_pairs = [(str(entry["name"]), str(entry["field"])) for entry in entries]
     if purpose != "totp":
         return all_records
     if not isinstance(source_selector, dict):
@@ -1063,7 +1070,11 @@ def scoped_protected_record_names(
     env_specs = source_selector.get("env")
     if not isinstance(env_specs, list) or not env_specs:
         return []
-    allowed = set(all_records)
+    allowed = {
+        rec_name
+        for rec_name, fname in record_field_pairs
+        if field_type_for(secret, fname) == "totp"
+    }
     selected: list[str] = []
     for raw_spec in env_specs:
         if not isinstance(raw_spec, str):
@@ -6134,6 +6145,7 @@ def require_current_deliveries(conn: Connection, deliveries: list[CapturedDelive
             current.identity != identity
             or current.envelope != previous.envelope
             or any(current.metadata[key] != previous.metadata[key] for key in ("kind", "protection", "policy"))
+            or field_type_for(current.metadata, identity.field) != field_type_for(previous.metadata, identity.field)
         ):
             raise SecretConflictError(f"secret {identity.name!r} changed while preparing delivery; retry before handoff")
 
@@ -6694,6 +6706,16 @@ def create_access_request(
     )
     default_selector = {"env": [name]} if name else None
     selector = _source_selector_payload(source_selector or default_selector)
+    if purpose == "totp":
+        if selector.get("tags") or selector.get("env_from") or not selector.get("env"):
+            raise InvalidRequestError("totp access requests require an explicit env selector for a TOTP field")
+        for raw_spec in selector["env"]:
+            _env_alias, record_ref = _parse_env_selector(str(raw_spec))
+            ref_row, ref_entry = _resolve_record_ref(conn, record_ref, user_context=context, delivery_mode="totp")
+            if field_type_for(ref_row, str(ref_entry["field"])) != "totp":
+                raise InvalidRequestError(
+                    f"field '{ref_row['name']}.{ref_entry['field']}' is not configured as a TOTP field"
+                )
     rows = _request_member_rows_for_selector(conn, source_selector=selector, user_context=context)
     protected_delivery_names = _protected_delivery_names(delivery_payload)
     if protected_delivery_names:
@@ -8443,6 +8465,7 @@ def find_active_grant_for_secret(
     *,
     session_id: str | None = None,
     purpose: str | None = None,
+    record_name: str | None = None,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     reserve_one_shot: bool = False,
 ) -> dict[str, Any] | None:
@@ -8451,6 +8474,7 @@ def find_active_grant_for_secret(
         [secret_name],
         session_id=session_id,
         purpose=purpose,
+        record_names=[record_name] if record_name else None,
         cache=cache,
         reserve_one_shot=reserve_one_shot,
     )
@@ -8546,6 +8570,7 @@ def find_active_grant_for_secrets(
     *,
     session_id: str | None = None,
     purpose: str | None = None,
+    record_names: list[str] | None = None,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     reserve_one_shot: bool = False,
 ) -> dict[str, Any] | None:
@@ -8553,6 +8578,7 @@ def find_active_grant_for_secrets(
     requested = {str(name) for name in secret_names if str(name)}
     if not requested:
         return None
+    requested_records = {str(name) for name in (record_names or []) if str(name)}
     query = select(vault_grants).where(
         vault_grants.c.status.in_(ACTIVE_GRANT_STATES),
         or_(vault_grants.c.session_id.is_(None), vault_grants.c.session_id == session_id),
@@ -8560,16 +8586,28 @@ def find_active_grant_for_secrets(
     if purpose is not None:
         query = query.where(vault_grants.c.purpose == purpose)
     rows = [dict(row) for row in conn.execute(query).mappings()]
+    secret_rows = {name: _require_row(conn, name) for name in requested} if rows else {}
     candidates: list[tuple[bool, int, str, str, dict[str, Any]]] = []
     for row in rows:
         members = _loads(row.get("member_snapshot")) or []
         member_set = {str(name) for name in members if isinstance(name, str) and name}
         if not requested.issubset(member_set):
             continue
+        if purpose == "totp" and requested_records:
+            grant_selector = _loads(row.get("source_selector"))
+            covered_records = {
+                rec
+                for srow in secret_rows.values()
+                for rec in scoped_protected_record_names(
+                    srow, purpose="totp", source_selector=grant_selector
+                )
+            }
+            if not requested_records.issubset(covered_records):
+                continue
         payload = _grant_payload(conn, row, cache=cache)
         if payload.get("one_shot") is True and row.get("status") != "active":
             continue
-        standard_only = all(_require_row(conn, name).get("protection") == "standard" for name in requested)
+        standard_only = all(secret_rows[name].get("protection") == "standard" for name in requested)
         candidates.append((
             standard_only or bool(payload.get("delivery_ready")),
             len(member_set),
@@ -8639,6 +8677,7 @@ def resolve_secret_access(
         secret_name,
         session_id=effective_session_id,
         purpose=purpose,
+        record_name=record_name if purpose == "totp" else None,
         cache=cache,
         reserve_one_shot=reserve_one_shot,
     )
