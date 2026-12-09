@@ -1270,3 +1270,142 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     assert "global invalidator drifted" in msg_inv
     assert "core/shared_unbounded.py" in msg_inv
     assert not out_path.exists()
+
+
+def test_runtime_map_preserves_ephemeral_sys_modules_and_spec_loader_callers(tmp_path: Path) -> None:
+    """Codex P1 regression: measured tests using patch.dict(sys.modules) or spec_from_file_location stay covered."""
+    repo, fanout_tests = _make_fanout_repo(tmp_path)
+    _write(repo, "core/ephemeral_mid.py", "from core.bounded_target import VAL\n")
+    _write(
+        repo,
+        "tests/test_ephemeral_patch_dict.py",
+        "import importlib, sys\n"
+        "from unittest.mock import patch\n"
+        "def load_mid():\n"
+        "    with patch.dict(sys.modules, {}):\n"
+        "        return importlib.import_module('core.ephemeral_mid')\n"
+        "def test_ephemeral():\n"
+        "    assert load_mid().VAL == 1\n",
+    )
+    _write(
+        repo,
+        "tests/test_ephemeral_importer.py",
+        "from tests.test_ephemeral_patch_dict import load_mid\n"
+        "def test_via_helper():\n"
+        "    assert load_mid().VAL == 1\n",
+    )
+    _write(
+        repo,
+        "tests/test_spec_loader.py",
+        "import importlib.util\n"
+        "def test_spec():\n"
+        "    spec = importlib.util.spec_from_file_location('ephemeral_mid', 'core/ephemeral_mid.py')\n"
+        "    assert spec is not None\n",
+    )
+    _write(
+        repo,
+        "tests/test_unrelated_sys_modules.py",
+        "import sys\n"
+        "from unittest.mock import patch\n"
+        "def test_other():\n"
+        "    with patch.dict(sys.modules, {}):\n"
+        "        assert True\n",
+    )
+    discovered = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+    # All three ephemeral-loader tests are measured, yet ABSENT from module_to_tests[core/bounded_target.py]
+    # (simulating end-of-file sys.modules restoration).
+    rt_map = _make_runtime_map(
+        discovered,
+        {"core/bounded_target.py": ["tests/test_runtime_hit.py"]},
+        unbounded=["core/hub.py"],
+        source_commit="e" * 40,
+    )
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/bounded_target.py"),
+        repo_root=repo,
+        runtime_map=rt_map,
+    )
+    assert plan.mode == "selected", plan.reason
+    selected = set(plan.selected_files)
+    assert "tests/test_runtime_hit.py" in selected
+    assert "tests/test_ephemeral_patch_dict.py" in selected
+    assert "tests/test_ephemeral_importer.py" in selected
+    assert "tests/test_spec_loader.py" in selected
+    assert "tests/test_unrelated_sys_modules.py" not in selected
+    assert not (selected & set(fanout_tests))
+
+
+def test_runtime_map_propagates_drift_through_shared_test_helpers(tmp_path: Path) -> None:
+    """Codex P2 regression: drift in a test file providing helpers propagates to its importing tests."""
+    repo, fanout_tests = _make_fanout_repo(tmp_path)
+    _write(
+        repo,
+        "tests/test_shared_helper_provider.py",
+        "from core.bounded_target import VAL\n"
+        "def helper_val():\n"
+        "    return VAL\n"
+        "def test_provider():\n"
+        "    assert helper_val() == 1\n",
+    )
+    _write(
+        repo,
+        "tests/test_shared_helper_consumer.py",
+        "from tests.test_shared_helper_provider import helper_val\n"
+        "def test_consumer():\n"
+        "    assert helper_val() == 1\n",
+    )
+    discovered = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+    rt_map = _make_runtime_map(
+        discovered,
+        {"core/bounded_target.py": ["tests/test_runtime_hit.py"]},
+        unbounded=["core/hub.py"],
+        source_commit="d" * 40,
+    )
+
+    # Provider drifted on master (newly importing bounded_target); consumer is unchanged and measured.
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/bounded_target.py"),
+        repo_root=repo,
+        runtime_map=rt_map,
+        drifted_files=("tests/test_shared_helper_provider.py",),
+    )
+    assert plan.mode == "selected", plan.reason
+    selected = set(plan.selected_files)
+    assert "tests/test_runtime_hit.py" in selected
+    assert "tests/test_shared_helper_provider.py" in selected
+    assert "tests/test_shared_helper_consumer.py" in selected
+    assert not (selected & set(fanout_tests))
+
+    # If a drifted shared test helper has > MAX_UNMEASURED_TESTS importing tests, fail closed to static AST (full here).
+    for idx in range(MAX_UNMEASURED_TESTS + 1):
+        _write(
+            repo,
+            f"tests/test_helper_fan_{idx:02d}.py",
+            "from tests.test_shared_helper_provider import helper_val\n"
+            "def test_c():\n"
+            "    assert helper_val() == 1\n",
+        )
+    discovered_many = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+    rt_map_many = _make_runtime_map(
+        discovered_many,
+        {"core/bounded_target.py": ["tests/test_runtime_hit.py"]},
+        unbounded=["core/hub.py"],
+        source_commit="d" * 40,
+    )
+    overflow_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/bounded_target.py"),
+        repo_root=repo,
+        runtime_map=rt_map_many,
+        drifted_files=("tests/test_shared_helper_provider.py",),
+    )
+    assert overflow_plan.mode == "full"
+    assert f"> {MAX_UNMEASURED_TESTS}" in overflow_plan.reason

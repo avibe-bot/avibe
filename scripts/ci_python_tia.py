@@ -368,6 +368,21 @@ def _reverse_closure(reverse: dict[str, set[str]], seeds: list[str] | tuple[str,
     return visited
 
 
+def _tests_only_reverse_closure(
+    reverse: dict[str, set[str]], seeds: list[str] | tuple[str, ...]
+) -> set[str]:
+    """Propagate reverse dependencies strictly within `tests/` (never crossing product docstrings)."""
+    visited: set[str] = set(seeds)
+    queue: deque[str] = deque(seeds)
+    while queue:
+        current = queue.popleft()
+        for dep in reverse.get(current, ()):
+            if dep.startswith("tests/") and dep not in visited:
+                visited.add(dep)
+                queue.append(dep)
+    return visited
+
+
 def _prepare_runtime_context(
     *,
     runtime_map: dict | None,
@@ -377,6 +392,7 @@ def _prepare_runtime_context(
     require_verified_fetch: bool,
     discovered_set: set[str],
     repo_root: Path,
+    reverse: dict[str, set[str]],
 ) -> tuple[_RuntimeMapContext | None, str | None]:
     raw_payload: object = runtime_map
     if raw_payload is None:
@@ -427,8 +443,12 @@ def _prepare_runtime_context(
     if not (measured_set & discovered_set):
         return None, "runtime map measured_test_files has zero overlap with repository tests"
 
-    drifted_unit_tests = {p for p in effective_drifted if is_unit_test_path(p) and p in discovered_set}
-    unmeasured_tests = (discovered_set - measured_set) | drifted_unit_tests
+    drifted_test_paths = {p for p in effective_drifted if is_unit_test_path(p)}
+    base_untrusted_tests = (discovered_set - measured_set) | drifted_test_paths
+    # Propagate drift/unmeasured status through test-to-test reverse edges so
+    # unchanged tests importing helpers from a drifted/unmeasured test file are
+    # also evaluated via static AST closure (and fail closed if > cap).
+    unmeasured_tests = _tests_only_reverse_closure(reverse, sorted(base_untrusted_tests)) & discovered_set
     if len(unmeasured_tests) > MAX_UNMEASURED_TESTS:
         return (
             None,
@@ -566,12 +586,71 @@ def _collect_repo_python_files(repo_root: Path) -> list[str]:
     return sorted(set(files))
 
 
-def build_reverse_dependency_graph(
+_READONLY_SYS_MODULES_METHODS = frozenset({"get", "values", "keys", "items"})
+_EPHEMERAL_LOADER_NAMES = frozenset({
+    "spec_from_file_location",
+    "run_path",
+    "run_module",
+})
+
+
+def _is_sys_modules_attr(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "modules"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+    )
+
+
+def _has_ephemeral_module_loader(tree: ast.AST) -> bool:
+    """Return True if AST mutates `sys.modules` or loads modules outside `sys.modules`.
+
+    End-of-file `sys.modules` telemetry can miss imports made inside
+    `patch.dict(sys.modules, ...)`, `monkeypatch.setitem/delitem(sys.modules, ...)`,
+    `importlib.util.spec_from_file_location`, or `runpy.run_path`/`run_module`.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name == "runpy" for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "runpy":
+                return True
+            if node.module == "sys" and any(alias.name in {"modules", "*"} for alias in node.names):
+                return True
+            if any(alias.name in _EPHEMERAL_LOADER_NAMES for alias in node.names):
+                return True
+        elif isinstance(node, ast.Attribute) and node.attr in _EPHEMERAL_LOADER_NAMES:
+            return True
+        elif isinstance(node, ast.Name) and node.id in _EPHEMERAL_LOADER_NAMES:
+            return True
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
+                    return True
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
+                    return True
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and _is_sys_modules_attr(node.func.value):
+                if node.func.attr not in _READONLY_SYS_MODULES_METHODS:
+                    return True
+            for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                if _is_sys_modules_attr(arg):
+                    return True
+                if isinstance(arg, ast.Constant) and arg.value == "sys.modules":
+                    return True
+    return False
+
+
+def _analyze_repo_python_graph(
     repo_root: Path,
     *,
     extra_target_files: tuple[str, ...] = (),
-) -> dict[str, set[str]]:
-    """Build `{target_py: {dependent_py, ...}}` from AST imports and string literals.
+) -> tuple[dict[str, set[str]], dict[str, set[str]], frozenset[str]]:
+    """Single-pass AST scan returning `(reverse, test_import_reverse, ephemeral_loaders)`.
 
     Raises `SyntaxError` or `OSError` on unreadable/unparseable repository Python
     files so callers fail closed to the full suite.
@@ -601,21 +680,32 @@ def build_reverse_dependency_graph(
         return resolved
 
     reverse: dict[str, set[str]] = {}
+    test_import_reverse: dict[str, set[str]] = {}
+    ephemeral_loaders: set[str] = set()
     for rel in py_files:
         source = (repo_root / rel).read_bytes()
         tree = ast.parse(source, filename=rel)
+        if _has_ephemeral_module_loader(tree):
+            ephemeral_loaders.add(rel)
         deps: set[str] = set()
+        import_deps: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    deps.update(_resolve_mod(alias.name))
+                    resolved = _resolve_mod(alias.name)
+                    deps.update(resolved)
+                    import_deps.update(resolved)
             elif isinstance(node, ast.ImportFrom):
                 base_mod = _resolve_relative_module(rel, node.module, node.level)
                 if base_mod:
-                    deps.update(_resolve_mod(base_mod))
+                    resolved_base = _resolve_mod(base_mod)
+                    deps.update(resolved_base)
+                    import_deps.update(resolved_base)
                     for alias in node.names:
                         if alias.name != "*":
-                            deps.update(_resolve_mod(f"{base_mod}.{alias.name}"))
+                            resolved_sub = _resolve_mod(f"{base_mod}.{alias.name}")
+                            deps.update(resolved_sub)
+                            import_deps.update(resolved_sub)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 # CI scripts (scripts/ci_*.py) list repo paths in static routing
                 # tables rather than importing/executing them; edits to scripts/
@@ -647,8 +737,27 @@ def build_reverse_dependency_graph(
                     for dotted in _REPO_DOTTED_MOD_RE.findall(text):
                         deps.update(_resolve_mod(dotted))
         deps.discard(rel)
+        import_deps.discard(rel)
         for target in deps:
             reverse.setdefault(target, set()).add(rel)
+        if rel.startswith("tests/"):
+            for target in import_deps:
+                if target.startswith("tests/"):
+                    test_import_reverse.setdefault(target, set()).add(rel)
+    return reverse, test_import_reverse, frozenset(ephemeral_loaders)
+
+
+def build_reverse_dependency_graph(
+    repo_root: Path,
+    *,
+    extra_target_files: tuple[str, ...] = (),
+) -> dict[str, set[str]]:
+    """Build `{target_py: {dependent_py, ...}}` from AST imports and string literals.
+
+    Raises `SyntaxError` or `OSError` on unreadable/unparseable repository Python
+    files so callers fail closed to the full suite.
+    """
+    reverse, _, _ = _analyze_repo_python_graph(repo_root, extra_target_files=extra_target_files)
     return reverse
 
 
@@ -776,17 +885,6 @@ def select_unit_tests(
     runtime_fallback_reason: str | None = None
     runtime_map_used = False
 
-    if changed_product_py and (runtime_map is not None or runtime_map_path is not None):
-        runtime_ctx, runtime_fallback_reason = _prepare_runtime_context(
-            runtime_map=runtime_map,
-            runtime_map_path=runtime_map_path,
-            drifted_files=drifted_files,
-            expected_base_sha=expected_base_sha,
-            require_verified_fetch=require_verified_fetch,
-            discovered_set=discovered_set,
-            repo_root=repo_root,
-        )
-
     def _annotate(reason: str) -> str:
         if runtime_map_used and runtime_ctx is not None:
             return f"{reason} [runtime-map:{runtime_ctx.source_commit[:12]}]"
@@ -801,12 +899,24 @@ def select_unit_tests(
     needs_ast = bool(changed_unit_tests or deleted_unit_tests or changed_product_py or changed_ios_py)
     if needs_ast:
         try:
-            reverse = build_reverse_dependency_graph(
+            reverse, test_import_reverse, ephemeral_loader_files = _analyze_repo_python_graph(
                 repo_root,
                 extra_target_files=tuple(deleted_unit_tests),
             )
         except (OSError, SyntaxError, ValueError) as exc:
             return TiaPlan("full", _annotate(f"AST dependency graph failed ({type(exc).__name__}); failing closed"))
+
+        if changed_product_py and (runtime_map is not None or runtime_map_path is not None):
+            runtime_ctx, runtime_fallback_reason = _prepare_runtime_context(
+                runtime_map=runtime_map,
+                runtime_map_path=runtime_map_path,
+                drifted_files=drifted_files,
+                expected_base_sha=expected_base_sha,
+                require_verified_fetch=require_verified_fetch,
+                discovered_set=discovered_set,
+                repo_root=repo_root,
+                reverse=reverse,
+            )
 
         scenario_cited = _scenario_cited_test_files(repo_root)
         for deleted in deleted_unit_tests:
@@ -838,6 +948,14 @@ def select_unit_tests(
 
         if changed_product_py:
             if runtime_ctx is not None:
+                ephemeral_test_seeds = sorted(f for f in ephemeral_loader_files if f.startswith("tests/"))
+                ephemeral_loader_tests = (
+                    _reverse_closure(test_import_reverse, ephemeral_test_seeds) & discovered_set
+                )
+                ephemeral_product_loaders = frozenset(
+                    f for f in ephemeral_loader_files if not f.startswith("tests/")
+                )
+
                 for prod in changed_product_py:
                     if prod in runtime_ctx.unbounded_set:
                         return TiaPlan(
@@ -876,19 +994,24 @@ def select_unit_tests(
                         selected.update(f for f in static_closure_prod if f in discovered_set)
                         continue
 
-                    # Check drifted non-test Python files that statically depend on prod.
+                    # Check drifted non-test Python files and non-test ephemeral loaders
+                    # (e.g. spec_from_file_location in core/) that statically depend on prod.
+                    extra_runtime_dependents = (
+                        (runtime_ctx.drifted_non_test_py | ephemeral_product_loaders)
+                        & static_closure_prod
+                    ) - {prod}
                     drifted_fallback = False
                     drifted_extra_tests: set[str] = set()
-                    for dep in runtime_ctx.drifted_non_test_py & static_closure_prod:
+                    for dep in sorted(extra_runtime_dependents):
                         if dep in runtime_ctx.unbounded_set:
                             return TiaPlan(
                                 "full",
-                                f"drifted dependent {dep} of {prod} is unbounded; "
+                                f"dependent {dep} of {prod} is unbounded; "
                                 f"using full 8 shards [runtime-map:{runtime_ctx.source_commit[:12]}]",
                             )
                         dep_indices = runtime_ctx.module_to_tests.get(dep)
                         if dep_indices is None:
-                            # Unobserved drifted caller (e.g., new module on master) -> fail closed for prod.
+                            # Unobserved drifted/ephemeral caller -> fail closed for prod.
                             drifted_fallback = True
                             break
                         drifted_extra_tests.update(
@@ -905,11 +1028,13 @@ def select_unit_tests(
                     # Sound union:
                     # 1. Bounded runtime test set (covers parent + child subprocesses on master)
                     # 2. Direct static test importers & string-literal/path/basename references
-                    # 3. Static reverse closure over unmeasured or drifted tests (<= 20)
-                    # 4. Runtime test sets of any drifted bounded non-test dependents
+                    # 3. Static reverse closure over unmeasured/drifted tests & their test importers (<= 20)
+                    # 4. Static reverse closure over tests using ephemeral sys.modules/spec/runpy loaders
+                    # 5. Runtime test sets of drifted bounded non-test or ephemeral-loader dependents
                     selected.update(runtime_tests)
                     selected.update(f for f in reverse.get(prod, ()) if f in discovered_set)
                     selected.update(static_closure_prod & runtime_ctx.unmeasured_tests)
+                    selected.update(static_closure_prod & ephemeral_loader_tests)
                     selected.update(drifted_extra_tests)
             else:
                 visited_product = _reverse_closure(reverse, changed_product_py)
