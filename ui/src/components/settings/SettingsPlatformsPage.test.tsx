@@ -258,8 +258,8 @@ describe('per-platform credential health cards', () => {
     await waitFor(() => expect(screen.getByTestId('embed-discord')).toBeTruthy());
   });
 
-  it('keeps user-facing copy free of internal component names in both EN and ZH', () => {
-    const banned = /avault|envelope|信封|\bAAD\b|vibe doctor|~\/\.avibe/i;
+  it('keeps user-facing copy free of internal component names and retired role words in both EN and ZH', () => {
+    const banned = /avault|envelope|信封|\bAAD\b|vibe doctor|~\/\.avibe|管理员/i;
     const collectStrings = (node: unknown): string[] => {
       if (typeof node === 'string') return [node];
       if (node && typeof node === 'object') return Object.values(node).flatMap(collectStrings);

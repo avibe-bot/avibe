@@ -4654,9 +4654,9 @@
     "validationFailed": "凭证验证失败",
     "credentialHealth": {
       "needsApprovalBadge": "等待确认",
-      "needsApprovalBody": "需要在运行 Avibe 的 Mac 上确认一次权限，确认后该平台会自动恢复连接。",
-      "approveAction": "立即确认",
-      "askAdminApproval": "请联系管理员在运行 Avibe 的 Mac 上确认权限。",
+      "needsApprovalBody": "需要有人在运行 Avibe 的 Mac 前确认一次：那台 Mac 上会弹出钥匙串确认窗口，点「始终允许」后，该平台会自动恢复连接。",
+      "approveAction": "在那台 Mac 上弹出确认",
+      "askAdminApproval": "请联系所有者或管理者在运行 Avibe 的 Mac 上确认。",
       "approvalFailed": {
         "not_completed": "未完成确认。如果刚才点了拒绝或关闭了弹窗，macOS 会在约 2 分钟后才允许再次弹出，请稍后再试。",
         "no_gui_session": "这台 Mac 当前无法弹出确认窗口，因为 Avibe 没有运行在已登录的桌面会话中。请登录那台 Mac 的桌面并在桌面启动 Avibe 后再试。",
