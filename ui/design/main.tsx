@@ -114,7 +114,7 @@ async function boot() {
   // The shell's notice bar after the phone link failed through every back-off on a quiet unmoved home.
   if (shown?.fixtures?.deviceChannelRestartHint) setDeviceChannelRestartHint(true);
   window.__DESIGN__ = {
-    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
+    frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea, engine: f.engine })),
     unfixtured: () => designNetwork.unfixtured(),
     quiet: () => designNetwork.quiet(),
     // Click selectors name copy by key (`{t:<key>}`); the page resolves it in the frame's language.

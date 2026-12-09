@@ -17,9 +17,10 @@ import { availableParallelism } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { webkit } from '@playwright/test';
 import { createServer } from 'vite';
 
-import { launchSafeBrowser, assertSafePage } from './safe-browser.mjs';
+import { launchSafeBrowser, installBrowserIsolation, assertSafePage } from './safe-browser.mjs';
 
 import { parseShotShard, selectShotTasks } from './design-shot-selection.mjs';
 import { assertPageFontWeights } from './design-shot-fonts.mjs';
@@ -57,13 +58,29 @@ try {
   throw error;
 }
 const { context } = browser;
+let webkitBrowser = null;
+let webkitContext = null;
+
+async function contextFor(engine) {
+  if (engine !== 'webkit') return context;
+  if (!webkitContext) {
+    webkitBrowser = await webkit.launch({ headless: true });
+    webkitContext = await webkitBrowser.newContext({ deviceScaleFactor: scale, serviceWorkers: 'block' });
+    await installBrowserIsolation(webkitContext);
+    const probe = await webkitContext.newPage();
+    await assertSafePage(probe);
+    await probe.close();
+  }
+  return webkitContext;
+}
 
 // Each frame gets a fresh page. One page navigated from frame to frame for the whole run
 // occasionally stopped evaluating a frame's modules after a hundred or so navigations: the
 // document loaded, every request finished, no error was logged, and the frame never rendered.
 async function shoot(frame, t) {
   const errors = [];
-  const page = await context.newPage();
+  const targetContext = await contextFor(frame.engine);
+  const page = await targetContext.newPage();
   page.on('console', (message) => {
     if (message.type() === 'error') errors.push(message.text());
   });
@@ -75,8 +92,8 @@ async function shoot(frame, t) {
     if (frame.browserColorScheme) await page.emulateMedia({ colorScheme: t });
     if (frame.reducedMotion) await page.emulateMedia({ reducedMotion: 'reduce' });
     // A phone drawn edge to edge: the browser reports its insets to `env(safe-area-inset-*)`.
-    if (frame.safeArea) {
-      const cdp = await context.newCDPSession(page);
+    if (frame.safeArea && frame.engine !== 'webkit') {
+      const cdp = await targetContext.newCDPSession(page);
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: frame.safeArea.top, bottom: frame.safeArea.bottom, left: 0, right: 0 } });
     }
     await page.goto(`${base}design.html?frame=${encodeURIComponent(frame.id)}&theme=${t}&lang=${lang}`);
@@ -195,6 +212,7 @@ try {
   failed = true;
   console.error(String(error));
 } finally {
+  if (webkitBrowser) await webkitBrowser.close();
   await browser.close();
   await server.close();
 }

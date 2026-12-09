@@ -700,6 +700,21 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
   /* Legacy alias for any page still using --bg-page directly. */
   --bg-page: var(--gradient-console);
+
+  /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay). */
+  --voice-target-halo-bg: rgba(14, 18, 30, 0.16);
+  --voice-disc-bg: rgba(255, 255, 255, 0.11);
+  --voice-disc-border: rgba(255, 255, 255, 0.24);
+  --voice-disc-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.28),
+    inset 0 -1px 2px rgba(0, 0, 0, 0.26),
+    0 8px 24px rgba(0, 0, 0, 0.34);
+  --voice-disc-cancel-bg: rgba(255, 107, 107, 0.14);
+  --voice-disc-cancel-border: rgba(255, 107, 107, 0.44);
+  --voice-disc-lock-bg: rgba(63, 224, 229, 0.12);
+  --voice-disc-lock-border: rgba(63, 224, 229, 0.42);
+  --voice-disc-send-bg: rgba(91, 255, 160, 0.18);
+  --voice-disc-warn-bg: rgba(251, 191, 36, 0.18);
 }
 
 @media (prefers-color-scheme: light) {
@@ -877,6 +892,21 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --selected-glow-spread: 0px;
     --selected-glow-alpha: 75%;
     --bot-selected-edge: #2ee6a6;
+
+    /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay). */
+    --voice-target-halo-bg: rgba(255, 255, 255, 0.22);
+    --voice-disc-bg: rgba(255, 255, 255, 0.42);
+    --voice-disc-border: rgba(255, 255, 255, 0.85);
+    --voice-disc-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.94),
+      inset 0 -1px 2px rgba(8, 8, 18, 0.05),
+      0 8px 22px rgba(8, 8, 18, 0.11);
+    --voice-disc-cancel-bg: rgba(255, 236, 240, 0.44);
+    --voice-disc-cancel-border: rgba(225, 29, 72, 0.38);
+    --voice-disc-lock-bg: rgba(232, 250, 255, 0.44);
+    --voice-disc-lock-border: rgba(8, 145, 178, 0.38);
+    --voice-disc-send-bg: rgba(226, 252, 241, 0.48);
+    --voice-disc-warn-bg: rgba(254, 243, 199, 0.50);
   }
 }
 
@@ -1039,6 +1069,22 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --switch-onboarding-border-on: #00000000;
   --switch-onboarding-thumb-off: #ffffff;
   --switch-onboarding-thumb-on: #ffffff;
+
+  /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay) -
+     mirrors the prefers-color-scheme light block above. */
+  --voice-target-halo-bg: rgba(255, 255, 255, 0.22);
+  --voice-disc-bg: rgba(255, 255, 255, 0.42);
+  --voice-disc-border: rgba(255, 255, 255, 0.85);
+  --voice-disc-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.94),
+    inset 0 -1px 2px rgba(8, 8, 18, 0.05),
+    0 8px 22px rgba(8, 8, 18, 0.11);
+  --voice-disc-cancel-bg: rgba(255, 236, 240, 0.44);
+  --voice-disc-cancel-border: rgba(225, 29, 72, 0.38);
+  --voice-disc-lock-bg: rgba(232, 250, 255, 0.44);
+  --voice-disc-lock-border: rgba(8, 145, 178, 0.38);
+  --voice-disc-send-bg: rgba(226, 252, 241, 0.48);
+  --voice-disc-warn-bg: rgba(254, 243, 199, 0.50);
 }
 
 /* The system asks for more contrast: a field's and a card's edge come back as
@@ -1063,11 +1109,20 @@ html,
 body {
   background: var(--color-background);
   color: var(--color-foreground);
+  caret-color: var(--mint);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   letter-spacing: 0;
   margin: 0;
+}
+
+/* Text selection highlight follows the page's active theme (never the OS dark/light
+   appearance when an explicit Web theme is set): calm emerald on light (--mint: #10b981),
+   soft mint on dark (--mint: #5bffa0). `.vr-pdf-text ::selection` overrides this inside
+   PDF text layers where glyph ink stays transparent. */
+::selection {
+  background-color: color-mix(in srgb, var(--mint) 24%, transparent);
 }
 
 /* Page-family glow utilities. On desktop (md+), applied on the document-scrolling
@@ -1877,8 +1932,7 @@ pre,
    2026-11-05): no overlay text ever sits bare on the page's own text. Each sits under what it
    belongs to (a negative z-index in that element's stacking context), so the element stays sharp. */
 .voice-card-halo,
-.voice-overlay-halo,
-.voice-target-halo {
+.voice-overlay-halo {
   position: absolute;
   z-index: -1;
   pointer-events: none;
@@ -1904,21 +1958,70 @@ pre,
   -webkit-mask-image: var(--voice-overlay-halo-mask);
   mask-image: var(--voice-overlay-halo-mask);
 }
-/* Tight circular separation around each 68px arc target disc; fades smoothly to transparent
-   inside the 10px halo (closest-side so 100% meets the circle edge with no hard rim). */
+/* Wide, feathered frosted-glass aura around each 68px arc target disc.
+   Rendered as an earlier sibling inside a non-isolated target wrapper (no
+   `isolation: isolate`, no negative z-index) so WebKit never creates a Backdrop
+   Root that cuts off `backdrop-filter` from the conversation underneath. */
 .voice-target-halo {
+  position: absolute;
+  inset: -28px;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: var(--voice-target-halo-bg);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  backdrop-filter: blur(12px) saturate(150%);
   --voice-target-halo-mask: radial-gradient(
     closest-side,
-    #000 74%,
-    rgb(0 0 0 / 0.8) 81%,
-    rgb(0 0 0 / 0.44) 88%,
-    rgb(0 0 0 / 0.14) 94%,
+    #000 58%,
+    rgb(0 0 0 / 0.78) 70%,
+    rgb(0 0 0 / 0.42) 82%,
+    rgb(0 0 0 / 0.14) 92%,
     transparent 100%
   );
-  inset: -10px;
-  border-radius: 9999px;
   -webkit-mask-image: var(--voice-target-halo-mask);
   mask-image: var(--voice-target-halo-mask);
+}
+/* Translucent frosted-glass face shared by all three arc target discs (Lock/Send,
+   Cancel, Edit), with subtle theme-matched glass tint and specular edge highlight. */
+.voice-target-disc {
+  background: var(--voice-disc-bg);
+  border: 1px solid var(--voice-disc-border);
+  box-shadow: var(--voice-disc-shadow);
+  -webkit-backdrop-filter: blur(16px) saturate(180%);
+  backdrop-filter: blur(16px) saturate(180%);
+}
+.voice-target-disc-cancel {
+  background: var(--voice-disc-cancel-bg);
+  border-color: var(--voice-disc-cancel-border);
+}
+.voice-target-disc-lock {
+  background: var(--voice-disc-lock-bg);
+  border-color: var(--voice-disc-lock-border);
+}
+.voice-target-disc-send {
+  background: var(--voice-disc-send-bg);
+  border: 2px solid var(--mint);
+  box-shadow: var(--voice-disc-shadow), var(--shadow-glow-md-mint);
+}
+.voice-target-disc-warn {
+  background: var(--voice-disc-warn-bg);
+  border: 2px solid var(--gold);
+  box-shadow: var(--voice-disc-shadow), var(--shadow-glow-md-gold);
+}
+.voice-target-disc-active-cancel {
+  background: color-mix(in srgb, var(--destructive) 26%, var(--voice-disc-bg));
+  border: 2px solid var(--destructive);
+  box-shadow: var(--voice-disc-shadow), 0 8px 24px color-mix(in srgb, var(--destructive) 28%, transparent);
+}
+.voice-target-disc-active-lock {
+  background: color-mix(in srgb, var(--cyan) 24%, var(--voice-disc-bg));
+  border: 2px solid var(--cyan);
+  box-shadow: var(--voice-disc-shadow), 0 8px 24px color-mix(in srgb, var(--cyan) 26%, transparent);
+}
+.voice-target-disc-active-edit {
+  background: color-mix(in srgb, var(--foreground) 16%, var(--voice-disc-bg));
+  border: 2px solid color-mix(in srgb, var(--foreground) 72%, transparent);
+  box-shadow: var(--voice-disc-shadow);
 }
 /* The cancel target (a 56px ×, 8px gap, a 16px hint line) has one halo made of two ellipses
    joined: one around the ×, set a little above it and wide, so the page's header beside and above
@@ -1970,7 +2073,7 @@ pre,
   animation: voice-rec-blink 1.1s ease-in-out infinite;
 }
 .voice-target-snap {
-  animation: voice-target-snap 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: voice-target-snap 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
 }
 .voice-ring-ping {
   animation: voice-ring-ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;

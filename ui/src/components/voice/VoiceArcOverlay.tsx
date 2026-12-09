@@ -105,7 +105,7 @@ export function VoiceArcOverlay({
         />
       )}
       <div
-        className={clsx('pointer-events-none fixed inset-0 z-50 overflow-hidden', className)}
+        className={clsx('pointer-events-none fixed inset-0 z-50 overflow-clip', className)}
         role="dialog"
         aria-label={dialogLabel}
       >
@@ -162,16 +162,16 @@ export function VoiceArcOverlay({
                     data-voice-warn={nearCap ? 'true' : undefined}
                     aria-label={t('voice.send')}
                     onClick={onSend}
-                    className="pointer-events-auto absolute isolate -mb-[34px] -ml-[34px] size-[68px] cursor-pointer rounded-full touch-manipulation active:scale-92 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="pointer-events-auto absolute -mb-[34px] -ml-[34px] size-[68px] cursor-pointer rounded-full touch-manipulation active:scale-92 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     style={{ left: point.x, bottom: point.b }}
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
                     <span
                       className={clsx(
-                        'voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 text-[11px] font-bold leading-none backdrop-blur-md transition duration-150',
+                        'voice-target-disc voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none transition duration-150',
                         nearCap
-                          ? 'border-gold bg-gold-soft text-gold-ink shadow-glow-md-gold'
-                          : 'border-mint bg-mint-soft text-mint-ink shadow-glow-md-mint',
+                          ? 'voice-target-disc-warn text-gold-ink'
+                          : 'voice-target-disc-send text-mint-ink',
                       )}
                     >
                       <span
@@ -193,13 +193,13 @@ export function VoiceArcOverlay({
                   <div
                     key={key}
                     data-voice-target="rec"
-                    className="pointer-events-none absolute isolate -mb-[34px] -ml-[34px] size-[68px]"
+                    className="pointer-events-none absolute -mb-[34px] -ml-[34px] size-[68px]"
                     style={{ left: point.x, bottom: point.b }}
                     role="status"
                     aria-label={t('voice.cutOff')}
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
-                    <div className="voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full border-2 border-gold bg-gold-soft text-gold-ink leading-none font-bold shadow-glow-md-gold backdrop-blur-md">
+                    <div className="voice-target-disc voice-target-disc-warn voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-gold-ink leading-none font-bold">
                       <MicOff className="size-5" />
                       <span className="font-mono text-xs font-bold tabular-nums">{clock(seconds)}</span>
                     </div>
@@ -214,15 +214,19 @@ export function VoiceArcOverlay({
               const editDisabled = interrupted && key === 'edit' && !heard;
 
               const faceClass = clsx(
-                'relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none backdrop-blur-md transition duration-150',
+                'voice-target-disc relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none transition duration-150',
                 isTapMode && 'voice-target-snap',
                 active
                   ? key === 'cancel'
-                    ? 'scale-[1.18] border-2 border-destructive bg-destructive/20 text-destructive-ink shadow-md'
+                    ? 'voice-target-disc-active-cancel scale-[1.18] text-destructive-ink'
                     : key === 'edit'
-                      ? 'scale-[1.18] border-2 border-foreground/70 bg-foreground/15 text-foreground shadow-md'
-                      : 'scale-[1.18] border-2 border-cyan bg-cyan-soft text-cyan-ink shadow-md'
-                  : 'border border-border-strong bg-popover/25 text-foreground shadow-sm',
+                      ? 'voice-target-disc-active-edit scale-[1.18] text-foreground'
+                      : 'voice-target-disc-active-lock scale-[1.18] text-cyan-ink'
+                  : key === 'cancel'
+                    ? 'voice-target-disc-cancel text-foreground'
+                    : key === 'lock'
+                      ? 'voice-target-disc-lock text-foreground'
+                      : 'text-foreground',
                 dimmed && 'opacity-50',
                 editDisabled && 'opacity-40',
               );
@@ -244,7 +248,7 @@ export function VoiceArcOverlay({
                     disabled={editDisabled}
                     aria-label={label}
                     onClick={key === 'cancel' ? onCancel : onEdit}
-                    className="pointer-events-auto absolute isolate -mb-[34px] -ml-[34px] size-[68px] cursor-pointer touch-manipulation active:scale-92 disabled:cursor-not-allowed"
+                    className="pointer-events-auto absolute -mb-[34px] -ml-[34px] size-[68px] cursor-pointer touch-manipulation active:scale-92 disabled:cursor-not-allowed"
                     style={{ left: point.x, bottom: point.b }}
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
@@ -261,7 +265,7 @@ export function VoiceArcOverlay({
                   key={key}
                   data-voice-target={key}
                   data-voice-active={active ? 'true' : undefined}
-                  className="pointer-events-none absolute isolate -mb-[34px] -ml-[34px] size-[68px]"
+                  className="pointer-events-none absolute -mb-[34px] -ml-[34px] size-[68px]"
                   style={{ left: point.x, bottom: point.b }}
                 >
                   <span className="voice-target-halo" aria-hidden="true" />
