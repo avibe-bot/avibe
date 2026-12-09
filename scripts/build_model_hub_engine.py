@@ -13,14 +13,20 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.model_hub_engine_manifest import ALLOWED_SOURCES  # noqa: E402
+
 DEFAULT_MANIFEST = REPO_ROOT / "vibe" / "model_hub_runtime" / "cliproxyapi_manifest.json"
-DEFAULT_SOURCE_REPOSITORY = "https://github.com/router-for-me/CLIProxyAPI.git"
+DEFAULT_SOURCE_REPOSITORY = None
 OWNED_RELEASE_ROOT = "https://github.com/avibe-bot/avibe/releases/download"
 
 TARGETS = {
@@ -166,6 +172,17 @@ def _load_manifest(path: Path) -> dict[str, Any]:
     if {item.get("platform") for item in payload["assets"] if isinstance(item, dict)} != set(TARGETS):
         raise BuildError("Model Hub engine manifest platform set is invalid")
     return payload
+
+
+def _manifest_source(payload: Mapping[str, Any]) -> str:
+    source = payload.get("source")
+    if not isinstance(source, str) or source not in ALLOWED_SOURCES:
+        raise BuildError("Model Hub engine manifest source is invalid")
+    return str(source)
+
+
+def _source_repository(source: str) -> str:
+    return f"https://github.com/{source}.git"
 
 
 def _checkout_source(
@@ -355,7 +372,7 @@ def build_source_release(
     output_dir: Path,
     *,
     candidate: bool = False,
-    source_repository: str = DEFAULT_SOURCE_REPOSITORY,
+    source_repository: str | None = DEFAULT_SOURCE_REPOSITORY,
     go_binary: str = "go",
 ) -> Path:
     """Build a pinned release or a freshly-digested candidate manifest.
@@ -366,6 +383,8 @@ def build_source_release(
     same release guard used by strict pinned mode.
     """
     payload = _load_manifest(manifest_path)
+    if source_repository is None:
+        source_repository = _source_repository(_manifest_source(payload))
     candidate_urls = _candidate_asset_urls(payload) if candidate else None
     output_dir = output_dir.resolve()
     if output_dir.exists():

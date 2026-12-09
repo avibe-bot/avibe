@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 OWNED_RELEASE_ROOT = "https://github.com/avibe-bot/avibe/releases/download"
+ALLOWED_SOURCES = frozenset({"router-for-me/CLIProxyAPI", "avibe-bot/CLIProxyAPI"})
 EXPECTED_PLATFORMS = frozenset(
     {
         "darwin-arm64",
@@ -148,7 +149,8 @@ def parse_release_manifest(manifest_bytes: bytes) -> ReleaseSpec:
         raise EngineManifestError("Model Hub engine manifest schema_version must be 1")
     if payload.get("name") != "cliproxyapi":
         raise EngineManifestError("Model Hub engine manifest name must be cliproxyapi")
-    if payload.get("source") != "router-for-me/CLIProxyAPI":
+    source = payload.get("source")
+    if not isinstance(source, str) or source not in ALLOWED_SOURCES:
         raise EngineManifestError("Model Hub engine manifest source is invalid")
     if payload.get("license") != "MIT":
         raise EngineManifestError("Model Hub engine manifest license is invalid")
@@ -166,7 +168,7 @@ def parse_release_manifest(manifest_bytes: bytes) -> ReleaseSpec:
         raise EngineManifestError("Model Hub engine asset release tag does not match version")
     if SOURCE_SHA_RE.fullmatch(source_sha) is None:
         raise EngineManifestError("Model Hub engine source SHA is invalid")
-    if source_url != f"https://github.com/router-for-me/CLIProxyAPI/tree/{source_sha}":
+    if source_url != f"https://github.com/{source}/tree/{source_sha}":
         raise EngineManifestError("Model Hub engine source URL is invalid")
 
     owned_release_url = f"{OWNED_RELEASE_ROOT}/{asset_release_tag}"
