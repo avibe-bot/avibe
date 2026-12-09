@@ -250,6 +250,13 @@ def _terminate_proc(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> No
             proc.wait(timeout=3)
 
 
+# Setup bound (not a speed assertion) for seeding a fresh Avibe home through all
+# Alembic migrations in a cold child Python process. Hosted Windows runners take
+# 27-53 s (median 37 s) around this step; 120 s provides >2x headroom over the
+# observed tail while still failing closed on a genuine hang.
+SEED_STATE_TIMEOUT_SECONDS: float = 120.0
+
+
 class IsolatedDesktopRuntime:
     """Manages one real isolated Avibe Runtime (vibe.ui_server + main.py)."""
 
@@ -287,6 +294,7 @@ class IsolatedDesktopRuntime:
         self._ctrl_server: ThreadingHTTPServer | None = None
         self.control_url: str = ""
         self._controller_started = False
+        self.seed_elapsed_seconds: float | None = None
         self._lock = threading.Lock()
         self.set_agent_mode("reply")
 
@@ -452,15 +460,31 @@ class IsolatedDesktopRuntime:
                 f"    projects_service.create_project(conn, {str(self.work_dir)!r}, display_name='Smoke Workspace')",
             ]
         )
-        res = subprocess.run(
-            [str(self.runtime_python), "-c", seed_code],
-            cwd=str(self.repo_root),
-            env=self._runtime_env("seed"),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=45,
-            check=False,
+        seed_started = time.monotonic()
+        try:
+            res = subprocess.run(
+                [str(self.runtime_python), "-c", seed_code],
+                cwd=str(self.repo_root),
+                env=self._runtime_env("seed"),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=SEED_STATE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = time.monotonic() - seed_started
+            self.seed_elapsed_seconds = elapsed
+            print(
+                f"dsmoke seed: timed out after {elapsed:.2f}s (limit={SEED_STATE_TIMEOUT_SECONDS:.0f}s)",
+                flush=True,
+            )
+            raise
+        elapsed = time.monotonic() - seed_started
+        self.seed_elapsed_seconds = elapsed
+        print(
+            f"dsmoke seed: {elapsed:.2f}s (rc={res.returncode}, limit={SEED_STATE_TIMEOUT_SECONDS:.0f}s)",
+            flush=True,
         )
         if res.returncode != 0:
             raise RuntimeError(f"failed to seed runtime state: {res.stderr.strip() or res.stdout.strip()}")
