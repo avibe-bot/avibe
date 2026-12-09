@@ -13,15 +13,18 @@ import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Lock
 from unittest.mock import Mock
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 import pytest
 
+from config import paths
 from storage import resource_access_service, vault_hd, vault_service
+from storage.db import get_cached_sqlite_engine
 from storage.models import vault_audit, vault_requests, vault_secrets
+from tests._fast_sqlite_fixture import memoize_migration_policy
 from tests.test_vault_hd import BLIND_BOX, CREATE, DIGEST, FIXTURE, create, custody, meta, rows  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api, cli
@@ -36,14 +39,74 @@ NAME = CREATE["name"]
 TYPES = ["p2pkh", "p2wpkh", "p2tr"]
 
 
+_TABLE_CACHE: dict[str, list[dict]] = {}
+
+
 def table(entry=ENTRY):
-    incoming = []
-    for account in entry["accounts"]:
-        evm = ec.EllipticCurvePublicKey.from_encoded_point(
-            ec.SECP256K1(), bytes.fromhex(account["public_keys"]["evm"]),
-        ).public_bytes(serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint).hex()
-        incoming.append({"account": account["account"], **account["public_keys"], "evm": evm})
-    return incoming
+    entry_id = entry["id"]
+    cached = _TABLE_CACHE.get(entry_id)
+    if cached is None:
+        incoming = []
+        for account in entry["accounts"]:
+            evm = ec.EllipticCurvePublicKey.from_encoded_point(
+                ec.SECP256K1(), bytes.fromhex(account["public_keys"]["evm"]),
+            ).public_bytes(serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint).hex()
+            incoming.append({"account": account["account"], **account["public_keys"], "evm": evm})
+        _TABLE_CACHE[entry_id] = incoming
+        cached = incoming
+    return copy.deepcopy(cached)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _accelerate_vault_hd_bitcoin():
+    """Memoize pure valid public-key checks and per-inode vault engine ensures."""
+    orig_public_key = vault_hd._public_key
+    orig_vault_engine = api._vault_engine
+    valid_keys: set[tuple[str, str]] = set()
+    ensured_inodes: set[tuple[Path, int, int]] = set()
+    cache_lock = Lock()
+
+    def cached_public_key(value, chain):
+        if type(value) is str and type(chain) is str:
+            key = (value, chain)
+            with cache_lock:
+                if key in valid_keys:
+                    return value
+            validated = orig_public_key(value, chain)
+            with cache_lock:
+                valid_keys.add(key)
+            return validated
+        return orig_public_key(value, chain)
+
+    def cached_vault_engine():
+        db_path = paths.get_sqlite_state_path().expanduser().resolve()
+        try:
+            st = db_path.stat()
+            key = (db_path, st.st_dev, st.st_ino) if st.st_size else None
+        except OSError:
+            key = None
+        if key is not None:
+            with cache_lock:
+                if key in ensured_inodes:
+                    return get_cached_sqlite_engine(db_path)
+        engine = orig_vault_engine()
+        try:
+            st = db_path.stat()
+            if st.st_size:
+                with cache_lock:
+                    ensured_inodes.add((db_path, st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        return engine
+
+    with memoize_migration_policy():
+        vault_hd._public_key = cached_public_key
+        api._vault_engine = cached_vault_engine
+        try:
+            yield
+        finally:
+            vault_hd._public_key = orig_public_key
+            api._vault_engine = orig_vault_engine
 
 
 def public_response():

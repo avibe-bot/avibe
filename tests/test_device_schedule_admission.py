@@ -1,27 +1,196 @@
 """Regression cases at the schedule channel's local admission boundaries."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import json
+import os
+import sqlite3
 from threading import Event
 import time
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from config import paths
+from config.v2_config import V2Config
+from core import device_channel_release
 from core.handlers import device_schedule as service, device_schedule_recovery as recovery, devices
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
-from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
-from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
+from storage.device_cutover import open_paired_source, require_completed_main
 from storage.models import agent_runs, agent_sessions, device_schedule_links
-from tests.test_device_channel_schedule_flow import create, flow as flow, paired_store, retained_result, started_flow as started_flow
+from tests._fast_sqlite_fixture import (
+    memoize_migration_policy,
+    memoize_ready_background_schema,
+)
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fixtures.device_serving_origin import (
+    serving_device_origin,  # noqa: F401
+    serving_prepared_origin,
+)
+from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
+from tests.test_device_channel_schedule_flow import create, paired_store, retained_result
 from tests.test_device_channel_service import candidate, enrollment as enrollment
-from vibe import ui_device_channel_routes as routes
+from vibe import device_cutover_handoff as handoff, runtime, ui_device_channel_routes as routes
 from vibe.authorization import AuthorizationContext
 
 
 POLL = {'wait_seconds': 0, 'allow_create': True, 'exclude': []}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _accelerate_device_schedule_admission():
+    with memoize_migration_policy(), memoize_ready_background_schema():
+        yield
+
+
+def _enroll_schedule_flow(monkeypatch, request):
+    """Enroll one phone and proof provider on the already-paired test home."""
+    enrolled = request.getfixturevalue('enrollment')
+    from core import inbox_events
+
+    monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
+    from tests.device_channel_fixture import accept_instance_account
+
+    accept_instance_account('instance', enrolled[1], 'owner')
+    token, challenge = candidate()
+    admission = devices.issue_link(enrolled, 'instance', {'challenge': challenge})
+    devices.redeem_link({'code': admission['code'], 'credential': token}, None)
+    devices.report_manifest(
+        token,
+        {
+            'contract': 1,
+            'app_version': '1',
+            'os_version': '1',
+            'timezone': 'UTC',
+            'capabilities': {'alarm': 'authorized'},
+        },
+    )
+    monkeypatch.setattr(service, 'V2Config', devices.V2Config)
+    proof = SimpleNamespace(
+        instance_id='instance',
+        binding='binding',
+        pairing_epoch='epoch',
+        owner_subject='person',
+        age_seconds=1,
+    )
+
+    def validate(config, db):
+        assert db.connection.driver_connection.in_transaction
+        origin = service.suspend_elapsed()
+        proof.decision_wall = (
+            lambda *, wall, elapsed: wall()
+            if 0 <= proof.age_seconds + elapsed() - origin < 180
+            else None
+        )
+        return proof
+
+    provider = SimpleNamespace(
+        prepare_schedule_proof=lambda: True,
+        validate_schedule_proof_locked=validate,
+    )
+    monkeypatch.setattr(service, 'mobile_read_proof', provider)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(
+            agent_sessions.insert().values(
+                id='source',
+                agent_backend='fixture',
+                agent_variant='default',
+                session_anchor='source',
+                native_session_id='source',
+                status='active',
+                metadata_json='{}',
+                created_at='2026-01-01T00:00:00Z',
+                updated_at='2026-01-01T00:00:00Z',
+            )
+        )
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'source')
+    ctx = devices.invocation()
+    assert ctx.session_id == 'source'
+    return ctx, proof, provider, token
+
+
+@pytest.fixture
+def local_flow(fresh_paired_home, monkeypatch, request):
+    """Freshly paired home for direct storage/CLI/recovery cases that never call HTTP."""
+    ctx, proof, provider, _token = _enroll_schedule_flow(monkeypatch, request)
+    return ctx, proof, provider, None
+
+
+def _single_prepare_http_flow(tmp_path, monkeypatch, request):
+    """Freshly paired home served over real HTTP/IPC using one real service preparation."""
+    import main as main_service
+
+    home = tmp_path / 'fresh-paired-instance'
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    config = V2Config.default()
+    config.save()
+    registry_path = paths.get_sqlite_state_path()
+    private_path = registry_path.parent / 'mobile' / 'mobile.sqlite3'
+    assert registry_path.is_relative_to(home) and not os.path.lexists(registry_path)
+    assert not runtime.current_process_owns_service_instance()
+
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+
+    def release():
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+    stack.callback(release)
+
+    def _run_attempt(attempt: int):
+        release()
+        with (
+            monkeypatch.context() as census,
+            measure_device_boundary(label=f'started_pair[{attempt}]') as timing,
+        ):
+            census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+            with main_service._shipping_preparation() as prepare:
+                prepare(config)
+        return prepare, timing
+
+    def _check_waiting(prepare, _timing, _attempt):
+        assert runtime.current_process_owns_service_instance()
+        assert not getattr(prepare, 'device_staged_generation', None)
+        release()
+
+    prepare, _ = start_until_ready(
+        _run_attempt,
+        label='started_pair',
+        registry=registry_path,
+        private_path=private_path,
+        on_budget_exhausted=_check_waiting,
+    )
+    assert getattr(prepare, 'device_staged_generation', None)
+    with closing(sqlite3.connect(registry_path.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.execute('BEGIN')
+        require_completed_main(conn)
+        source = open_paired_source(conn)
+        assert source.existing_store() is None
+
+    ctx, proof, provider, token = _enroll_schedule_flow(monkeypatch, request)
+    origin, _controller = stack.enter_context(serving_prepared_origin(monkeypatch, prepare))
+    client = stack.enter_context(httpx.Client(base_url=origin, trust_env=False, timeout=40))
+
+    def post(path, data):
+        return client.post(path, json=data, headers={'Authorization': 'Bearer ' + token})
+
+    return ctx, proof, provider, post
+
+
+@pytest.fixture
+def flow(tmp_path, monkeypatch, request):
+    return _single_prepare_http_flow(tmp_path, monkeypatch, request)
+
+
+@pytest.fixture
+def started_flow(tmp_path, monkeypatch, request):
+    return _single_prepare_http_flow(tmp_path, monkeypatch, request)
 
 
 @pytest.mark.no_sqlite_template
@@ -76,8 +245,8 @@ def test_unusable_activity_preserves_native_work(flow, bad_seen):
         assert not db.execute('SELECT id FROM channel_items').fetchone()
 
 
-def test_schedule_cli_member_floor_not_device_owner(flow):
-    _, _, _, _ = flow
+def test_schedule_cli_member_floor_not_device_owner(local_flow):
+    _, _, _, _ = local_flow
     def caller(role, subject, instance):
         return service.Invocation(None, AuthorizationContext(instance_role=role, subject=subject,
                                   instance_id=instance, is_remote=True))
@@ -93,12 +262,12 @@ def test_schedule_cli_member_floor_not_device_owner(flow):
 
 
 @pytest.mark.parametrize('deny_callback', [False, True])
-def test_instance_items_do_not_upgrade_callback_authority(flow, deny_callback):
+def test_instance_items_do_not_upgrade_callback_authority(local_flow, deny_callback):
     from core import scheduled_tasks
     from storage import resource_access_service as access
     from storage.models import agents
 
-    origin, _, _, _ = flow
+    origin, _, _, _ = local_flow
     bot_origin = service.Invocation('ses_main', origin.authority)
     member = service.Invocation('ses_own', AuthorizationContext(instance_role='member', instance_id='instance',
         organization_id='org', instance_access_source='email', subject='member', email='member@example.invalid', is_remote=True))
@@ -142,10 +311,10 @@ def test_instance_items_do_not_upgrade_callback_authority(flow, deny_callback):
 
 
 @pytest.mark.parametrize('damage', [{'last_seen': 'unreadable'}, {'epoch': 'unreadable'}])
-def test_corrupt_link_does_not_stall_other_phone(flow, damage):
+def test_corrupt_link_does_not_stall_other_phone(local_flow, damage):
     from core import scheduled_tasks
     from datetime import datetime, timedelta, timezone
-    ctx, _, _, _ = flow
+    ctx, _, _, _ = local_flow
     engine = get_cached_sqlite_engine()
     with engine.begin() as db:
         row = db.execute(registry.links.select()).mappings().one()
@@ -166,8 +335,8 @@ def test_corrupt_link_does_not_stall_other_phone(flow, damage):
         assert db.execute(agent_runs.select().with_only_columns(agent_runs.c.source_actor)).scalars().all() == ['device:' + ids[1]]
 
 
-def test_callback_and_existence_probes_use_outstanding_index(flow):
-    ctx, _, _, _ = flow
+def test_callback_and_existence_probes_use_outstanding_index(local_flow):
+    ctx, _, _, _ = local_flow
     create(ctx)
     predicate = ("epoch=? AND ended IS NOT NULL AND operation IN ('alarm.create','alarm.cancel',"
                  "'reminder.create','reminder.cancel') AND continuation IN ('pending','claimed')")
@@ -178,8 +347,8 @@ def test_callback_and_existence_probes_use_outstanding_index(flow):
             assert 'chq_callback_ready' in plan and 'TEMP B-TREE' not in plan, plan
 
 
-def test_retirement_search_skips_disposed_history_even_on_empty_pass(flow):
-    ctx, _, _, _ = flow
+def test_retirement_search_skips_disposed_history_even_on_empty_pass(local_flow):
+    ctx, _, _, _ = local_flow
     create(ctx)
     with paired_store().transaction() as db:
         retired = db.execute('SELECT * FROM channel_epochs').fetchone()
@@ -392,9 +561,9 @@ def test_disconnect_notifies_worker_before_it_can_lease(started_flow, monkeypatc
 
 
 @pytest.mark.parametrize('legacy,code', [(False,'device_not_linked'),(True,'app_update_required')])
-def test_explicit_proven_unlinked_or_legacy_target(flow, monkeypatch, legacy, code):
+def test_explicit_proven_unlinked_or_legacy_target(local_flow, monkeypatch, legacy, code):
     from core.handlers import device_discovery
-    _, _, provider, _ = flow
+    _, _, provider, _ = local_flow
     ctx = service.Invocation('source',AuthorizationContext(instance_role='owner', subject='person', instance_id='instance', is_remote=True))
     with get_cached_sqlite_engine().begin() as db:
         db.execute(registry.links.update().values(revoked_at=1))
@@ -416,8 +585,8 @@ def test_explicit_proven_unlinked_or_legacy_target(flow, monkeypatch, legacy, co
         devices.create_request(ctx,'alarm.create',{},device='phone')
 
 
-def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
-    ctx, _, _, _ = flow
+def test_retire_delayed_epoch_after_relink_and_collect(local_flow, enrollment):
+    ctx, _, _, _ = local_flow
     old = create(ctx)
     with paired_store().transaction() as private:
         private.execute('UPDATE channel_requests SET lease_token=? WHERE id=?', ('a' * 43, old['id']))
@@ -446,9 +615,9 @@ def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
         assert db.execute('SELECT 1 FROM channel_requests WHERE id=?',(new['id'],)).fetchone()
 
 
-def test_retire_after_callback_selection_blocks_admission(flow, monkeypatch):
+def test_retire_after_callback_selection_blocks_admission(local_flow, monkeypatch):
     from core import scheduled_tasks
-    ctx, _, _, _ = flow
+    ctx, _, _, _ = local_flow
     create(ctx)
     with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
@@ -467,9 +636,9 @@ def test_retire_after_callback_selection_blocks_admission(flow, monkeypatch):
         assert not db.execute(agent_runs.select()).first()
 
 
-def test_callback_admission_and_retry_after_committed_run(flow, monkeypatch):
+def test_callback_admission_and_retry_after_committed_run(local_flow, monkeypatch):
     from core import scheduled_tasks
-    ctx, _, _, _ = flow
+    ctx, _, _, _ = local_flow
     req = create(ctx)
     store = scheduled_tasks.TaskExecutionStore()
     with get_cached_sqlite_engine().begin() as db:
