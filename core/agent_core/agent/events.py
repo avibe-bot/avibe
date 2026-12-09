@@ -172,6 +172,7 @@ class AgentError:
     retryable: bool = False
     continuable: bool = False
     retry_after_s: Optional[float] = None
+    pending_input_retry: bool = False
 
 
 AgentEvent = Union[

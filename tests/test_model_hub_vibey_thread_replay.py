@@ -12,12 +12,97 @@ from core.agent_core.messages import TextBlock, UserMessage
 from core.agent_core.tools.base import ToolSpec
 from modules.agents.vibey.models import selection_from_hop
 from tests.agent_core.ai.test_anthropic_prompt_cache import SUCCESS, _request
+from tests.agent_core.ai.test_anthropic_message_threads import UNSUPPORTED
 from dataclasses import replace
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.test_model_hub_l3 import InvokeHandle, LiveInvokeHandle, _outcome, _source
 from tests.test_model_hub_vibey_consumer import _vibey_service
+
+
+@pytest.mark.parametrize("refusal_form,plain_status", [
+    ("http_text", 200), ("stream_message", 200), ("stream_code", 200), ("http_text", 400), ("http_text", 503),
+])
+async def test_explicit_thread_rejection_round_trips_through_hub(tmp_path, refusal_form, plain_status):
+    from types import SimpleNamespace
+
+    from core.agent_core.ai.provider import ProviderError
+    from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER, THREAD_UNSUPPORTED
+    from core.handlers.model_hub.stream_wire import ProtocolObservation, ProtocolSSEState
+    from vibe.model_hub_runtime.client import _reduce_protocol_observation
+
+    primary = _source("src_primary01", "Claude", vendor="anthropic", protocol="anthropic", model_id="claude-test")
+    success = SUCCESS.replace('"usage":{"input_tokens":1}', '"id":"msg_parent","usage":{"input_tokens":23000}')
+    if refusal_form == "http_text":
+        first_status = 400
+        observation = ProtocolObservation(outcome="failed_terminal", error_payload=UNSUPPORTED.encode())
+    else:
+        import json
+
+        first_status = 200
+        error = {"type": "invalid_request_error"}
+        if refusal_form == "stream_code":
+            error.update(code=THREAD_UNSUPPORTED, message="private stream detail")
+        else:
+            error["message"] = UNSUPPORTED
+        tracker = ProtocolSSEState("anthropic")
+        tracker.observe(f'event: error\ndata: {json.dumps({"type": "error", "error": error})}\n\n'.encode())
+        observation = tracker.terminal_observation()
+    refusal = _reduce_protocol_observation(
+        observation,
+        source=SimpleNamespace(source_id=primary.id, protocol="anthropic"),
+        model_id="claude-test", http_status=first_status, stream_started=False,
+    )
+    assert dict(refusal.thread_error_fields)["error_code"] == THREAD_UNSUPPORTED
+    assert THREAD_UNSUPPORTED not in refusal.error_candidates
+    assert refusal.upstream_detail is None
+
+    def served():
+        return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS), (success.encode(),))
+
+    replacement = (
+        served() if plain_status == 200 else InvokeHandle(replace(
+            _outcome(RawOutcomeKind.HTTP_ERROR, status=plain_status, code="invalid_request_error"),
+            upstream_detail="private replacement detail",
+        ))
+    )
+    svc = _vibey_service(tmp_path, [primary], handles=[served(), InvokeHandle(refusal), replacement])
+    gateway = ModelHubTurnGateway(svc)
+    router = ModelHubRuntimeRouter(service=svc, turn_gateway=gateway)
+    adapter = AnthropicAdapter(gateway=True)
+    try:
+        first = UserMessage((TextBlock("authorized history " * 4000),))
+        hop = await router.resolve_hop("menu-alias", process_scope="vibey:recovery", turn_id="creation")
+        req = replace(
+            _request(messages=(first,)),
+            endpoint=selection_from_hop(hop).endpoint,
+            thread_observation=ThreadObservation(f"hub-recovery-{refusal_form}-{plain_status}"),
+        )
+        events = [e async for e in adapter.stream(req, CancelToken())]
+        assert isinstance(events[-1], Done)
+        from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+
+        completion = router.settle_turn("creation", settled_by=SETTLED_BY_TERMINAL_RESULT, ts="2026-12-09T00:00:00Z")
+        if completion:
+            await completion
+        hop = await router.resolve_hop("menu-alias", process_scope="vibey:recovery", turn_id="continuation")
+        follow = replace(req, endpoint=selection_from_hop(hop).endpoint,
+                         messages=(first, events[-1].message, UserMessage((TextBlock("next"),))))
+        events = [e async for e in adapter.stream(follow, CancelToken())]
+        create, continuation, plain = svc.adapter.requests
+        assert create["thread"]["type"] == "create"
+        assert continuation["thread"]["type"] == "continue"
+        assert "thread" not in plain and len(plain["messages"]) == 3
+        assert THREAD_RECOVERY_HEADER not in plain.headers
+        assert isinstance(events[-1], Done if plain_status == 200 else ProviderError)
+        if plain_status != 200:
+            assert events[-1].pending_input_retry is (plain_status == 400)
+            assert events[-1].message.startswith("thread recovery failed:")
+            assert "private replacement detail" not in repr(events)
+    finally:
+        await adapter.aclose()
+        await gateway.close()
 
 
 @pytest.mark.asyncio

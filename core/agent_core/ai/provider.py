@@ -26,6 +26,7 @@ ErrorKind = Literal[
     "interrupted",
     "auth",
     "invalid_request",
+    "thread_recovery_failed",
     "aborted",
     "unknown",
 ]
@@ -278,6 +279,9 @@ class ProviderError:
     #: contains safe empty arguments for these calls; the loop must not execute them.
     malformed_tool_calls: tuple[MalformedToolCall, ...] = ()
     silence_exhausted: bool = False
+    #: A definite pre-output refusal of the plain thread fallback; the Turn
+    #: may try untouched queued inputs, never replay this failed request.
+    pending_input_retry: bool = False
 
 
 @dataclass(frozen=True)

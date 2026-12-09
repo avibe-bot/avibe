@@ -52,6 +52,7 @@ class ModelHubRequest(dict[str, Any]):
         source_probe: bool = False,
         speed: str | None = None,
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
+        plain_thread_recovery: bool = False,
     ) -> None:
         super().__init__(payload)
         self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
@@ -74,6 +75,7 @@ class ModelHubRequest(dict[str, Any]):
         self.source_probe = source_probe  # local-only; not part of the wire payload
         self.speed = speed
         self.thread_calls = thread_calls
+        self.plain_thread_recovery = plain_thread_recovery
 
     def with_payload(self, payload: Mapping[str, Any]) -> "ModelHubRequest":
         """The same request metadata over another body."""
@@ -83,6 +85,7 @@ class ModelHubRequest(dict[str, Any]):
             primary_origin=self.primary_origin, pinned_hop=self.pinned_hop,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
+            plain_thread_recovery=self.plain_thread_recovery,
         )
 
 
