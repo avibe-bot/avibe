@@ -54,6 +54,15 @@ STEP_NAME = b"|".join(step.encode("ascii") for step in STEPS)
 FIRST_ISSUE = (rb" issue_first_step=(" + STEP_NAME + rb"|between_steps|unknown)"
                rb" issue_first_phase=(row_lookup|tap|landing_probe|step_finalize|step_body|between_steps|unknown)")
 POST_TAP = rb" row_tap_returned=(true|false) post_tap_nav=(left_list|still_list|unknown)"
+SEND_FIELDS = ("source", "sheet_visible", "chat_back", "composer_empty", "marker_count", "create_failed", "first_unmet", "send_trace")
+SEND_GATE = rb"sheet_open|create_failed|chat_back|composer_cleared|marker|unknown"
+SEND_TRACE_GATE = rb"(?:" + SEND_GATE + rb"|ready)"
+SEND_DIAGNOSTICS = (
+    rb" source=(wait|probe) sheet_visible=(true|false|unknown) chat_back=(true|false|unknown)"
+    rb" composer_empty=(true|false|unknown) marker_count=([0-9]|unknown) create_failed=(true|false|unknown)"
+    rb" first_unmet=(" + SEND_GATE + rb") send_trace=(5:" + SEND_TRACE_GATE
+    + rb",15:" + SEND_TRACE_GATE + rb",30:" + SEND_TRACE_GATE + rb")"
+)
 CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
 CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
 CONVERSATION_DIMENSIONS = ("window_w", "window_h", "web_w", "web_h")
@@ -99,6 +108,7 @@ LINE = re.compile(
     + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_DIMENSION for key in CONVERSATION_DIMENSIONS)
     + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_FRAME for key in CONVERSATION_FRAMES)
     + rb")?"
+    + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
     rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
@@ -302,6 +312,30 @@ def valid_issue_source(raw_type: str, raw_value: str, first_step: str, first_pha
     return first_phase == "step_body"
 
 
+def valid_send_fields(fields: list[str]) -> bool:
+    source, sheet, back, empty, count, create_failed, first_unmet, trace = fields
+    final_trace = trace.rsplit(":", 1)[1]
+    if source == "wait":
+        # The decision poll short-circuits on a positive create-failed label;
+        # it did not read the other four fields or a +30s probe.
+        return (create_failed, first_unmet, final_trace) == ("true", "create_failed", "unknown") and all(
+            field == "unknown" for field in (sheet, back, empty, count)
+        )
+    # Derive only the first gate positively known to be unmet. An unread
+    # earlier gate must not promote a later one to "first".
+    expected = "ready"
+    for value, failed_value, gate in (
+        (create_failed, "true", "create_failed"), (sheet, "true", "sheet_open"),
+        (back, "false", "chat_back"), (empty, "false", "composer_cleared"), (count, "0", "marker"),
+    ):
+        if value in ("unknown", failed_value):
+            expected = "unknown" if value == "unknown" else gate
+            break
+    # The timeout probe and the final snapshot are the same sample. Even a
+    # ready sample here is diagnostic only; the decision wait already failed.
+    return final_trace == expected and first_unmet == ("unknown" if expected == "ready" else expected)
+
+
 def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
@@ -327,7 +361,9 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             (field or b"").decode("ascii") for field in match.groups()
         )
         page = tail[:len(PAGE_FIELDS)]
-        agent_bubble, *conversation, issues_before = tail[len(PAGE_FIELDS):]
+        agent_bubble, *diagnostics, issues_before = tail[len(PAGE_FIELDS):]
+        conversation = diagnostics[:len(CONVERSATION_FIELDS)]
+        send = diagnostics[len(CONVERSATION_FIELDS):]
         index = STEPS.index(step)
         if index <= last_index:
             note_withheld(withheld, "consistency")
@@ -376,6 +412,10 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         valid = valid and bool(conversation[0]) == needs_conversation
         if needs_conversation:
             valid = valid and valid_conversation_fields(conversation, prior_landing)
+        needs_send = (step, result, detail) == ("send_message", "failed", "no_bubble")
+        valid = valid and bool(send[0]) == needs_send
+        if needs_send:
+            valid = valid and valid_send_fields(send)
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -405,7 +445,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 ("issue_raw_value", other_raw_value), ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
                 ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
-                ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation), ("issues_before", issues_before),
+                ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
+                *zip(SEND_FIELDS, send), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)

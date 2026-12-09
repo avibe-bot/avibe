@@ -72,6 +72,10 @@ LINE = re.compile(
     r" web_w=(?:unknown|[0-9]{1,3}) web_h=(?:unknown|[0-9]{1,3})"
     r" inbox_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}) workbench_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3})"
     r" new1_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}) new2_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}))?"
+    r"(?: source=(?:wait|probe) sheet_visible=(?:true|false|unknown) chat_back=(?:true|false|unknown)"
+    r" composer_empty=(?:true|false|unknown) marker_count=(?:[0-9]|unknown) create_failed=(?:true|false|unknown)"
+    r" first_unmet=(?:sheet_open|create_failed|chat_back|composer_cleared|marker|unknown)"
+    r" send_trace=5:[a-z_]+,15:[a-z_]+,30:[a-z_]+)?"
     r"(?: issues_before=[1-9][0-9]?)?"
 )
 SUMMARY = re.compile(
@@ -98,6 +102,15 @@ CANDIDATES = [
 ]
 OPEN_INSTANCE = STEPS.index("open_instance")
 OPEN_CONVERSATION = STEPS.index("open_conversation")
+SEND_MESSAGE = STEPS.index("send_message")
+SEND_WAIT = (
+    " source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_count=unknown"
+    " create_failed=true first_unmet=create_failed send_trace=5:unknown,15:unknown,30:unknown"
+)
+SEND_PROBE = (
+    " source=probe sheet_visible=false chat_back=true composer_empty=true marker_count=0"
+    " create_failed=false first_unmet=marker send_trace=5:chat_back,15:composer_cleared,30:marker"
+)
 CONVERSATION_ROW = b"[rehearsal] step=open_conversation result=failed ms=999999 detail=new_conversation_unavailable"
 CONVERSATION_DIAGNOSTICS = (
     b" nav_containers=0 inbox_items=1 workbench_links=1 new_in_bar=2 new_total=2 lookup_path=none"
@@ -647,6 +660,84 @@ def _scanned_candidate(tmp_path, scan):
 
 def _step_row(step, result, detail, suffix=""):
     return f"[rehearsal] step={step} result={result} ms=42 detail={detail}{suffix}\n".encode()
+
+
+@pytest.mark.parametrize(("fields", "first", "final"), [
+    (("true", "unknown", "unknown", "unknown", "false"), "sheet_open", "sheet_open"),
+    (("false", "false", "unknown", "unknown", "false"), "chat_back", "chat_back"),
+    (("false", "true", "false", "0", "false"), "composer_cleared", "composer_cleared"),
+    (("false", "true", "true", "0", "false"), "marker", "marker"),
+    (("unknown", "false", "false", "0", "false"), "unknown", "unknown"),
+    (("false", "true", "unknown", "0", "false"), "unknown", "unknown"),
+    (("false", "true", "true", "unknown", "false"), "unknown", "unknown"),
+    (("false", "true", "true", "9", "false"), "unknown", "ready"),
+    (("true", "false", "false", "0", "true"), "create_failed", "create_failed"),
+    (("true", "false", "false", "0", "unknown"), "unknown", "unknown"),
+])
+def test_send_timeout_snapshot_and_trace_preserve_first_proven_unmet(tmp_path, fields, first, final):
+    sheet, back, empty, count, create_failed = fields
+    suffix = (f" source=probe sheet_visible={sheet} chat_back={back} composer_empty={empty} marker_count={count}"
+              f" create_failed={create_failed} first_unmet={first} send_trace=5:chat_back,15:composer_cleared,30:{final}")
+    row = _step_row("send_message", "failed", "no_bubble", suffix)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].encode() + b"\n" == row
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=send_message"
+
+
+def test_send_create_failed_stays_an_early_decision_wait_observation(tmp_path):
+    row = _step_row("send_message", "failed", "no_bubble", SEND_WAIT).replace(b" ms=42 ", b" ms=750 ")
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].encode() + b"\n" == row
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("source=probe", "source=wait"), ("source=probe", "source=private"),
+    ("sheet_visible=false", "sheet_visible=0"), ("chat_back=true", "chat_back=\"Back\""),
+    ("composer_empty=true", "composer_empty=false"), ("composer_empty=true", "composer_empty=unknown"),
+    ("marker_count=0", "marker_count=10"), ("marker_count=0", "marker_count=00"),
+    ("create_failed=false", "create_failed=true"), ("first_unmet=marker", "first_unmet=ready"),
+    ("first_unmet=marker", "first_unmet=chat_back"), ("15:composer_cleared", "11:composer_cleared"),
+    ("15:composer_cleared", "15:private"), ("30:marker", "30:unknown"), ("30:marker", "30:ready"),
+    ("30:marker", "30:marker account=demo"), ("30:marker", "30:marker\r"),
+    (SEND_PROBE, ""),
+])
+def test_send_diagnostics_reject_out_of_alphabet_or_inconsistent_fields(tmp_path, old, new):
+    assert SEND_PROBE.count(old) == 1
+    row = _step_row("send_message", "failed", "no_bubble", SEND_PROBE.replace(old, new, 1))
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].endswith("detail=missing_evidence")
+
+
+@pytest.mark.parametrize(("step", "result", "detail"), [
+    ("send_message", "passed", "ok"), ("send_message", "failed", "not_hittable"),
+    ("agent_reply", "failed", "no_bubble"), ("signin_password", "failed", "no_bubble"),
+])
+def test_send_diagnostics_only_publish_on_send_no_bubble(tmp_path, step, result, detail):
+    index = STEPS.index(step)
+    row = _step_row(step, result, detail, SEND_PROBE)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:index]) + row, "failed")
+    assert rc == 1 and lines[index].endswith("detail=missing_evidence")
+
+
+@pytest.mark.parametrize("password", (MARKER, "send_trace=5:chat_back"))
+def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(credential_step, password):
+    env, sign_in, _ = credential_step
+    env["TEST_RUNNER_REHEARSAL_PASSWORD"] = password
+    env["XCODE_STATUS"] = "65"
+    row = _step_row("send_message", "failed", "no_bubble", SEND_PROBE + " issues_before=1")
+    skipped = [_step_row(step, "skipped", "after_failure", " issues_before=1") for step in STEPS[SEND_MESSAGE + 1:]]
+    rows = [*_continued_rows()[:SEND_MESSAGE], row, *skipped]
+    Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    assert (run.returncode, run.stderr) == (1, b"")
+    if password == MARKER:
+        report = Path(env["SCANNED"]).read_bytes()
+        assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+        assert report.splitlines(keepends=True)[1:] == [VOICE_PASS, *rows, b"[rehearsal] overall=failed failed_step=open_instance\n"]
+    else:
+        assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n"
+        assert not Path(env["SCANNED"]).exists()
+    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
 
 
 @pytest.mark.parametrize(("result", "detail", "bubble", "accepted"), [

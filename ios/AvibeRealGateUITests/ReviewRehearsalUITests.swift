@@ -1739,6 +1739,193 @@ struct RehearsalOpenConversationDiagnostic: Equatable {
     }
 }
 
+enum RehearsalSendDiagSource: String, CaseIterable, Equatable {
+    case wait
+    case probe
+}
+
+enum RehearsalSendUnmetGate: String, CaseIterable, Equatable {
+    case sheetOpen = "sheet_open"
+    case createFailed = "create_failed"
+    case chatBack = "chat_back"
+    case composerCleared = "composer_cleared"
+    case marker
+    case unknown
+}
+
+enum RehearsalSendTraceGate: String, CaseIterable, Equatable {
+    case sheetOpen = "sheet_open"
+    case createFailed = "create_failed"
+    case chatBack = "chat_back"
+    case composerCleared = "composer_cleared"
+    case marker
+    case ready
+    case unknown
+}
+
+/// Closed diagnostic group emitted inline ONLY on `step=send_message result=failed detail=no_bubble`,
+/// immediately after `detail=no_bubble` and before any optional `issues_before=...`.
+/// Never contains raw text; `marker_count` is AX `staticTexts` count saturated at 9 (not proof of
+/// a chat bubble or server delivery); unlocated composer is always `.unknown` (never `.false`).
+struct RehearsalSendMessageDiagnostic: Equatable {
+    let source: RehearsalSendDiagSource
+    let sheetVisible: RehearsalTriState
+    let chatBack: RehearsalTriState
+    let composerEmpty: RehearsalTriState
+    let markerCount: Int?
+    let createFailed: RehearsalTriState
+    let trace5: RehearsalSendTraceGate
+    let trace15: RehearsalSendTraceGate
+    let trace30: RehearsalSendTraceGate
+
+    /// Evaluates the closed trace gate for one independent read-only sample following the decisive
+    /// wait's exact gate priority: `create_failed > sheet_open > chat_back > composer_cleared > marker > ready`.
+    /// If any earlier gate is `.unknown`, later gates must not be blamed (returning `.unknown`),
+    /// with the sole exception that positive `create_failed == .true` always wins immediately.
+    static func classifyTraceGate(
+        createFailed: RehearsalTriState,
+        sheetVisible: RehearsalTriState,
+        chatBack: RehearsalTriState,
+        composerEmpty: RehearsalTriState,
+        markerCount: Int?
+    ) -> RehearsalSendTraceGate {
+        if createFailed == .true {
+            return .createFailed
+        }
+        guard createFailed == .false else {
+            return .unknown
+        }
+        switch sheetVisible {
+        case .true:
+            return .sheetOpen
+        case .unknown:
+            return .unknown
+        case .false:
+            break
+        }
+        switch chatBack {
+        case .false:
+            return .chatBack
+        case .unknown:
+            return .unknown
+        case .true:
+            break
+        }
+        switch composerEmpty {
+        case .false:
+            return .composerCleared
+        case .unknown:
+            return .unknown
+        case .true:
+            break
+        }
+        guard let markerCount else {
+            return .unknown
+        }
+        return markerCount >= 1 ? .ready : .marker
+    }
+
+    /// Maps the final failed snapshot's fields to `first_unmet`; if a boundary diagnostic probe
+    /// observed all gates `.ready` after the decisive wait already failed, reports `.unknown`
+    /// without ever turning the failure into a pass.
+    static func classifyFirstUnmet(
+        createFailed: RehearsalTriState,
+        sheetVisible: RehearsalTriState,
+        chatBack: RehearsalTriState,
+        composerEmpty: RehearsalTriState,
+        markerCount: Int?
+    ) -> RehearsalSendUnmetGate {
+        switch classifyTraceGate(
+            createFailed: createFailed,
+            sheetVisible: sheetVisible,
+            chatBack: chatBack,
+            composerEmpty: composerEmpty,
+            markerCount: markerCount
+        ) {
+        case .createFailed: return .createFailed
+        case .sheetOpen: return .sheetOpen
+        case .chatBack: return .chatBack
+        case .composerCleared: return .composerCleared
+        case .marker: return .marker
+        case .ready, .unknown: return .unknown
+        }
+    }
+
+    /// Factory for an irrevocable `create_failed` early exit from the decisive wait (`source=wait`):
+    /// guarantees `create_failed=true`, `first_unmet=create_failed`, all other final fields `unknown`,
+    /// and `30:unknown` without performing any extra wait or probe.
+    static func earlyCreateFailed(
+        trace5: RehearsalSendTraceGate,
+        trace15: RehearsalSendTraceGate
+    ) -> RehearsalSendMessageDiagnostic {
+        RehearsalSendMessageDiagnostic(
+            source: .wait,
+            sheetVisible: .unknown,
+            chatBack: .unknown,
+            composerEmpty: .unknown,
+            markerCount: nil,
+            createFailed: .true,
+            trace5: trace5,
+            trace15: trace15,
+            trace30: .unknown
+        )
+    }
+
+    /// Factory for a normal 30s timeout (`source=probe`): derives BOTH `30:<gate>` and final
+    /// `first_unmet` from the exact same final boundary snapshot evaluation.
+    static func fromTimeoutProbe(
+        sheetVisible: RehearsalTriState,
+        chatBack: RehearsalTriState,
+        composerEmpty: RehearsalTriState,
+        markerCount: Int?,
+        createFailed: RehearsalTriState,
+        trace5: RehearsalSendTraceGate,
+        trace15: RehearsalSendTraceGate
+    ) -> RehearsalSendMessageDiagnostic {
+        let clampedCount = markerCount.map(RehearsalRecordFormatter.clampSendMarkerCount)
+        let trace30 = classifyTraceGate(
+            createFailed: createFailed,
+            sheetVisible: sheetVisible,
+            chatBack: chatBack,
+            composerEmpty: composerEmpty,
+            markerCount: clampedCount
+        )
+        return RehearsalSendMessageDiagnostic(
+            source: .probe,
+            sheetVisible: sheetVisible,
+            chatBack: chatBack,
+            composerEmpty: composerEmpty,
+            markerCount: clampedCount,
+            createFailed: createFailed,
+            trace5: trace5,
+            trace15: trace15,
+            trace30: trace30
+        )
+    }
+
+    var firstUnmet: RehearsalSendUnmetGate {
+        Self.classifyFirstUnmet(
+            createFailed: createFailed,
+            sheetVisible: sheetVisible,
+            chatBack: chatBack,
+            composerEmpty: composerEmpty,
+            markerCount: markerCount
+        )
+    }
+
+    var suffix: String {
+        let countToken = markerCount.map { "\(RehearsalRecordFormatter.clampSendMarkerCount($0))" } ?? "unknown"
+        return " source=\(source.rawValue)"
+            + " sheet_visible=\(sheetVisible.rawValue)"
+            + " chat_back=\(chatBack.rawValue)"
+            + " composer_empty=\(composerEmpty.rawValue)"
+            + " marker_count=\(countToken)"
+            + " create_failed=\(createFailed.rawValue)"
+            + " first_unmet=\(firstUnmet.rawValue)"
+            + " send_trace=5:\(trace5.rawValue),15:\(trace15.rawValue),30:\(trace30.rawValue)"
+    }
+}
+
 /// Authoritative production `[rehearsal]` step-record formatter called directly by
 /// `ReviewRehearsalUITests.step(...)` and by the standalone Swift fixture generator.
 enum RehearsalRecordFormatter {
@@ -1746,6 +1933,7 @@ enum RehearsalRecordFormatter {
     static let maxAXIssues = 99
     static let maxIssuesBefore = 99
     static let maxOpenConversationCount = 9
+    static let maxSendMarkerCount = 9
     static let maxDiagMetric = 999
 
     static func clampMilliseconds(_ ms: Int) -> Int {
@@ -1758,6 +1946,10 @@ enum RehearsalRecordFormatter {
 
     static func clampOpenConversationCount(_ count: Int) -> Int {
         min(maxOpenConversationCount, max(0, count))
+    }
+
+    static func clampSendMarkerCount(_ count: Int) -> Int {
+        min(maxSendMarkerCount, max(0, count))
     }
 
     static func clampDiagMetric(_ value: Int) -> Int {
@@ -1784,6 +1976,7 @@ enum RehearsalRecordFormatter {
         detail: RehearsalDetail,
         observation: RehearsalOpenInstanceObservation? = nil,
         openConversationDiagnostic: RehearsalOpenConversationDiagnostic? = nil,
+        sendMessageDiagnostic: RehearsalSendMessageDiagnostic? = nil,
         stepIssue: RehearsalStepIssueDiagnostic? = nil,
         agentBubble: RehearsalAgentBubble? = nil,
         issuesBefore: Int? = nil
@@ -1797,6 +1990,11 @@ enum RehearsalRecordFormatter {
                   detail == .newConversationUnavailable,
                   let openConversationDiagnostic {
             suffix = openConversationDiagnostic.suffix
+        } else if step == .sendMessage,
+                  result == .failed,
+                  detail == .noBubble,
+                  let sendMessageDiagnostic {
+            suffix = sendMessageDiagnostic.suffix
         } else if step != .openInstance, result == .failed, detail == .testIssue {
             let issueSuffix = stepIssue?.suffix ?? ""
             let bubbleSuffix = (step == .agentReply ? agentBubble.map { " agent_bubble=\($0.rawValue)" } : nil) ?? ""
@@ -1811,6 +2009,85 @@ enum RehearsalRecordFormatter {
     }
 }
 // END REHEARSAL RECORD FORMATTER
+
+/// Pure-Foundation best-effort checkpoint scheduler for `send_message` (`+5`, `+15`, `+30`).
+/// Each nominal checkpoint has a short 2s monotonic window (`[5, 7]`, `[15, 17]`, `[30, 32]`).
+/// In-wait checkpoints (`+5`, `+15`) are derived strictly from clean pending polls of the original
+/// decisive `awaitCondition(30)` wait (zero extra AX reads and zero `XCTExpectFailure` while
+/// pass-eligible): a checkpoint is captured ONLY when the strict poll BOTH starts and finishes
+/// within that checkpoint's bounded window. Any slow poll that exceeds its window leaves that slot
+/// as `.unknown` without ever mislabeling a later poll as an earlier checkpoint.
+struct RehearsalSendTraceScheduler: Equatable {
+    enum Checkpoint: Equatable {
+        case t5
+        case t15
+    }
+
+    static let checkpointStartWindowSeconds: TimeInterval = 2
+
+    private(set) var t5Done = false
+    private(set) var t15Done = false
+    private(set) var gate5: RehearsalSendTraceGate = .unknown
+    private(set) var gate15: RehearsalSendTraceGate = .unknown
+
+    /// Called at the start of a strict decisive poll inside `awaitCondition(30)`. Permanently
+    /// marks any skipped checkpoint window as missed (`unknown`) and returns `.t5` / `.t15` only
+    /// if `startElapsed` falls inside that checkpoint's bounded start window.
+    mutating func beginStrictPollCheckpoint(startElapsed: TimeInterval) -> Checkpoint? {
+        guard startElapsed.isFinite, startElapsed >= 0 else { return nil }
+        if startElapsed > 5 + Self.checkpointStartWindowSeconds {
+            t5Done = true
+        }
+        if startElapsed > 15 + Self.checkpointStartWindowSeconds {
+            t15Done = true
+        }
+        if startElapsed >= 30 {
+            t5Done = true
+            t15Done = true
+            return nil
+        }
+        if startElapsed >= 15, startElapsed <= 15 + Self.checkpointStartWindowSeconds, !t15Done {
+            t5Done = true
+            t15Done = true
+            return .t15
+        }
+        if startElapsed >= 5, startElapsed <= 5 + Self.checkpointStartWindowSeconds, !t5Done {
+            t5Done = true
+            return .t5
+        }
+        return nil
+    }
+
+    /// Called ONLY when a clean strict poll ends still pending (not passed, not `create_failed`,
+    /// no strict issue). Records `firstUnmetGate` ONLY if `endElapsed` is still within the same
+    /// checkpoint's bounded window; if the poll exceeded that window, leaves the slot `.unknown`
+    /// rather than claiming instantaneous evidence or relabeling the poll as another checkpoint.
+    mutating func finishPendingStrictPoll(
+        _ checkpoint: Checkpoint?,
+        endElapsed: TimeInterval,
+        firstUnmetGate: RehearsalSendTraceGate
+    ) {
+        guard let checkpoint, endElapsed.isFinite, firstUnmetGate != .ready else { return }
+        switch checkpoint {
+        case .t5:
+            if endElapsed >= 5, endElapsed <= 5 + Self.checkpointStartWindowSeconds {
+                gate5 = firstUnmetGate
+            }
+        case .t15:
+            if endElapsed >= 15, endElapsed <= 15 + Self.checkpointStartWindowSeconds {
+                gate15 = firstUnmetGate
+            }
+        }
+    }
+
+    /// Returns `true` only when the 30s timeout boundary is reached within its 2s start window
+    /// (`[30, 32]`). If a slow synchronous decisive AX poll returns well after 30s (`> 32s`),
+    /// returns `false` so callers emit an all-unknown timeout snapshot (`30:unknown`) instead of
+    /// mislabeling an arbitrarily late probe as `+30`.
+    func canStartTimeoutBoundaryProbe(elapsed: TimeInterval) -> Bool {
+        elapsed.isFinite && elapsed >= 30 && elapsed <= 30 + Self.checkpointStartWindowSeconds
+    }
+}
 
 /// Pure-Foundation stability timer and shared-deadline gate used directly by `open_instance`'s
 /// main wait loop (extractable for Darwin fixture tests without XCTest).
@@ -2532,7 +2809,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             openConversationDiag = result.diagnostic
             return result.outcome
         }
-        step(.sendMessage) {
+        var sendMessageDiag: RehearsalSendMessageDiagnostic?
+        step(
+            .sendMessage,
+            sendMessageDiagnostic: { outcome in
+                guard outcome.0 == .failed, outcome.1 == .noBubble else { return nil }
+                return sendMessageDiag
+            }
+        ) {
             let baseline = activeStepIssueBaseline ?? issueCount
             guard issueCount == baseline,
                   let sheetState = inspectNewSessionSheet(in: web, shouldContinue: { issueCount == baseline }),
@@ -2564,28 +2848,97 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             guard tapSendOnce(in: sendRoot, within: 10, baseline: baseline), issueCount == baseline else {
                 return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
+            let sendReturnedAt = ProcessInfo.processInfo.systemUptime
+            var trace = RehearsalSendTraceScheduler()
             var createFailed = false
+            // Keep the original strict `awaitCondition(30)` wait with zero `XCTExpectFailure` and
+            // zero extra AX reads while pass-eligible. In-wait `+5`/`+15` trace slots are derived
+            // purely from the first unmet branch of a clean pending strict poll whose start and end
+            // both lie within that checkpoint's bounded 2s monotonic window.
             let sent = awaitCondition(30, abort: { issueCount != baseline }) {
                 guard issueCount == baseline else { return false }
+                let checkpoint = trace.beginStrictPollCheckpoint(
+                    startElapsed: ProcessInfo.processInfo.systemUptime - sendReturnedAt
+                )
+                func recordPending(_ gate: RehearsalSendTraceGate) -> Bool {
+                    guard issueCount == baseline else { return false }
+                    trace.finishPendingStrictPoll(
+                        checkpoint,
+                        endElapsed: ProcessInfo.processInfo.systemUptime - sendReturnedAt,
+                        firstUnmetGate: gate
+                    )
+                    return false
+                }
                 if text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists {
                     guard issueCount == baseline else { return false }
                     createFailed = true
                     return true
                 }
-                guard issueCount == baseline,
-                      !isNewSessionSheetVisible(in: web, shouldContinue: { issueCount == baseline }),
-                      issueCount == baseline,
-                      web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists,
-                      issueCount == baseline,
-                      let emptied = chatComposer(in: web, shouldContinue: { issueCount == baseline }),
-                      issueCount == baseline,
-                      isEmpty(emptied),
-                      issueCount == baseline else { return false }
+                guard issueCount == baseline else { return false }
+                if isNewSessionSheetVisible(in: web, shouldContinue: { issueCount == baseline }) {
+                    return recordPending(.sheetOpen)
+                }
+                guard issueCount == baseline else { return false }
+                if !web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists {
+                    return recordPending(.chatBack)
+                }
+                guard issueCount == baseline else { return false }
+                guard let emptied = chatComposer(in: web, shouldContinue: { issueCount == baseline }) else {
+                    // Unlocated composer is always `.unknown`, never `.composerCleared`.
+                    return recordPending(.unknown)
+                }
+                guard issueCount == baseline else { return false }
+                if !isEmpty(emptied) {
+                    return recordPending(.composerCleared)
+                }
+                guard issueCount == baseline else { return false }
                 // The Agent may have already replied before the next accessibility poll.
-                return markerCount(marker, in: web) >= 1 && issueCount == baseline
+                if markerCount(marker, in: web) >= 1 && issueCount == baseline {
+                    return true
+                }
+                return recordPending(.marker)
             }
             guard issueCount == baseline else { return (.failed, .testIssue) }
-            return (sent && !createFailed) ? (.passed, .ok) : (.failed, .noBubble)
+            if sent && !createFailed {
+                return (.passed, .ok)
+            }
+            if createFailed {
+                // Irrevocable early `create_failed`: stop immediately with `source=wait` and leave
+                // unread snapshot fields and unreached checkpoints as `unknown` (no extra probe).
+                sendMessageDiag = RehearsalSendMessageDiagnostic.earlyCreateFailed(
+                    trace5: trace.gate5,
+                    trace15: trace.gate15
+                )
+                return (.failed, .noBubble)
+            }
+            // Normal 30s timeout (failure is now irrevocably chosen): only run the isolated `+30`
+            // boundary probe if we exited within its short 2s start window (`[30, 32]`). If a slow
+            // synchronous decisive AX poll returned well after 30s, emit an all-unknown timeout
+            // snapshot (`30:unknown`) instead of mislabeling an arbitrarily late read as `+30`.
+            let timeoutElapsed = ProcessInfo.processInfo.systemUptime - sendReturnedAt
+            if trace.canStartTimeoutBoundaryProbe(elapsed: timeoutElapsed) {
+                let finalSample = probeSendMessageSnapshot(in: web, marker: marker, budgetSeconds: 4)
+                sendMessageDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
+                    sheetVisible: finalSample.sheetVisible,
+                    chatBack: finalSample.chatBack,
+                    composerEmpty: finalSample.composerEmpty,
+                    markerCount: finalSample.markerCount,
+                    createFailed: finalSample.createFailed,
+                    trace5: trace.gate5,
+                    trace15: trace.gate15
+                )
+            } else {
+                sendMessageDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
+                    sheetVisible: .unknown,
+                    chatBack: .unknown,
+                    composerEmpty: .unknown,
+                    markerCount: nil,
+                    createFailed: .unknown,
+                    trace5: trace.gate5,
+                    trace15: trace.gate15
+                )
+            }
+            return (.failed, .noBubble)
         }
         step(.agentReply, agentBubble: { _ in .unknown }) {
             let baseline = activeStepIssueBaseline ?? issueCount
@@ -2717,6 +3070,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         _ step: Step,
         observation: (Outcome) -> OpenInstanceObservation? = { _ in nil },
         openConversationDiagnostic: (Outcome) -> OpenConversationDiagnostic? = { _ in nil },
+        sendMessageDiagnostic: (Outcome) -> RehearsalSendMessageDiagnostic? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
         acceptedIssueCountForPassedWithIssue: () -> Int? = { nil },
         _ run: () -> Outcome
@@ -2781,6 +3135,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             detail: outcome.1,
             observation: resolvedObservation,
             openConversationDiagnostic: openConversationDiagnostic(outcome),
+            sendMessageDiagnostic: sendMessageDiagnostic(outcome),
             stepIssue: stepIssue,
             agentBubble: agentBubble(outcome),
             issuesBefore: recordIssuesBefore
@@ -3460,9 +3815,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     /// Runs a failure-only read-only AX observation in a narrow non-strict `XCTExpectFailure`
-    /// scope so diagnostic query issues never overwrite an already established `wrong_landing`.
+    /// scope so diagnostic query issues never overwrite an already established failure.
     /// Diagnostic re-reads and failure fingerprints do not contribute to `ax_issues`.
-    private func runDiagnosticObservation<T>(fallback: T, _ body: (IssueFlag) -> T) -> (value: T, hadIssue: Bool) {
+    private func runDiagnosticObservation<T>(
+        reason: String = "rehearsal post-failure read-only observation is diagnostic only",
+        fallback: T,
+        _ body: (IssueFlag) -> T
+    ) -> (value: T, hadIssue: Bool) {
         let flag = IssueFlag()
         let options = XCTExpectedFailure.Options()
         options.isStrict = false
@@ -3473,10 +3832,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let continuing = continueAfterFailure
         continueAfterFailure = true
         defer { continueAfterFailure = continuing }
-        let result = XCTExpectFailure(
-            "open_instance post-failure landing/account observation is diagnostic only",
-            options: options
-        ) {
+        let result = XCTExpectFailure(reason, options: options) {
             let previousScope = activeObservationScope
             activeObservationScope = .diagnostic(flag)
             defer { activeObservationScope = previousScope }
@@ -4817,6 +5173,92 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return nil
         }
         return candidate.button
+    }
+
+    private struct SendMessageProbeSnapshot {
+        let sheetVisible: RehearsalTriState
+        let chatBack: RehearsalTriState
+        let composerEmpty: RehearsalTriState
+        let markerCount: Int?
+        let createFailed: RehearsalTriState
+
+        var traceGate: RehearsalSendTraceGate {
+            RehearsalSendMessageDiagnostic.classifyTraceGate(
+                createFailed: createFailed,
+                sheetVisible: sheetVisible,
+                chatBack: chatBack,
+                composerEmpty: composerEmpty,
+                markerCount: markerCount
+            )
+        }
+    }
+
+    /// Failure-only read-only diagnostic snapshot for `send_message` at the `+30` timeout boundary
+    /// (invoked ONLY after the strict 30s wait has irrevocably timed out). Runs each field in its
+    /// own isolated `runDiagnosticObservation` with a shared monotonic budget checked before and
+    /// after every synchronous AX query (cannot preempt an in-flight AX call, only stops starting
+    /// later calls). Never alters `issueCount`, never reads or prints raw text, and always reports
+    /// an unlocated composer as `.unknown` (never `.false`).
+    private func probeSendMessageSnapshot(
+        in web: XCUIElement,
+        marker: String,
+        budgetSeconds: TimeInterval
+    ) -> SendMessageProbeSnapshot {
+        let deadline = ProcessInfo.processInfo.systemUptime + budgetSeconds
+        let reason = "send_message post-timeout read-only observation is diagnostic only"
+
+        func probeTriState(_ body: (@escaping () -> Bool) -> RehearsalTriState) -> RehearsalTriState {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
+            let read = runDiagnosticObservation(reason: reason, fallback: RehearsalTriState.unknown) { flag in
+                let active: () -> Bool = {
+                    !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
+                }
+                guard active(), web.exists, active() else { return .unknown }
+                let value = body(active)
+                return active() ? value : .unknown
+            }
+            return read.hadIssue ? .unknown : read.value
+        }
+
+        let createFailed = probeTriState { _ in
+            text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists ? .true : .false
+        }
+        let sheetVisible = probeTriState { active in
+            isNewSessionSheetVisible(in: web, shouldContinue: active) ? .true : .false
+        }
+        let chatBack = probeTriState { _ in
+            web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists ? .true : .false
+        }
+        let composerEmpty = probeTriState { active in
+            guard let box = chatComposer(in: web, shouldContinue: active), active() else {
+                return .unknown
+            }
+            return isEmpty(box) ? .true : .false
+        }
+
+        let markerRead: Int?
+        if ProcessInfo.processInfo.systemUptime < deadline {
+            let read = runDiagnosticObservation(reason: reason, fallback: Optional<Int>.none) { flag in
+                let active: () -> Bool = {
+                    !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
+                }
+                guard active(), web.exists, active() else { return nil }
+                let count = markerCount(marker, in: web)
+                guard active() else { return nil }
+                return RehearsalRecordFormatter.clampSendMarkerCount(count)
+            }
+            markerRead = read.hadIssue ? nil : read.value
+        } else {
+            markerRead = nil
+        }
+
+        return SendMessageProbeSnapshot(
+            sheetVisible: sheetVisible,
+            chatBack: chatBack,
+            composerEmpty: composerEmpty,
+            markerCount: markerRead,
+            createFailed: createFailed
+        )
     }
 
     private func chatComposer(in web: XCUIElement, shouldContinue: () -> Bool = { true }) -> XCUIElement? {
