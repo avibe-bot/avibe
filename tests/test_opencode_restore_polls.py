@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -354,6 +355,17 @@ def test_restore_binding_failure_does_not_strand_durable_poll(monkeypatch) -> No
     assert removed == ["oc-1"]
 
 
+async def _wait_for_binding_retry(attempt_count: Callable[[], int]) -> None:
+    # Binding runs in an executor; yielding a fixed number of loop turns does
+    # not give the worker a predictable amount of time to run.
+    try:
+        async with asyncio.timeout(10):
+            while attempt_count() < 4:
+                await asyncio.sleep(0.01)
+    except TimeoutError as exc:
+        raise AssertionError("restored binding was not retried") from exc
+
+
 def test_restore_retries_binding_for_the_active_poll_lifetime(monkeypatch) -> None:
     poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
     turn_id = "turn-restored"
@@ -377,11 +389,8 @@ def test_restore_retries_binding_for_the_active_poll_lifetime(monkeypatch) -> No
 
     class _WaitForBindingPollLoop:
         async def run_restored_poll_loop(self, _poll_info, _server):
-            for _ in range(100):
-                if attempts >= 4:
-                    return True
-                await asyncio.sleep(0)
-            raise AssertionError("restored binding was not retried")
+            await _wait_for_binding_retry(lambda: attempts)
+            return True
 
         async def remove_restored_ack(self, _poll_info):
             return None
@@ -420,11 +429,8 @@ def test_restore_delayed_binding_does_not_replace_a_newer_turn(monkeypatch) -> N
 
     class _WaitForConditionalAttemptPollLoop:
         async def run_restored_poll_loop(self, _poll_info, _server):
-            for _ in range(100):
-                if len(attempts) >= 4:
-                    return True
-                await asyncio.sleep(0)
-            raise AssertionError("restored binding was not retried")
+            await _wait_for_binding_retry(lambda: len(attempts))
+            return True
 
         async def remove_restored_ack(self, _poll_info):
             return None
