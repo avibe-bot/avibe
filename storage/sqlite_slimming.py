@@ -2541,6 +2541,9 @@ def _run_pass_b2_skill_catalogs(
             rows = read_conn.execute(text(sql), params).all()
         state.scan_chunks += 1
         if not rows:
+            if resumable and cutoff_iso is not None and cutoff_iso > last_created:
+                last_created = cutoff_iso
+                last_id = ""
             completed = True
             break
         page_last_id, page_last_created = str(rows[-1][0]), str(rows[-1][1])
@@ -2616,6 +2619,9 @@ def _run_pass_b2_skill_catalogs(
             last_created = page_last_created
             last_id = page_last_id
             if len(rows) < SCAN_ROWS:
+                if resumable and cutoff_iso is not None and cutoff_iso > last_created:
+                    last_created = cutoff_iso
+                    last_id = ""
                 completed = True
                 break
         else:
