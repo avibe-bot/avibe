@@ -10,9 +10,10 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from contextlib import suppress
+from contextlib import ExitStack, closing, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, Mock
@@ -94,8 +95,8 @@ from core.scheduled_tasks import (
 from core.watch_worker import WATCH_WORKER_ERROR_PREFIX
 from vibe.i18n import t as i18n_t
 from modules.im import MessageContext
-from storage import message_deliveries
-from storage.db import create_sqlite_engine
+from storage import background, importer, message_deliveries
+from storage.db import create_sqlite_engine, dispose_cached_sqlite_engines, resolve_sqlite_path
 from storage.background import (
     COMMAND_SNAPSHOT_METADATA_KEY,
     COMMAND_TIMED_OUT_METADATA_KEY,
@@ -121,19 +122,146 @@ from storage.agent_session_rows import create_agent_session_row
 from storage.settings_service import upsert_scope
 
 
+_LEGACY_JSON_ENTRIES = (
+    "settings.json",
+    "sessions.json",
+    "discovered_chats.json",
+    "scheduled_tasks.json",
+    "watches.json",
+    "watch_runtime.json",
+    "task_requests",
+)
+_SCHEDULED_VERIFIED_INODES: set[tuple[Path, int, int]] = set()
+_SCHEDULED_INODES_LOCK = threading.Lock()
+_BINDING_TEMPLATE_CACHE: dict[tuple[tuple[str, ...], str], Path] = {}
+_BINDING_TEMPLATE_ROOT: Optional[Path] = None
+
+
+def _inode_key(db_path: Path | None) -> tuple[Path, int, int] | None:
+    try:
+        target = resolve_sqlite_path(db_path)
+        st = target.stat()
+    except Exception:
+        return None
+    if not st.st_size:
+        return None
+    return (target, st.st_dev, st.st_ino)
+
+
+def _register_verified_db(db_path: Path) -> None:
+    key = _inode_key(db_path)
+    if key is not None:
+        with _SCHEDULED_INODES_LOCK:
+            _SCHEDULED_VERIFIED_INODES.add(key)
+
+
+def _has_legacy_json(state_dir: Path) -> bool:
+    return any((state_dir / name).exists() or (state_dir / name).is_symlink() for name in _LEGACY_JSON_ENTRIES)
+
+
+def _copy_verified_db(template: Path, target: Path) -> Path:
+    dispose_cached_sqlite_engines(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        sidecar = target.with_name(f"{target.name}{suffix}")
+        if sidecar.exists() or sidecar.is_symlink():
+            sidecar.unlink()
+    shutil.copyfile(template, target)
+    _register_verified_db(target)
+    return target
+
+
 @pytest.fixture(scope="module", autouse=True)
-def _memoize_migration_policy():
+def _memoize_migration_policy(tmp_path_factory, _sqlite_state_template_factory):
+    global _BINDING_TEMPLATE_ROOT
+    from vibe import cli
+
+    root = tmp_path_factory.mktemp("scheduled-tasks-templates")
+    _BINDING_TEMPLATE_ROOT = root
+    verified_template = root / "verified-empty.sqlite"
+    shutil.copyfile(_sqlite_state_template_factory(), verified_template)
+    verified_template.chmod(0o600)
+    assert background.background_tables_ready(verified_template)
+    background.ensure_background_indexes(verified_template)
+    dispose_cached_sqlite_engines(verified_template)
+    with closing(sqlite3.connect(verified_template)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    orig_build_parser = cli.build_parser
+    cached_parser = orig_build_parser()
+
     with memoize_migration_policy(), memoize_ready_background_schema():
-        yield
+        orig_ready = background.background_tables_ready
+        orig_indexes = background.ensure_background_indexes
+        orig_ensure = importer.ensure_sqlite_state
+
+        def fast_ready(db_path: Path | None = None) -> bool:
+            key = _inode_key(db_path)
+            if key is not None:
+                with _SCHEDULED_INODES_LOCK:
+                    if key in _SCHEDULED_VERIFIED_INODES:
+                        return True
+            return orig_ready(db_path)
+
+        def fast_indexes(db_path: Path | None = None) -> None:
+            key = _inode_key(db_path)
+            if key is not None:
+                with _SCHEDULED_INODES_LOCK:
+                    if key in _SCHEDULED_VERIFIED_INODES:
+                        return
+            orig_indexes(db_path)
+
+        def fast_ensure(*, db_path=None, state_dir=None, primary_platform=None):
+            key = _inode_key(db_path)
+            if key is not None:
+                resolved_state = (state_dir or paths.get_state_dir()).expanduser().resolve()
+                if not _has_legacy_json(resolved_state):
+                    with _SCHEDULED_INODES_LOCK:
+                        if key in _SCHEDULED_VERIFIED_INODES:
+                            return importer.MigrationImportReport(db_path=key[0], imported=False)
+            return orig_ensure(
+                db_path=db_path, state_dir=state_dir, primary_platform=primary_platform
+            )
+
+        cli.build_parser = lambda: cached_parser
+        background.background_tables_ready = fast_ready
+        background.ensure_background_indexes = fast_indexes
+        importer.ensure_sqlite_state = fast_ensure
+        for module in tuple(sys.modules.values()):
+            try:
+                if getattr(module, "ensure_sqlite_state", None) is orig_ensure:
+                    setattr(module, "ensure_sqlite_state", fast_ensure)
+            except Exception:
+                continue
+        try:
+            yield verified_template
+        finally:
+            cli.build_parser = orig_build_parser
+            background.background_tables_ready = orig_ready
+            background.ensure_background_indexes = orig_indexes
+            importer.ensure_sqlite_state = orig_ensure
+            for module in tuple(sys.modules.values()):
+                try:
+                    if getattr(module, "ensure_sqlite_state", None) is fast_ensure:
+                        setattr(module, "ensure_sqlite_state", orig_ensure)
+                except Exception:
+                    continue
+            with _SCHEDULED_INODES_LOCK:
+                _SCHEDULED_VERIFIED_INODES.clear()
+            _BINDING_TEMPLATE_CACHE.clear()
+            _BINDING_TEMPLATE_ROOT = None
 
 
 @pytest.fixture(autouse=True)
-def _prepare_behavior_state(tmp_path, sqlite_db_factory, request):
-    # Preserve per-test databases while avoiding a full migration for each
-    # explicit store path used by the scheduling/binding cases below.
+def _prepare_behavior_state(tmp_path, request, _memoize_migration_policy):
+    # Preserve per-test databases while avoiding a full migration and redundant
+    # schema/index scans for each explicit store path used by the cases below.
     if not request.node.get_closest_marker("no_sqlite_template"):
-        sqlite_db_factory(tmp_path / "vibe.sqlite")
-        sqlite_db_factory(tmp_path / "state" / "vibe.sqlite")
+        _copy_verified_db(_memoize_migration_policy, tmp_path / "vibe.sqlite")
+        _copy_verified_db(_memoize_migration_policy, tmp_path / "state" / "vibe.sqlite")
+        default_db = paths.get_sqlite_state_path()
+        if default_db.is_relative_to(tmp_path) and default_db.exists():
+            _register_verified_db(default_db)
 
 
 class _StubScheduler:
@@ -12435,31 +12563,80 @@ def test_mobile_maintenance_follows_pairing_lifecycle(tmp_path: Path, monkeypatc
 
 
 @pytest.fixture
-def channel_callbacks(prepare_moved_device, monkeypatch, tmp_path):
+def channel_callbacks(tagged_device_seed, monkeypatch, tmp_path):
     from functools import partial
-    from core import inbox_events
+    import main as main_service
+    from core import device_channel_release, inbox_events
     from storage.db import get_cached_sqlite_engine
+    from storage.device_cutover import open_paired_source, require_completed_main
     from storage.models import agent_sessions
-    from tests.fixtures.device_serving_origin import serving_paired_origin
+    from tests.fixtures.device_serving_origin import serving_prepared_origin
+    from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
     from tests.test_device_health_cleanup import pair_health_install
     from tests.test_device_health_service import signed_phones
     from tests.test_remote_access_vibe_cloud import _config
+    from vibe import device_cutover_handoff as handoff, runtime
 
     config = _config()
+    seed = tagged_device_seed("empty-file")
+    home = tmp_path / "device-instance"
+    shutil.copytree(seed, home)
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    registry_path = paths.get_sqlite_state_path()
+    private_path = registry_path.parent / "mobile" / "mobile.sqlite3"
+    assert registry_path.is_relative_to(home) and not registry_path.samefile(seed / "state/vibe.sqlite")
+    assert not runtime.current_process_owns_service_instance()
 
-    moved = prepare_moved_device("empty-file", configure=lambda: config)
-    pair_health_install(config, monkeypatch)
-    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: True)
-    sid = "scheduler-origin"
-    monkeypatch.setenv("AVIBE_SESSION_ID", sid)
-    with get_cached_sqlite_engine().begin() as db:
-        stamp = datetime.now(timezone.utc).isoformat()
-        db.execute(agent_sessions.insert().values(id=sid, agent_backend="fixture", agent_variant="default",
-                   session_anchor=sid, native_session_id=sid, status="active", metadata_json="{}",
-                   created_at=stamp, updated_at=stamp))
-    phones = signed_phones(config)
-    phone, _ = phones.add("callback-phone")
-    with serving_paired_origin(monkeypatch, config) as (_, controller):
+    with ExitStack() as stack:
+        def release():
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+
+        stack.callback(release)
+
+        def _run_attempt(attempt: int):
+            release()
+            with (
+                monkeypatch.context() as census,
+                measure_device_boundary(label=f"started_pair[{attempt}]") as timing,
+            ):
+                census.setattr(handoff.processes.psutil, "pids", lambda: [os.getpid()])
+                with main_service._shipping_preparation() as prepare:
+                    prepare(config)
+            return prepare, timing
+
+        def _check_waiting(prepare, _timing, _attempt):
+            assert runtime.current_process_owns_service_instance()
+            assert not getattr(prepare, "device_staged_generation", None)
+            release()
+
+        prepare, _ = start_until_ready(
+            _run_attempt,
+            label="started_pair",
+            registry=registry_path,
+            private_path=private_path,
+            on_budget_exhausted=_check_waiting,
+        )
+        assert getattr(prepare, "device_staged_generation", None)
+        with closing(sqlite3.connect(registry_path.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("BEGIN")
+            require_completed_main(conn)
+            moved = open_paired_source(conn)
+            assert moved.private is not None and moved.private.is_relative_to(home)
+
+        pair_health_install(config, monkeypatch)
+        monkeypatch.setattr(inbox_events, "is_controller_process", lambda: True)
+        sid = "scheduler-origin"
+        monkeypatch.setenv("AVIBE_SESSION_ID", sid)
+        with get_cached_sqlite_engine().begin() as db:
+            stamp = datetime.now(timezone.utc).isoformat()
+            db.execute(agent_sessions.insert().values(id=sid, agent_backend="fixture", agent_variant="default",
+                       session_anchor=sid, native_session_id=sid, status="active", metadata_json="{}",
+                       created_at=stamp, updated_at=stamp))
+        phones = signed_phones(config)
+        phone, _ = phones.add("callback-phone")
+        _, controller = stack.enter_context(serving_prepared_origin(monkeypatch, prepare))
         controller.runtime_work_supervisor = None
         controller.platform_settings_managers = {}
         service = ScheduledTaskService(controller, store=ScheduledTaskStore(tmp_path / "tasks.json"))
@@ -14090,6 +14267,11 @@ def _binding_env(tmp_path: Path, monkeypatch, *, backends=("claude", "codex"), d
     monkeypatch.setattr(paths, "get_state_dir", lambda: db_path.parent)
     monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: db_path)
 
+    cache_key = (tuple(backends), str(default))
+    cached = _BINDING_TEMPLATE_CACHE.get(cache_key)
+    if cached is not None and cached.is_file():
+        return _copy_verified_db(cached, db_path)
+
     from core.vibe_agents import VibeAgentStore
     from storage.importer import ensure_sqlite_state
 
@@ -14100,8 +14282,21 @@ def _binding_env(tmp_path: Path, monkeypatch, *, backends=("claude", "codex"), d
         agent_store.set_default_agent_name(default)
     finally:
         agent_store.close()
-    with create_sqlite_engine(db_path).begin() as conn:
-        upsert_scope(conn, "slack", "channel", "C123", now="2026-07-27T00:00:00Z")
+    engine = create_sqlite_engine(db_path)
+    try:
+        with engine.begin() as conn:
+            upsert_scope(conn, "slack", "channel", "C123", now="2026-07-27T00:00:00Z")
+    finally:
+        engine.dispose()
+
+    if _BINDING_TEMPLATE_ROOT is not None:
+        dispose_cached_sqlite_engines(db_path)
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        template_path = _BINDING_TEMPLATE_ROOT / f"binding-{len(_BINDING_TEMPLATE_CACHE)}.sqlite"
+        shutil.copyfile(db_path, template_path)
+        _BINDING_TEMPLATE_CACHE[cache_key] = template_path
+        _register_verified_db(db_path)
     return db_path
 
 

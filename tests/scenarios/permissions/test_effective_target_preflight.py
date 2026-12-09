@@ -22,7 +22,13 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import closing
 from dataclasses import asdict
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+from threading import Lock
 from types import SimpleNamespace
 
 import pytest
@@ -31,15 +37,29 @@ from sqlalchemy import func, select
 from config import paths
 from config.v2_config import V2Config
 from core.caller_context import CALLER_CONTEXT_ENV_NAMES, CallerContext
-from core.scheduled_tasks import BINDING_FOLLOWS_SESSION_METADATA_KEY, ScheduledTaskStore
+from core.scheduled_tasks import (
+    BINDING_FOLLOWS_SESSION_METADATA_KEY,
+    ScheduledTaskStore,
+    TaskExecutionStore,
+)
 from core.vibe_agents import VibeAgentStore
-from core.watches import ManagedWatchStore
-from storage import project_access_service, projects_service, resource_access_service
-from storage.db import create_sqlite_engine
-from storage.importer import ensure_sqlite_state
+from core.watches import ManagedWatchStore, WatchRuntimeStateStore
+from storage import (
+    background,
+    importer,
+    project_access_service,
+    projects_service,
+    resource_access_service,
+)
+from storage.db import create_sqlite_engine, dispose_cached_sqlite_engines, resolve_sqlite_path
+from storage.importer import MigrationImportReport, ensure_sqlite_state
 from storage.models import agent_runs, agent_sessions, resource_access_policies, scopes
 from storage.sessions_service import SQLiteSessionsService
 from storage.workbench_sessions_service import create_session
+from tests._fast_sqlite_fixture import (
+    memoize_migration_policy,
+    memoize_ready_background_schema,
+)
 from vibe import cli
 
 pytestmark = pytest.mark.usefixtures("in_process_cli_control")
@@ -55,119 +75,304 @@ IM_SCOPE_KEY = "slack::channel::C123"
 IM_ANCHOR = "slack_C123"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _accelerate_preflight_module():
+    """Reuse immutable parser/migration policy/schema checks across PERMISSIONS-028 cases."""
+    orig_build_parser = cli.build_parser
+    cached_parser = orig_build_parser()
+    verified_inodes: set[tuple[Path, int, int]] = set()
+    lock = Lock()
+
+    def _inode_key(db_path: Path | None) -> tuple[Path, int, int] | None:
+        try:
+            target = resolve_sqlite_path(db_path)
+            st = target.stat()
+        except Exception:
+            return None
+        if not st.st_size:
+            return None
+        return (target, st.st_dev, st.st_ino)
+
+    def register_verified_db(target: Path) -> None:
+        key = _inode_key(target)
+        if key is not None:
+            with lock:
+                verified_inodes.add(key)
+
+    with memoize_migration_policy(), memoize_ready_background_schema():
+        orig_ready = background.background_tables_ready
+        orig_indexes = background.ensure_background_indexes
+        orig_ensure = importer.ensure_sqlite_state
+
+        def fast_ready(db_path: Path | None = None) -> bool:
+            key = _inode_key(db_path)
+            if key is not None:
+                with lock:
+                    if key in verified_inodes:
+                        return True
+            return orig_ready(db_path)
+
+        def fast_indexes(db_path: Path | None = None) -> None:
+            key = _inode_key(db_path)
+            if key is not None:
+                with lock:
+                    if key in verified_inodes:
+                        return
+            orig_indexes(db_path)
+
+        def fast_ensure(*, db_path=None, state_dir=None, primary_platform=None):
+            key = _inode_key(db_path)
+            if key is not None:
+                with lock:
+                    if key in verified_inodes:
+                        return MigrationImportReport(db_path=key[0], imported=False)
+            return orig_ensure(
+                db_path=db_path, state_dir=state_dir, primary_platform=primary_platform
+            )
+
+        cli.build_parser = lambda: cached_parser
+        background.background_tables_ready = fast_ready
+        background.ensure_background_indexes = fast_indexes
+        importer.ensure_sqlite_state = fast_ensure
+        for module in tuple(sys.modules.values()):
+            try:
+                if getattr(module, "ensure_sqlite_state", None) is orig_ensure:
+                    setattr(module, "ensure_sqlite_state", fast_ensure)
+            except Exception:
+                continue
+        try:
+            yield register_verified_db
+        finally:
+            cli.build_parser = orig_build_parser
+            background.background_tables_ready = orig_ready
+            background.ensure_background_indexes = orig_indexes
+            importer.ensure_sqlite_state = orig_ensure
+            for module in tuple(sys.modules.values()):
+                try:
+                    if getattr(module, "ensure_sqlite_state", None) is fast_ensure:
+                        setattr(module, "ensure_sqlite_state", orig_ensure)
+                except Exception:
+                    continue
+
+
+@pytest.fixture(scope="module")
+def _targets_templates(tmp_path_factory, _sqlite_state_template_factory):
+    """Pre-seed one checkpointed SQLite DB + config per instance kind; each test clones its own copy."""
+    built: dict[str, dict] = {}
+    template_root = tmp_path_factory.mktemp("permissions-028-targets")
+    base_db = _sqlite_state_template_factory()
+
+    def _get(kind: str) -> dict:
+        if kind in built:
+            return built[kind]
+
+        kind_root = template_root / kind
+        avibe_home = kind_root / ".avibe"
+        open_folder = kind_root / "open"
+        closed_folder = kind_root / "closed"
+        avibe_home.mkdir(parents=True)
+        open_folder.mkdir()
+        closed_folder.mkdir()
+
+        prev_avibe_home = os.environ.get("AVIBE_HOME")
+        os.environ["AVIBE_HOME"] = str(avibe_home)
+        dispose_cached_sqlite_engines()
+        importer.reset_ensured_sqlite_state()
+        try:
+            seeded_db = paths.get_sqlite_state_path()
+            seeded_db.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(base_db, seeded_db)
+            _pair_instance(instance_kind=kind)
+            ensure_sqlite_state()
+            assert background.background_tables_ready(seeded_db)
+            background.ensure_background_indexes(seeded_db)
+
+            # Legacy scope keys are an IM shape, and a task/watch target is refused on an
+            # unenabled platform before any authorization runs. Enable the transport the
+            # keys below name so those cases reach the gate under test; no credential is
+            # configured and nothing connects.
+            config = V2Config.load()
+            if "slack" not in config.platforms.enabled:
+                config.platforms.enabled.append("slack")
+            config.save()
+
+            store = VibeAgentStore()
+            store.ensure_builtin_default_agent(backend="codex")
+            agent = store.require("codex")
+            engine = create_sqlite_engine()
+            try:
+                with engine.begin() as conn:
+                    open_project = projects_service.create_project(
+                        conn, str(open_folder), display_name="开放项目"
+                    )
+                    project_access_service.apply_project_access_intent(
+                        conn,
+                        {
+                            "project_id": open_project["id"],
+                            "revision": 1,
+                            "mode": "restricted",
+                            "organization_id": "org-1",
+                            "bindings": [
+                                {
+                                    "principal_kind": "email",
+                                    "principal_value": BOUND_VIEWER_EMAIL,
+                                    "access_role": "editor",
+                                }
+                            ],
+                        },
+                    )
+                    closed_project = projects_service.create_project(
+                        conn, str(closed_folder), display_name="受限项目"
+                    )
+                    project_access_service.apply_project_access_intent(
+                        conn,
+                        {
+                            "project_id": closed_project["id"],
+                            "revision": 1,
+                            "mode": "restricted",
+                            "organization_id": "foreign-org",
+                            "bindings": [
+                                {
+                                    "principal_kind": "organization_group",
+                                    "principal_value": "other-group",
+                                    "access_role": "viewer",
+                                }
+                            ],
+                        },
+                    )
+                    sessions = {
+                        name: create_session(
+                            conn,
+                            scope_id=scope,
+                            agent_backend=agent.backend,
+                            agent_name=agent.name,
+                            title=f"目标会话 {name}",
+                        )["id"]
+                        for name, scope in (
+                            ("open", open_project["scope_id"]),
+                            ("closed", closed_project["scope_id"]),
+                            ("standalone", None),
+                        )
+                    }
+                    now = conn.execute(
+                        select(agent_sessions.c.created_at).where(agent_sessions.c.id == sessions["open"])
+                    ).scalar_one()
+                    if (
+                        conn.execute(
+                            select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main").limit(1)
+                        ).first()
+                        is None
+                    ):
+                        conn.execute(
+                            agent_sessions.insert().values(
+                                id="ses_main",
+                                scope_id=None,
+                                agent_id=agent.id,
+                                agent_name=agent.name,
+                                agent_backend=agent.backend,
+                                agent_variant="default",
+                                session_anchor="anchor_main_bot",
+                                native_session_id="",
+                                status="active",
+                                metadata_json="{}",
+                                created_at=now,
+                                updated_at=now,
+                                last_active_at=now,
+                            )
+                        )
+                    sessions["bot"] = "ses_main"
+                    resource_access_service.ensure_resource_policy(
+                        conn,
+                        resource_kind="agent",
+                        resource_id=agent.id,
+                        owner_user_id="someone-else",
+                        organization_id="org-1",
+                        access_level="public",
+                        group_ids=[],
+                    )
+
+                # The legacy target: an IM thread, resolved by ``(scope, anchor)`` exactly the
+                # way an inbound message resolves it.
+                service = SQLiteSessionsService(paths.get_sqlite_state_path())
+                try:
+                    sessions["legacy"] = service.reserve_agent_session(
+                        scope_key=IM_SCOPE_KEY,
+                        agent_backend=agent.backend,
+                        session_anchor=IM_ANCHOR,
+                        agent_name=agent.name,
+                    )
+                finally:
+                    service.close()
+            finally:
+                store.close()
+                engine.dispose()
+
+            db_path = paths.get_sqlite_state_path()
+            dispose_cached_sqlite_engines()
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            config_bytes = paths.get_config_path().read_bytes()
+        finally:
+            dispose_cached_sqlite_engines()
+            importer.reset_ensured_sqlite_state()
+            if prev_avibe_home is None:
+                os.environ.pop("AVIBE_HOME", None)
+            else:
+                os.environ["AVIBE_HOME"] = prev_avibe_home
+
+        entry = {
+            "db_path": db_path,
+            "config_bytes": config_bytes,
+            "agent": agent,
+            "sessions": sessions,
+            "open_project": open_project,
+            "closed_project": closed_project,
+        }
+        built[kind] = entry
+        return entry
+
+    return _get
+
+
 @pytest.fixture(params=["personal", "organization"])
-def targets(request, tmp_path):
+def targets(request, tmp_path, in_process_cli_control, _targets_templates, _accelerate_preflight_module):
     """One instance holding every kind of target a deferred command can name."""
 
     kind = request.param
-    _pair_instance(instance_kind=kind)
-    ensure_sqlite_state()
+    template = _targets_templates(kind)
 
-    # Legacy scope keys are an IM shape, and a task/watch target is refused on an
-    # unenabled platform before any authorization runs. Enable the transport the
-    # keys below name so those cases reach the gate under test; no credential is
-    # configured and nothing connects.
-    config = V2Config.load()
-    if "slack" not in config.platforms.enabled:
-        config.platforms.enabled.append("slack")
-    config.save()
+    config_path = paths.get_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_bytes(template["config_bytes"])
 
-    store = VibeAgentStore()
-    store.ensure_builtin_default_agent(backend="codex")
-    agent = store.require("codex")
-    engine = create_sqlite_engine()
+    db_path = paths.get_sqlite_state_path()
+    dispose_cached_sqlite_engines(db_path)
+    importer.reset_ensured_sqlite_state()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        sidecar = db_path.with_name(f"{db_path.name}{suffix}")
+        if sidecar.exists() or sidecar.is_symlink():
+            sidecar.unlink()
+    shutil.copyfile(template["db_path"], db_path)
+    _accelerate_preflight_module(db_path)
 
-    open_folder = tmp_path / "open"
-    closed_folder = tmp_path / "closed"
-    open_folder.mkdir()
-    closed_folder.mkdir()
-    with engine.begin() as conn:
-        open_project = projects_service.create_project(conn, str(open_folder), display_name="开放项目")
-        project_access_service.apply_project_access_intent(
-            conn,
-            {
-                "project_id": open_project["id"],
-                "revision": 1,
-                "mode": "restricted",
-                "organization_id": "org-1",
-                "bindings": [
-                    {
-                        "principal_kind": "email",
-                        "principal_value": BOUND_VIEWER_EMAIL,
-                        "access_role": "editor",
-                    }
-                ],
-            },
-        )
-        closed_project = projects_service.create_project(conn, str(closed_folder), display_name="受限项目")
-        project_access_service.apply_project_access_intent(
-            conn,
-            {
-                "project_id": closed_project["id"],
-                "revision": 1,
-                "mode": "restricted",
-                "organization_id": "foreign-org",
-                "bindings": [
-                    {
-                        "principal_kind": "organization_group",
-                        "principal_value": "other-group",
-                        "access_role": "viewer",
-                    }
-                ],
-            },
-        )
-        sessions = {
-            name: create_session(
-                conn,
-                scope_id=scope,
-                agent_backend=agent.backend,
-                agent_name=agent.name,
-                title=f"目标会话 {name}",
-            )["id"]
-            for name, scope in (
-                ("open", open_project["scope_id"]),
-                ("closed", closed_project["scope_id"]),
-                ("standalone", None),
-            )
-        }
-        now = conn.execute(
-            select(agent_sessions.c.created_at).where(agent_sessions.c.id == sessions["open"])
-        ).scalar_one()
-        if (
-            conn.execute(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main").limit(1)).first()
-            is None
-        ):
-            conn.execute(
-                agent_sessions.insert().values(
-                    id="ses_main",
-                    scope_id=None,
-                    agent_id=agent.id,
-                    agent_name=agent.name,
-                    agent_backend=agent.backend,
-                    agent_variant="default",
-                    session_anchor="anchor_main_bot",
-                    native_session_id="",
-                    status="active",
-                    metadata_json="{}",
-                    created_at=now,
-                    updated_at=now,
-                    last_active_at=now,
-                )
-            )
-        sessions["bot"] = "ses_main"
+    agent = template["agent"]
+    sessions = dict(template["sessions"])
+    open_project = dict(template["open_project"])
+    closed_project = dict(template["closed_project"])
 
-    # The legacy target: an IM thread, resolved by ``(scope, anchor)`` exactly the
-    # way an inbound message resolves it.
-    service = SQLiteSessionsService(paths.get_sqlite_state_path())
-    try:
-        sessions["legacy"] = service.reserve_agent_session(
-            scope_key=IM_SCOPE_KEY,
-            agent_backend=agent.backend,
-            session_anchor=IM_ANCHOR,
-            agent_name=agent.name,
-        )
-    finally:
-        service.close()
+    # Warm the exact stores a real controller owns, scoped to this test's isolated DB.
+    agent_store = VibeAgentStore()
+    task_store = ScheduledTaskStore()
+    watch_store = ManagedWatchStore()
+    watch_runtime_store = WatchRuntimeStateStore()
+    request_store = TaskExecutionStore()
+    in_process_cli_control.agent_store = agent_store
+    in_process_cli_control.task_store = task_store
+    in_process_cli_control.watch_store = watch_store
+    in_process_cli_control.watch_runtime_store = watch_runtime_store
+    in_process_cli_control.request_store = request_store
+    engine = create_sqlite_engine(db_path)
 
     def usable_agent():
         with engine.begin() as conn:
@@ -200,17 +405,16 @@ def targets(request, tmp_path):
                 # refusal proves it left nothing behind.
                 "scopes": conn.execute(select(func.count()).select_from(scopes)).scalar_one(),
                 "runs": conn.execute(select(func.count()).select_from(agent_runs)).scalar_one(),
-                "tasks": len(ScheduledTaskStore().list_tasks()),
-                "watches": len(ManagedWatchStore().list_watches()),
+                "tasks": len(task_store.list_tasks()),
+                "watches": len(watch_store.list_watches()),
             }
 
     def task_rows():
-        return {item.id: asdict(item) for item in ScheduledTaskStore().list_tasks()}
+        return {item.id: asdict(item) for item in task_store.list_tasks()}
 
     def watch_rows():
-        return {item.id: asdict(item) for item in ManagedWatchStore().list_watches()}
+        return {item.id: asdict(item) for item in watch_store.list_watches()}
 
-    usable_agent()
     yield SimpleNamespace(
         kind=kind,
         agent=agent,
@@ -224,7 +428,13 @@ def targets(request, tmp_path):
         watch_rows=watch_rows,
         tmp_path=tmp_path,
     )
-    store.close()
+    for store in (agent_store, task_store, watch_store, watch_runtime_store, request_store):
+        close = getattr(store, "close", None)
+        if callable(close):
+            close()
+        sqlite_backend = getattr(store, "_sqlite", None) or getattr(store, "sqlite_backend", None)
+        if sqlite_backend is not None and hasattr(sqlite_backend, "close"):
+            sqlite_backend.close()
     engine.dispose()
 
 
