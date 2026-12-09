@@ -473,3 +473,13 @@ def test_candidate_rejects_contradictory_fixed_build_metadata(
             go_binary="go",
         )
     assert commands == []
+
+
+def test_source_repository_is_derived_from_the_manifest_source() -> None:
+    assert builder._manifest_source({"source": "avibe-bot/CLIProxyAPI"}) == "avibe-bot/CLIProxyAPI"
+    assert (
+        builder._source_repository("avibe-bot/CLIProxyAPI")
+        == "https://github.com/avibe-bot/CLIProxyAPI.git"
+    )
+    with pytest.raises(builder.BuildError, match="source is invalid"):
+        builder._manifest_source({"source": "someone/else"})
