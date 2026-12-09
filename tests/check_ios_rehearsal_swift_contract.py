@@ -7,6 +7,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift"
@@ -103,7 +104,13 @@ def main() -> int:
         block = directory / "RehearsalRecordFormatter.swift"
         block.write_text(formatter, encoding="utf-8")
         executable = directory / "contract"
-        subprocess.run(["swiftc", "-O", str(block), str(FIXTURE), "-o", str(executable)], check=True, timeout=45)
+        # Compilation is setup, not a performance assertion. Leave headroom for
+        # cold runners while reserving time for verification in the five-minute job.
+        compile_started = time.monotonic()
+        try:
+            subprocess.run(["swiftc", "-Onone", str(block), str(FIXTURE), "-o", str(executable)], check=True, timeout=180)
+        finally:
+            print(f"[contract] swiftc elapsed_s={time.monotonic() - compile_started:.1f}", flush=True)
         count, longest = verify(executable)
         print(f"Swift/Python rehearsal contract: {count} records accepted and reconstructed exactly (max {longest} bytes)")
     return 0
