@@ -539,6 +539,132 @@ def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
     )
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match-deferred",
+        "match-direct",
+        "binary-changed",
+        "other-target",
+        "other-commit",
+        "other-patch",
+        "other-patch-chain",
+        "extra-field",
+        "duplicate-key",
+        "missing-provenance",
+        "symlink-binary",
+        "symlink-provenance",
+        "bad-pe",
+        "contract-fails",
+    ],
+)
+def test_restored_windows_helper_reuses_verified_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    """Windows reuse must verify PE + full provenance without executing as admin when deferred."""
+
+    target = "x86_64-pc-windows-msvc"
+    manifest = _SCRIPT["load_manifest"]()
+    patch = Path("desktop/cua-driver") / manifest["driver"]["windows"]["patch"]["file"]
+    binaries = tmp_path / "binaries"
+    binaries.mkdir()
+    restored = binaries / f"cua-driver-{target}.exe"
+    restored_bytes = windows_pe_bytes() + b"restored"
+    if case == "bad-pe":
+        # Valid-length non-PE bytes with a matching forged provenance must still rebuild.
+        restored_bytes = b"not a windows pe executable"
+    if case == "symlink-binary":
+        real_binary = tmp_path / "real-driver.exe"
+        real_binary.write_bytes(restored_bytes)
+        restored.symlink_to(real_binary)
+    else:
+        restored.write_bytes(restored_bytes)
+
+    provenance = _SCRIPT["provenance_record"](
+        manifest,
+        "x86_64-apple-darwin" if case == "other-target" else target,
+        patch_sha256="0" * 64 if case == "other-patch" else _SCRIPT["digest"](patch),
+        binary_sha256=_SCRIPT["digest"](restored),
+    )
+    if case == "other-commit":
+        provenance["source_commit"] = "0" * 40
+    elif case == "other-patch-chain":
+        provenance["patch_chain"] = list(reversed(provenance["patch_chain"]))
+    elif case == "extra-field":
+        provenance["unexpected"] = True
+
+    provenance_path = restored.with_name(f"{restored.name}.provenance.json")
+    if case == "duplicate-key":
+        raw = json.dumps(provenance, indent=2, sort_keys=True)
+        provenance_text = raw[:-1] + ',\n  "target": "x86_64-pc-windows-msvc"\n}\n'
+    else:
+        provenance_text = json.dumps(provenance, indent=2, sort_keys=True) + "\n"
+
+    if case == "symlink-provenance":
+        real_prov = tmp_path / "real.provenance.json"
+        real_prov.write_text(provenance_text, encoding="utf-8")
+        provenance_path.symlink_to(real_prov)
+    elif case != "missing-provenance":
+        provenance_path.write_text(provenance_text, encoding="utf-8")
+
+    if case == "binary-changed":
+        restored.write_bytes(windows_pe_bytes() + b"tampered")
+
+    built = tmp_path / "build" / "cua-driver.exe"
+    built.parent.mkdir()
+    built.write_bytes(windows_pe_bytes() + b"rebuilt")
+    contract_calls: list[bytes] = []
+    builds: list[str] = []
+
+    def check_windows_contract(binary: Path) -> None:
+        contract_calls.append(binary.read_bytes())
+        if case == "contract-fails" and binary == restored:
+            raise ValueError("patched Windows Cua Driver reports an unexpected version")
+
+    script = _SCRIPT["prepare"].__globals__
+    monkeypatch.setitem(script, "verify_windows_built_contract", check_windows_contract)
+    monkeypatch.setitem(script, "sign_adhoc", lambda _: pytest.fail("Windows must not be signed"))
+    monkeypatch.setitem(script, "verify_code_signature", lambda _: pytest.fail("Windows must not use codesign"))
+    monkeypatch.setitem(script, "verify_built_contract", lambda _: pytest.fail("Windows must not use macOS schemas"))
+    monkeypatch.setitem(script, "extract_driver_source", lambda *_args: tmp_path / "source")
+    monkeypatch.setitem(script, "apply_driver_patch", lambda *_args: patch.resolve())
+
+    def build(*_args: object) -> Path:
+        builds.append(target)
+        return built
+
+    monkeypatch.setitem(script, "build_driver", build)
+
+    defer = case not in {"match-direct", "contract-fails"}
+    output = _SCRIPT["prepare"](
+        target,
+        source_archive=tmp_path / "source.tar.gz",
+        output_dir=binaries,
+        reuse=True,
+        verify_windows_contract=not defer,
+    )
+
+    assert output == restored.resolve()
+    assert not output.is_symlink()
+    assert not provenance_path.is_symlink()
+    if case == "match-deferred":
+        assert builds == []
+        assert contract_calls == []
+        assert output.read_bytes() == restored_bytes
+    elif case == "match-direct":
+        assert builds == []
+        assert contract_calls == [restored_bytes]
+        assert output.read_bytes() == restored_bytes
+    else:
+        assert builds == [target]
+        assert output.read_bytes() == built.read_bytes()
+        if case == "contract-fails":
+            assert contract_calls == [restored_bytes, built.read_bytes()]
+        else:
+            assert contract_calls == []
+    desktop_release.driver_provenance(target, output, provenance_path)
+
+
 def test_source_extraction_is_scoped_to_the_driver_subtree(tmp_path: Path) -> None:
     archive = tmp_path / "source.tar.gz"
     root = "cua-fixture"

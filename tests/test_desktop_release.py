@@ -1057,7 +1057,9 @@ def test_windows_workflow_keeps_helper_provenance_through_outer_signing():
     """The staged paths are an inter-job artifact contract not exercised by Python calls."""
     prepare = step("Prepare and verify pinned Windows Cua Driver as ordinary user")
     assert prepare["if"] == "runner.os == 'Windows'"
-    assert 'prepare-cua-driver.py --target "${{ matrix.target }}" --defer-windows-contract' in prepare["run"]
+    assert prepare["env"] == {"DRIVER_CACHE_HIT": "${{ steps.windows-cua-driver-cache.outputs.cache-hit }}"}
+    assert 'prepare-cua-driver.py --target "${{ matrix.target }}" --defer-windows-contract --reuse-verified' in prepare["run"]
+    assert "Cua Driver cache rejected" in prepare["run"]
     assert "-ProductionBinaryPath" in prepare["run"]
     assert "-ProductionEvidencePath" in prepare["run"]
     assert "verify-driver-prepared" in prepare["run"]

@@ -142,6 +142,7 @@ jobs:
           for prefix in \
             cua-driver-aarch64-apple-darwin- \
             cua-driver-x86_64-apple-darwin- \
+            cua-driver-x86_64-pc-windows-msvc- \
             macOS-aarch64-apple-darwin-desktop-package- \
             macOS-x86_64-apple-darwin-desktop-package- \
             Windows-x86_64-pc-windows-msvc-desktop-package-; do
