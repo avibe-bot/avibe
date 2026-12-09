@@ -1584,6 +1584,180 @@
       "stored": "Stored on this device",
       "storedNone": "Nothing yet"
     },
+    "storageSlim": {
+      "title": "Local database storage",
+      "descriptionLegacy": "Legacy SQLite state stores accumulate unreturned pages and historical overhead over time. Slimming never deletes chats, search, or audit data.",
+      "descriptionIncrementalReclaimable": "Unused internal pages and historical overhead can be reclaimed. Slimming never deletes chats, search, or audit data.",
+      "descriptionRunningOnline": "Releasing internal database pages in batches in the background while the service and sessions keep running.",
+      "descriptionCompacting": "Avibe is compacting the local database and switching to automatic online reclamation. The service will restart automatically once finished.",
+      "descriptionCompactingIncremental": "Avibe is compacting the local database to return space to disk. The service will restart automatically once finished.",
+      "descriptionHealthy": "Incremental reclamation is active. Avibe tidies internal pages automatically during daily idle periods.",
+      "badgeReclaimable": "~{{size}} reclaimable",
+      "badgeReclaimableGeneric": "Space reclaimable",
+      "badgeLowDisk": "Low disk space",
+      "badgeRunningOnline": "Slimming online",
+      "badgeCompacting": "Compacting & restarting",
+      "badgeHealthy": "Incremental reclamation active",
+      "loading": "Checking local database storage…",
+      "metrics": {
+        "dbSize": "Database size",
+        "autoVacuumLabel": "auto_vacuum:",
+        "approxSize": "~{{size}}",
+        "reclaimable": "Reclaimable",
+        "freedInternally": "Freed internally",
+        "diskFree": "Disk free",
+        "diskUnknown": "Unknown",
+        "diskUnknownSub": "Unable to read free disk space",
+        "estimatedAfter": "Est. ~{{size}} after compact",
+        "safeToReclaim": "Safe to reclaim",
+        "noDeadWeight": "No dead weight found",
+        "batchesDone": "{{done}} / {{total}} batches",
+        "batchesInProgress": "Processing batches",
+        "diskReady": "Needs {{required}} · Ready",
+        "diskShort": "Needs {{required}} · {{shortfall}} short",
+        "diskInsufficient": "Needs {{required}} · Short",
+        "diskHealthy": "Healthy headroom"
+      },
+      "composition": {
+        "ariaLabel": "Database space composition",
+        "activeData": "Active data ~{{size}}",
+        "reclaimableData": "Reclaimable ~{{size}}"
+      },
+      "breakdown": {
+        "heading": "Reclaimable breakdown",
+        "safetyShort": "Chats, search & Vault audit untouched",
+        "items": {
+          "thinking_signatures": {
+            "label": "Old compacted context signatures",
+            "detail": "Residual signatures from already-compacted turns; chats remain intact"
+          },
+          "compact_backfill": {
+            "label": "Deduplicated cache, skill & audit history",
+            "detail": "Duplicate cache snapshots and archived intermediate copies"
+          },
+          "legacy_indexes": {
+            "label_one": "{{count}} legacy index",
+            "label_other": "{{count}} legacy indexes",
+            "labelPlain": "Legacy indexes",
+            "detail": "Superseded indexes from earlier versions; search remains unaffected"
+          },
+          "freelist_pages": {
+            "label": "Unused internal database pages",
+            "detail": "Free pages already released inside the SQLite file; compaction returns them to disk"
+          },
+          "fallback": {
+            "label": "Reclaimable database overhead",
+            "detail": "Safe internal overhead that can be reclaimed without losing data"
+          }
+        }
+      },
+      "online": {
+        "stages": {
+          "initializing": "Preparing online slimming…",
+          "thinking_signatures": "Cleaning old compacted context signatures…",
+          "cache_baselines": "Cleaning deduplicated cache snapshots…",
+          "skill_catalogs": "Cleaning duplicate skill history…",
+          "vault_audit": "Trimming redundant audit copies…",
+          "incremental_vacuum": "Releasing internal free pages…",
+          "done": "Finalizing online slimming…",
+          "default": "Slimming database online in batches…"
+        },
+        "progressLabel": "Online slimming progress",
+        "serviceRunning": "Avibe service running normally; Agent sessions uninterrupted",
+        "percent": "{{percent}}%",
+        "batchCounter": "Batch {{done}}/{{total}}",
+        "cancelHint": "Safe to cancel anytime — freed internal pages are kept, and you can leave this page.",
+        "cancelButton": "Cancel",
+        "cancellingButton": "Cancelling…"
+      },
+      "compacting": {
+        "stages": {
+          "stopping": "Pausing Avibe service safely before compaction…",
+          "compacting": "Compacting database and switching to INCREMENTAL mode…",
+          "compactingIncremental": "Compacting database file…",
+          "restarting": "Restarting Avibe service and reconnecting…",
+          "default": "Compacting database & restarting Avibe (~1–3 min)…"
+        },
+        "reassurance": "This page reconnects automatically once Avibe restarts. No chats, search indexes, or Vault audit records are deleted.",
+        "waitingReconnect": "Waiting for Avibe to come back online…",
+        "timeoutTitle": "Restart is taking longer than expected",
+        "timeoutDetail": "Avibe has not responded on this address yet. Check the service status or retry connecting.",
+        "retryButton": "Retry",
+        "dismissButton": "Dismiss"
+      },
+      "healthy": {
+        "autoTitle": "Daily automatic background slimming",
+        "autoDescription": "Automatically frees internal pages in batches during daily low-load windows without restarting.",
+        "autoLastRunToday": "Today {{time}}",
+        "autoLastRunFreed": "Last auto-run: {{time}} · Freed {{size}} internal pages",
+        "autoLastRunClean": "Last auto-run: {{time}} · Already compact",
+        "autoEnabled": "Enabled",
+        "autoDisabled": "Disabled",
+        "manualTitle": "Manual check",
+        "manualDescription": "Nothing to reclaim right now. You can rescan anytime after heavy session activity.",
+        "rescanButton": "Rescan",
+        "rescanningButton": "Scanning…"
+      },
+      "actions": {
+        "compact": "Compact & reclaim disk space",
+        "slimOnline": "Slim online (no restart)",
+        "slimOnlineFallback": "Slim online (no restart, zero extra space)",
+        "starting": "Starting…",
+        "compactNoteLead": "Compact & reclaim: ",
+        "compactNoteBody": "Briefly auto-restarts Avibe for ~1–3 min, returns ~{{size}} to disk immediately, and permanently enables automatic online reclamation.",
+        "compactNoteBodyLegacyNoReclaimable": "Briefly auto-restarts Avibe for ~1–3 min and permanently switches the database to automatic online reclamation.",
+        "compactNoteBodyIncremental": "Briefly auto-restarts Avibe for ~1–3 min and returns ~{{size}} to disk immediately.",
+        "compactNoteBodyIncrementalNoReclaimable": "Briefly auto-restarts Avibe for ~1–3 min to rewrite and compact the database file.",
+        "slimOnlineNoteLead": "Slim online: ",
+        "slimOnlineNoteBody": "Keeps active Agent sessions running and frees internal pages to stop the file from growing further."
+      },
+      "lowDisk": {
+        "title": "Not enough free disk space — offline compaction needs at least {{required}}",
+        "detail": "{{free}} free right now. Use online slimming below to free internal pages and stop growth, then compact once disk space is available.",
+        "titleUnknown": "Unable to verify free disk space — offline compaction needs at least {{required}}",
+        "detailUnknown": "Free disk space could not be checked right now. Use online slimming below to free internal pages without needing extra disk space."
+      },
+      "confirm": {
+        "title": "Compact and reclaim disk space?",
+        "description": "Expected to return ~{{size}} to disk and permanently enable automatic online reclamation.",
+        "descriptionLegacyNoReclaimable": "Will rewrite the database file and permanently enable automatic online reclamation.",
+        "descriptionIncremental": "Expected to return ~{{size}} to disk immediately.",
+        "descriptionIncrementalNoReclaimable": "Will rewrite and compact the database file during a brief restart.",
+        "safetyTitle": "Zero loss of chats, search indexes, or Vault audit records",
+        "safetyDetail": "Only removes residual signatures, duplicate caches, and legacy indexes while compacting free pages; all user data stays intact.",
+        "diskCheckTitle": "Disk space check",
+        "diskCheckRatio": "{{free}} free / {{required}} req",
+        "diskCheckPass": "Pass",
+        "diskCheckDetail": "Creates a crash-safe temporary copy during compaction and removes it automatically afterward.",
+        "restartTitle": "Service & running agents will briefly restart",
+        "restartDuration": "~1–3 min",
+        "restartDetailWithAgents_one": "{{count}} Agent session is currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.",
+        "restartDetailWithAgents_other": "{{count}} Agent sessions are currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.",
+        "restartDetailNoAgents": "Avibe and the Web UI will pause briefly for ~1–3 min, then restart automatically.",
+        "switchTitle": "One-time switch to automatic online reclamation",
+        "switchDetail": "Switches auto_vacuum from NONE to INCREMENTAL permanently so future reclamation runs automatically online.",
+        "submit": "Compact & restart",
+        "submitting": "Starting compaction…"
+      },
+      "notices": {
+        "compactSucceededTitle": "Compaction complete — reclaimed {{freed}}",
+        "compactSucceededDetail": "Database shrank from {{before}} to {{after}} and automatic online reclamation ({{mode}}) is now active.",
+        "compactSucceededSimple": "Database compaction completed and automatic online reclamation is now active.",
+        "compactFailedTitle": "Offline compaction did not complete",
+        "compactFailedDetail": "Avibe is back online with all data intact. {{error}}",
+        "compactFailedNoDetail": "Avibe is back online with all data intact.",
+        "onlineCompleted": "Online slimming finished — freed {{freed}} internally.",
+        "onlineCancelled": "Online slimming cancelled — freed {{freed}} internally so far.",
+        "onlineFailed": "Online slimming stopped early: {{error}}",
+        "errorInsufficientDisk": "Not enough free disk space for offline compaction (requires {{required}}, {{free}} available).",
+        "errorInsufficientDiskUnknown": "Unable to verify free disk space for offline compaction (requires {{required}}).",
+        "errorSlimInProgress": "Another storage slimming operation is already running.",
+        "errorRestartInProgress": "A service restart is already in progress. Try again once Avibe is back.",
+        "errorRestartRefused": "This Avibe runtime cannot self-restart for offline compaction. Run online slimming instead, or compact from the terminal.",
+        "errorGeneric": "Storage maintenance request failed. Please try again.",
+        "dismiss": "Dismiss"
+      }
+    },
     "logsTitle": "Live logs",
     "logsSubtitle": "Inspect the runtime log stream with filters, search, and source selection.",
     "models": {
