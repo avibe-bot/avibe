@@ -120,11 +120,22 @@ async def test_bad_header_counts_as_ingress_and_cannot_pass_a_negative_case():
 
 
 @pytest.mark.asyncio
-async def test_listener_cleanup_cancels_stalled_header_and_closes_owned_socket():
+async def test_listener_cleanup_cancels_stalled_header_and_closes_owned_socket(monkeypatch):
     ingress = host.Ingress("a" * 64, "b" * 64, host.Journal())
+    accepted = asyncio.Event()
+    accept = ingress._accept
+
+    def register(reader, writer):
+        accept(reader, writer)
+        accepted.set()
+
+    monkeypatch.setattr(ingress, "_accept", register)
     port = await ingress.start()
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    await ingress.close()
+    try:
+        await asyncio.wait_for(accepted.wait(), 1)
+    finally:
+        await ingress.close()
     assert await asyncio.wait_for(reader.read(), 1) == b""
     await host.close_writer(writer)
     assert not ingress.tasks

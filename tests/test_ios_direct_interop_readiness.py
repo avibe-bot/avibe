@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import os
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -33,6 +34,67 @@ def inventory():
         "com.apple.CoreSimulator.SimRuntime.iOS-26-6": [
             {"name": "iPhone 17 Pro", "isAvailable": True, "udid": "other-runtime"}],
     }}
+
+
+def _command_deadline(monkeypatch):
+    """Shorten the active command timeout without changing the loop clock or cleanup deadlines."""
+    scope = None
+
+    class StageAsyncio:
+        def timeout_at(self, when):
+            nonlocal scope
+            scope = asyncio.timeout_at(when)
+            return scope
+
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+    monkeypatch.setattr(runner, "asyncio", StageAsyncio())
+
+    def arm(seconds):
+        scope.reschedule(min(scope.when(), asyncio.get_running_loop().time() + seconds))
+
+    return arm
+
+
+def _deadline_after_capture(monkeypatch, directory, stage, streams, *, exited=False):
+    """Start the short deadline after the asserted output is flushed and, if requested, the leader reaped."""
+    arm = _command_deadline(monkeypatch)
+    pending = {directory / f"{stage}.{stream}" for stream in streams}
+    if exited:
+        pending.add("exit")
+    armed = asyncio.Event()
+
+    def observe(key):
+        if key in pending:
+            pending.remove(key)
+            if not pending:
+                arm(0.5)
+                armed.set()
+
+    capture = runner.capture_simulator_output
+
+    async def capture_and_observe(reader, output):
+        class Output:
+            write = output.write
+
+            def flush(self):
+                output.flush()
+                observe(Path(output.name))
+
+        return await capture(reader, Output())
+
+    monkeypatch.setattr(runner, "capture_simulator_output", capture_and_observe)
+    if exited:
+        wait = runner.wait_process
+
+        async def wait_and_observe(process):
+            code = await wait(process)
+            observe("exit")
+            return code
+
+        monkeypatch.setattr(runner, "wait_process", wait_and_observe)
+    return armed
 
 
 @pytest.fixture
@@ -84,13 +146,15 @@ async def test_timeout_retains_diagnostics_reaps_and_never_retries(fake_hosted, 
     scripts[stage] = "import sys,time; print('waiting', flush=True); print('diagnostic', file=sys.stderr, flush=True); time.sleep(60)"
     original = runner.simulator_command
 
-    async def shorter(directory, name, command, timeout):
+    async def check_bound(directory, name, command, timeout):
         assert timeout == (120 if name == "inventory" else 600)
-        await original(directory, name, command, 0.5 if name == stage else timeout)
+        await original(directory, name, command, timeout)
 
-    monkeypatch.setattr(runner, "simulator_command", shorter)
+    armed = _deadline_after_capture(monkeypatch, directory, stage, ("stdout", "stderr"))
+    monkeypatch.setattr(runner, "simulator_command", check_bound)
     with pytest.raises(runner.host.HostFault, match=f"{stage} failed.*TimeoutError"):
         await runner.ready_simulator()
+    assert armed.is_set()
     assert len(commands) == (1 if stage == "inventory" else 2)
     record = json.loads((directory / f"{stage}.json").read_text())
     assert record["failure"] == "TimeoutError" and record["status"] == "failed"
@@ -153,19 +217,30 @@ async def test_repeated_cancellation_joins_term_kill_and_preserves_failure(fake_
     scripts["inventory"] = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
     original = runner.wait_group_empty
     bounds = []
+    term_wait = asyncio.Event()
+    release = asyncio.Event()
 
     async def faster(group, seconds):
         bounds.append(seconds)
+        if seconds == 5:
+            term_wait.set()
+            await release.wait()
         await original(group, 0.2 if seconds == 5 else seconds)
 
     monkeypatch.setattr(runner, "wait_group_empty", faster)
     task = asyncio.create_task(runner.ready_simulator())
-    async with asyncio.timeout(5):
-        while not (directory / "inventory.stdout").exists() or not (directory / "inventory.stdout").read_bytes():
-            await asyncio.sleep(0.01)
-    task.cancel()
-    await asyncio.sleep(0.05)
-    task.cancel()
+    try:
+        async with asyncio.timeout(5):
+            while not (directory / "inventory.stdout").exists() or not (directory / "inventory.stdout").read_bytes():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.wait_for(term_wait.wait(), 5)
+        task.cancel()
+    finally:
+        release.set()
+        if not task.cancelling():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     with pytest.raises(asyncio.CancelledError):
         await task
     assert bounds == [5, 3] and len(commands) == 1
@@ -220,14 +295,22 @@ def test_matching_device_requires_a_uuid(udid):
 async def test_live_group_owned_before_delayed_pipe_attachment(fake_hosted, monkeypatch, stop, leader_exits):
     scripts, commands, directory = fake_hosted
     child_pid_file = directory.parent / "descendant-pid"
-    leader_pid_file = directory.parent / "leader-pid"
+    leaders = []
+    spawn = subprocess.Popen
+
+    def track(*args, **kwargs):
+        leader = spawn(*args, **kwargs)
+        leaders.append(leader)
+        return leader
+
+    monkeypatch.setattr(runner.subprocess, "Popen", track)
     child = (
         "import os,pathlib,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
-        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"
+        f"pid = pathlib.Path({str(child_pid_file)!r}); staging = pid.with_suffix('.tmp'); "
+        "staging.write_text(str(os.getpid())); os.replace(staging, pid); time.sleep(60)"
     )
     scripts["inventory"] = f'''
-import os,pathlib,subprocess,sys,time
-pathlib.Path({str(leader_pid_file)!r}).write_text(str(os.getpid()))
+import pathlib,subprocess,sys,time
 subprocess.Popen([sys.executable, "-c", {child!r}])
 while not pathlib.Path({str(child_pid_file)!r}).exists():
     time.sleep(0.01)
@@ -246,16 +329,26 @@ time.sleep(60)
         return await original_connect(*args, **kwargs)
 
     monkeypatch.setattr(loop, "connect_read_pipe", stalled_connect)
-    original_command = runner.simulator_command
+    arm = _command_deadline(monkeypatch)
     original_wait = runner.wait_group_empty
+    wait_process = runner.wait_process
+    leader_reaped = asyncio.Event()
+    term_wait = asyncio.Event()
+    continue_cleanup = asyncio.Event()
 
-    async def shorter(directory, stage, command, timeout):
-        await original_command(directory, stage, command, 0.4 if stop == "deadline" else timeout)
+    async def observe_exit(process):
+        code = await wait_process(process)
+        leader_reaped.set()
+        return code
+
+    monkeypatch.setattr(runner, "wait_process", observe_exit)
 
     async def faster(group, seconds):
+        if stop == "cancel" and seconds == 5:
+            term_wait.set()
+            await continue_cleanup.wait()
         await original_wait(group, 0.2 if seconds == 5 else seconds)
 
-    monkeypatch.setattr(runner, "simulator_command", shorter)
     monkeypatch.setattr(runner, "wait_group_empty", faster)
     task = asyncio.create_task(runner.ready_simulator())
     try:
@@ -264,19 +357,16 @@ time.sleep(60)
             while not child_pid_file.exists():
                 await asyncio.sleep(0.01)
             if leader_exits:
-                while True:
-                    try:
-                        os.kill(int(leader_pid_file.read_text()), 0)
-                    except ProcessLookupError:
-                        break
-                    await asyncio.sleep(0.01)
+                await leader_reaped.wait()
         if stop == "cancel":
             task.cancel()
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(term_wait.wait(), 3)
             task.cancel()
+            continue_cleanup.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 3)
         else:
+            arm(0.4)
             with pytest.raises(runner.host.HostFault, match="TimeoutError"):
                 await asyncio.wait_for(task, 3)
         record = json.loads((directory / "inventory.json").read_text())
@@ -293,15 +383,19 @@ time.sleep(60)
         assert json.loads((directory / "readiness.json").read_text())["status"] == "failed"
     finally:
         # A failing pre-fix regression still retires only its recorded fixture group.
-        if leader_pid_file.exists():
-            group = int(leader_pid_file.read_text())
+        if leaders and not task.done():
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(group, signal.SIGKILL)
+                os.killpg(leaders[0].pid, signal.SIGKILL)
+        continue_cleanup.set()
         release.set()
         if not task.done():
             task.cancel()
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
-        if leader_pid_file.exists():
+        if leaders:
+            group = leaders[0].pid
+            if runner.group_exists(group):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
             await original_wait(group, 3)
 
 
@@ -390,19 +484,16 @@ async def test_exited_leader_with_inherited_pipes_cannot_escape_cleanup(fake_hos
         "\"import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         "print('descendant ready', flush=True); time.sleep(60)\"])"
     )
-    original_command = runner.simulator_command
+    armed = _deadline_after_capture(monkeypatch, directory, "inventory", ("stdout",), exited=True)
     original_wait = runner.wait_group_empty
-
-    async def shorter(directory, stage, command, timeout):
-        await original_command(directory, stage, command, 0.5)
 
     async def faster(group, seconds):
         await original_wait(group, 0.2 if seconds == 5 else seconds)
 
-    monkeypatch.setattr(runner, "simulator_command", shorter)
     monkeypatch.setattr(runner, "wait_group_empty", faster)
     with pytest.raises(runner.host.HostFault, match="TimeoutError"):
         await runner.ready_simulator()
+    assert armed.is_set()
     record = json.loads((directory / "inventory.json").read_text())
     assert record["exit_code"] == 0 and record["status"] == "failed"
     assert (directory / "inventory.stdout").read_text() == "descendant ready\n"

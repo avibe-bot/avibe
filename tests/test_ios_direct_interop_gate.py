@@ -34,10 +34,12 @@ async def test_setup_ack_is_a_real_cross_socket_barrier(tmp_path):
     await response_writer.drain()
     assert await response_reader.readuntil(b"\r\n\r\n") == b"HTTP/1.1 200 Connection Established\r\n\r\n"
     control_tasks = []
+    received_setup = asyncio.Event()
 
     async def control(reader, writer):
         try:
             assert await host.read_message(reader, 1) == {"type": "setup_done", "schema": 2, "name": "refused_connect"}
+            received_setup.set()
             await case.setup_done(writer)
         finally:
             await host.close_writer(writer)
@@ -49,6 +51,7 @@ async def test_setup_ack_is_a_real_cross_socket_barrier(tmp_path):
     reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
     try:
         await host.send_message(writer, {"type": "setup_done", "schema": 2, "name": "refused_connect"})
+        await asyncio.wait_for(received_setup.wait(), 1)
         # Retain setup socket: control write alone cannot ACK/switch phases.
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(reader.readuntil(b"\n"), 0.05)
