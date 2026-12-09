@@ -464,7 +464,11 @@ def test_vibey_connection_uses_hub_supply_without_any_native_probe(hub_connectio
     assert empty["installed"] and empty["enabled"]
     assert empty["auth"] == "none" and not empty["ready"]
 
-    _place_hub_source(hub_connection, "vibey", _hub_source())
+    # Provisioning is a write and may probe avault on Linux. Seed a legacy
+    # credential without that dependency; keep the no-probe guards on every read.
+    with monkeypatch.context() as setup:
+        setup.setattr("vibe.system_secrets.live_sealing_enabled", lambda: False)
+        _place_hub_source(hub_connection, "vibey", _hub_source())
     response = ui_server.app.test_client().get("/api/backend/vibey/connection")
     assert response.status_code == 200
     state = response.get_json()
