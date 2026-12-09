@@ -839,7 +839,7 @@ jobs:
           open_stderr_ref: list[list[str]] = [[]]
           server_http_ref = [""]
           server_bytes_ref = [0]
-          sim_state_ref = ["Unknown"]
+          sim_state_ref = ["Missing"]
           server = None
 
           def sanitize_stderr_tail(raw_stderr: str) -> list[str]:
@@ -945,24 +945,26 @@ jobs:
                   return 124, "", ""
 
           def query_sim_state(target_sim_id: str) -> str:
-              rc, raw_list, _ = run_bounded(["xcrun", "simctl", "list", "devices", "--json"], 30, capture_stdout=True)
+              rc, raw_list, _ = run_bounded(["xcrun", "simctl", "list", "devices", "--json"], 60, capture_stdout=True)
               if rc != 0:
-                  return "Unknown"
+                  return "ParseError"
               try:
                   data = json.loads(raw_list)
-                  devices_map = data.get("devices", {}) if isinstance(data, dict) else {}
+                  devices_map = data.get("devices") if isinstance(data, dict) else None
+                  if not isinstance(devices_map, dict):
+                      return "ParseError"
                   target_upper = target_sim_id.upper()
                   for group in devices_map.values():
                       if not isinstance(group, list):
                           continue
                       for item in group:
                           if isinstance(item, dict) and str(item.get("udid", "")).upper() == target_upper:
-                              raw_state = str(item.get("state", "Unknown")).strip()
+                              raw_state = str(item.get("state", "")).strip()
                               cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw_state)
-                              return cleaned[:32] or "Unknown"
+                              return cleaned[:32] or "ParseError"
               except (ValueError, TypeError):
-                  pass
-              return "Unknown"
+                  return "ParseError"
+              return "Missing"
 
           def fail(
               stage: str,
@@ -1099,7 +1101,7 @@ jobs:
                   server_bytes_ref[0] = 0
               sim_state_ref[0] = query_sim_state(sim_id)
               save_state("open", open_phase="server_probe", open_index=0)
-              if server_http_ref[0] != "200" or server_bytes_ref[0] <= 0 or sim_state_ref[0] != "Booted":
+              if server_http_ref[0] != "200" or server_bytes_ref[0] <= 0:
                   fail(
                       "open",
                       open_phase="server_probe",
@@ -1424,7 +1426,7 @@ jobs:
 
           print(f"[frames] source={source_short} ids={ids_count} captured={captured} expected={expected}")
           if recorded_server_http:
-              sim_state_token = recorded_sim_state or "Unknown"
+              sim_state_token = recorded_sim_state or "Missing"
               print(
                   f"[frames] probe server_http={recorded_server_http} "
                   f"server_bytes={recorded_server_bytes} sim_state={sim_state_token}"

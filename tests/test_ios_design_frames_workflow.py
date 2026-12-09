@@ -272,6 +272,7 @@ def _write_fake_apple_tools(
     sdk_version: str = "27.2\n",
     include_pro_max: bool = True,
     sim_state: str = "Booted",
+    list_devices_mode: str = "present",
     fail_openurl: bool = False,
     openurl_stderr: str = "",
     bad_screenshot: bool = False,
@@ -305,16 +306,14 @@ def _write_fake_apple_tools(
         }
     )
     inventory = json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": devices}})
-    all_devices = json.dumps(
-        {
-            "devices": {
-                "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
-                    *devices,
-                    {"name": "design-frames-test", "udid": sim_udid, "state": sim_state, "isAvailable": True},
-                ]
-            }
-        }
-    )
+    all_devices_list = list(devices)
+    if list_devices_mode == "present":
+        all_devices_list.append(
+            {"name": "design-frames-test", "udid": sim_udid, "state": sim_state, "isAvailable": True}
+        )
+    all_devices = json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": all_devices_list}})
+    if list_devices_mode == "bad_json":
+        all_devices = "not-valid-json{"
 
     xcrun = bin_dir / "xcrun"
     xcrun.write_text(
@@ -340,6 +339,8 @@ def _write_fake_apple_tools(
                 raise SystemExit(0)
 
             if args[:4] == ["simctl", "list", "devices", "--json"]:
+                if {list_devices_mode!r} == "fail_rc":
+                    raise SystemExit(1)
                 sys.stdout.write({all_devices!r})
                 raise SystemExit(0)
 
@@ -592,6 +593,52 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
     assert ["simctl", "terminate", "11111111-2222-4333-8444-555555555555", "com.apple.mobilesafari"] in open_calls
     assert ["simctl", "shutdown", "11111111-2222-4333-8444-555555555555"] in open_calls
     assert ["simctl", "delete", "11111111-2222-4333-8444-555555555555"] in open_calls
+
+    # 2b. Missing or unparseable sim_state must NOT abort server_probe: log Missing / ParseError and proceed to openurl.
+    for mode, expected_sim_state in (("missing", "Missing"), ("bad_json", "ParseError")):
+        rt_probe = tmp_path / f"rt-probe-{mode}"
+        (rt_probe / "design-out").mkdir(parents=True)
+        (rt_probe / "design-out" / "design.html").write_text("ok", encoding="utf-8")
+        bin_probe = tmp_path / f"bin-probe-{mode}"
+        log_probe = tmp_path / f"log-probe-{mode}.jsonl"
+        _write_fake_apple_tools(
+            bin_probe,
+            log_probe,
+            list_devices_mode=mode,
+            fail_openurl=False,
+        )
+        env_probe = {
+            **os.environ,
+            "PATH": f"{bin_probe}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(rt_probe),
+            "SOURCE_SHA": source_sha,
+            "SOURCE_SHA_SHORT": source_sha[:12],
+            "DESIGN_FRAME_IDS": frame_id,
+            "GITHUB_OUTPUT": str(tmp_path / f"out-probe-{mode}"),
+        }
+        cap_probe = subprocess.run(["bash", "-e", "-c", capture_step["run"]], env=env_probe, capture_output=True, text=True)
+        assert cap_probe.returncode == 0, cap_probe.stderr
+        clean_probe = subprocess.run(
+            ["bash", "-e", "-c", cleanup_step["run"]],
+            env={
+                **env_probe,
+                "VERIFY_HEAD_OUTCOME": "success",
+                "SETUP_NODE_OUTCOME": "success",
+                "BUILD_OUTCOME": "success",
+                "CAPTURE_OUTCOME": "success",
+                "UPLOAD_OUTCOME": "success",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert clean_probe.returncode == 0, clean_probe.stderr
+        assert clean_probe.stdout.splitlines() == [
+            f"[frames] source={source_sha[:12]} ids=1 captured=2 expected=2",
+            f"[frames] probe server_http=200 server_bytes=2 sim_state={expected_sim_state}",
+            "[frames] result=passed reason=none",
+        ]
+        probe_calls = [json.loads(line) for line in log_probe.read_text(encoding="utf-8").splitlines()]
+        assert any(c[:2] == ["simctl", "openurl"] for c in probe_calls)
 
     # 3. Closed reason mapping for build, upload, and captured != expected, plus orphan server cleanup.
     for case_name, state_payload, outcomes, expected_lines in (
