@@ -47,6 +47,8 @@ from .provenance import (
     project_turn_outcome_copy,
     render_turn_outcome_copy,
 )
+from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
+
 from .hosted_admission import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, PIN_UNAVAILABLE_CODE, THREAD_CALLS_HEADER, read_thread_calls, thread_mode
 from .hosted_images import IMAGE_CALL_MAX_BYTES
 from .hosted_turn import IMAGE_TOOL, TurnHostedTools
@@ -265,6 +267,7 @@ class _TurnExecution:
 
     resolved: ResolvedInvocation | None = None
     thread_receipt: bool = False
+    plain_thread_recovery: bool = False
     # Set the moment this gateway takes the upstream body, which is also the
     # moment it takes the call's metering from the resolver. Assigned before
     # anything downstream can fail, so it outlives every ending after it.
@@ -1277,6 +1280,10 @@ class ModelHubTurnGateway:
             )
         thread_calls = frozenset()
         execution.thread_receipt = bool(pin_source_id and endpoint == "messages" and thread_mode(payload) in ("create", "continue"))
+        execution.plain_thread_recovery = bool(
+            pin_source_id and endpoint == "messages" and "thread" not in payload
+            and request.headers.get(THREAD_RECOVERY_HEADER) == "1"
+        )
         if pin_source_id and endpoint == "messages" and thread_mode(payload) == "continue":
             try:
                 thread_calls = read_thread_calls(request.headers.get(THREAD_CALLS_HEADER, ""))
@@ -1392,6 +1399,7 @@ class ModelHubTurnGateway:
                         buffer_responses=buffer_responses,
                         headers=caller_headers,
                         thread_calls=thread_calls,
+                        plain_thread_recovery=execution.plain_thread_recovery,
                         primary_origin=terminalizer.primary_origin,
                         pinned_hop=(
                             terminalizer.pinned_hop(pin_source_id, pin_model_id) if pin_source_id else None
@@ -2156,6 +2164,8 @@ class ModelHubTurnGateway:
             termination_origin = "upstream_terminal"
             execution.settlement_origin = termination_origin
         outcome = await handle.outcome() if handle is not None and handle.outcome_available else None
+        if outcome is not None and execution.plain_thread_recovery:
+            outcome = replace(outcome, upstream_detail=None)
         execution.handle_outcome = outcome
         if outcome is not None:
             if outcome.responses_transport_failure:

@@ -763,9 +763,9 @@ class SessionTurnManager:
         ] = weakref.WeakValueDictionary()
         # Interruption reports owed to turns whose platform was not connected yet
         # when recovery ran, keyed by platform. See ``_report_interrupted_turn``.
-        # Entries are ``(session_id, origin_native_message_id, turn_id, backend,
-        # message_key)``: the key keeps each held notice's own explanation.
-        self._pending_lost_turn_reports: dict[str, list[tuple[str, str, str, str, str]]] = {}
+        # Keep the reason and presentation name at interruption time: a queued
+        # notification must not change from disabled to removed before delivery.
+        self._pending_lost_turn_reports: dict[str, list[tuple[str, str, str, str, str, str | None]]] = {}
         # One in-flight retry task per platform for the reports above.
         self._lost_turn_retry_tasks: dict[str, asyncio.Task[None]] = {}
         # Cut Vibey Turns whose rerun waits for their platform to deliver, held like the
@@ -7419,6 +7419,7 @@ class SessionTurnManager:
         backend: str,
         *,
         message_key: str = "turn.interrupted.serviceRestart",
+        notice_name: str | None = None,
         context: "MessageContext | None" = None,
     ) -> None:
         """Tell a turn's author that its runtime died under it.
@@ -7463,11 +7464,11 @@ class SessionTurnManager:
                 return
         platform = str(getattr(context, "platform", "") or "")
         if self._transport_can_deliver(platform) and await self._emit_turn_interruption_notice(
-            context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key
+            context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key, notice_name=notice_name
         ):
             return
         self._pending_lost_turn_reports.setdefault(platform, []).append(
-            (session_id, str(origin_native_message_id or ""), turn_id, backend, message_key)
+            (session_id, str(origin_native_message_id or ""), turn_id, backend, message_key, notice_name)
         )
         logger.info(
             "lost turn report held until %s transport can deliver (session=%s)",
@@ -7587,8 +7588,8 @@ class SessionTurnManager:
         if not pending or self.controller is None:
             return 0
         reported = 0
-        unsent: list[tuple[str, str, str, str, str]] = []
-        for session_id, origin_native_message_id, turn_id, backend, message_key in pending:
+        unsent: list[tuple[str, str, str, str, str, str | None]] = []
+        for session_id, origin_native_message_id, turn_id, backend, message_key, notice_name in pending:
             try:
                 context = self._delivery_context(session_id)
             except Exception:
@@ -7599,7 +7600,7 @@ class SessionTurnManager:
                 )
                 continue
             if await self._emit_turn_interruption_notice(
-                context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key
+                context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key, notice_name=notice_name
             ):
                 reported += 1
             else:
@@ -7608,7 +7609,7 @@ class SessionTurnManager:
                 # first, so an unsent report has to be put BACK or the only
                 # record of the interruption is gone for the process's lifetime.
                 unsent.append(
-                    (session_id, str(origin_native_message_id or ""), turn_id, backend, message_key)
+                    (session_id, str(origin_native_message_id or ""), turn_id, backend, message_key, notice_name)
                 )
         if unsent:
             self._pending_lost_turn_reports.setdefault(platform, []).extend(unsent)
@@ -7680,6 +7681,7 @@ class SessionTurnManager:
         backend: str,
         *,
         message_key: str = "turn.interrupted.serviceRestart",
+        notice_name: str | None = None,
     ) -> bool:
         """Emit one interruption notice. ``False`` means it did NOT reach the user.
 
@@ -7694,7 +7696,7 @@ class SessionTurnManager:
         text = i18n_t(
             message_key,
             language,
-            agent=display_name_for_backend(backend) if backend else "",
+            agent=notice_name if notice_name is not None else (display_name_for_backend(backend) if backend else ""),
         )
         metadata: dict[str, Any] = {"turn_id": turn_id or None, "replayed": True}
         watch_ids = self._recovered_watch_ids(session_id, turn_id)
@@ -9685,6 +9687,17 @@ class SessionTurnManager:
             if settled_by == SETTLED_BY_BACKEND_DISABLED
             else "turn.interrupted.backendRefresh"
         )
+        notice_name = None
+        if settled_by == SETTLED_BY_BACKEND_DISABLED:
+            from storage.configured_assistants import configured_id, interruption_name
+
+            if configured_id(backend):
+                with self._sqlite_engine().connect() as conn:
+                    removed, notice_name = interruption_name(conn, backend)
+                if removed:
+                    message_key = "turn.interrupted.backendRemoved"
+                    if notice_name is None:
+                        notice_name = i18n_t("common.removedAssistant", self._controller_language())
         asyncio.create_task(
             self._report_interrupted_turn(
                 session_id,
@@ -9692,6 +9705,7 @@ class SessionTurnManager:
                 turn_id,
                 backend,
                 message_key=message_key,
+                notice_name=notice_name,
                 context=context,
             ),
             name=f"backend-refresh-notice:{session_id}",

@@ -10,7 +10,7 @@ from dataclasses import replace
 import httpx
 
 from core.agent_core.ai.anthropic import AnthropicAdapter
-from core.agent_core.ai.provider import Done
+from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.cancel import CancelToken
 import pytest
 
@@ -20,6 +20,56 @@ from core.agent_core.messages import UserMessage, TextBlock
 from tests.agent_core.ai.test_anthropic_prompt_cache import SUCCESS, _breakpoints, _request
 
 BETA = "message-threads-2026-08-12"
+UNSUPPORTED = "thread: no account in this group can serve message threads. Send the full conversation without thread."
+
+
+@pytest.mark.parametrize("result", ["ok", "refused", "uncertain", "output"])
+async def test_explicit_thread_refusal_uses_the_authorized_plain_wire_once(result):
+    from core.agent_core.ai.anthropic import wire_request
+
+    seen = []
+    good = SUCCESS.replace('"usage":{"input_tokens":1}', '"id":"msg_parent","usage":{"input_tokens":23000}')
+
+    def handle(wire):
+        body = json.loads(wire.content)
+        seen.append((body, wire.headers.get("anthropic-beta", "")))
+        if body.get("thread", {}).get("type") == "continue":
+            if result == "output":
+                prefix = good.split('data: {"type":"content_block_stop"', 1)[0]
+                error = {"type": "error", "error": {"type": "invalid_request_error", "message": UNSUPPORTED}}
+                return httpx.Response(200, text=f"{prefix}data: {json.dumps(error)}\n\n")
+            return httpx.Response(400, text=UNSUPPORTED)
+        if len(seen) == 3 and result in ("refused", "uncertain"):
+            return httpx.Response(400 if result == "refused" else 503, text="private-fixture-detail")
+        return httpx.Response(200, text=good)
+
+    first = UserMessage((TextBlock("authorized history " * 3000),))
+    latest = UserMessage((TextBlock("latest input"),))
+    req = replace(_request(messages=(first,)), thread_observation=ThreadObservation(f"plain-fallback-{result}"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = AnthropicAdapter(client)
+        initial = [e async for e in adapter.stream(req, CancelToken())]
+        assert isinstance(initial[-1], Done)
+        observation = ThreadObservation(req.thread_observation.session_id)
+        follow = replace(req, messages=(first, initial[-1].message, latest), thread_observation=observation)
+        events = [e async for e in adapter.stream(follow, CancelToken())]
+
+    assert seen[1][0]["thread"]["type"] == "continue"
+    assert len(seen) == (2 if result == "output" else 3)
+    if result != "output":
+        assert seen[-1][0] == wire_request(follow, follow.messages, gateway=False).body
+        assert BETA not in seen[-1][1]
+        assert observation.attempts[0]["failure"] == "thread_unsupported_request"
+    terminals = [e for e in events if isinstance(e, (Done, ProviderError))]
+    assert len(terminals) == 1
+    if result == "ok":
+        assert isinstance(terminals[0], Done)
+    else:
+        assert isinstance(terminals[0], ProviderError)
+        assert terminals[0].pending_input_retry is (result == "refused")
+        assert not terminals[0].retryable and not terminals[0].continuable
+        assert "private-fixture" not in repr(terminals)
+        assert UNSUPPORTED not in repr(terminals)
 
 
 @pytest.mark.parametrize(

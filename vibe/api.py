@@ -159,6 +159,7 @@ from core.vibe_agents import (
     AgentBotLockedError,
     AgentArchivedEditError,
     AgentArchiveError,
+    AssistantSettingsRequired,
     AgentNameValidationError,
     AgentReferenceRewriteError,
     VibeAgentAccessError,
@@ -2327,15 +2328,24 @@ def get_vibe_agents(
         )
         if normalized_backend:
             agents = [agent for agent in agents if agent.backend == normalized_backend]
-        default_agent = store.get_default_agent()
+        default_agent = store.get_default_agent(for_projection=True)
         if default_agent is not None:
             try:
                 default_agent = store.require_accessible(default_agent.name, user_context=user_context)
             except VibeAgentAccessError:
                 default_agent = None
+        rows = _catalog_agent_payloads(store, agents, brief=True)
+        from storage.configured_assistants import picker_metadata
+
+        with store.engine.connect() as conn:
+            configured = picker_metadata(conn, {agent.backend for agent in agents})
+        for row in rows:
+            capabilities = configured.get(row["backend"])
+            if capabilities is not None:
+                row["backend_capabilities"] = capabilities["backend_capabilities"]
         return {
             "ok": True,
-            "agents": _catalog_agent_payloads(store, agents, brief=True),
+            "agents": rows,
             "default_agent_name": default_agent.name if default_agent else None,
         }
     finally:
@@ -2439,7 +2449,7 @@ def get_vibe_agent(name: str, *, user_context: Any = None) -> dict:
     store = VibeAgentStore()
     try:
         agent = store.require_accessible(name, user_context=user_context)
-        default_agent = store.get_default_agent()
+        default_agent = store.get_default_agent(for_projection=True)
         if default_agent is not None:
             try:
                 default_agent = store.require_accessible(default_agent.name, user_context=user_context)
@@ -2536,6 +2546,8 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
             )
         except AgentNameValidationError as exc:
             return _agent_name_validation_error(exc)
+        except AssistantSettingsRequired as exc:
+            return _agent_archive_error(exc)
         except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
             return _agent_lifecycle_error(exc)
         except AgentReferenceRewriteError as exc:
@@ -2623,6 +2635,15 @@ def session_is_archived(session_id: str) -> Optional[bool]:
     return status == "archived"
 
 
+def _agent_archive_error(exc: AgentArchiveError) -> dict:
+    try:
+        lang = V2Config.load().language
+    except Exception:
+        lang = "en"
+    return {"ok": False, "code": exc.code,
+            "message": backend_t(f"error.agentArchive.{exc.code}.message", lang, agent=exc.agent_name)}
+
+
 def remove_vibe_agent(name: str, *, user_context: Any = None) -> dict:
     store = VibeAgentStore()
     try:
@@ -2631,19 +2652,7 @@ def remove_vibe_agent(name: str, *, user_context: Any = None) -> dict:
         try:
             archived = store.archive(name, user_context=context)
         except AgentArchiveError as exc:
-            try:
-                lang = V2Config.load().language
-            except Exception:
-                lang = "en"
-            return {
-                "ok": False,
-                "code": exc.code,
-                "message": backend_t(
-                    f"error.agentArchive.{exc.code}.message",
-                    lang,
-                    agent=exc.agent_name,
-                ),
-            }
+            return _agent_archive_error(exc)
         except AgentReferenceRewriteError as exc:
             return _agent_reference_rewrite_error(exc)
         if archived is None:
@@ -9349,6 +9358,27 @@ def agent_model_options(
     """
 
     normalized_backend = (backend or "").strip().lower()
+    from storage.configured_assistants import configured_id
+
+    if configured_id(normalized_backend):
+        from core.vibe_agents import ensure_agent_selection_access
+        from storage.db import get_cached_sqlite_engine
+        from storage.models import configured_assistants
+
+        c = configured_assistants.c
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            try:
+                route = ensure_agent_selection_access(conn, agent_id=normalized_backend, missing_is_error=True)
+            except (LookupError, VibeAgentAccessError):
+                route = None
+            raw = None
+            if route is not None and route.enabled and not route.archived_at and route.backend == normalized_backend:
+                raw = conn.execute(select(c.models_json).where(c.id == normalized_backend, c.enabled == 1)).scalar_one_or_none()
+        if raw is None:
+            return {"ok": False, "backend": normalized_backend, "error": "assistant_not_found"}
+        return {"ok": True, "backend": normalized_backend, "source": "assistant_trial", "live": False,
+                "models": [{"value": row["id"], "label": row["label"], "reasoning_efforts": row.get("reasoning_efforts", [])}
+                           for row in json.loads(raw)]}
     if normalized_backend not in AGENT_BACKENDS:
         return {"ok": False, "error": f"unknown backend '{backend}'", "backend": normalized_backend}
 
@@ -9501,6 +9531,8 @@ def route_menu_options(
     options = dict(agent_model_options(
         normalized_backend, provider=provider, **({"cached_only": True} if cached_only else {})
     ))
+    if options.get("source") == "assistant_trial":
+        return {**options, "mode": "direct", "authoritative": True}
     if options.get("ok"):
         options["mode"] = (
             "hub" if not is_native_cli_backend(normalized_backend)

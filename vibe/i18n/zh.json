@@ -1364,6 +1364,7 @@
     "interrupted": {
       "backendRefresh": "⚠️ 本轮执行被中断——它运行期间 Agent 运行时不得不被替换（例如凭据迁移）。如果这项工作仍需完成，请重新发送请求。",
       "backendDisabled": "⏹ 本轮执行已停止，因为 {agent} 已被关闭。请在设置中重新开启它；如果这项工作仍需完成，再重新发送请求。",
+      "backendRemoved": "⏹ 本轮执行已停止，因为 {agent} 已被移除。可以新开一个会话，换一个助手；如果这项工作仍需完成，再重新发送请求。",
       "serviceRestart": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。如需继续，请点击“重试”（如有显示），或发送“继续”。",
       "serviceRestartWatch": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watch} 继续执行，结果会发到这里。",
       "serviceRestartWatches": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watches} 继续执行，结果会发到这里。"
@@ -1803,6 +1804,7 @@
       "streamInterrupted": "模型服务商的回复中途断开了。可以重试。",
       "auth": "模型供应商拒绝了此路由的凭据。请检查模型网关中的供应商。",
       "invalidRequest": "模型服务商拒绝了这个请求。",
+      "threadRecoveryFailed": "重试后，模型服务商仍无法继续这段对话。",
       "modelError": "模型因错误而停止。",
       "toolsUnsupported": "所选模型不支持工具，而 {backend} 需要工具。请换一个模型。",
       "providerProtocol": "模型服务商返回的回复 {backend} 无法使用。",

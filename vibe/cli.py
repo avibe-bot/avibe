@@ -5659,6 +5659,8 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             next_schedule_type=schedule_type,
             help_command="vibe task update --help",
         )
+        if session_policy == "create_per_run":
+            session_id, session_key = None, ""
         # Which Session this definition will actually speak in, decided by the
         # policy above rather than by what is stored today.
         retains_existing_session = _update_retains_existing_session(
@@ -13909,6 +13911,8 @@ def _watch_update(args, invocation: _ServiceInvocation) -> dict:
             next_schedule_type="watch",
             help_command="vibe watch update --help",
         )
+        if session_policy == "create_per_run":
+            session_id, session_key = None, ""
         creates_future_session = not _update_retains_existing_session(
             session_policy,
             stored_session_id=session_id,

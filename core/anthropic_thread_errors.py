@@ -1,6 +1,15 @@
-"""Closed diagnostic fields from an Anthropic thread rejection; never used for routing."""
+"""Closed Anthropic thread error fields, shared by the engine and the adapter."""
 
 import json
+import re
+
+THREAD_UNSUPPORTED = "thread_unsupported_request"
+THREAD_RECOVERY_HEADER = "x-avibe-plain-thread-recovery"
+_RESEND_PLAIN = re.compile(
+    r"(?:thread:\s*)?no account in this group can serve message threads\.\s*"
+    r"send the full conversation without thread\.?",
+    re.IGNORECASE,
+)
 
 _CODES = frozenset(
     {
@@ -8,7 +17,7 @@ _CODES = frozenset(
         "thread_fingerprint_mismatch",
         "thread_already_continued",
         "thread_continue_in_flight",
-        "thread_unsupported_request",
+        THREAD_UNSUPPORTED,
     }
 )
 _TYPES = frozenset(
@@ -25,16 +34,18 @@ _TYPES = frozenset(
 )
 
 
-def thread_error_fields(status: int | None, body: str | bytes, *, hub: bool = False) -> dict[str, str]:
+def thread_error_fields(
+    status: int | None, body: str | bytes, *, hub: bool = False, message: str | None = None
+) -> dict[str, str]:
     if status not in (400, 404):
         return {}
     try:
         payload = json.loads(body)
     except (ValueError, RecursionError):
-        return {}
+        payload = None
     error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, dict):
-        return {}
+        error = {}
     details = error.get("details")
     details = details if isinstance(details, dict) else {}
     code = details.get("error_code")
@@ -44,4 +55,13 @@ def thread_error_fields(status: int | None, body: str | bytes, *, hub: bool = Fa
         fields["error_code"] = code if code in _CODES else "other"
     if isinstance(kind, str):
         fields["error_type"] = kind if kind in _TYPES else "other"
+    # Only the local gateway's closed receipt is authoritative on that hop.
+    # On a direct/upstream response, admit the known code or the exact refusal
+    # and resend instruction, not an arbitrary occurrence of the word "thread".
+    if not hub:
+        text = error.get("message") or message
+        if not isinstance(text, str):
+            text = body.decode(errors="replace") if isinstance(body, bytes) else body
+        if error.get("code") == THREAD_UNSUPPORTED or _RESEND_PLAIN.fullmatch(text.strip()):
+            fields["error_code"] = THREAD_UNSUPPORTED
     return fields

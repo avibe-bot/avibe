@@ -12520,6 +12520,11 @@ class ModelHubService:
                     inventory_member=inventory_member,
                 )
             decision = await self._classify_source_outcome(source, outcome, inventory_member=inventory_member)
+            if getattr(request, "plain_thread_recovery", False):
+                outcome = replace(outcome, upstream_detail=None)
+                if decision.action in {"refresh", "fallback"}:
+                    # The caller has already spent its one recovery send.
+                    decision = replace(decision, action="surface", error_code="stream_interrupted")
             learned = await self._learn_capability_evidence(source, target_model, request, outcome)
             if cancelled is not None:
                 await self._settle_cancelled_attempt(

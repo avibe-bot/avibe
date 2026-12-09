@@ -714,10 +714,18 @@ async def test_job_files_stay_until_the_call_is_settled(tmp_path):
     finished = await _start(host, tmp_path, "true", tool_call_id="finished")
     running = await _start(host, tmp_path, "sleep 30", tool_call_id="running")
     await host.wait(finished, deadline_s=5)
-    # An exited job is kept while its wrapper still runs (it may drain children); this one has none.
-    assert _wait_until(lambda: _wrapper_gone(host.job_dir(finished)))
+    # A zombie already looks gone to psutil, but prune retains our child until reaped.
+    assert _wait_until(lambda: not host._alive(finished))
+    assert _wrapper_gone(host.job_dir(finished))
 
-    assert host.prune(lambda meta: False, older_than_s=0) == []
+    checked = []
+
+    def unsettled(meta):
+        checked.append(meta["job_id"])
+        return False
+
+    assert host.prune(unsettled, older_than_s=0) == []
+    assert checked == [finished]  # It was settlement, not liveness, that kept the files.
     assert host.prune(lambda meta: True, older_than_s=0) == [finished]
     assert os.path.isdir(host.job_dir(running))
     await host.kill(running)

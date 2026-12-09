@@ -924,6 +924,7 @@ class Agent:
             retryable=provider_error.retryable if provider_error is not None else False,
             continuable=provider_error.continuable if provider_error is not None else continuable,
             retry_after_s=provider_error.retry_after_s if provider_error is not None else None,
+            pending_input_retry=provider_error.pending_input_retry if provider_error is not None else False,
         )
         if cause:
             self._outcome.cause = event

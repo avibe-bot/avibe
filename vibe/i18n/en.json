@@ -1364,6 +1364,7 @@
     "interrupted": {
       "backendRefresh": "⚠️ This turn was interrupted — its Agent runtime had to be replaced while it was still running, for example by a credential migration. Send the request again if the work still needs doing.",
       "backendDisabled": "⏹ This turn was stopped because {agent} was turned off. Turn it on again in Settings, then send the request again if the work still needs doing.",
+      "backendRemoved": "⏹ This turn was stopped because {agent} was removed. Start a new session with another assistant, then send the request again if the work still needs doing.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",
       "serviceRestartWatches": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running commands continue as Watches {watches}, and their results will follow here."
@@ -1803,6 +1804,7 @@
       "streamInterrupted": "The model provider's response broke off before it finished. Try again.",
       "auth": "The model provider rejected the credentials of this route. Check the provider in Model Hub.",
       "invalidRequest": "The model provider rejected the request.",
+      "threadRecoveryFailed": "The model provider could not continue this conversation after a retry.",
       "modelError": "The model stopped with an error.",
       "toolsUnsupported": "The selected model does not support tools, which {backend} needs. Choose another model.",
       "providerProtocol": "The model provider sent a reply {backend} cannot use.",

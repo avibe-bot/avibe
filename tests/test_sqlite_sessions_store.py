@@ -6440,11 +6440,13 @@ def _bind_definition(
 #: teardown ledger -- is decided from this one row set.
 _RECLAIM_DECISION_SELECT = (
     "SELECT run_definitions.id FROM run_definitions WHERE ("
-    "run_definitions.definition_type = ? AND run_definitions.session_id = ? OR "
+    "run_definitions.definition_type = ? AND run_definitions.session_id = ? "
+    "AND run_definitions.session_policy IS NOT ? OR "
     "run_definitions.definition_type = ? AND (CASE WHEN (json_valid(run_definitions.metadata_json) = ?) "
     "THEN CASE WHEN (json_type(run_definitions.metadata_json, ?) = ?) THEN "
     "nullif(trim(json_extract(run_definitions.metadata_json, ?), ?), ?) END END = ? OR "
-    "run_definitions.session_id = ?)) AND run_definitions.deleted_at IS NULL LIMIT ? OFFSET ?"
+    "run_definitions.session_id = ? AND run_definitions.session_policy IS NOT ?)) "
+    "AND run_definitions.deleted_at IS NULL LIMIT ? OFFSET ?"
 )
 
 
@@ -7159,7 +7161,8 @@ def test_new_teardown_keeps_a_session_superseded_inside_its_window(tmp_path: Pat
 _DEFINITION_RESUME_SELECT = (
     "SELECT run_definitions.definition_type, run_definitions.mode, "
     "run_definitions.schedule_type, run_definitions.retired_at, run_definitions.enabled, "
-    "run_definitions.session_id, run_definitions.metadata_json FROM run_definitions "
+    "CASE WHEN (run_definitions.session_policy = ?) THEN NULL ELSE run_definitions.session_id END AS session_id, "
+    "run_definitions.metadata_json FROM run_definitions "
     "WHERE run_definitions.id = ? AND run_definitions.deleted_at IS NULL"
 )
 

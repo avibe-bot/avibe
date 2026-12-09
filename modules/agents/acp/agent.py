@@ -271,11 +271,15 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         await self._close_session(s)
             raise
         except Exception as exc:
+            from .child_owner import AssistantRecoveryPending
+
             failure = exc
             if not turn.written:
-                mark_prewrite_recovery_required(
-                    request.context, str(exc) if isinstance(exc, SelectionError) else "session_failed"
+                prewrite_reason = (
+                    AssistantRecoveryPending.code if isinstance(exc, AssistantRecoveryPending)
+                    else str(exc) if isinstance(exc, SelectionError) else "session_failed"
                 )
+                mark_prewrite_recovery_required(request.context, prewrite_reason)
         finally:
             try:
                 turn.settled = True
@@ -306,7 +310,10 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                     )
                     language = getattr(self.config, "language", "en")
                     display = t("vibeyAgent.error.generic", language, backend=self.name)
-                    if isinstance(failure, SelectionError) and str(failure) == "model_selection_missing":
+                    if isinstance(failure, AssistantRecoveryPending):
+                        detail = AssistantRecoveryPending.code
+                        display = t("errors.assistantRecoveryPending", language)
+                    elif isinstance(failure, SelectionError) and str(failure) == "model_selection_missing":
                         display = t("errors.agentModelRequired", language, backend=self.name)
                     if s and not s.client.is_alive:
                         s.exit_failure = (detail, display)

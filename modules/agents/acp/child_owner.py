@@ -102,6 +102,15 @@ class LaunchReceipt:
         self.path.unlink(missing_ok=True)
 
 
+class AssistantRecoveryPending(RuntimeError):
+    """Local admission refusal; never constructed from a peer-supplied message."""
+
+    code = "assistant_recovery_pending"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
 class ConfiguredChildOwner:
     """Loop-owned generation. Its single joined maintenance worker owns the scan cursor."""
     def __init__(self, root: Path):
@@ -124,7 +133,7 @@ class ConfiguredChildOwner:
         # fail closed, but unrelated names and provably malformed data cannot block.
         with os.scandir(directory) as entries:
             if any(self._stale(e.name) and _record(Path(e.path)) is not None for e in entries):
-                raise RuntimeError("assistant_recovery_pending")
+                raise AssistantRecoveryPending()
         path = directory / f"{self.generation}-{fingerprint[7:]}.json"
         write_atomic(path, json.dumps({"backend": backend, "worker_fingerprint": fingerprint}))
         return LaunchReceipt(path, fingerprint)

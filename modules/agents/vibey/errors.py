@@ -37,6 +37,7 @@ _KIND_KEYS: dict[str, str] = {
     "interrupted": "streamInterrupted",
     "auth": "auth",
     "invalid_request": "invalidRequest",
+    "thread_recovery_failed": "threadRecoveryFailed",
     # A provider failure C-2 could not classify: an unknown code, or an error frame no rule names.
     "unknown": "unclassified",
     "error": "modelError",

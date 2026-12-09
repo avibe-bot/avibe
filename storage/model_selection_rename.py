@@ -50,7 +50,7 @@ def _owner_lookup(conn):
                 return None
             # Archived and disabled Agents still own durable bindings.
             return conn.scalar(select(agents.c.backend).where(agents.c.normalized_name == normalized))
-        default = resolve_effective_default_agent(conn)
+        default = resolve_effective_default_agent(conn, for_projection=True)
         return default.backend if default else None
 
     def lookup(row):
