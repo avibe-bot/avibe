@@ -61,6 +61,7 @@ export const ProjectPicker: React.FC<ProjectPickerProps> = ({ projects, targetId
             size="sm"
             onClick={onNewProject}
             disabled={disabled}
+            aria-label={t('projects.newProject')}
             className="h-auto shrink-0 gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium text-muted"
           >
             <FolderPlus className="size-3.5" />

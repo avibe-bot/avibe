@@ -46,7 +46,7 @@ test('voice failure retains the recording for explicit retry while preserving th
 test('directory picker remains keyboard-contained and its footer reachable on a short narrow viewport', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 440 });
   await open(page);
-  await page.getByRole('button', { name: en.newSession.newProject, exact: true }).click();
+  await page.getByRole('button', { name: en.projects.newProject, exact: true }).click();
   const dialog = page.getByRole('dialog');
   const select = dialog.getByRole('button', { name: en.directoryBrowser.select, exact: true });
   await expect(select).toBeInViewport();

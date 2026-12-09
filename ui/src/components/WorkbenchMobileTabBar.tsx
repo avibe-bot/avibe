@@ -40,7 +40,9 @@ export const WorkbenchMobileTabBar: React.FC<{
   return (
     <MobileTabBar
       items={items}
-      center={onNewSession ? { onClick: onNewSession, label: t('appShell.newSession'), icon: Plus } : undefined}
+      center={onNewSession
+        ? { onClick: onNewSession, label: t('appShell.newSession'), icon: Plus, testId: 'mobile-tab-bar-new-chat' }
+        : undefined}
     />
   );
 };

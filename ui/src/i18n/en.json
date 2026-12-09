@@ -4220,7 +4220,7 @@
     "moreSettings": "More Settings",
     "openControlPanel": "Settings",
     "backToWorkbench": "Workbench",
-    "newSession": "New",
+    "newSession": "New chat",
     "openMainBot": "{{name}}: tap to open, hold to speak",
     "navigationLabel": "Console",
     "statusLabel": "Service status",
