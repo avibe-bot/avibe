@@ -8,6 +8,19 @@ import type { HoldInterruptReason, HoldPhase } from './useHoldToTalk';
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
+/** Three concentric frosted-glass backdrop rings (outer gentle -> mid -> inner rich)
+ *  starting under the 34px disc rim so the frosted glass continues seamlessly outward
+ *  and fades with zero gap. */
+function VoiceTargetHalo() {
+  return (
+    <>
+      <span className="voice-target-halo-outer" aria-hidden="true" />
+      <span className="voice-target-halo-mid" aria-hidden="true" />
+      <span className="voice-target-halo" aria-hidden="true" />
+    </>
+  );
+}
+
 /** The arc overlay shared by Composer, Phone Tab Bar main Bot, and Bot Strip avatars:
  *  - Shield (blocks background taps while locked, interrupted, settling, or editing)
  *  - Viewport edge glow while locked (mint; gold in last 30s) or interrupted (gold)
@@ -110,7 +123,7 @@ export function VoiceArcOverlay({
         aria-label={dialogLabel}
       >
         <div
-          className="pointer-events-none absolute flex flex-col items-center gap-3"
+          className="pointer-events-none absolute z-10 flex flex-col items-center gap-3"
           style={{ bottom: geo.cardB, left: geo.cardL, width: geo.cardW }}
         >
           <div className="pointer-events-auto w-full">{card}</div>
@@ -138,7 +151,7 @@ export function VoiceArcOverlay({
 
             <div
               data-voice-hint
-              className="pointer-events-none absolute -translate-x-1/2 translate-y-1/2"
+              className="pointer-events-none absolute z-10 -translate-x-1/2 translate-y-1/2"
               style={{ left: geo.hint.x, bottom: geo.hint.b }}
             >
               <div
@@ -165,7 +178,7 @@ export function VoiceArcOverlay({
                     className="pointer-events-auto absolute -mb-[34px] -ml-[34px] size-[68px] cursor-pointer rounded-full touch-manipulation active:scale-92 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     style={{ left: point.x, bottom: point.b }}
                   >
-                    <span className="voice-target-halo" aria-hidden="true" />
+                    <VoiceTargetHalo />
                     <span
                       className={clsx(
                         'voice-target-disc voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-[11px] font-bold leading-none transition duration-150',
@@ -198,7 +211,7 @@ export function VoiceArcOverlay({
                     role="status"
                     aria-label={t('voice.cutOff')}
                   >
-                    <span className="voice-target-halo" aria-hidden="true" />
+                    <VoiceTargetHalo />
                     <div className="voice-target-disc voice-target-disc-warn voice-target-snap relative flex size-full flex-col items-center justify-center gap-0.5 rounded-full text-gold-ink leading-none font-bold">
                       <MicOff className="size-5" />
                       <span className="font-mono text-xs font-bold tabular-nums">{clock(seconds)}</span>
@@ -255,7 +268,7 @@ export function VoiceArcOverlay({
                     className="pointer-events-auto absolute -mb-[34px] -ml-[34px] size-[68px] cursor-pointer touch-manipulation active:scale-92 disabled:cursor-not-allowed"
                     style={{ left: point.x, bottom: point.b }}
                   >
-                    <span className="voice-target-halo" aria-hidden="true" />
+                    <VoiceTargetHalo />
                     <span className={faceClass}>
                       <span className={iconTone}>{icon}</span>
                       <span>{label}</span>
@@ -272,7 +285,7 @@ export function VoiceArcOverlay({
                   className="pointer-events-none absolute -mb-[34px] -ml-[34px] size-[68px]"
                   style={{ left: point.x, bottom: point.b }}
                 >
-                  <span className="voice-target-halo" aria-hidden="true" />
+                  <VoiceTargetHalo />
                   <div className={faceClass}>
                     <span className={iconTone}>{icon}</span>
                     <span>{label}</span>

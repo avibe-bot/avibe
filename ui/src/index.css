@@ -701,10 +701,10 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   /* Legacy alias for any page still using --bg-page directly. */
   --bg-page: var(--gradient-console);
 
-  /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay).
+  /* Hold-to-talk glass target discs and their progressive frosted-glass aura (VoiceArcOverlay).
      Single-pass low-radius blur + whisper-thin film + backlit brightness lets blurred
      conversation text and bubble edges shine unmistakably through every disc at rest. */
-  --voice-target-halo-bg: rgba(210, 230, 255, 0.035);
+  --voice-target-halo-bg: rgba(210, 230, 255, 0.02);
   --voice-disc-brightness: 1.16;
   --voice-disc-bg: rgba(255, 255, 255, 0.05);
   --voice-disc-border: rgba(255, 255, 255, 0.34);
@@ -896,8 +896,8 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --selected-glow-alpha: 75%;
     --bot-selected-edge: #2ee6a6;
 
-    /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay). */
-    --voice-target-halo-bg: rgba(255, 255, 255, 0.08);
+    /* Hold-to-talk glass target discs and their progressive frosted-glass aura (VoiceArcOverlay). */
+    --voice-target-halo-bg: rgba(255, 255, 255, 0.035);
     --voice-disc-brightness: 1.03;
     --voice-disc-bg: rgba(255, 255, 255, 0.10);
     --voice-disc-border: rgba(255, 255, 255, 0.92);
@@ -1074,9 +1074,9 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --switch-onboarding-thumb-off: #ffffff;
   --switch-onboarding-thumb-on: #ffffff;
 
-  /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay) -
+  /* Hold-to-talk glass target discs and their progressive frosted-glass aura (VoiceArcOverlay) -
      mirrors the prefers-color-scheme light block above. */
-  --voice-target-halo-bg: rgba(255, 255, 255, 0.08);
+  --voice-target-halo-bg: rgba(255, 255, 255, 0.035);
   --voice-disc-brightness: 1.03;
   --voice-disc-bg: rgba(255, 255, 255, 0.10);
   --voice-disc-border: rgba(255, 255, 255, 0.92);
@@ -1963,32 +1963,71 @@ pre,
   -webkit-mask-image: var(--voice-overlay-halo-mask);
   mask-image: var(--voice-overlay-halo-mask);
 }
-/* Wide, feathered frosted-glass ring aura around each 68px arc target disc.
-   The center behind the 68px disc (r < 44%) is punched transparent so the disc's own
-   single-pass backdrop-filter blurs the raw conversation directly instead of double-blurring
-   it into an opaque smudge. Rendered as an earlier sibling inside a non-isolated target
-   wrapper (no `isolation: isolate`, no negative z-index) so WebKit never creates a Backdrop
-   Root that cuts off `backdrop-filter` from the conversation underneath. */
-.voice-target-halo {
+/* Progressive frosted-glass aura around each 68px arc target disc (3 concentric
+   backdrop-filter rings matching the disc's ~3px frost at the rim and stepping
+   monotonically down 3.2px -> 2.2px -> 1.2px -> 0px across a 46px radius out to
+   r=80px). Exact px mask stops reach full #000 at r=31px (3px inside the 34px disc
+   rim, and still inside a 0.94x scaled disc's 32px rim) so there is zero unblurred
+   gap at any DPR, while r < 27px stays transparent so the disc interior keeps its
+   crisp single-pass glass and r <= 80px stays inside the 390px phone edges without
+   edge-mirroring. Rendered as earlier siblings inside a non-isolated target wrapper
+   (no `isolation: isolate`, no negative z-index). */
+.voice-target-halo,
+.voice-target-halo-mid,
+.voice-target-halo-outer {
   position: absolute;
-  inset: -38px;
   border-radius: 9999px;
   pointer-events: none;
   background: var(--voice-target-halo-bg);
-  -webkit-backdrop-filter: blur(8px) saturate(155%);
-  backdrop-filter: blur(8px) saturate(155%);
+}
+.voice-target-halo {
+  inset: -18px;
+  -webkit-backdrop-filter: blur(2.4px) saturate(145%);
+  backdrop-filter: blur(2.4px) saturate(145%);
   --voice-target-halo-mask: radial-gradient(
-    closest-side,
-    transparent 0%,
-    transparent 44%,
-    #000 50%,
-    rgb(0 0 0 / 0.78) 64%,
-    rgb(0 0 0 / 0.40) 79%,
-    rgb(0 0 0 / 0.12) 91%,
-    transparent 100%
+    circle,
+    transparent 0px,
+    transparent 27px,
+    #000 31px,
+    #000 35px,
+    rgb(0 0 0 / 0.5) 43px,
+    transparent 52px
   );
   -webkit-mask-image: var(--voice-target-halo-mask);
   mask-image: var(--voice-target-halo-mask);
+}
+.voice-target-halo-mid {
+  inset: -32px;
+  -webkit-backdrop-filter: blur(1.8px) saturate(135%);
+  backdrop-filter: blur(1.8px) saturate(135%);
+  --voice-target-halo-mid-mask: radial-gradient(
+    circle,
+    transparent 0px,
+    transparent 27px,
+    #000 31px,
+    #000 42px,
+    rgb(0 0 0 / 0.48) 54px,
+    transparent 66px
+  );
+  -webkit-mask-image: var(--voice-target-halo-mid-mask);
+  mask-image: var(--voice-target-halo-mid-mask);
+}
+.voice-target-halo-outer {
+  inset: -46px;
+  -webkit-backdrop-filter: blur(1.2px) saturate(125%);
+  backdrop-filter: blur(1.2px) saturate(125%);
+  --voice-target-halo-outer-mask: radial-gradient(
+    circle,
+    transparent 0px,
+    transparent 27px,
+    #000 31px,
+    #000 48px,
+    rgb(0 0 0 / 0.50) 60px,
+    rgb(0 0 0 / 0.16) 71px,
+    transparent 80px
+  );
+  -webkit-mask-image: var(--voice-target-halo-outer-mask);
+  mask-image: var(--voice-target-halo-outer-mask);
 }
 /* Translucent frosted-glass face shared by all three arc target discs (Lock/Send,
    Cancel, Edit): single-pass optical blur (4.5px) + backlit brightness + thin film

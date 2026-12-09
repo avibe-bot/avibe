@@ -26,6 +26,7 @@ test.describe('VoiceArcOverlay frosted glass', () => {
           return targets.map((wrapper) => {
             const disc = wrapper.querySelector<HTMLElement>('.voice-target-disc');
             const halo = wrapper.querySelector<HTMLElement>('.voice-target-halo');
+            const haloOuter = wrapper.querySelector<HTMLElement>('.voice-target-halo-outer');
             const ancestors: { tag: string; isolation: string; opacity: string; filter: string; overflow: string }[] = [];
             let cur: HTMLElement | null = wrapper;
             while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -41,7 +42,7 @@ test.describe('VoiceArcOverlay frosted glass', () => {
             }
             const discStyle = disc ? getComputedStyle(disc) : null;
             const haloStyle = halo ? getComputedStyle(halo) : null;
-            const haloRect = halo ? halo.getBoundingClientRect() : null;
+            const haloOuterRect = (haloOuter ?? halo)?.getBoundingClientRect() ?? null;
             return {
               target: wrapper.dataset.voiceTarget ?? '',
               ancestors,
@@ -49,8 +50,8 @@ test.describe('VoiceArcOverlay frosted glass', () => {
               discBg: discStyle?.backgroundColor ?? '',
               haloBackdrop: haloStyle ? (haloStyle.backdropFilter || haloStyle.getPropertyValue('-webkit-backdrop-filter')) : '',
               haloMask: haloStyle ? (haloStyle.maskImage || haloStyle.getPropertyValue('-webkit-mask-image')) : '',
-              haloWidth: haloRect?.width ?? 0,
-              haloHeight: haloRect?.height ?? 0,
+              haloWidth: haloOuterRect?.width ?? 0,
+              haloHeight: haloOuterRect?.height ?? 0,
             };
           });
         });
