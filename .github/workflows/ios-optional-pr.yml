@@ -833,18 +833,56 @@ jobs:
           captured = 0
           stage_ref = ["boot"]
           boot_phase_ref = ["create"]
+          open_phase_ref = ["server_probe"]
+          open_index_ref = [0]
+          open_rc_ref = [0]
+          open_stderr_ref: list[list[str]] = [[]]
+          server_http_ref = [""]
+          server_bytes_ref = [0]
+          sim_state_ref = ["Unknown"]
           server = None
 
-          def save_state(current_reason: str, *, boot_phase: str | None = None) -> None:
+          def sanitize_stderr_tail(raw_stderr: str) -> list[str]:
+              lines: list[str] = []
+              for raw_line in raw_stderr.splitlines():
+                  cleaned = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in raw_line).strip()
+                  if cleaned:
+                      lines.append(cleaned[:200])
+              return lines[-10:]
+
+          def save_state(
+              current_reason: str,
+              *,
+              boot_phase: str | None = None,
+              open_phase: str | None = None,
+              open_index: int | None = None,
+              open_rc: int | None = None,
+              open_stderr: str | None = None,
+          ) -> None:
               stage_ref[0] = current_reason
               if boot_phase is not None:
                   boot_phase_ref[0] = boot_phase
+              if open_phase is not None:
+                  open_phase_ref[0] = open_phase
+              if open_index is not None:
+                  open_index_ref[0] = open_index
+              if open_rc is not None:
+                  open_rc_ref[0] = open_rc
+              if open_stderr is not None:
+                  open_stderr_ref[0] = sanitize_stderr_tail(open_stderr)
               state_file.write_text(
                   json.dumps({
                       "captured": captured,
                       "expected": expected,
                       "reason": current_reason,
                       "boot_phase": boot_phase_ref[0],
+                      "open_phase": open_phase_ref[0],
+                      "open_index": open_index_ref[0],
+                      "open_rc": open_rc_ref[0],
+                      "open_stderr_tail": open_stderr_ref[0],
+                      "server_http": server_http_ref[0],
+                      "server_bytes": server_bytes_ref[0],
+                      "sim_state": sim_state_ref[0],
                   }),
                   encoding="utf-8",
               )
@@ -857,41 +895,92 @@ jobs:
                       handle.write(f"captured={captured}\n")
                       handle.write(f"expected={expected}\n")
 
-          def run_bounded(cmd: list[str], timeout_sec: float, *, capture_stdout: bool = False) -> tuple[int, str]:
+          def run_bounded(
+              cmd: list[str],
+              timeout_sec: float,
+              *,
+              capture_stdout: bool = False,
+              capture_stderr: bool = False,
+          ) -> tuple[int, str, str]:
               try:
                   proc = subprocess.Popen(
                       cmd,
                       stdin=subprocess.DEVNULL,
                       stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL,
+                      stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
                       start_new_session=True,
                   )
               except OSError:
-                  return 127, ""
+                  return 127, "", ""
               try:
-                  out, _ = proc.communicate(timeout=timeout_sec)
-                  return proc.returncode, (out.decode("utf-8", errors="replace") if out is not None else "")
+                  out, err = proc.communicate(timeout=timeout_sec)
+                  return (
+                      proc.returncode,
+                      out.decode("utf-8", errors="replace") if out is not None else "",
+                      err.decode("utf-8", errors="replace") if err is not None else "",
+                  )
               except subprocess.TimeoutExpired:
                   try:
                       os.killpg(proc.pid, signal.SIGKILL)
                   except ProcessLookupError:
                       pass
                   try:
-                      proc.communicate(timeout=5)
+                      out, err = proc.communicate(timeout=5)
+                      return (
+                          124,
+                          out.decode("utf-8", errors="replace") if out is not None else "",
+                          err.decode("utf-8", errors="replace") if err is not None else "",
+                      )
                   except subprocess.TimeoutExpired:
-                      if proc.stdout is not None:
-                          try:
-                              proc.stdout.close()
-                          except OSError:
-                              pass
+                      for stream in (proc.stdout, proc.stderr):
+                          if stream is not None:
+                              try:
+                                  stream.close()
+                              except OSError:
+                                  pass
                       try:
                           proc.wait(timeout=1)
                       except subprocess.TimeoutExpired:
                           pass
-                  return 124, ""
+                  return 124, "", ""
 
-          def fail(stage: str, *, boot_phase: str | None = None) -> None:
-              save_state(stage, boot_phase=boot_phase)
+          def query_sim_state(target_sim_id: str) -> str:
+              rc, raw_list, _ = run_bounded(["xcrun", "simctl", "list", "devices", "--json"], 30, capture_stdout=True)
+              if rc != 0:
+                  return "Unknown"
+              try:
+                  data = json.loads(raw_list)
+                  devices_map = data.get("devices", {}) if isinstance(data, dict) else {}
+                  target_upper = target_sim_id.upper()
+                  for group in devices_map.values():
+                      if not isinstance(group, list):
+                          continue
+                      for item in group:
+                          if isinstance(item, dict) and str(item.get("udid", "")).upper() == target_upper:
+                              raw_state = str(item.get("state", "Unknown")).strip()
+                              cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw_state)
+                              return cleaned[:32] or "Unknown"
+              except (ValueError, TypeError):
+                  pass
+              return "Unknown"
+
+          def fail(
+              stage: str,
+              *,
+              boot_phase: str | None = None,
+              open_phase: str | None = None,
+              open_index: int | None = None,
+              open_rc: int | None = None,
+              open_stderr: str | None = None,
+          ) -> None:
+              save_state(
+                  stage,
+                  boot_phase=boot_phase,
+                  open_phase=open_phase,
+                  open_index=open_index,
+                  open_rc=open_rc,
+                  open_stderr=open_stderr,
+              )
               write_output(False)
               raise SystemExit(1)
 
@@ -902,10 +991,10 @@ jobs:
 
           try:
               # Verify pinned Xcode 27.2 toolchain silently.
-              rc, xcode_ver = run_bounded(["xcodebuild", "-version"], 30, capture_stdout=True)
+              rc, xcode_ver, _ = run_bounded(["xcodebuild", "-version"], 30, capture_stdout=True)
               if rc != 0 or "Xcode 27.2" not in [line.strip() for line in xcode_ver.splitlines()]:
                   fail("boot", boot_phase="create")
-              rc, sdk_ver = run_bounded(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], 30, capture_stdout=True)
+              rc, sdk_ver, _ = run_bounded(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], 30, capture_stdout=True)
               if rc != 0 or sdk_ver.strip() != "27.2":
                   fail("boot", boot_phase="create")
 
@@ -941,7 +1030,7 @@ jobs:
 
               # Select pinned runtime/device (prefer iPhone 18 Pro Max, fallback to IOS_SIMULATOR_DEVICE) and boot one fresh simulator.
               save_state("boot", boot_phase="create")
-              rc, raw_devices = run_bounded(["xcrun", "simctl", "list", "devices", "available", "--json"], 60, capture_stdout=True)
+              rc, raw_devices, _ = run_bounded(["xcrun", "simctl", "list", "devices", "available", "--json"], 60, capture_stdout=True)
               if rc != 0:
                   fail("boot", boot_phase="create")
               try:
@@ -963,7 +1052,7 @@ jobs:
                   fail("boot", boot_phase="create")
 
               sim_name = f"design-frames-{run_id}-{run_attempt}"
-              rc, raw_sim_id = run_bounded(["xcrun", "simctl", "create", sim_name, device_type, runtime], 60, capture_stdout=True)
+              rc, raw_sim_id, _ = run_bounded(["xcrun", "simctl", "create", sim_name, device_type, runtime], 60, capture_stdout=True)
               sim_id = raw_sim_id.strip()
               if rc != 0 or not re.fullmatch(UUID_RE, sim_id):
                   fail("boot", boot_phase="create")
@@ -972,45 +1061,107 @@ jobs:
               save_state("boot", boot_phase="boot")
               run_bounded(["xcrun", "simctl", "boot", sim_id], 120)
               save_state("boot", boot_phase="bootstatus")
-              rc, _ = run_bounded(["xcrun", "simctl", "bootstatus", sim_id, "-b"], 600)
+              rc, _, _ = run_bounded(["xcrun", "simctl", "bootstatus", sim_id, "-b"], 600)
               if rc != 0:
                   fail("boot", boot_phase="bootstatus")
 
+              # Probe loopback HTTP server (status + byte count only) and simulator state before opening Safari.
+              save_state("open", open_phase="server_probe", open_index=0)
+              probe_rc, probe_out, probe_err = run_bounded(
+                  [
+                      "curl",
+                      "-sS",
+                      "--noproxy",
+                      "*",
+                      "--max-time",
+                      "10",
+                      "-o",
+                      "/dev/null",
+                      "-w",
+                      "%{http_code} %{size_download}",
+                      "http://127.0.0.1:8765/design.html",
+                  ],
+                  15,
+                  capture_stdout=True,
+                  capture_stderr=True,
+              )
+              probe_parts = probe_out.strip().split()
+              if (
+                  probe_rc == 0
+                  and len(probe_parts) == 2
+                  and re.fullmatch(r"[0-9]{3}", probe_parts[0])
+                  and re.fullmatch(r"[0-9]+", probe_parts[1])
+              ):
+                  server_http_ref[0] = probe_parts[0]
+                  server_bytes_ref[0] = int(probe_parts[1])
+              else:
+                  server_http_ref[0] = "err"
+                  server_bytes_ref[0] = 0
+              sim_state_ref[0] = query_sim_state(sim_id)
+              save_state("open", open_phase="server_probe", open_index=0)
+              if server_http_ref[0] != "200" or server_bytes_ref[0] <= 0 or sim_state_ref[0] != "Booted":
+                  fail(
+                      "open",
+                      open_phase="server_probe",
+                      open_index=0,
+                      open_rc=probe_rc if probe_rc != 0 else 1,
+                      open_stderr=probe_err,
+                  )
+
               # Warm up Mobile Safari and clear first-launch state (bounded).
-              save_state("boot", boot_phase="launch_safari")
-              time.sleep(2.0)
+              save_state("boot", boot_phase="launch_safari", open_phase="launch_safari", open_index=0)
+              time.sleep(5.0)
               run_bounded(["xcrun", "simctl", "ui", sim_id, "appearance", "light"], 20)
               launched_safari = False
-              for _ in range(2):
-                  rc, _ = run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 60)
+              last_launch_rc = 0
+              last_launch_err = ""
+              for attempt in range(2):
+                  rc, _, err = run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 60, capture_stderr=True)
+                  last_launch_rc, last_launch_err = rc, err
                   if rc == 0:
                       launched_safari = True
                       break
-                  time.sleep(2.0)
+                  if attempt == 0:
+                      time.sleep(5.0)
               if not launched_safari:
-                  fail("boot", boot_phase="launch_safari")
-              save_state("open")
-              time.sleep(2.0)
+                  sim_state_ref[0] = query_sim_state(sim_id)
+                  fail(
+                      "boot",
+                      boot_phase="launch_safari",
+                      open_phase="launch_safari",
+                      open_index=0,
+                      open_rc=last_launch_rc,
+                      open_stderr=last_launch_err,
+                  )
+
+              save_state("open", open_phase="openurl", open_index=0)
+              time.sleep(5.0)
               warmup_url = (
                   "http://127.0.0.1:8765/design.html"
                   f"?frame={urllib.parse.quote(frame_ids[0], safe='')}&theme=light&lang=zh"
               )
               opened_warmup = False
-              for _ in range(3):
-                  rc, _ = run_bounded(["xcrun", "simctl", "openurl", sim_id, warmup_url], 30)
+              last_open_rc = 0
+              last_open_err = ""
+              for attempt in range(3):
+                  rc, _, err = run_bounded(["xcrun", "simctl", "openurl", sim_id, warmup_url], 90, capture_stderr=True)
+                  last_open_rc, last_open_err = rc, err
                   if rc == 0:
                       opened_warmup = True
                       break
-                  time.sleep(2.0)
+                  if attempt < 2:
+                      time.sleep(5.0)
+                      run_bounded(["xcrun", "simctl", "terminate", sim_id, "com.apple.mobilesafari"], 20)
+                      time.sleep(3.0)
+                      run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 60)
+                      time.sleep(5.0)
               if not opened_warmup:
-                  fail("open")
-              time.sleep(4.0)
-              run_bounded(["xcrun", "simctl", "terminate", sim_id, "com.apple.mobilesafari"], 20)
-              time.sleep(1.0)
-              run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 60)
-              time.sleep(2.0)
+                  sim_state_ref[0] = query_sim_state(sim_id)
+                  fail("open", open_phase="openurl", open_index=0, open_rc=last_open_rc, open_stderr=last_open_err)
+              save_state("open", open_phase="settle", open_index=0)
+              time.sleep(5.0)
 
-              # Capture each requested frame ID in light and dark themes.
+              # Capture each requested frame ID in light and dark themes (keep warm Safari alive; terminate only on retry).
               order = 0
               for frame_id in frame_ids:
                   encoded_id = urllib.parse.quote(frame_id, safe="")
@@ -1019,20 +1170,30 @@ jobs:
                       order += 1
                       url = f"http://127.0.0.1:8765/design.html?frame={encoded_id}&theme={theme}&lang=zh"
                       out_png = frames_dir / f"{order:02d}-{safe_id}-{theme}.png"
-                      save_state("open")
+                      save_state("open", open_phase="openurl", open_index=order)
                       run_bounded(["xcrun", "simctl", "ui", sim_id, "appearance", theme], 20)
                       opened = False
-                      for _ in range(2):
-                          rc, _ = run_bounded(["xcrun", "simctl", "openurl", sim_id, url], 30)
+                      last_open_rc = 0
+                      last_open_err = ""
+                      for attempt in range(2):
+                          rc, _, err = run_bounded(["xcrun", "simctl", "openurl", sim_id, url], 60, capture_stderr=True)
+                          last_open_rc, last_open_err = rc, err
                           if rc == 0:
                               opened = True
                               break
-                          time.sleep(2.0)
+                          if attempt == 0:
+                              time.sleep(3.0)
+                              run_bounded(["xcrun", "simctl", "terminate", sim_id, "com.apple.mobilesafari"], 20)
+                              time.sleep(3.0)
+                              run_bounded(["xcrun", "simctl", "launch", sim_id, "com.apple.mobilesafari"], 60)
+                              time.sleep(5.0)
                       if not opened:
-                          fail("open")
+                          sim_state_ref[0] = query_sim_state(sim_id)
+                          fail("open", open_phase="openurl", open_index=order, open_rc=last_open_rc, open_stderr=last_open_err)
+                      save_state("open", open_phase="settle", open_index=order)
                       time.sleep(5.0)
-                      save_state("screenshot")
-                      rc, _ = run_bounded(["xcrun", "simctl", "io", sim_id, "screenshot", str(out_png)], 30)
+                      save_state("screenshot", open_phase="screenshot", open_index=order)
+                      rc, _, err = run_bounded(["xcrun", "simctl", "io", sim_id, "screenshot", str(out_png)], 45, capture_stderr=True)
                       valid_png = False
                       if rc == 0 and out_png.is_file():
                           try:
@@ -1042,9 +1203,9 @@ jobs:
                               valid_png = False
                       if not valid_png:
                           out_png.unlink(missing_ok=True)
-                          fail("screenshot")
+                          fail("screenshot", open_phase="screenshot", open_index=order, open_rc=rc, open_stderr=err)
                       captured += 1
-                      save_state("none")
+                      save_state("none", open_phase="screenshot", open_index=order, open_rc=0, open_stderr="")
 
               if captured != expected:
                   fail("screenshot")
@@ -1108,6 +1269,7 @@ jobs:
           UUID_RE = r"^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$"
           ALLOWED_REASONS = {"none", "build", "serve", "boot", "open", "screenshot", "upload"}
           ALLOWED_BOOT_PHASES = {"create", "boot", "bootstatus", "launch_safari"}
+          ALLOWED_OPEN_PHASES = {"server_probe", "launch_safari", "openurl", "settle", "screenshot"}
 
           runner_temp = Path(os.environ["RUNNER_TEMP"])
           frames_dir = runner_temp / "frames"
@@ -1128,6 +1290,13 @@ jobs:
           captured = 0
           recorded_reason = ""
           recorded_boot_phase = ""
+          recorded_open_phase = ""
+          recorded_open_index = 0
+          recorded_open_rc = 0
+          recorded_stderr_tail: list[str] = []
+          recorded_server_http = ""
+          recorded_server_bytes = 0
+          recorded_sim_state = ""
 
           if state_file.is_file():
               try:
@@ -1140,6 +1309,27 @@ jobs:
                       recorded_reason = state["reason"].strip()
                   if isinstance(state.get("boot_phase"), str):
                       recorded_boot_phase = state["boot_phase"].strip()
+                  if isinstance(state.get("open_phase"), str):
+                      recorded_open_phase = state["open_phase"].strip()
+                  if isinstance(state.get("open_index"), int) and state["open_index"] >= 0:
+                      recorded_open_index = state["open_index"]
+                  if isinstance(state.get("open_rc"), int):
+                      recorded_open_rc = state["open_rc"]
+                  if isinstance(state.get("open_stderr_tail"), list):
+                      for raw_line in state["open_stderr_tail"][-10:]:
+                          if isinstance(raw_line, str):
+                              cleaned = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in raw_line).strip()
+                              if cleaned:
+                                  recorded_stderr_tail.append(cleaned[:200])
+                      recorded_stderr_tail = recorded_stderr_tail[-10:]
+                  if isinstance(state.get("server_http"), str):
+                      raw_http = state["server_http"].strip()
+                      if raw_http == "err" or re.fullmatch(r"[0-9]{3}", raw_http):
+                          recorded_server_http = raw_http
+                  if isinstance(state.get("server_bytes"), int) and state["server_bytes"] >= 0:
+                      recorded_server_bytes = state["server_bytes"]
+                  if isinstance(state.get("sim_state"), str):
+                      recorded_sim_state = re.sub(r"[^A-Za-z0-9_-]", "", state["sim_state"].strip())[:32]
               except (OSError, ValueError):
                   pass
           elif reason_file.is_file():
@@ -1233,9 +1423,28 @@ jobs:
               reason = "none"
 
           print(f"[frames] source={source_short} ids={ids_count} captured={captured} expected={expected}")
+          if recorded_server_http:
+              sim_state_token = recorded_sim_state or "Unknown"
+              print(
+                  f"[frames] probe server_http={recorded_server_http} "
+                  f"server_bytes={recorded_server_bytes} sim_state={sim_state_token}"
+              )
           if result == "failed" and reason == "boot":
               boot_phase = recorded_boot_phase if recorded_boot_phase in ALLOWED_BOOT_PHASES else "bootstatus"
               print(f"[frames] result={result} reason={reason} boot_phase={boot_phase}")
+              if boot_phase == "launch_safari" and recorded_stderr_tail:
+                  for diag_line in recorded_stderr_tail[:10]:
+                      print(f"[frames-diag] {diag_line}")
+          elif result == "failed" and reason in ("open", "screenshot"):
+              default_open_phase = "openurl" if reason == "open" else "screenshot"
+              open_phase = recorded_open_phase if recorded_open_phase in ALLOWED_OPEN_PHASES else default_open_phase
+              print(
+                  f"[frames] result={result} reason={reason} "
+                  f"open_phase={open_phase} open_index={recorded_open_index} open_rc={recorded_open_rc}"
+              )
+              if reason == "open" and recorded_stderr_tail:
+                  for diag_line in recorded_stderr_tail[:10]:
+                      print(f"[frames-diag] {diag_line}")
           else:
               print(f"[frames] result={result} reason={reason}")
           if result != "passed":

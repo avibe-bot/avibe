@@ -26,10 +26,13 @@ SAMPLE_FRAME_IDS = (
 )
 DESIGN_FRAME_IDS_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,80}(,[a-z0-9][a-z0-9/_-]{0,80}){0,7}$")
 CLOSED_COUNT_LINE_RE = re.compile(r"^\[frames\] source=[0-9a-f]{12} ids=[0-9]+ captured=[0-9]+ expected=[0-9]+$")
+CLOSED_PROBE_LINE_RE = re.compile(r"^\[frames\] probe server_http=([0-9]{3}|err) server_bytes=[0-9]+ sim_state=[A-Za-z0-9_-]+$")
 CLOSED_RESULT_LINE_RE = re.compile(
     r"^\[frames\] result=(passed|failed) reason=(none|build|serve|boot|open|screenshot|upload)"
-    r"(?: boot_phase=(create|boot|bootstatus|launch_safari))?$"
+    r"(?: boot_phase=(create|boot|bootstatus|launch_safari)"
+    r"| open_phase=(server_probe|launch_safari|openurl|settle|screenshot) open_index=[0-9]+ open_rc=-?[0-9]+)?$"
 )
+CLOSED_DIAG_LINE_RE = re.compile(r"^\[frames-diag\] [\x20-\x7e]{1,200}$")
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 
 
@@ -96,6 +99,7 @@ def test_design_frames_workflow_contract_and_credential_boundary() -> None:
     capture_step = _step_by_id(df_job, "capture")
     assert capture_step["timeout-minutes"] >= 20
     assert '["xcrun", "simctl", "bootstatus", sim_id, "-b"], 600' in capture_step["run"]
+    assert '"--noproxy"' in capture_step["run"] and '"%{http_code} %{size_download}"' in capture_step["run"]
 
     # Untrusted string inputs are passed only via env, never interpolated in run:.
     for job_name, job_cfg in jobs.items():
@@ -267,7 +271,9 @@ def _write_fake_apple_tools(
     xcode_version: str = "Xcode 27.2\nBuild version 27B1\n",
     sdk_version: str = "27.2\n",
     include_pro_max: bool = True,
+    sim_state: str = "Booted",
     fail_openurl: bool = False,
+    openurl_stderr: str = "",
     bad_screenshot: bool = False,
 ) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -299,6 +305,16 @@ def _write_fake_apple_tools(
         }
     )
     inventory = json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": devices}})
+    all_devices = json.dumps(
+        {
+            "devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                    *devices,
+                    {"name": "design-frames-test", "udid": sim_udid, "state": sim_state, "isAvailable": True},
+                ]
+            }
+        }
+    )
 
     xcrun = bin_dir / "xcrun"
     xcrun.write_text(
@@ -323,12 +339,18 @@ def _write_fake_apple_tools(
                 sys.stdout.write({inventory!r})
                 raise SystemExit(0)
 
+            if args[:4] == ["simctl", "list", "devices", "--json"]:
+                sys.stdout.write({all_devices!r})
+                raise SystemExit(0)
+
             if args[:2] == ["simctl", "create"]:
                 sys.stdout.write("{sim_udid}\\n")
                 raise SystemExit(0)
 
             if args[:2] == ["simctl", "openurl"]:
                 if {fail_openurl!r}:
+                    if {openurl_stderr!r}:
+                        sys.stderr.write({openurl_stderr!r})
                     raise SystemExit(1)
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
                 with opener.open(args[3], timeout=2.0) as resp:
@@ -430,10 +452,12 @@ def test_design_frames_capture_and_cleanup_happy_path_closed_log(tmp_path: Path)
     lines = clean_res.stdout.splitlines()
     assert lines == [
         f"[frames] source={source_sha[:12]} ids=1 captured=2 expected=2",
+        "[frames] probe server_http=200 server_bytes=28 sim_state=Booted",
         "[frames] result=passed reason=none",
     ]
     assert CLOSED_COUNT_LINE_RE.fullmatch(lines[0])
-    assert CLOSED_RESULT_LINE_RE.fullmatch(lines[1])
+    assert CLOSED_PROBE_LINE_RE.fullmatch(lines[1])
+    assert CLOSED_RESULT_LINE_RE.fullmatch(lines[2])
 
     # Simulator shut down and deleted; frames and design-out directories deleted.
     all_calls = [json.loads(line) for line in tool_log.read_text(encoding="utf-8").splitlines()]
@@ -504,13 +528,23 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
         "[frames] result=failed reason=boot boot_phase=create",
     ]
 
-    # 2. Fallback to iPhone 18 Pro when Pro Max absent, and open failure cleans up created simulator.
+    # 2. Fallback to iPhone 18 Pro when Pro Max absent; open failure retries with Safari restart,
+    #    cleans up created simulator, and emits bounded printable-ASCII diagnostics (<=10 lines, <=200 chars).
     rt_open = tmp_path / "rt-open"
     (rt_open / "design-out").mkdir(parents=True)
     (rt_open / "design-out" / "design.html").write_text("ok", encoding="utf-8")
     bin_open = tmp_path / "bin-open"
     log_open = tmp_path / "log-open.jsonl"
-    _write_fake_apple_tools(bin_open, log_open, include_pro_max=False, fail_openurl=True)
+    noisy_stderr = "\n".join(
+        [f"line-{i:02d}-\x1b[31m中文\x00-" + ("x" * 240) for i in range(1, 15)]
+    ) + "\n"
+    _write_fake_apple_tools(
+        bin_open,
+        log_open,
+        include_pro_max=False,
+        fail_openurl=True,
+        openurl_stderr=noisy_stderr,
+    )
     env_open = {
         **os.environ,
         "PATH": f"{bin_open}:{os.environ['PATH']}",
@@ -524,6 +558,7 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
     cap_res = subprocess.run(["bash", "-e", "-c", capture_step["run"]], env=env_open, capture_output=True, text=True)
     assert cap_res.returncode != 0
     assert cap_res.stdout == ""
+    assert cap_res.stderr == ""
     clean_res = subprocess.run(
         ["bash", "-e", "-c", cleanup_step["run"]],
         env={
@@ -538,13 +573,23 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
         text=True,
     )
     assert clean_res.returncode != 0
-    assert clean_res.stdout.splitlines() == [
+    open_lines = clean_res.stdout.splitlines()
+    assert open_lines[:3] == [
         f"[frames] source={source_sha[:12]} ids=1 captured=0 expected=2",
-        "[frames] result=failed reason=open",
+        "[frames] probe server_http=200 server_bytes=2 sim_state=Booted",
+        "[frames] result=failed reason=open open_phase=openurl open_index=0 open_rc=1",
     ]
+    assert CLOSED_PROBE_LINE_RE.fullmatch(open_lines[1])
+    assert CLOSED_RESULT_LINE_RE.fullmatch(open_lines[2])
+    diag_lines = open_lines[3:]
+    assert len(diag_lines) == 10
+    assert all(CLOSED_DIAG_LINE_RE.fullmatch(line) for line in diag_lines)
+    assert diag_lines[0].startswith("[frames-diag] line-05-")
+    assert diag_lines[-1].startswith("[frames-diag] line-14-")
     open_calls = [json.loads(line) for line in log_open.read_text(encoding="utf-8").splitlines()]
     create_calls = [c for c in open_calls if c[:2] == ["simctl", "create"]]
     assert create_calls[0][3] == "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+    assert ["simctl", "terminate", "11111111-2222-4333-8444-555555555555", "com.apple.mobilesafari"] in open_calls
     assert ["simctl", "shutdown", "11111111-2222-4333-8444-555555555555"] in open_calls
     assert ["simctl", "delete", "11111111-2222-4333-8444-555555555555"] in open_calls
 
@@ -564,9 +609,34 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
         ),
         (
             "short-capture",
-            {"captured": 7, "expected": 8, "reason": "none"},
+            {"captured": 7, "expected": 8, "reason": "none", "open_phase": "screenshot", "open_index": 8, "open_rc": 0},
             {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "success", "UPLOAD_OUTCOME": "success"},
-            [f"[frames] source={source_sha[:12]} ids=4 captured=7 expected=8", "[frames] result=failed reason=screenshot"],
+            [
+                f"[frames] source={source_sha[:12]} ids=4 captured=7 expected=8",
+                "[frames] result=failed reason=screenshot open_phase=screenshot open_index=8 open_rc=0",
+            ],
+        ),
+        (
+            "open-server-probe-fail",
+            {
+                "captured": 0,
+                "expected": 8,
+                "reason": "open",
+                "open_phase": "server_probe",
+                "open_index": 0,
+                "open_rc": 7,
+                "server_http": "err",
+                "server_bytes": 0,
+                "sim_state": "Shutdown",
+                "open_stderr_tail": ["curl: (7) Failed to connect"],
+            },
+            {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "failure", "UPLOAD_OUTCOME": "skipped"},
+            [
+                f"[frames] source={source_sha[:12]} ids=4 captured=0 expected=8",
+                "[frames] probe server_http=err server_bytes=0 sim_state=Shutdown",
+                "[frames] result=failed reason=open open_phase=server_probe open_index=0 open_rc=7",
+                "[frames-diag] curl: (7) Failed to connect",
+            ],
         ),
         (
             "boot-bootstatus-fail",
@@ -619,7 +689,8 @@ def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup
             lines = res.stdout.splitlines()
             assert lines == expected_lines
             assert CLOSED_COUNT_LINE_RE.fullmatch(lines[0])
-            assert CLOSED_RESULT_LINE_RE.fullmatch(lines[1])
+            result_line = next(line for line in lines if line.startswith("[frames] result="))
+            assert CLOSED_RESULT_LINE_RE.fullmatch(result_line)
             if orphan is not None:
                 assert orphan.wait(timeout=5) != 0
         finally:
