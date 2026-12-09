@@ -2947,3 +2947,118 @@ def test_cross_domain_file_reads_have_no_routing_drift():
     assert not missing_mg_inputs, (
         f"migration-release-guard targets/fixtures import repo files not routed to migration-release-guard: {missing_mg_inputs}"
     )
+
+
+def test_ci_scope_cli_consumes_verified_runtime_map_on_pr_and_ignores_on_master(tmp_path):
+    from scripts.ci_python_tia import MAX_SELECTED_FILES
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write
+
+    repo = make_repo(tmp_path / "repo")
+    write(repo, "core/__init__.py", "")
+    write(repo, "core/leaf_dyn.py", "VAL = 1\n")
+    write(repo, "core/hub.py", "from core.leaf_dyn import VAL\n")
+    write(repo, "tests/test_dyn_hit.py", "def test_dyn():\n    assert True\n")
+    measured = ["tests/test_dyn_hit.py"]
+    for idx in range(MAX_SELECTED_FILES + 5):
+        rel = f"tests/test_hub_{idx:03d}.py"
+        write(repo, rel, "from core.hub import VAL\ndef test_h():\n    assert VAL\n")
+        measured.append(rel)
+    commit(repo)
+
+    event, merge_sha = synthetic_pr(repo, lambda r: write(r, "core/leaf_dyn.py", "VAL = 2\n"))
+    base_sha = event["pull_request"]["base"]["sha"]
+    event_file = tmp_path / "event.json"
+    event_file.write_text(json.dumps(event), encoding="utf-8")
+
+    measured_sorted = sorted(measured)
+    runtime_map = {
+        "schema_version": 1,
+        "source_commit": base_sha,
+        "source_run_id": "555",
+        "max_tests_per_module": MAX_SELECTED_FILES,
+        "measured_test_files": measured_sorted,
+        "prefork_baseline_modules": [],
+        "unbounded_modules": ["core/hub.py"],
+        "module_to_tests": {"core/leaf_dyn.py": [measured_sorted.index("tests/test_dyn_hit.py")]},
+        "fetch_context": {
+            "verified": True,
+            "effective_base_sha": base_sha,
+            "commit_distance": 0,
+            "drifted_files": [],
+            "artifact_id": 1001,
+            "run_id": 555,
+        },
+    }
+    map_file = tmp_path / "runtime-map.json"
+    map_file.write_text(json.dumps(runtime_map), encoding="utf-8")
+
+    gh_out = tmp_path / "gh_out"
+    pr_env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/99/merge",
+        "GITHUB_EVENT_PATH": str(event_file),
+        "GITHUB_SHA": merge_sha,
+        "GITHUB_OUTPUT": str(gh_out),
+        "FAST_PR_ENABLED": "true",
+    }
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py"), "--python-tia-runtime-map", str(map_file)],
+        cwd=repo,
+        env=pr_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert outputs["unit_tia_mode"] == "selected"
+    assert json.loads(outputs["unit_shards"]) == [0]
+    assert json.loads(outputs["unit_total"]) == [1]
+    assert json.loads(outputs["unit_tia_files"]) == ["tests/test_dyn_hit.py"]
+    assert f"[runtime-map:{base_sha[:12]}]" in res.stdout
+
+    # Mismatched effective_base_sha in fetch_context falls back cleanly to static AST (full here due to hub fanout).
+    forged_map = {
+        **runtime_map,
+        "fetch_context": {**runtime_map["fetch_context"], "effective_base_sha": "f" * 40},
+    }
+    map_file.write_text(json.dumps(forged_map), encoding="utf-8")
+    gh_out.unlink()
+    res_forged = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py"), "--python-tia-runtime-map", str(map_file)],
+        cwd=repo,
+        env=pr_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_forged.returncode == 0, res_forged.stdout + res_forged.stderr
+    forged_out = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert forged_out["unit_tia_mode"] == "full"
+    assert json.loads(forged_out["unit_shards"]) == list(range(8))
+    assert "base SHA does not match" in res_forged.stdout
+
+    # MASTER_FULL ignores --python-tia-runtime-map completely.
+    map_file.write_text(json.dumps(runtime_map), encoding="utf-8")
+    gh_out.unlink()
+    master_env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/master",
+        "GITHUB_OUTPUT": str(gh_out),
+    }
+    res_master = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py"), "--python-tia-runtime-map", str(map_file)],
+        cwd=repo,
+        env=master_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_master.returncode == 0, res_master.stdout + res_master.stderr
+    master_out = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert master_out["mode"] == "MASTER_FULL"
+    assert master_out["unit_tia_mode"] == "full"
+    assert json.loads(master_out["unit_shards"]) == list(range(8))
+    assert json.loads(master_out["unit_python"]) == ["3.12", "3.15"]
