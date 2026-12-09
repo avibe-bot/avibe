@@ -274,8 +274,16 @@ def test_the_stall_evidence_is_uploaded_for_the_weekly_count() -> None:
     }
     assert "xctest_stall_retry" not in yaml.safe_dump(ios_gate["jobs"]["gate-shard"])
     opt_pr = yaml.safe_load((ROOT / ".github/workflows/ios-optional-pr.yml").read_text(encoding="utf-8"))
-    assert set(opt_pr["jobs"]) == {"prepare", "gate-build", "gate-shard", "ios-optional-pr-verdict", "fixture-test"}
+    assert set(opt_pr["jobs"]) == {
+        "prepare",
+        "gate-build",
+        "gate-shard",
+        "ios-optional-pr-verdict",
+        "fixture-test",
+        "design-frames",
+    }
     assert "xctest_stall_retry" not in yaml.safe_dump(opt_pr["jobs"]["fixture-test"])
+    assert "xctest_stall_retry" not in yaml.safe_dump(opt_pr["jobs"]["design-frames"])
     lint = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
     assert "ios-shell" not in lint["jobs"]
     assert "advisory-ios" not in lint["jobs"]

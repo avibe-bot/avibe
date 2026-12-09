@@ -266,10 +266,14 @@ def test_ledger_does_not_expand_pr_or_write_permissions() -> None:
     opt_pr = yaml.safe_load((ROOT / ".github/workflows/ios-optional-pr.yml").read_text(encoding="utf-8"))
     assert opt_pr["permissions"] == {"contents": "read"}
     assert opt_pr["jobs"]["ios-optional-pr-verdict"]["permissions"] == {"actions": "read", "contents": "read"}
+    assert opt_pr["jobs"]["design-frames"]["permissions"] == {"contents": "read"}
     for job_name, job in opt_pr["jobs"].items():
-        if job_name == "ios-optional-pr-verdict":
+        if job_name in {"ios-optional-pr-verdict", "design-frames"}:
             continue
         assert "permissions" not in job, job_name
+    for job_name, job in opt_pr["jobs"].items():
+        perms = job.get("permissions") or {}
+        assert all(v == "read" for v in perms.values()), (job_name, perms)
 
 
 def test_verdict_ledger_snapshot_orders_current_candidate_last_and_supersedes_same_sha(

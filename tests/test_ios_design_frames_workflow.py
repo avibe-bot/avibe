@@ -1,0 +1,575 @@
+"""Contract, dispatch, and hermetic execution tests for ios-optional-pr design_frames mode."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import textwrap
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = ROOT / ".github/workflows/ios-optional-pr.yml"
+
+DEFAULT_FRAME_IDS = (
+    "composer/hold-glass/before-rc10-webkit,"
+    "composer/hold-glass/after-holding-webkit,"
+    "composer/hold-glass/after-locked-webkit,"
+    "composer/hold-glass/after-cancel-webkit"
+)
+DESIGN_FRAME_IDS_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,80}(,[a-z0-9][a-z0-9/_-]{0,80}){0,7}$")
+CLOSED_COUNT_LINE_RE = re.compile(r"^\[frames\] source=[0-9a-f]{12} ids=[0-9]+ captured=[0-9]+ expected=[0-9]+$")
+CLOSED_RESULT_LINE_RE = re.compile(
+    r"^\[frames\] result=(passed|failed) reason=(none|build|serve|boot|open|screenshot|upload)$"
+)
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+def _load_workflow() -> tuple[str, dict]:
+    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
+    return raw, yaml.safe_load(raw)
+
+
+def _step_by_id(job: dict, step_id: str) -> dict:
+    return next(step for step in job["steps"] if step.get("id") == step_id)
+
+
+def _step_by_name(job: dict, name: str) -> dict:
+    return next(step for step in job["steps"] if step.get("name") == name)
+
+
+def test_design_frames_workflow_contract_and_credential_boundary() -> None:
+    raw, wf = _load_workflow()
+    triggers = wf.get(True) or wf.get("on")
+    assert set(triggers) == {"workflow_dispatch"}
+    inputs = triggers["workflow_dispatch"]["inputs"]
+
+    assert inputs["design_frames"]["type"] == "boolean"
+    assert inputs["design_frames"]["required"] is False
+    assert inputs["design_frames"]["default"] is False
+
+    assert inputs["design_frame_ids"]["type"] == "string"
+    assert inputs["design_frame_ids"]["required"] is False
+    assert inputs["design_frame_ids"]["default"] == DEFAULT_FRAME_IDS
+    assert DESIGN_FRAME_IDS_RE.fullmatch(inputs["design_frame_ids"]["default"])
+
+    # Entire workflow stays credential-free: no environment or secrets references.
+    assert "environment" not in wf
+    assert not re.search(r"\bsecrets\s*\.", raw)
+
+    jobs = wf["jobs"]
+    # Existing shard and fixture job conditions remain unchanged.
+    assert " ".join(jobs["gate-build"]["if"].split()) == (
+        "needs.prepare.result == 'success' && needs.prepare.outputs.execution_mode == 'shards'"
+    )
+    assert " ".join(jobs["gate-shard"]["if"].split()) == (
+        "needs.prepare.outputs.execution_mode == 'shards' && "
+        "needs.gate-build.result == 'success' && "
+        "needs.gate-build.outputs.plan != '' && "
+        "needs.gate-build.outputs.products != '' && "
+        "needs.gate-build.outputs.build_attempt != ''"
+    )
+    assert " ".join(jobs["ios-optional-pr-verdict"]["if"].split()) == (
+        "always() && needs.prepare.result == 'success' && needs.prepare.outputs.execution_mode == 'shards'"
+    )
+    assert " ".join(jobs["fixture-test"]["if"].split()) == (
+        "needs.prepare.result == 'success' && needs.prepare.outputs.execution_mode == 'fixture'"
+    )
+
+    df_job = jobs["design-frames"]
+    assert df_job["needs"] == "prepare"
+    assert df_job["runs-on"] == "xcode-27"
+    assert df_job["permissions"] == {"contents": "read"}
+    assert "environment" not in df_job
+    assert "strategy" not in df_job
+    assert "secrets" not in yaml.safe_dump(df_job)
+
+    # Untrusted string inputs are passed only via env, never interpolated in run:.
+    for job_name, job_cfg in jobs.items():
+        for step in job_cfg.get("steps", []):
+            run_body = step.get("run", "")
+            assert "inputs.design_frame_ids" not in run_body, (job_name, step.get("name"))
+            assert "inputs.only_fixture_test" not in run_body, (job_name, step.get("name"))
+
+    # Exactly one upload-artifact step, restricted strictly to the frames PNG glob.
+    uploads = [
+        (idx, step)
+        for idx, step in enumerate(df_job["steps"])
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    ]
+    assert len(uploads) == 1
+    upload_idx, upload_step = uploads[0]
+    assert upload_step["with"]["name"] == "ios-design-frames-${{ needs.prepare.outputs.source_sha_short }}"
+    assert upload_step["with"]["path"] == "${{ runner.temp }}/frames/*.png"
+    assert upload_step["with"]["retention-days"] == 3
+    assert upload_step["with"]["if-no-files-found"] == "error"
+
+    # Cleanup + closed log step runs always() after upload.
+    cleanup_idx = len(df_job["steps"]) - 1
+    cleanup_step = df_job["steps"][cleanup_idx]
+    assert cleanup_idx > upload_idx
+    assert cleanup_step["if"] == "always()"
+
+    # Every embedded Python heredoc in ios-optional-pr.yml compiles cleanly.
+    heredoc_count = 0
+    for job_cfg in jobs.values():
+        for step in job_cfg.get("steps", []):
+            run_body = step.get("run", "")
+            for match in re.finditer(r"<<'PY'\n(.*?)\nPY(?:\n|$)", run_body, flags=re.DOTALL):
+                compile(textwrap.dedent(match.group(1)), "<workflow-py>", "exec")
+                heredoc_count += 1
+    assert heredoc_count >= 3
+
+
+@pytest.mark.parametrize(
+    "frame_ids,valid",
+    [
+        ("composer/hold-glass/before-rc10-webkit", True),
+        (DEFAULT_FRAME_IDS, True),
+        (",".join(f"frame-{i}" for i in range(8)), True),
+        ("a" + "b" * 80, True),
+        ("", False),
+        (",".join(f"frame-{i}" for i in range(9)), False),
+        ("a" + "b" * 81, False),
+        ("Composer/hold-glass/before", False),
+        ("/leading-slash", False),
+        ("-leading-dash", False),
+        ("composer/../escape", False),
+        ("composer/with space", False),
+        ("composer/semi;id", False),
+        ("composer/query?x=1", False),
+        ("frame-1,", False),
+        ("frame-1,,frame-2", False),
+    ],
+)
+def test_design_frames_prepare_id_regex_and_modes(tmp_path: Path, frame_ids: str, valid: bool) -> None:
+    _, wf = _load_workflow()
+    dispatch_step = _step_by_id(wf["jobs"]["prepare"], "dispatch")
+    source_sha = "2f0faa2a76db1638170b7c746f2c9dab623bb9bd"
+    workflow_sha = "f" * 40
+    gh_out = tmp_path / "out"
+
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/ci/ios-design-frames",
+        "GITHUB_SHA": workflow_sha,
+        "INPUT_SOURCE_SHA": source_sha,
+        "INPUT_ONLY_FIXTURE_TEST": "",
+        "INPUT_DESIGN_FRAMES": "true",
+        "INPUT_DESIGN_FRAME_IDS": frame_ids,
+        "GITHUB_OUTPUT": str(gh_out),
+    }
+    res = subprocess.run(["bash", "-e", "-c", dispatch_step["run"]], env=env, capture_output=True, text=True)
+    if valid:
+        assert res.returncode == 0, res.stderr
+        outs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+        assert outs["source_sha"] == source_sha
+        assert outs["source_sha_short"] == source_sha[:12]
+        assert outs["execution_mode"] == "design-frames"
+        assert outs["needs_fixture_resolve"] == "false"
+        assert outs["design_frame_ids"] == frame_ids
+    else:
+        assert res.returncode != 0
+
+
+def test_design_frames_prepare_ref_and_mutual_exclusion_guards(tmp_path: Path) -> None:
+    _, wf = _load_workflow()
+    dispatch_step = _step_by_id(wf["jobs"]["prepare"], "dispatch")
+    source_sha = "2f0faa2a76db1638170b7c746f2c9dab623bb9bd"
+    workflow_sha = "e" * 40
+
+    def run_dispatch(
+        *,
+        ref: str,
+        design_frames: str,
+        only_fixture: str = "",
+        frame_ids: str = DEFAULT_FRAME_IDS,
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        gh_out = tmp_path / f"out-{abs(hash((ref, design_frames, only_fixture, frame_ids)))}"
+        gh_out.unlink(missing_ok=True)
+        env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": ref,
+            "GITHUB_SHA": workflow_sha,
+            "INPUT_SOURCE_SHA": source_sha,
+            "INPUT_ONLY_FIXTURE_TEST": only_fixture,
+            "INPUT_DESIGN_FRAMES": design_frames,
+            "INPUT_DESIGN_FRAME_IDS": frame_ids,
+            "GITHUB_OUTPUT": str(gh_out),
+        }
+        return subprocess.run(["bash", "-e", "-c", dispatch_step["run"]], env=env, capture_output=True, text=True), gh_out
+
+    # design_frames=false on master still selects shards even when default design_frame_ids is present.
+    res, gh_out = run_dispatch(ref="refs/heads/master", design_frames="false")
+    assert res.returncode == 0, res.stderr
+    outs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert outs["execution_mode"] == "shards"
+    assert outs["design_frame_ids"] == ""
+
+    # design_frames=false on a PR branch is still refused (master-only guard intact).
+    res, _ = run_dispatch(ref="refs/heads/ci/ios-design-frames", design_frames="false")
+    assert res.returncode != 0
+
+    # design_frames=true combined with only_fixture_test (named or whitespace) is refused.
+    for fixture_val in ("ShowHomeFixtureUITests.testShowHome", "   "):
+        res, _ = run_dispatch(ref="refs/heads/master", design_frames="true", only_fixture=fixture_val)
+        assert res.returncode != 0
+
+    # design_frames=true requires a branch ref under refs/heads/.
+    for bad_ref in ("refs/tags/v1.0.0", "refs/heads/", "refs/pull/1/merge"):
+        res, _ = run_dispatch(ref=bad_ref, design_frames="true")
+        assert res.returncode != 0
+
+    # Non-boolean flag value is refused.
+    res, _ = run_dispatch(ref="refs/heads/master", design_frames="yes")
+    assert res.returncode != 0
+
+
+def _write_fake_apple_tools(
+    bin_dir: Path,
+    log_file: Path,
+    *,
+    xcode_version: str = "Xcode 27.2\nBuild version 27B1\n",
+    sdk_version: str = "27.2\n",
+    include_pro_max: bool = True,
+    fail_openurl: bool = False,
+    bad_screenshot: bool = False,
+) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    sim_udid = "11111111-2222-4333-8444-555555555555"
+
+    xcodebuild = bin_dir / "xcodebuild"
+    xcodebuild.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.write({xcode_version!r})\n",
+        encoding="utf-8",
+    )
+    xcodebuild.chmod(0o755)
+
+    devices = []
+    if include_pro_max:
+        devices.append(
+            {
+                "name": "iPhone 18 Pro Max",
+                "udid": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+                "isAvailable": True,
+                "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max",
+            }
+        )
+    devices.append(
+        {
+            "name": "iPhone 18 Pro",
+            "udid": "99999999-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+            "isAvailable": True,
+            "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+        }
+    )
+    inventory = json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": devices}})
+
+    xcrun = bin_dir / "xcrun"
+    xcrun.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json
+            from pathlib import Path
+            import sys
+            import urllib.request
+
+            args = sys.argv[1:]
+            log_file = Path({str(log_file)!r})
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(args) + "\\n")
+
+            if args == ["--sdk", "iphonesimulator", "--show-sdk-version"]:
+                sys.stdout.write({sdk_version!r})
+                raise SystemExit(0)
+
+            if args[:4] == ["simctl", "list", "devices", "available"]:
+                sys.stdout.write({inventory!r})
+                raise SystemExit(0)
+
+            if args[:2] == ["simctl", "create"]:
+                sys.stdout.write("{sim_udid}\\n")
+                raise SystemExit(0)
+
+            if args[:2] == ["simctl", "openurl"]:
+                if {fail_openurl!r}:
+                    raise SystemExit(1)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+                with opener.open(args[3], timeout=2.0) as resp:
+                    if resp.status != 200:
+                        raise SystemExit(1)
+                raise SystemExit(0)
+
+            if args[:2] == ["simctl", "io"] and len(args) == 5 and args[3] == "screenshot":
+                out_path = Path(args[4])
+                if {bad_screenshot!r}:
+                    out_path.write_bytes(b"not-a-png")
+                else:
+                    out_path.write_bytes({PNG_BYTES!r})
+                raise SystemExit(0)
+
+            raise SystemExit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    xcrun.chmod(0o755)
+
+
+def test_design_frames_capture_and_cleanup_happy_path_closed_log(tmp_path: Path) -> None:
+    _, wf = _load_workflow()
+    df_job = wf["jobs"]["design-frames"]
+    capture_step = _step_by_id(df_job, "capture")
+    cleanup_step = _step_by_name(df_job, "Emit closed log and clean up")
+
+    runner_temp = tmp_path / "runner-temp"
+    design_out = runner_temp / "design-out"
+    design_out.mkdir(parents=True)
+    (design_out / "design.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+
+    bin_dir = tmp_path / "fake-bin"
+    tool_log = tmp_path / "tool-calls.jsonl"
+    _write_fake_apple_tools(bin_dir, tool_log, include_pro_max=True)
+
+    source_sha = "2f0faa2a76db1638170b7c746f2c9dab623bb9bd"
+    frame_id = "composer/hold-glass/before-rc10-webkit"
+    gh_out = tmp_path / "capture-out"
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "SOURCE_SHA": source_sha,
+        "SOURCE_SHA_SHORT": source_sha[:12],
+        "DESIGN_FRAME_IDS": frame_id,
+        "IOS_SIMULATOR_RUNTIME": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+        "IOS_SIMULATOR_DEVICE": "iPhone 18 Pro",
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(gh_out),
+    }
+
+    cap_res = subprocess.run(["bash", "-e", "-c", capture_step["run"]], env=base_env, capture_output=True, text=True)
+    assert cap_res.returncode == 0, cap_res.stderr
+    # Capture step emits zero public log lines (no URLs, paths, or page text).
+    assert cap_res.stdout == ""
+    assert cap_res.stderr == ""
+
+    outs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert outs == {"ready": "true", "captured": "2", "expected": "2"}
+
+    captured_pngs = sorted(p.name for p in (runner_temp / "frames").glob("*.png"))
+    assert captured_pngs == [
+        "01-composer-hold-glass-before-rc10-webkit-light.png",
+        "02-composer-hold-glass-before-rc10-webkit-dark.png",
+    ]
+    assert not (runner_temp / "design-frames-server.pid").exists()
+
+    calls = [json.loads(line) for line in tool_log.read_text(encoding="utf-8").splitlines()]
+    create_calls = [c for c in calls if c[:2] == ["simctl", "create"]]
+    assert len(create_calls) == 1
+    assert create_calls[0][3] == "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max"
+
+    open_urls = [c[3] for c in calls if c[:2] == ["simctl", "openurl"]]
+    assert (
+        "http://127.0.0.1:8765/design.html?frame=composer%2Fhold-glass%2Fbefore-rc10-webkit&theme=light&lang=zh"
+        in open_urls
+    )
+    assert (
+        "http://127.0.0.1:8765/design.html?frame=composer%2Fhold-glass%2Fbefore-rc10-webkit&theme=dark&lang=zh"
+        in open_urls
+    )
+
+    cleanup_env = {
+        **base_env,
+        "VERIFY_HEAD_OUTCOME": "success",
+        "SETUP_NODE_OUTCOME": "success",
+        "BUILD_OUTCOME": "success",
+        "CAPTURE_OUTCOME": "success",
+        "UPLOAD_OUTCOME": "success",
+    }
+    clean_res = subprocess.run(["bash", "-e", "-c", cleanup_step["run"]], env=cleanup_env, capture_output=True, text=True)
+    assert clean_res.returncode == 0, clean_res.stderr
+    assert clean_res.stderr == ""
+    lines = clean_res.stdout.splitlines()
+    assert lines == [
+        f"[frames] source={source_sha[:12]} ids=1 captured=2 expected=2",
+        "[frames] result=passed reason=none",
+    ]
+    assert CLOSED_COUNT_LINE_RE.fullmatch(lines[0])
+    assert CLOSED_RESULT_LINE_RE.fullmatch(lines[1])
+
+    # Simulator shut down and deleted; frames and design-out directories deleted.
+    all_calls = [json.loads(line) for line in tool_log.read_text(encoding="utf-8").splitlines()]
+    assert ["simctl", "shutdown", "11111111-2222-4333-8444-555555555555"] in all_calls
+    assert ["simctl", "delete", "11111111-2222-4333-8444-555555555555"] in all_calls
+    assert not (runner_temp / "frames").exists()
+    assert not (runner_temp / "design-out").exists()
+
+
+def test_design_frames_failure_reasons_fallback_device_and_orphan_server_cleanup(tmp_path: Path) -> None:
+    _, wf = _load_workflow()
+    df_job = wf["jobs"]["design-frames"]
+    capture_step = _step_by_id(df_job, "capture")
+    cleanup_step = _step_by_name(df_job, "Emit closed log and clean up")
+
+    source_sha = "2f0faa2a76db1638170b7c746f2c9dab623bb9bd"
+    frame_id = "composer/hold-glass/before-rc10-webkit"
+
+    # 1. Boot failure (wrong Xcode version) + cleanup prints exact closed lines.
+    rt_boot = tmp_path / "rt-boot"
+    (rt_boot / "design-out").mkdir(parents=True)
+    (rt_boot / "design-out" / "design.html").write_text("ok", encoding="utf-8")
+    bin_boot = tmp_path / "bin-boot"
+    log_boot = tmp_path / "log-boot.jsonl"
+    _write_fake_apple_tools(bin_boot, log_boot, xcode_version="Xcode 26.6\n")
+    env_boot = {
+        **os.environ,
+        "PATH": f"{bin_boot}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(rt_boot),
+        "SOURCE_SHA": source_sha,
+        "SOURCE_SHA_SHORT": source_sha[:12],
+        "DESIGN_FRAME_IDS": DEFAULT_FRAME_IDS,
+        "GITHUB_OUTPUT": str(tmp_path / "out-boot"),
+    }
+    cap_res = subprocess.run(["bash", "-e", "-c", capture_step["run"]], env=env_boot, capture_output=True, text=True)
+    assert cap_res.returncode != 0
+    assert cap_res.stdout == ""
+    clean_res = subprocess.run(
+        ["bash", "-e", "-c", cleanup_step["run"]],
+        env={
+            **env_boot,
+            "VERIFY_HEAD_OUTCOME": "success",
+            "SETUP_NODE_OUTCOME": "success",
+            "BUILD_OUTCOME": "success",
+            "CAPTURE_OUTCOME": "failure",
+            "UPLOAD_OUTCOME": "skipped",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert clean_res.returncode != 0
+    assert clean_res.stdout.splitlines() == [
+        f"[frames] source={source_sha[:12]} ids=4 captured=0 expected=8",
+        "[frames] result=failed reason=boot",
+    ]
+
+    # 2. Fallback to iPhone 18 Pro when Pro Max absent, and open failure cleans up created simulator.
+    rt_open = tmp_path / "rt-open"
+    (rt_open / "design-out").mkdir(parents=True)
+    (rt_open / "design-out" / "design.html").write_text("ok", encoding="utf-8")
+    bin_open = tmp_path / "bin-open"
+    log_open = tmp_path / "log-open.jsonl"
+    _write_fake_apple_tools(bin_open, log_open, include_pro_max=False, fail_openurl=True)
+    env_open = {
+        **os.environ,
+        "PATH": f"{bin_open}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(rt_open),
+        "SOURCE_SHA": source_sha,
+        "SOURCE_SHA_SHORT": source_sha[:12],
+        "DESIGN_FRAME_IDS": frame_id,
+        "IOS_SIMULATOR_DEVICE": "iPhone 18 Pro",
+        "GITHUB_OUTPUT": str(tmp_path / "out-open"),
+    }
+    cap_res = subprocess.run(["bash", "-e", "-c", capture_step["run"]], env=env_open, capture_output=True, text=True)
+    assert cap_res.returncode != 0
+    assert cap_res.stdout == ""
+    clean_res = subprocess.run(
+        ["bash", "-e", "-c", cleanup_step["run"]],
+        env={
+            **env_open,
+            "VERIFY_HEAD_OUTCOME": "success",
+            "SETUP_NODE_OUTCOME": "success",
+            "BUILD_OUTCOME": "success",
+            "CAPTURE_OUTCOME": "failure",
+            "UPLOAD_OUTCOME": "skipped",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert clean_res.returncode != 0
+    assert clean_res.stdout.splitlines() == [
+        f"[frames] source={source_sha[:12]} ids=1 captured=0 expected=2",
+        "[frames] result=failed reason=open",
+    ]
+    open_calls = [json.loads(line) for line in log_open.read_text(encoding="utf-8").splitlines()]
+    create_calls = [c for c in open_calls if c[:2] == ["simctl", "create"]]
+    assert create_calls[0][3] == "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
+    assert ["simctl", "shutdown", "11111111-2222-4333-8444-555555555555"] in open_calls
+    assert ["simctl", "delete", "11111111-2222-4333-8444-555555555555"] in open_calls
+
+    # 3. Closed reason mapping for build, upload, and captured != expected, plus orphan server cleanup.
+    for case_name, state_payload, outcomes, expected_lines in (
+        (
+            "build-fail",
+            None,
+            {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "failure", "CAPTURE_OUTCOME": "skipped", "UPLOAD_OUTCOME": "skipped"},
+            [f"[frames] source={source_sha[:12]} ids=4 captured=0 expected=8", "[frames] result=failed reason=build"],
+        ),
+        (
+            "upload-fail",
+            {"captured": 8, "expected": 8, "reason": "none"},
+            {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "success", "UPLOAD_OUTCOME": "failure"},
+            [f"[frames] source={source_sha[:12]} ids=4 captured=8 expected=8", "[frames] result=failed reason=upload"],
+        ),
+        (
+            "short-capture",
+            {"captured": 7, "expected": 8, "reason": "none"},
+            {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "success", "UPLOAD_OUTCOME": "success"},
+            [f"[frames] source={source_sha[:12]} ids=4 captured=7 expected=8", "[frames] result=failed reason=screenshot"],
+        ),
+        (
+            "serve-fail",
+            {"captured": 0, "expected": 8, "reason": "serve"},
+            {"VERIFY_HEAD_OUTCOME": "success", "SETUP_NODE_OUTCOME": "success", "BUILD_OUTCOME": "success", "CAPTURE_OUTCOME": "failure", "UPLOAD_OUTCOME": "skipped"},
+            [f"[frames] source={source_sha[:12]} ids=4 captured=0 expected=8", "[frames] result=failed reason=serve"],
+        ),
+    ):
+        rt = tmp_path / f"rt-{case_name}"
+        rt.mkdir(parents=True)
+        if state_payload is not None:
+            (rt / "design-frames-state.json").write_text(json.dumps(state_payload), encoding="utf-8")
+        orphan = None
+        if case_name == "serve-fail":
+            orphan = subprocess.Popen(
+                [sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            (rt / "design-frames-server.pid").write_text(f"{orphan.pid}\n", encoding="utf-8")
+        try:
+            res = subprocess.run(
+                ["bash", "-e", "-c", cleanup_step["run"]],
+                env={
+                    **os.environ,
+                    "RUNNER_TEMP": str(rt),
+                    "SOURCE_SHA": source_sha,
+                    "SOURCE_SHA_SHORT": source_sha[:12],
+                    "DESIGN_FRAME_IDS": DEFAULT_FRAME_IDS,
+                    **outcomes,
+                },
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode != 0
+            lines = res.stdout.splitlines()
+            assert lines == expected_lines
+            assert CLOSED_COUNT_LINE_RE.fullmatch(lines[0])
+            assert CLOSED_RESULT_LINE_RE.fullmatch(lines[1])
+            if orphan is not None:
+                assert orphan.wait(timeout=5) != 0
+        finally:
+            if orphan is not None and orphan.poll() is None:
+                os.killpg(orphan.pid, signal.SIGKILL)
+                orphan.wait(timeout=5)
