@@ -16,6 +16,7 @@ enum RehearsalInstanceCopy {
     static let newSessionCenter = ["New", "新建"] // i18n: appShell.newSession
     static let newSessionTitle = ["New session", "新建会话"] // i18n: newSession.title
     static let newSessionLoadError = ["Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"] // i18n: newSession.loadError
+    static let newSessionCreateFailed = ["Couldn't start the session. Please try again.", "会话创建失败，请重试。"] // i18n: newSession.createFailed
     static let noProjectForChat = ["No projects yet — add one before starting a chat", "还没有项目 — 先添加一个，再开始对话"] // i18n: workbench.home.noProjectForChat
     static let newSessionPlaceholder = ["Describe what you want the agent to do…", "描述你想让 agent 做什么…"] // i18n: newSession.placeholder
     static let composePlaceholder = ["Type a message…", "输入消息…"] // i18n: chat.compose.placeholder
@@ -146,10 +147,17 @@ enum RehearsalInstancePredicates {
     static var newSessionCenterLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionCenter) }
     static var newSessionTitleLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionTitle) }
     static var newSessionLoadErrorLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionLoadError) }
+    static var newSessionCreateFailedLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionCreateFailed) }
     static var noProjectForChatLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.noProjectForChat) }
     static var sendButtonLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.composeSend) }
     static var chatBackLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.chatBack) }
     static var voiceConsentTitleLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.voiceConsentTitle) }
+
+    /// Closed AX predicate verifying that a composer holds the exact expected draft before Send,
+    /// without reading back or logging the element's value.
+    static func exactDraftValue(_ draft: String) -> NSPredicate {
+        NSPredicate(format: "value == %@", draft)
+    }
 
     static var newSessionComposer: NSPredicate {
         composer(exact: RehearsalInstanceCopy.newSessionPlaceholder, templates: [])
@@ -220,7 +228,7 @@ enum RehearsalInstancePredicates {
     }
 
     /// Maximum saturated `ax_issues` count reported by `open_instance`.
-    static let maxIsolatedAXIssues = 99
+    static var maxIsolatedAXIssues: Int { RehearsalRecordFormatter.maxAXIssues }
 
     /// Saturating addition for `open_instance`'s tolerated bad-sample count (`0...99`).
     static func saturatingAddAXIssues(_ current: Int, delta: Int) -> Int {
@@ -472,9 +480,10 @@ enum RehearsalInstancePredicates {
     }
 }
 
+// BEGIN REHEARSAL RECORD FORMATTER
 /// Closed diagnostic classification of the first strict `XCTIssue` in `open_instance`.
 /// Independent of the retry whitelist: classifying a template here never permits retrying it.
-enum RehearsalOpenIssueClass: String, Equatable {
+enum RehearsalOpenIssueClass: String, CaseIterable, Equatable {
     case snapshotTimeout = "snapshot_timeout"
     case mainWindow = "main_window"
     case axCannotComplete = "ax_cannot_complete"
@@ -485,6 +494,244 @@ enum RehearsalOpenIssueClass: String, Equatable {
     case assertionText = "assertion_text"
     case unrecognized
 }
+
+enum RehearsalStep: String, CaseIterable, Equatable {
+    case signinPassword = "signin_password", listInstance = "list_instance", openInstance = "open_instance"
+    case openConversation = "open_conversation", sendMessage = "send_message"
+    case agentReply = "agent_reply", voiceConsent = "voice_consent", accountAndData = "account_and_data"
+    case privacyPolicy = "privacy_policy", deleteAccountEntry = "delete_account_entry"
+}
+
+enum RehearsalDetail: String, CaseIterable, Equatable {
+    case ok, unavailable, config, notFound = "not_found", notHittable = "not_hittable"
+    case passwordFieldNotFocused = "password_field_not_focused"
+    case newConversationUnavailable = "new_conversation_unavailable"
+    case consentStateUnproven = "consent_state_unproven", consentGranted = "consent_granted"
+    case notSignedIn = "not_signed_in", wrongLanding = "wrong_landing", noBubble = "no_bubble"
+    case noReply = "no_reply", noEcho = "no_echo", axUnread = "ax_unread"
+    case afterFailure = "after_failure", testIssue = "test_issue"
+}
+
+enum RehearsalAgentBubble: String, CaseIterable, Equatable {
+    case `true`
+    case `false`
+    case unknown
+}
+
+enum RehearsalResult: String, CaseIterable, Equatable {
+    case passed, failed, skipped
+}
+
+enum RehearsalOpenLanding: String, CaseIterable, Equatable {
+    case workbench
+    case workbenchMember = "workbench_member"
+    case signInPage = "sign_in_page"
+    case consentPage = "consent_page"
+    case welcomeOrList = "welcome_or_list"
+    case other
+    case unread
+
+    var isWorkbench: Bool {
+        self == .workbench || self == .workbenchMember
+    }
+}
+
+enum RehearsalNavKind: String, CaseIterable, Equatable {
+    case inbox
+    case workbench
+    case capabilities
+    case apps
+}
+
+/// Fixed 15-item canonical order matching `SendProbeUITests.KnownBarKind` and
+/// `RehearsalInstancePredicates.barControls`.
+enum RehearsalBarKind: String, CaseIterable, Equatable {
+    case back
+    case switchBot = "switch-bot"
+    case actions
+    case attach
+    case voice
+    case send
+    case mainBot = "main-bot"
+    case new
+    case inbox
+    case workbench
+    case projects
+    case capabilities
+    case apps
+    case settings
+    case account
+}
+
+struct RehearsalLandingFingerprint: Equatable {
+    let barKinds: [RehearsalBarKind]
+    let navKinds: [RehearsalNavKind]
+    let composerExists: Bool
+    let keyboardUp: Bool
+    let listenerFailure: Bool
+    let openTimeout: Bool
+    let webError: Bool
+
+    var suffix: String {
+        let barToken = barKinds.isEmpty ? "none" : barKinds.prefix(15).map(\.rawValue).joined(separator: ",")
+        let navToken = navKinds.isEmpty ? "none" : navKinds.map(\.rawValue).joined(separator: ",")
+        return " bar_kinds=\(barToken)"
+            + " nav_kinds=\(navToken)"
+            + " composer_exists=\(composerExists ? "true" : "false")"
+            + " keyboard_up=\(keyboardUp ? "true" : "false")"
+            + " listener_failure=\(listenerFailure ? "true" : "false")"
+            + " open_timeout=\(openTimeout ? "true" : "false")"
+            + " web_error=\(webError ? "true" : "false")"
+    }
+}
+
+enum RehearsalAccountSignedIn: String, CaseIterable, Equatable {
+    case `true`
+    case `false`
+    case unknown
+}
+
+enum RehearsalOpenIssuePhase: String, CaseIterable, Equatable {
+    case none
+    case rowLookup = "row_lookup"
+    case tap
+    case landingProbe = "landing_probe"
+    case stepFinalize = "step_finalize"
+}
+
+enum RehearsalOpenIssueType: String, CaseIterable, Equatable {
+    case none
+    case assertion
+    case thrown
+    case system
+    case uncaught
+    case unmatchedExpected = "unmatched_expected"
+    case performance
+    case unknownType = "unknown_type"
+}
+
+enum RehearsalConsentOutcome: String, CaseIterable, Equatable {
+    case passed
+    case notPassed = "not_passed"
+    case notShown = "not_shown"
+}
+
+enum RehearsalObservationStatus: String, CaseIterable, Equatable {
+    case valid
+    case axIssue = "ax_issue"
+}
+
+struct RehearsalOpenInstanceObservation: Equatable {
+    let issuePhase: RehearsalOpenIssuePhase
+    let issueType: RehearsalOpenIssueType
+    let issueClass: RehearsalOpenIssueClass?
+    let axIssues: Int
+    let consentTapped: Bool
+    let consentOutcome: RehearsalConsentOutcome
+    let landingReads: Int?
+    let landing: RehearsalOpenLanding?
+    let accountSignedIn: RehearsalAccountSignedIn?
+    let observation: RehearsalObservationStatus?
+    let fingerprint: RehearsalLandingFingerprint?
+
+    var suffix: String {
+        var parts = " issue_phase=\(issuePhase.rawValue) issue_type=\(issueType.rawValue)"
+        if let issueClass {
+            parts += " issue_class=\(issueClass.rawValue)"
+        }
+        parts += " ax_issues=\(axIssues)"
+            + " consent_tapped=\(consentTapped ? "true" : "false")"
+            + " consent_outcome=\(consentOutcome.rawValue)"
+        if let landingReads {
+            parts += " landing_reads=\(landingReads)"
+        }
+        guard let landing else { return parts }
+        parts += " landing=\(landing.rawValue)"
+        if !landing.isWorkbench, let accountSignedIn {
+            parts += " account_signed_in=\(accountSignedIn.rawValue)"
+        }
+        if let observation {
+            parts += " observation=\(observation.rawValue)"
+            if let fingerprint {
+                parts += fingerprint.suffix
+            }
+        }
+        return parts
+    }
+
+    /// Promotes a non-`test_issue` `open_instance` observation into an honest closed-set
+    /// `step_finalize` record when `step(...)`'s final hard-issue check detects a late out-of-band
+    /// XCTest issue recorded after the closure already built `openObservation`. Preserves all
+    /// already-observed independent fields without fabricating `landing_reads`, `landing`,
+    /// `account_signed_in`, or `observation`; only downgrades `consent_outcome=passed` to
+    /// `not_passed` because the step failed.
+    func promotedForLateTestIssue(
+        issueType: RehearsalOpenIssueType,
+        issueClass: RehearsalOpenIssueClass
+    ) -> RehearsalOpenInstanceObservation {
+        guard issuePhase == .none else { return self }
+        let effectiveType: RehearsalOpenIssueType = issueType == .none ? .unknownType : issueType
+        let nextConsentOutcome: RehearsalConsentOutcome = consentOutcome == .passed ? .notPassed : consentOutcome
+        return RehearsalOpenInstanceObservation(
+            issuePhase: .stepFinalize,
+            issueType: effectiveType,
+            issueClass: issueClass,
+            axIssues: axIssues,
+            consentTapped: consentTapped,
+            consentOutcome: nextConsentOutcome,
+            landingReads: landingReads,
+            landing: landing,
+            accountSignedIn: accountSignedIn,
+            observation: observation,
+            fingerprint: fingerprint
+        )
+    }
+}
+
+/// Authoritative production `[rehearsal]` step-record formatter called directly by
+/// `ReviewRehearsalUITests.step(...)` and by the standalone Swift fixture generator.
+enum RehearsalRecordFormatter {
+    static let maxMilliseconds = 999_999
+    static let maxAXIssues = 99
+
+    static func clampMilliseconds(_ ms: Int) -> Int {
+        min(maxMilliseconds, max(0, ms))
+    }
+
+    /// Maps the independent secondary non-user bubble signal on an `agent_reply` timeout to its
+    /// closed failure detail: `.false` -> `no_reply`, `.true` -> `no_echo`, `.unknown` -> `ax_unread`.
+    static func agentReplyTimeoutDetail(agentBubble: RehearsalAgentBubble) -> RehearsalDetail {
+        switch agentBubble {
+        case .false:
+            return .noReply
+        case .true:
+            return .noEcho
+        case .unknown:
+            return .axUnread
+        }
+    }
+
+    static func formatRecord(
+        step: RehearsalStep,
+        result: RehearsalResult,
+        ms: Int,
+        detail: RehearsalDetail,
+        observation: RehearsalOpenInstanceObservation? = nil,
+        agentBubble: RehearsalAgentBubble? = nil
+    ) -> String {
+        let clampedMs = clampMilliseconds(ms)
+        let suffix: String
+        if step == .openInstance, result != .skipped, let observation {
+            suffix = observation.suffix
+        } else if step == .agentReply, result != .skipped, let agentBubble {
+            suffix = " agent_bubble=\(agentBubble.rawValue)"
+        } else {
+            suffix = ""
+        }
+        return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)"
+    }
+}
+// END REHEARSAL RECORD FORMATTER
 
 /// Pure-Foundation stability timer and shared-deadline gate used directly by `open_instance`'s
 /// main wait loop (extractable for Darwin fixture tests without XCTest).
@@ -554,101 +801,19 @@ struct RehearsalOpenInstanceStability {
 final class ReviewRehearsalUITests: RealGateUITestCase {
     override var capturesScreenshots: Bool { false }
 
-    private enum Step: String {
-        case signinPassword = "signin_password", listInstance = "list_instance", openInstance = "open_instance"
-        case openConversation = "open_conversation", sendMessage = "send_message"
-        case agentReply = "agent_reply", voiceConsent = "voice_consent", accountAndData = "account_and_data"
-        case privacyPolicy = "privacy_policy", deleteAccountEntry = "delete_account_entry"
-    }
-
-    private enum Detail: String {
-        case ok, unavailable, config, notFound = "not_found", notHittable = "not_hittable"
-        case passwordFieldNotFocused = "password_field_not_focused"
-        case newConversationUnavailable = "new_conversation_unavailable"
-        case consentStateUnproven = "consent_state_unproven", consentGranted = "consent_granted"
-        case notSignedIn = "not_signed_in", wrongLanding = "wrong_landing", noBubble = "no_bubble"
-        case noReply = "no_reply", afterFailure = "after_failure", testIssue = "test_issue"
-    }
-
-    private enum Result: String { case passed, failed, skipped }
+    private typealias Step = RehearsalStep
+    private typealias Detail = RehearsalDetail
+    private typealias Result = RehearsalResult
     private typealias Outcome = (Result, Detail)
-
-    private enum OpenLanding: String {
-        case workbench
-        case workbenchMember = "workbench_member"
-        case signInPage = "sign_in_page"
-        case consentPage = "consent_page"
-        case welcomeOrList = "welcome_or_list"
-        case other
-        case unread
-
-        var isWorkbench: Bool {
-            self == .workbench || self == .workbenchMember
-        }
-    }
-
-    private enum NavKind: String {
-        case inbox
-        case workbench
-        case capabilities
-        case apps
-    }
-
-    private struct LandingFingerprint {
-        let barKinds: [KnownBarKind]
-        let navKinds: [NavKind]
-        let composerExists: Bool
-        let keyboardUp: Bool
-        let listenerFailure: Bool
-        let openTimeout: Bool
-        let webError: Bool
-
-        var suffix: String {
-            let barToken = barKinds.isEmpty ? "none" : barKinds.prefix(15).map(\.rawValue).joined(separator: ",")
-            let navToken = navKinds.isEmpty ? "none" : navKinds.map(\.rawValue).joined(separator: ",")
-            return " bar_kinds=\(barToken)"
-                + " nav_kinds=\(navToken)"
-                + " composer_exists=\(composerExists ? "true" : "false")"
-                + " keyboard_up=\(keyboardUp ? "true" : "false")"
-                + " listener_failure=\(listenerFailure ? "true" : "false")"
-                + " open_timeout=\(openTimeout ? "true" : "false")"
-                + " web_error=\(webError ? "true" : "false")"
-        }
-    }
-
-    private enum AccountSignedIn: String {
-        case `true`
-        case `false`
-        case unknown
-    }
-
-    private enum OpenIssuePhase: String {
-        case none
-        case rowLookup = "row_lookup"
-        case tap
-        case landingProbe = "landing_probe"
-    }
-
-    private enum OpenIssueType: String {
-        case none
-        case assertion
-        case thrown
-        case system
-        case uncaught
-        case unmatchedExpected = "unmatched_expected"
-        case performance
-    }
-
-    private enum ConsentOutcome: String {
-        case passed
-        case notPassed = "not_passed"
-        case notShown = "not_shown"
-    }
-
-    private enum ObservationStatus: String {
-        case valid
-        case axIssue = "ax_issue"
-    }
+    private typealias OpenLanding = RehearsalOpenLanding
+    private typealias NavKind = RehearsalNavKind
+    private typealias LandingFingerprint = RehearsalLandingFingerprint
+    private typealias AccountSignedIn = RehearsalAccountSignedIn
+    private typealias OpenIssuePhase = RehearsalOpenIssuePhase
+    private typealias OpenIssueType = RehearsalOpenIssueType
+    private typealias ConsentOutcome = RehearsalConsentOutcome
+    private typealias ObservationStatus = RehearsalObservationStatus
+    private typealias OpenInstanceObservation = RehearsalOpenInstanceObservation
 
     private struct OAuthConsentTrace {
         var shown = false
@@ -665,45 +830,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var accountTapped = false
         var sawAuthorizedList = false
         var navigatedByObservation: Bool { cancelTapped || accountTapped }
-    }
-
-    private struct OpenInstanceObservation {
-        let issuePhase: OpenIssuePhase
-        let issueType: OpenIssueType
-        let issueClass: RehearsalOpenIssueClass?
-        let axIssues: Int
-        let consentTapped: Bool
-        let consentOutcome: ConsentOutcome
-        let landingReads: Int?
-        let landing: OpenLanding?
-        let accountSignedIn: AccountSignedIn?
-        let observation: ObservationStatus?
-        let fingerprint: LandingFingerprint?
-
-        var suffix: String {
-            var parts = " issue_phase=\(issuePhase.rawValue) issue_type=\(issueType.rawValue)"
-            if let issueClass {
-                parts += " issue_class=\(issueClass.rawValue)"
-            }
-            parts += " ax_issues=\(axIssues)"
-                + " consent_tapped=\(consentTapped ? "true" : "false")"
-                + " consent_outcome=\(consentOutcome.rawValue)"
-            if let landingReads {
-                parts += " landing_reads=\(landingReads)"
-            }
-            guard let landing else { return parts }
-            parts += " landing=\(landing.rawValue)"
-            if !landing.isWorkbench, let accountSignedIn {
-                parts += " account_signed_in=\(accountSignedIn.rawValue)"
-            }
-            if let observation {
-                parts += " observation=\(observation.rawValue)"
-                if let fingerprint {
-                    parts += fingerprint.suffix
-                }
-            }
-            return parts
-        }
     }
 
     private static let demoEmail = "demo@avibe.bot"
@@ -802,9 +928,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     private static func mapIssueType(_ type: XCTIssue.IssueType) -> OpenIssueType {
         // Map all six public Apple `XCTIssue.IssueType` cases verbatim. Never alias a future
-        // `@unknown default` case onto one of the six known types: return `.none` as an
-        // impossible-to-represent sentinel while keeping the hard `test_issue` failure (the
-        // Python parser withholds `detail=test_issue` records whose `issue_type` is `none`).
+        // `@unknown default` case onto one of the six known types or `.none`: emit `.unknownType`
+        // (`unknown_type`) while keeping the hard `test_issue` failure and `issue_class`; `.none`
+        // is reserved exclusively for non-`test_issue` records with no strict issue.
         switch type {
         case .assertionFailure:
             return .assertion
@@ -819,7 +945,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         case .performanceRegression:
             return .performance
         @unknown default:
-            return .none
+            return .unknownType
         }
     }
 
@@ -903,6 +1029,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     func testReviewerPath() {
+        print("[rehearsal-lifecycle] event=test_entered")
         continueAfterFailure = true // Convert a recorded XCTest issue to a closed step failure.
         let env = ProcessInfo.processInfo.environment
         let app = XCUIApplication(bundleIdentifier: avibeBundleID)
@@ -917,6 +1044,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             app.launchArguments = Self.launchLanguage
             app.launch() // Do not put credentials in the App's launch environment.
+            print("[rehearsal-lifecycle] event=app_launch_returned")
             launched = true
             return signIn(app, web: web, password: password)
         }
@@ -925,7 +1053,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 ? (.passed, .ok) : (.failed, .notFound)
         }
         var openObservation: OpenInstanceObservation?
-        step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
+        step(.openInstance, observation: { outcome in
+            guard let obs = openObservation else { return nil }
+            guard outcome.1 == .testIssue, obs.issuePhase == .none else { return obs }
+            return obs.promotedForLateTestIssue(
+                issueType: firstOpenStrictIssue?.type ?? .unknownType,
+                issueClass: firstOpenStrictIssue?.issueClass ?? .unrecognized
+            )
+        }) {
             let beforeTapIssues = issueCount
             firstOpenStrictIssue = nil
             activeOpenIssuePhase = .rowLookup
@@ -945,7 +1080,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             guard tapInitiated else {
                 let hadIssue = issueCount != beforeTapIssues
                 let phase: OpenIssuePhase = hadIssue ? (firstOpenStrictIssue?.phase ?? .rowLookup) : .none
-                let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .none) : .none
+                let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .unknownType) : .none
                 let issueClass: RehearsalOpenIssueClass? = hadIssue ? (firstOpenStrictIssue?.issueClass ?? .unrecognized) : nil
                 openObservation = OpenInstanceObservation(
                     issuePhase: phase,
@@ -972,7 +1107,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             } else {
                 settledWorkbench = nil
             }
-            activeOpenIssuePhase = nil
 
             if let settledWorkbench, issueCount == beforeTapIssues {
                 let consentOutcome = consent.outcome(reachedStableWorkbench: true)
@@ -1019,7 +1153,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             let phase: OpenIssuePhase = hadIssue
                 ? (firstOpenStrictIssue?.phase ?? (enteredLandingProbe ? .landingProbe : .tap))
                 : .none
-            let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .none) : .none
+            let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .unknownType) : .none
             let issueClass: RehearsalOpenIssueClass? = hadIssue ? (firstOpenStrictIssue?.issueClass ?? .unrecognized) : nil
 
             // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
@@ -1075,22 +1209,41 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             openNewConversation(in: web)
         }
         step(.sendMessage) {
-            guard let box = newSessionComposer(in: web), isEmpty(box), markerCount(marker, in: web) == 0,
+            guard !text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
+                  !text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists,
+                  !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
+                  let box = newSessionComposer(in: web), isEmpty(box), markerCount(marker, in: web) == 0,
+                  sendButtonDisabledWhileEmpty(in: web),
                   tap(box, within: 10) else { return (.failed, .notHittable) }
-            box.typeText("Hello! Please reply with the code \(marker).")
+            let draft = "Hello! Please reply with the code \(marker)."
+            box.typeText(draft)
+            guard awaitCondition(5, { RehearsalInstancePredicates.exactDraftValue(draft).evaluate(with: box) }) else {
+                return (.failed, .notHittable)
+            }
             // Deliberately no coordinates, keyboard Return, retry of Send, or alternative send.
             guard tapSendOnce(in: web, within: 10) else { return (.failed, .notHittable) }
-            return awaitCondition(30) {
+            var createFailed = false
+            let sent = awaitCondition(30) {
+                if text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists {
+                    createFailed = true
+                    return true
+                }
                 guard !text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
                       web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists,
                       let emptied = chatComposer(in: web), isEmpty(emptied) else { return false }
                 // The Agent may have already replied before the next accessibility poll.
                 return markerCount(marker, in: web) >= 1
-            } ? (.passed, .ok) : (.failed, .noBubble)
+            }
+            return (sent && !createFailed) ? (.passed, .ok) : (.failed, .noBubble)
         }
-        step(.agentReply) {
-            awaitCondition(90) { markerCount(marker, in: web) >= 2 }
-                ? (.passed, .ok) : (.failed, .noReply)
+        step(.agentReply, agentBubble: { _ in .unknown }) {
+            if awaitCondition(120, { markerCount(marker, in: web) >= 2 }) {
+                return (.passed, .ok)
+            }
+            // `ChatPage.tsx` currently renders user/agent/working/system rows as plain `<div>`s
+            // without ARIA roles, labels, or ids, so XCUITest cannot reliably prove non-user
+            // bubble presence/absence; fail closed as `agent_bubble=unknown` -> `ax_unread`.
+            return (.failed, RehearsalRecordFormatter.agentReplyTimeoutDetail(agentBubble: .unknown))
         }
         step(.voiceConsent) {
             // A fresh simulator does not reset account consent. A hold with a grant can record.
@@ -1149,14 +1302,29 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
     }
 
-    private func step(_ step: Step, suffix: () -> String = { "" }, _ run: () -> Outcome) {
+    private func step(
+        _ step: Step,
+        observation: (Outcome) -> OpenInstanceObservation? = { _ in nil },
+        agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
+        _ run: () -> Outcome
+    ) {
         let start = ProcessInfo.processInfo.systemUptime
         let before = issueCount
-        var outcome: Outcome = failed ? (.skipped, .afterFailure) : run()
-        if issueCount != before { outcome = (.failed, .testIssue) }
+        let alreadyFailed = failed
+        var outcome: Outcome = alreadyFailed ? (.skipped, .afterFailure) : run()
+        if !alreadyFailed && issueCount != before { outcome = (.failed, .testIssue) }
         failed = failed || outcome.0 == .failed
-        let ms = min(999_999, Int((ProcessInfo.processInfo.systemUptime - start) * 1_000))
-        print("[rehearsal] step=\(step.rawValue) result=\(outcome.0.rawValue) ms=\(ms) detail=\(outcome.1.rawValue)\(suffix())")
+        let ms = RehearsalRecordFormatter.clampMilliseconds(
+            Int((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+        )
+        print(RehearsalRecordFormatter.formatRecord(
+            step: step,
+            result: outcome.0,
+            ms: ms,
+            detail: outcome.1,
+            observation: observation(outcome),
+            agentBubble: agentBubble(outcome)
+        ))
     }
 
     private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
@@ -1612,11 +1780,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         let barCount = web.buttons.count
         guard active() else { return nil }
-        var barKinds: [KnownBarKind] = []
+        var barKinds: [RehearsalBarKind] = []
         if barCount > 0 {
             for (token, predicate) in RehearsalInstancePredicates.barControls {
                 guard active() else { return nil }
-                if let kind = KnownBarKind(rawValue: token),
+                if let kind = RehearsalBarKind(rawValue: token),
                    web.buttons.matching(predicate).firstMatch.exists {
                     barKinds.append(kind)
                 }
@@ -2046,9 +2214,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let sheetReady = awaitCondition(15) {
             guard text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
                   !text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
+                  !text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists,
                   !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
                   let box = newSessionComposer(in: web) else { return false }
-            return box.isEnabled && isEmpty(box)
+            return box.isEnabled && isEmpty(box) && sendButtonDisabledWhileEmpty(in: web)
         }
         return sheetReady ? (.passed, .ok) : (.failed, .newConversationUnavailable)
     }
@@ -2215,11 +2384,17 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return nil
     }
 
+    private func sendButtonDisabledWhileEmpty(in web: XCUIElement) -> Bool {
+        let sends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
+        return !sends.isEmpty && sends.allSatisfy { $0.exists && !$0.isEnabled }
+    }
+
     private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval) -> Bool {
         let sends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel)
         return awaitCondition(seconds) {
-            guard let button = sends.allElementsBoundByIndex.first(where: hittable) else { return false }
-            button.tap()
+            let ready = sends.allElementsBoundByIndex.filter(hittable)
+            guard ready.count == 1 else { return false }
+            ready[0].tap()
             return true
         }
     }

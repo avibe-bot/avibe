@@ -161,3 +161,16 @@ print("instance-predicates=ok")
                             env={"PATH": os.defpath, "HOME": str(tmp_path), "TMPDIR": str(tmp_path)})
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert result.stdout == b"instance-predicates=ok\n"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Native NSPredicate format parsing requires Darwin Foundation")
+def test_bilingual_rehearsal_sheet_and_send_fixture(tmp_path):
+    source = DRIVER.read_text(encoding="utf-8")
+    block = source.split("// BEGIN REHEARSAL INSTANCE PREDICATES\n")[1].split("// END REHEARSAL INSTANCE PREDICATES\n")[0]
+    predicates = tmp_path / "predicates.swift"
+    predicates.write_text("import Foundation\n" + block, encoding="utf-8")
+    binary = tmp_path / "bilingual"
+    fixture = ROOT / "tests/fixtures/ios_rehearsal_bilingual_predicates.swift"
+    subprocess.run(["/usr/bin/swiftc", "-O", str(predicates), str(fixture), "-o", str(binary)], check=True, timeout=35)
+    result = subprocess.run([str(binary)], capture_output=True, check=True, timeout=5)
+    assert (result.stdout, result.stderr) == (b"bilingual-predicates=ok\n", b"")

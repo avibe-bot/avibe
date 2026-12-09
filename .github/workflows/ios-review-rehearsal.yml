@@ -392,6 +392,7 @@ jobs:
           password="${TEST_RUNNER_REHEARSAL_PASSWORD:-}"
           unset TEST_RUNNER_REHEARSAL_PASSWORD
           status=failed
+          xcode_wait=unknown
           scan=unknown
           scan_reason=scanner_crashed
           report_digest=
@@ -521,22 +522,31 @@ jobs:
           # The voice step may fail to hand off consent. Scan any available voice
           # evidence, but do not perform a second login in that case.
           if [[ "$VOICE_STATUS" == success ]]; then
-            TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
-              env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
-              -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
-              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-              -parallel-testing-enabled NO -collect-test-diagnostics never \
-              -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testReviewerPath \
-              -resultBundlePath "$PRIVATE_DIR/Rehearsal.xcresult" \
-              test-without-building > "$PRIVATE_DIR/raw-rehearsal.log" 2>/dev/null &
-            child=$!
-            if wait_for_exit "$child" 720; then
-              if wait "$child"; then status=passed; fi
-            else
-              status=timeout
-              if ! stop_child "$child"; then exit 1; fi
-            fi
-            child=
+            # The shell can print its own child-signal notice, even if the child
+            # has private stdout and stderr. Keep the launch and both waits quiet.
+            {
+              TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
+                env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
+                -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
+                -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+                -parallel-testing-enabled NO -collect-test-diagnostics never \
+                -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testReviewerPath \
+                -resultBundlePath "$PRIVATE_DIR/Rehearsal.xcresult" \
+                test-without-building > "$PRIVATE_DIR/raw-rehearsal.log" 2>/dev/null &
+              child=$!
+              if wait_for_exit "$child" 720; then
+                xcode_status=0
+                wait "$child" || xcode_status=$?
+                if (( xcode_status == 0 )); then status=passed; fi
+                # Bash cannot distinguish an explicit 128+ exit from a Unix signal.
+                if (( xcode_status < 128 )); then xcode_wait=exited; fi
+              else
+                status=timeout
+                xcode_wait=timeout
+                if ! stop_child "$child"; then exit 1; fi
+              fi
+              child=
+            } 2>/dev/null
           else
             status=voice_gate
           fi
@@ -551,7 +561,7 @@ jobs:
           # Only XCTest and the scanner receive the password, never cleanup tools.
           TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
             env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
-            /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" \
+            /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" "$xcode_wait" \
             >&4 3<&- 4>&- 2>/dev/null &
           child=$!
           unset password
