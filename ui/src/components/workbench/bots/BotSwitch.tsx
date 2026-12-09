@@ -148,8 +148,8 @@ export function BotSwitchRow({ bot, selected = false, onPick }: { bot: Bot; sele
       onClick={onPick}
       className={clsx(
         'flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition',
-        // The open Bot: its avatar's edge lit (the shared selected look) on a soft row.
-        selected ? 'bg-mint-soft' : 'hover:bg-foreground/3',
+        // The open Bot: its avatar's edge lit (the shared selected look) on the shared glass row.
+        selected ? 'selected-glass' : 'hover:bg-foreground/3',
       )}
     >
       <BotFace avatar={bot.avatar} name={name} size={44} unread={unread} running={running} inList selected={selected} dotWell={selected ? 'bg-mint-soft' : 'bg-surface'} />

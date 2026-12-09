@@ -124,15 +124,15 @@ describe('the sidebar project tree', () => {
     const region = loadingRegion(en.workbench.sessionsLoading)!;
     expect(region).toBeTruthy();
     expect(spinners()).toHaveLength(0);
-    // The box of `SessionRow`: padding, the indent and its accent rule, and a
-    // title line one line tall at 12px.
+    // The box of `SessionRow`: padding, the 26px indent (shared by resting and
+    // selected rows with no left border), and a title line one line tall at 12px.
     const rows = region.querySelectorAll(':scope > div:not(.skeleton-shimmer)');
     expect(rows).toHaveLength(3);
     for (const row of rows) {
       expect(row.className).toEqual(expect.stringContaining('py-1.5'));
       expect(row.className).toEqual(expect.stringContaining('pr-2.5'));
-      expect(row.className).toEqual(expect.stringContaining('border-l-2'));
-      expect(row.className).toEqual(expect.stringContaining('pl-[24px]'));
+      expect(row.className).not.toEqual(expect.stringContaining('border-l-2'));
+      expect(row.className).toEqual(expect.stringContaining('pl-[26px]'));
       expect(row.querySelector('.h-\\[1lh\\].text-\\[12px\\]')).toBeTruthy();
     }
   });

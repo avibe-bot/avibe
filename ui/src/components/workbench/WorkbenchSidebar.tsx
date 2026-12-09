@@ -96,7 +96,7 @@ const SidebarNavRow: React.FC<{
       clsx(
         'group flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors',
         isActive
-          ? 'border-(--nav-selected-border) bg-(--nav-selected-bg) text-foreground'
+          ? 'border-transparent selected-glass font-semibold text-foreground'
           : 'border-transparent text-muted hover:bg-wash hover:text-foreground',
       )
     }
@@ -249,11 +249,11 @@ export const SessionRow: React.FC<{
             'group/sess relative flex items-center gap-2 rounded-md py-1.5 text-left transition-colors duration-150 ease-out motion-reduce:transition-none',
             SESSION_ROW_INDENT_CLASS,
             canManageMetadata ? 'pr-11' : 'pr-2.5',
-            // Only the accent's colour turns on with selection; its width is
-            // already reserved above, so the row's contents do not move.
+            // Selected rows wear the shared whisper-light glass surface; the
+            // leading dot keeps its own state colour (idle grey, running mint, failed red).
             active
-              ? 'border-mint bg-mint-soft font-semibold text-foreground'
-              : 'border-transparent hover:bg-wash',
+              ? 'selected-glass font-semibold text-foreground'
+              : 'hover:bg-wash',
           )}
         >
           <button
@@ -827,10 +827,10 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
                 className={({ isActive }) =>
                   clsx(
                     'group relative grid size-8 place-items-center rounded-lg border transition-colors',
-                    // Cyan active state — mint is reserved
-                    // for sessions / projects so the two reads stay distinct.
+                    // Shared glass active surface; the icon and counter keep cyan
+                    // so unread inbox state stays distinct from session status.
                     isActive
-                      ? 'border-cyan/40 bg-cyan-soft'
+                      ? 'border-transparent selected-glass'
                       : 'border-transparent hover:bg-wash',
                   )
                 }

@@ -38,7 +38,7 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
   // colour step is the wash a selected one rests on.
   const className = clsx(
     'press flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-lg px-1 py-2 text-[10px]',
-    active ? 'bg-mint/[0.08] text-mint-ink' : 'text-muted active:bg-mint/[0.08]'
+    active ? 'selected-glass text-mint-ink' : 'text-muted active:bg-mint/[0.08]'
   );
   const inner = (
     <>
