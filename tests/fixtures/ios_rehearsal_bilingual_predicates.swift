@@ -42,6 +42,12 @@ struct RehearsalBilingualPredicatesFixture {
         for bad in ["New", "新建", "New project", "新建项目", "新项目", "New session", "Close", "New chat "] {
             checkLabel(P.newSessionCenterDedicatedLabel, label: bad, expected: false, context: "center-dedicated-reject")
         }
+        for ok in ["New", "新建"] {
+            checkLabel(P.newSessionCenterLegacyLabel, label: ok, expected: true, context: "center-legacy")
+        }
+        for bad in ["New chat", "新建会话", "New project", "新建项目", "新项目", "New session", "Close"] {
+            checkLabel(P.newSessionCenterLegacyLabel, label: bad, expected: false, context: "center-legacy-reject")
+        }
         // ProjectPicker `New` chip hovering 12pt above the bottom tab bar must be rejected.
         precondition(!P.isWithinTabVerticalBounds(candidateMidY: 720, inboxMinY: 732, inboxMaxY: 792))
         precondition(P.isWithinTabVerticalBounds(candidateMidY: 760, inboxMinY: 732, inboxMaxY: 792))
@@ -182,15 +188,15 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(RehearsalRecordFormatter.clampIssuesBefore(99) == 99)
         precondition(RehearsalRecordFormatter.clampIssuesBefore(150) == 99)
 
-        // 10. Shared row-geometry selector (`selectRowGeometryCenterNew`, called directly by live
-        //     `locateOpenConversationCenterNewButton`): offset iPad window, rows at different
-        //     absolute `y` (no `[8/9, 1.0]` or `[0.4, 0.6]` band), 4-tab and 3-tab (`x≈0.625`)
-        //     layouts, bilingual labels, ProjectPicker `New` exclusion + top-to-bottom/left-to-right
-        //     `new1_frame`/`new2_frame` + same-poll WebView-wide `new_total`, missing/ambiguous/
-        //     misordered/off-row/non-hittable/bad-frame `Capabilities` anchors, ambiguous/
-        //     notHittable/noGeometryMatch, invalidWindow keeping readable `web_w/h` with `unknown`
-        //     window/frames/`new_total` and zero anchor/button queries, single-pass
-        //     `isButtonHittable`, and mid-round `shouldContinue` aborts.
+        // 10. Shared `#5146` row-geometry selector (`selectRowGeometryCenterNew`, called directly
+        //     by live `locateOpenConversationCenterNewButton`): WebView-first reference (never
+        //     querying `app.windows` when WebView frame is valid), unique-window fallback only when
+        //     WebView frame is invalid (enumerating ALL windows for exact `window_count` /
+        //     `window_valid_count`), counts preserved even when both references fail
+        //     (`.invalidWindow` with all frames `unknown`), no hard `40...56pt` size gate, offset
+        //     window normalization, 4-tab and 3-tab mid-Y layouts, ProjectPicker `New` exclusion,
+        //     non-hittable/bad-frame/ambiguous `Capabilities` fail-closed as `.anchorMissing`,
+        //     `ambiguous`/`notHittable`/`noGeometryMatch`, and mid-round `shouldContinue` aborts.
         struct StubAnchor: Equatable {
             let rect: P.GeometryRect?
             let hittable: Bool
@@ -206,6 +212,7 @@ struct RehearsalBilingualPredicatesFixture {
             let hittable: Bool
         }
         func runRowSelector(
+            navCount: Int = 0,
             webFrame: P.GeometryRect?,
             windows: [P.GeometryRect?],
             inbox: [P.GeometryRect?],
@@ -214,16 +221,22 @@ struct RehearsalBilingualPredicatesFixture {
             newButtons: [StubButton]
         ) -> (
             result: P.RowGeometrySelectionResult<StubButton>,
+            windowsLoaded: Int,
             anchorsLoaded: Int,
             buttonsLoaded: Int,
             hittableCheckedIds: [Int]
         ) {
+            var windowsLoaded = 0
             var anchorsLoaded = 0
             var buttonsLoaded = 0
             var hittableCheckedIds: [Int] = []
             let result = P.selectRowGeometryCenterNew(
+                loadNavContainerCount: { navCount },
                 loadWebFrame: { webFrame },
-                loadWindows: { windows },
+                loadWindows: {
+                    windowsLoaded += 1
+                    return windows
+                },
                 windowFrame: { $0 },
                 loadInboxAnchors: {
                     anchorsLoaded += 1
@@ -249,7 +262,7 @@ struct RehearsalBilingualPredicatesFixture {
                     return btn.hittable
                 }
             )
-            return (result, anchorsLoaded, buttonsLoaded, hittableCheckedIds)
+            return (result, windowsLoaded, anchorsLoaded, buttonsLoaded, hittableCheckedIds)
         }
 
         // Bilingual anchor predicates (EN + ZH)
@@ -263,11 +276,11 @@ struct RehearsalBilingualPredicatesFixture {
             checkLabel(P.capabilitiesNavLabel, label: ok, expected: true, context: "row-capabilities")
         }
 
-        // 10a. 4-tab layout on iPhone 18 Pro (440x956) with ProjectPicker `New` high above row +
-        //      bottom-bar `New` between Workbench and Capabilities. Verify top-to-bottom sorting
-        //      of `new1_frame` (ProjectPicker) and `new2_frame` (bottom-bar New), WebView-wide
-        //      same-poll `newTotal == 2` (NOT filtered down to 1!), and at-most-once
-        //      `isButtonHittable` per matched `New` button.
+        // 10a. WebView-first reference on iPhone 18 Pro (440x956) even when `windows` is empty or
+        //      multiple (like #14!): MUST NOT query `loadWindows` (`windowsLoaded == 0`), reports
+        //      `windowCount=nil`, `windowValidCount=nil`, `windowW/H=unknown`, `webW/H=440/956`,
+        //      excludes ProjectPicker `New` above row, sorts `new1_frame`/`new2_frame` top-to-bottom,
+        //      and records WebView-wide `newTotal == 2` in a single `isButtonHittable` pass.
         let phone440 = P.GeometryRect(minX: 0, minY: 0, width: 440, height: 956)
         let inbox440 = P.GeometryRect(minX: 12, minY: 866, width: 70, height: 56) // midX=47 (11%), midY=894 (94%)
         let wb440 = P.GeometryRect(minX: 100, minY: 866, width: 70, height: 56) // midX=135 (31%), midY=894 (94%)
@@ -275,213 +288,240 @@ struct RehearsalBilingualPredicatesFixture {
         let projNew440 = StubButton(id: 0, rect: P.GeometryRect(minX: 188, minY: 600, width: 64, height: 32), hittable: true)
         let barNew440 = StubButton(id: 1, rect: P.GeometryRect(minX: 196, minY: 874, width: 48, height: 48), hittable: true)
         let r4Tab = runRowSelector(
+            navCount: 0,
             webFrame: phone440,
-            windows: [phone440],
+            windows: [], // empty windows would have failed #14; WebView-first must NOT even query it!
             inbox: [inbox440],
             workbench: [wb440],
             capabilities: [StubAnchor(cap440)],
             newButtons: [barNew440, projNew440] // deliberately unsorted input order
         )
-        if case .picked(let picked, let ic, let wc, let snap) = r4Tab.result {
-            precondition(picked == barNew440 && ic == 1 && wc == 1)
-            precondition(snap.windowW == .pt(440) && snap.windowH == .pt(956))
+        if case .picked(let picked, let nc, let ic, let wc, let snap) = r4Tab.result {
+            precondition(picked == barNew440 && nc == 0 && ic == 1 && wc == 1)
+            precondition(snap.windowCount == nil && snap.windowValidCount == nil)
+            precondition(snap.windowW == .unknown && snap.windowH == .unknown)
             precondition(snap.webW == .pt(440) && snap.webH == .pt(956))
             precondition(snap.inboxFrame == .rect(x: 11, y: 94, w: 70, h: 56), "\(snap.inboxFrame)")
             precondition(snap.workbenchFrame == .rect(x: 31, y: 94, w: 70, h: 56), "\(snap.workbenchFrame)")
-            // Top-to-bottom sort: ProjectPicker (y=600 -> midY=616 -> 64%) is new1, bottom bar (94%) is new2!
             precondition(snap.new1Frame == .rect(x: 50, y: 64, w: 64, h: 32), "\(snap.new1Frame)")
             precondition(snap.new2Frame == .rect(x: 50, y: 94, w: 48, h: 48), "\(snap.new2Frame)")
-            precondition(snap.newTotal == 2, "Expected WebView-wide newTotal=2, got \(String(describing: snap.newTotal))")
+            precondition(snap.newTotal == 2)
         } else {
-            preconditionFailure("Expected .picked for 4-tab layout, got \(r4Tab.result)")
+            preconditionFailure("Expected .picked for WebView-first 4-tab layout, got \(r4Tab.result)")
         }
-        precondition(r4Tab.hittableCheckedIds == [1, 0], "Each matched New button must be checked once! got \(r4Tab.hittableCheckedIds)")
+        precondition(r4Tab.windowsLoaded == 0, "Valid WebView must never query app.windows!")
+        precondition(r4Tab.hittableCheckedIds == [1, 0])
 
-        // 10b. 3-tab layout (genuinely absent Capabilities!) where `New` sits right of Workbench
-        //      at x≈0.625 AND at a DIFFERENT absolute y (y ≈ 0.55 of window height).
+        // 10b. No hard `40...56pt` size gate: a unique row-aligned button with width/height outside
+        //      40...56pt (e.g. 36x36 or 62x62) MUST STILL be picked; 3-tab mid-Y without
+        //      Capabilities also works!
+        let smallValidRowNew = StubButton(id: 1001, rect: P.GeometryRect(minX: 202, minY: 880, width: 36, height: 36), hittable: true)
+        let rNoSizeGate = runRowSelector(
+            webFrame: phone440,
+            windows: [],
+            inbox: [inbox440],
+            workbench: [wb440],
+            capabilities: [StubAnchor(cap440)],
+            newButtons: [projNew440, smallValidRowNew]
+        )
+        if case .picked(let picked, _, _, _, let snap) = rNoSizeGate.result {
+            precondition(picked == smallValidRowNew && snap.newTotal == 2)
+        } else { preconditionFailure("Row-aligned button outside 40...56pt must NOT be rejected, got \(rNoSizeGate.result)") }
+
         let midRowInbox = P.GeometryRect(minX: 20, minY: 492, width: 70, height: 56) // midX=55, midY=520 (54%)
         let midRowWb = P.GeometryRect(minX: 130, minY: 492, width: 70, height: 56) // midX=165, midY=520 (54%)
         let midRowNew = StubButton(id: 2, rect: P.GeometryRect(minX: 251, minY: 496, width: 48, height: 48), hittable: true) // midX=275 (62.5%), midY=520 (54%)
         let r3TabMidY = runRowSelector(
             webFrame: phone440,
-            windows: [phone440],
+            windows: [],
             inbox: [midRowInbox],
             workbench: [midRowWb],
             capabilities: [],
             newButtons: [midRowNew]
         )
-        if case .picked(let picked, _, _, let snap) = r3TabMidY.result {
+        if case .picked(let picked, _, _, _, let snap) = r3TabMidY.result {
             precondition(picked == midRowNew)
             precondition(snap.new1Frame == .rect(x: 63, y: 54, w: 48, h: 48), "\(snap.new1Frame)")
-            precondition(snap.new2Frame == .unknown)
-            precondition(snap.newTotal == 1)
+            precondition(snap.new2Frame == .unknown && snap.newTotal == 1)
         } else {
             preconditionFailure("Expected .picked for 3-tab mid-Y layout, got \(r3TabMidY.result)")
         }
 
-        // 10c. Nonzero-origin offset iPad window: origin=(320, 64), size=(440, 900); WebView inset
-        //      by 20pt does NOT get double-added to window-relative x,y encoding!
+        // 10c. Unique-valid-window fallback when `webFrame == nil`: enumerates ALL windows (including
+        //      an invalid zero-size window alongside the unique valid offset iPad window), records
+        //      `windowCount == 2`, `windowValidCount == 1`, `webW/H == .unknown`, `windowW/H == 440/900`,
+        //      and normalizes all frames against the fallback window (no scroll offset added!).
         let ipadSplit = P.GeometryRect(minX: 320, minY: 64, width: 440, height: 900)
-        let ipadWeb = P.GeometryRect(minX: 320, minY: 84, width: 440, height: 880)
+        let zeroWindow = P.GeometryRect(minX: 0, minY: 0, width: 0, height: 0)
         let ipadInbox = P.GeometryRect(minX: 320 + 12, minY: 64 + 780, width: 70, height: 56) // relMidX=47 (11%), relMidY=808 (90%)
         let ipadWb = P.GeometryRect(minX: 320 + 100, minY: 64 + 780, width: 70, height: 56) // relMidX=135 (31%), relMidY=808 (90%)
         let ipadCap = P.GeometryRect(minX: 320 + 270, minY: 64 + 780, width: 70, height: 56)
         let ipadNew = StubButton(id: 3, rect: P.GeometryRect(minX: 320 + 196, minY: 64 + 784, width: 48, height: 48), hittable: true) // relMidX=220 (50%), relMidY=808 (90%)
-        let rIpad = runRowSelector(
-            webFrame: ipadWeb,
-            windows: [ipadSplit],
+        let rWinFallback = runRowSelector(
+            webFrame: nil,
+            windows: [zeroWindow, ipadSplit],
             inbox: [ipadInbox],
             workbench: [ipadWb],
             capabilities: [StubAnchor(ipadCap)],
             newButtons: [ipadNew]
         )
-        if case .picked(let picked, _, _, let snap) = rIpad.result {
+        if case .picked(let picked, _, _, _, let snap) = rWinFallback.result {
             precondition(picked == ipadNew)
+            precondition(snap.windowCount == 2 && snap.windowValidCount == 1)
             precondition(snap.windowW == .pt(440) && snap.windowH == .pt(900))
-            precondition(snap.webW == .pt(440) && snap.webH == .pt(880))
+            precondition(snap.webW == .unknown && snap.webH == .unknown)
             precondition(snap.inboxFrame == .rect(x: 11, y: 90, w: 70, h: 56), "\(snap.inboxFrame)")
             precondition(snap.workbenchFrame == .rect(x: 31, y: 90, w: 70, h: 56), "\(snap.workbenchFrame)")
             precondition(snap.new1Frame == .rect(x: 50, y: 90, w: 48, h: 48), "\(snap.new1Frame)")
             precondition(snap.newTotal == 1)
         } else {
-            preconditionFailure("Expected .picked on offset iPad window, got \(rIpad.result)")
+            preconditionFailure("Expected .picked on unique-window fallback, got \(rWinFallback.result)")
         }
+        precondition(rWinFallback.windowsLoaded == 1)
 
         // 10d. Missing / ambiguous / misordered / off-row / non-hittable / bad-frame anchors MUST
         //      fail closed as `.anchorMissing` while preserving same-poll `newTotal` & frames.
-        let rNoInbox = runRowSelector(webFrame: phone440, windows: [phone440], inbox: [], workbench: [wb440], newButtons: [barNew440])
-        if case .anchorMissing(let ic, let wc, let snap) = rNoInbox.result {
+        let rNoInbox = runRowSelector(webFrame: phone440, windows: [], inbox: [], workbench: [wb440], newButtons: [barNew440])
+        if case .anchorMissing(_, let ic, let wc, let snap) = rNoInbox.result {
             precondition(ic == 0 && wc == 1 && snap.inboxFrame == .unknown && snap.workbenchFrame != .unknown && snap.new1Frame != .unknown && snap.newTotal == 1)
         } else { preconditionFailure("Expected .anchorMissing for missing Inbox") }
 
-        // Swapped left/right order (Workbench left of Inbox) -> anchorMissing
-        let rSwapped = runRowSelector(webFrame: phone440, windows: [phone440], inbox: [wb440], workbench: [inbox440], newButtons: [barNew440])
+        let rSwapped = runRowSelector(webFrame: phone440, windows: [], inbox: [wb440], workbench: [inbox440], newButtons: [barNew440])
         if case .anchorMissing = rSwapped.result {} else { preconditionFailure("Expected .anchorMissing for swapped Inbox/Workbench") }
 
-        // Workbench vertical center offset == Inbox height (strict `<` fails!) -> anchorMissing
         let offRowWb = P.GeometryRect(minX: 100, minY: 866 - 56, width: 70, height: 56) // |midY diff| == 56 == inbox.height
-        let rOffRowWb = runRowSelector(webFrame: phone440, windows: [phone440], inbox: [inbox440], workbench: [offRowWb], newButtons: [barNew440])
+        let rOffRowWb = runRowSelector(webFrame: phone440, windows: [], inbox: [inbox440], workbench: [offRowWb], newButtons: [barNew440])
         if case .anchorMissing = rOffRowWb.result {} else { preconditionFailure("Expected .anchorMissing for off-row Workbench") }
 
-        // Capabilities present but left of Workbench, off-row, non-hittable, bad frame, or
-        // multiple (even if one is non-hittable!) -> MUST fail closed as `.anchorMissing` and
-        // NEVER relax the upper bound to 3-tab mode!
-        let badCapOrder = P.GeometryRect(minX: 80, minY: 866, width: 70, height: 56) // midX=115 < wb midX=135
-        let rBadCapOrder = runRowSelector(webFrame: phone440, windows: [phone440], inbox: [inbox440], workbench: [wb440], capabilities: [StubAnchor(badCapOrder)], newButtons: [barNew440])
+        let badCapOrder = P.GeometryRect(minX: 80, minY: 866, width: 70, height: 56)
+        let rBadCapOrder = runRowSelector(webFrame: phone440, windows: [], inbox: [inbox440], workbench: [wb440], capabilities: [StubAnchor(badCapOrder)], newButtons: [barNew440])
         if case .anchorMissing = rBadCapOrder.result {} else { preconditionFailure("Expected .anchorMissing for misordered Capabilities") }
 
         let rightOfCapNew = StubButton(id: 10, rect: P.GeometryRect(minX: 360, minY: 874, width: 48, height: 48), hittable: true)
         let rNonHitCap = runRowSelector(
-            webFrame: phone440, windows: [phone440], inbox: [inbox440], workbench: [wb440],
+            webFrame: phone440, windows: [], inbox: [inbox440], workbench: [wb440],
             capabilities: [StubAnchor(cap440, hittable: false)],
             newButtons: [rightOfCapNew]
         )
-        if case .anchorMissing(_, _, let snap) = rNonHitCap.result {
+        if case .anchorMissing(_, _, _, let snap) = rNonHitCap.result {
             precondition(snap.newTotal == 1)
-        } else { preconditionFailure("Non-hittable Capabilities must fail closed as .anchorMissing, not relax to 3-tab! got \(rNonHitCap.result)") }
+        } else { preconditionFailure("Non-hittable Capabilities must fail closed as .anchorMissing, got \(rNonHitCap.result)") }
 
         let rBadCapFrame = runRowSelector(
-            webFrame: phone440, windows: [phone440], inbox: [inbox440], workbench: [wb440],
+            webFrame: phone440, windows: [], inbox: [inbox440], workbench: [wb440],
             capabilities: [StubAnchor(nil, hittable: true)],
             newButtons: [rightOfCapNew]
         )
-        if case .anchorMissing = rBadCapFrame.result {} else { preconditionFailure("Bad-frame Capabilities must fail closed as .anchorMissing, got \(rBadCapFrame.result)") }
+        if case .anchorMissing = rBadCapFrame.result {} else { preconditionFailure("Bad-frame Capabilities must fail closed as .anchorMissing") }
 
         let rTwoCaps = runRowSelector(
-            webFrame: phone440, windows: [phone440], inbox: [inbox440], workbench: [wb440],
+            webFrame: phone440, windows: [], inbox: [inbox440], workbench: [wb440],
             capabilities: [StubAnchor(cap440, hittable: true), StubAnchor(cap440, hittable: false)],
             newButtons: [barNew440]
         )
         if case .anchorMissing = rTwoCaps.result {} else { preconditionFailure("Expected .anchorMissing for ambiguous Capabilities") }
 
-        // 10e. Row-geometry candidate rejections: Project New (wrong size / high row), New right of
-        //      Capabilities, size <40 or >56 -> `.noGeometryMatch`, while `newTotal` still counts
-        //      ALL WebView-wide hittable matched `New` buttons (including invalid-frame hittable
-        //      ones, excluding non-hittable ones)!
-        let smallNew = StubButton(id: 11, rect: P.GeometryRect(minX: 196, minY: 874, width: 39.9, height: 48), hittable: true)
-        let largeNew = StubButton(id: 12, rect: P.GeometryRect(minX: 196, minY: 874, width: 56.1, height: 48), hittable: false)
+        // 10e. Row-geometry candidate rejections: Project New (above row), New right of
+        //      Capabilities, New left of Workbench, invalid-frame New -> `.noGeometryMatch`, while
+        //      `newTotal` counts ALL WebView-wide hittable legacy `New` buttons!
+        let leftOfWbNew = StubButton(id: 11, rect: P.GeometryRect(minX: 80, minY: 874, width: 48, height: 48), hittable: true)
+        let offRowNonHit = StubButton(id: 12, rect: P.GeometryRect(minX: 196, minY: 700, width: 48, height: 48), hittable: false)
         let badFrameHitNew = StubButton(id: 13, rect: nil, hittable: true)
         let rNoMatch = runRowSelector(
             webFrame: phone440,
-            windows: [phone440],
+            windows: [],
             inbox: [inbox440],
             workbench: [wb440],
             capabilities: [StubAnchor(cap440)],
-            newButtons: [projNew440, rightOfCapNew, smallNew, largeNew, badFrameHitNew]
+            newButtons: [projNew440, rightOfCapNew, leftOfWbNew, offRowNonHit, badFrameHitNew]
         )
-        if case .noGeometryMatch(let ic, let wc, let snap) = rNoMatch.result {
-            precondition(ic == 1 && wc == 1)
-            precondition(snap.newTotal == 4, "Expected WebView-wide hittable newTotal=4, got \(String(describing: snap.newTotal))")
+        if case .noGeometryMatch(_, let ic, let wc, let snap) = rNoMatch.result {
+            precondition(ic == 1 && wc == 1 && snap.newTotal == 4)
         } else { preconditionFailure("Expected .noGeometryMatch, got \(rNoMatch.result)") }
         precondition(rNoMatch.hittableCheckedIds == [0, 10, 11, 12, 13])
 
-        // 10f. Multiple qualifying hittable New buttons -> `.ambiguous(2)`; qualifying non-hittable -> `.notHittable(1)`.
+        // 10f. Multiple qualifying hittable New buttons -> `.ambiguous(2)` (never collapsed by
+        //      secondary heuristics!); qualifying non-hittable -> `.notHittable(1)`.
         let barNew2 = StubButton(id: 20, rect: P.GeometryRect(minX: 202, minY: 876, width: 44, height: 44), hittable: true)
         let rAmbig = runRowSelector(
-            webFrame: phone440, windows: [phone440], inbox: [inbox440], workbench: [wb440], capabilities: [StubAnchor(cap440)],
+            webFrame: phone440, windows: [], inbox: [inbox440], workbench: [wb440], capabilities: [StubAnchor(cap440)],
             newButtons: [barNew440, barNew2]
         )
-        if case .ambiguous(let hc, _, _, let snap) = rAmbig.result {
+        if case .ambiguous(let hc, _, _, _, let snap) = rAmbig.result {
             precondition(hc == 2 && snap.newTotal == 2)
         } else { preconditionFailure("Expected .ambiguous(2), got \(rAmbig.result)") }
-        precondition(rAmbig.hittableCheckedIds == [1, 20])
 
         let nonHitNew = StubButton(id: 21, rect: P.GeometryRect(minX: 196, minY: 874, width: 48, height: 48), hittable: false)
         let rNotHit = runRowSelector(
-            webFrame: phone440, windows: [phone440], inbox: [inbox440], workbench: [wb440], capabilities: [StubAnchor(cap440)],
+            webFrame: phone440, windows: [], inbox: [inbox440], workbench: [wb440], capabilities: [StubAnchor(cap440)],
             newButtons: [projNew440, nonHitNew]
         )
-        if case .notHittable(let pc, _, _, let snap) = rNotHit.result {
-            precondition(pc == 1 && snap.newTotal == 1, "ProjectPicker New is hittable (newTotal=1) while bar New is notHittable")
+        if case .notHittable(let pc, _, _, _, let snap) = rNotHit.result {
+            precondition(pc == 1 && snap.newTotal == 1)
         } else { preconditionFailure("Expected .notHittable(1), got \(rNotHit.result)") }
-        precondition(rNotHit.hittableCheckedIds == [0, 21])
 
-        // 10g. Missing / invalid / multiple windows -> `.invalidWindow` with `window_w/h=unknown`,
-        //      all 4 frames `unknown`, `newTotal=nil` (`new_total=unknown`), while independently
-        //      preserving readable `web_w/h` AND NEVER calling anchor or button loaders!
-        let rNoWin = runRowSelector(webFrame: phone440, windows: [], inbox: [inbox440], workbench: [wb440], newButtons: [barNew440])
-        if case .invalidWindow(let snap) = rNoWin.result {
-            precondition(snap.windowW == .unknown && snap.windowH == .unknown)
-            precondition(snap.webW == .pt(440) && snap.webH == .pt(956))
+        // 10g. Both WebView frame AND unique window invalid -> `.invalidWindow` preserving ALL
+        //      already-read counts (`nav`, `inbox`, `workbench`, `newTotal`), reporting exact
+        //      `windowCount` / `windowValidCount` (both 0 valid and >1 valid without short-circuit),
+        //      and keeping all 4 frames `.unknown` (never fabricating normalized frames!).
+        let rBothInvalidZero = runRowSelector(
+            navCount: 1,
+            webFrame: nil,
+            windows: [zeroWindow],
+            inbox: [inbox440],
+            workbench: [wb440],
+            newButtons: [projNew440, barNew440]
+        )
+        if case .invalidWindow(let nc, let ic, let wc, let snap) = rBothInvalidZero.result {
+            precondition(nc == 1 && ic == 1 && wc == 1 && snap.newTotal == 2)
+            precondition(snap.windowCount == 1 && snap.windowValidCount == 0)
+            precondition(snap.windowW == .unknown && snap.windowH == .unknown && snap.webW == .unknown && snap.webH == .unknown)
             precondition(snap.inboxFrame == .unknown && snap.workbenchFrame == .unknown && snap.new1Frame == .unknown && snap.new2Frame == .unknown)
-            precondition(snap.newTotal == nil)
-        } else { preconditionFailure("Expected .invalidWindow for empty windows") }
-        precondition(rNoWin.anchorsLoaded == 0 && rNoWin.buttonsLoaded == 0 && rNoWin.hittableCheckedIds.isEmpty)
+        } else { preconditionFailure("Expected .invalidWindow for nil web + 0 valid windows, got \(rBothInvalidZero.result)") }
 
-        let rTwoWin = runRowSelector(webFrame: nil, windows: [phone440, ipadSplit], inbox: [inbox440], workbench: [wb440], newButtons: [barNew440])
-        if case .invalidWindow(let snap) = rTwoWin.result {
-            precondition(snap == .unknown && snap.newTotal == nil)
-        } else { preconditionFailure("Expected .invalidWindow(.unknown) for 2 windows + nil web") }
-        precondition(rTwoWin.anchorsLoaded == 0 && rTwoWin.buttonsLoaded == 0)
+        let rBothInvalidMulti = runRowSelector(
+            navCount: 0,
+            webFrame: zeroWindow,
+            windows: [phone440, zeroWindow, ipadSplit],
+            inbox: [inbox440],
+            workbench: [wb440],
+            newButtons: [barNew440]
+        )
+        if case .invalidWindow(let nc, let ic, let wc, let snap) = rBothInvalidMulti.result {
+            precondition(nc == 0 && ic == 1 && wc == 1 && snap.newTotal == 1)
+            precondition(snap.windowCount == 3 && snap.windowValidCount == 2)
+            precondition(snap.inboxFrame == .unknown && snap.new1Frame == .unknown)
+        } else { preconditionFailure("Expected .invalidWindow for invalid web + 2 valid windows, got \(rBothInvalidMulti.result)") }
 
         // 10h. Mid-round `shouldContinue` aborts discard the round immediately without further queries.
         do {
             var keepGoing = true
-            var anchorsCalled = 0
             var buttonsCalled = 0
             let rAbort: P.RowGeometrySelectionResult<StubButton> = P.selectRowGeometryCenterNew(
                 shouldContinue: { keepGoing },
+                loadNavContainerCount: { keepGoing = false; return 0 },
                 loadWebFrame: { phone440 },
                 loadWindows: { [phone440] },
-                windowFrame: { rect in keepGoing = false; return rect },
-                loadInboxAnchors: { anchorsCalled += 1; return [StubAnchor(inbox440)] },
-                loadWorkbenchAnchors: { anchorsCalled += 1; return [StubAnchor(wb440)] },
-                loadCapabilitiesAnchors: { anchorsCalled += 1; return [] },
+                windowFrame: { $0 },
+                loadInboxAnchors: { [StubAnchor(inbox440)] },
+                loadWorkbenchAnchors: { [StubAnchor(wb440)] },
+                loadCapabilitiesAnchors: { [] },
                 isCapabilitiesHittable: { $0.hittable },
                 anchorFrame: { $0.rect },
                 loadNewButtons: { buttonsCalled += 1; return [barNew440] },
                 buttonFrame: { $0.rect },
                 isButtonHittable: { $0.hittable }
             )
-            precondition(rAbort == .aborted && anchorsCalled == 0 && buttonsCalled == 0)
+            precondition(rAbort == .aborted && buttonsCalled == 0)
         }
         do {
             var keepGoing = true
             var hittableCalls = 0
             let rAbortMidButtons: P.RowGeometrySelectionResult<StubButton> = P.selectRowGeometryCenterNew(
                 shouldContinue: { keepGoing },
+                loadNavContainerCount: { 0 },
                 loadWebFrame: { phone440 },
-                loadWindows: { [phone440] },
+                loadWindows: { [] },
                 windowFrame: { $0 },
                 loadInboxAnchors: { [StubAnchor(inbox440)] },
                 loadWorkbenchAnchors: { [StubAnchor(wb440)] },
@@ -501,7 +541,9 @@ struct RehearsalBilingualPredicatesFixture {
 
         // 10i. Dedicated-name direct selector (`selectUniqueDedicatedNewChatButton`, Path 0 of
         //      live `locateOpenConversationCenterNewButton`): scoped strictly to WebView buttons
-        //      matching `newSessionCenterDedicatedLabel` (`"New chat"` / `"新建会话"`).
+        //      matching `newSessionCenterDedicatedLabel` (`"New chat"` / `"新建会话"`). Only
+        //      `.absent` may proceed to legacy `row_geometry`; non-hittable or duplicate modern
+        //      dedicated buttons fail closed as `.notHittable` / `.ambiguous`!
         struct StubWebElement: Equatable {
             enum Role { case button, staticText }
             let id: Int
@@ -524,8 +566,6 @@ struct RehearsalBilingualPredicatesFixture {
             )
             return (result, checks)
         }
-        // Unique hittable EN "New chat" / ZH "新建会话" button succeeds (ignoring project-only buttons
-        // and same-text "新建会话" sheet staticText headings).
         let enChatBtn = StubWebElement(id: 101, role: .button, label: "New chat", hittable: true)
         let zhChatBtn = StubWebElement(id: 102, role: .button, label: "新建会话", hittable: true)
         let enProjBtn = StubWebElement(id: 103, role: .button, label: "New project", hittable: true)
@@ -536,26 +576,24 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(rDirectEn.result == .picked(enChatBtn) && rDirectEn.hittableChecks == [101])
         let rDirectZh = runDedicatedDirect([zhProjBtn, zhLegacyProjBtn, zhSheetHeading, zhChatBtn])
         precondition(rDirectZh.result == .picked(zhChatBtn) && rDirectZh.hittableChecks == [102])
-        // Sheet staticText alone ("新建会话") is NOT a button and must never match.
+        // Sheet staticText alone ("新建会话") and legacy "New"/"新建" buttons yield `.absent` (never direct!).
         let rHeadingOnly = runDedicatedDirect([zhSheetHeading])
-        precondition(rHeadingOnly.result == .noUniqueHittableMatch && rHeadingOnly.hittableChecks.isEmpty)
-        // Legacy "New" / "新建" buttons must NEVER take the dedicated name-direct path.
+        precondition(rHeadingOnly.result == .absent && rHeadingOnly.hittableChecks.isEmpty)
         let rLegacyEn = runDedicatedDirect([StubWebElement(id: 107, role: .button, label: "New", hittable: true)])
-        precondition(rLegacyEn.result == .noUniqueHittableMatch && rLegacyEn.hittableChecks.isEmpty)
+        precondition(rLegacyEn.result == .absent && rLegacyEn.hittableChecks.isEmpty)
         let rLegacyZh = runDedicatedDirect([StubWebElement(id: 108, role: .button, label: "新建", hittable: true)])
-        precondition(rLegacyZh.result == .noUniqueHittableMatch && rLegacyZh.hittableChecks.isEmpty)
-        // Unique dedicated button that is NOT hittable must fail closed (falls through).
+        precondition(rLegacyZh.result == .absent && rLegacyZh.hittableChecks.isEmpty)
+        // Unique dedicated button that is NOT hittable fails closed as `.notHittable` (no legacy fallback!).
         let rUnreadyEn = runDedicatedDirect([StubWebElement(id: 109, role: .button, label: "New chat", hittable: false)])
-        precondition(rUnreadyEn.result == .noUniqueHittableMatch && rUnreadyEn.hittableChecks == [109])
+        precondition(rUnreadyEn.result == .notHittable && rUnreadyEn.hittableChecks == [109])
         let rUnreadyZh = runDedicatedDirect([StubWebElement(id: 110, role: .button, label: "新建会话", hittable: false)])
-        precondition(rUnreadyZh.result == .noUniqueHittableMatch && rUnreadyZh.hittableChecks == [110])
-        // Multiple matching buttons (even when the second is NOT hittable!) must fail uniqueness
-        // without calling `isButtonHittable` on either.
+        precondition(rUnreadyZh.result == .notHittable && rUnreadyZh.hittableChecks == [110])
+        // Multiple matching buttons (even when the second is NOT hittable!) fail closed as
+        // `.ambiguous` without calling `isButtonHittable` on either.
         let rDupBothHit = runDedicatedDirect([enChatBtn, StubWebElement(id: 111, role: .button, label: "New chat", hittable: true)])
-        precondition(rDupBothHit.result == .noUniqueHittableMatch && rDupBothHit.hittableChecks.isEmpty)
+        precondition(rDupBothHit.result == .ambiguous(matchCount: 2) && rDupBothHit.hittableChecks.isEmpty)
         let rDupSecondNonHit = runDedicatedDirect([zhChatBtn, StubWebElement(id: 112, role: .button, label: "新建会话", hittable: false)])
-        precondition(rDupSecondNonHit.result == .noUniqueHittableMatch && rDupSecondNonHit.hittableChecks.isEmpty)
-        // Mid-query `shouldContinue` aborts before/after button load and hittable check.
+        precondition(rDupSecondNonHit.result == .ambiguous(matchCount: 2) && rDupSecondNonHit.hittableChecks.isEmpty)
         do {
             var keepGoing = true
             var hittableCalls = 0
@@ -575,6 +613,51 @@ struct RehearsalBilingualPredicatesFixture {
             )
             precondition(rAbortHit == .aborted)
         }
+
+        // 10j. Bounded third-path `coordinate` normalized Y calculation (`58pt` above WebView bottom
+        //      from `MobileChrome.tsx` + `index.css` + `RootView.swift`) and safety guard matrix.
+        let dy956 = P.mobileTabBarCenterNormalizedY(webHeight: 956)!
+        precondition(abs(dy956 * 956.0 - 898.0) < 0.001 && dy956 > 0.914 && dy956 < 0.965, "dy956=\(dy956)")
+        let dy852 = P.mobileTabBarCenterNormalizedY(webHeight: 852)!
+        precondition(abs(dy852 * 852.0 - 794.0) < 0.001, "dy852=\(dy852)")
+        let dy667 = P.mobileTabBarCenterNormalizedY(webHeight: 667)!
+        precondition(dy667 * 667.0 >= 607.0 && dy667 * 667.0 <= 655.0, "dy667=\(dy667)")
+        precondition(P.mobileTabBarCenterNormalizedY(webHeight: 119.9) == nil)
+        precondition(P.mobileTabBarCenterNormalizedY(webHeight: 0) == nil)
+        precondition(P.mobileTabBarCenterNormalizedY(webHeight: .nan) == nil)
+        precondition(P.mobileTabBarCenterNormalizedY(webHeight: .infinity) == nil)
+
+        func runCoordGuard(
+            prior: Bool = true,
+            shouldContinue: () -> Bool = { true },
+            webReady: Bool = true,
+            webFrame: P.GeometryRect? = phone440,
+            blocked: Bool = false,
+            sheetPresent: Bool = false,
+            mainBot: Bool = false,
+            workbench: Bool = true
+        ) -> P.CoordinateTapGuardDecision {
+            P.evaluateCoordinateTapGuard(
+                priorLandingIsWorkbench: prior,
+                shouldContinue: shouldContinue,
+                isWebReady: { webReady },
+                loadWebFrame: { webFrame },
+                isBlockedOrAuthScreen: { blocked },
+                hasExistingSheetOrDialog: { sheetPresent },
+                hasMainBotCenterButton: { mainBot },
+                hasWorkbenchEvidence: { workbench }
+            )
+        }
+        precondition(runCoordGuard() == .tap(normalizedY: dy956))
+        precondition(runCoordGuard(prior: false) == .doNotTap)
+        precondition(runCoordGuard(webFrame: nil) == .webFrameInvalid)
+        precondition(runCoordGuard(webFrame: P.GeometryRect(minX: 0, minY: 0, width: 440, height: 100)) == .webFrameInvalid)
+        precondition(runCoordGuard(webReady: false) == .doNotTap)
+        precondition(runCoordGuard(blocked: true) == .doNotTap)
+        precondition(runCoordGuard(sheetPresent: true) == .doNotTap)
+        precondition(runCoordGuard(mainBot: true) == .doNotTap)
+        precondition(runCoordGuard(workbench: false) == .doNotTap)
+        precondition(runCoordGuard(shouldContinue: { false }) == .aborted)
 
         // 11. Dimension/frame encoding boundaries (0..999, no leading zeros, overflow/negative clamping,
         //     invalid/non-finite -> unknown), `open_conversation` diagnostic clamping, `landing_by`,
@@ -614,7 +697,8 @@ struct RehearsalBilingualPredicatesFixture {
             lookupPath: .rowGeometry, centerTapped: true, sheetTitleSeen: true, sheetErrorSeen: false,
             noProjectSeen: false, lastUnmet: .sendElsewhere, plusTapReturned: .true,
             sheetReady: .false, backTappedFirst: false, landingBy: .composer,
-            windowW: .pt(440), windowH: .pt(956), webW: .pt(440), webH: .pt(956),
+            windowCount: 1, windowValidCount: 1,
+            windowW: .pt(440), windowH: .pt(956), webW: .unknown, webH: .unknown,
             inboxFrame: .rect(x: 11, y: 94, w: 70, h: 56),
             workbenchFrame: .rect(x: 31, y: 94, w: 70, h: 56),
             new1Frame: .rect(x: 50, y: 64, w: 64, h: 32),
@@ -625,21 +709,21 @@ struct RehearsalBilingualPredicatesFixture {
             detail: .newConversationUnavailable, openConversationDiagnostic: sampleDiag, issuesBefore: 1
         )
         precondition(failedLine.hasSuffix(
-            " detail=new_conversation_unavailable nav_containers=9 inbox_items=1 workbench_links=1 new_in_bar=1 new_total=9 lookup_path=row_geometry center_tapped=true sheet_title_seen=true sheet_error_seen=false no_project_seen=false last_unmet=send_elsewhere plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer window_w=440 window_h=956 web_w=440 web_h=956 inbox_frame=11,94,70,56 workbench_frame=31,94,70,56 new1_frame=50,64,64,32 new2_frame=50,94,48,48 issues_before=1"
+            " detail=new_conversation_unavailable nav_containers=9 inbox_items=1 workbench_links=1 new_in_bar=1 new_total=9 lookup_path=row_geometry center_tapped=true sheet_title_seen=true sheet_error_seen=false no_project_seen=false last_unmet=send_elsewhere plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer window_count=1 window_valid_count=1 window_w=440 window_h=956 web_w=unknown web_h=unknown inbox_frame=11,94,70,56 workbench_frame=31,94,70,56 new1_frame=50,64,64,32 new2_frame=50,94,48,48 issues_before=1"
         ), failedLine)
-        let unknownNewTotalDiag = RehearsalOpenConversationDiagnostic(
-            navContainers: 1, inboxItems: 1, workbenchLinks: 1, newInBar: 1, newTotal: nil,
-            lookupPath: .semanticNav, centerTapped: true, sheetTitleSeen: false, sheetErrorSeen: false,
-            noProjectSeen: false, lastUnmet: .sheetTitle, plusTapReturned: .true,
+        let coordNotOpenedDiag = RehearsalOpenConversationDiagnostic(
+            navContainers: nil, inboxItems: nil, workbenchLinks: nil, newInBar: nil, newTotal: nil,
+            lookupPath: .coordinate, centerTapped: true, sheetTitleSeen: false, sheetErrorSeen: false,
+            noProjectSeen: false, lastUnmet: .sheetNotOpened, plusTapReturned: .true,
             sheetReady: .false, backTappedFirst: false, landingBy: .tabbar
         )
-        let unknownLine = RehearsalRecordFormatter.formatRecord(
+        let coordNotOpenedLine = RehearsalRecordFormatter.formatRecord(
             step: .openConversation, result: .failed, ms: 500,
-            detail: .newConversationUnavailable, openConversationDiagnostic: unknownNewTotalDiag, issuesBefore: nil
+            detail: .newConversationUnavailable, openConversationDiagnostic: coordNotOpenedDiag, issuesBefore: nil
         )
-        precondition(unknownLine.hasSuffix(
-            " detail=new_conversation_unavailable nav_containers=1 inbox_items=1 workbench_links=1 new_in_bar=1 new_total=unknown lookup_path=semantic_nav center_tapped=true sheet_title_seen=false sheet_error_seen=false no_project_seen=false last_unmet=sheet_title plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=tabbar window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown new1_frame=unknown new2_frame=unknown"
-        ), unknownLine)
+        precondition(coordNotOpenedLine.hasSuffix(
+            " detail=new_conversation_unavailable nav_containers=unknown inbox_items=unknown workbench_links=unknown new_in_bar=unknown new_total=unknown lookup_path=coordinate center_tapped=true sheet_title_seen=false sheet_error_seen=false no_project_seen=false last_unmet=sheet_not_opened plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=tabbar window_count=unknown window_valid_count=unknown window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown new1_frame=unknown new2_frame=unknown"
+        ), coordNotOpenedLine)
         for (res, det) in [(RehearsalResult.passed, RehearsalDetail.ok), (.failed, .testIssue), (.skipped, .afterFailure)] {
             let line = RehearsalRecordFormatter.formatRecord(
                 step: .openConversation, result: res, ms: 10,
