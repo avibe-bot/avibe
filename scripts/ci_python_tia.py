@@ -52,22 +52,45 @@ MAX_SELECTED_WEIGHT_SECONDS = 520.0
 DEFAULT_UNMEASURED_SCALE = 0.02
 
 RUNTIME_MAP_SCHEMA_VERSION = 1
+AST_DRIFT_GUARD_VERSION = 1
 MAX_UNMEASURED_TESTS = 20
 _HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+# Product Python package roots eligible for exact normalized-AST drift
+# verification (comment/formatting-only edits) when modified in place on
+# `master` between `artifact.source_commit..base_sha`. (`config/` holds global
+# feature flags and runtime defaults and is therefore always fail-closed.)
+AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS = (
+    "core/",
+    "modules/",
+    "vibe/",
+    "storage/",
+)
+# Subtrees under product roots that are NEVER exempt from drift invalidation.
+AST_DRIFT_NEVER_EXEMPT_PREFIXES = (
+    "storage/alembic/",
+)
 
 # Paths whose modification on `master` between `artifact.source_commit..base_sha`
 # invalidates runtime-map narrowing globally (falling back to static-AST / full).
 RUNTIME_MAP_INVALIDATOR_PREFIXES = (
+    ".github/",
+    "scripts/ci_",
     "tests/fixtures/",
     "tests/scenario_harness/",
     "storage/",
     "config/",
 )
 RUNTIME_MAP_INVALIDATOR_FILES = frozenset({
+    "pytest.ini",
+    "setup.py",
+    "setup.cfg",
+    "conftest.py",
     "scripts/ci_unit_test_lanes.py",
     "scripts/ci_pytest_metrics.py",
     "scripts/ci_unit_test_shards.py",
     "scripts/build_python_tia_runtime_map.py",
+    "scripts/fetch_python_tia_runtime_map.py",
 })
 
 PYTHON_GRAPH_ROOTS = (
@@ -251,6 +274,8 @@ class _RuntimeMapContext:
     module_to_tests: dict[str, tuple[int, ...]]
     drifted_set: frozenset[str]
     drifted_non_test_py: frozenset[str]
+    reachability_drifted_non_test: frozenset[str]
+    reachability_drifted_tests: frozenset[str]
     unmeasured_tests: frozenset[str]
 
 
@@ -276,6 +301,9 @@ def is_runtime_map_global_invalidator(
     """Return True if a `master` drift path between `source_commit..base_sha` invalidates runtime TIA."""
     if not isinstance(path, str) or not path or not well_formed(path):
         return True
+    name = PurePosixPath(path).name
+    if name == "conftest.py":
+        return True
     if path in ALWAYS_FULL_FILES or path in RUNTIME_MAP_INVALIDATOR_FILES:
         return True
     if path.startswith(RUNTIME_MAP_INVALIDATOR_PREFIXES):
@@ -289,9 +317,55 @@ def is_runtime_map_global_invalidator(
         and not is_unit_test_path(path)
     ):
         return True
-    if path.startswith(ELIGIBLE_PRODUCT_ROOTS) and PurePosixPath(path).name == "__init__.py":
+    if path.startswith(AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS) and name == "__init__.py":
         return True
     return False
+
+
+def is_ast_drift_verifiable_product_module(
+    path: str,
+    *,
+    prefork_baseline: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if `path` is a product Python module eligible for AST drift verification.
+
+    Strictly excludes build/config/workflow/CI/test infrastructure, Alembic
+    migration scripts/env, package `__init__.py`, any `conftest.py`, and
+    prefork baseline modules — those are ALWAYS fail-closed non-negotiables.
+    """
+    if not isinstance(path, str) or not path or not well_formed(path):
+        return False
+    if not path.endswith(".py"):
+        return False
+    if not path.startswith(AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS):
+        return False
+    if path.startswith(AST_DRIFT_NEVER_EXEMPT_PREFIXES):
+        return False
+    name = PurePosixPath(path).name
+    if name in ("__init__.py", "conftest.py"):
+        return False
+    if path in ALWAYS_FULL_FILES or path in RUNTIME_MAP_INVALIDATOR_FILES:
+        return False
+    if path in prefork_baseline:
+        return False
+    return True
+
+
+def has_identical_normalized_ast(
+    old_source: bytes,
+    new_source: bytes,
+    *,
+    rel_path: str = "<string>",
+) -> bool:
+    """Return True iff two Python sources produce 100% identical normalized ASTs.
+
+    Ignores only comments, blank lines, and formatting/whitespace while preserving
+    every statement, expression, constant, docstring, annotation, and identifier.
+    Raises `SyntaxError` / `ValueError` on unparseable Python so callers fail closed.
+    """
+    old_tree = ast.parse(old_source, filename=rel_path)
+    new_tree = ast.parse(new_source, filename=rel_path)
+    return ast.dump(old_tree, include_attributes=False) == ast.dump(new_tree, include_attributes=False)
 
 
 def validate_runtime_map_payload(payload: object) -> tuple[dict | None, str]:
@@ -412,6 +486,8 @@ def _prepare_runtime_context(
     runtime_map: dict | None,
     runtime_map_path: Path | None,
     drifted_files: tuple[str, ...] | list[str] | set[str] | None,
+    ast_exact_drifted_files: tuple[str, ...] | list[str] | set[str] | None,
+    pr_changed_paths: frozenset[str],
     expected_base_sha: str | None,
     require_verified_fetch: bool,
     discovered_set: set[str],
@@ -456,10 +532,46 @@ def _prepare_runtime_context(
             return None, f"invalid drifted file path {entry!r}"
         cleaned_drifted.append(entry)
     effective_drifted = tuple(sorted(set(cleaned_drifted)))
+    drifted_set = frozenset(effective_drifted)
 
-    unbounded_set: frozenset[str] = validated["unbounded_modules"] | validated["prefork_baseline_modules"]
+    raw_ast_exact: object
+    if ast_exact_drifted_files is not None:
+        raw_ast_exact = list(ast_exact_drifted_files)
+    elif drifted_files is None and isinstance(fetch_ctx, dict) and "ast_exact_drifted_files" in fetch_ctx:
+        raw_ast_exact = fetch_ctx["ast_exact_drifted_files"]
+        if not isinstance(raw_ast_exact, list):
+            return None, "runtime map fetch_context.ast_exact_drifted_files must be a list"
+    else:
+        raw_ast_exact = []
+
+    if (
+        require_verified_fetch
+        and drifted_files is None
+        and ast_exact_drifted_files is None
+        and raw_ast_exact
+    ):
+        guard_ver = fetch_ctx.get("ast_drift_guard_version") if isinstance(fetch_ctx, dict) else None
+        if isinstance(guard_ver, bool) or guard_ver != AST_DRIFT_GUARD_VERSION:
+            return None, f"unsupported ast_drift_guard_version={guard_ver!r}"
+
+    prefork_set: frozenset[str] = validated["prefork_baseline_modules"]
+    unbounded_set: frozenset[str] = validated["unbounded_modules"] | prefork_set
+    module_to_tests: dict[str, tuple[int, ...]] = validated["module_to_tests"]
+
+    ast_exact_clean: set[str] = set()
+    for entry in raw_ast_exact:
+        if not isinstance(entry, str) or not well_formed(entry):
+            return None, f"invalid ast_exact_drifted_files path {entry!r}"
+        if entry not in drifted_set:
+            return None, f"ast_exact_drifted_files entry not in drifted_files ({entry})"
+        if not is_ast_drift_verifiable_product_module(entry, prefork_baseline=prefork_set):
+            return None, f"non-exempt path in ast_exact_drifted_files ({entry})"
+        if entry not in pr_changed_paths:
+            ast_exact_clean.add(entry)
+    ast_exact_set = frozenset(ast_exact_clean)
+
     for path in effective_drifted:
-        if is_runtime_map_global_invalidator(path, unbounded_set):
+        if is_runtime_map_global_invalidator(path, unbounded_set) and path not in ast_exact_set:
             return None, f"global invalidator drifted on master ({path})"
 
     measured_files: tuple[str, ...] = validated["measured_test_files"]
@@ -479,13 +591,26 @@ def _prepare_runtime_context(
             f"{len(unmeasured_tests)} unmeasured/drifted unit tests (> {MAX_UNMEASURED_TESTS})",
         )
 
+    # Retain all behavior-changed drifted non-test .py files (excluding only
+    # comment/formatting-only `ast_exact_set` whose normalized AST is identical)
+    # and propagate reachability invalidation through their transitive consumers.
     drifted_non_test_py = frozenset(
         p
         for p in effective_drifted
         if p.endswith(".py")
         and not is_unit_test_path(p)
+        and p not in ast_exact_set
         and (repo_root / p).is_file()
     )
+    if drifted_non_test_py:
+        drifted_consumer_closure = _reverse_closure(reverse, sorted(drifted_non_test_py))
+        reachability_drifted_non_test = frozenset(
+            p for p in drifted_consumer_closure if not p.startswith("tests/")
+        )
+        reachability_drifted_tests = frozenset(drifted_consumer_closure & discovered_set)
+    else:
+        reachability_drifted_non_test = frozenset()
+        reachability_drifted_tests = frozenset()
 
     return (
         _RuntimeMapContext(
@@ -494,9 +619,11 @@ def _prepare_runtime_context(
             measured_test_files=measured_files,
             measured_set=measured_set,
             unbounded_set=unbounded_set,
-            module_to_tests=validated["module_to_tests"],
-            drifted_set=frozenset(effective_drifted),
+            module_to_tests=module_to_tests,
+            drifted_set=drifted_set,
             drifted_non_test_py=drifted_non_test_py,
+            reachability_drifted_non_test=reachability_drifted_non_test,
+            reachability_drifted_tests=reachability_drifted_tests,
             unmeasured_tests=frozenset(unmeasured_tests),
         ),
         None,
@@ -1625,6 +1752,7 @@ def select_unit_tests(
     runtime_map: dict | None = None,
     runtime_map_path: Path | None = None,
     drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
+    ast_exact_drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
     expected_base_sha: str | None = None,
     require_verified_fetch: bool = False,
 ) -> TiaPlan:
@@ -1770,6 +1898,8 @@ def select_unit_tests(
                 runtime_map=runtime_map,
                 runtime_map_path=runtime_map_path,
                 drifted_files=drifted_files,
+                ast_exact_drifted_files=ast_exact_drifted_files,
+                pr_changed_paths=frozenset(paths),
                 expected_base_sha=expected_base_sha,
                 require_verified_fetch=require_verified_fetch,
                 discovered_set=discovered_set,
@@ -1853,10 +1983,11 @@ def select_unit_tests(
                         selected.update(f for f in static_closure_prod if f in discovered_set)
                         continue
 
-                    # Check drifted non-test Python files and non-test ephemeral loaders
-                    # (e.g. spec_from_file_location in core/) that statically depend on prod.
+                    # Check drifted non-test Python files, their transitive consumers
+                    # (whose lazy-import reachability may change via a drifted flag or
+                    # helper), and non-test ephemeral loaders that statically depend on prod.
                     extra_runtime_dependents = (
-                        (runtime_ctx.drifted_non_test_py | ephemeral_product_loaders)
+                        (runtime_ctx.reachability_drifted_non_test | ephemeral_product_loaders)
                         & static_closure_prod
                     ) - {prod}
                     drifted_fallback = False
@@ -1890,11 +2021,13 @@ def select_unit_tests(
                     # 3. Static reverse closure over unmeasured/drifted tests & their test importers (<= 20)
                     # 4. Static reverse closure over tests with incomplete runtime telemetry
                     #    (sys.modules mutation, spec_from_file_location/runpy, custom-env/isolated subprocesses)
-                    # 5. Runtime test sets of drifted bounded non-test or incomplete-telemetry product dependents
+                    # 5. Runtime test sets of drifted bounded non-test modules, their transitive
+                    #    consumers, and incomplete-telemetry product dependents + consumer tests
                     selected.update(runtime_tests)
                     selected.update(f for f in reverse.get(prod, ()) if f in discovered_set)
                     selected.update(static_closure_prod & runtime_ctx.unmeasured_tests)
                     selected.update(static_closure_prod & ephemeral_loader_tests)
+                    selected.update(static_closure_prod & runtime_ctx.reachability_drifted_tests)
                     selected.update(drifted_extra_tests)
             else:
                 visited_product = _reverse_closure(reverse, changed_product_py)
