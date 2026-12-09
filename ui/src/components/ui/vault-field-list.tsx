@@ -1,9 +1,10 @@
 import { useId, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, Eye, EyeOff, LayoutTemplate, MoreHorizontal, Plus, X } from 'lucide-react';
+import { ChevronDown, Clock, Eye, EyeOff, LayoutTemplate, MoreHorizontal, Plus, QrCode, X } from 'lucide-react';
 import { Trans, useTranslation } from 'react-i18next';
 
 import { cn } from '@/lib/utils';
 import type { VaultFieldNameIssue } from '@/lib/vaultFields';
+import { decodeQrImageToTotpText } from '@/lib/vaultTotp';
 import { Badge } from './badge';
 import { badgeVariants } from './badge-variants';
 import { Button } from './button';
@@ -90,13 +91,75 @@ type FieldRemoveSpec = {
   blockedReason?: string;
 };
 
+export function VaultTotpQrButton({
+  disabled,
+  onDecoded,
+  onError,
+}: {
+  disabled?: boolean;
+  onDecoded: (value: string) => void;
+  onError: (message: string) => void;
+}) {
+  const { t } = useTranslation();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [decoding, setDecoding] = useState(false);
+
+  const handleFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    setDecoding(true);
+    try {
+      const decoded = await decodeQrImageToTotpText(file);
+      onDecoded(decoded);
+    } catch (err: unknown) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'qr_scanner_unsupported') onError(t('vaults.totp.qrUnsupported'));
+      else if (code === 'qr_not_found') onError(t('vaults.totp.qrNotFound'));
+      else onError(t('vaults.totp.qrReadFailed'));
+    } finally {
+      setDecoding(false);
+      if (inputRef.current) inputRef.current.value = '';
+    }
+  };
+
+  return (
+    <>
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        aria-label={t('vaults.totp.scanQrAria')}
+        onChange={(event) => {
+          void handleFile(event.target.files?.[0]);
+        }}
+      />
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={disabled || decoding}
+        onClick={() => inputRef.current?.click()}
+        className="h-8 shrink-0 px-2.5"
+        aria-label={t('vaults.totp.scanQrAria')}
+      >
+        <QrCode className="size-3.5" />
+        <span className="hidden sm:inline">{t('vaults.totp.scanQr')}</span>
+      </Button>
+    </>
+  );
+}
+
 export function VaultFieldRow({
-  field, name, isDefault, value, action, note, wrapValue, onSetDefault, remove, issue, disabled,
+  field, name, isDefault, isTotp, onToggleTotp, value, action, note, wrapValue, onSetDefault, remove, issue, disabled,
 }: {
   /** The row's current name, used in labels and the phone menu's title. */
   field: string;
   name: FieldNameSpec;
   isDefault: boolean;
+  /** Marks this row as a 2FA (TOTP) seed field. */
+  isTotp?: boolean;
+  /** Optional toggle to mark/unmark this row as a 2FA (TOTP) field. */
+  onToggleTotp?: () => void;
   value: FieldValueSpec;
   /** Trailing control beside the value, such as a row's Save button. */
   action?: ReactNode;
@@ -160,9 +223,9 @@ export function VaultFieldRow({
   }
 
   return (
-    <div className={cn('group/field px-2.5 py-2 transition-colors', error && 'bg-destructive/[0.04]')}>
+    <div className={cn('group/field px-2.5 py-2 transition-colors', isTotp && 'bg-mint-soft/40', error && 'bg-destructive/[0.04]')}>
       <div className="flex flex-col gap-1.5 @[25rem]/fields:flex-row @[25rem]/fields:items-center @[25rem]/fields:gap-2">
-        <div className="flex min-w-0 items-center gap-1.5 @[25rem]/fields:w-[38%] @[25rem]/fields:shrink-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 @[25rem]/fields:w-[38%] @[25rem]/fields:shrink-0">
           {name.editable ? (
             <Input
               variant="bare"
@@ -180,7 +243,7 @@ export function VaultFieldRow({
               autoComplete="off"
               disabled={disabled}
               className={cn(
-                'h-8 min-w-0 flex-1 rounded-md border border-transparent px-2 font-mono text-[13px] transition-colors hover:border-input focus:bg-background focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring',
+                'h-8 min-w-[5.5rem] flex-1 rounded-md border border-transparent px-2 font-mono text-[13px] transition-colors hover:border-input focus:bg-background focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring',
                 nameInvalid && 'border-destructive/50 hover:border-destructive/50',
               )}
             />
@@ -203,7 +266,13 @@ export function VaultFieldRow({
               {t('vaults.fields.setDefault')}
             </button>
           ) : null}
-          {canSetDefault || remove ? (
+          {isTotp ? (
+            <Badge variant="info" className="shrink-0 gap-1 px-2">
+              <Clock className="size-3" />
+              {t('vaults.totp.fieldBadge')}
+            </Badge>
+          ) : null}
+          {canSetDefault || onToggleTotp || remove ? (
             <div className="ml-auto shrink-0 @[25rem]/fields:hidden">
               <ResponsiveMenu
                 open={menuOpen}
@@ -224,6 +293,14 @@ export function VaultFieldRow({
                     <span className="text-[13px] text-foreground">{t('vaults.fields.setDefault')}</span>
                   </button>
                 ) : null}
+                {onToggleTotp ? (
+                  <button type="button" role="menuitem" className={MENU_ITEM}
+                    onClick={() => { setMenuOpen(false); onToggleTotp(); }}>
+                    <span className="text-[13px] text-foreground">
+                      {isTotp ? t('vaults.totp.toggleUnmark') : t('vaults.totp.toggleMark')}
+                    </span>
+                  </button>
+                ) : null}
                 {remove ? (
                   <button type="button" role="menuitem" className={MENU_ITEM} disabled={Boolean(remove.blockedReason)}
                     onClick={() => { setMenuOpen(false); requestRemove(); }}>
@@ -241,6 +318,26 @@ export function VaultFieldRow({
               describedBy={valueInvalid ? errorId : undefined} />,
           )}
           {action}
+          {onToggleTotp ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              disabled={disabled}
+              aria-pressed={Boolean(isTotp)}
+              aria-label={isTotp ? t('vaults.totp.toggleUnmark') : t('vaults.totp.toggleMark')}
+              title={isTotp ? t('vaults.totp.toggleUnmark') : t('vaults.totp.toggleMark')}
+              onClick={onToggleTotp}
+              className={cn(
+                'hidden size-7 shrink-0 focus-visible:opacity-100 @[25rem]/fields:inline-flex',
+                isTotp
+                  ? 'bg-cyan-soft text-cyan-ink hover:bg-cyan/20'
+                  : 'text-muted opacity-0 hover:bg-cyan-soft hover:text-cyan-ink group-focus-within/field:opacity-100 group-hover/field:opacity-100',
+              )}
+            >
+              <Clock className="size-3.5" />
+            </Button>
+          ) : null}
           {remove ? (
             <Button
               type="button"

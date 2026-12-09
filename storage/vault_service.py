@@ -88,7 +88,8 @@ FIRST_SETUP_REGISTRATION_TTL_SECONDS = 30 * 60
 DEFAULT_REQUEST_TTL_SECONDS = 30 * 60
 DEFAULT_PROVISION_REQUEST_TTL_SECONDS = 7 * 24 * 60 * 60
 AUTH_FACTOR_REGISTRATION_AUTHZ_OPERATION = "authorize_webauthn_factor_registration"
-GRANT_PURPOSES = {"run", "fetch", "inject"}
+GRANT_PURPOSES = {"run", "fetch", "inject", "totp"}
+VALID_FIELD_TYPES = frozenset({"secret", "totp"})
 SUPPORTED_SIGNATURE_SCHEMES = {
     "ecdsa-secp256k1-recoverable",
     "ecdsa-secp256k1-der",
@@ -122,6 +123,7 @@ PROVISION_SPEC_ALLOWED_KEYS = {
     "links",
     "fields",
     "default_field",
+    "field_types",
     "generate",
 }
 PROVISION_FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -903,6 +905,120 @@ def validate_field_name(value: Any, *, field: str = "field") -> str:
     return _validate_field_name(value, field=field)
 
 
+def validate_field_type(value: Any, *, field: str = "field_type") -> str:
+    if not isinstance(value, str):
+        raise InvalidRequestError(f"{field} must be a string ('secret' or 'totp')")
+    normalized = value.strip().lower()
+    if normalized not in VALID_FIELD_TYPES:
+        raise InvalidRequestError(f"{field} must be 'secret' or 'totp'")
+    return normalized
+
+
+def _normalize_field_types(raw: Any, *, allowed_fields: set[str]) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise InvalidRequestError("field_types must be an object mapping field names to 'secret' or 'totp'")
+    normalized: dict[str, str] = {}
+    for raw_field, raw_type in raw.items():
+        field_name = _validate_field_name(raw_field, field="field_types key")
+        if field_name not in allowed_fields:
+            raise FieldNotFoundError(f"field_types references unknown field {field_name!r}")
+        field_type = validate_field_type(raw_type, field=f"field_types[{field_name!r}]")
+        if field_type != "secret":
+            normalized[field_name] = field_type
+    return normalized
+
+
+def _field_types_from_meta(public_meta: dict[str, Any], *, allowed_fields: set[str] | None = None) -> dict[str, str]:
+    raw = public_meta.get("field_types")
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or value != "totp":
+            continue
+        if allowed_fields is not None and key not in allowed_fields:
+            continue
+        result[key] = "totp"
+    return result
+
+
+def field_type_for(row_or_meta: dict[str, Any], field_name: str) -> str:
+    if isinstance(row_or_meta.get("field_types"), dict):
+        return "totp" if row_or_meta["field_types"].get(field_name) == "totp" else "secret"
+    public_meta = _public_meta(row_or_meta.get("public_meta"))
+    return "totp" if _field_types_from_meta(public_meta).get(field_name) == "totp" else "secret"
+
+
+def _set_field_type(public_meta: dict[str, Any], field_name: str, field_type: str) -> None:
+    existing = _field_types_from_meta(public_meta)
+    if field_type == "totp":
+        existing[field_name] = "totp"
+    else:
+        existing.pop(field_name, None)
+    if existing:
+        public_meta["field_types"] = existing
+    else:
+        public_meta.pop("field_types", None)
+
+
+def _move_field_type(public_meta: dict[str, Any], old: str, new: str) -> None:
+    if old == new:
+        return
+    existing = _field_types_from_meta(public_meta)
+    if old in existing:
+        existing[new] = existing.pop(old)
+        public_meta["field_types"] = existing
+
+
+def _clear_field_type(public_meta: dict[str, Any], field_name: str) -> None:
+    existing = _field_types_from_meta(public_meta)
+    if field_name in existing:
+        existing.pop(field_name, None)
+        if existing:
+            public_meta["field_types"] = existing
+        else:
+            public_meta.pop("field_types", None)
+
+
+def resolve_totp_record_ref(
+    conn: Connection,
+    ref: str,
+    *,
+    user_context: Any = None,
+    delivery_mode: str = "totp",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve `NAME` or `NAME.field` strictly to a field marked `field_type == 'totp'`."""
+    raw = str(ref or "").strip()
+    parts = raw.split(".")
+    if not raw or len(parts) > 2 or not vault_crypto.is_valid_secret_name(parts[0]):
+        raise InvalidSecretNameError(ref)
+    secret_name = parts[0]
+    field_ref = parts[1] if len(parts) == 2 else None
+    if field_ref is not None:
+        row, entry = _resolve_record_ref(conn, raw, user_context=user_context, delivery_mode=delivery_mode)
+        _reject_keypair_value_delivery(row, secret_name)
+        field_name = str(entry["field"])
+        if field_type_for(row, field_name) != "totp":
+            raise InvalidRequestError(f"field '{secret_name}.{field_name}' is not configured as a TOTP field")
+        return row, entry
+    row = require_secret_access(conn, secret_name, user_context=user_context)
+    if delivery_mode is not None:
+        _check_temporary_delivery(row, delivery_mode)
+    _reject_keypair_value_delivery(row, secret_name)
+    entries = _record_entries(row, strict=True)
+    totp_entries = [entry for entry in entries if field_type_for(row, str(entry["field"])) == "totp"]
+    if not totp_entries:
+        raise InvalidRequestError(f"secret '{secret_name}' has no TOTP field")
+    if len(totp_entries) > 1:
+        names = ", ".join(str(item["field"]) for item in totp_entries)
+        raise InvalidRequestError(
+            f"secret '{secret_name}' has multiple TOTP fields ({names}); specify {secret_name}.<field>"
+        )
+    return row, totp_entries[0]
+
+
 def secret_record_names(secret: dict[str, Any]) -> list[str]:
     name = str(secret.get("name") or "")
     default_field = str(secret.get("default_field") or _default_field_name(secret))
@@ -926,6 +1042,7 @@ def get_secret_record_meta(
         payload["temporary_request_id"] = row["temporary_request_id"]
     payload["record_name"] = str(entry["name"])
     payload["field"] = str(entry["field"])
+    payload["field_type"] = field_type_for(row, str(entry["field"]))
     return payload
 
 
@@ -1189,8 +1306,14 @@ def normalize_provision_spec(spec: Any) -> dict[str, Any]:
         if default_field not in fields:
             raise VaultServiceError("spec.default_field must be one of spec.fields")
         normalized["default_field"] = default_field
+        if "field_types" in spec:
+            normalized_field_types = _normalize_field_types(spec.get("field_types"), allowed_fields=set(fields))
+            if normalized_field_types:
+                normalized["field_types"] = normalized_field_types
     elif "default_field" in spec:
         raise VaultServiceError("spec.default_field requires spec.fields")
+    elif "field_types" in spec:
+        raise VaultServiceError("spec.field_types requires spec.fields")
     if "policy" in spec:
         normalized_policy = _normalize_fetch_policy(spec.get("policy"), field="spec.policy")
         if normalized_policy:
@@ -1657,11 +1780,14 @@ def _unique_grant_release_refs(rows: list[dict[str, Any]]) -> list[dict[str, str
 
 def _field_metadata(row: dict[str, Any]) -> dict[str, Any]:
     default_field = _default_field_name(row)
-    payload = {"name": str(row["name"]), "kind": str(row.get("kind") or "static"), "default_field": default_field, "fields": [default_field]}
+    payload: dict[str, Any] = {"name": str(row["name"]), "kind": str(row.get("kind") or "static"), "default_field": default_field, "fields": [default_field]}
     try:
         payload["fields"].extend(item["name"] for item in _extra_field_rows(row, strict=True))
     except FieldsCorruptError:
         payload["fields_state"] = "corrupt"
+    field_types = _field_types_from_meta(_public_meta(row.get("public_meta")), allowed_fields=set(payload["fields"]))
+    if field_types:
+        payload["field_types"] = field_types
     return payload
 
 
@@ -4343,6 +4469,7 @@ def create_secret(
     account0_always_ask: Any = _UNSET,
     fields: list[dict[str, Any]] | None = None,
     default_field: str | None = None,
+    field_types: dict[str, str] | None = None,
     establishing_vmk: bool = False,
     authz_factor_registration: dict[str, Any] | None = None,
     authz_factor_origin: str | None = None,
@@ -4371,7 +4498,7 @@ def create_secret(
             signer_kind=signer_kind, description=description, source=source, policy=policy, public_meta=public_meta,
             accounts=accounts, expected_account0=expected_account0,
             account0_always_ask=account0_always_ask,
-            fields=fields, default_field=default_field, establishing_vmk=establishing_vmk,
+            fields=fields, default_field=default_field, field_types=field_types, establishing_vmk=establishing_vmk,
             authz_factor_registration=authz_factor_registration, authz_factor_origin=authz_factor_origin,
             provision_request_id=provision_request_id, user_context=user_context)
 
@@ -4394,6 +4521,7 @@ def _create_secret(
     account0_always_ask: Any = _UNSET,
     fields: list[dict[str, Any]] | None = None,
     default_field: str | None = None,
+    field_types: dict[str, str] | None = None,
     establishing_vmk: bool = False,
     authz_factor_registration: dict[str, Any] | None = None,
     authz_factor_origin: str | None = None,
@@ -4434,7 +4562,7 @@ def _create_secret(
     context = require_secret_create_access(user_context=user_context)
     protected_hd = signer_kind == vault_hd.SIGNER_KIND and protection == "protected"
     if protected_hd:
-        if public_meta is not None or fields is not None or default_field is not None:
+        if public_meta is not None or fields is not None or default_field is not None or field_types is not None:
             raise InvalidHdWalletError("protected HD rejects caller public_meta, fields and default_field")
         if kind != "keypair" or policy and "always_ask" in policy:
             raise InvalidHdWalletError("protected HD requires a keypair with per-signature browser approval")
@@ -4510,7 +4638,7 @@ def _create_secret(
             vault_solana.validate_protected_record_envelope(name, sealed, signing_metadata)
         except vault_solana.SolanaSigningError as exc:
             raise InvalidSigningKeyError(str(exc)) from exc
-    if kind == "keypair" and (fields or default_field is not None or "default_field" in public_meta):
+    if kind == "keypair" and (fields or default_field is not None or "default_field" in public_meta or field_types or "field_types" in public_meta):
         raise FieldsNotSupportedError("keypair secrets do not support fields or default_field")
     normalized_default_field = _default_field_name(value=default_field or public_meta.get("default_field"))
     if default_field is not None:
@@ -4549,6 +4677,12 @@ def _create_secret(
         public_meta.pop("default_field", None)
     else:
         public_meta["default_field"] = normalized_default_field
+    raw_field_types = field_types if field_types is not None else public_meta.get("field_types")
+    normalized_field_types = _normalize_field_types(raw_field_types, allowed_fields=field_names_seen)
+    if normalized_field_types:
+        public_meta["field_types"] = normalized_field_types
+    else:
+        public_meta.pop("field_types", None)
     stored_tags = json.dumps(normalized_tags) if normalized_tags else None
     stored_meta = json.dumps(public_meta) if public_meta else None
     stored_policy = json.dumps(policy) if policy else None
@@ -5265,6 +5399,7 @@ def update_secret_field(
     sealed: Sealed,
     *,
     record: str,
+    field_type: str | None = None,
     expected_updated_at: str | None = None,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     release_scopes: list[dict[str, str]] | None = None,
@@ -5310,6 +5445,8 @@ def update_secret_field(
     values["updated_at"] = now
     public_meta = _public_meta(row.get("public_meta"))
     _clear_generated_field(public_meta, field_name)
+    if field_type is not None:
+        _set_field_type(public_meta, field_name, validate_field_type(field_type))
     values["public_meta"] = json.dumps(public_meta) if public_meta else None
     stmt = vault_secrets.update().where(
         vault_secrets.c.id == row["id"],
@@ -5386,6 +5523,7 @@ def update_secret_fields(
     default_field: str | None = None,
     values: list[dict[str, Any]] | None = None,
     remove: list[str] | None = None,
+    field_types: dict[str, str] | None = None,
     expected_default_field: str | None = None,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     release_scopes: list[dict[str, str]] | None = None,
@@ -5419,6 +5557,7 @@ def update_secret_fields(
     public_meta = _public_meta(row.get("public_meta"))
     if final_default != old_default:
         _move_generated_field(public_meta, old_default, final_default)
+        _move_field_type(public_meta, old_default, final_default)
     for item in values:
         if set(item) != {"field", "record", "sealed"} or not isinstance(item["sealed"], Sealed):
             raise InvalidRequestError("value changes require field, record and a sealed envelope")
@@ -5442,6 +5581,16 @@ def update_secret_fields(
     events.extend({"field": field, "op": "remove"} for field in remove)
     for field in remove:
         _clear_generated_field(public_meta, field)
+        _clear_field_type(public_meta, field)
+    if field_types is not None:
+        final_field_names = {final_default, *(str(item["name"]) for item in extras)}
+        if not isinstance(field_types, dict):
+            raise InvalidRequestError("field_types must be an object mapping field names to 'secret' or 'totp'")
+        for raw_field, raw_type in field_types.items():
+            fname = _validate_field_name(raw_field, field="field_types key")
+            if fname not in final_field_names:
+                raise FieldNotFoundError(f"field_types references unknown field {fname!r}")
+            _set_field_type(public_meta, fname, validate_field_type(raw_type, field=f"field_types[{fname!r}]"))
     if events:
         updates.update(fields=_stored_fields_json(extras), updated_at=now)
     if final_default != old_default:
@@ -5507,6 +5656,7 @@ def remove_secret_field(
     extras = [item for item in extras if str(item["name"]) != field_name]
     public_meta = _public_meta(row.get("public_meta"))
     _clear_generated_field(public_meta, field_name)
+    _clear_field_type(public_meta, field_name)
     stmt = vault_secrets.update().where(
         vault_secrets.c.id == row["id"],
         vault_secrets.c.updated_at == snapshot_updated_at,
@@ -6231,6 +6381,7 @@ def expand_value_delivery_selector(
             {
                 "name": secret_name,
                 "field": str(entry["field"]),
+                "field_type": field_type_for(row, str(entry["field"])),
                 "record": record,
                 "env": env_name,
                 "kind": row.get("kind"),
@@ -6383,7 +6534,11 @@ def _grant_option(
 ) -> dict[str, Any]:
     members = [str(row["name"]) for row in rows]
     settings = get_vault_settings(conn)
-    default_duration = GRANT_DURATION_ONE_TIME if one_shot else settings["last_grant_ttl"]
+    default_duration = (
+        GRANT_DURATION_ONE_TIME
+        if (one_shot or purpose == "totp")
+        else settings["last_grant_ttl"]
+    )
     normalized_default_duration = normalize_grant_duration(default_duration)
     option = {
         "grant_id": _id("vgr"),
@@ -7883,8 +8038,12 @@ def create_grant(
     if expected_member_names is not None and set(members) != set(expected_member_names):
         raise InvalidGrantError("resident agent DEKs must match the approved grant members")
     live_rows_by_name = {row["name"]: row for row in live_rows}
-    remember_duration = grant_duration is not None or ttl_seconds is not None
-    default_duration = GRANT_DURATION_ONE_TIME if approval.one_shot else get_vault_settings(conn)["last_grant_ttl"]
+    remember_duration = (grant_duration is not None or ttl_seconds is not None) and purpose != "totp"
+    default_duration = (
+        GRANT_DURATION_ONE_TIME
+        if (approval.one_shot or purpose == "totp")
+        else get_vault_settings(conn)["last_grant_ttl"]
+    )
     duration = normalize_grant_duration(grant_duration, default=default_duration, one_shot=approval.one_shot)
     if ttl_seconds is not None:
         if grant_duration is not None:

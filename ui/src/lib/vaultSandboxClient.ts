@@ -1018,8 +1018,8 @@ export class VaultSandboxClient {
    *  as display text, since the default record name is the secret's own name. */
   reveal(
     payload:
-      | { material: ProtectedUnlockMaterialLike; context: VaultSignedOperationContext }
-      | { items: Array<{ material: ProtectedUnlockMaterialLike; context: VaultSignedOperationContext }>; defaultFieldLabel: string },
+      | { material: ProtectedUnlockMaterialLike; context: VaultSignedOperationContext; fieldType?: 'secret' | 'totp' }
+      | { items: Array<{ material: ProtectedUnlockMaterialLike; context: VaultSignedOperationContext; fieldType?: 'secret' | 'totp' }>; defaultFieldLabel: string },
     authorizationWindow?: string,
   ): Promise<{ completed: boolean }> {
     return this.request<{ completed: boolean }>('reveal', payload, {

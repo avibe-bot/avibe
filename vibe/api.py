@@ -3805,7 +3805,108 @@ def create_vault_reveal_context(
         raise _vault_field_service_error(exc) from exc
     except vault_service.VaultServiceError as exc:
         raise _vault_secret_operation_error(exc) from exc
-    return {"ok": True, "context": signed_context, "envelope": envelope_payload}
+    return {
+        "ok": True,
+        "context": signed_context,
+        "envelope": envelope_payload,
+        "field_type": str(record_meta.get("field_type") or "secret"),
+    }
+
+
+def generate_vault_totp_code(
+    name: str,
+    payload: dict | None = None,
+    *,
+    user_context: Any = None,
+) -> dict:
+    """Compute a live RFC 6238 TOTP code via local avault (Standard tier only).
+
+    The underlying TOTP seed never leaves avault. Protected TOTP fields must be
+    revealed inside the isolated vault-sandbox window instead.
+    """
+    from storage import vault_crypto, vault_service
+
+    secret_name = str(name or "").strip()
+    if not vault_crypto.is_valid_secret_name(secret_name):
+        raise VaultApiError("invalid secret name (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name")
+    body = payload if isinstance(payload, dict) else {}
+    _reject_plaintext_value_fields(body)
+    raw_field = body.get("field")
+    if raw_field is not None and not isinstance(raw_field, str):
+        raise VaultApiError("field must be a string", code="invalid_field_name", status=400)
+    ref = secret_name
+    if raw_field is not None and raw_field.strip():
+        try:
+            validated_field = _vault_validate_field_name(raw_field, field="field")
+        except vault_service.InvalidFieldNameError as exc:
+            raise VaultApiError(str(exc), code="invalid_field_name", status=400) from exc
+        ref = f"{secret_name}.{validated_field}"
+    raw_min_ttl = body.get("min_ttl_secs")
+    min_ttl_secs: int | None = None
+    if raw_min_ttl is not None:
+        if isinstance(raw_min_ttl, bool) or not isinstance(raw_min_ttl, int) or raw_min_ttl < 0 or raw_min_ttl > 60:
+            raise VaultApiError("min_ttl_secs must be an integer between 0 and 60", code="invalid_request")
+        min_ttl_secs = raw_min_ttl
+
+    engine = _vault_engine()
+    try:
+        with engine.begin() as conn:
+            row, entry = vault_service.resolve_totp_record_ref(conn, ref, user_context=user_context, delivery_mode="totp")
+            if str(row.get("protection") or "standard") != "standard":
+                raise VaultApiError(
+                    "protected TOTP fields must be viewed inside the Passkey sandbox window",
+                    code="protected_requires_sandbox",
+                    status=409,
+                )
+            record_name = str(entry["name"])
+            field_name = str(entry["field"])
+            captured = vault_service.capture_deliveries(
+                conn, [record_name], user_context=user_context, delivery_mode="totp"
+            )[0]
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError(f"secret '{secret_name}' not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    except vault_service.KeypairNotValueDeliverableError as exc:
+        raise VaultApiError(str(exc), code="keypair_not_value_deliverable", status=409) from exc
+    except (
+        vault_service.InvalidFieldNameError,
+        vault_service.FieldNotFoundError,
+        vault_service.FieldsNotSupportedError,
+    ) as exc:
+        raise _vault_field_service_error(exc) from exc
+    except vault_service.VaultServiceError as exc:
+        raise _vault_secret_operation_error(exc) from exc
+
+    try:
+        totp_result = avault_totp(record_name, captured.envelope, min_ttl_secs=min_ttl_secs)
+    except AvaultError as exc:
+        raise _vault_api_error_from_avault(exc, prefix="avault totp failed") from exc
+
+    # Value-free audit trail only — never log the OTP code or seed.
+    with engine.begin() as conn:
+        vault_service.audit(
+            conn,
+            "totp_code_issued",
+            secret_name=secret_name,
+            delivery={
+                "field": field_name,
+                "record": record_name,
+                "tier": "standard",
+                "surface": "ui",
+                "period": totp_result["period"],
+            },
+        )
+    return {
+        "ok": True,
+        "name": secret_name,
+        "field": field_name,
+        "record": record_name,
+        "code": totp_result["code"],
+        "period": totp_result["period"],
+        "remaining_seconds": totp_result["remaining_seconds"],
+        "expires_at_unix": totp_result["expires_at_unix"],
+    }
 
 
 def get_vault_settings() -> dict:
@@ -4453,6 +4554,7 @@ def create_vault_secret(
         else:
             field_sealed = _sealed_from_payload(spec["sealed"])
         sealed_fields.append({"name": field_name, "record": record_name, "sealed": field_sealed})
+    raw_field_types = payload.get("field_types") if "field_types" in payload else None
     try:
         with engine.begin() as conn:
             meta = vault_service.create_secret(
@@ -4461,6 +4563,7 @@ def create_vault_secret(
                 sealed=sealed,
                 fields=None if protected_hd else sealed_fields,
                 default_field=default_field if kind != "keypair" else None,
+                field_types=None if protected_hd else raw_field_types,
                 tags=tags or None,
                 protection=protection,
                 kind=kind,
@@ -4759,7 +4862,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
     if not isinstance(payload, dict):
         raise VaultApiError("payload must be an object", code="invalid_payload")
     _reject_plaintext_value_fields(payload)
-    if set(payload) - {"expected_updated_at", "default_field", "values", "remove"}:
+    if set(payload) - {"expected_updated_at", "default_field", "values", "remove", "field_types"}:
         raise VaultApiError("unsupported field batch payload", code="invalid_request", status=409)
     expected_updated_at = payload.get("expected_updated_at")
     if not isinstance(expected_updated_at, str) or not expected_updated_at:
@@ -4815,6 +4918,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
                 conn, secret_name, expected_updated_at=expected_updated_at,
                 expected_default_field=str(meta.get("default_field") or "value"),
                 default_field=payload.get("default_field"), values=opaque, remove=remove,
+                field_types=payload.get("field_types"),
                 release_scopes=release_scopes, user_context=user_context,
             )
     except vault_service.VaultServiceError as exc:
@@ -11911,7 +12015,13 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
     path = _require_avault_path()
     payload = json.dumps(
         [
-            {"name": s["name"], "env": s["env"], "envelope": _envelope_payload(s["envelope"])}
+            {
+                "name": s["name"],
+                "env": s["env"],
+                "envelope": _envelope_payload(s["envelope"]),
+                **({"totp": True} if s.get("totp") else {}),
+                **({"min_ttl_secs": s["min_ttl_secs"]} if s.get("min_ttl_secs") is not None else {}),
+            }
             for s in secrets
         ]
     ).encode("utf-8")
@@ -11959,6 +12069,10 @@ def _agent_secret_payload(secret: dict, *, target_field: str) -> dict:
     tier = secret.get("tier")
     if tier is not None:
         payload["tier"] = tier
+    if secret.get("totp"):
+        payload["totp"] = True
+    if secret.get("min_ttl_secs") is not None:
+        payload["min_ttl_secs"] = secret["min_ttl_secs"]
     return payload
 
 
@@ -12208,6 +12322,83 @@ def avault_deliver_fetch(name: str, sealed, request: dict) -> dict:
         raise AvaultError("avault fetch returned malformed output") from exc
 
 
+def _validate_totp_result(result: Any, *, source: str) -> dict:
+    if not isinstance(result, dict):
+        raise AvaultError(f"{source} returned malformed output")
+    code = result.get("code")
+    period = result.get("period")
+    remaining = result.get("remaining_seconds")
+    expires_at = result.get("expires_at_unix")
+    if (
+        not isinstance(code, str)
+        or not code.isdigit()
+        or len(code) not in {6, 8}
+        or not isinstance(period, int)
+        or period < 1
+        or not isinstance(remaining, int)
+        or remaining < 0
+        or not isinstance(expires_at, int)
+        or expires_at <= 0
+    ):
+        raise AvaultError(f"{source} returned malformed output")
+    return {
+        "code": code,
+        "period": period,
+        "remaining_seconds": remaining,
+        "expires_at_unix": expires_at,
+    }
+
+
+def avault_totp(name: str, sealed, *, min_ttl_secs: int | None = None) -> dict:
+    """Compute a live RFC 6238 TOTP code inside one-shot avault (Standard tier only)."""
+    req: dict[str, Any] = {
+        "name": name,
+        "tier": "standard",
+        "envelope": _envelope_payload(sealed),
+    }
+    if min_ttl_secs is not None:
+        req["min_ttl_secs"] = min_ttl_secs
+    proc = _run_avault(["totp"], stdin=json.dumps(req).encode("utf-8"))
+    if proc.returncode != 0:
+        detail = _avault_detail(proc) or "avault totp failed"
+        if "unrecognized subcommand 'totp'" in detail.lower() or "unknown subcommand" in detail.lower():
+            raise AvaultError("installed avault binary does not support TOTP yet; update avault to use 2FA codes")
+        raise AvaultError(detail)
+    try:
+        parsed = json.loads(proc.stdout)
+    except (ValueError, TypeError) as exc:
+        raise AvaultError("avault totp returned malformed output") from exc
+    return _validate_totp_result(parsed, source="avault totp")
+
+
+def avault_agent_totp(
+    *,
+    grant_id: str,
+    name: str,
+    tier: str,
+    envelope: Any,
+    min_ttl_secs: int | None = None,
+) -> dict:
+    """Compute a live RFC 6238 TOTP code inside the resident avault agent."""
+    from vibe.avault_agent import AvaultAgentError
+
+    _require_avault_grant_delivery_surface("resident agent totp")
+    try:
+        result = _avault_agent_client().totp(
+            grant_id=grant_id,
+            name=name,
+            tier=tier,
+            envelope=_envelope_payload(envelope),
+            min_ttl_secs=min_ttl_secs,
+        )
+    except AvaultAgentError as exc:
+        _raise_if_agent_authorization_required(exc)
+        if _avault_agent_error_is_absent(str(exc)):
+            raise AvaultPreHandoffError(str(exc)) from exc
+        raise AvaultError(str(exc)) from exc
+    return _validate_totp_result(result, source="avault agent totp")
+
+
 def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
     """Render the secrets to a 0600 file at ``path`` (dotenv/json) inside avault.
 
@@ -12218,7 +12409,13 @@ def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
             "path": str(path),
             "format": fmt,
             "secrets": [
-                {"name": s["name"], "key": s["key"], "envelope": _envelope_payload(s["envelope"])}
+                {
+                    "name": s["name"],
+                    "key": s["key"],
+                    "envelope": _envelope_payload(s["envelope"]),
+                    **({"totp": True} if s.get("totp") else {}),
+                    **({"min_ttl_secs": s["min_ttl_secs"]} if s.get("min_ttl_secs") is not None else {}),
+                }
                 for s in secrets
             ],
         }

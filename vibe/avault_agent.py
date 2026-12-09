@@ -227,6 +227,26 @@ class AvaultAgentClient:
             }
         )
 
+    def totp(
+        self,
+        *,
+        grant_id: str,
+        name: str,
+        tier: str,
+        envelope: dict[str, Any],
+        min_ttl_secs: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": "totp",
+            "grant_id": grant_id,
+            "name": name,
+            "tier": tier,
+            "envelope": envelope,
+        }
+        if min_ttl_secs is not None:
+            payload["min_ttl_secs"] = min_ttl_secs
+        return self.request(payload)
+
 
 class AvaultAgentManager:
     """Start-on-demand supervisor for the long-lived resident agent."""

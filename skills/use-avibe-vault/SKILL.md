@@ -94,7 +94,11 @@ Run a command with selected static secrets injected as environment variables:
 `vibe vault run --tag deploy -- ./deploy.sh`
 `vibe vault run --skill github-release -- ./release.sh`
 
-`--env-from NAME` expands every field of a multi-field secret directly as uppercase environment variables (for example `database_url` becomes `DATABASE_URL` with no `NAME_` prefix).
+`--env-from NAME` expands every field of a multi-field secret directly as uppercase environment variables (for example `database_url` becomes `DATABASE_URL` with no `NAME_` prefix). Fields marked as `totp` automatically receive the live 6/8-digit 2FA code (never the raw seed).
+
+Get a live one-time 2FA (TOTP) code without seeing the underlying seed:
+`vibe vault totp GITHUB_LOGIN.totp --min-ttl 5 --reason 'Sign into GitHub'`
+If `GITHUB_LOGIN` has a single TOTP field, bare `vibe vault totp GITHUB_LOGIN` selects it automatically; protected secrets request a one-time approval by default.
 
 Make an authenticated HTTP request. The credential is attached only at egress, and the agent never sees the secret:
 `vibe vault fetch --auth GITHUB_API.token --url https://api.github.com/user`
