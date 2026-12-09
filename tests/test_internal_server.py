@@ -4195,6 +4195,131 @@ def test_hfr_482_create_per_run_delivery_adopts_reserved_session(monkeypatch, tm
         )
 
 
+@pytest.mark.usefixtures("in_process_cli_control")
+@pytest.mark.parametrize("legacy", [False, True], ids=["cli-update", "persisted-stale-binding"])
+def test_hfr_482_per_run_task_delivers_two_fires_without_empty_sessions(
+    monkeypatch, tmp_path, capsys, legacy,
+):
+    """HFR-482: A per-run Task has no execution binding until Delivery admission."""
+    import json
+
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+    from storage.models import agent_sessions, run_definitions
+    from storage.session_reclaim import RECLAIM_DELETE, reclaim_bound_definitions
+    from vibe import cli
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine, old_session = _create_test_session(tmp_path, native_id="proj_per_run_conversion")
+    scope_id = old_session["scope_id"]
+    old_id = old_session["id"]
+    old_key = "avibe::channel::old-target"
+    agent_store = VibeAgentStore()
+    try:
+        agent_store.create(name="worker", backend="claude")
+    finally:
+        agent_store.close()
+    store = ScheduledTaskStore()
+    request_store = TaskExecutionStore()
+    prompt = "Send the recurring digest"
+    task = store.add_task(
+        session_key=old_key,
+        session_id=old_id,
+        agent_name="worker",
+        session_policy="existing",
+        prompt=prompt,
+        schedule_type="cron",
+        cron="0 9 * * *",
+        timezone_name="UTC",
+    )
+
+    def session_ids():
+        with engine.connect() as conn:
+            return set(conn.execute(select(agent_sessions.c.id)).scalars())
+
+    def stored_binding(task_id):
+        with engine.connect() as conn:
+            return conn.execute(
+                select(run_definitions.c.session_id, run_definitions.c.legacy_session_key)
+                .where(run_definitions.c.id == task_id)
+            ).one()
+
+    def seed_stale_binding(task_id):
+        # Reproduce the persisted shape written by releases before this fix.
+        with engine.begin() as conn:
+            conn.execute(
+                update(run_definitions).where(run_definitions.c.id == task_id).values(
+                    session_policy="create_per_run",
+                    session_id=old_id,
+                    legacy_session_key=old_key,
+                    metadata_json=json.dumps({"session_scope_id": scope_id}),
+                )
+            )
+
+    before = session_ids()
+    if legacy:
+        seed_stale_binding(task.id)
+    else:
+        args = cli.build_parser().parse_args([
+            "task", "update", task.id, "--create-session-per-run", "--scope-id", scope_id,
+        ])
+        assert cli.cmd_task_update(args) == 0, capsys.readouterr().err
+    task = store.refresh_task(task.id)
+    assert task is not None
+    assert (task.session_policy, task.session_id, task.session_key) == ("create_per_run", None, "")
+    assert stored_binding(task.id) == ((old_id, old_key) if legacy else (None, None))
+    with engine.begin() as conn:
+        # The former execution target, which did not create this Task, cannot
+        # reclaim it. Leave the old Session itself present to detect misdelivery.
+        assert reclaim_bound_definitions(conn, old_id, mode=RECLAIM_DELETE)["deleted"] == 0
+
+    dispatched = asyncio.Queue()
+
+    async def _dispatch(_ctrl, ctx, text, **_kwargs):
+        dispatched.put_nowait((ctx.platform_specific["agent_session_id"], text))
+        return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_TERMINAL_RESULT)
+
+    monkeypatch.setattr(session_turns, "dispatch_turn_with_outcome", _dispatch)
+    controller = _build_controller_double()
+    controller.im_clients = {"avibe": SimpleNamespace()}
+    controller.agent_service = None
+    internal_server.create_app(controller)
+    service = ScheduledTaskService(controller=controller, store=store, request_store=request_store)
+
+    async def _fire_twice():
+        delivered = []
+        for _ in range(2):
+            run = request_store.enqueue_task_run(task.id, source_kind="scheduler", task=task)
+            assert run is not None
+            assert (run.session_id, run.session_key) == (None, None)
+            claimed = request_store.claim(run.id)
+            assert claimed is not None
+            await service._execute_claimed_request(claimed)
+            saved_run = request_store.get_run(run.id)
+            assert saved_run["delivery_id"], saved_run.get("error")
+            session_id, text = await asyncio.wait_for(dispatched.get(), timeout=3)
+            assert text == prompt
+            assert saved_run["session_id"] == session_id
+            with engine.connect() as conn:
+                delivery = message_deliveries.get_delivery(conn, saved_run["delivery_id"])
+                assert delivery["session_id"] == session_id
+                assert message_deliveries.execution_delivery_payload(conn, delivery)["dispatch_text"] == prompt
+            delivered.append(session_id)
+        assert dispatched.empty()
+        return delivered
+
+    first, second = asyncio.run(_fire_twice())
+    assert first != second
+    assert {first, second}.isdisjoint(before)
+    assert session_ids() == before | {first, second}
+
+    if legacy:
+        # A normalized read must still allow a guarded write to the legacy row.
+        seed_stale_binding(task.id)
+        args = cli.build_parser().parse_args(["task", "update", task.id, "--name", "Renamed"])
+        assert cli.cmd_task_update(args) == 0, capsys.readouterr().err
+        assert stored_binding(task.id) == (None, None)
+
+
 def test_scheduled_gate_busy_enqueues_and_leaves_chat_turn_untouched(monkeypatch, tmp_path):
     """A scheduled run for a session that already has a turn in flight ENQUEUES a
     harness-attributed ``queued`` row (so it runs AFTER the active turn via the

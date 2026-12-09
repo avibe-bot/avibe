@@ -505,7 +505,7 @@ def test_cancelled_expiry_does_not_delete(tmp_path):
 
 @pytest.mark.parametrize("same_target", [False, True], ids=['crosses-cut', 'same-target'])
 @pytest.mark.parametrize("fresh_service", [False, True])
-def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, tmp_path, fresh_service, same_target):
+def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, tmp_path, fresh_service, same_target, request):
     from types import SimpleNamespace
 
     import main as service_main
@@ -514,37 +514,38 @@ def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, 
     from vibe import runtime
 
     if same_target:
-        # Both preparation paths use the ordinary pre-cut graph. Keep the
-        # positive exact-target case independent of the service-only edge.
+        # Keep the same historical graph and model through both import and service readiness.
+        request.getfixturevalue('historical_parent_graph')
         from core import device_channel_release
         monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
 
     state_dir = tmp_path / "state"
     db_path = state_dir / "vibe.sqlite"
     state_dir.mkdir()
-    run_migrations(db_path, revision="20260627_0025")
-    ensure_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform="avibe")
-    record = json.loads(backups._lifecycle_path(db_path).read_text(encoding="utf-8"))
-    backup = state_dir / "backups" / record["backup_name"]
-    assert record["phase"] == "validated"
-    assert backups.expire_sqlite_migration_backups(db_path)["status"] == "unconfirmed"
+    from contextlib import nullcontext
+    from tests.fixtures.registry_positions import installed_head, parent_writer_context
     monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: db_path)
     monkeypatch.setattr(paths, "get_state_dir", lambda: state_dir)
-    if fresh_service:
-        # A CLI/UI process can complete the upgrade before the service boots.
-        # Its ready receipts let the next process skip ordinary repair, but the
-        # service must still validate the backup attempt itself before expiry.
-        with sqlite3.connect(db_path) as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
-                (
-                    "migrations.legacy_deferred_resource_contexts.v1",
-                    json.dumps({"state": "completed", "schema_version": 3, "instance_id": "synthetic-instance"}),
-                    START.isoformat(),
-                ),
-            )
-        reset_ensured_sqlite_state()
-        assert probe_current_sqlite_state(db_path)
+    with nullcontext() if same_target else parent_writer_context(monkeypatch, tmp_path):
+        run_migrations(db_path, revision="20260627_0025")
+        ensure_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform="avibe")
+        record = json.loads(backups._lifecycle_path(db_path).read_text(encoding="utf-8"))
+        backup = state_dir / "backups" / record["backup_name"]
+        assert record["phase"] == "validated"
+        assert backups.expire_sqlite_migration_backups(db_path)["status"] == "unconfirmed"
+        if fresh_service:
+            # The earlier process completed its own graph, not the service's next revision.
+            with sqlite3.connect(db_path) as connection:
+                connection.execute(
+                    "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (
+                        "migrations.legacy_deferred_resource_contexts.v1",
+                        json.dumps({"state": "completed", "schema_version": 3, "instance_id": "synthetic-instance"}),
+                        START.isoformat(),
+                    ),
+                )
+            reset_ensured_sqlite_state()
+            assert probe_current_sqlite_state(db_path)
 
     # Startup needs exact-attempt validation, not diagnostic history counts.
     # The earlier CLI/import path above still produces its ordinary report.
@@ -560,7 +561,7 @@ def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, 
         receipt = _manifest(backup)['expiry_lifecycle']
         if not same_target:
             with sqlite3.connect(db_path) as connection:
-                assert connection.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+                assert connection.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
                 assert connection.execute('PRAGMA quick_check').fetchone() == ('ok',)
             assert receipt['attempt_id'] == record['attempt_id'] and receipt['to_revisions'] == ['20261201_0106']
             assert receipt['phase'] == 'validated' and 'ready_at' not in receipt

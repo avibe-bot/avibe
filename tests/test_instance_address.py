@@ -122,7 +122,20 @@ class Clocks:
 
 
 @pytest.fixture
+def predecessor_address(monkeypatch, tmp_path):
+    """Pair the copied predecessor before the candidate opens it or starts its service."""
+    from tests.fixtures.registry_positions import parent_writer_context
+
+    with parent_writer_context(monkeypatch, tmp_path):
+        return _configure_address(monkeypatch)
+
+
+@pytest.fixture
 def address(monkeypatch):
+    return _configure_address(monkeypatch)
+
+
+def _configure_address(monkeypatch):
     """A paired personal instance at ``old-app.avibe.bot`` with a fake control plane."""
 
     ensure_sqlite_state()
@@ -159,6 +172,21 @@ def address(monkeypatch):
         monkeypatch.setattr(instance_address, name, value)
     monkeypatch.setattr(ui_server, "_start_instance_address", lambda **_: True)
     return plane, clocks
+
+
+@pytest.mark.parametrize('registry_shape', ['table'], indirect=True)
+def test_predecessor_address_setup_restores_candidate_admission(precut_registry, request):
+    from contextlib import closing
+    from config import paths
+    from tests.fixtures.post_cut_graph import NEXT
+    from tests.fixtures.registry_positions import PARENT, installed_head
+
+    request.getfixturevalue('predecessor_address')
+    assert installed_head() == NEXT
+    with pytest.raises(migrations.ServiceUpdatePending):
+        ensure_sqlite_state()
+    with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(PARENT,)]
 
 
 def binding():
@@ -718,7 +746,7 @@ def test_waiting_predecessor_finishes_local_rename_without_opening_health(tmp_pa
     home = tmp_path / 'instance'
     shutil.copytree(tagged_device_seed('address-local'), home)
     monkeypatch.setenv('AVIBE_HOME', str(home))
-    request.getfixturevalue('address')
+    request.getfixturevalue('predecessor_address')
     private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
     with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
         phone, = db.execute('SELECT id FROM devices WHERE revoked_at IS NULL').fetchone()

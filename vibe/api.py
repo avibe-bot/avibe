@@ -159,6 +159,7 @@ from core.vibe_agents import (
     AgentBotLockedError,
     AgentArchivedEditError,
     AgentArchiveError,
+    AssistantSettingsRequired,
     AgentNameValidationError,
     AgentReferenceRewriteError,
     VibeAgentAccessError,
@@ -2328,15 +2329,24 @@ def get_vibe_agents(
         )
         if normalized_backend:
             agents = [agent for agent in agents if agent.backend == normalized_backend]
-        default_agent = store.get_default_agent()
+        default_agent = store.get_default_agent(for_projection=True)
         if default_agent is not None:
             try:
                 default_agent = store.require_accessible(default_agent.name, user_context=user_context)
             except VibeAgentAccessError:
                 default_agent = None
+        rows = _catalog_agent_payloads(store, agents, brief=True)
+        from storage.configured_assistants import picker_metadata
+
+        with store.engine.connect() as conn:
+            configured = picker_metadata(conn, {agent.backend for agent in agents})
+        for row in rows:
+            capabilities = configured.get(row["backend"])
+            if capabilities is not None:
+                row["backend_capabilities"] = capabilities["backend_capabilities"]
         return {
             "ok": True,
-            "agents": _catalog_agent_payloads(store, agents, brief=True),
+            "agents": rows,
             "default_agent_name": default_agent.name if default_agent else None,
         }
     finally:
@@ -2440,7 +2450,7 @@ def get_vibe_agent(name: str, *, user_context: Any = None) -> dict:
     store = VibeAgentStore()
     try:
         agent = store.require_accessible(name, user_context=user_context)
-        default_agent = store.get_default_agent()
+        default_agent = store.get_default_agent(for_projection=True)
         if default_agent is not None:
             try:
                 default_agent = store.require_accessible(default_agent.name, user_context=user_context)
@@ -2537,6 +2547,8 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
             )
         except AgentNameValidationError as exc:
             return _agent_name_validation_error(exc)
+        except AssistantSettingsRequired as exc:
+            return _agent_archive_error(exc)
         except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
             return _agent_lifecycle_error(exc)
         except AgentReferenceRewriteError as exc:
@@ -2624,6 +2636,15 @@ def session_is_archived(session_id: str) -> Optional[bool]:
     return status == "archived"
 
 
+def _agent_archive_error(exc: AgentArchiveError) -> dict:
+    try:
+        lang = V2Config.load().language
+    except Exception:
+        lang = "en"
+    return {"ok": False, "code": exc.code,
+            "message": backend_t(f"error.agentArchive.{exc.code}.message", lang, agent=exc.agent_name)}
+
+
 def remove_vibe_agent(name: str, *, user_context: Any = None) -> dict:
     store = VibeAgentStore()
     try:
@@ -2632,19 +2653,7 @@ def remove_vibe_agent(name: str, *, user_context: Any = None) -> dict:
         try:
             archived = store.archive(name, user_context=context)
         except AgentArchiveError as exc:
-            try:
-                lang = V2Config.load().language
-            except Exception:
-                lang = "en"
-            return {
-                "ok": False,
-                "code": exc.code,
-                "message": backend_t(
-                    f"error.agentArchive.{exc.code}.message",
-                    lang,
-                    agent=exc.agent_name,
-                ),
-            }
+            return _agent_archive_error(exc)
         except AgentReferenceRewriteError as exc:
             return _agent_reference_rewrite_error(exc)
         if archived is None:
@@ -2871,6 +2880,15 @@ def _vault_field_service_error(exc: Exception) -> VaultApiError:
     if isinstance(exc, vault_service.VaultSecretAccessError):
         return _vault_secret_access_forbidden(exc)
     return VaultApiError(str(exc), code="vault_error")
+
+
+def _vault_secret_operation_error(exc: Exception) -> VaultApiError:
+    from storage import vault_service
+
+    # These refusals apply to the whole temporary secret, not to field validation.
+    if isinstance(exc, (vault_service.TemporarySecretImmutableError, vault_service.TemporarySecretDeliveryError)):
+        return VaultApiError(str(exc), code=exc.code, status=409)
+    return _vault_field_service_error(exc)
 
 
 def _vault_create_field_specs(
@@ -3737,7 +3755,7 @@ def create_vault_reveal_context(
     try:
         with engine.begin() as conn:
             record_ref = secret_name if field_name is None else f"{secret_name}.{field_name}"
-            record_meta = _vault_record_meta(conn, record_ref, user_context=user_context)
+            record_meta = vault_service.get_secret_record_meta(conn, record_ref, user_context=user_context, delivery_mode="reveal")
             meta = dict(record_meta)
             if meta.get("protection") != "protected":
                 raise VaultApiError("reveal context is only valid for protected secrets", code="not_protected", status=409)
@@ -3785,7 +3803,7 @@ def create_vault_reveal_context(
     ) as exc:
         raise _vault_field_service_error(exc) from exc
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     return {"ok": True, "context": signed_context, "envelope": envelope_payload}
 
 
@@ -4265,6 +4283,18 @@ def create_vault_secret(
 
     if not isinstance(payload, dict):
         raise VaultApiError("payload must be an object", code="invalid_payload")
+    provision_request_id = str(payload.get("provision_request_id") or "") or None
+    if provision_request_id:
+        with _vault_engine().connect() as conn:
+            temporary = vault_service.is_temporary_provision(conn, provision_request_id)
+        if temporary:
+            _reject_plaintext_value_fields(payload)
+            # Only a Standard browser blind box can create the temporary value.
+            # Ignore tags, tier, and signing or Protected setup inputs entirely.
+            payload = {key: payload[key] for key in (
+                "name", "provision_request_id", "blind_box", "fields", "default_field", "description", "policy",
+            ) if key in payload}
+            payload.update(protection="standard", kind="static")
     protected_hd = payload.get("signer_kind") == vault_hd.SIGNER_KIND and payload.get("protection") == "protected"
     if protected_hd:
         _validate_protected_hd_create(payload)
@@ -4290,7 +4320,6 @@ def create_vault_secret(
     signer_kind = payload.get("signer_kind")
     if signer_kind is not None:
         signer_kind = str(signer_kind)
-    provision_request_id = str(payload.get("provision_request_id") or "") or None
     if kind == "keypair" and ("fields" in payload or "default_field" in payload or "default_field" in (public_meta or {})):
         raise VaultApiError(
             "keypair secrets do not support fields or default_field",
@@ -4598,10 +4627,11 @@ def update_vault_secret(name: str, payload: dict, *, user_context: Any = None) -
         vault_service.FieldExistsError,
         vault_service.TooManyFieldsError,
         vault_service.FieldsNotSupportedError,
+        vault_service.TemporarySecretImmutableError,
         vault_service.FieldsCorruptError,
         vault_service.SecretConflictError,
     ) as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     except vault_service.SigningPolicyDowngradeUnavailableError as exc:
         raise VaultApiError(str(exc), code="vault_policy_authz_required", status=409, message_key="vault.policy.authz_required") from exc
     except vault_service.VaultServiceError as exc:
@@ -4659,7 +4689,7 @@ def update_vault_secret_field(
     except vault_service.SecretNotFoundError as exc:
         raise VaultApiError(f"secret '{secret_name}' not found", code="secret_not_found", status=404) from exc
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
 
     if meta.get("kind") == "keypair":
         raise VaultApiError(
@@ -4715,7 +4745,7 @@ def update_vault_secret_field(
                 user_context=user_context,
             )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     release_vault_agent_scopes(release_scopes, reason="update_vault_secret_field")
     _publish_vaults_updated(scope="secret", secret_name=meta.get("name") or secret_name)
     return {"ok": True, "secret": vault_public_capabilities(meta)}
@@ -4750,7 +4780,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
             meta, default_field=payload.get("default_field"), values=values, remove=remove,
         )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
 
     # Validate the complete tier-specific request before invoking custody. Never
     # hold a database transaction across subprocess/cryptography work.
@@ -4787,7 +4817,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
                 release_scopes=release_scopes, user_context=user_context,
             )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     release_vault_agent_scopes(release_scopes, reason="update_vault_secret_fields")
     _publish_vaults_updated(scope="secret", secret_name=secret_name)
     return {"ok": True, "secret": vault_public_capabilities(updated)}
@@ -4830,7 +4860,7 @@ def delete_vault_secret_field(
     except vault_service.SecretNotFoundError as exc:
         raise VaultApiError(f"secret '{secret_name}' not found", code="secret_not_found", status=404) from exc
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     if meta.get("kind") == "keypair":
         raise VaultApiError(
             f"{secret_name} does not support fields",
@@ -4852,7 +4882,7 @@ def delete_vault_secret_field(
                 user_context=user_context,
             )
     except vault_service.VaultServiceError as exc:
-        raise _vault_field_service_error(exc) from exc
+        raise _vault_secret_operation_error(exc) from exc
     release_vault_agent_scopes(release_scopes, reason="delete_vault_secret_field")
     _publish_vaults_updated(scope="secret", secret_name=updated.get("name") or secret_name)
     return {"ok": True, "secret": updated}
@@ -9329,6 +9359,27 @@ def agent_model_options(
     """
 
     normalized_backend = (backend or "").strip().lower()
+    from storage.configured_assistants import configured_id
+
+    if configured_id(normalized_backend):
+        from core.vibe_agents import ensure_agent_selection_access
+        from storage.db import get_cached_sqlite_engine
+        from storage.models import configured_assistants
+
+        c = configured_assistants.c
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            try:
+                route = ensure_agent_selection_access(conn, agent_id=normalized_backend, missing_is_error=True)
+            except (LookupError, VibeAgentAccessError):
+                route = None
+            raw = None
+            if route is not None and route.enabled and not route.archived_at and route.backend == normalized_backend:
+                raw = conn.execute(select(c.models_json).where(c.id == normalized_backend, c.enabled == 1)).scalar_one_or_none()
+        if raw is None:
+            return {"ok": False, "backend": normalized_backend, "error": "assistant_not_found"}
+        return {"ok": True, "backend": normalized_backend, "source": "assistant_trial", "live": False,
+                "models": [{"value": row["id"], "label": row["label"], "reasoning_efforts": row.get("reasoning_efforts", [])}
+                           for row in json.loads(raw)]}
     if normalized_backend not in AGENT_BACKENDS:
         return {"ok": False, "error": f"unknown backend '{backend}'", "backend": normalized_backend}
 
@@ -9481,6 +9532,8 @@ def route_menu_options(
     options = dict(agent_model_options(
         normalized_backend, provider=provider, **({"cached_only": True} if cached_only else {})
     ))
+    if options.get("source") == "assistant_trial":
+        return {**options, "mode": "direct", "authoritative": True}
     if options.get("ok"):
         options["mode"] = (
             "hub" if not is_native_cli_backend(normalized_backend)

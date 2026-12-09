@@ -24,9 +24,9 @@ from tests.test_transcript_store_contract import SESSION, _SQLite, _started
 
 
 @pytest.fixture
-async def backend(monkeypatch):
-    # These are the released reader/inline-writer coexistence fixtures. Actual
-    # activated writes are exercised independently in test_epoch3_writers.
+async def backend(monkeypatch, historical_parent_writer):
+    # _SQLite opens the DB: give it the epoch-3 parent AND its opener graph.
+    # Proof 2 then selects the historical inline writer.
     monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 2)
     value = _SQLite(adapter=False)
     await _started(value)
@@ -65,7 +65,8 @@ async def _restore(backend, session_id=SESSION):
     return tracker
 
 
-async def test_break_details_survive_compact_restart_and_the_cache_report(backend, monkeypatch, precut_registry):
+@pytest.mark.usefixtures('historical_parent_writer')
+async def test_break_details_survive_compact_restart_and_the_cache_report(backend, monkeypatch):
     from datetime import datetime, timezone
 
     from config.paths import get_sqlite_state_path
@@ -183,17 +184,24 @@ async def test_first_compact_receipt_only_audit_preserves_legacy_route_state(bac
     from tests.agent_core.agent.test_compaction import Model, make_agent
 
     candidate, _, old = _record(now=100)
-    await backend.store.append_audit(SESSION, 'attempt', {'version': 1, 'cache_state': [old]})
+    initial = {'version': 1, 'cache_state': [old]}
+    audit_id = await backend.store.append_audit(SESSION, 'attempt', initial)
+    with backend.engine.connect() as conn:
+        raw = conn.exec_driver_sql('SELECT content_json FROM agent_events WHERE id=?', (audit_id,)).scalar_one()
+        assert json.loads(raw) == initial
+        assert conn.exec_driver_sql('SELECT count(*) FROM session_cache_state WHERE session_id=?', (SESSION,)).scalar_one() == 0
     agent = make_agent(Model(), store=backend.store)
     agent.session_id = SESSION
     agent._cache_tracker = await _restore(backend)
-    monkeypatch.setattr('storage.session_cache.permits_compact_writes', lambda _: True)
+    monkeypatch.setattr('storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH', 3)
     receipt = {'body_bytes': 120, 'source_id': None, 'source_kind': 'unknown'}
     agent._unsettled_wire_facts[1] = {'version': 1, 'successful_wires': [receipt]}
     await agent._finish(False, AsyncMock(), run_hooks=False)
     recovered = (await _restore(backend)).begin(candidate, (), now=130)
     assert (recovered['expected_read'], recovered['idle_s']) == (100, 30)
     with backend.engine.connect() as conn:
+        state = conn.exec_driver_sql('SELECT record_json FROM session_cache_state WHERE session_id=?', (SESSION,)).scalar_one()
+        assert json.loads(state) == old
         counts = conn.execute(text("select json_array_length(content_json, '$.cache.successful_wires') from agent_events where event_type='model_attempt'"))
         assert sum(n or 0 for n, in counts) == 1
 

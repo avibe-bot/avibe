@@ -285,14 +285,15 @@ describe('Inbox return position', () => {
   });
 });
 
-// Opening a row reads it at once: it leaves the Unread list before the Chat page
-// marks anything, and the write is synced behind it (owner report, 11-17).
+// Opening a row must NOT mark read ahead of navigation: ChatPage reads the
+// unread boundary from /bootstrap first (to place the visit's unread divider
+// and jump chip), then marks the Session read once hydrated.
 describe('Opening an unread conversation', () => {
-  it('marks it read as it opens', () => {
+  it('leaves mark-read to ChatPage after bootstrap instead of clearing on card click', () => {
     feed.markRead.mockClear();
     mount();
     open(3);
-    expect(feed.markRead).toHaveBeenCalledExactlyOnceWith('session-3');
+    expect(feed.markRead).not.toHaveBeenCalled();
   });
 });
 

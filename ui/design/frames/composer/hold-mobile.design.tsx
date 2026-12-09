@@ -13,7 +13,7 @@ import { frames } from '../../frame';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { HeldComposer, SoftKeyboard, SystemEditMenu, type HeldTarget } from '../../shell/HeldComposer';
 import { PhoneConversation } from '../../shell/PhoneScreen';
-import { csoFixtures, csoSentMessages, said, saidLong, saidSession, sessionFixtures, staged, typed } from './fixtures';
+import { csoDenseMessages, csoFixtures, csoSentMessages, said, saidLong, saidSession, sessionFixtures, staged, typed } from './fixtures';
 
 const cso: HeldTarget = { bot: 'cso' };
 
@@ -66,8 +66,9 @@ const designFrames = frames([
   frame('e-armed', '5 · 滑到取消（正上方）：取消按钮亮红，文字加删除线，松开取消（不可撤销）', hold({ ...recording, phase: 'armed', over: 'cancel', seconds: 7 })),
   frame('e-over-lock', '5b · 滑到锁定（左上方）：锁定按钮亮青，松开进入锁定录音', hold({ ...recording, over: 'lock', seconds: 7 })),
   frame('e-over-edit', '5c · 滑到编辑（右上方）：编辑按钮高亮，松开整理后放进输入框', hold({ ...recording, over: 'edit', seconds: 7 })),
-  frame('f-locked', '6 · 已锁定（输入框入口）：继续录音，左上方变为实时录音标志，取消与编辑变为点按按钮，输入框右端为发送', hold({ ...recording, phase: 'locked', seconds: 8 })),
-  frame('f-locked-warn', '6b · 锁定最后 30 秒：录音标志与顶部标签转金提示 5 分钟上限', hold({ ...recording, phase: 'locked', seconds: 280 })),
+  frame('f-locked', '6 · 已锁定（输入框入口）：三枚按钮统一为半透明毛玻璃，左上方为薄荷毛玻璃发送钮，取消与编辑可点按，输入框右端发送保留', hold({ ...recording, phase: 'locked', seconds: 8 })),
+  frame('f-locked-over-text', '6d · 已锁定（密集对话文字上方）：验证三枚半透明毛玻璃按钮在深浅色正文上的可读性', hold({ ...recording, phase: 'locked', seconds: 8 }), csoFixtures({ messages: csoDenseMessages })),
+  frame('f-locked-warn', '6b · 锁定最后 30 秒：发送钮与顶部标签转金提示 5 分钟上限', hold({ ...recording, phase: 'locked', seconds: 280 })),
   frame('f-settling', '6c · 松开：整理最终文字（最长 20 秒）；「正在整理…」这一行末尾有个灰色的叉，点它立即停下、不发送', hold({ phase: 'settling', text: said.final, seconds: 8 })),
   frame('g-edit', '7 · 从输入框编辑：整理后的文字落在输入框里，光标在末尾，键盘升起', withKeyboard(), csoFixtures({ draft: said.final, hint: false })),
   frame('g-sent', '8 · 已发送：消息直接进了对话，带「语音」标记（伙伴对话不排队），首席安全官开始工作；占位是「首席安全官 正在处理…」，照样可以按住说话', () => <PhoneConversation />, csoFixtures({ messages: csoSentMessages, running: true })),
@@ -87,6 +88,8 @@ const designFrames = frames([
     <PhoneConversation overlay={<SystemEditMenu items={['选择', '全选', '粘贴']} />} />
   ), csoFixtures({ draft: typed })),
   frame('o-session', '普通会话也一样：发到这个会话', hold({ phase: 'recording', text: saidSession.text, stash: saidSession.stash, seconds: 4 }, { to: { session: '修复中途断缓存' } }), sessionFixtures(), [390, 844], '/chat/ses_demo_cache'),
+  frame('o-session-long-title-holding', '长会话标题 · 按住录音：标题省略截断，计时不折行', hold({ phase: 'recording', text: saidSession.text, stash: saidSession.stash, seconds: 6 }, { to: { session: 'Issue #4696: config.json schema migration and fallback tests' } }), sessionFixtures(), [390, 844], '/chat/ses_demo_cache'),
+  frame('o-session-long-title-locked', '长会话标题 · 已锁定：标题省略截断，「锁定中 0:06」胶囊单行不收缩', hold({ phase: 'locked', text: saidSession.text, stash: saidSession.stash, seconds: 6 }, { to: { session: 'Issue #4696: config.json schema migration and fallback tests' } }), sessionFixtures(), [390, 844], '/chat/ses_demo_cache'),
   frame('p-idle-small', '1 · 静止 · 小屏 375×667', () => <PhoneConversation />, csoFixtures(), small),
   frame('q-recording-small', '4 · 录音中 · 小屏 375×667', hold(recording), csoFixtures(), small),
   frame('r-armed-small', '5 · 取消待定 · 小屏 375×667', hold({ ...recording, phase: 'armed', seconds: 7 }), csoFixtures(), small),

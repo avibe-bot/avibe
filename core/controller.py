@@ -2007,7 +2007,7 @@ class Controller:
                 return self.vibe_agent_store.require("default")
             return None
         except Exception as exc:
-            if required or configured_id(agent_id) or configured_id(agent_name):
+            if required or configured_id(agent_id) or configured_id(agent_name) or configured_id(getattr(exc, "agent_name", None)):
                 raise
             logger.warning(
                 "Scope references Vibe Agent '%s' but it cannot be resolved: %s",
@@ -3249,13 +3249,13 @@ class Controller:
         from vibe.models_dev_catalog import set_models_dev_copy_arrived
 
         def default_vibe_agent_model(backend: str) -> Optional[str]:
-            agent = self.vibe_agent_store.get_default_agent()
+            agent = self.vibe_agent_store.get_default_agent(for_projection=True)
             if agent is None or agent.backend != backend:
                 return None
             return agent.model
 
         def default_vibe_agent_name(backend: str) -> Optional[str]:
-            agent = self.vibe_agent_store.get_default_agent()
+            agent = self.vibe_agent_store.get_default_agent(for_projection=True)
             if agent is None or agent.backend != backend or not str(agent.model or "").strip():
                 return None
             return agent.name

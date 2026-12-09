@@ -9,16 +9,48 @@ from storage import migrations
 from storage.device_migration_target import device_boundary
 
 
+@pytest.mark.parametrize('registry_shape', ['table'], indirect=True)
+def test_original_cut_context_restores_installed_revision_and_epoch(tmp_path, monkeypatch, registry_shape):
+    from storage import importer
+    from tests.fixtures.registry_positions import parent_writer_context
+
+    graph = ScriptDirectory.from_config(migrations.alembic_config())
+    head = graph.get_current_head()
+    expected = (head, migrations.declared_compatibility_epoch(graph, {head}))
+    with parent_writer_context(monkeypatch, tmp_path, through_cut=True):
+        assert head != '20261201_0107'
+        assert (importer._installed_schema_revision(), importer._installed_schema_epoch()) == ('20261201_0107', 4)
+    # A same-epoch successor must still recompute the cached epoch on the restored graph.
+    assert importer._installed_schema_epoch.cache_info().currsize == 0
+    assert (importer._installed_schema_revision(), importer._installed_schema_epoch()) == expected
+
+
+@pytest.mark.parametrize('registry_shape', ['installed', 'table'], indirect=True)
 @pytest.mark.parametrize('existing', [False, True], ids=['fresh', 'existing-parent'])
 @pytest.mark.parametrize('requested', ['head', 'explicit-cut'])
-def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing):
+def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing, registry_shape):
+    _check_bare_candidate(tmp_path, requested, existing, registry_shape)
+
+
+@pytest.mark.parametrize('registry_shape', ['table'], indirect=True)
+def test_bare_parent_check_detects_missing_table_checker_regression(tmp_path, monkeypatch, registry_shape):
+    monkeypatch.setattr(migrations, '_compatible_schema_problem', lambda *a, **kw: None)
+    with pytest.raises(pytest.fail.Exception, match=r'DID NOT RAISE.*ServiceUpdatePending'):
+        _check_bare_candidate(tmp_path, 'head', True, registry_shape)
+
+
+def _check_bare_candidate(tmp_path, requested, existing, registry_shape):
     db = tmp_path / 'state' / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     cut = device_boundary(graph)
     assert cut is not None and isinstance(cut.down_revision, str)
     if existing:
         migrations.run_migrations(db, revision=cut.down_revision)
-    migrations.run_migrations(db, revision=cut.revision if requested == 'explicit-cut' else requested)
+    from contextlib import nullcontext
+    from tests.fixtures.registry_positions import ordinary_parent_open
+    target = cut.revision if requested == 'explicit-cut' else requested
+    with ordinary_parent_open(db, shape=registry_shape, unchanged=(db,), first_open=True) if existing else nullcontext():
+        migrations.run_migrations(db, revision=target)
     with closing(sqlite3.connect(db)) as conn:
         stamp = cut.down_revision if existing else cut.revision if requested == 'explicit-cut' else graph.get_current_head()
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(stamp,)]
@@ -32,8 +64,9 @@ def test_bare_candidate_opens_only_fresh_at_head(tmp_path, requested, existing):
             assert json.loads(receipt[0])['phase'] == 'uninspected'
         assert bool(conn.execute("SELECT 1 FROM sqlite_schema WHERE name GLOB 'device_sealed_*'").fetchone()) is not existing
         before = list(conn.iterdump())
-    decision = migrations.run_migrations(db, revision=cut.revision if requested == 'explicit-cut' else requested)
-    assert decision.backup_revisions is None
+    with ordinary_parent_open(db, shape=registry_shape, unchanged=(db,)) if existing else nullcontext():
+        decision = migrations.run_migrations(db, revision=target)
+        assert decision.backup_revisions is None
     assert not (db.parent / 'mobile').exists()
     assert not (db.parent / 'backups').exists()
     with closing(sqlite3.connect(db)) as conn:
@@ -61,7 +94,7 @@ def test_cli_stamp_inspection_opens_existing_registry_read_only(tmp_path, monkey
     assert cli._current_sqlite_revision() is None and not path.exists()
 
 
-def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path):
+def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path, original_cut_graph):
     db = tmp_path / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     parent = graph.get_revision(device_boundary(graph).down_revision)
@@ -75,13 +108,9 @@ def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path):
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(previous,)]
 
 
-def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypatch):
-    import shutil
-
+def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, original_cut_graph):
     db = tmp_path / 'vibe.sqlite'
-    graph_dir = tmp_path / 'alembic'
-    shutil.copytree(migrations.alembic_dir(), graph_dir, ignore=shutil.ignore_patterns('__pycache__'))
-    monkeypatch.setattr(migrations, 'alembic_dir', lambda: graph_dir)
+    graph_dir = original_cut_graph
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     cut = device_boundary(graph)
     assert cut is not None
@@ -428,7 +457,7 @@ def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry, releas
 
 
 @pytest.mark.parametrize('read_only', [False, True])
-def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, monkeypatch, read_only):
+def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, monkeypatch, read_only, original_cut_graph):
     from sqlalchemy import event
 
     from config import paths
@@ -497,7 +526,7 @@ def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_
         dispose_cached_sqlite_engines(db)
 
 
-def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path, monkeypatch):
+def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path, monkeypatch, original_cut_graph):
     from config import paths
     from core.mobile_health_contract import MobileError
     from storage import device_cutover as cut

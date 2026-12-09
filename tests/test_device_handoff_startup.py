@@ -378,22 +378,25 @@ with main._shipping_preparation() as prepare:
     pytest.param('in-census', 'installed', id='in-census'),
     pytest.param('before-repair', 'installed', id='before-repair'),
     pytest.param('before-repair', 'table', id='before-repair-table-successor'),
+    pytest.param('before-repair', 'column', id='before-repair-column-successor'),
+    pytest.param('before-repair', 'index', id='before-repair-index-only-successor'),
     pytest.param('after-repair', 'installed', id='after-repair'),
 ], indirect=['registry_shape'])
 def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monkeypatch, when, registry_shape, released_device_data):
     import main
 
     from storage import migrations
-    from storage.device_migration_target import device_boundary
+    from tests.fixtures.registry_positions import assert_refusal_preserved_database, parent_should_refuse, sqlite_file_snapshot
 
     config, path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
-    before_health = private.read_bytes()
-    graph = migrations._script_directory(migrations.alembic_config(path))
-    refused = when == 'before-repair' and graph.get_current_head() != device_boundary(graph).revision
-    before_registry = path.read_bytes() if refused else None
+    before_health = sqlite_file_snapshot(private)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    refused = when == 'before-repair' and parent_should_refuse(registry_shape)
+    before_registry = sqlite_file_snapshot(path) if refused else None
+    if refused:
+        assert set(before_registry) == {path.name}
     lock = runtime.get_service_lock_path()
     pid = paths.get_runtime_pid_path()
     successor_pid = str(fake_pid())
@@ -421,6 +424,7 @@ def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monk
             if refused:
                 with pytest.raises(migrations.ServiceUpdatePending) as pending:
                     prepare(config)
+                assert_refusal_preserved_database(path, before_registry)
                 assert pending.value.code == 'service_update_pending'
                 assert not hasattr(prepare, 'device_storage')
             else:
@@ -431,9 +435,7 @@ def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monk
     finally:
         runtime.release_service_instance_lock(verify_owner=True)
     assert pid.read_text() == successor_pid and lock.read_text() == 'successor-generation'
-    if refused:
-        assert path.read_bytes() == before_registry
-    assert private.read_bytes() == before_health
+    assert sqlite_file_snapshot(private) == before_health
     assert not list(private.parent.glob('baseline-*'))
     if when == 'before-repair':
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:

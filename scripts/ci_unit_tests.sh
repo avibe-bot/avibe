@@ -92,9 +92,9 @@ faulthandler.enable(file=diagnostics)
 faulthandler.dump_traceback_later(int(sys.argv.pop(1)), file=diagnostics, exit=True)
 import pytest
 from scripts.ci_pytest_metrics import FileMetrics
-metrics = FileMetrics(sys.argv[1], started_at)
-exit_code = pytest.main(sys.argv[1:], plugins=[metrics])
-metrics.emit(diagnostics, int(exit_code))
+with FileMetrics(sys.argv[1], started_at) as metrics:
+    exit_code = pytest.main(sys.argv[1:], plugins=[metrics])
+    metrics.emit(diagnostics, int(exit_code))
 sys.exit(exit_code)
 ')
 
@@ -109,6 +109,9 @@ select_unit_test_files() {
 plan=$(mktemp) || exit 1
 trap 'rm -f "$plan"' EXIT
 select_unit_test_files > "$plan" || { echo 'Unit file planning failed' >&2; exit 1; }
+# Clear any outer TIA selection before running pytest so tests that launch
+# nested planners/runners against temp repos do not inherit outer paths.
+unset CI_UNIT_TEST_SELECTED_FILES
 planned=$(wc -l < "$plan") || exit 1
 if [ "$planned" -eq 0 ]; then echo 'Empty unit file plan' >&2; exit 1; fi
 passed=0

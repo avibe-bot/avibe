@@ -97,7 +97,8 @@ from core.services.agent_steering import (
     result as steer_result,
 )
 from core.backend_failure import emit_backend_failure
-from core.agent_output import Narration, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
+from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
+from storage.agent_session_rows import is_bot_session
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
@@ -145,6 +146,7 @@ from storage.agent_transcript import (
 )
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_events, agent_runs, agent_sessions, agents, message_deliveries, messages, session_turns
+from storage.payload_blobs import hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.i18n import t as i18n_t
 
@@ -233,6 +235,8 @@ class _Run:
     committed_display: Optional[str] = None
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
     accepted_steers: set[str] = field(default_factory=set)
+    accepted_input_ids: set[str] = field(default_factory=set)
+    steer_admission: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Automatic continuations in this failure episode. Success resets both fields;
     # the initial call is not counted. One proxy reserve may spend the final slot
     # beyond the normal cap, but never reopens the native window.
@@ -455,6 +459,7 @@ class VibeyAgent(BaseAgent):
             if transcript_resume
             else None
         )
+        pending_retried = False
         while agent_input is not None:
             if turn.stop_requested:
                 # A Stop acknowledged before this run could abort: no run starts. An input
@@ -495,6 +500,19 @@ class VibeyAgent(BaseAgent):
                     continue
                 # Stop/backoff exhaustion ended the continuation we deferred T3 for.
                 await self._resume(runtime)
+            if not pending_retried and await self._can_redeliver_pending(turn):
+                # T3 admits only untouched inputs. A transcript resume uses
+                # their original IDs and the already committed tool results.
+                resume_turn_inputs = await self._admit_returned_inputs(turn)
+                if resume_turn_inputs and not turn.stop_requested:
+                    pending_retried = True
+                    self._log_failure(turn, "error", turn.cause.kind, turn.cause.origin, turn.cause.message)
+                    await emit_output(
+                        self.controller, context, Notice(error_text(turn.cause.kind, self._language()))
+                    )
+                    turn.reason = turn.cause = None
+                    transcript_resume = True
+                    continue
             agent_input = await self._continuing_input(turn)
         if self._cut_by_service_stop(turn):
             # Stopping the service (its Model Hub gateway first) ended this run, not
@@ -1032,9 +1050,13 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.exception("Vibey could not prepare a steer for Session %s", request.target_session_id)
             return steer_result(SteerOutcome.REFUSED, reason="preparation_failed")
-        if run.agent is not None and await run.agent.steer(AgentInput(message_id, message)):
-            run.accepted_steers.add(request.attempt_id)
-            return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
+        async with run.steer_admission:
+            if message_id in run.accepted_input_ids or (
+                run.agent is not None and await run.agent.steer(AgentInput(message_id, message))
+            ):
+                run.accepted_input_ids.add(message_id)
+                run.accepted_steers.add(request.attempt_id)
+                return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
         return steer_result(SteerOutcome.REFUSED, reason="run_closed")
 
     def reconciliation_steer_target(self, request: SteerReconcileRequest) -> ActiveSteerTarget:
@@ -1692,6 +1714,23 @@ class VibeyAgent(BaseAgent):
             await self.store.consume_input(run.session_id, item.message_id, item.message)
         run.reason = None
         return pending[-1]
+
+    async def _can_redeliver_pending(self, run: _Run) -> bool:
+        """Only a definite pre-output failure may grant a new send for untouched Bot inputs."""
+        if (
+            run.stop_requested or self._service_stopping(run) or run.final_row or run.reason != "error"
+            or run.cause is None or not run.cause.pending_input_retry
+        ):
+            return False
+
+        def bot() -> bool:
+            with self._engine.connect() as conn:
+                return is_bot_session(conn, run.session_id)
+
+        if not await asyncio.to_thread(bot):
+            return False
+        entries = (await self.store.load_for_run(run.session_id)).entries
+        return not open_tool_calls(entries)
 
     async def _admit_returned_inputs(self, run: _Run, *, defer_continuation: bool = False) -> tuple[int, ...]:
         """Inputs a stopped or failed run accepted but did not consume enter the context (T3).
@@ -2580,9 +2619,11 @@ class VibeyAgent(BaseAgent):
     def _committed_tool_result(self, event_id: str) -> Optional[ToolResultMessage]:
         """The tool result a ``ToolFinished`` names: one row, by primary key."""
         with self._engine.connect() as conn:
-            raw = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == event_id)).scalar()
-        if not raw:
-            return None
+            with conn.begin_nested():
+                raw = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == event_id)).scalar()
+                if not raw:
+                    return None
+                raw = hydrate_tool_result(conn, raw)
         payload = json.loads(raw) or {}
         message = message_from_dict(payload.get("message") or {})
         if isinstance(message, ToolResultMessage) and message.hosted is not None:
@@ -2944,4 +2985,3 @@ def _json_object(raw: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
-

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from sqlalchemy import Integer, and_, case, cast, func, or_, select, union, update
+from sqlalchemy import Integer, and_, case, cast, func, literal, or_, select, union, union_all, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
@@ -1720,12 +1720,22 @@ def _open_turn_for_session(session_id: str):
     """A durable Turn of the session that has not settled: one is starting, running,
     or queued to start on the backend it was claimed for."""
 
-    return (
+    sid = str(session_id)
+    live = (
         select(session_turns.c.id)
-        .where(session_turns.c.session_id == str(session_id))
-        .where(session_turns.c.state != "terminal")
-        .limit(1)
+        .where(session_turns.c.session_id == sid)
+        .where(
+            session_turns.c.state.in_(
+                [literal("starting", literal_execute=True), literal("active", literal_execute=True)]
+            )
+        )
     )
+    waiting = (
+        select(session_turns.c.id)
+        .where(session_turns.c.session_id == sid)
+        .where(session_turns.c.state == literal("waiting", literal_execute=True))
+    )
+    return union_all(live, waiting).limit(1)
 
 
 def _backend_for_agent_name(conn: Connection, agent_name: str) -> str:
@@ -1871,12 +1881,15 @@ def count_bound_resources(conn: Connection, session_id: str) -> dict[str, int]:
     broader than the owner-first banner projection so the archive preview matches
     teardown and no Task survives with a dead execution target.
     """
-    from storage.background import scheduled_definition_reclaimable_by_session_expression
+    from storage.background import (
+        definition_bound_to_session_expression,
+        scheduled_definition_reclaimable_by_session_expression,
+    )
 
     definition_binding = or_(
         and_(
             run_definitions.c.definition_type == "watch",
-            run_definitions.c.session_id == session_id,
+            definition_bound_to_session_expression(session_id),
         ),
         and_(
             run_definitions.c.definition_type == "scheduled",
@@ -2034,7 +2047,10 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
     # not soft-deleted to count as ongoing background work for the session. The
     # Task owner expression is shared with the Harness session filter so a
     # row remains discoverable after the banner navigates to that filtered page.
-    from storage.background import scheduled_definition_owned_by_session_expression
+    from storage.background import (
+        definition_bound_to_session_expression,
+        scheduled_definition_owned_by_session_expression,
+    )
 
     definition_rows = (
         conn.execute(
@@ -2052,7 +2068,7 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
                 or_(
                     and_(
                         run_definitions.c.definition_type == "watch",
-                        run_definitions.c.session_id == session_id,
+                        definition_bound_to_session_expression(session_id),
                     ),
                     and_(
                         run_definitions.c.definition_type == "scheduled",

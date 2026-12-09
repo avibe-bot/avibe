@@ -30,6 +30,7 @@ from tests.e2e.test_model_hub_service_acceptance import (
     _free_port,
 )
 from tests.fixtures.released_desktop_device_seed import (
+    DEVICE_CUT_REVISION,
     seed_released_home,
     verify_post_move_summary,
 )
@@ -358,6 +359,71 @@ class DesktopBundledService(_Service):
         }
 
 
+_INSTALLED_HEAD_PROBE = (
+    "import json, sys\n"
+    "from alembic.script import ScriptDirectory\n"
+    "from storage import migrations\n"
+    "script = ScriptDirectory.from_config(migrations.alembic_config())\n"
+    "heads = list(script.get_heads())\n"
+    "if len(heads) != 1:\n"
+    "    raise SystemExit(f'Expected exactly one installed Alembic head, got {heads!r}')\n"
+    "head = script.get_current_head()\n"
+    "if not isinstance(head, str) or head != heads[0]:\n"
+    "    raise SystemExit(f'Unexpected installed Alembic head {head!r} vs {heads!r}')\n"
+    "cut = sys.argv[1]\n"
+    "chain = [rev.revision for rev in script.iterate_revisions(head, 'base')]\n"
+    "print(json.dumps({'head': head, 'has_cut': cut in chain}))\n"
+)
+
+
+def read_installed_migration_head(
+    bundle: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    timeout: float = 30.0,
+) -> str:
+    """Query the bundled runtime's own Alembic head and verify the device cut is on its chain.
+
+    Runs the bundled interpreter in isolated mode (`-I -B`, no project path) so the answer
+    always matches the build that performed the move (whether packaged or wheel-overlaid),
+    and inspects only the installed migration graph without opening any Avibe home.
+    """
+    if env is None:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not (k.upper().startswith("PYTHON") if os.name == "nt" else k.startswith("PYTHON"))
+        }
+    probe = subprocess.run(
+        [str(bundle["python"]), "-I", "-B", "-c", _INSTALLED_HEAD_PROBE, DEVICE_CUT_REVISION],
+        env=env,
+        cwd=cwd or bundle["root"],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout or "").strip()
+        raise RuntimeError(
+            f"Failed to read installed Alembic head from bundled runtime (rc={probe.returncode}): {detail}"
+        )
+    try:
+        payload = json.loads(probe.stdout.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid installed Alembic head payload: {probe.stdout!r}") from exc
+    head = payload.get("head") if isinstance(payload, dict) else None
+    has_cut = payload.get("has_cut") if isinstance(payload, dict) else None
+    if not isinstance(head, str) or not head.strip():
+        raise RuntimeError(f"Missing installed Alembic head in payload: {payload!r}")
+    if has_cut is not True:
+        raise RuntimeError(
+            f"Installed migration head {head!r} does not contain device cut {DEVICE_CUT_REVISION}"
+        )
+    return head
+
+
 def run_acceptance(
     runtime_root: Path,
     backends_root: Path,
@@ -366,9 +432,11 @@ def run_acceptance(
     released_wheel: Path | None = None,
 ) -> None:
     bundle = load_bundled_runtime(runtime_root)
+    expected_revision = read_installed_migration_head(bundle)
     print(
         f"Loaded Desktop bundled runtime: version={bundle['runtime_version']}, "
-        f"runtime_id={bundle['runtime_id'][:16]}..., python=python\\python.exe (non-venv)",
+        f"runtime_id={bundle['runtime_id'][:16]}..., installed_alembic_head={expected_revision}, "
+        "python=python\\python.exe (non-venv)",
         flush=True,
     )
 
@@ -456,7 +524,7 @@ def run_acceptance(
                 flush=True,
             )
 
-            verify_post_move_summary(avibe_home, before_summary)
+            verify_post_move_summary(avibe_home, before_summary, expected_revision=expected_revision)
         except BaseException:
             if started_once:
                 try:

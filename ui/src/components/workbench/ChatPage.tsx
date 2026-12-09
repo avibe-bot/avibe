@@ -124,6 +124,7 @@ import {
   isArchiveSessionKeydown,
 } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
+import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import {
   loadRestoredLatestWindow,
   useChatFind,
@@ -348,6 +349,10 @@ const TAKEBACK_WINDOW_MS = 250;
 // its own momentum goes on (measured on iOS 27). One this soon after our last
 // write does not end the platform's scrolling.
 const SCROLLEND_AFTER_WRITE_MS = 100;
+// Maximum downward scrollTop clamp (px) caused by non-user layout shrinkage
+// (e.g. WebKit sub-pixel rounding or ChatImage.onLoad aspect-ratio re-measure)
+// that may precede content growth without counting as upward reader input.
+const SHRINK_CLAMP_MAX_PX = 24;
 // The way back to the latest message (the down-arrow) is a short glide the
 // reader can see, not a cut: GLIDE_TO_LATEST_MIN_MS for a short way, up to
 // GLIDE_TO_LATEST_MAX_MS for GLIDE_TO_LATEST_SCREENS screens, slowing as it
@@ -729,6 +734,24 @@ export const ChatPage: React.FC = () => {
   // reconnect/auth refreshes so an already visible chat stays visible.
   const [hydratedTranscriptSessionId, setHydratedTranscriptSessionId] = useState<string | null>(null);
   const [failedBootstrapSessionId, setFailedBootstrapSessionId] = useState<string | null>(null);
+  // Frozen once per visit from the initial bootstrap (before mark-read clears the
+  // server's read_at). Leaving the route or switching to another Session drops it;
+  // backgrounding the App or opening an overlay preserves it.
+  const [visitUnread, setVisitUnread] = useState<{
+    sessionId: string;
+    firstUnreadMessageId: string;
+    count: number;
+  } | null>(null);
+  const visitUnreadCapturedSessionRef = useRef<string | null>(null);
+  const [bootstrapUnreadPendingClear, setBootstrapUnreadPendingClear] = useState(0);
+  const [unreadJumpTarget, setUnreadJumpTarget] = useState<string | null>(null);
+  const [unreadJumpLoading, setUnreadJumpLoading] = useState(false);
+  const unreadJumpGenerationRef = useRef(0);
+  const cancelPendingUnreadJump = useCallback(() => {
+    unreadJumpGenerationRef.current += 1;
+    setUnreadJumpTarget(null);
+    setUnreadJumpLoading(false);
+  }, []);
   // The route whose failed bootstrap said the chat is gone or not readable.
   const [unavailableSessionId, setUnavailableSessionId] = useState<string | null>(null);
   // Ask Vibey (desktop shell) puts a selection into this composer. Unlike the
@@ -1245,7 +1268,7 @@ export const ChatPage: React.FC = () => {
   const projectsTree = useContext(WorkbenchProjectsContext);
   const paintChatSnapshot = useCallback((snapshot: ChatSnapshot, partial: boolean) => {
     // A chat remembered on its Show Page reopens there: no transcript flash first.
-    if (!showChatSignal && readChatViewMode(snapshot.session.id) === 'show-page') return false;
+    if (!showChatSignal && !openedFromNotification && readChatViewMode(snapshot.session.id) === 'show-page') return false;
     setMessages((prev) => (prev.length === 0 ? snapshot.messages : prev));
     setOlderCursor((prev) => prev ?? snapshot.next_before_id);
     if (liveRowRouteRef.current !== snapshot.session.id) {
@@ -1275,7 +1298,7 @@ export const ChatPage: React.FC = () => {
       setMessageFontSize(normalizeChatMessageFontSize(snapshot.chat_message_font_size ?? undefined));
     }
     return true;
-  }, [showChatSignal, installServerSession, projectsTree, capabilities.can_chat]);
+  }, [showChatSignal, openedFromNotification, installServerSession, projectsTree, capabilities.can_chat]);
   // What the lists say about a chat (chatListSeed), for a chat opened with no
   // cached copy as recent: its row from the Projects tree, else from its Inbox
   // row and its Bot, and from the Inbox row its newest message.
@@ -1897,9 +1920,10 @@ export const ChatPage: React.FC = () => {
     async (options?: ReloadLatestWindowOptions): Promise<boolean> => {
       if (!sessionId) return false;
       // Non-Find callers (Jump to latest, send, retry, deep-link) take ownership of the
-      // live tail: retire any pending Find around_id or restore work immediately.
+      // live tail: retire any pending Find or unread around_id work immediately.
       if (!options?.isCancelled) {
         cancelFindForSendRef.current?.();
+        cancelPendingUnreadJump();
       }
       const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
       try {
@@ -1926,7 +1950,7 @@ export const ChatPage: React.FC = () => {
         return false;
       }
     },
-    [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead],
+    [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, cancelPendingUnreadJump],
   );
 
   const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
@@ -2330,6 +2354,26 @@ export const ChatPage: React.FC = () => {
         setOlderCursor(bootstrap.next_before_id ?? null);
         setHistoricalWindow(false);
       }
+      if (visitUnreadCapturedSessionRef.current !== sessionId) {
+        visitUnreadCapturedSessionRef.current = sessionId;
+        const canMarkRead = Boolean(bootstrap.capabilities?.can_chat);
+        const unreadCount = canMarkRead && typeof bootstrap.unread_count === 'number' && bootstrap.unread_count > 0
+          ? bootstrap.unread_count
+          : 0;
+        const firstUnreadId = canMarkRead
+          && unreadCount > 0
+          && typeof bootstrap.first_unread_message_id === 'string'
+          && bootstrap.first_unread_message_id
+          ? bootstrap.first_unread_message_id
+          : null;
+        if (firstUnreadId && unreadCount > 0) {
+          setVisitUnread({ sessionId, firstUnreadMessageId: firstUnreadId, count: unreadCount });
+          setBootstrapUnreadPendingClear(unreadCount);
+        } else {
+          setVisitUnread(null);
+          setBootstrapUnreadPendingClear(0);
+        }
+      }
       setHydratedTranscriptSessionId(sessionId);
       setFailedBootstrapSessionId(null);
       if (claimQueueSnapshot()) {
@@ -2443,6 +2487,12 @@ export const ChatPage: React.FC = () => {
     setMessages([]);
     setHydratedTranscriptSessionId(null);
     setFailedBootstrapSessionId(null);
+    visitUnreadCapturedSessionRef.current = null;
+    setVisitUnread(null);
+    setBootstrapUnreadPendingClear(0);
+    unreadJumpGenerationRef.current += 1;
+    setUnreadJumpTarget(null);
+    setUnreadJumpLoading(false);
     deepLinkWindowHandledRef.current = false;
     deepLinkWindowShownRef.current = null;
     setOlderCursor(null);
@@ -2773,9 +2823,10 @@ export const ChatPage: React.FC = () => {
       // feature; the backend enqueues it (202) instead of refusing.
       const ready = (attachments ?? []).filter((a) => a.status === 'ready');
       if (!sessionId || (!text.trim() && ready.length === 0)) return;
-      // Retire any pending Find navigation or close-time restore at the shared send
+      // Retire any pending Find or unread navigation at the shared send
       // boundary (covering composer submit, quick-reply clicks, and voice sends).
       cancelFindForSendRef.current?.();
+      cancelPendingUnreadJump();
       const refs = references ?? [];
       const content =
         ready.length > 0 || refs.length > 0
@@ -3051,6 +3102,7 @@ export const ChatPage: React.FC = () => {
       sessionId,
       api,
       cancelPendingDraftSave,
+      cancelPendingUnreadJump,
       appendMessage,
       addPendingSend,
       movePendingSend,
@@ -3208,7 +3260,7 @@ export const ChatPage: React.FC = () => {
       setShowPageViewResolved(true);
       return;
     }
-    if (showChatSignal || deepLinkMessageId || readChatViewMode(sid) !== 'show-page') {
+    if (showChatSignal || deepLinkMessageId || openedFromNotification || readChatViewMode(sid) !== 'show-page') {
       showPageRestoreAttemptRef.current = sid;
       setShowPageViewResolved(true);
       return;
@@ -3225,7 +3277,7 @@ export const ChatPage: React.FC = () => {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, openShowPage, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, openShowPage, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages
@@ -3515,13 +3567,33 @@ export const ChatPage: React.FC = () => {
       setSearchParams(next, { replace: true });
     };
 
+    // Deep-link jump takes ownership of the transcript: retire any pending Find or unread navigation.
+    cancelFindForSendRef.current?.();
+    cancelPendingUnreadJump();
+
+    // A notification tap (?from=notification) always lands on the latest
+    // message and stays pinned to the tail, even when newer rows arrived after
+    // the notified message. Centering on a specific message is reserved for
+    // explicit message links (in-app Search, mentions, shared links).
+    if (openedFromNotification) {
+      if (historicalWindowRef.current) {
+        void reloadLatestMessages().then((installed) => {
+          if (installed && requestSessionId === sessionIdRef.current) {
+            setSentRowFollow((n) => n + 1);
+          }
+        });
+      } else {
+        setSentRowFollow((n) => n + 1);
+      }
+      clearParam();
+      return;
+    }
+
     // Already loaded → jump directly, no fetch. Read the CURRENT transcript via
     // the ref so this effect doesn't depend on ``messages`` (an SSE/reconcile
     // update would otherwise re-run it, and its cleanup would cancel the
     // in-flight around-fetch — dropping the fetched window so ``msg`` never
     // scrolls/clears) (Codex P2).
-    // Deep-link jump takes ownership of the transcript: retire any pending Find navigation.
-    cancelFindForSendRef.current?.();
     if (messagesRef.current.some((m) => m.id === targetMsg)) {
       setJumpTarget(targetMsg);
       startHighlight(targetMsg);
@@ -3604,7 +3676,7 @@ export const ChatPage: React.FC = () => {
     // window is dropped and ``?msg`` stays unhandled (Codex P2). The closure
     // still reads ``session`` for the ``!session`` / ``session.id !== sessionId``
     // readiness checks; it only needs to re-run when the id changes.
-  }, [api, deepLinkMessageId, loading, selectChatView, session?.id, sessionId, setSearchParams, startHighlight, isChatSnapshotPainted, reloadLatestMessages]);
+  }, [api, cancelPendingUnreadJump, deepLinkMessageId, loading, openedFromNotification, selectChatView, session?.id, sessionId, setSearchParams, startHighlight, isChatSnapshotPainted, reloadLatestMessages]);
 
   // Re-arm the jump guard once ``?msg=`` is gone. ``clearParam`` (above) nulls
   // the param after handling, so without this re-selecting the SAME search hit
@@ -3651,7 +3723,7 @@ export const ChatPage: React.FC = () => {
     if (!canMarkConversationRead({
       pageActive: pagePresented,
       routeSurfaceActive,
-      sessionReady: !loading && session?.id === sessionId,
+      sessionReady: !loading && session?.id === sessionId && hydratedTranscriptSessionId === sessionId,
       viewResolved: showPageViewResolved,
       historicalWindow,
       showPageActive,
@@ -3660,7 +3732,8 @@ export const ChatPage: React.FC = () => {
       refusedReadRef.current = null;
       return;
     }
-    const count = sessionId ? unreadBySession[sessionId] ?? 0 : 0;
+    const inboxCount = sessionId ? unreadBySession[sessionId] ?? 0 : 0;
+    const count = Math.max(inboxCount, bootstrapUnreadPendingClear);
     if (!sessionId || count <= 0) {
       refusedReadRef.current = null;
       return;
@@ -3669,14 +3742,19 @@ export const ChatPage: React.FC = () => {
     if (refused?.sessionId === sessionId && refused.count === count) return;
     void markInboxRead(sessionId).then((applied) => {
       if (!applied) refusedReadRef.current = { sessionId, count };
-      else if (refusedReadRef.current?.sessionId === sessionId) refusedReadRef.current = null;
+      else {
+        if (refusedReadRef.current?.sessionId === sessionId) refusedReadRef.current = null;
+        setBootstrapUnreadPendingClear(0);
+      }
     });
   }, [
     sessionId,
     unreadBySession,
+    bootstrapUnreadPendingClear,
     markInboxRead,
     loading,
     session?.id,
+    hydratedTranscriptSessionId,
     showPageViewResolved,
     historicalWindow,
     pagePresented,
@@ -3686,6 +3764,44 @@ export const ChatPage: React.FC = () => {
     foregroundAppWindowId,
     canChat,
   ]);
+
+  const handleJumpToUnread = useCallback(() => {
+    const targetId = visitUnread && visitUnread.sessionId === sessionId
+      ? visitUnread.firstUnreadMessageId
+      : null;
+    if (!sessionId || !targetId) return;
+    const reqSessionId = sessionId;
+    const gen = ++unreadJumpGenerationRef.current;
+    if (messagesRef.current.some((m) => m.id === targetId)) {
+      setUnreadJumpTarget(targetId);
+      return;
+    }
+    setUnreadJumpLoading(true);
+    const claimSnapshot = beginTranscriptSnapshotRead(reqSessionId);
+    void (async () => {
+      try {
+        const res = await api.listSessionMessages(reqSessionId, { aroundId: targetId, cache: false });
+        if (reqSessionId !== sessionIdRef.current || gen !== unreadJumpGenerationRef.current) return;
+        const windowRows = res.messages.filter(isTranscriptMessage);
+        if (windowRows.length === 0) return;
+        if (claimSnapshot()) {
+          setMessages(windowRows);
+          const reachesHistoricalWindow = Boolean(res.next_after_id);
+          setOlderCursor(res.next_before_id ?? null);
+          setHistoricalWindow(reachesHistoricalWindow);
+          setUnreadJumpTarget(targetId);
+        }
+      } catch (err) {
+        if (reqSessionId === sessionIdRef.current) {
+          setError(errorMessage(err) ?? t('chat.olderLoadFailed'));
+        }
+      } finally {
+        if (reqSessionId === sessionIdRef.current && gen === unreadJumpGenerationRef.current) {
+          setUnreadJumpLoading(false);
+        }
+      }
+    })();
+  }, [api, beginTranscriptSnapshotRead, sessionId, t, visitUnread]);
 
   // The Workbench canvas creates the session and hands its first message over
   // as router state. Replay it once through the compose path so the agent turn
@@ -4277,9 +4393,19 @@ export const ChatPage: React.FC = () => {
           onLoadOlder={loadOlderMessages}
           needsLatestReload={historicalWindow}
           onReloadLatest={reloadLatestMessages}
-          onJumpToLatest={chatFind.clearSavedReadingPosition}
+          onJumpToLatest={() => {
+            chatFind.clearSavedReadingPosition();
+            cancelPendingUnreadJump();
+          }}
           jumpTarget={jumpTarget}
           onJumpHandled={() => setJumpTarget(null)}
+          unreadDividerMessageId={visitUnread?.sessionId === sessionId ? visitUnread.firstUnreadMessageId : null}
+          unreadJumpCount={visitUnread?.sessionId === sessionId ? visitUnread.count : 0}
+          unreadJumpLoading={unreadJumpLoading}
+          onJumpToUnread={handleJumpToUnread}
+          unreadJumpTarget={unreadJumpTarget}
+          onUnreadJumpHandled={() => setUnreadJumpTarget(null)}
+          unreadHydrated={hydratedTranscriptSessionId === sessionId}
           highlightedId={highlightedId}
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
@@ -5711,6 +5837,20 @@ interface TranscriptProps {
   };
   /** Floating overlay mounted above the scroll viewport (desktop Find bar + loading-older pill). */
   findOverlay?: React.ReactNode;
+  /** First unread message id frozen once per visit (renders UnreadDivider above it). */
+  unreadDividerMessageId?: string | null;
+  /** Frozen unread count for the top-right jump chip (matches the Session badge at open). */
+  unreadJumpCount?: number;
+  /** True while fetching the around_id window for an off-window unread target. */
+  unreadJumpLoading?: boolean;
+  /** Tap handler for the top-right unread jump chip. */
+  onJumpToUnread?: () => void;
+  /** Message id to scroll the unread divider to the top of the viewport for. */
+  unreadJumpTarget?: string | null;
+  /** Called once the unread jump scroll has settled. */
+  onUnreadJumpHandled?: () => void;
+  /** True once the authoritative bootstrap for this session has hydrated messages. */
+  unreadHydrated?: boolean;
 }
 
 // Exported for tests (like ChatHeaderBar / MessageRow / ThinkingBubble below):
@@ -5757,6 +5897,13 @@ export const Transcript: React.FC<TranscriptProps> = ({
   externalScrollRef,
   find,
   findOverlay,
+  unreadDividerMessageId = null,
+  unreadJumpCount = 0,
+  unreadJumpLoading = false,
+  onJumpToUnread,
+  unreadJumpTarget = null,
+  onUnreadJumpHandled,
+  unreadHydrated = false,
 }) => {
   const { t } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
@@ -5832,13 +5979,6 @@ export const Transcript: React.FC<TranscriptProps> = ({
       </div>
     ) : null;
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const setScrollNode = useCallback(
-    (node: HTMLDivElement | null) => {
-      scrollRef.current = node;
-      if (externalScrollRef) externalScrollRef.current = node;
-    },
-    [externalScrollRef],
-  );
   const contentRef = useRef<HTMLDivElement | null>(null);
   // Set just before a programmatic deep-link jump scroll and cleared once it
   // settles. While set, the manual scroll-anchor (captureAnchor + the
@@ -5858,6 +5998,9 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const anchorRef = useRef<ScrollAnchor | null>(null);
   const lastSessionRef = useRef<string | null>(null);
   const [showJump, setShowJump] = useState(false);
+  const [unreadChipVisible, setUnreadChipVisible] = useState(false);
+  const unreadChipDismissedRef = useRef(false);
+  const unreadChipEvaluatedForRef = useRef<string | null>(null);
   // Whether the transcript is actually scrollable. Measured by the same
   // ResizeObserver that owns the anchor restore, so it needs no observer of its
   // own and is fresh in the commit that changes either side of the comparison.
@@ -5895,8 +6038,25 @@ export const Transcript: React.FC<TranscriptProps> = ({
   // a move is theirs.
   const takebackRef = useRef<{ from: number; to: number; at: number } | null>(null);
   const lastWriteAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const pendingWriteScrollEndRef = useRef(false);
   const lastInputAtRef = useRef(Number.NEGATIVE_INFINITY);
   const pinWhenSettledRef = useRef(false);
+  const setScrollNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      const changed = scrollRef.current !== node;
+      scrollRef.current = node;
+      if (externalScrollRef) externalScrollRef.current = node;
+      if (changed) {
+        lastScrollTopRef.current = node ? Math.max(0, node.scrollTop) : 0;
+        takebackRef.current = null;
+        bottomBounceRef.current = false;
+        scrollingRef.current = false;
+        pinWhenSettledRef.current = false;
+        pendingWriteScrollEndRef.current = false;
+      }
+    },
+    [externalScrollRef],
+  );
   const pagingGestureRef = useRef<{
     kind: 'pointer' | 'wheel' | 'touch' | 'keyboard';
     consumed: boolean;
@@ -6097,12 +6257,13 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const renderTranscriptRow = (
     message: WorkbenchMessage,
     index: number,
-    options?: { omitBeforeActivity?: boolean },
+    options?: { omitBeforeActivity?: boolean; omitUnreadDivider?: boolean },
   ) => {
     const before = activity?.enabled && !options?.omitBeforeActivity
       ? activity.beforeAnchor.get(message.id)
       : undefined;
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
+    const showDividerHere = !options?.omitUnreadDivider && unreadDividerMessageId === message.id;
     // A reply keeps the Agent that wrote it, which a switch may have replaced.
     // Never borrow the session's name for a reply marked removed without a
     // per-message snapshot: pass the localized removed-assistant fallback only.
@@ -6117,6 +6278,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         : agentDisplayName;
     return (
       <>
+        {showDividerHere && <UnreadDivider />}
         {before?.map((group) => renderActivityChip(group))}
         <MessageRow
           message={message}
@@ -6224,19 +6386,39 @@ export const Transcript: React.FC<TranscriptProps> = ({
     check();
   }), [isAtRest]);
 
+  // A small downward clamp (e.g. a 1–4 px WebKit aspect-ratio re-measure on
+  // ChatImage.onLoad, or sub-pixel DPR rounding) followed by content growth
+  // leaves scrollTop slightly below lastScrollTopRef while almost the entire
+  // bottomGap is new growth rather than upward scrolling. Treat that as a
+  // clamp, not the reader leaving the tail, when no reader input occurred.
+  const isShrinkClamp = useCallback(
+    (drop: number, gap: number) => (
+      touchesRef.current === 0
+      && !bottomBounceRef.current
+      && !takebackRef.current
+      && lastInputAtRef.current <= lastWriteAtRef.current
+      && drop > 0
+      && drop <= SHRINK_CLAMP_MAX_PX
+      && gap > drop + 1
+    ),
+    [],
+  );
+
   // Every write here is made only when something actually moved: a scroll write
   // that changes nothing still interrupts a touch on iOS.
   const restoreScrollPosition = useCallback(() => {
     const el = scrollRef.current;
-    if (!el || suppressAnchorRef.current || jumpTarget) return;
+    if (!el || suppressAnchorRef.current || jumpTarget || unreadJumpTarget) return;
     const bottomGap = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const drop = lastScrollTopRef.current - el.scrollTop;
     // A browser can move the scroller before it delivers the corresponding
     // scroll event. If a live commit lands in that gap, the ref still says the
     // reader follows the tail and the pinned branch would write the reader
     // back to the bottom. The current position is authoritative here: a gap
     // away from the bottom means the reader has already left the tail.
     if (pinnedRef.current
-      && el.scrollTop + 0.5 < lastScrollTopRef.current
+      && drop > 0.5
+      && !isShrinkClamp(drop, bottomGap)
       && bottomGap > 1
       && !bottomBounceRef.current
       && !takebackRef.current) {
@@ -6258,6 +6440,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
               if (now.scrollHeight - now.clientHeight - now.scrollTop > 0.5) {
                 now.scrollTop = now.scrollHeight;
                 lastWriteAtRef.current = performance.now();
+                pendingWriteScrollEndRef.current = true;
               }
               lastScrollTopRef.current = Math.max(0, now.scrollTop);
             });
@@ -6265,6 +6448,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         } else {
           el.scrollTop = el.scrollHeight;
           lastWriteAtRef.current = performance.now();
+          pendingWriteScrollEndRef.current = true;
         }
       }
     } else {
@@ -6288,6 +6472,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
       const applied = el.scrollTop - before;
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;
+      pendingWriteScrollEndRef.current = true;
       // Held from here: the shift is compensated and must not be again. What
       // the scroll position could not take (a fraction of a device pixel) stays
       // owed, so fractions do not add up over a run of shifts; anything larger
@@ -6319,7 +6504,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
     // A programmatic adjustment must not look like upward input when its
     // queued scroll event is delivered.
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
-  }, [captureAnchor, isAtRest, jumpTarget, pinnedRef, setFollowingTail, whenSettled]);
+  }, [captureAnchor, isAtRest, isShrinkClamp, jumpTarget, pinnedRef, setFollowingTail, whenSettled]);
 
   // Jump to the exact bottom and resume following. Instant, not smooth: a smooth
   // glide emits intermediate scroll events that would flip the pin off mid-flight
@@ -6338,7 +6523,11 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    if (el.scrollHeight - el.clientHeight - el.scrollTop > 0.5) {
+      el.scrollTop = el.scrollHeight;
+      lastWriteAtRef.current = performance.now();
+      pendingWriteScrollEndRef.current = true;
+    }
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
     takebackRef.current = null;
     setFollowingTail(true);
@@ -6520,16 +6709,24 @@ export const Transcript: React.FC<TranscriptProps> = ({
     if (!el) return;
     const now = performance.now();
     lastScrollAtRef.current = now;
-    // The event of a write of ours (nothing moved since) is not the platform scrolling.
-    const ownWrite = el.scrollTop >= 0 && el.scrollTop === lastScrollTopRef.current;
-    if (!ownWrite) scrollingRef.current = true;
-    // If our own tail-pin write's queued scroll event lands after more async
-    // content already grew scrollHeight (e.g. expanded failure details), catch
-    // up to the new bottom instead of mistaking the gap for the reader leaving.
-    const recentOwnWrite = ownWrite
-      && lastWriteAtRef.current > lastInputAtRef.current
-      && now - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS;
-    if (recentOwnWrite && pinnedRef.current) {
+    const preDistance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const drop = lastScrollTopRef.current - el.scrollTop;
+    // The event of a write of ours (nothing moved since, within sub-pixel
+    // WebKit rounding) or a small layout shrink-clamp before late growth with
+    // no user input is not the platform or reader scrolling away from the tail.
+    const ownWrite = el.scrollTop >= 0 && Math.abs(el.scrollTop - lastScrollTopRef.current) <= 0.5;
+    const ownWritePending = ownWrite && lastWriteAtRef.current > lastInputAtRef.current;
+    const shrinkClamp = pinnedRef.current && isShrinkClamp(drop, preDistance);
+    if (!ownWrite && !shrinkClamp) {
+      scrollingRef.current = true;
+      pendingWriteScrollEndRef.current = false;
+    }
+    // If our own tail-pin write's queued scroll event (or a shrink-clamp
+    // preceding async growth) lands after more content already grew
+    // scrollHeight (e.g. images, activity chips, bootstrap, or expanded failure
+    // details), catch up to the new bottom instead of mistaking the gap for the
+    // reader leaving.
+    if ((ownWritePending || shrinkClamp) && pinnedRef.current) {
       restoreScrollPosition();
       return;
     }
@@ -6544,6 +6741,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         && Math.abs(takeback.to - takeback.from) >= 2 && Math.abs(el.scrollTop - takeback.from) < 2) {
         el.scrollTop = takeback.to;
         lastWriteAtRef.current = now;
+        pendingWriteScrollEndRef.current = true;
         lastScrollTopRef.current = Math.max(0, el.scrollTop);
         return;
       }
@@ -6578,6 +6776,17 @@ export const Transcript: React.FC<TranscriptProps> = ({
       : distance <= 1 || (movingDown && distance < 80));
     setFollowingTail(pinned);
     setShowJump(distance > 240 || needsLatestReload);
+    if (unreadChipVisible && !unreadChipDismissedRef.current) {
+      const divider = el.querySelector<HTMLElement>('[data-unread-divider]');
+      if (divider) {
+        const sRect = el.getBoundingClientRect();
+        const dRect = divider.getBoundingClientRect();
+        if (dRect.bottom > sRect.top + 1) {
+          unreadChipDismissedRef.current = true;
+          setUnreadChipVisible(false);
+        }
+      }
+    }
     // Only track an anchor while reading history; following needs none (the bottom
     // is free to grow). Re-capturing here keeps it current as the user scrolls.
     if (pinned) anchorRef.current = null;
@@ -6636,15 +6845,20 @@ export const Transcript: React.FC<TranscriptProps> = ({
     }
   };
 
-  // Open each session pinned to the latest message (instant, no animation) —
-  // opening from the inbox should land on what just arrived.
-  useEffect(() => {
+  // Open each session pinned to the latest message BEFORE the first paint
+  // (instant, no animation) — switching from a scrolled-up chat or opening from
+  // the inbox must never flash an old scrollTop or carry stale scroll/bounce
+  // refs into the new conversation.
+  useLayoutEffect(() => {
     if (lastSessionRef.current === session.id) return;
     lastSessionRef.current = session.id;
     stopGlideToLatest();
     setFollowingTail(true);
     anchorRef.current = null;
     setShowJump(false);
+    unreadChipDismissedRef.current = false;
+    unreadChipEvaluatedForRef.current = null;
+    setUnreadChipVisible(false);
     // Paging state belongs to the session that was open, not to the transcript:
     // the component stays mounted across a switch, so a load that failed in the
     // previous session would otherwise greet the next one with a retry line for
@@ -6654,9 +6868,28 @@ export const Transcript: React.FC<TranscriptProps> = ({
     touchYRef.current = null;
     touchLeftTailRef.current = false;
     pagingGestureRef.current = null;
-    const id = requestAnimationFrame(() => scrollToBottom());
-    return () => cancelAnimationFrame(id);
-  }, [session.id, scrollToBottom, setFollowingTail, stopGlideToLatest]);
+    bottomBounceRef.current = false;
+    scrollingRef.current = false;
+    takebackRef.current = null;
+    pinWhenSettledRef.current = false;
+    pendingWriteScrollEndRef.current = false;
+    lastInputAtRef.current = Number.NEGATIVE_INFINITY;
+    const el = scrollRef.current;
+    lastScrollTopRef.current = el ? Math.max(0, el.scrollTop) : 0;
+    if (!jumpTarget) {
+      scrollToBottom();
+      // If the scroller had no overflow yet at mount (e.g. hidden container or
+      // unmeasured layout), re-check once on the next frame without making a
+      // redundant write when already at the bottom.
+      if (!el || el.scrollHeight <= el.clientHeight) {
+        const id = requestAnimationFrame(() => {
+          if (pinnedRef.current) scrollToBottom();
+        });
+        return () => cancelAnimationFrame(id);
+      }
+    }
+    return undefined;
+  }, [session.id, jumpTarget, pinnedRef, scrollToBottom, setFollowingTail, stopGlideToLatest]);
 
   // Deep-link jump (P5): once ChatPage has put the target message into
   // ``messages`` (either it was already loaded or the around-window was fetched
@@ -6717,6 +6950,88 @@ export const Transcript: React.FC<TranscriptProps> = ({
     captureAnchor,
     onJumpHandled,
     scrollToBottom,
+    setFollowingTail,
+    stopGlideToLatest,
+  ]);
+
+  const evaluateUnreadChip = useCallback(() => {
+    const evalKey = unreadHydrated && unreadDividerMessageId && unreadJumpCount > 0 && !jumpTarget
+      ? `${session.id}:${unreadDividerMessageId}`
+      : null;
+    if (!evalKey || unreadChipDismissedRef.current || unreadChipEvaluatedForRef.current === evalKey) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const divider = el.querySelector<HTMLElement>('[data-unread-divider]');
+    if (!divider) {
+      // First unread lies outside the loaded tail window, so it sits above the viewport.
+      unreadChipEvaluatedForRef.current = evalKey;
+      setUnreadChipVisible(true);
+      return;
+    }
+    const sRect = el.getBoundingClientRect();
+    if (sRect.height <= 0) return;
+    const dRect = divider.getBoundingClientRect();
+    unreadChipEvaluatedForRef.current = evalKey;
+    if (dRect.top < sRect.top - 1) {
+      setUnreadChipVisible(true);
+    } else {
+      unreadChipDismissedRef.current = true;
+      setUnreadChipVisible(false);
+    }
+  }, [jumpTarget, session.id, unreadDividerMessageId, unreadHydrated, unreadJumpCount]);
+
+  const handleUnreadChipClick = useCallback(() => {
+    unreadChipDismissedRef.current = true;
+    setUnreadChipVisible(false);
+    onJumpToUnread?.();
+  }, [onJumpToUnread]);
+
+  // Scroll the frozen unread divider to the top of the transcript viewport (~16px
+  // breathing room) when the user taps the top-right unread jump chip.
+  useEffect(() => {
+    if (!unreadJumpTarget) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const hasTarget = Boolean(
+      el.querySelector('[data-unread-divider]')
+      || el.querySelector(`[data-message-id="${CSS.escape(unreadJumpTarget)}"]`),
+    );
+    if (!hasTarget) return;
+    stopGlideToLatest();
+    let raf2 = 0;
+    suppressAnchorRef.current = true;
+    anchorRef.current = null;
+    const raf1 = requestAnimationFrame(() => {
+      setFollowingTail(false);
+      const target = el.querySelector<HTMLElement>('[data-unread-divider]')
+        ?? el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(unreadJumpTarget)}"]`);
+      if (target) {
+        const sRect = el.getBoundingClientRect();
+        const dRect = target.getBoundingClientRect();
+        const nextTop = Math.max(0, el.scrollTop + (dRect.top - sRect.top) - 16);
+        el.scrollTop = nextTop;
+        lastWriteAtRef.current = performance.now();
+        pendingWriteScrollEndRef.current = true;
+        lastScrollTopRef.current = Math.max(0, el.scrollTop);
+        const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowJump(distance > 240 || needsLatestReloadRef.current);
+      }
+      raf2 = requestAnimationFrame(() => {
+        suppressAnchorRef.current = false;
+        captureAnchor();
+        onUnreadJumpHandled?.();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      suppressAnchorRef.current = false;
+    };
+  }, [
+    unreadJumpTarget,
+    messages,
+    captureAnchor,
+    onUnreadJumpHandled,
     setFollowingTail,
     stopGlideToLatest,
   ]);
@@ -6833,12 +7148,18 @@ export const Transcript: React.FC<TranscriptProps> = ({
     if (pinnedRef.current) restoreScrollPosition();
   });
 
+  // Evaluate once per visit after the initial pin-to-bottom has settled: show
+  // the top-right jump chip only if the unread divider sits above the viewport.
+  useLayoutEffect(() => {
+    evaluateUnreadChip();
+  }, [evaluateUnreadChip, messages]);
+
   // What came in live enters (a sent message from the composer's edge, a reply
   // in place), the conversation gliding up to meet it. Not while a deep link
   // jumps or a skeleton hands over, which bring their own.
   const { afterCommit } = motion;
   useLayoutEffect(() => {
-    afterCommit(isLiveMessage, Boolean(jumpTarget) || skeleton || rowHandover !== undefined);
+    afterCommit(isLiveMessage, Boolean(jumpTarget) || Boolean(unreadJumpTarget) || skeleton || rowHandover !== undefined);
   });
 
   useLayoutEffect(() => {
@@ -6870,13 +7191,14 @@ export const Transcript: React.FC<TranscriptProps> = ({
       // of the anchor branches below so no early return can leave it stale.
       setHistoryOverflows(el.scrollHeight > el.clientHeight + 1);
       restoreScrollPosition();
+      evaluateUnreadChip();
     });
     ro.observe(content);
     // The viewport shrinking under the reader is a resize too: pin-to-bottom has to
     // re-pin and the anchor has to hold, exactly as when the content itself grew.
     ro.observe(el);
     return () => ro.disconnect();
-  }, [empty, restoreScrollPosition]);
+  }, [empty, evaluateUnreadChip, restoreScrollPosition]);
 
   if (empty) {
     // Even with no transcript-visible messages, a session can have pending vault requests —
@@ -6935,8 +7257,14 @@ export const Transcript: React.FC<TranscriptProps> = ({
         data-testid="chat-transcript"
         tabIndex={0}
         onScroll={handleScroll}
+        onLoadCapture={(event) => {
+          if (pinnedRef.current && event.target instanceof HTMLImageElement) restoreScrollPosition();
+        }}
         onScrollEnd={() => {
-          if (performance.now() - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS) return;
+          if (pendingWriteScrollEndRef.current && performance.now() - lastWriteAtRef.current < SCROLLEND_AFTER_WRITE_MS) {
+            pendingWriteScrollEndRef.current = false;
+            return;
+          }
           scrollingRef.current = false;
           bottomBounceRef.current = false;
         }}
@@ -7057,7 +7385,8 @@ export const Transcript: React.FC<TranscriptProps> = ({
           {transcriptItems.flatMap((item) => {
             if (item.kind === 'harnessGroup') {
               const memberIds = item.members.map(({ message }) => message.id);
-              const open = memberIds.some((id) => openGroupIds.has(id) || id === jumpTarget);
+              const open = memberIds.some((id) => openGroupIds.has(id) || id === jumpTarget || id === unreadJumpTarget);
+              const hasCollapsedUnread = !open && Boolean(unreadDividerMessageId && memberIds.includes(unreadDividerMessageId));
               const key = harnessGroupKeys.get(memberIds[0]) ?? memberIds[0];
               const toggle = () => {
                 if (!open) {
@@ -7070,6 +7399,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
                 revealHarnessGroupRef.current = key;
               };
               return [
+                ...(hasCollapsedUnread ? [<UnreadDivider key={`unread-divider:${key}`} />] : []),
                 <HarnessGroupItem
                   key={key}
                   groupKey={key}
@@ -7084,7 +7414,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
               const memberIds = item.members.map(({ message }) => message.id);
               const earlier = item.members.slice(0, -1);
               const latest = item.members[item.members.length - 1];
-              const open = memberIds.some((id) => openNoticeGroupIds.has(id));
+              const open = memberIds.some((id) => openNoticeGroupIds.has(id) || id === unreadDividerMessageId || id === unreadJumpTarget);
               const key = noticeGroupKeys.get(memberIds[0]) ?? `notice-group:${memberIds[0]}`;
               const toggle = () => setNoticeGroupIdsOpen(memberIds, !open);
               // Keep any Activity chip anchored before the run's first notice visible
@@ -7093,12 +7423,17 @@ export const Transcript: React.FC<TranscriptProps> = ({
               const leadingBefore = activity?.enabled
                 ? activity.beforeAnchor.get(earlier[0].message.id)
                 : undefined;
+              const dividerBeforeLeading = unreadDividerMessageId === earlier[0].message.id;
               return [
+                ...(dividerBeforeLeading ? [<UnreadDivider key={`unread-divider:${key}`} />] : []),
                 ...(leadingBefore?.map((group) => renderActivityChip(group)) ?? []),
                 ...(open
                   ? earlier.map(({ message, index }, idx) => (
                       <Fragment key={transcriptRowKey(message)}>
-                        {renderTranscriptRow(message, index, { omitBeforeActivity: idx === 0 })}
+                        {renderTranscriptRow(message, index, {
+                          omitBeforeActivity: idx === 0,
+                          omitUnreadDivider: idx === 0 && dividerBeforeLeading,
+                        })}
                       </Fragment>
                     ))
                   : []),
@@ -7147,6 +7482,15 @@ export const Transcript: React.FC<TranscriptProps> = ({
         </div>
         </div>
       </div>
+      {/* Jump-to-unread: appears at top-right only when the visit's unread divider
+          opens above the viewport. Dismissed on tap or once the divider scrolls in. */}
+      {unreadChipVisible && unreadJumpCount > 0 && !findOverlay && (
+        <UnreadJumpChip
+          count={unreadJumpCount}
+          loading={unreadJumpLoading}
+          onClick={handleUnreadChipClick}
+        />
+      )}
       {/* Jump-to-latest: appears after scrolling up a clear distance, returns to
           the bottom on click. Centered just above the compose bar. */}
       {showJump && (

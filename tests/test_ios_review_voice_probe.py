@@ -389,6 +389,20 @@ def test_entrypoint_emits_only_closed_line_and_state(mode, exit_code, state, det
     assert output.read_text() == f"consent_state={state}\n" if state else not output.exists()
 
 
+def test_entrypoint_preserves_voice_evidence_when_consent_output_cannot_be_written(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path))  # Opening a directory for append fails.
+    monkeypatch.setenv("PRIVATE_DIR", str(tmp_path))
+    monkeypatch.setenv("REHEARSAL_VOICE_PASSWORD", PASSWORD)
+    monkeypatch.setattr(probe, "run_probe", lambda *_: (probe.Outcome("passed", "ok", 200, 16, True), "granted"))
+    assert probe.main() == 1  # Do not authorize the second login.
+    output = capsys.readouterr()
+    voice, diagnostic = output.out.splitlines()
+    assert "result=passed http=200 chars=16 words_match=true" in voice
+    assert voice.endswith("detail=ok")
+    assert diagnostic == "[rehearsal] voice_delivery=github_output"
+    assert output.err == ""
+
+
 def test_synthesis_is_private_bounded_and_has_no_secret_env(tmp_path, monkeypatch):
     monkeypatch.setenv("REHEARSAL_VOICE_PASSWORD", PASSWORD)
     calls = []

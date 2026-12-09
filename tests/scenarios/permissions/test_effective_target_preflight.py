@@ -763,6 +763,7 @@ def test_permissions_028_an_admitted_per_run_target_keeps_the_agent_it_resolved(
 
     after = (state.task_rows() if kind_of_work == "task" else state.watch_rows())[definition_id]
     assert after["session_policy"] == "create_per_run"
+    assert (after["session_id"], after["session_key"]) == (None, "")
     assert BINDING_FOLLOWS_SESSION_METADATA_KEY not in after["metadata"]
     assert after["agent_name"] == state.agent.name
 

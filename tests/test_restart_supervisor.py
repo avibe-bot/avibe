@@ -594,7 +594,7 @@ def test_a_restart_relaunches_the_replaced_runtime_s_desktop_identity(
         monkeypatch.setattr(runtime, "wait_for_service_ready", lambda *args, **kwargs: 222)
         monkeypatch.setattr(install_generations, "collect_install_generations", lambda launcher: None)
         with mock.patch.dict(os.environ):
-            for key in (*_DESKTOP_IDENTITY, "PYTHONDONTWRITEBYTECODE"):
+            for key in (*_DESKTOP_IDENTITY, "PYTHONDONTWRITEBYTECODE", "PYTHONPATH"):
                 os.environ.pop(key, None)
             os.environ.update(launch if caller == "tagged" else terminal)
             rc = restart_supervisor._run_restart_job(job_id="jobidentity", delay_seconds=0, vibe_path=None, trigger="test")

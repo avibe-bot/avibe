@@ -66,36 +66,35 @@ fn local_absolute(path: &Path) -> bool {
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 }
 }
 
+#[cfg(windows)]
+fn is_windows_reserved_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|tail| {
+                tail.chars().count() == 1 && tail.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
+            })
+        })
+}
+
+#[cfg(not(windows))]
+fn is_windows_reserved_device(_name: &str) -> bool {
+    false
+}
+
 fn clean_component(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else { return false };
-    if name.is_empty()
-        || name.ends_with(['.', ' '])
-        || name
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name
             .chars()
             .any(|c| c.is_control() || matches!(c, ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*'))
-    {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        let stem = name
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .trim_end()
-            .to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-            || ["COM", "LPT"].iter().any(|prefix| {
-                stem.strip_prefix(prefix).is_some_and(|tail| {
-                    tail.chars().count() == 1
-                        && tail.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
-                })
-            })
-        {
-            return false;
-        }
-    }
-    true
+        && !is_windows_reserved_device(name)
 }
 
 fn is_link(meta: &Metadata) -> bool {
@@ -414,6 +413,50 @@ pub(super) fn request(view: &Webview, current: &Url, target: &Url, user: bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_file_reference(file: &SavedFile) -> Option<objc2::rc::Retained<objc2_foundation::NSURL>> {
+    use objc2_foundation::NSURL;
+    let reference = NSURL::from_path(&file.path, false, None)?.fileReferenceURL()?;
+    // Finder receives a file identity URL, not a lookup of an
+    // unchecked replacement at the original pathname.
+    let resolved = reference.filePathURL()?.path()?;
+    if Path::new(&resolved.to_string()) != file.path || file.recheck(&file.path, false).is_none() {
+        return None;
+    }
+    Some(reference)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_reveal(file: &SavedFile) -> bool {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::NSArray;
+    let Some(reference) = macos_file_reference(file) else {
+        return false;
+    };
+    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*reference]));
+    true // AppKit does not report whether Finder selected it.
+}
+
+#[cfg(windows)]
+fn platform_reveal(file: &SavedFile) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
+    };
+    let path: Vec<u16> = file.path.as_os_str().encode_wide().chain([0]).collect();
+    let path = PCWSTR(path.as_ptr());
+    unsafe {
+        let item = ILCreateFromPathW(path);
+        if item.is_null() {
+            return false;
+        }
+        let selected = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
+        ILFree(Some(item));
+        selected
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,49 +579,5 @@ mod tests {
             );
             true
         }));
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_file_reference(file: &SavedFile) -> Option<objc2::rc::Retained<objc2_foundation::NSURL>> {
-    use objc2_foundation::NSURL;
-    let reference = NSURL::from_path(&file.path, false, None)?.fileReferenceURL()?;
-    // Finder receives a file identity URL, not a lookup of an
-    // unchecked replacement at the original pathname.
-    let resolved = reference.filePathURL()?.path()?;
-    if Path::new(&resolved.to_string()) != file.path || file.recheck(&file.path, false).is_none() {
-        return None;
-    }
-    Some(reference)
-}
-
-#[cfg(target_os = "macos")]
-fn platform_reveal(file: &SavedFile) -> bool {
-    use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::NSArray;
-    let Some(reference) = macos_file_reference(file) else {
-        return false;
-    };
-    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*reference]));
-    true // AppKit does not report whether Finder selected it.
-}
-
-#[cfg(windows)]
-fn platform_reveal(file: &SavedFile) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        core::PCWSTR,
-        Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
-    };
-    let path: Vec<u16> = file.path.as_os_str().encode_wide().chain([0]).collect();
-    let path = PCWSTR(path.as_ptr());
-    unsafe {
-        let item = ILCreateFromPathW(path);
-        if item.is_null() {
-            return false;
-        }
-        let selected = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
-        ILFree(Some(item));
-        selected
     }
 }

@@ -1,0 +1,1119 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
+/// Pure-Swift step-record contract fixture generator compiled directly with the extracted
+/// `// BEGIN REHEARSAL RECORD FORMATTER` .. `// END REHEARSAL RECORD FORMATTER` slice from
+/// `ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift`:
+///
+///   swiftc -O <extracted_formatter.swift> tests/fixtures/ios_rehearsal_step_contract.swift -o <bin>
+///   <bin> [--mode <mode>]
+///
+/// Every line written to stdout is an untouched raw `[rehearsal] step=...` protocol record
+/// produced exclusively from the production `CaseIterable` enums and
+/// `RehearsalRecordFormatter.formatRecord(...)` (no tag lines or headers mixed into stdout).
+@main
+struct RehearsalStepContractFixture {
+    private enum Mode: String, CaseIterable {
+        case all
+        case nonOpenSteps = "non_open_steps"
+        case openSkipped = "open_skipped"
+        case openCore = "open_core"
+        case openPassedWithIssue = "open_passed_with_issue"
+        case issueDiagnostics = "issue_diagnostics"
+        case continued
+        case openConversationDiagnostics = "open_conversation_diagnostics"
+        case fingerprintBars = "fingerprint_bars"
+        case fingerprintNavBools = "fingerprint_nav_bools"
+        case lateTestIssuePromotions = "late_test_issue_promotions"
+    }
+
+    private struct PostFailureProfile {
+        let landing: RehearsalOpenLanding
+        let consentTapped: Bool
+        let consentOutcome: RehearsalConsentOutcome
+        let accountSignedIn: RehearsalAccountSignedIn?
+        let observation: RehearsalObservationStatus
+    }
+
+    private static let maxFingerprint = RehearsalLandingFingerprint(
+        barKinds: RehearsalBarKind.allCases,
+        navKinds: RehearsalNavKind.allCases,
+        composerExists: false,
+        keyboardUp: false,
+        listenerFailure: false,
+        openTimeout: false,
+        webError: false
+    )
+
+    private static var nonWorkbenchAccountObservationPairs: [(RehearsalOpenLanding, RehearsalAccountSignedIn, RehearsalObservationStatus)] {
+        var pairs: [(RehearsalOpenLanding, RehearsalAccountSignedIn, RehearsalObservationStatus)] = []
+        for landing in RehearsalOpenLanding.allCases where !landing.isWorkbench {
+            for observation in RehearsalObservationStatus.allCases {
+                let accounts: [RehearsalAccountSignedIn]
+                if observation == .valid || landing == .unread {
+                    accounts = RehearsalAccountSignedIn.allCases
+                } else {
+                    accounts = [.unknown]
+                }
+                for account in accounts {
+                    pairs.append((landing, account, observation))
+                }
+            }
+        }
+        return pairs
+    }
+
+    private static func consentPairs(for landing: RehearsalOpenLanding, allowTapped: Bool) -> [(Bool, RehearsalConsentOutcome)] {
+        if landing == .consentPage {
+            return allowTapped ? [(false, .notPassed), (true, .notPassed)] : [(false, .notPassed)]
+        }
+        if !allowTapped {
+            return [(false, .notShown)]
+        }
+        return [(false, .notShown), (false, .notPassed), (true, .notPassed)]
+    }
+
+    private static func postFailureProfiles(allowWorkbench: Bool, allowConsentTap: Bool) -> [PostFailureProfile] {
+        var profiles: [PostFailureProfile] = []
+        if allowWorkbench {
+            for landing in RehearsalOpenLanding.allCases where landing.isWorkbench {
+                let consents: [(Bool, RehearsalConsentOutcome)] = allowConsentTap
+                    ? [(false, .notShown), (false, .notPassed), (true, .notPassed)]
+                    : [(false, .notShown)]
+                for (tapped, outcome) in consents {
+                    profiles.append(PostFailureProfile(
+                        landing: landing,
+                        consentTapped: tapped,
+                        consentOutcome: outcome,
+                        accountSignedIn: nil,
+                        observation: .valid
+                    ))
+                }
+            }
+        }
+        for (landing, account, observation) in nonWorkbenchAccountObservationPairs {
+            for (tapped, outcome) in consentPairs(for: landing, allowTapped: allowConsentTap) {
+                profiles.append(PostFailureProfile(
+                    landing: landing,
+                    consentTapped: tapped,
+                    consentOutcome: outcome,
+                    accountSignedIn: account,
+                    observation: observation
+                ))
+            }
+        }
+        return profiles
+    }
+
+    private static func parseMode() -> Mode {
+        let args = Array(CommandLine.arguments.dropFirst())
+        let raw: String
+        if args.isEmpty {
+            return .all
+        } else if args.count == 1 {
+            raw = args[0]
+        } else if args.count == 2, args[0] == "--mode" {
+            raw = args[1]
+        } else {
+            let valid = Mode.allCases.map(\.rawValue).joined(separator: "|")
+            fputs("usage: ios_rehearsal_step_contract [--mode \(valid)]\n", stderr)
+            exit(2)
+        }
+        guard let mode = Mode(rawValue: raw) else {
+            let valid = Mode.allCases.map(\.rawValue).joined(separator: "|")
+            fputs("unknown mode '\(raw)'; expected one of: \(valid)\n", stderr)
+            exit(2)
+        }
+        return mode
+    }
+
+    static func main() {
+        let mode = parseMode()
+        switch mode {
+        case .all:
+            emitNonOpenSteps()
+            emitOpenSkipped()
+            emitOpenCore()
+            emitOpenPassedWithIssue()
+            emitIssueDiagnostics()
+            emitContinued()
+            emitOpenConversationDiagnostics()
+            emitFingerprintBars()
+            emitFingerprintNavBools()
+            emitLateTestIssuePromotions()
+        case .nonOpenSteps:
+            emitNonOpenSteps()
+        case .openSkipped:
+            emitOpenSkipped()
+        case .openCore:
+            emitOpenCore()
+        case .openPassedWithIssue:
+            emitOpenPassedWithIssue()
+        case .issueDiagnostics:
+            emitIssueDiagnostics()
+        case .continued:
+            emitContinued()
+        case .openConversationDiagnostics:
+            emitOpenConversationDiagnostics()
+        case .fingerprintBars:
+            emitFingerprintBars()
+        case .fingerprintNavBools:
+            emitFingerprintNavBools()
+        case .lateTestIssuePromotions:
+            emitLateTestIssuePromotions()
+        }
+    }
+
+    private static let defaultOpenConversationDiag = RehearsalOpenConversationDiagnostic(
+        navContainers: 0,
+        inboxItems: 1,
+        workbenchLinks: 1,
+        newInBar: 0,
+        newTotal: 0,
+        lookupPath: .none,
+        centerTapped: false,
+        sheetTitleSeen: false,
+        sheetErrorSeen: false,
+        noProjectSeen: false,
+        lastUnmet: .plusNotFound,
+        plusTapReturned: .unknown,
+        sheetReady: .unknown,
+        backTappedFirst: false,
+        landingBy: .composer
+    )
+
+    private static let defaultContinuedOpenConversationDiag = RehearsalOpenConversationDiagnostic(
+        navContainers: 1,
+        inboxItems: 1,
+        workbenchLinks: 1,
+        newInBar: 1,
+        newTotal: 1,
+        lookupPath: .semanticNav,
+        centerTapped: true,
+        sheetTitleSeen: true,
+        sheetErrorSeen: false,
+        noProjectSeen: false,
+        lastUnmet: .composerNotReady,
+        plusTapReturned: .true,
+        sheetReady: .false,
+        backTappedFirst: false,
+        landingBy: .tabbar
+    )
+
+    private static func emitNonOpenSteps() {
+        let msBounds = [0, RehearsalRecordFormatter.maxMilliseconds]
+        let cases: [(RehearsalStep, [(RehearsalResult, RehearsalDetail)])] = [
+            (.signinPassword, [
+                (.passed, .ok), (.failed, .config), (.failed, .notHittable),
+                (.failed, .passwordFieldNotFocused), (.failed, .notSignedIn), (.failed, .testIssue),
+            ]),
+            (.listInstance, [
+                (.passed, .ok), (.failed, .notFound), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.openConversation, [
+                (.passed, .ok), (.failed, .newConversationUnavailable), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.sendMessage, [
+                (.passed, .ok), (.failed, .notHittable), (.failed, .noBubble), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.voiceConsent, [
+                (.passed, .ok), (.skipped, .consentGranted), (.skipped, .consentStateUnproven),
+                (.skipped, .unavailable), (.failed, .wrongLanding), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.accountAndData, [
+                (.passed, .ok), (.failed, .notHittable), (.failed, .notFound), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.privacyPolicy, [
+                (.passed, .ok), (.failed, .notHittable), (.failed, .notFound), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.deleteAccountEntry, [
+                (.passed, .ok), (.failed, .notFound), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+        ]
+        for (step, outcomes) in cases {
+            for (result, detail) in outcomes {
+                let openConvDiag: RehearsalOpenConversationDiagnostic? =
+                    (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
+                    ? defaultOpenConversationDiag
+                    : nil
+                for ms in msBounds {
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: step,
+                        result: result,
+                        ms: ms,
+                        detail: detail,
+                        openConversationDiagnostic: openConvDiag
+                    ))
+                }
+            }
+        }
+
+        // `agent_reply` closed set (synthetic inputs covering `true`/`false`/`unknown`; current
+        // XCTest emits `unknown` -> `ax_unread` on timeout because `ChatPage.tsx` has no AX bubble role).
+        for bubble in RehearsalAgentBubble.allCases {
+            for ms in msBounds {
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .agentReply,
+                    result: .passed,
+                    ms: ms,
+                    detail: .ok,
+                    agentBubble: bubble
+                ))
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .agentReply,
+                    result: .failed,
+                    ms: ms,
+                    detail: RehearsalRecordFormatter.agentReplyTimeoutDetail(agentBubble: bubble),
+                    agentBubble: bubble
+                ))
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .agentReply,
+                    result: .failed,
+                    ms: ms,
+                    detail: .testIssue,
+                    agentBubble: bubble
+                ))
+            }
+        }
+        for ms in msBounds {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .agentReply,
+                result: .skipped,
+                ms: ms,
+                detail: .afterFailure,
+                agentBubble: nil
+            ))
+        }
+    }
+
+    private static func emitOpenSkipped() {
+        for ms in [0, RehearsalRecordFormatter.maxMilliseconds] {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .skipped,
+                ms: ms,
+                detail: .afterFailure,
+                observation: nil
+            ))
+        }
+    }
+
+    private static func emitOpenCore() {
+        let nonNoneIssueTypes = RehearsalOpenIssueType.allCases.filter { $0 != .none }
+        let fingerprints: [RehearsalLandingFingerprint?] = [nil, maxFingerprint]
+
+        // 1. Passed (`detail=ok`) x full `ax_issues` 0...99 (no fingerprint allowed)
+        for landing in RehearsalOpenLanding.allCases where landing.isWorkbench {
+            for (tapped, outcome) in [(false, RehearsalConsentOutcome.notShown), (true, .passed)] {
+                for ax in 0...RehearsalRecordFormatter.maxAXIssues {
+                    let ms = ax == 0 ? 0 : RehearsalRecordFormatter.maxMilliseconds
+                    let obs = RehearsalOpenInstanceObservation(
+                        issuePhase: .none,
+                        issueType: .none,
+                        issueClass: nil,
+                        axIssues: ax,
+                        consentTapped: tapped,
+                        consentOutcome: outcome,
+                        landingReads: nil,
+                        landing: landing,
+                        accountSignedIn: nil,
+                        observation: nil,
+                        fingerprint: nil
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(step: .openInstance, result: .passed, ms: ms, detail: .ok, observation: obs))
+                }
+            }
+        }
+
+        // 2. Pre-tap `not_hittable` (always `ax_issues=0`, representative ms bounds)
+        for ms in [0, RehearsalRecordFormatter.maxMilliseconds] {
+            let obs = RehearsalOpenInstanceObservation(
+                issuePhase: .none,
+                issueType: .none,
+                issueClass: nil,
+                axIssues: 0,
+                consentTapped: false,
+                consentOutcome: .notShown,
+                landingReads: nil,
+                landing: nil,
+                accountSignedIn: nil,
+                observation: nil,
+                fingerprint: nil
+            )
+            print(RehearsalRecordFormatter.formatRecord(step: .openInstance, result: .failed, ms: ms, detail: .notHittable, observation: obs))
+        }
+
+        // 3. Pre-tap `row_lookup` `test_issue` (all 7 non-none types incl. `unknown_type` x 9 classes, `ax_issues=0`)
+        for issueType in nonNoneIssueTypes {
+            for issueClass in RehearsalOpenIssueClass.allCases {
+                let obs = RehearsalOpenInstanceObservation(
+                    issuePhase: .rowLookup,
+                    issueType: issueType,
+                    issueClass: issueClass,
+                    issueLine: .absent,
+                    issueInTestFile: .unknown,
+                    issueRawType: .other,
+                    issueCallsite: .other,
+                    axIssues: 0,
+                    consentTapped: false,
+                    consentOutcome: .notShown,
+                    landingReads: nil,
+                    landing: nil,
+                    accountSignedIn: nil,
+                    observation: nil,
+                    fingerprint: nil
+                )
+                print(RehearsalRecordFormatter.formatRecord(step: .openInstance, result: .failed, ms: 0, detail: .testIssue, observation: obs))
+            }
+        }
+
+        // 4. Transient-consent fail-closed `wrong_landing` x full `ax_issues` 0...99 x absent/max fp
+        for landing in RehearsalOpenLanding.allCases where landing.isWorkbench {
+            for fp in fingerprints {
+                let ms = fp == nil ? 0 : RehearsalRecordFormatter.maxMilliseconds
+                for ax in 0...RehearsalRecordFormatter.maxAXIssues {
+                    let obs = RehearsalOpenInstanceObservation(
+                        issuePhase: .none,
+                        issueType: .none,
+                        issueClass: nil,
+                        axIssues: ax,
+                        consentTapped: false,
+                        consentOutcome: .notPassed,
+                        landingReads: nil,
+                        landing: landing,
+                        accountSignedIn: nil,
+                        observation: .valid,
+                        fingerprint: fp
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openInstance,
+                        result: .failed,
+                        ms: ms,
+                        detail: .wrongLanding,
+                        observation: obs
+                    ))
+                }
+            }
+        }
+
+        // 5. Non-workbench `wrong_landing` x full `ax_issues` 0...99 x absent/max fp
+        for profile in postFailureProfiles(allowWorkbench: false, allowConsentTap: true) {
+            for fp in fingerprints {
+                let ms = fp == nil ? 0 : RehearsalRecordFormatter.maxMilliseconds
+                for ax in 0...RehearsalRecordFormatter.maxAXIssues {
+                    let obs = RehearsalOpenInstanceObservation(
+                        issuePhase: .none,
+                        issueType: .none,
+                        issueClass: nil,
+                        axIssues: ax,
+                        consentTapped: profile.consentTapped,
+                        consentOutcome: profile.consentOutcome,
+                        landingReads: nil,
+                        landing: profile.landing,
+                        accountSignedIn: profile.accountSignedIn,
+                        observation: profile.observation,
+                        fingerprint: fp
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openInstance,
+                        result: .failed,
+                        ms: ms,
+                        detail: .wrongLanding,
+                        observation: obs
+                    ))
+                }
+            }
+        }
+
+        // 6. `tap` `test_issue` (all 7 non-none types x 9 classes x post-tap profiles x absent/max fp, `ax_issues=0`)
+        let tapProfiles = postFailureProfiles(allowWorkbench: true, allowConsentTap: false)
+        for issueType in nonNoneIssueTypes {
+            for issueClass in RehearsalOpenIssueClass.allCases {
+                for profile in tapProfiles {
+                    for fp in fingerprints {
+                        let obs = RehearsalOpenInstanceObservation(
+                            issuePhase: .tap,
+                            issueType: issueType,
+                            issueClass: issueClass,
+                            issueLine: .absent,
+                            issueInTestFile: .unknown,
+                            issueRawType: .other,
+                            issueCallsite: .rowTap,
+                            axIssues: 0,
+                            consentTapped: profile.consentTapped,
+                            consentOutcome: profile.consentOutcome,
+                            landingReads: nil,
+                            landing: profile.landing,
+                            accountSignedIn: profile.accountSignedIn,
+                            observation: profile.observation,
+                            fingerprint: fp
+                        )
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openInstance,
+                            result: .failed,
+                            ms: fp == nil ? 0 : RehearsalRecordFormatter.maxMilliseconds,
+                            detail: .testIssue,
+                            observation: obs
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 7. `landing_probe` `test_issue`: full Cartesian of
+        //    7 non-none types x 9 classes x 3 reads x 68 profiles x 2 fp (absent/max) x 100 ax (0...99)
+        let landingProbeProfiles = postFailureProfiles(allowWorkbench: true, allowConsentTap: true)
+        for issueType in nonNoneIssueTypes {
+            for issueClass in RehearsalOpenIssueClass.allCases {
+                for reads in 1...3 {
+                    for profile in landingProbeProfiles {
+                        for fp in fingerprints {
+                            let ms = fp == nil ? 0 : RehearsalRecordFormatter.maxMilliseconds
+                            for ax in 0...RehearsalRecordFormatter.maxAXIssues {
+                                let obs = RehearsalOpenInstanceObservation(
+                                    issuePhase: .landingProbe,
+                                    issueType: issueType,
+                                    issueClass: issueClass,
+                                    issueLine: .absent,
+                                    issueInTestFile: .unknown,
+                                    issueRawType: .other,
+                                    issueCallsite: .consentRecheck,
+                                    axIssues: ax,
+                                    consentTapped: profile.consentTapped,
+                                    consentOutcome: profile.consentOutcome,
+                                    landingReads: reads,
+                                    landing: profile.landing,
+                                    accountSignedIn: profile.accountSignedIn,
+                                    observation: profile.observation,
+                                    fingerprint: fp
+                                )
+                                print(RehearsalRecordFormatter.formatRecord(
+                                    step: .openInstance,
+                                    result: .failed,
+                                    ms: ms,
+                                    detail: .testIssue,
+                                    observation: obs
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func emitOpenPassedWithIssue() {
+        let nonNoneIssueTypes = RehearsalOpenIssueType.allCases.filter { $0 != .none }
+        let consents: [(Bool, RehearsalConsentOutcome)] = [(false, .notShown), (true, .passed)]
+        for issueType in nonNoneIssueTypes {
+            for issueClass in RehearsalOpenIssueClass.allCases {
+                for landing in RehearsalOpenLanding.allCases where landing.isWorkbench {
+                    for (tapped, outcome) in consents {
+                        for ax in 0...RehearsalRecordFormatter.maxAXIssues {
+                            let obs = RehearsalOpenInstanceObservation(
+                                issuePhase: .landingProbe,
+                                issueType: issueType,
+                                issueClass: issueClass,
+                                issueLine: .absent,
+                                issueInTestFile: .unknown,
+                                issueRawType: .other,
+                                issueCallsite: .composerQuery,
+                                axIssues: ax,
+                                consentTapped: tapped,
+                                consentOutcome: outcome,
+                                landingReads: nil,
+                                landing: landing,
+                                accountSignedIn: nil,
+                                observation: .valid,
+                                fingerprint: nil
+                            )
+                            print(RehearsalRecordFormatter.formatRecord(
+                                step: .openInstance,
+                                result: .passedWithIssue,
+                                ms: ax == 0 ? 0 : RehearsalRecordFormatter.maxMilliseconds,
+                                detail: .testIssue,
+                                observation: obs,
+                                issuesBefore: nil
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Factorized sweep of all 17 `issue_raw_type` x 3 `issue_in_test_file` x 3 `issue_line`
+    /// (`absent`, `1`, `99999`) x 9 `issue_callsite` on the widest `landing_probe` failure core,
+    /// plus representative `row_lookup`, `tap`, `step_finalize`, and `passed_with_issue` shapes.
+    private static func emitIssueDiagnostics() {
+        let lineReps: [RehearsalIssueLine] = [.absent, .line(1), .line(99_999)]
+        for rawType in RehearsalIssueRawType.allCases {
+            for inTestFile in RehearsalIssueInTestFile.allCases {
+                for line in lineReps {
+                    for callsite in RehearsalOpenIssueCallsite.allCases {
+                        let obs = RehearsalOpenInstanceObservation(
+                            issuePhase: .landingProbe,
+                            issueType: .unmatchedExpected,
+                            issueClass: .axCannotComplete,
+                            issueLine: line,
+                            issueInTestFile: inTestFile,
+                            issueRawType: rawType,
+                            issueCallsite: callsite,
+                            axIssues: RehearsalRecordFormatter.maxAXIssues,
+                            consentTapped: false,
+                            consentOutcome: .notPassed,
+                            landingReads: 3,
+                            landing: .welcomeOrList,
+                            accountSignedIn: .unknown,
+                            observation: .axIssue,
+                            fingerprint: maxFingerprint
+                        )
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openInstance,
+                            result: .failed,
+                            ms: RehearsalRecordFormatter.maxMilliseconds,
+                            detail: .testIssue,
+                            observation: obs
+                        ))
+                    }
+                }
+            }
+        }
+        // Representative recoverable callsites on `passed_with_issue`
+        for callsite in RehearsalOpenIssueCallsite.allCases where callsite.isRecoverableReadOnlySample {
+            let obs = RehearsalOpenInstanceObservation(
+                issuePhase: .landingProbe,
+                issueType: .unknownType,
+                issueClass: .unrecognized,
+                issueLine: .line(1234),
+                issueInTestFile: .true,
+                issueRawType: .code(0),
+                issueCallsite: callsite,
+                axIssues: 0,
+                consentTapped: false,
+                consentOutcome: .notShown,
+                landingReads: nil,
+                landing: .workbenchMember,
+                accountSignedIn: nil,
+                observation: .valid,
+                fingerprint: nil
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .passedWithIssue,
+                ms: 42,
+                detail: .testIssue,
+                observation: obs,
+                issuesBefore: nil
+            ))
+        }
+    }
+
+    /// Emits a real `open_instance result=passed_with_issue` anchor row FIRST (no `issues_before=`),
+    /// followed by every post-`open_instance` UI step across `issues_before=1...99` (covering passed,
+    /// failed, and `skipped/after_failure` rows). Python's contract harness can use the first row as
+    /// the real Swift prefix after fixed `signin_password`/`list_instance` passed rows.
+    private static func emitContinued() {
+        let anchorObs = RehearsalOpenInstanceObservation(
+            issuePhase: .landingProbe,
+            issueType: .unknownType,
+            issueClass: .unrecognized,
+            issueLine: .line(1234),
+            issueInTestFile: .true,
+            issueRawType: .code(0),
+            issueCallsite: .pageClassify,
+            axIssues: 0,
+            consentTapped: false,
+            consentOutcome: .notShown,
+            landingReads: nil,
+            landing: .workbenchMember,
+            accountSignedIn: nil,
+            observation: .valid,
+            fingerprint: nil
+        )
+        print(RehearsalRecordFormatter.formatRecord(
+            step: .openInstance,
+            result: .passedWithIssue,
+            ms: 42,
+            detail: .testIssue,
+            observation: anchorObs,
+            issuesBefore: nil
+        ))
+        // Representative all-outcome post-`open_instance` rows at `issues_before=1`
+        let postOpenCases: [(RehearsalStep, [(RehearsalResult, RehearsalDetail)])] = [
+            (.openConversation, [
+                (.passed, .ok), (.failed, .newConversationUnavailable), (.failed, .testIssue),
+            ]),
+            (.sendMessage, [
+                (.passed, .ok), (.failed, .notHittable), (.failed, .noBubble), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.voiceConsent, [
+                (.passed, .ok), (.skipped, .consentGranted), (.skipped, .consentStateUnproven),
+                (.skipped, .unavailable), (.failed, .wrongLanding), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.accountAndData, [
+                (.passed, .ok), (.failed, .notHittable), (.failed, .notFound), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.privacyPolicy, [
+                (.passed, .ok), (.failed, .notHittable), (.failed, .notFound), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+            (.deleteAccountEntry, [
+                (.passed, .ok), (.failed, .notFound), (.failed, .testIssue), (.skipped, .afterFailure),
+            ]),
+        ]
+        for (step, outcomes) in postOpenCases {
+            for (result, detail) in outcomes {
+                let openConvDiag: RehearsalOpenConversationDiagnostic? =
+                    (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
+                    ? defaultContinuedOpenConversationDiag
+                    : nil
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: step,
+                    result: result,
+                    ms: 10,
+                    detail: detail,
+                    openConversationDiagnostic: openConvDiag,
+                    issuesBefore: 1
+                ))
+            }
+        }
+        for bubble in RehearsalAgentBubble.allCases {
+            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .passed, ms: 10, detail: .ok, agentBubble: bubble, issuesBefore: 1))
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .agentReply,
+                result: .failed,
+                ms: 10,
+                detail: RehearsalRecordFormatter.agentReplyTimeoutDetail(agentBubble: bubble),
+                agentBubble: bubble,
+                issuesBefore: 1
+            ))
+            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .failed, ms: 10, detail: .testIssue, agentBubble: bubble, issuesBefore: 1))
+        }
+        print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .skipped, ms: 0, detail: .afterFailure, agentBubble: nil, issuesBefore: 1))
+
+        // A second strict issue allows only a hard-failure or subsequent skip row.
+        for count in 1...RehearsalRecordFormatter.maxIssuesBefore {
+            let ms = count == 1 ? 0 : RehearsalRecordFormatter.maxMilliseconds
+            print(RehearsalRecordFormatter.formatRecord(step: .openConversation, result: .failed, ms: ms, detail: .testIssue, issuesBefore: count))
+            print(RehearsalRecordFormatter.formatRecord(step: .sendMessage, result: .failed, ms: ms, detail: .testIssue, issuesBefore: count))
+            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .failed, ms: ms, detail: .testIssue, agentBubble: .unknown, issuesBefore: count))
+            print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .skipped, ms: 0, detail: .afterFailure, agentBubble: nil, issuesBefore: count))
+            print(RehearsalRecordFormatter.formatRecord(step: .deleteAccountEntry, result: .skipped, ms: 0, detail: .afterFailure, issuesBefore: count))
+        }
+    }
+
+    private static func emitOpenConversationDiagnostics() {
+        let maxCount = RehearsalRecordFormatter.maxOpenConversationCount
+        let countSamples = [0, 1, maxCount]
+
+        // 1. Pre-tap failures (`center_tapped=false`, `lookup_path=none`, `plus_tap_returned=unknown`,
+        //    `sheet_ready=unknown`, `sheet_title_seen=false`, `sheet_error_seen=false`) across all
+        //    count bounds (0, 1, 9), `back_tapped_first`, `landing_by`, and every pre-tap `last_unmet`.
+        let preTapGates: [(RehearsalOpenConversationUnmetGate, Bool, Int, Int)] = [
+            (.noProject, true, 0, 0),
+            (.inboxMissing, false, 0, 0),
+            (.plusNotFound, false, 1, 0),
+            (.plusAmbiguous, false, 1, 2),
+            (.plusAmbiguous, false, maxCount, maxCount),
+            (.plusNotHittable, false, 1, 0),
+            (.none, false, 0, 0),
+        ]
+        for (gate, noProject, inboxCount, newInBar) in preTapGates {
+            for backTapped in [false, true] {
+                for landingBy in RehearsalOpenConversationLandingBy.allCases {
+                    let diag = RehearsalOpenConversationDiagnostic(
+                        navContainers: gate == .inboxMissing ? 0 : maxCount,
+                        inboxItems: inboxCount,
+                        workbenchLinks: gate == .inboxMissing ? 0 : maxCount,
+                        newInBar: newInBar,
+                        newTotal: maxCount,
+                        lookupPath: .none,
+                        centerTapped: false,
+                        sheetTitleSeen: false,
+                        sheetErrorSeen: false,
+                        noProjectSeen: noProject,
+                        lastUnmet: gate,
+                        plusTapReturned: .unknown,
+                        sheetReady: .unknown,
+                        backTappedFirst: backTapped,
+                        landingBy: landingBy
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: backTapped ? RehearsalRecordFormatter.maxMilliseconds : 0,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: diag,
+                        issuesBefore: nil
+                    ))
+                    // For continued (`issues_before=...`) rows, Python prepends the first
+                    // `passed_with_issue` anchor (`landing=workbench_member` -> `landing_by=tabbar`).
+                    if landingBy == .tabbar {
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openConversation,
+                            result: .failed,
+                            ms: RehearsalRecordFormatter.maxMilliseconds,
+                            detail: .newConversationUnavailable,
+                            openConversationDiagnostic: diag,
+                            issuesBefore: 1
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 2. Tap attempted but not returned (`center_tapped=true`, `plus_tap_returned=false`,
+        //    `sheet_ready=unknown`, `last_unmet=tap_not_returned`) across both active lookup paths.
+        for path in [RehearsalOpenConversationLookupPath.semanticNav, .geometry] {
+            for backTapped in [false, true] {
+                for landingBy in RehearsalOpenConversationLandingBy.allCases {
+                    let diag = RehearsalOpenConversationDiagnostic(
+                        navContainers: path == .semanticNav ? 1 : 0,
+                        inboxItems: path == .semanticNav ? 1 : 0,
+                        workbenchLinks: path == .semanticNav ? 1 : 0,
+                        newInBar: 1,
+                        newTotal: 1,
+                        lookupPath: path,
+                        centerTapped: true,
+                        sheetTitleSeen: false,
+                        sheetErrorSeen: false,
+                        noProjectSeen: false,
+                        lastUnmet: .tapNotReturned,
+                        plusTapReturned: .false,
+                        sheetReady: .unknown,
+                        backTappedFirst: backTapped,
+                        landingBy: landingBy
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: 500,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: diag,
+                        issuesBefore: nil
+                    ))
+                    if landingBy == .tabbar {
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openConversation,
+                            result: .failed,
+                            ms: 500,
+                            detail: .newConversationUnavailable,
+                            openConversationDiagnostic: diag,
+                            issuesBefore: 1
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 3. Post-tap sheet failures (`center_tapped=true`, `plus_tap_returned=true`) across both
+        //    active lookup paths, all 8 coexistence combinations of `(sheet_title_seen,
+        //    sheet_error_seen, no_project_seen)`, every post-tap `last_unmet`, and `sheet_ready`
+        //    in `{false, unknown}` (never `true` on a failed record).
+        for path in [RehearsalOpenConversationLookupPath.semanticNav, .geometry] {
+            for mask in 0..<8 {
+                let titleSeen = (mask & 1) != 0
+                let errorSeen = (mask & 2) != 0
+                let noProjectSeen = (mask & 4) != 0
+                let gates: [RehearsalOpenConversationUnmetGate]
+                if noProjectSeen {
+                    gates = [.noProject]
+                } else if errorSeen {
+                    gates = [.sheetError]
+                } else if !titleSeen {
+                    gates = [.sheetTitle]
+                } else {
+                    gates = [.composerNotReady, .sendNotDisabled, .sendElsewhere]
+                }
+                for gate in gates {
+                    let diag = RehearsalOpenConversationDiagnostic(
+                        navContainers: path == .semanticNav ? 1 : 0,
+                        inboxItems: path == .semanticNav ? 1 : 0,
+                        workbenchLinks: path == .semanticNav ? 1 : 0,
+                        newInBar: 1,
+                        newTotal: path == .semanticNav ? 1 : 2,
+                        lookupPath: path,
+                        centerTapped: true,
+                        sheetTitleSeen: titleSeen,
+                        sheetErrorSeen: errorSeen,
+                        noProjectSeen: noProjectSeen,
+                        lastUnmet: gate,
+                        plusTapReturned: .true,
+                        sheetReady: .false,
+                        backTappedFirst: false,
+                        landingBy: .composer
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: 16_800,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: diag,
+                        issuesBefore: nil
+                    ))
+                    let continuedDiag = RehearsalOpenConversationDiagnostic(
+                        navContainers: diag.navContainers,
+                        inboxItems: diag.inboxItems,
+                        workbenchLinks: diag.workbenchLinks,
+                        newInBar: diag.newInBar,
+                        newTotal: diag.newTotal,
+                        lookupPath: diag.lookupPath,
+                        centerTapped: diag.centerTapped,
+                        sheetTitleSeen: diag.sheetTitleSeen,
+                        sheetErrorSeen: diag.sheetErrorSeen,
+                        noProjectSeen: diag.noProjectSeen,
+                        lastUnmet: diag.lastUnmet,
+                        plusTapReturned: diag.plusTapReturned,
+                        sheetReady: diag.sheetReady,
+                        backTappedFirst: true,
+                        landingBy: .tabbar
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: RehearsalRecordFormatter.maxMilliseconds,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: continuedDiag,
+                        issuesBefore: 1
+                    ))
+                }
+            }
+            // Post-tap unsampled sheet timeout (`sheet_ready=unknown`, `last_unmet=none`) + max counts (9)
+            for count in countSamples {
+                let diag = RehearsalOpenConversationDiagnostic(
+                    navContainers: count,
+                    inboxItems: count,
+                    workbenchLinks: count,
+                    newInBar: max(1, count),
+                    newTotal: count,
+                    lookupPath: path,
+                    centerTapped: true,
+                    sheetTitleSeen: false,
+                    sheetErrorSeen: false,
+                    noProjectSeen: false,
+                    lastUnmet: .none,
+                    plusTapReturned: .true,
+                    sheetReady: .unknown,
+                    backTappedFirst: count == maxCount,
+                    landingBy: .tabbar
+                )
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .openConversation,
+                    result: .failed,
+                    ms: count == 0 ? 0 : RehearsalRecordFormatter.maxMilliseconds,
+                    detail: .newConversationUnavailable,
+                    openConversationDiagnostic: diag,
+                    issuesBefore: count == maxCount ? 1 : nil
+                ))
+            }
+        }
+
+        // 4. Verify presence guard: `open_conversation` passed/test_issue/skipped NEVER emit the
+        //    diagnostic group even if a non-nil diagnostic struct is passed to `formatRecord`.
+        for (result, detail) in [
+            (RehearsalResult.passed, RehearsalDetail.ok),
+            (.failed, .testIssue),
+            (.skipped, .afterFailure),
+        ] {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openConversation,
+                result: result,
+                ms: 42,
+                detail: detail,
+                openConversationDiagnostic: defaultOpenConversationDiag,
+                issuesBefore: nil
+            ))
+        }
+    }
+
+    private static func emitFingerprintBars() {
+        let allBars = RehearsalBarKind.allCases
+        let allNavs = RehearsalNavKind.allCases
+        let totalBarMasks = 1 << allBars.count
+        for mask in 0..<totalBarMasks {
+            var bars: [RehearsalBarKind] = []
+            bars.reserveCapacity(allBars.count)
+            for (index, bar) in allBars.enumerated() where (mask & (1 << index)) != 0 {
+                bars.append(bar)
+            }
+            let fp = RehearsalLandingFingerprint(
+                barKinds: bars,
+                navKinds: allNavs,
+                composerExists: false,
+                keyboardUp: false,
+                listenerFailure: false,
+                openTimeout: false,
+                webError: false
+            )
+            let obs = RehearsalOpenInstanceObservation(
+                issuePhase: .landingProbe,
+                issueType: .unmatchedExpected,
+                issueClass: .axCannotComplete,
+                issueLine: .absent,
+                issueInTestFile: .unknown,
+                issueRawType: .other,
+                issueCallsite: .consentRecheck,
+                axIssues: RehearsalRecordFormatter.maxAXIssues,
+                consentTapped: false,
+                consentOutcome: .notPassed,
+                landingReads: 3,
+                landing: .welcomeOrList,
+                accountSignedIn: .unknown,
+                observation: .axIssue,
+                fingerprint: fp
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .failed,
+                ms: RehearsalRecordFormatter.maxMilliseconds,
+                detail: .testIssue,
+                observation: obs
+            ))
+        }
+    }
+
+    private static func emitFingerprintNavBools() {
+        let allBars = RehearsalBarKind.allCases
+        let allNavs = RehearsalNavKind.allCases
+        let totalNavMasks = 1 << allNavs.count
+        for navMask in 0..<totalNavMasks {
+            var navs: [RehearsalNavKind] = []
+            navs.reserveCapacity(allNavs.count)
+            for (index, nav) in allNavs.enumerated() where (navMask & (1 << index)) != 0 {
+                navs.append(nav)
+            }
+            for boolMask in 0..<32 {
+                let fp = RehearsalLandingFingerprint(
+                    barKinds: allBars,
+                    navKinds: navs,
+                    composerExists: (boolMask & 1) != 0,
+                    keyboardUp: (boolMask & 2) != 0,
+                    listenerFailure: (boolMask & 4) != 0,
+                    openTimeout: (boolMask & 8) != 0,
+                    webError: (boolMask & 16) != 0
+                )
+                let obs = RehearsalOpenInstanceObservation(
+                    issuePhase: .landingProbe,
+                    issueType: .unmatchedExpected,
+                    issueClass: .axCannotComplete,
+                    issueLine: .absent,
+                    issueInTestFile: .unknown,
+                    issueRawType: .other,
+                    issueCallsite: .consentRecheck,
+                    axIssues: RehearsalRecordFormatter.maxAXIssues,
+                    consentTapped: false,
+                    consentOutcome: .notPassed,
+                    landingReads: 3,
+                    landing: .welcomeOrList,
+                    accountSignedIn: .unknown,
+                    observation: .axIssue,
+                    fingerprint: fp
+                )
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .openInstance,
+                    result: .failed,
+                    ms: RehearsalRecordFormatter.maxMilliseconds,
+                    detail: .testIssue,
+                    observation: obs
+                ))
+            }
+        }
+    }
+
+    private static func emitLateTestIssuePromotions() {
+        let nonNoneIssueTypes = RehearsalOpenIssueType.allCases.filter { $0 != .none }
+        let sources: [RehearsalOpenInstanceObservation] = [
+            // Late issue after passed `workbench_member` with consent passed -> downgraded to `not_passed`, no `observation`/`landing_reads`
+            RehearsalOpenInstanceObservation(
+                issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 3,
+                consentTapped: true, consentOutcome: .passed, landingReads: nil,
+                landing: .workbenchMember, accountSignedIn: nil, observation: nil, fingerprint: nil
+            ),
+            // Late issue after passed `workbench` without consent -> stays `not_shown`, no `observation`/`landing_reads`
+            RehearsalOpenInstanceObservation(
+                issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 0,
+                consentTapped: false, consentOutcome: .notShown, landingReads: nil,
+                landing: .workbench, accountSignedIn: nil, observation: nil, fingerprint: nil
+            ),
+            // Late issue after transient-consent fail-closed `wrong_landing` (absent + max fp)
+            RehearsalOpenInstanceObservation(
+                issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 2,
+                consentTapped: false, consentOutcome: .notPassed, landingReads: nil,
+                landing: .workbenchMember, accountSignedIn: nil, observation: .valid, fingerprint: nil
+            ),
+            RehearsalOpenInstanceObservation(
+                issuePhase: .none, issueType: .none, issueClass: nil, axIssues: RehearsalRecordFormatter.maxAXIssues,
+                consentTapped: false, consentOutcome: .notPassed, landingReads: nil,
+                landing: .workbench, accountSignedIn: nil, observation: .valid, fingerprint: maxFingerprint
+            ),
+            // Late issue after non-workbench `wrong_landing` (`valid` + max fp, and `ax_issue` + absent fp)
+            RehearsalOpenInstanceObservation(
+                issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 2,
+                consentTapped: false, consentOutcome: .notShown, landingReads: nil,
+                landing: .other, accountSignedIn: .true, observation: .valid, fingerprint: maxFingerprint
+            ),
+            RehearsalOpenInstanceObservation(
+                issuePhase: .none, issueType: .none, issueClass: nil, axIssues: RehearsalRecordFormatter.maxAXIssues,
+                consentTapped: true, consentOutcome: .notPassed, landingReads: nil,
+                landing: .unread, accountSignedIn: .unknown, observation: .axIssue, fingerprint: nil
+            ),
+            // Late issue after pre-tap `not_hittable` -> no `landing`/`account`/`observation`/`fingerprint`
+            RehearsalOpenInstanceObservation(
+                issuePhase: .none, issueType: .none, issueClass: nil, axIssues: 0,
+                consentTapped: false, consentOutcome: .notShown, landingReads: nil,
+                landing: nil, accountSignedIn: nil, observation: nil, fingerprint: nil
+            ),
+            // Late issue demoting a `passed_with_issue` observation into `step_finalize`
+            RehearsalOpenInstanceObservation(
+                issuePhase: .landingProbe, issueType: .unknownType, issueClass: .unrecognized,
+                issueLine: .line(42), issueInTestFile: .true, issueRawType: .code(2), issueCallsite: .pageClassify,
+                axIssues: 1, consentTapped: true, consentOutcome: .passed, landingReads: nil,
+                landing: .workbenchMember, accountSignedIn: nil, observation: .valid, fingerprint: nil
+            ),
+        ]
+        for (idx, obs) in sources.enumerated() {
+            let kind = nonNoneIssueTypes[idx % nonNoneIssueTypes.count]
+            let cls = RehearsalOpenIssueClass.allCases[idx % RehearsalOpenIssueClass.allCases.count]
+            let promoted = obs.promotedForLateTestIssue(
+                issueType: kind,
+                issueClass: cls,
+                issueLine: idx == 0 ? .absent : .line(idx + 1),
+                issueInTestFile: RehearsalIssueInTestFile.allCases[idx % RehearsalIssueInTestFile.allCases.count],
+                issueRawType: RehearsalIssueRawType.allCases[idx % RehearsalIssueRawType.allCases.count],
+                issueCallsite: RehearsalOpenIssueCallsite.allCases[idx % RehearsalOpenIssueCallsite.allCases.count]
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .failed,
+                ms: obs.fingerprint == nil ? 0 : RehearsalRecordFormatter.maxMilliseconds,
+                detail: .testIssue,
+                observation: promoted
+            ))
+        }
+        // Also cover all 7 non-none `issue_type`s (incl. `unknown_type`) x 9 `issue_class`es on `.stepFinalize`
+        for issueType in nonNoneIssueTypes {
+            for issueClass in RehearsalOpenIssueClass.allCases {
+                let promoted = sources[0].promotedForLateTestIssue(
+                    issueType: issueType,
+                    issueClass: issueClass,
+                    issueLine: .absent,
+                    issueInTestFile: .unknown,
+                    issueRawType: .other,
+                    issueCallsite: .other
+                )
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .openInstance,
+                    result: .failed,
+                    ms: RehearsalRecordFormatter.maxMilliseconds,
+                    detail: .testIssue,
+                    observation: promoted
+                ))
+            }
+        }
+    }
+}

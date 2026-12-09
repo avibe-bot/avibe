@@ -37,12 +37,14 @@ async def _result(argv, message, actor, progress: Callable[[TrialProgress], None
         if key in os.environ:
             env[key] = os.environ[key]
     directory = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="avibe-assistant-trial-")
+    menu = []
     try:
-        result = await try_command(argv, cwd=directory.name, env=env, message=message, progress=progress)
+        result = await try_command(argv, cwd=directory.name, env=env, message=message, progress=progress,
+                                   observe_menu=menu.extend)
     finally:
         with anyio.CancelScope(shield=True):
             await asyncio.to_thread(directory.cleanup)
-    return {**asdict(result), "trial_id": _receipts.issue(actor, argv, result)}
+    return {**asdict(result), "trial_id": _receipts.issue(actor, argv, result, menu)}
 
 
 async def _frames(argv, message, actor) -> AsyncIterator[bytes]:
@@ -84,23 +86,88 @@ class _TrialStream(StreamingResponse):
                     _slots.release()
 
 
+def _settings_actor():
+    auth = getattr(g, "authorization_context", None)
+    if not auth or not auth.can_manage_instance or (auth.is_remote and not auth.subject):
+        return None
+    return ("remote" if auth.is_remote else "local", auth.instance_id, auth.subject)
+
+
+async def _bounded_json(request: Request):
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        return None, _error("invalid_request", 415)
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 65536:
+            return None, _error("invalid_request", 413)
+        data.extend(chunk)
+    try:
+        payload = json.loads(data)
+    except (UnicodeError, RecursionError, ValueError):
+        return None, _error("invalid_request", 400)
+    if not isinstance(payload, dict):
+        return None, _error("invalid_request", 400)
+    return payload, None
+
+
 def register_assistant_routes(app):
+    async def dispatch_settings(request: Request, backend: str | None = None):
+        from vibe.configured_assistant_settings import SettingsError, apply_settings
+        from vibe import internal_client
+
+        async def handle():
+            actor = _settings_actor()
+            if actor is None:
+                return _error("settings_write_required", 403)
+            payload = {}
+            if request.method in {"POST", "PATCH"}:
+                payload, error = await _bounded_json(request)
+                if error is not None:
+                    return error
+            try:
+                changed, response = await asyncio.to_thread(apply_settings, request.method, backend, payload, actor, _receipts)
+            except SettingsError as exc:
+                return _error(exc.key, exc.status)
+            if changed is not None:
+                expected = ("absent" if request.method == "DELETE" else
+                            "restarted" if response["assistant"]["enabled"] else "disabled")
+                try:
+                    receipt = await internal_client.reconcile_agent_backends([changed])
+                except internal_client.InternalServerUnavailable:
+                    receipt = {"status_code": 503, "body": {"error": "backend_ipc_unavailable"}}
+                status = receipt.get("status_code")
+                body = receipt.get("body")
+                body = body if isinstance(body, dict) else {}
+                if not (status == 200 and body.get("ok") is True and body.get("backends") == [changed]
+                        and body.get("states") == {changed: expected}):
+                    key = body.get("error")
+                    if key not in ("backend_runtime_unavailable", "backend_reconcile_unacknowledged", "backend_ipc_unavailable"):
+                        key = "backend_reconcile_unacknowledged"
+                    return JSONResponse({"ok": False, "persisted": True, "id": changed, "error": key},
+                                        status_code=503 if status == 503 else 502, headers=_headers)
+            return JSONResponse(response, headers=_headers)
+
+        return await app.dispatch_native_request(request, handle, parse_json=False)
+
+    @app.api_route(BASE, methods=["GET", "POST"])
+    async def assistant_collection(request: Request):
+        return await dispatch_settings(request)
+
+    @app.api_route(BASE + "/{backend}", methods=["PATCH", "DELETE"])
+    async def assistant_change(backend: str, request: Request):
+        return await dispatch_settings(request, backend)
+
     @app.post(BASE + "/trial")
     async def assistant_trial(request: Request):
         async def handle():
-            auth = getattr(g, "authorization_context", None)
-            if not auth or not auth.can_manage_instance or (auth.is_remote and not auth.subject):
+            actor = _settings_actor()
+            if actor is None:
                 return _error("settings_write_required", 403)
-            if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
-                return _error("invalid_request", 415)
-            data = bytearray()
-            async for chunk in request.stream():
-                if len(data) + len(chunk) > 65536:
-                    return _error("invalid_request", 413)
-                data.extend(chunk)
+            payload, error = await _bounded_json(request)
+            if error is not None:
+                return error
             try:
-                payload = json.loads(data)
-                if not isinstance(payload, dict) or set(payload) != {"command", "message"}:
+                if set(payload) != {"command", "message"}:
                     return _error("invalid_request", 400)
                 argv = command_arguments(payload["command"])
                 message = payload["message"]
@@ -112,7 +179,6 @@ def register_assistant_routes(app):
                 return _error("invalid_request", 400)
             except ValueError:
                 return _error("invalid_command", 400)
-            actor = ("remote" if auth.is_remote else "local", auth.instance_id, auth.subject)
             if not _slots.acquire(blocking=False):
                 return _error("trial_busy", 429)
             accepts = (part.strip().lower() for part in request.headers.get("accept", "").split(","))

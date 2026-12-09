@@ -2841,6 +2841,8 @@ class ClaudeAgent(BaseAgent):
                         # retry is detached and cannot reuse this Turn's token.
                         emit_failed = False
                         try:
+                            if result_owner == "human" and pending_request is not None:
+                                await self._record_native_inference_success(pending_request, message)
                             if output_activity is not None:
                                 await self._emit_activity_result(
                                     context,
@@ -6543,6 +6545,24 @@ class ClaudeAgent(BaseAgent):
             candidates.append(f"API error status {api_status}")
         candidates.append(subtype)
         return next((candidate for candidate in candidates if candidate), "Claude backend failed")
+
+    async def _record_native_inference_success(self, request: AgentRequest, message) -> None:
+        # The caller has already rejected structured failures, detached Results
+        # and superseded turns. Claude can still report a successful local
+        # command with no provider call, or a Result after an interrupt.
+        if (
+            getattr(message, "subtype", None) != "success"
+            or (getattr(message, "duration_api_ms", 0) or 0) <= 0
+            or getattr(message, "terminal_reason", None) not in {None, "completed"}
+        ):
+            return
+        router = getattr(self.controller, "model_hub_runtime", None)
+        recorder = getattr(router, "record_native_success", None)
+        if callable(recorder):
+            try:
+                await recorder(request.context)
+            except Exception:
+                logger.warning("Failed to record Model Hub native recovery", exc_info=True)
 
     @staticmethod
     def _is_synthetic_api_error_message(message, text: Optional[str] = None) -> bool:

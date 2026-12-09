@@ -1956,6 +1956,8 @@ export type WorkbenchSessionBootstrap = {
   queued: WorkbenchMessage[];
   draft: { text: string; updated_at: string | null };
   turn_state: SessionRuntimeState;
+  unread_count?: number;
+  first_unread_message_id?: string | null;
 };
 
 function sessionDraftServerState(payload: unknown): SessionDraftServerState {

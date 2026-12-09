@@ -84,11 +84,13 @@ jobs:
           # Use trusted workflow-revision scripts, not scripts from the selected source.
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
+          git show "$GITHUB_SHA:ios/scripts/check_rehearsal_instance_copy.py" > "$PRIVATE_DIR/check-copy.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
-          # The tested credential driver and fixture must match the reviewed workflow revision.
+          # The driver, shared AX predicates and fixture must match the reviewed workflow revision.
           git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift \
-            ios/AvibeSheetFixture/SheetFixtureApp.swift
+            ios/AvibeRealGateUITests/SendProbeUITests.swift ios/AvibeSheetFixture/SheetFixtureApp.swift
           [ -f ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ]
+          /usr/bin/python3 -I "$PRIVATE_DIR/check-copy.py" ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift ui/src/i18n
           [ -d "$DEVELOPER_DIR" ]
           [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]
           [ "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2" ]
@@ -371,21 +373,29 @@ jobs:
           # voice probe's closed consent_state may go to the step output file.
           env -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/python3 -I "$PRIVATE_DIR/voice.py" > "$PRIVATE_DIR/voice.log" 2>/dev/null
 
-      - name: Sign in and rehearse the review path
+      - name: Rehearse the review path and publish the scanned report
         id: signin
-        if: ${{ inputs.credential_run && success() && steps.voice-transcribe.outcome == 'success' && runner.debug != '1' }}
-        timeout-minutes: 12
+        if: ${{ inputs.credential_run && !cancelled() && (steps.voice-transcribe.outcome == 'success' || steps.voice-transcribe.outcome == 'failure') && runner.debug != '1' }}
+        # XCTest, scanner and cleanup each have a smaller in-shell budget.
+        timeout-minutes: 16
         env:
           TEST_RUNNER_REHEARSAL_PASSWORD: ${{ secrets.APP_REVIEW_DEMO_PASSWORD }}
           TEST_RUNNER_REHEARSAL_VOICE_CONSENT_PROBE: ${{ inputs.voice_consent_probe }}
           TEST_RUNNER_REHEARSAL_VOICE_CONSENT_STATE: ${{ steps.voice-transcribe.outputs.consent_state }}
           PREFLIGHT: ${{ steps.password-preflight.outcome }}
+          VOICE_STATUS: ${{ steps.voice-transcribe.outcome }}
         run: |
           set +x
           set -euo pipefail
           umask 077
+          export LC_ALL=C
+          password="${TEST_RUNNER_REHEARSAL_PASSWORD:-}"
+          unset TEST_RUNNER_REHEARSAL_PASSWORD
           status=failed
+          xcode_wait=unknown
           scan=unknown
+          scan_reason=scanner_crashed
+          report_digest=
           child=
           interrupted=0
           wait_for_exit() {
@@ -405,12 +415,35 @@ jobs:
             wait "$pid" || true  # Reap without replacing the closed verdict with a tool exit code.
           }
           simctl_bounded() {
-            local pid
-            /usr/bin/xcrun simctl "$@" >/dev/null 2>&1 &
+            local pid rc=0 stderr_file="$PRIVATE_DIR/simctl-cleanup.stderr"
+            /usr/bin/xcrun simctl "$@" >/dev/null 2>"$stderr_file" &
             pid=$!
-            if ! wait_for_exit "$pid" 8; then
+            if ! wait_for_exit "$pid" 30; then
               kill -KILL "$pid" 2>/dev/null || true
               if wait_for_exit "$pid" 2; then wait "$pid" || true; fi
+              return 1
+            fi
+            wait "$pid" || rc=$?
+            if (( rc == 0 )); then return 0; fi
+            # XCTest normally terminates the app itself. Accept only the
+            # observed "already done" statuses, not an arbitrary nonzero exit.
+            # Neither the diagnostic nor its path is part of the report.
+            case "$1:$rc" in
+              terminate:3)
+                /usr/bin/grep -Fqx 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=3):' "$stderr_file" &&
+                  /usr/bin/grep -Fqx 'found nothing to terminate' "$stderr_file" ;;
+              shutdown:149)
+                /usr/bin/grep -Fqx 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):' "$stderr_file" &&
+                  /usr/bin/grep -Fqx 'Unable to shutdown device in current state: Shutdown' "$stderr_file" ;;
+              *) return "$rc" ;;
+            esac
+          }
+          remove_evidence() {
+            local pid
+            rm -rf -- "$@" >/dev/null 2>&1 &
+            pid=$!
+            if ! wait_for_exit "$pid" 15; then
+              kill -KILL "$pid" 2>/dev/null || true
               return 1
             fi
             wait "$pid"
@@ -425,93 +458,167 @@ jobs:
           cleanup() {
             # A second cancellation must not interrupt cleanup or turn the job green.
             trap 'interrupted=1' INT TERM HUP
-            unset TEST_RUNNER_REHEARSAL_PASSWORD
+            unset password TEST_RUNNER_REHEARSAL_PASSWORD
+            exec 3<&- 4>&-
+            local failures=() blocked=0 report_bytes= actual= reason=
             if [[ -n "$child" ]] && ! stop_child "$child"; then
-              scan=unknown
-              status=failed
+              failures+=(child_not_stopped)
+              blocked=1
             fi
-            # Stop writers before unlinking evidence. The final always() sweep
-            # still covers an uncatchable kill or runner interruption.
-            simctl_bounded terminate "$SIMULATOR_ID" bot.avibe.ios || true
-            simctl_bounded uninstall "$SIMULATOR_ID" bot.avibe.ios || true
-            simctl_bounded shutdown "$SIMULATOR_ID" || true
+            # Stop writers before unlinking evidence. The final sweep is a fallback.
+            simctl_bounded terminate "$SIMULATOR_ID" bot.avibe.ios || failures+=(simulator_terminate)
+            simctl_bounded uninstall "$SIMULATOR_ID" bot.avibe.ios || failures+=(simulator_uninstall)
+            simctl_bounded shutdown "$SIMULATOR_ID" || failures+=(simulator_shutdown)
             if simctl_bounded delete "$SIMULATOR_ID"; then
-              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || scan=unknown
+              printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || failures+=(github_env)
             else
-              scan=unknown
-              status=failed
+              failures+=(simulator_delete)
             fi
-            local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/password-verdict")
-            if (( interrupted )) || [[ "$scan" != false ]]; then
-              evidence+=("$PRIVATE_DIR/public-report.log")
+            local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/voice.log"
+              "$PRIVATE_DIR/password-verdict" "$PRIVATE_DIR/simctl-cleanup.stderr")
+            if (( ! interrupted && ! blocked )) && [[ "$scan" == false ]]; then
+              local staged="$PRIVATE_DIR/public-report.log"
+              # Read once into shell memory. EOF (1) is expected; reaching the
+              # NUL delimiter or byte limit (0) is not. The hash then authenticates
+              # exactly the bytes that printf will write, including the final LF.
+              local read_rc=0
+              if [[ -f "$staged" && ! -L "$staged" ]]; then
+                IFS= read -r -d '' -n 16384 report_bytes < "$staged" || read_rc=$?
+              fi
+              if [[ "$read_rc" != 1 || -z "$report_bytes" ]] ||
+                  ! actual=$(printf '%s' "$report_bytes" | /usr/bin/shasum -a 256); then
+                blocked=1
+              elif [[ "$actual" != "$report_digest  -" ]]; then
+                blocked=1
+              fi
             fi
-            rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || scan=unknown
+            evidence+=("$PRIVATE_DIR/public-report.log")
+            remove_evidence "${evidence[@]}" || failures+=(evidence_remove)
             if evidence_remains "${evidence[@]}"; then
-              # Re-sweep on a late write; do not publish after incomplete cleanup.
-              scan=unknown
-              rm -rf -- "${evidence[@]}" >/dev/null 2>&1 || true
-              if evidence_remains "${evidence[@]}"; then status=failed; fi
+              failures+=(evidence_remains)
+              remove_evidence "${evidence[@]}" || true
             fi
-            if (( interrupted )); then scan=unknown; status=failed; fi
-            if [[ "$scan" != false ]]; then
-              rm -f -- "$PRIVATE_DIR/public-report.log" >/dev/null 2>&1 || scan=unknown
+            (( ! interrupted )) || exit 1
+            # Only the clean path prints evidence-derived bytes, and the scanner
+            # covered every possible cleanup line on that path. The blocked path
+            # prints only fixed status, never a report or private diagnostics.
+            local IFS=,
+            if (( blocked )); then
+              if [[ "${failures[0]:-}" == child_not_stopped ]]; then reason=child_not_stopped; else reason=report_unverified; fi
+            elif [[ "$scan" != false ]]; then
+              reason="$scan_reason"
             fi
-            printf '[rehearsal] password_in_public_output=%s\n' "$scan"
-            printf 'password_scan=%s\n' "$scan" >> "$GITHUB_OUTPUT" || exit 1
-            [[ "$scan" == false && "$status" == passed ]] || exit 1
+            if [[ -n "$reason" ]]; then
+              printf '[rehearsal] password_in_public_output=%s reason=%s\n[rehearsal] cleanup=%s\n' \
+                "$scan" "$reason" "${failures[*]:-ok}"
+              exit 1
+            fi
+            printf '[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=%s\n%s' \
+              "${failures[*]:-ok}" "$report_bytes"
+            [[ -z "${failures[0]:-}" && "$report_bytes" == *$'[rehearsal] overall=passed failed_step=none\n' ]] || exit 1
           }
           trap 'cleanup 2>/dev/null' EXIT
-          trap 'interrupted=1; scan=unknown; status=failed; exit 1' INT TERM HUP
-          # Only the prebuilt XCTest invocation and the private in-memory scanner receive the password.
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
-            -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -parallel-testing-enabled NO -collect-test-diagnostics never \
-            -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testReviewerPath \
-            -resultBundlePath "$PRIVATE_DIR/Rehearsal.xcresult" \
-            test-without-building > "$PRIVATE_DIR/raw-rehearsal.log" 2>/dev/null &
+          trap 'interrupted=1; exit 1' INT TERM HUP
+          # The voice step may fail to hand off consent. Scan any available voice
+          # evidence, but do not perform a second login in that case.
+          if [[ "$VOICE_STATUS" == success ]]; then
+            # The shell can print its own child-signal notice, even if the child
+            # has private stdout and stderr. Keep the launch and both waits quiet.
+            {
+              TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
+                env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
+                -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
+                -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+                -parallel-testing-enabled NO -collect-test-diagnostics never \
+                -only-testing:AvibeRealGateUITests/ReviewRehearsalUITests/testReviewerPath \
+                -resultBundlePath "$PRIVATE_DIR/Rehearsal.xcresult" \
+                test-without-building > "$PRIVATE_DIR/raw-rehearsal.log" 2>/dev/null &
+              child=$!
+              if wait_for_exit "$child" 720; then
+                xcode_status=0
+                wait "$child" || xcode_status=$?
+                if (( xcode_status == 0 )); then status=passed; fi
+                # Bash cannot distinguish an explicit 128+ exit from a Unix signal.
+                if (( xcode_status < 128 )); then xcode_wait=exited; fi
+              else
+                status=timeout
+                xcode_wait=timeout
+                if ! stop_child "$child"; then exit 1; fi
+              fi
+              child=
+            } 2>/dev/null
+          else
+            status=voice_gate
+          fi
+          # The verdict travels through open descriptors to an unlinked file.
+          # Cleanup and other tools cannot replace it by rewriting a path.
+          verdict_file="$PRIVATE_DIR/password-verdict"
+          set -C
+          exec 4> "$verdict_file"
+          set +C
+          exec 3< "$verdict_file"
+          /bin/rm -- "$verdict_file"
+          # Only XCTest and the scanner receive the password, never cleanup tools.
+          TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
+            env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
+            /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" "$xcode_wait" \
+            >&4 3<&- 4>&- 2>/dev/null &
           child=$!
-          if wait "$child"; then status=passed; fi
-          child=
-          # Wait via a tracked child so Bash can trap signals while scanning. The
-          # scanner writes a closed verdict and (on false) exactly the public report bytes.
-          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
-            /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" \
-            > "$PRIVATE_DIR/password-verdict" 2>/dev/null &
-          child=$!
+          unset password
           scan_exit=0
+          if ! wait_for_exit "$child" 30; then
+            scan_reason=scanner_timeout
+            exit 1
+          fi
           wait "$child" || scan_exit=$?
           child=
           unset TEST_RUNNER_REHEARSAL_PASSWORD
           value=
-          IFS= read -r value < "$PRIVATE_DIR/password-verdict" || true
-          case "$scan_exit:$value" in
-            0:false) scan=false ;;
-            1:true) scan=true ;;
-          esac
-
-      - name: Report the rehearsal (closed alphabet)
-        if: ${{ inputs.credential_run && always() && !cancelled() && steps.password-preflight.outcome != 'skipped' }}
-        timeout-minutes: 1
-        env:
-          PREFLIGHT: ${{ steps.password-preflight.outcome }}
-          VOICE_STATUS: ${{ steps.voice-transcribe.outcome }}
-          PASSWORD_SCAN: ${{ steps.signin.outputs.password_scan }}
-        run: |
-          set -euo pipefail
-          /usr/bin/python3 -I "$PRIVATE_DIR/report.py" report \
-            "$PRIVATE_DIR" "$PREFLIGHT" "$VOICE_STATUS" "$PASSWORD_SCAN" 2>/dev/null
+          verdict_rc=0
+          IFS= read -r -d '' -n 72 value <&3 || verdict_rc=$?
+          exec 3<&- 4>&-
+          # EOF, not NUL or the size limit, and exactly one terminated line.
+          if [[ "$verdict_rc" == 1 && "$value" == *$'\n' ]]; then
+            value="${value%$'\n'}"
+            if [[ "$scan_exit" == 0 && "$value" =~ ^false\ ([0-9a-f]{64})$ ]]; then
+              scan=false
+              report_digest="${BASH_REMATCH[1]}"
+            else
+              case "$scan_exit:$value" in
+                1:true) scan=true; scan_reason=password_found ;;
+                '1:unknown raw_log_missing') scan_reason=raw_log_missing ;;
+                '1:unknown raw_log_unreadable') scan_reason=raw_log_unreadable ;;
+                '1:unknown other') scan_reason=other ;;
+              esac
+            fi
+          fi
+          [[ "$scan" == false ]]
 
       - name: Remove the signed-in App, simulator, and private evidence
         if: ${{ always() }}
         timeout-minutes: 4
         run: |
           set -euo pipefail
-          # Remove the private logs, result bundles, and DerivedData even if simctl fails.
-          if [ -n "${PRIVATE_DIR:-}" ]; then rm -rf -- "$PRIVATE_DIR"; fi
+          # Attempt the simulator sweep even if private evidence removal fails.
+          failed=0
+          bounded_sweep() {
+            local pid deadline=$((SECONDS + 30))
+            "$@" >/dev/null 2>&1 &
+            pid=$!
+            while kill -0 "$pid" 2>/dev/null; do
+              if (( SECONDS >= deadline )); then
+                kill -KILL "$pid" 2>/dev/null || true
+                return 1
+              fi
+              sleep 0.1
+            done
+            wait "$pid"
+          }
+          if [ -n "${PRIVATE_DIR:-}" ]; then bounded_sweep rm -rf -- "$PRIVATE_DIR" || failed=1; fi
           if [ -n "${SIMULATOR_ID:-}" ]; then
-            xcrun simctl terminate "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
-            xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios >/dev/null 2>&1 || true
-            xcrun simctl shutdown "$SIMULATOR_ID" >/dev/null 2>&1 || true
-            xcrun simctl delete "$SIMULATOR_ID" >/dev/null 2>&1
+            bounded_sweep /usr/bin/xcrun simctl terminate "$SIMULATOR_ID" bot.avibe.ios || true
+            bounded_sweep /usr/bin/xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios || true
+            bounded_sweep /usr/bin/xcrun simctl shutdown "$SIMULATOR_ID" || true
+            bounded_sweep /usr/bin/xcrun simctl delete "$SIMULATOR_ID" || failed=1
           fi
+          exit "$failed"

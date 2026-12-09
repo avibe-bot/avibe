@@ -203,10 +203,17 @@ def test_unit_shard_lanes_run_planned_files_concurrently_and_fail_closed(tmp_pat
     assert {line.split()[1] for line in finished} == {"0]", "1]"}
     assert result.stdout.count("test_meets_the_other_lane PASSED") == 2
     assert "test_sigint_keeps_python_default PASSED" in result.stdout
-    # The relay preserves order within a lane, not between lanes.
-    lane_zero = [line for line in result.stdout.splitlines() if line.startswith("[lane 0] ")]
-    assert lane_zero[-2:] == ["[lane 0] FAILED files:", "[lane 0]   tests/test_fails.py"]
-    assert "Failed lane(s): [0]." in result.stdout
+    # The relay preserves order within a lane, not between lanes. Under dynamic
+    # work-stealing, whichever lane picks up test_fails.py reports it last.
+    failed_lanes = [
+        slot for slot in (0, 1)
+        if f"[lane {slot}]   tests/test_fails.py" in result.stdout.splitlines()
+    ]
+    assert len(failed_lanes) == 1, result.stdout
+    fail_slot = failed_lanes[0]
+    fail_lane_lines = [line for line in result.stdout.splitlines() if line.startswith(f"[lane {fail_slot}] ")]
+    assert fail_lane_lines[-2:] == [f"[lane {fail_slot}] FAILED files:", f"[lane {fail_slot}]   tests/test_fails.py"]
+    assert f"Failed lane(s): [{fail_slot}]." in result.stdout
 
 
 def _metrics(result) -> list[dict]:
@@ -449,8 +456,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     check_steps = [step for step in checks["steps"] if "run" in step]
     ui_check_steps = [step for step in check_steps if step.get("working-directory") == "ui"]
     desktop_check_steps = [step for step in check_steps if step.get("working-directory") == "desktop"]
+    python_contract_steps = [
+        step for step in check_steps
+        if step.get("name") == "Verify UI-wide Python contracts when Python shards are skipped"
+    ]
     build_steps = [step for step in build["steps"] if step.get("working-directory") == "ui"]
-    assert len(ui_check_steps) + len(desktop_check_steps) == len(check_steps)
+    assert len(ui_check_steps) + len(desktop_check_steps) + len(python_contract_steps) == len(check_steps)
+    assert len(python_contract_steps) == 1
+    assert python_contract_steps[0]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'"
+    assert not python_contract_steps[0].get("continue-on-error")
     assert len(desktop_check_steps) == 1
     desktop_step = desktop_check_steps[0]
     assert desktop_step["if"] == "needs.changes.outputs.desktop_bootstrap == 'run'"
@@ -461,12 +475,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     shared = "\n".join(step["run"] for step in ui_check_steps).splitlines()
     assert "npm ci" in shared
     vitest = jobs["ui-tests"]
-    shards = vitest["strategy"]["matrix"]["shard"]
-    assert shards == list(range(1, len(shards) + 1)) and len(shards) == 3
+    assert vitest["strategy"]["matrix"]["shard"] == "${{ fromJSON(needs.changes.outputs.ui_test_shards) }}"
+    changes_outputs = jobs["changes"]["outputs"]
+    assert changes_outputs["ui_test_mode"] == "${{ steps.scope.outputs.ui_test_mode }}"
+    assert changes_outputs["ui_test_shards"] == "${{ steps.scope.outputs.ui_test_shards }}"
+    assert changes_outputs["ui_test_selected_files"] == "${{ steps.scope.outputs.ui_test_selected_files }}"
     assert not vitest["strategy"]["fail-fast"] and not vitest.get("continue-on-error")
     assert "ui-tests" in jobs["fast-gate"]["needs"]
     assert all(not step.get("if") and not step.get("continue-on-error") for step in vitest["steps"])
-    test_commands = [line for step in vitest["steps"] for line in step.get("run", "").splitlines()]
+    test_commands = [line.strip() for step in vitest["steps"] for line in step.get("run", "").splitlines()]
     check_commands = shared + test_commands
     build_commands = "\n".join(step["run"] for step in build_steps).splitlines()
     for command in (
@@ -480,6 +497,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert ui_scripts["typecheck:e2e"] == "node scripts/typecheck-e2e.mjs"
     assert build_commands.count("npm run build") == 1
     assert "npm ci" in build_commands
+    python_fallback_if = "fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'"
     for name, job in (("ui-checks", checks), ("build-linux-artifacts", build)):
         assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert not job.get("continue-on-error")
@@ -487,7 +505,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
         assert all(
             not step.get("if")
             for step in job["steps"]
-            if not (name == "ui-checks" and step is desktop_step)
+            if not (name == "ui-checks" and (step is desktop_step or step.get("if") == python_fallback_if))
         )
     assert browsers["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['ui-browser-checks'] == 'run'"
     assert not browsers.get("continue-on-error")
@@ -2078,7 +2096,10 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     assert len(cmd_lines) == 1
     tokens = shlex.split(cmd_lines[0])
     script_index = tokens.index("scripts/ci_migration_release_guard_lanes.py")
-    lanes = guard_lanes._parse_args(tokens[script_index + 1 :])
+    guard_args = tokens[script_index + 1 :]
+    args = guard_lanes._parse_args(guard_args)
+    assert not args.list  # The real CI command must execute, not merely list, its targets.
+    lanes = args.lanes
     assert len(lanes) == 4
     expected_targets = {
         "tests/test_migration_release_guard.py",
@@ -2088,6 +2109,8 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
         "tests/test_device_legacy_cut.py",
         "tests/test_device_legacy_notice.py",
         "tests/test_device_legacy_attachment.py",
+        "tests/release_vault_measurement.py::test_released_v3211_compact_vault_pages",
+        "tests/release_vault_measurement.py::test_service_prepared_current_compact_vault_pages",
         "tests/test_device_sealed_health_adopt.py",
         "tests/test_device_sealed_health_upgrade.py",
         "tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]",
@@ -2097,6 +2120,9 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
     flattened = [target for lane in lanes for target in lane]
     assert len(flattened) == len(expected_targets)
     assert set(flattened) == expected_targets
+    listed = subprocess.run([sys.executable, str(ROOT / tokens[script_index]), "--list", *guard_args],
+                            capture_output=True, text=True, check=True)
+    assert listed.stdout.splitlines() == [f"[lane {i}] {target}" for i, lane in enumerate(lanes) for target in lane]
 
     # Passing concurrent lanes succeed and emit distinct per-lane JUnit XML files when AVIBE_CI_JUNIT_DIR is set.
     junit_dir = tmp_path / "junit"
@@ -3651,3 +3677,58 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(
     assert "first-lane" in summary and "exit=11" in summary
     assert "second-lane" in summary and "exit=22" in summary
     assert "reporting first failure in lane order: first-lane exit=11" in summary
+
+
+def test_python_tia_runtime_telemetry_artifact_is_master_only_and_ungated_on_prs() -> None:
+    """Master push Python 3.12 shards upload JSONL metrics and publish a compact map without touching PR gates."""
+    jobs = _jobs()
+    shard = jobs["unit-test-shards"]
+    master_py312 = "github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12'"
+
+    run_step, = [
+        step for step in shard["steps"]
+        if step.get("name") == "Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}"
+    ]
+    assert run_step["env"]["CI_TEST_METRICS_MODULES"] == f"${{{{ {master_py312} && '1' || '' }}}}"
+    assert run_step["env"]["CI_TEST_METRICS_FILE"] == (
+        f"${{{{ {master_py312} && format('/tmp/ci-test-metrics-shard-{{0}}.jsonl', matrix.shard) || '' }}}}"
+    )
+
+    upload_step, = [
+        step for step in shard["steps"]
+        if step.get("name") == "Upload Python TIA runtime metrics shard"
+    ]
+    assert upload_step["if"] == master_py312
+    assert upload_step["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    assert upload_step["with"] == {
+        "name": "python-tia-metrics-shard-${{ matrix.shard }}",
+        "path": "/tmp/ci-test-metrics-shard-${{ matrix.shard }}.jsonl",
+        "if-no-files-found": "warn",
+        "retention-days": 3,
+    }
+
+    pub = jobs["publish-python-tia-map"]
+    assert pub["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/master'"
+    assert pub["needs"] == ["unit-test-shards"]
+    assert pub["runs-on"] == "ubuntu-latest"
+    assert pub["permissions"] == {"contents": "read"}
+
+    dl_step, = [s for s in pub["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert dl_step["with"]["pattern"] == "python-tia-metrics-shard-*"
+
+    build_step, = [s for s in pub["steps"] if "scripts/build_python_tia_runtime_map.py" in s.get("run", "")]
+    assert "--expected-input-files 8" in build_step["run"]
+    assert "--out python-tia-runtime-map.json" in build_step["run"]
+
+    pub_upload, = [s for s in pub["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert pub_upload["with"] == {
+        "name": "python-tia-runtime-map",
+        "path": "python-tia-runtime-map.json",
+        "if-no-files-found": "error",
+        "retention-days": 14,
+    }
+
+    # Must NOT be added to any PR-required gate or master-full-backstop.
+    for gate in ("fast-gate", "sensitive-proof", "unit-tests", "master-full-backstop"):
+        needs = jobs[gate].get("needs", [])
+        assert "publish-python-tia-map" not in ([needs] if isinstance(needs, str) else needs)

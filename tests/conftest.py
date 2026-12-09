@@ -605,6 +605,16 @@ def historical_parent_graph(monkeypatch, tmp_path, registry_shape):
 
 
 @pytest.fixture
+def original_cut_graph(monkeypatch, tmp_path):
+    from tests.fixtures.registry_positions import parent_writer_context
+
+    with parent_writer_context(monkeypatch, tmp_path, through_cut=True) as graph:
+        # The sentinel test may extend this fixture-owned copy, not repatch the graph pointer.
+        graph.resolve().relative_to(tmp_path.resolve())
+        yield graph
+
+
+@pytest.fixture
 def historical_parent_writer(precut_registry, historical_parent_graph):
     """A seeded parent for retained writers, never permission for a candidate opener."""
     return precut_registry
@@ -1045,8 +1055,7 @@ def _seed_sqlite_state_template(
 def _reset_cached_sqlite_engines():
     """Keep process-local SQLite caches scoped to each isolated test.
 
-    Both caches key on the resolved database path, so a rebuilt home never
-    inherits a previous test's engine or its "already migrated" result.
+    Reset both path-keyed state and the revision/epoch cached for the installed graph.
     """
 
     def _reset() -> None:
@@ -1058,6 +1067,12 @@ def _reset_cached_sqlite_engines():
         importer = sys.modules.get("storage.importer")
         if importer is not None:
             importer.reset_ensured_sqlite_state()
+            for name in ('_installed_schema_revision', '_installed_schema_epoch'):
+                cache = getattr(importer, name, None)
+                if cache is not None:
+                    cache.cache_clear()
+                elif isinstance(importer, type(sys)):
+                    raise AttributeError(f'storage.importer is missing {name}')  # Only partial test doubles may omit it.
 
     _reset()
     yield

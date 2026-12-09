@@ -232,61 +232,72 @@ Rolling back to a pre-protocol binary requires the bridge-time backup with all
 writers stopped; restoring it discards later writes. **Once that backup expires,
 rollback to a pre-bridge binary is unsupported.**
 
-### One predecessor, two build literals
+### The released predecessor and the release build stamp
 
-`scripts/sqlite_predecessor_contract.py` selects the immediately previous
-**published** GitHub release by publication time, including RCs and releases
-with an unchanged migration graph. It verifies that release's wheel digest,
-installs the actual wheel in an isolated environment, and checks the imported
-version/package path. It never substitutes current source for that binary.
-Every probe process gets a test-owned HOME/Avibe/XDG tree and no caller routing
-or credentials. No service is started.
+The `sqlite-predecessor-contract` action runs before release packaging, not on
+start or update. It seeds a paired home with compact history using the
+checksum-verified public `v3.2.11` wheel. The released seed is transplanted to
+a fresh, bounded ext4 loop volume before the baseline; home, staging and
+backups share that capacity. Before any verifier opens the held DB, the
+installed candidate's Alembic graph identifies the path from the released
+parent. If application revisions are pending beyond the device cut, the
+ordinary CLI must refuse with `service_update_pending/not_executed`. The
+main DB and all other protected state/config bytes must match, except that
+SQLite's shared-memory index and an empty or valid header-only WAL may
+appear or change. No rollback journal is allowed. Only the regular
+`state/migration.lock` may be created or have its PID stamp changed; no
+other lock file is exempt. Observed volume growth is capped by the actual
+increase in allocated blocks for just those files: at most 32 KiB of SHM,
+one 32-byte WAL header and one PID stamp, each rounded to the filesystem
+block size (40,960 B total on 4 KiB ext4, or 36,864 B if the lock already
+has its block). The proof does not remove the side files. If only the device
+cut is pending, refusal is not applicable: the ordinary read must succeed;
+the zero-frame WAL and SHM allowance applies but not a changed PID stamp.
+It runs with bytecode writes disabled. The held stamp and rows are verified
+after the opener; the capacity window is rechecked before service without
+releasing or retuning the reserve. The installed candidate's service must
+reach readiness in place, with history and pairing intact. Independent SQL
+against the old layout supplies the expected device projection rows. The
+guard checks both retained images, reports their measured sizes, and must
+reject a missing device row.
+The constraint establishes that the update completes with less free space
+than the main DB's allocated size. It cannot rule out smaller temporary files.
 
-The probe uses real settings, Sessions, Harness records, Message and trace
-readers/writers. It upgrades populated predecessor state, writes candidate rows,
-then exercises the older binary against same-epoch future state with independent
-tables and nullable/defaulted columns. Existing new values must survive whole-row
-upserts and load/save; omitted columns must take server defaults. It checks
-stored type/JSON interpretation and unknown extensions in extensible metadata,
-then reopens with the candidate. A simulated `INSERT OR REPLACE` loss and JSON
-loss are negative harness regressions. This does **not** make arbitrary new
-closed-schema settings meanings additive: semantic changes still need review
-and a breaking boundary.
+For `3.2.13` and its RCs, strict qualification requires the published stable
+`v3.2.12` wheel: it must read the crossed home and write to it, and the
+candidate must read that write back on the same main database inode. The guard
+also checks existing compact history, unknown compatible columns and JSON, and
+unsupported-epoch refusal. The same-repository PR rehearsal is non-activating.
+Before `v3.2.12` is published it uses stable `v3.2.11`; its unsupported-epoch
+refusal is only a negative control, not a `3.2.13` fallback qualification.
+After stable `v3.2.12` is public and before cutting `3.2.13`, manual dispatch of
+`sqlite-predecessor-rehearsal.yml` on the exact release candidate ref with the
+intended `release-tag` is required. Confirm the run's checked-out SHA matches
+the intended release SHA; a PR preview (including a skipped workflow) does
+not substitute for it. On a candidate with later application revisions, the
+rehearsal separately tries the same installed CLI on a disposable bootstrap
+copy with less than 32 KiB free and no existing SHM allocation. It logs and
+uploads the observed stdout, stderr and exit code without rewriting the
+product's output. This diagnostic cannot satisfy or waive the required
+refusal check on the final volume.
 
-The migration-guard CI job checks both source claims. The publisher reruns the
-contract against the same selected release and `--activate` fills or clears two
-literals in `storage.compatibility` before building the wheel and sdist:
+- `VERIFIED_PREDECESSOR_EPOCH` applies only to a compatible, tested published
+  predecessor and the migration snapshot policy. Skipping a snapshot still
+  requires an additive same-epoch path and complete import receipts.
+- **Known-by-design:** The guard does not change the compact writer policy
+  shipped since rc1. With the existing literal of `3`, stored epoch 2 permits
+  eligible tool projection only; epoch 3 permits compact application writes
+  and eligible tool projection; epoch 4 permits neither. The #4510 lead owns
+  re-keying those rules in a later product PR. The released `v3.2.11` seed
+  exercises reading compact history; it does not certify a new compact writer.
+- The released `v3.2.9` additive upgrade through 0106 and the exact 0088→0089
+  clone-first, low-space and rollback checks are required evidence. They do not
+  stamp a runtime capability or grant crossed fallback credit. The only build
+  literal this guard fills is `VERIFIED_PREDECESSOR_EPOCH`.
 
-- `VERIFIED_PREDECESSOR_EPOCH` applies only to the migration snapshot policy.
-  The populated fixture must reach the candidate's declared graph head and
-  epoch. If the predecessor refuses that epoch without mutation, the result is
-  `None`, **not** a rollback claim. An unexpected admission or failed applicable
-  migration contract stops verification. A failed compact fact also withholds
-  the migration proof, even if a later RC admits the head: an upgraded home
-  can still contain compact rows from epoch 3. Skipping a snapshot still
-  requires a proven additive same-epoch path and complete import receipts.
-- `VERIFIED_COMPACT_WRITER_EPOCH = 3` means the released binary can read,
-  write and clean up after candidate compact writers on an **epoch-3 database**.
-  A separate fixture runs real migrations up to the last epoch-3 revision,
-  even when the graph head is newer. The probe checks that it stays there
-  through the cache, Vault, Skill and tool-projection round trip. If the wheel
-  does not support epoch 3, this literal stays `None`. If a released probe
-  completes but its observed read, write or cleanup facts disagree, the harness
-  warns in the log and GitHub job summary and withholds both proofs. A probe
-  crash, candidate failure, unexpected result or fixture error instead **stops
-  the build**: an incomplete run is not a reader verdict. Without the compact
-  proof, the writers stay inline and retain traces. This proof grants nothing
-  on epoch 4; a verified epoch-3 build preserves epoch-2 tool projection.
-
-CI and the publisher reject an enabled source literal without its own proof.
-`--activate` may fill an unclaimed capability but cannot silently downgrade a
-reviewed source claim. An intentional downgrade first clears it in source.
-There is no runtime
-network check, config switch, per-DB lineage or separate attestation registry.
-The [coordinated writer plan](../plans/epoch3-writer-activation.md) records the
-actual 3.2.6 wheel and the [representation contract](../plans/vibey-tool-activity-projection.md#released-reader-proof)
-records the earlier projection checks. Local source fixtures test the harness;
-they are not released-binary evidence.
+Missing evidence blocks packaging, never startup. Source/tag fixtures and
+mechanism controls cannot substitute for released wheel evidence. There is no
+runtime network check, per-database lineage, or extra migration or backup step.
 
 ### Existing backup lifecycle
 

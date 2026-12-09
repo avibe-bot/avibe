@@ -573,7 +573,7 @@ def test_fixture_members_resolve_under_ios_and_route_without_pr_simulator(monkey
             verified_paths=(path,),
         )
         _, jobs = selected(sc)
-        assert LINUX <= jobs, (path, jobs)
+        assert 'unit-test-shards' in jobs and jobs <= LINUX, (path, jobs)
         assert 'ios-shell' not in jobs, (path, jobs)
 
 

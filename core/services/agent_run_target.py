@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Connection, Engine, select, update
 
 from core.message_context import (
     build_context_session_key,
@@ -34,7 +34,8 @@ from storage.agent_session_rows import (
     normalize_session_project_base,
     utc_now_iso,
 )
-from storage.models import agent_sessions, scope_settings, scopes
+from storage.configured_assistants import configured_id
+from storage.models import agent_sessions, configured_assistants, scope_settings, scopes
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +241,7 @@ def resolve_agent_run_target(
         if not scope_id:
             agent_target = _resolve_agent_target(
                 context,
+                conn=conn,
                 controller=controller,
                 scope_row=None,
                 platform=platform,
@@ -262,6 +264,7 @@ def resolve_agent_run_target(
 
         agent_target = _resolve_agent_target(
             context,
+            conn=conn,
             controller=controller,
             scope_row=scope_row,
             platform=platform,
@@ -468,6 +471,7 @@ def _target_id(context: MessageContext, target_payload: dict[str, Any]) -> Optio
 def _resolve_agent_target(
     context: MessageContext,
     *,
+    conn: Connection,
     controller: Any,
     scope_row: Optional[dict[str, Any]],
     platform: str,
@@ -477,6 +481,15 @@ def _resolve_agent_target(
 
     scope_agent_name = _optional_str(scope_row.get("agent_name")) if scope_row else None
     resolver = getattr(controller, "resolve_vibe_agent_for_context", None)
+    if configured_id(scope_agent_name):
+        # An explicit Settings-owned reference must not become a legacy fallback
+        # when unavailable. Resolve it strictly, before considering any default.
+        from core.vibe_agents import AgentUnavailableError
+
+        agent = resolver(context, override_agent_name=scope_agent_name, required=True) if callable(resolver) else None
+        if getattr(agent, "id", None) != scope_agent_name or getattr(agent, "backend", None) != scope_agent_name:
+            raise AgentUnavailableError("assistant_not_found", agent_name=scope_agent_name, reason="missing")
+        return _agent_target_from_vibe_agent(conn, agent, scope_row=scope_row)
     if scope_agent_name and callable(resolver):
         try:
             agent = resolver(context, override_agent_name=scope_agent_name, required=False)
@@ -486,18 +499,20 @@ def _resolve_agent_target(
             logger.debug("Failed to resolve scoped Vibe Agent for new session", exc_info=True)
             agent = None
         if agent is not None:
-            target = _agent_target_from_vibe_agent(agent, scope_row=scope_row)
+            target = _agent_target_from_vibe_agent(conn, agent, scope_row=scope_row)
             if target is not None:
                 return target
 
     if callable(resolver):
         try:
             agent = resolver(context, required=False)
-        except Exception:
+        except Exception as exc:
+            if configured_id(getattr(exc, "agent_name", None)):
+                raise
             logger.debug("Failed to resolve Vibe Agent for new session", exc_info=True)
             agent = None
         if agent is not None:
-            target = _agent_target_from_vibe_agent(agent, scope_row=scope_row)
+            target = _agent_target_from_vibe_agent(conn, agent, scope_row=scope_row)
             if target is not None:
                 return target
 
@@ -529,9 +544,18 @@ def _fallback_registered_backend(controller: Any) -> Optional[str]:
     return None
 
 
-def _agent_target_from_vibe_agent(agent: Any, *, scope_row: Optional[dict[str, Any]]) -> Optional[ResolvedAgentTarget]:
-    backend = _supported_backend(getattr(agent, "backend", None))
-    if not backend:
+def _agent_target_from_vibe_agent(conn: Connection, agent: Any, *, scope_row: Optional[dict[str, Any]]) -> Optional[ResolvedAgentTarget]:
+    backend = _optional_str(getattr(agent, "backend", None))
+    if configured_id(backend):
+        # Same transaction as Session creation. Do not read commands or use live
+        # adapter registration as authority; disabled/deleted is not a fallback.
+        from core.vibe_agents import AgentUnavailableError
+
+        enabled = conn.scalar(select(configured_assistants.c.enabled).where(configured_assistants.c.id == backend))
+        if not enabled:
+            reason = "missing" if enabled is None else "disabled"
+            raise AgentUnavailableError(reason, agent_name=backend, reason=reason)
+    elif not _supported_backend(backend):
         return None
     scope_model = _optional_str(scope_row.get("model")) if scope_row else None
     scope_effort = _optional_str(scope_row.get("reasoning_effort")) if scope_row else None

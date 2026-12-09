@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import errno
 import getpass
+import io
 import json
 import logging
 import math
@@ -26,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import dedent
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -70,7 +73,7 @@ if TYPE_CHECKING:
     )
     from core.watches import ManagedWatchStore, WatchRuntimeStateStore
     from storage.background import DefinitionWriteConflict, SQLiteBackgroundTaskStore
-    from storage.vault_service import CapturedDelivery
+    from storage.vault_service import CapturedDelivery, DeliveryIdentity
     from vibe import runtime
 
 logger = logging.getLogger(__name__)
@@ -225,11 +228,60 @@ _POST_SEPARATOR_COMMAND_SPECS: dict[tuple[str, str], tuple[str, int]] = {
 }
 
 
+class _ParserCapture(NamedTuple):
+    stdout: io.StringIO
+    stderr: io.StringIO
+    stderr_encoding: str
+    terminal_columns: int | None
+
+
+_PARSER_CAPTURE: ContextVar[_ParserCapture | None] = ContextVar("avibe_cli_parser_capture", default=None)
+
+
+@contextlib.contextmanager
+def _capture_parser_io(
+    *,
+    stderr_encoding: str = "utf-8",
+    terminal_columns: int | None = None,
+):
+    """Capture argparse help/usage/error output for one request without touching process stdio."""
+    capture = _ParserCapture(
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        stderr_encoding=stderr_encoding,
+        terminal_columns=terminal_columns,
+    )
+    token = _PARSER_CAPTURE.set(capture)
+    try:
+        yield capture.stdout, capture.stderr
+    finally:
+        _PARSER_CAPTURE.reset(token)
+
+
 class VibeArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         self.error_help_command = kwargs.pop("error_help_command", None)
         self.error_hint = kwargs.pop("error_hint", None)
         super().__init__(*args, **kwargs)
+
+    def _get_formatter(self, *args, **kwargs):
+        capture = _PARSER_CAPTURE.get()
+        if capture is not None and capture.terminal_columns is not None:
+            width = capture.terminal_columns - 2 if capture.terminal_columns > 2 else capture.terminal_columns
+            formatter = self.formatter_class(prog=self.prog, width=width)
+            if hasattr(formatter, "_set_color"):
+                formatter._set_color(False)
+            return formatter
+        return super()._get_formatter(*args, **kwargs)
+
+    def _print_message(self, message, file=None):
+        capture = _PARSER_CAPTURE.get()
+        if capture is not None:
+            if message:
+                target = capture.stdout if file is sys.stdout else capture.stderr
+                target.write(message)
+            return
+        super()._print_message(message, file=file)
 
     def parse_args(self, args=None, namespace=None):
         parsed_args = list(sys.argv[1:] if args is None else args)
@@ -276,7 +328,9 @@ class VibeArgumentParser(argparse.ArgumentParser):
             payload["hint"] = self.error_hint
         if self.error_help_command:
             payload["help_command"] = self.error_help_command
-        self.exit(2, _json_text(payload, stream=sys.stderr) + "\n")
+        capture = _PARSER_CAPTURE.get()
+        stream = SimpleNamespace(encoding=capture.stderr_encoding) if capture is not None else sys.stderr
+        self.exit(2, _json_text(payload, stream=stream) + "\n")
 
 
 class TaskCliError(ValueError):
@@ -1153,6 +1207,22 @@ def _paginated_fields(page_result, *, command: list[str], include_next_command: 
     return fields
 
 
+def _definition_list_payload(
+    page_result,
+    *,
+    payload_for_item,
+    command: list[str],
+    scope: "SessionListScope",
+) -> dict:
+    item_payloads = [payload_for_item(item) for item in page_result.items]
+    return _cli_payload(
+        "run_definitions",
+        **scope.payload(),
+        definitions=item_payloads,
+        **_paginated_fields(page_result, command=command),
+    )
+
+
 def _print_definition_list_payload(
     page_result,
     *,
@@ -1160,12 +1230,16 @@ def _print_definition_list_payload(
     command: list[str],
     scope: "SessionListScope",
 ) -> None:
-    item_payloads = [payload_for_item(item) for item in page_result.items]
-    _print_cli_payload(
-        "run_definitions",
-        **scope.payload(),
-        definitions=item_payloads,
-        **_paginated_fields(page_result, command=command),
+    print(
+        _json_text(
+            _definition_list_payload(
+                page_result,
+                payload_for_item=payload_for_item,
+                command=command,
+                scope=scope,
+            ),
+            stream=sys.stdout,
+        )
     )
 
 
@@ -3724,7 +3798,12 @@ def _add_session_scope_args(parser, *, items: str) -> None:
     )
 
 
-def _resolve_session_list_scope(args, *, help_command: str) -> SessionListScope:
+def _resolve_session_list_scope(
+    args,
+    *,
+    help_command: str,
+    caller_env: Optional[Mapping[str, str]] = None,
+) -> SessionListScope:
     if getattr(args, "global_scope", False):
         return SessionListScope()
     explicit = getattr(args, "session_id", None)
@@ -3738,7 +3817,7 @@ def _resolve_session_list_scope(args, *, help_command: str) -> SessionListScope:
                 help_command=help_command,
             )
         return SessionListScope(session_id=session_id)
-    session_id = _default_session_id_from_caller(caller_context_from_env())
+    session_id = _default_session_id_from_caller(caller_context_from_env(caller_env))
     if not session_id:
         raise TaskCliError(
             "This list defaults to the caller Session, and no Avibe Agent caller Session is set.",
@@ -4306,6 +4385,53 @@ def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
     return texts
 
 
+def _who_read_result(
+    args,
+    *,
+    caller_env: Optional[Mapping[str, str]] = None,
+    engine: Any = None,
+) -> tuple[bool, Any]:
+    """Return ``(is_json_payload, data)`` for a read-only ``vibe who`` invocation."""
+    from core.services.who import Roster, WhoNotFound
+    from vibe.who_output import render
+
+    caller_context = caller_context_from_env(caller_env)
+    caller = _default_session_id_from_caller(caller_context)
+    target = args.session_id
+    now = datetime.now(timezone.utc)
+    if target and args.all:
+        raise ValueError("--all cannot be used with --session-id.")
+    owned_engine = engine is None
+    if owned_engine:
+        engine = _open_session_engine(read_only=True)
+    try:
+        with engine.connect() as conn:
+            # sqlite3 does not begin a read transaction for a bare SELECT.
+            # Pin one snapshot before even the Bot lookup, through ranking and
+            # row assembly. Releasing the transaction before returning to a pool
+            # prevents holding an idle read snapshot open.
+            conn.exec_driver_sql("BEGIN")
+            try:
+                payload = Roster(conn, caller, now).snapshot(
+                    session_id=target,
+                    handle=args.bot,
+                    all_rows=args.all,
+                )
+            finally:
+                try:
+                    conn.exec_driver_sql("ROLLBACK")
+                except Exception:
+                    pass
+    except WhoNotFound as exc:
+        raise TaskCliError(str(exc), code="not_found") from exc
+    finally:
+        if owned_engine:
+            engine.dispose()
+    if args.json:
+        return True, _cli_payload("who", **payload)
+    return False, render(payload)
+
+
 def cmd_who(args) -> int:
     from core.services.who import Roster, WhoNotFound, set_line
     from vibe.who_output import render
@@ -4313,34 +4439,37 @@ def cmd_who(args) -> int:
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
+        if not setting:
+            is_json, data = _who_read_result(args)
+            if is_json:
+                print(_json_text(data, stream=sys.stdout))
+            else:
+                print(data)
+            return 0
         caller_context = caller_context_from_env()
         caller = _default_session_id_from_caller(caller_context)
         target = args.session_id
         now = datetime.now(timezone.utc)
-        if setting:
-            if target or args.bot or args.all:
-                raise ValueError('vibe who set writes only the caller Session\'s own line.')
-            if not caller:
-                raise TaskCliError(
-                    'vibe who set requires an Avibe Agent caller Session.',
-                    code='missing_caller_session',
-                    hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
-                    help_command='vibe who set --help',
-                )
-            target = caller
-        elif target and args.all:
-            raise ValueError('--all cannot be used with --session-id.')
-        engine = _open_session_engine(read_only=not setting)
+        if target or args.bot or args.all:
+            raise ValueError('vibe who set writes only the caller Session\'s own line.')
+        if not caller:
+            raise TaskCliError(
+                'vibe who set requires an Avibe Agent caller Session.',
+                code='missing_caller_session',
+                hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
+                help_command='vibe who set --help',
+            )
+        target = caller
+        engine = _open_session_engine(read_only=False)
         try:
-            if setting:
-                with engine.begin() as conn:
-                    set_line(conn, target, None if args.clear else args.line or '', now)
+            with engine.begin() as conn:
+                set_line(conn, target, None if args.clear else args.line or '', now)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
                 # row assembly. Closing the connection releases it before rendering.
                 conn.exec_driver_sql("BEGIN")
-                payload = Roster(conn, None if setting else caller, now).snapshot(
+                payload = Roster(conn, None, now).snapshot(
                     session_id=target, handle=args.bot, all_rows=args.all)
         finally:
             engine.dispose()
@@ -4995,14 +5124,15 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
         raise
 
 
-def cmd_task_list(
+def _task_list_payload(
     *,
     scope: SessionListScope,
     include_finished: bool = False,
     query: Optional[str] = None,
     page_request: PageRequest = PageRequest(),
-):
-    with _definition_read_store() as store:
+    reader: SQLiteBackgroundTaskStore | None = None,
+) -> dict:
+    with _definition_read_store(reader) as store:
         page_result = store.list_scheduled_tasks_page(
             query=query,
             session_id=scope.session_id,
@@ -5014,11 +5144,31 @@ def cmd_task_list(
     if include_finished:
         command.append("--include-finished")
     _add_optional_arg(command, "--q", query)
-    _print_definition_list_payload(
+    return _definition_list_payload(
         page_result,
         payload_for_item=lambda task: _task_projection_payload(task, brief=True),
         command=command,
         scope=scope,
+    )
+
+
+def cmd_task_list(
+    *,
+    scope: SessionListScope,
+    include_finished: bool = False,
+    query: Optional[str] = None,
+    page_request: PageRequest = PageRequest(),
+):
+    print(
+        _json_text(
+            _task_list_payload(
+                scope=scope,
+                include_finished=include_finished,
+                query=query,
+                page_request=page_request,
+            ),
+            stream=sys.stdout,
+        )
     )
     return 0
 
@@ -5509,6 +5659,8 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             next_schedule_type=schedule_type,
             help_command="vibe task update --help",
         )
+        if session_policy == "create_per_run":
+            session_id, session_key = None, ""
         # Which Session this definition will actually speak in, decided by the
         # policy above rather than by what is stored today.
         retains_existing_session = _update_retains_existing_session(
@@ -8137,48 +8289,62 @@ def cmd_model_requests_export(args):
         return _model_request_error(exc, help_command=help_command)
 
 
+def _runs_list_payload(
+    args,
+    *,
+    caller_env: Optional[Mapping[str, str]] = None,
+    request_store: Any = None,
+) -> dict:
+    scope = _resolve_session_list_scope(
+        args,
+        help_command="vibe runs list --help",
+        caller_env=caller_env,
+    )
+    page_request = _page_request_from_args(args, help_command="vibe runs list --help")
+    created_after = _parse_cli_time_filter(
+        getattr(args, "created_after", None),
+        field_name="--created-after",
+        help_command="vibe runs list --help",
+    )
+    created_before = _parse_cli_time_filter(
+        getattr(args, "created_before", None),
+        field_name="--created-before",
+        help_command="vibe runs list --help",
+    )
+    store = request_store if request_store is not None else _task_request_store(read_only=True)
+    result = store.list_runs_page(
+        status=getattr(args, "status", None),
+        run_type=getattr(args, "type", None),
+        agent_name=getattr(args, "agent", None),
+        agent_backend=getattr(args, "backend", None),
+        session_id=scope.session_id,
+        definition_id=getattr(args, "definition_id", None),
+        created_after=created_after,
+        created_before=created_before,
+        query=getattr(args, "query", None),
+        page_request=page_request,
+        newest_first=True,
+    )
+    command = ["vibe", "runs", "list", *scope.command_args()]
+    _add_optional_arg(command, "--status", getattr(args, "status", None))
+    _add_optional_arg(command, "--type", getattr(args, "type", None))
+    _add_optional_arg(command, "--agent", getattr(args, "agent", None))
+    _add_optional_arg(command, "--backend", getattr(args, "backend", None))
+    _add_optional_arg(command, "--definition-id", getattr(args, "definition_id", None))
+    _add_optional_arg(command, "--created-after", created_after)
+    _add_optional_arg(command, "--created-before", created_before)
+    _add_optional_arg(command, "--q", getattr(args, "query", None))
+    return _cli_payload(
+        "agent_runs",
+        **scope.payload(),
+        runs=[_run_payload(run, brief=True) for run in result.items],
+        **_paginated_fields(result, command=command),
+    )
+
+
 def cmd_runs_list(args):
     try:
-        scope = _resolve_session_list_scope(args, help_command="vibe runs list --help")
-        page_request = _page_request_from_args(args, help_command="vibe runs list --help")
-        created_after = _parse_cli_time_filter(
-            getattr(args, "created_after", None),
-            field_name="--created-after",
-            help_command="vibe runs list --help",
-        )
-        created_before = _parse_cli_time_filter(
-            getattr(args, "created_before", None),
-            field_name="--created-before",
-            help_command="vibe runs list --help",
-        )
-        result = _task_request_store(read_only=True).list_runs_page(
-            status=getattr(args, "status", None),
-            run_type=getattr(args, "type", None),
-            agent_name=getattr(args, "agent", None),
-            agent_backend=getattr(args, "backend", None),
-            session_id=scope.session_id,
-            definition_id=getattr(args, "definition_id", None),
-            created_after=created_after,
-            created_before=created_before,
-            query=getattr(args, "query", None),
-            page_request=page_request,
-            newest_first=True,
-        )
-        command = ["vibe", "runs", "list", *scope.command_args()]
-        _add_optional_arg(command, "--status", getattr(args, "status", None))
-        _add_optional_arg(command, "--type", getattr(args, "type", None))
-        _add_optional_arg(command, "--agent", getattr(args, "agent", None))
-        _add_optional_arg(command, "--backend", getattr(args, "backend", None))
-        _add_optional_arg(command, "--definition-id", getattr(args, "definition_id", None))
-        _add_optional_arg(command, "--created-after", created_after)
-        _add_optional_arg(command, "--created-before", created_before)
-        _add_optional_arg(command, "--q", getattr(args, "query", None))
-        payload = {
-            **scope.payload(),
-            "runs": [_run_payload(run, brief=True) for run in result.items],
-            **_paginated_fields(result, command=command),
-        }
-        _print_cli_payload("agent_runs", **payload)
+        print(_json_text(_runs_list_payload(args), stream=sys.stdout))
         return 0
     except Exception as exc:
         _print_task_error(exc, help_command="vibe runs list --help")
@@ -8686,9 +8852,19 @@ def _print_data_retention_human(payload: dict) -> None:
     mode = str(payload.get("mode") or "run")
     if mode == "plan":
         plan = payload.get("plan") or {}
-        print(
-            "{count} trace row(s) older than {days} day(s) are eligible ({size} of payload text).".format(count=int(plan.get("eligible_count") or 0), size=_format_byte_size(int(plan.get("eligible_logical_bytes") or 0)), days=int(plan.get("retention_days") or _retention.DEFAULT_RETENTION_DAYS))
-        )
+        total_rows = int(plan.get("eligible_count") or 0)
+        audit_rows = int(plan.get("eligible_audit_rows") or 0)
+        trace_rows = int(plan.get("eligible_trace_rows", total_rows - audit_rows) or 0)
+        days = int(plan.get("retention_days") or _retention.DEFAULT_RETENTION_DAYS)
+        size = _format_byte_size(int(plan.get("eligible_logical_bytes") or 0))
+        if audit_rows:
+            print(
+                f"{total_rows} event row(s) older than {days} day(s) are eligible ({size} of payload text; {trace_rows} trace, {audit_rows} audit)."
+            )
+        else:
+            print(
+                f"{total_rows} trace row(s) older than {days} day(s) are eligible ({size} of payload text)."
+            )
         last = payload.get("last_run") or {}
         if last:
             print("Last retention run: {at}, deleted {rows} row(s).".format(at=str(last.get("finished_at")), rows=int(last.get("deleted_rows") or 0)))
@@ -8702,8 +8878,16 @@ def _print_data_retention_human(payload: dict) -> None:
         )
         return
     status = str(payload.get("status") or "unknown")
+    deleted_total = int(payload.get("deleted_rows") or 0)
+    deleted_audit = int(payload.get("deleted_audit_rows") or 0)
+    deleted_trace = int(payload.get("deleted_trace_rows", deleted_total - deleted_audit) or 0)
+    deleted_summary = (
+        f"Retention pass deleted {deleted_total} event row(s) ({deleted_trace} trace, {deleted_audit} audit)."
+        if deleted_audit
+        else f"Retention pass deleted {deleted_total} trace row(s)."
+    )
     if status == "ok":
-        print("Retention pass deleted {rows} trace row(s).".format(rows=int(payload.get("deleted_rows") or 0)))
+        print(deleted_summary)
         compaction = payload.get("compaction") or {}
         compaction_status = str(compaction.get("status") or "not_attempted")
         if compaction_status == "vacuumed":
@@ -8725,10 +8909,182 @@ def _print_data_retention_human(payload: dict) -> None:
     elif status == "cancelled":
         print("Retention stopped at a batch boundary; no completion was recorded.")
     elif status == "ok_with_contested_compaction":
-        print("Retention pass deleted {rows} trace row(s).".format(rows=int(payload.get("deleted_rows") or 0)))
+        print(deleted_summary)
         print("Compaction deferred ({reason}); rows are deleted, disk space returns on a later safe pass.".format(reason="compaction was not safe to run"))
     else:
         print(f"retention status: {status}")
+
+
+def cmd_data_slim(args):
+    from storage import sqlite_slimming
+    from storage.db import create_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    inactive_days_raw = getattr(args, "inactive_days", sqlite_slimming.DEFAULT_INACTIVE_BACKGROUND_DAYS)
+    if inactive_days_raw is None:
+        inactive_days_raw = sqlite_slimming.DEFAULT_INACTIVE_BACKGROUND_DAYS
+    try:
+        inactive_days = sqlite_slimming.validate_inactive_background_days(
+            inactive_days_raw, field="--inactive-days"
+        )
+    except ValueError:
+        print(
+            f"--inactive-days must be between {sqlite_slimming.MIN_INACTIVE_BACKGROUND_DAYS} and "
+            f"{sqlite_slimming.MAX_INACTIVE_BACKGROUND_DAYS}; refusing to run instead of silently clamping.",
+            file=sys.stderr,
+        )
+        return 1
+
+    max_batches = getattr(args, "max_batches", None)
+    if max_batches is not None:
+        try:
+            max_batches = sqlite_slimming.validate_max_batches(max_batches, field="--max-batches")
+        except ValueError:
+            print("--max-batches must be a positive integer.", file=sys.stderr)
+            return 1
+
+    compact = bool(getattr(args, "compact", False))
+    should_run = bool(getattr(args, "run", False)) or compact
+
+    maintenance = contextlib.ExitStack()
+    try:
+        if compact:
+            from vibe import runtime
+
+            try:
+                maintenance.enter_context(runtime.offline_maintenance())
+            except runtime.OfflineMaintenanceUnavailable as exc:
+                print(f"{exc} To run slimming online, omit --compact. No slimming was performed.", file=sys.stderr)
+                return 1
+        ensure_sqlite_state()
+        engine = create_sqlite_engine(read_only=not should_run)
+        # LIFO cleanup closes SQLite before the offline boundary admits starts.
+        maintenance.callback(engine.dispose)
+
+        exit_code = 0
+        if should_run:
+            payload = sqlite_slimming.run_slim(
+                engine,
+                inactive_background_days=inactive_days,
+                max_batches=max_batches,
+                compact=compact,
+            )
+            run_status = str(payload.get("status"))
+            if run_status in {"busy", "lease_lost", "cancelled"}:
+                exit_code = 1
+        else:
+            payload = {
+                "mode": "plan",
+                **sqlite_slimming.plan_slim(engine, inactive_background_days=inactive_days),
+            }
+        if getattr(args, "json", False):
+            _print_cli_payload("data_slim", **payload)
+        else:
+            _print_data_slim_human(payload)
+        return exit_code
+    except Exception as exc:  # noqa: BLE001
+        from storage.migrations import ServiceUpdatePending
+
+        if isinstance(exc, ServiceUpdatePending):
+            raise
+        print(f"Database slimming command failed: {str(exc)}", file=sys.stderr)
+        return 1
+    finally:
+        maintenance.close()
+
+
+def _print_data_slim_human(payload: dict) -> None:
+    mode = str(payload.get("mode") or "run")
+    if mode == "plan":
+        categories = payload.get("categories") or {}
+        thinking = categories.get("thinking_signatures") or {}
+        cache = categories.get("cache_baselines") or {}
+        skills = categories.get("skill_catalogs") or {}
+        vault = categories.get("vault_audit_snapshots") or {}
+        print(
+            "Eligible rows: {rows} ({size} reclaimable logically).".format(
+                rows=int(payload.get("total_eligible_rows") or 0),
+                size=_format_byte_size(int(payload.get("total_reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  thinking signatures: {rows} row(s) across {sessions} session(s) ({size})".format(
+                rows=int(thinking.get("eligible_rows") or 0),
+                sessions=int(thinking.get("eligible_sessions") or 0),
+                size=_format_byte_size(int(thinking.get("reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  cache baselines: {rows} row(s) ({size})".format(
+                rows=int(cache.get("eligible_rows") or 0),
+                size=_format_byte_size(int(cache.get("reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  skill catalogs: {rows} row(s) ({size})".format(
+                rows=int(skills.get("eligible_rows") or 0),
+                size=_format_byte_size(int(skills.get("reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  vault audit snapshots: {rows} row(s) ({size})".format(
+                rows=int(vault.get("eligible_rows") or 0),
+                size=_format_byte_size(int(vault.get("reclaimable_bytes") or 0)),
+            )
+        )
+        orphans = payload.get("orphan_legacy_indexes") or []
+        print(
+            "auto_vacuum={mode}, freelist={freelist} page(s) ({size}), orphan legacy indexes={orphans}.".format(
+                mode=str(payload.get("auto_vacuum_mode") or "UNKNOWN"),
+                freelist=int(payload.get("freelist_count") or 0),
+                size=_format_byte_size(int(payload.get("reclaimable_freelist_bytes") or 0)),
+                orphans=", ".join(orphans) if orphans else "none",
+            )
+        )
+        return
+
+    status = str(payload.get("status") or "unknown")
+    if status in {"ok", "ok_with_contested_compaction"}:
+        print(
+            "Slimming pass updated {rows} row(s) ({size} reclaimed logically in {batches} batch(es)).".format(
+                rows=int(payload.get("modified_rows") or 0),
+                size=_format_byte_size(int(payload.get("saved_bytes") or 0)),
+                batches=int(payload.get("batches") or 0),
+            )
+        )
+        if payload.get("truncated"):
+            print("Stopped at --max-batches limit; re-run to continue.")
+        inc_pages = int(payload.get("incremental_reclaimed_pages") or 0)
+        if inc_pages > 0:
+            print(f"Incremental vacuum reclaimed {inc_pages} page(s) online.")
+        compaction = payload.get("compaction") or {}
+        compaction_status = str(compaction.get("status") or "not_attempted")
+        if compaction_status == "vacuumed":
+            dropped = compaction.get("dropped_indexes") or []
+            dropped_msg = f"; dropped orphan indexes: {', '.join(dropped)}" if dropped else ""
+            print(
+                "Database compacted (auto_vacuum={mode}); {size} returned to disk{dropped}.".format(
+                    mode=str(compaction.get("auto_vacuum_mode") or "UNKNOWN"),
+                    size=_format_byte_size(int(compaction.get("reclaimed_bytes") or 0)),
+                    dropped=dropped_msg,
+                )
+            )
+        elif compaction_status == "deferred":
+            print(
+                "Compaction deferred ({reason}); row slimming committed, disk space returns on a later safe pass.".format(
+                    reason=_COMPACTION_REASONS.get(str(compaction.get("reason")), "compaction was not safe to run")
+                )
+            )
+        elif compaction_status == "skipped":
+            print("Compaction skipped: nothing to compact.")
+    elif status == "busy":
+        print("Another slimming run is active; try again later.")
+    elif status == "lease_lost":
+        print("This pass lost its lease to another slimming run; slimming stopped partway. Retry once the other run finishes.")
+    elif status == "cancelled":
+        print("Slimming stopped at a batch boundary; no completion was recorded.")
+    else:
+        print(f"slim status: {status}")
 
 
 def cmd_data_skill_usage(args):
@@ -9017,26 +9373,33 @@ def _open_session_engine(*, read_only: bool = False):
     return create_sqlite_engine(paths.get_sqlite_state_path(), read_only=read_only)
 
 
-def cmd_session_list(args):
-    try:
-        platform = getattr(args, "type", None)
-        if platform:
-            _validate_session_type(platform)
-        mine_session_id = None
-        if getattr(args, "mine", False):
-            mine_session_id = _default_session_id_from_caller(caller_context_from_env())
-            if not mine_session_id:
-                raise TaskCliError(
-                    "--mine needs the caller Session from an Avibe Agent shell.",
-                    code="missing_caller_session",
-                    hint="Run it from an Avibe Agent shell, or omit --mine to list all visible Sessions.",
-                    help_command="vibe session list --help",
-                )
-        project_name = getattr(args, "project", None)
-        page_request = _page_request_from_args(args, help_command="vibe session list --help")
-        from core.services import sessions as sessions_service
+def _session_list_payload(
+    args,
+    *,
+    caller_env: Optional[Mapping[str, str]] = None,
+    engine: Any = None,
+) -> dict:
+    platform = getattr(args, "type", None)
+    if platform:
+        _validate_session_type(platform)
+    mine_session_id = None
+    if getattr(args, "mine", False):
+        mine_session_id = _default_session_id_from_caller(caller_context_from_env(caller_env))
+        if not mine_session_id:
+            raise TaskCliError(
+                "--mine needs the caller Session from an Avibe Agent shell.",
+                code="missing_caller_session",
+                hint="Run it from an Avibe Agent shell, or omit --mine to list all visible Sessions.",
+                help_command="vibe session list --help",
+            )
+    project_name = getattr(args, "project", None)
+    page_request = _page_request_from_args(args, help_command="vibe session list --help")
+    from core.services import sessions as sessions_service
 
+    owned_engine = engine is None
+    if owned_engine:
         engine = _open_session_engine(read_only=True)
+    try:
         with engine.connect() as conn:
             project_id = None
             if project_name is not None:
@@ -9057,16 +9420,24 @@ def cmd_session_list(args):
                 page=page_request.page,
                 limit=page_request.limit,
             )
-        command = ["vibe", "session", "list"]
-        _add_optional_arg(command, "--type", platform)
-        if getattr(args, "mine", False):
-            command.append("--mine")
-        _add_optional_arg(command, "--project", project_name)
-        _print_cli_payload(
-            "agent_sessions",
-            sessions=[_session_row(row, brief=True) for row in result.items],
-            **_paginated_fields(result, command=command),
-        )
+    finally:
+        if owned_engine:
+            engine.dispose()
+    command = ["vibe", "session", "list"]
+    _add_optional_arg(command, "--type", platform)
+    if getattr(args, "mine", False):
+        command.append("--mine")
+    _add_optional_arg(command, "--project", project_name)
+    return _cli_payload(
+        "agent_sessions",
+        sessions=[_session_row(row, brief=True) for row in result.items],
+        **_paginated_fields(result, command=command),
+    )
+
+
+def cmd_session_list(args):
+    try:
+        print(_json_text(_session_list_payload(args), stream=sys.stdout))
         return 0
     except Exception as exc:
         _print_task_error(exc, help_command="vibe session list --help")
@@ -10033,6 +10404,7 @@ def _resolve_vault_run_selectors(
     args,
     *,
     help_command: str = "vibe vault run --help",
+    delivery_mode: str = "run",
 ) -> tuple[dict[str, str], dict]:
     """Expand --env/--tag/--skill to a canonical env-name -> record plan."""
 
@@ -10060,6 +10432,7 @@ def _resolve_vault_run_selectors(
             expanded = vault_service.expand_value_delivery_selector(
                 conn,
                 source_selector=selector,
+                delivery_mode=delivery_mode,
             )
     except vault_service.InvalidRequestError as exc:
         message = str(exc)
@@ -10188,6 +10561,8 @@ def _vault_secret_row(secret: dict) -> dict:
             "name": secret["name"],
             "kind": secret.get("kind"),
             "protection": secret.get("protection"),
+            "temporary": secret.get("temporary"),
+            "expires_at": secret.get("expires_at"),
             "fields": fields,
             "default_field": default_field if len(fields) > 1 else None,
             "fields_state": "corrupt" if secret.get("fields_state") == "corrupt" else None,
@@ -10748,14 +11123,41 @@ def _vault_cli_delivery_context(args, *, mode: str, **extra) -> tuple[dict, dict
     return requester, delivery, session_id
 
 
-def _capture_vault_batch(engine, records: list[str]):
+def _capture_vault_batch(
+    engine, records: list[str], *, mode: str = "run", temporary_pins: dict[str, DeliveryIdentity] | None = None,
+    provision_request_ids: list[str] | None = None,
+):
     from storage import vault_service
 
     refs = list(dict.fromkeys(records))
     with engine.connect() as conn:
-        captures = dict(zip(refs, vault_service.capture_deliveries(conn, refs)))
+        captures = dict(zip(refs, vault_service.capture_deliveries(
+            conn, refs, delivery_mode=mode, temporary_pins=temporary_pins, provision_request_ids=provision_request_ids,
+        )))
     metas = {capture.identity.name: capture.metadata for capture in captures.values()}
     return metas, captures
+
+
+def _check_vault_temporary_handoff(engine, identities, *, mode: str) -> None:
+    from storage import vault_service
+
+    if any(item.expires_at is not None for item in identities):
+        with engine.connect() as conn:
+            vault_service.require_live_temporary_deliveries(conn, identities, mode=mode)
+
+
+def _vault_expired_error(engine, exc, *, help_command: str) -> TaskCliError:
+    from storage import vault_service
+
+    # The delivery transaction has rolled back. Commit cleanup separately so
+    # the refusal cannot undo it, and never target a replacement by name.
+    if exc.secret_id is not None:
+        try:
+            with engine.begin() as conn:
+                vault_service.expire_temporary_secret(conn, exc.secret_id)
+        except Exception:
+            logger.warning("Failed to delete an expired temporary Vault record", exc_info=True)
+    return TaskCliError(str(exc), code=exc.code, help_command=help_command)
 
 
 @contextlib.contextmanager
@@ -11135,6 +11537,12 @@ def _finish_one_shot_after_avault_error(
         _consume_after_possible_use(grants, reason=reason, engine=engine)
 
 
+def _pin_vault_run_approval(delivery: dict, identities: list[DeliveryIdentity]) -> None:
+    request_pins = list(dict.fromkeys(item.provision_request_id for item in identities if item.provision_request_id))
+    if request_pins:
+        delivery["temporary_provision_request_ids"] = request_pins
+
+
 def _resolve_vault_run_delivery(
     engine,
     mapping: dict[str, str],
@@ -11142,14 +11550,24 @@ def _resolve_vault_run_delivery(
     *,
     args=None,
     source_selector: dict | None = None,
+    temporary_pins: dict[str, DeliveryIdentity] | None = None,
 ):
     from storage import vault_service
 
     requester, delivery, session_id = _vault_cli_delivery_context(args, mode="run", command=command_argv)
     if source_selector:
         delivery["source_selector"] = source_selector
-    metas, captures = _capture_vault_batch(engine, list(mapping.values()))
+    metas, captures = _capture_vault_batch(
+        engine, list(mapping.values()), temporary_pins=temporary_pins,
+        provision_request_ids=getattr(args, "provision_request_id", None),
+    )
+    if temporary_pins is not None:
+        temporary_pins.update({
+            ref: captured.identity for ref, captured in captures.items()
+            if captured.identity.expires_at is not None
+        })
     audit_identities = [capture.identity for capture in captures.values()]
+    _pin_vault_run_approval(delivery, audit_identities)
     protected_names = [
         name
         for name in dict.fromkeys(_record_secret_name(record) for record in mapping.values())
@@ -11338,12 +11756,15 @@ def _resolve_single_vault_delivery(
     requester: dict,
     delivery: dict,
     purpose: str = "run",
+    provision_request_id: str | None = None,
 ) -> tuple[dict | None, dict | None, CapturedDelivery]:
     from storage import vault_service
     from storage.agent_session_rows import reserve_write_lock
 
     with engine.begin() as conn:
         reserve_write_lock(conn)
+        if provision_request_id is not None:
+            vault_service.require_temporary_provision_deliveries(conn, [provision_request_id], [name], mode=purpose)
         resolved = vault_service.resolve_secret_access(
             conn,
             name,
@@ -11353,7 +11774,7 @@ def _resolve_single_vault_delivery(
             reserve_one_shot=True,
         )
         captured = (
-            vault_service.capture_deliveries(conn, [name])[0]
+            vault_service.capture_deliveries(conn, [name], delivery_mode=purpose)[0]
             if resolved["status"] in {"standard", "agent_delivery_ready"} else None
         )
     if resolved["status"] == "approval_required":
@@ -11388,7 +11809,7 @@ def _resolve_vault_inject_delivery(
     requester, delivery, session_id = _vault_cli_delivery_context(args, mode="inject", path=path, format=fmt)
     names = list(mapping.values())
     secret_names = list(dict.fromkeys(_record_secret_name(record) for record in names))
-    metas, captures = _capture_vault_batch(engine, names)
+    metas, captures = _capture_vault_batch(engine, names, mode="inject")
     audit_identities = [capture.identity for capture in captures.values()]
     if source_selector:
         delivery["source_selector"] = source_selector
@@ -11594,6 +12015,9 @@ def cmd_vault_run(args):
             )
         approval_wait = _vault_approval_wait_seconds(args, help_command=help_command)
         waited_for_approval = False
+        # A pending batch can outlive its temporary member. Approval permits
+        # resuming with the original member only, not reusing its name.
+        temporary_pins: dict[str, DeliveryIdentity] = {}
         while True:
             try:
                 grant, one_shot_grants, secrets, audit_identities = _resolve_vault_run_delivery(
@@ -11602,6 +12026,7 @@ def cmd_vault_run(args):
                     command_argv,
                     args=args,
                     source_selector=source_selector,
+                    temporary_pins=temporary_pins,
                 )
                 break
             except TaskCliError as exc:
@@ -11616,6 +12041,9 @@ def cmd_vault_run(args):
                     waited_for_approval = True
                     continue
                 raise
+    except vault_service.SecretExpiredError as exc:
+        _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
+        return 1
     except vault_service.SecretNotFoundError as exc:
         _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
         return 1
@@ -11665,6 +12093,7 @@ def cmd_vault_run(args):
                 sys.stderr.buffer,
                 env_exclude=secret_env_names,
             ) as output_bridge:
+                _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                 handoff_started = True
                 result = api.avault_agent_deliver_run(
                     grant_id=grant["id"],
@@ -11682,8 +12111,17 @@ def cmd_vault_run(args):
             exit_code = int(result["exit_code"])
             delivered = True
         else:
+            _check_vault_temporary_handoff(engine, audit_identities, mode="run")
             handoff_started = True
             exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
+    except vault_service.SecretExpiredError as exc:
+        _release_one_shot_reservations(engine, one_shot_grants)
+        _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
+        return 1
+    except vault_service.SecretNotFoundError as exc:
+        _release_one_shot_reservations(engine, one_shot_grants)
+        _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
+        return 1
     except TaskCliError as exc:
         if handoff_started:
             _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
@@ -11698,6 +12136,7 @@ def cmd_vault_run(args):
                 [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
             )
             requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=command_argv)
+            _pin_vault_run_approval(delivery, audit_identities)
             protected_names = [
                 _record_secret_name(secret["name"])
                 for secret in secrets
@@ -11730,10 +12169,15 @@ def cmd_vault_run(args):
         return 1
     if delivered:
         _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
+        # Standalone avault returns the same status channel for a child failure
+        # and its own pre-spawn errors. Nonzero is not proof of a completed use
+        # for temporary history; leave ordinary audit and reservation behavior intact.
+        confirmed = [identity for identity in audit_identities
+                     if identity.expires_at is None or grant is not None or exit_code == 0]
         try:
             with engine.begin() as conn:
                 vault_service.record_deliveries(
-                    conn, audit_identities, requester={"source": "cli", "pid": os.getpid()}, mode="run"
+                    conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
                 )
         except Exception:
             pass
@@ -11948,14 +12392,25 @@ def _wait_for_vault_delivery_approval(args, exc: TaskCliError, *, timeout: float
         vault_service.release_request_waiter_lock(lock, discard=terminal)
 
 
-def _vault_provision_success_usage(engine, name: str) -> str:
+def _vault_provision_success_usage(engine, name: str, *, temporary_request_id: str | None = None) -> str:
     from storage import vault_service
 
     try:
         with engine.connect() as conn:
-            metadata = vault_service.get_secret_meta(conn, name)
+            if temporary_request_id is None:
+                metadata = vault_service.get_secret_meta(conn, name)
+            else:
+                metadata = vault_service.get_temporary_provision_secret(conn, temporary_request_id, name)
+                if metadata is None:
+                    raise TaskCliError(
+                        "the temporary secret from this request is no longer available",
+                        code="secret_not_found", details={"request_id": temporary_request_id},
+                        help_command="vibe vault request --help",
+                    )
     except vault_service.SecretNotFoundError:
         return " — check `vibe vault list` for its current availability."
+    if temporary_request_id is not None:
+        return vault_service.temporary_provision_usage(metadata, temporary_request_id)
     if vault_service.has_named_field_shape(metadata):
         return vault_service.provision_field_hint(metadata)
     return f" — use it via: vibe vault run --env {name} -- <command>"
@@ -11977,6 +12432,7 @@ def cmd_vault_request(args):
                 name,
                 reason=getattr(args, "reason", None),
                 spec=spec,
+                temporary_minutes=getattr(args, "temp", None),
                 # Carry the caller session (AVIBE_SESSION_ID) so the provision card can be
                 # scoped to the originating chat, like access/sign requests.
                 requester=_vault_cli_requester(args),
@@ -12037,13 +12493,16 @@ def cmd_vault_request(args):
                         )
                     )
                     return 1
+                usage = _vault_provision_success_usage(
+                    engine, name, temporary_request_id=req["id"] if req.get("temporary") else None,
+                )
                 _print_cli_payload(
                     "vault_request",
                     request_id=req["id"],
                     secret_name=name,
                     status="fulfilled",
                     request=waited,
-                    message=f"'{name}' is now available{_vault_provision_success_usage(engine, name)}",
+                    message=f"'{name}' is now available{usage}",
                 )
                 return 0
             _print_task_error(
@@ -12077,6 +12536,9 @@ def cmd_vault_request(args):
         return 1
     except vault_service.VaultSecretAccessError as exc:
         _print_task_error(TaskCliError(str(exc), code="vault_access_forbidden", help_command=help_command))
+        return 1
+    except vault_service.SecretExistsError as exc:
+        _print_task_error(TaskCliError(f"secret '{exc}' already exists", code="secret_exists", help_command=help_command))
         return 1
     except vault_service.VaultServiceError as exc:
         _print_task_error(TaskCliError(str(exc), code="invalid_spec", help_command=help_command))
@@ -12272,6 +12734,38 @@ def cmd_vault_await(args):
     except Exception as exc:
         _print_task_error(exc, help_command=help_command)
         return 1
+
+
+def _vault_temporary_minutes(value: str) -> int:
+    from storage.vault_temporary import MAX_TEMPORARY_MINUTES, MIN_TEMPORARY_MINUTES
+
+    if not value.isascii() or not value.isdecimal() or len(value) > 4 or not MIN_TEMPORARY_MINUTES <= int(value) <= MAX_TEMPORARY_MINUTES:
+        raise argparse.ArgumentTypeError("--temp requires an integer from 5 to 1440 minutes")
+    return int(value)
+
+
+def cmd_vault_release(args):
+    from storage import vault_crypto, vault_service
+
+    help_command = "vibe vault release --help"
+    name = args.name
+    try:
+        if not vault_crypto.is_valid_secret_name(name):
+            raise TaskCliError("release needs a whole secret name", code="invalid_name", help_command=help_command)
+        with _open_vault_engine().begin() as conn:
+            vault_service.release_temporary_secret(conn, name)
+        _publish_cli_vaults_updated(scope="secret", secret_name=name)
+        _print_cli_payload("vault_released", secret_name=name)
+        return 0
+    except vault_service.TemporarySecretReleaseError as exc:
+        _print_task_error(TaskCliError(str(exc), code=exc.code, help_command=help_command))
+    except vault_service.VaultSecretAccessError as exc:
+        _print_task_error(TaskCliError(str(exc), code="vault_access_forbidden", help_command=help_command))
+    except vault_service.SecretNotFoundError as exc:
+        _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
+    except Exception as exc:
+        _print_task_error(exc, help_command=help_command)
+    return 1
 
 
 def cmd_vault_withdraw(args):
@@ -12605,6 +13099,8 @@ def cmd_vault_fetch(args):
     arguments = {key: getattr(args, key, None) for key in (
         "auth", "url", "method", "header", "session_id", "approval_wait",
     )}
+    if getattr(args, "provision_request_id", None) is not None:
+        arguments["provision_request_id"] = args.provision_request_id
     arguments.update(caller_pid=os.getpid(), no_approval_wait=bool(getattr(args, "no_approval_wait", False)))
     output = getattr(args, "output", None)
     try:
@@ -12631,6 +13127,8 @@ def cmd_vault_fetch(args):
             # The previous fetch proved no handoff. Continue once, with the same
             # bytes and canonical record; never reopen a pipe or wait twice.
             arguments.update(auth=approval["auth"], no_approval_wait=True, approval_wait=None)
+            if "provision_request_id" in approval:
+                arguments["provision_request_id"] = approval["provision_request_id"]
             response = _vault_control_request("vault.fetch", arguments, timeout=125.0)
     payload = response["payload"]
     if payload.get("kind") != "vault_fetch":
@@ -12723,6 +13221,7 @@ def cmd_vault_inject(args):
             engine,
             selector_args,
             help_command=help_command,
+            delivery_mode="inject",
         )
         grant, one_shot_grants, secrets, audit_identities = _resolve_vault_inject_delivery(
             engine,
@@ -12792,6 +13291,9 @@ def cmd_vault_inject(args):
         else:
             _release_one_shot_reservations(engine, one_shot_grants)
         _print_task_error(exc)
+        return 1
+    except vault_service.TemporarySecretDeliveryError as exc:
+        _print_task_error(TaskCliError(str(exc), code=exc.code, help_command=help_command))
         return 1
     except api.AvaultError as exc:
         _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-inject-one-shot")
@@ -13156,14 +13658,15 @@ def _watch_add(args, invocation: _ServiceInvocation):
     return confirm_startup
 
 
-def cmd_watch_list(
+def _watch_list_payload(
     *,
     scope: SessionListScope,
     include_finished: bool = False,
     query: Optional[str] = None,
     page_request: PageRequest = PageRequest(),
-):
-    with _definition_read_store() as store:
+    reader: SQLiteBackgroundTaskStore | None = None,
+) -> dict:
+    with _definition_read_store(reader) as store:
         page_result = store.list_watches_page(
             query=query,
             session_id=scope.session_id,
@@ -13175,11 +13678,31 @@ def cmd_watch_list(
     if include_finished:
         command.append("--include-finished")
     _add_optional_arg(command, "--q", query)
-    _print_definition_list_payload(
+    return _definition_list_payload(
         page_result,
         payload_for_item=lambda watch: _watch_projection_payload(watch, brief=True),
         command=command,
         scope=scope,
+    )
+
+
+def cmd_watch_list(
+    *,
+    scope: SessionListScope,
+    include_finished: bool = False,
+    query: Optional[str] = None,
+    page_request: PageRequest = PageRequest(),
+):
+    print(
+        _json_text(
+            _watch_list_payload(
+                scope=scope,
+                include_finished=include_finished,
+                query=query,
+                page_request=page_request,
+            ),
+            stream=sys.stdout,
+        )
     )
     return 0
 
@@ -13406,6 +13929,8 @@ def _watch_update(args, invocation: _ServiceInvocation) -> dict:
             next_schedule_type="watch",
             help_command="vibe watch update --help",
         )
+        if session_policy == "create_per_run":
+            session_id, session_key = None, ""
         creates_future_session = not _update_retains_existing_session(
             session_policy,
             stored_session_id=session_id,
@@ -20786,7 +21311,7 @@ def build_parser():
     )
     vault_subparsers = vault_parser.add_subparsers(
         dest="vault_command",
-        metavar="{list,find,tags,edit,remove,run,fetch,access,sign,await,request,export,inject,key}",
+        metavar="{list,find,tags,edit,remove,run,fetch,access,sign,await,request,release,export,inject,key}",
     )
     vault_subparsers.required = True
 
@@ -20929,6 +21454,8 @@ def build_parser():
     )
     vault_run_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable secrets with this tag. Repeatable.")
     vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
+    vault_run_parser.add_argument("--provision-request-id", action="append", metavar="ID",
+                                  help="Require the selected temporary record from this fulfilled request (repeatable)")
     _add_vault_approval_wait_args(vault_run_parser)
     vault_run_parser.add_argument("command_argv", nargs=argparse.REMAINDER, help="-- followed by the command to run")
     _add_json_noop(vault_run_parser)
@@ -20953,6 +21480,8 @@ def build_parser():
     vault_fetch_parser.add_argument("--data", help="Request body (string)")
     vault_fetch_parser.add_argument("--data-file", help="Request body read from this file")
     vault_fetch_parser.add_argument("--output", help="Write the response body to this file instead of stdout")
+    vault_fetch_parser.add_argument("--provision-request-id", metavar="ID",
+                                    help="Require the selected temporary record from this fulfilled request")
     _add_vault_approval_wait_args(vault_fetch_parser)
     _add_json_noop(vault_fetch_parser)
 
@@ -21159,7 +21688,15 @@ def build_parser():
         error_help_command="vibe vault request --help",
     )
     vault_request_parser.add_argument("name", help="Secret name being requested")
+    from storage.vault_temporary import DEFAULT_TEMPORARY_MINUTES
+
+    vault_request_parser.add_argument("--temp", nargs="?", type=_vault_temporary_minutes,
+                                      const=DEFAULT_TEMPORARY_MINUTES, metavar="MINUTES",
+                                      help="Automatically delete the secret 5–1440 minutes after it is saved (default: 15)")
     vault_request_parser.add_argument("--reason", help="Why the secret is needed (shown to the user)")
+    vault_release_parser = vault_subparsers.add_parser("release", help="Delete a temporary secret you are allowed to use")
+    vault_release_parser.add_argument("name", help="Temporary secret name")
+    _add_json_noop(vault_release_parser)
     vault_request_parser.add_argument("--spec", help="Read non-secret creation hints from this JSON file, or '-' for stdin")
     vault_request_parser.add_argument("--spec-json", help="Inline JSON object with non-secret creation hints")
     vault_request_parser.add_argument("--wait", type=float, metavar="SECONDS", help="Block until fulfilled, up to SECONDS")
@@ -21214,12 +21751,12 @@ def build_parser():
 
     data_parser = subparsers.add_parser(
         "data",
-        help="Inspect Avibe data, and run explicit trace-retention maintenance",
-        description="Inspect local Avibe SQLite state with guarded read-only SQL, or run explicit maintenance: `query` is read-only, `retention --run` deletes old internal trace events online, and `retention --compact` requires the service and Web UI to be stopped.",
+        help="Inspect Avibe data, and run explicit retention or slimming maintenance",
+        description="Inspect local Avibe SQLite state with guarded read-only SQL, or run explicit maintenance: `query` is read-only, `retention --run` / `slim --run` run online, and `--compact` requires the service and Web UI to be stopped.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe data --help",
     )
-    data_subparsers = data_parser.add_subparsers(dest="data_command", metavar="{query,cache,retention,skill-usage}")
+    data_subparsers = data_parser.add_subparsers(dest="data_command", metavar="{query,cache,retention,slim,skill-usage}")
     data_subparsers.required = True
     skill_usage_parser = data_subparsers.add_parser(
         "skill-usage", help="Inspect or clear local Skill statistics (Instance Member or Owner)",
@@ -21314,6 +21851,46 @@ def build_parser():
         help="Also physically compact the database (VACUUM); implies --run. Requires both the service and Web UI to be stopped and excludes startup until maintenance finishes. Never stops them automatically; omit --compact for online retention.",
     )
     _add_json_flag(data_retention_parser)
+    data_slim_parser = data_subparsers.add_parser(
+        "slim",
+        help="Preview or run bounded SQLite slimming and incremental auto_vacuum maintenance",
+        description=(
+            "Preview or reclaim zero-feature-loss SQLite dead weight: dead pre-compaction / stale-background "
+            "thinking signatures, historical Epoch-3/4 compact backfills, and (with --compact) orphan legacy "
+            "index cleanup plus auto_vacuum=INCREMENTAL and VACUUM."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe data slim --help",
+    )
+    data_slim_parser.add_argument(
+        "--run",
+        action="store_true",
+        help="Run bounded online slimming batches now (default without --run is read-only plan).",
+    )
+    data_slim_parser.add_argument(
+        "--compact",
+        action="store_true",
+        help=(
+            "Also drop verified orphan legacy indexes, upgrade auto_vacuum to INCREMENTAL, and run VACUUM; "
+            "implies --run. Requires both the service and Web UI to be stopped and excludes startup until "
+            "maintenance finishes. Never stops them automatically; omit --compact for online slimming."
+        ),
+    )
+    data_slim_parser.add_argument(
+        "--inactive-days",
+        type=int,
+        default=30,
+        metavar="N",
+        help="Inactivity threshold in days for stale background sessions (minimum 7, default 30).",
+    )
+    data_slim_parser.add_argument(
+        "--max-batches",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum number of write batches to run in this pass.",
+    )
+    _add_json_flag(data_slim_parser)
 
     show_path_parser = show_subparsers.add_parser(
         "path",
@@ -22266,6 +22843,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("vault", "sign"): "member",
     ("vault", "await"): "member",
     ("vault", "withdraw"): "member",
+    ("vault", "release"): "member",
     ("vault", "request"): "member",
     ("vault", "inject"): "member",
     ("vault", "export"): "member",
@@ -22301,6 +22879,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("model-requests", "show"): "owner",
     ("model-requests", "export"): "owner",
     ("data", "retention"): "member",
+    ("data", "slim"): "member",
     # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py): discovery and
     # calls at Editor like Skills, management Owner-only. This floor is reached
     # only if argparse ever dispatches it. ``mcp-add`` / ``mcp-discover`` are
@@ -22744,6 +23323,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_vault_await(args))
         if args.vault_command == "withdraw":
             sys.exit(cmd_vault_withdraw(args))
+        if args.vault_command == "release":
+            sys.exit(cmd_vault_release(args))
         if args.vault_command == "request":
             sys.exit(cmd_vault_request(args))
         if args.vault_command == "export":
@@ -22768,6 +23349,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_data_skill_usage(args))
         if args.data_command == "retention":
             sys.exit(cmd_data_retention(args))
+        if args.data_command == "slim":
+            sys.exit(cmd_data_slim(args))
         parser.error("data command is required")
     if args.command == "task":
         if args.task_command == "add":

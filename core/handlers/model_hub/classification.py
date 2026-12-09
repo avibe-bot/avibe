@@ -7,6 +7,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final, Literal, Mapping, Optional
 
+from core.anthropic_thread_errors import THREAD_UNSUPPORTED
+
 from .adapter import RawCallOutcome, RawOutcomeKind
 from .claude_rate_limits import claude_subscription_reset
 
@@ -332,6 +334,12 @@ def _classify_unstreamed(
     *,
     refresh_attempted: bool = False,
 ) -> ResolutionDecision:
+    if (
+        outcome.kind is RawOutcomeKind.HTTP_ERROR
+        and not outcome.stream_started
+        and dict(outcome.thread_error_fields).get("error_code") == THREAD_UNSUPPORTED
+    ):
+        return ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
     credit_402 = _classify_credit_402(outcome)
     clears_request = _status_clears_request(outcome.http_status) or credit_402 is not None
     # Signed machine-code rows precede every transport and status heuristic,

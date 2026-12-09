@@ -115,7 +115,7 @@ def _settings_projection(conn: Connection):
     raw = conn.connection.driver_connection
     raw.create_function("source_filter_agent_name", 1, _normalized_agent_name, deterministic=True)
     raw.create_function("source_filter_casefold", 1, lambda value: str(value or "").casefold(), deterministic=True)
-    default = resolve_effective_default_agent(conn)
+    default = resolve_effective_default_agent(conn, for_projection=True)
     return _projection(default_agent_id=default.id if default else None)
 
 

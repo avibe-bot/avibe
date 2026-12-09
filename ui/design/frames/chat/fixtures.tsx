@@ -186,6 +186,9 @@ export interface ChatFixture {
   activity?: TurnActivityGroupWire[];
   /** Voice input is offered (Avibe Cloud paired). */
   voice?: boolean;
+  /** Unread summary reported by `/bootstrap` before ChatPage marks the session read. */
+  unreadCount?: number;
+  firstUnreadMessageId?: string | null;
   /** Anything else the frame reads, such as agent media by `/api/media/<token>`. */
   api?: Record<string, unknown>;
   extra?: WorkbenchFixtures;
@@ -236,6 +239,8 @@ export function chatFixtures(chat: ChatFixture = {}): WorkbenchFixtures {
         queued: ofSession(chat.queued),
         draft: { text: chat.draft ?? '', updated_at: chat.draft ? at(5) : null },
         turn_state: turn,
+        unread_count: chat.unreadCount ?? 0,
+        first_unread_message_id: chat.firstUnreadMessageId ?? null,
       },
       [base]: { ...row, capabilities: { can_chat: true } },
       [`${base}/turn-state`]: turn,

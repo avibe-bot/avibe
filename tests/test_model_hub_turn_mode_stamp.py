@@ -152,7 +152,7 @@ def test_turn_provenance_reads_the_stamped_mode_by_turn(migrated_engine) -> None
     assert ModelHubService._known_turn("turn_missing") == (None, None)
 
 
-def test_the_migration_indexes_a_released_database_and_downgrades_cleanly(tmp_path: Path) -> None:
+def test_the_migration_indexes_a_released_database_and_downgrades_cleanly(tmp_path: Path, historical_parent_graph) -> None:
     db_path = tmp_path / "vibe.sqlite"
     run_migrations(db_path, revision=_REVISION.down_revision)
     engine = create_sqlite_engine(db_path)

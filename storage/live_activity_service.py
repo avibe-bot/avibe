@@ -6,7 +6,7 @@ from datetime import datetime
 import json
 import re
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, literal, or_, select
 
 from core.web_push import NATIVE_PUSH_RELAY_ORIGIN
 from storage.models import live_activity_trackings as tracks, session_turns, vault_requests
@@ -57,7 +57,15 @@ def subscription(conn, owner: str, registration: str):
 
 def snapshot(conn, session_id: str, now: int, pending_question: bool, turn_id: str | None = None):
     query = select(session_turns).where(session_turns.c.session_id == session_id)
-    query = query.where(session_turns.c.id == turn_id) if turn_id else query.where(session_turns.c.state == "active")
+    query = (
+        query.where(session_turns.c.id == turn_id)
+        if turn_id
+        else query.where(
+            session_turns.c.state.in_(
+                [literal("starting", literal_execute=True), literal("active", literal_execute=True)]
+            )
+        )
+    )
     turn = conn.execute(query).mappings().first()
     if turn is None:
         return None
@@ -70,8 +78,18 @@ def snapshot(conn, session_id: str, now: int, pending_question: bool, turn_id: s
             .where(
                 vault_requests.c.status == "pending",
                 or_(
-                    func.json_extract(vault_requests.c.requester, "$.session_id") == session_id,
-                    func.json_extract(vault_requests.c.delivery, "$.session_id") == session_id,
+                    case(
+                        (
+                            func.json_valid(vault_requests.c.requester) == 1,
+                            func.json_extract(vault_requests.c.requester, "$.session_id"),
+                        )
+                    ) == session_id,
+                    case(
+                        (
+                            func.json_valid(vault_requests.c.delivery) == 1,
+                            func.json_extract(vault_requests.c.delivery, "$.session_id"),
+                        )
+                    ) == session_id,
                 ),
             )
             .limit(1)

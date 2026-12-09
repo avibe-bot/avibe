@@ -182,11 +182,13 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
     monkeypatch.setattr(direct_certificates, 'discard_direct_certificates', lambda: None)
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
 
-    assert remote.pair('key_A', 'https://backend.test')['ok']
-    cfg = V2Config.load()
-    cfg.remote_access.vibe_cloud.enabled = False
-    cfg.save()
-    local.ensure_installation_id()
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path):
+        assert remote.pair('key_A', 'https://backend.test')['ok']
+        cfg = V2Config.load()
+        cfg.remote_access.vibe_cloud.enabled = False
+        cfg.save()
+        local.ensure_installation_id()
 
     mobile_dir = registry.parent / 'mobile'
     private_path = mobile_dir / 'mobile.sqlite3'
@@ -285,6 +287,15 @@ def test_unlink_finishes_unblocks_pairing_and_starts_ready_without_serving_old_s
         assert remote.pair('key_B', 'https://backend.test')['error'] == 'operation_in_progress'
         assert len(calls) == 1
 
+        if variant == 'unmoved-predecessor':
+            from tests.fixtures.registry_positions import parent_missing_application_schema, prepare_uninspected_main
+            if parent_missing_application_schema(registry):
+                # Retry only after the service owner has prepared the ordinary registry;
+                # private Health has never been staged, opened for serving, or detached.
+                assert remote._drive_pending_pairing() == (True, 60)
+                assert reset._read()['phase'] == 'retire' and gate.reset_in_progress()
+                assert private_path.is_file() and len(calls) == 1
+                prepare_uninspected_main(V2Config.load(), registry)
         assert remote._drive_pending_pairing() == (True, 1)
         assert not gate.reset_in_progress()
         assert not V2Config.load().remote_access.vibe_cloud.instance_id

@@ -68,15 +68,21 @@ jobs:
     # Sole scope authority: preserve proven docs-only PRs; otherwise run cheap
     # checks and route heavy work. Queue combinations are thin, master is full.
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
       desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
       sensitive: ${{ steps.scope.outputs.sensitive }}
       unit_shards: ${{ steps.scope.outputs.unit_shards }}
       unit_total: ${{ steps.scope.outputs.unit_total }}
+      unit_tia_mode: ${{ steps.scope.outputs.unit_tia_mode }}
+      unit_tia_files: ${{ steps.scope.outputs.unit_tia_files }}
+      ui_test_mode: ${{ steps.scope.outputs.ui_test_mode }}
+      ui_test_shards: ${{ steps.scope.outputs.ui_test_shards }}
+      ui_test_selected_files: ${{ steps.scope.outputs.ui_test_selected_files }}
       dispatch_jobs: ${{ steps.scope.outputs.dispatch_jobs }}
       unit_python: ${{ steps.scope.outputs.unit_python }}
       mode: ${{ steps.scope.outputs.mode }}
@@ -87,6 +93,19 @@ jobs:
         with:
           # Synthetic PR merge + both parents, without downloading all history.
           fetch-depth: 2
+      - name: Fetch latest master Python TIA runtime map
+        if: >-
+          github.event_name == 'pull_request'
+          && vars.FAST_PR_ENABLED == 'true'
+          && github.event.pull_request.base.ref == 'master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >-
+          python3 scripts/fetch_python_tia_runtime_map.py
+          --repo "$GITHUB_REPOSITORY"
+          --base-sha "$PR_BASE_SHA"
+          --out /tmp/python-tia-runtime-map.json
       - name: Classify the complete change
         id: scope
         env:
@@ -94,9 +113,19 @@ jobs:
           RC_CANDIDATE_SHA: ${{ inputs.rc_candidate_sha }}
           GITHUB_ACTOR_ID: ${{ github.actor_id }}
           GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
-        run: python3 scripts/ci_scope.py
+        run: |
+          if [ -f /tmp/python-tia-runtime-map.json ]; then
+            python3 scripts/ci_scope.py --python-tia-runtime-map /tmp/python-tia-runtime-map.json
+          else
+            python3 scripts/ci_scope.py
+          fi
+      - name: Verify Swift rehearsal records against the Python reader
+        if: steps.scope.outputs.rehearsal_contract == 'run'
+        run: python3 -I tests/check_ios_rehearsal_swift_contract.py
       - name: Verify desktop shared i18n catalog contract
         run: python3 scripts/ci_desktop_i18n_contract.py
+      - name: Verify desktop sources do not reference mobile-only UI
+        run: python3 scripts/ci_scope.py --check-desktop-mobile-boundary
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: steps.scope.outputs.docs_only == 'true'
         with:
@@ -191,12 +220,6 @@ jobs:
           dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
       - name: Verify locks, manifests, CI YAML and JSON schemas without rewriting locks
         run: .venv/bin/python scripts/ci_manifest_guard.py
-      - name: Test the one-off migration with throwaway keys
-        run: |
-          "$pythonLocation/bin/python" -I -m venv --copies "$RUNNER_TEMP/secret-move-test"
-          "$RUNNER_TEMP/secret-move-test/bin/python" -I -m pip --isolated install --no-cache-dir --only-binary=:all: --require-hashes -r scripts/secret_move_once/wheels.txt
-          "$RUNNER_TEMP/secret-move-test/bin/python" -I scripts/secret_move_once/check_canaries.py
-          .venv/bin/python -m pytest -q tests/test_secret_move_once.py
       - name: Exercise routing, required contexts and workflow contracts
         run: >-
           .venv/bin/python -m pytest -q
@@ -364,6 +387,27 @@ jobs:
         run: |
           npm ci
           npm run build
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        with:
+          python-version: "3.12"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - name: Verify UI-wide Python contracts when Python shards are skipped
+        if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] != 'run'
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          mkdir -p ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+          uv sync --locked --no-install-project
+          .venv/bin/python -m pytest -q \
+            tests/test_backend_registration_contract.py \
+            tests/test_show_page_legacy_ui_removed.py \
+            tests/test_api_save_config_merge.py \
+            tests/test_ci_scope.py::test_mobile_ui_remains_unreachable_from_desktop_bootstrap_workbench_and_probes
 
   ui-tests:
     needs: changes
@@ -373,7 +417,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.changes.outputs.ui_test_shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -383,9 +427,57 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: Run Vitest
         working-directory: ui
+        env:
+          UI_TEST_MODE: ${{ needs.changes.outputs.ui_test_mode }}
+          UI_TEST_SELECTED_FILES: ${{ needs.changes.outputs.ui_test_selected_files }}
+          UI_TEST_SHARD: ${{ matrix.shard }}
+          UI_TEST_TOTAL: ${{ strategy.job-total }}
         run: |
           npm ci
-          npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          if [ "${UI_TEST_MODE:-full}" = "selected" ]; then
+            node --input-type=module <<'JS'
+          import { spawnSync } from 'node:child_process';
+          import { existsSync, realpathSync } from 'node:fs';
+          import path from 'node:path';
+
+          if (process.env.UI_TEST_SHARD !== '1' || process.env.UI_TEST_TOTAL !== '1') {
+            console.error(`Invalid selected UI shard matrix: ${process.env.UI_TEST_SHARD}/${process.env.UI_TEST_TOTAL}`);
+            process.exit(2);
+          }
+          const raw = process.env.UI_TEST_SELECTED_FILES ?? '';
+          const files = JSON.parse(raw);
+          const root = realpathSync(process.cwd());
+          if (
+            !Array.isArray(files)
+            || files.length === 0
+            || new Set(files).size !== files.length
+            || files.some((f) => (
+              typeof f !== 'string'
+              || !/^[A-Za-z0-9_./-]+$/.test(f)
+              || f.startsWith('-')
+              || f.startsWith('/')
+              || f.includes('..')
+              || !existsSync(f)
+              || !realpathSync(f).startsWith(`${root}${path.sep}`)
+            ))
+          ) {
+            console.error('Invalid UI_TEST_SELECTED_FILES:', raw);
+            process.exit(2);
+          }
+          console.log(`Running ${files.length} TIA-selected Vitest file(s): ${files.join(', ')}`);
+          const res = spawnSync('npx', ['--no-install', 'vitest', 'run', ...files], { stdio: 'inherit' });
+          if (res.error) {
+            console.error(res.error);
+            process.exit(1);
+          }
+          process.exit(res.status ?? 1);
+          JS
+          elif [ "${UI_TEST_MODE:-full}" = "full" ]; then
+            npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          else
+            echo "Invalid UI_TEST_MODE: ${UI_TEST_MODE}" >&2
+            exit 2
+          fi
 
   ui-browser-checks:
     needs: changes
@@ -649,9 +741,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each Python version runs the full suite over two timing-balanced lanes
-        # per runner: 16 shards per Python on master (3.12 + 3.15 = 32 runners,
-        # 32 lanes/Python) and 16 shards on PRs (release-default 3.12 = 16
+        # Each Python version runs the full suite over four prefork dynamic-queue
+        # lanes per 4-vCPU runner: 8 shards per Python on master (3.12 + 3.15 = 16
+        # runners, 32 lanes/Python) and 8 shards on PRs (release-default 3.12 = 8
         # runners, 32 lanes), under the same 20-minute job deadline.
         # Forward compatibility runs on master, not PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
@@ -722,12 +814,24 @@ jobs:
 
       # Only the tests run with loopback alone, so no process a test starts can
       # reach past it; installing dependencies above still needs the network.
-      # The single-threaded per-file suite left three of the runner's four vCPUs
-      # idle; two planned lanes keep two file processes in flight per runner.
+      # Four prefork dynamic-queue lanes use all four vCPUs on the hosted runner
+      # while preserving one isolated OS process per test file.
       - name: Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}
         env:
           CI_UNIT_SHARD_WEIGHTS: "true"
-        run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 2
+          CI_UNIT_TEST_SELECTED_FILES: ${{ needs.changes.outputs.unit_tia_files }}
+          CI_TEST_METRICS_MODULES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12' && '1' || '' }}
+          CI_TEST_METRICS_FILE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12' && format('/tmp/ci-test-metrics-shard-{0}.jsonl', matrix.shard) || '' }}
+        run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 4
+
+      - name: Upload Python TIA runtime metrics shard
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-tia-metrics-shard-${{ matrix.shard }}
+          path: /tmp/ci-test-metrics-shard-${{ matrix.shard }}.jsonl
+          if-no-files-found: warn
+          retention-days: 3
 
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
@@ -739,6 +843,36 @@ jobs:
           path: ci-junit/
           if-no-files-found: error
           retention-days: 7
+
+  publish-python-tia-map:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [unit-test-shards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Python TIA metrics shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: python-tia-metrics-shard-*
+          path: ci-python-tia-metrics
+      - name: Build compact Python TIA runtime map
+        run: >-
+          python3 scripts/build_python_tia_runtime_map.py
+          ci-python-tia-metrics
+          --expected-input-files 8
+          --out python-tia-runtime-map.json
+      - name: Upload Python TIA runtime map artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-tia-runtime-map
+          path: python-tia-runtime-map.json
+          if-no-files-found: error
+          retention-days: 14
 
   model-hub-hosted-wire:
     needs: changes
@@ -982,6 +1116,7 @@ jobs:
           # default shallow checkout fetches no tags, which would leave it with no
           # shipped graph to compare against.
           fetch-depth: 0
+          persist-credentials: false
 
       # Editable installs require the force-included directory; this job only needs the
       # migration chain to import.
@@ -1028,16 +1163,15 @@ jobs:
                    tests/test_github_read_retry.py \
             --lane tests/test_device_sealed_health_upgrade.py \
                    tests/test_device_legacy_attachment.py \
+                   tests/release_vault_measurement.py::test_released_v3211_compact_vault_pages \
+                   tests/release_vault_measurement.py::test_service_prepared_current_compact_vault_pages \
                    tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available \
                    tests/test_device_sealed_health_adopt.py \
                    'tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]' \
                    'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]'
 
-      - name: Exercise the immediately previous published SQLite reader and writer
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python scripts/sqlite_predecessor_contract.py --repo "$GITHUB_REPOSITORY"
-
+      # The separate, credential-free rehearsal owns the bounded live-wheel proof.
+      # This job still checks historical source/tag migrations and owns their JUnit evidence.
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
       - name: Upload junit reports

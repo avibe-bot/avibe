@@ -10,13 +10,17 @@ import asyncio
 from dataclasses import replace
 import json
 
+import httpx
+import pytest
 from sqlalchemy import select
 
+from core.agent_core.ai.anthropic import AnthropicAdapter
+from core.agent_core.ai._common import ServedHop
 from core.agent_core.ai.errors import classify_error
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.harness.context import compaction_payload
 from core.agent_core.harness.projection import context_view
-from core.agent_core.messages import ToolCallBlock, text
+from core.agent_core.messages import Origin, ToolCallBlock, text
 from core.agent_core.tools.jobs import JobStatus
 from core.agent_core.tools.base import ToolResult
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
@@ -24,9 +28,10 @@ from modules.agents.vibey.tools import ToolSuite
 from storage import message_deliveries, messages_service
 from storage.models import agent_events
 from tests.agent_core.fakes import FakeJobHost, FakeTool, assistant
+from tests.agent_core.ai.test_anthropic_prompt_cache import SUCCESS
 from tests.backend_failure_retry_helpers import reserve_failure_retry
 from tests.test_vibey_agent import (  # noqa: F401 (fixtures)
-    SESSION, _Harness, _context, _turn, engine, published, session,
+    SESSION, _Harness, _context, _insert_session, _turn, engine, published, session,
 )
 
 
@@ -85,6 +90,93 @@ def _kept_after_cut(entries, pins):
         state=[], earlier_record=None, tokens_before=30_000, threshold=20_000, window=32_000,
         summarizer=None, usage=None, turn_inputs=pins,
     )["kept_inputs"]
+
+
+@pytest.mark.parametrize("replacement_status", [200, 400, 503])
+async def test_bot_thread_recovery_never_reexecutes_committed_tool(
+    engine, session, tmp_path, published, replacement_status
+):
+    from tests.test_vibey_agent import _SCOPES
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_main", _SCOPES["avibe"])
+    plain_entered, plain_release = asyncio.Event(), asyncio.Event()
+    sends = []
+    normal = SUCCESS.replace('"usage":{"input_tokens":1}', '"id":"msg_parent","usage":{"input_tokens":23000}')
+    tool = (
+        'data: {"type":"message_start","message":{"id":"msg_tool","usage":{"input_tokens":60000}}}\n\n'
+        'data: {"type":"content_block_start","index":0,"content_block":'
+        '{"type":"tool_use","id":"call_effect","name":"echo","input":{}}}\n\n'
+        'data: {"type":"content_block_stop","index":0}\n\n'
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}\n\n'
+        'data: {"type":"message_stop"}\n\n'
+    )
+
+    async def handle(wire):
+        body = json.loads(wire.content)
+        sends.append(body)
+        if len(sends) == 1:
+            return httpx.Response(200, text=normal)
+        if len(sends) == 2:
+            return httpx.Response(200, text=tool)
+        if len(sends) == 3:
+            return httpx.Response(400, json={"error": {
+                "type": "upstream_request_invalid", "details": {"error_code": "thread_unsupported_request"},
+            }})
+        if len(sends) == 4 and replacement_status != 200:
+            plain_entered.set()
+            await plain_release.wait()
+            return httpx.Response(replacement_status, text="private replacement failure")
+        return httpx.Response(200, text=normal.replace('"text":"ok"', '"text":"final reply"'))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = AnthropicAdapter(
+            client, gateway=True,
+            served_hop_resolver=lambda _: ServedHop(Origin("test-provider", "anthropic", "test-model"), "src_test"),
+        )
+        effect = FakeTool()
+        harness = _Harness(
+            engine, tmp_path, "avibe", [], tools=[effect], session_id="ses_main", providers=lambda _: adapter
+        )
+        harness.controller.hub_protocol = "anthropic"
+        harness.controller.hub_limits = {"context_window": 128_000, "max_output_tokens": 4096}
+        await harness.agent.handle_message(harness.request("discarded by reset"))
+        assert (await harness.agent.reset_conversation("ses_main", notice="Reset"))["ok"]
+        request = harness.request("authorized after reset " * 1600)
+        if replacement_status == 200:
+            await harness.agent.handle_message(request)
+        else:
+            running = asyncio.create_task(harness.agent.handle_message(request))
+            try:
+                await asyncio.wait_for(plain_entered.wait(), timeout=5)
+                turn_id = _turn(request.context)
+                native = harness.controller.started[-1]
+                delivery_id, attempt_id = harness.open_steer("new pending input", turn_id, native)
+                steer = SteerRequest("ses_main", turn_id, native, "new pending input", attempt_id=attempt_id)
+                target = ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent)
+                for _ in range(2):
+                    assert (await harness.agent.steer_active_turn(steer, target)).outcome is SteerOutcome.ACCEPTED
+                harness.accept_steer(delivery_id, attempt_id, turn_id)
+            finally:
+                plain_release.set()
+                await running
+            entries = await harness.context_rows()
+            assert len([row for row in entries if row.row_id == delivery_id]) == 1
+
+    assert len(effect.calls) == 1
+    assert harness.agent.request_artifacts.entries() == []
+    assert sends[2]["thread"]["type"] in ("create", "continue")
+    assert "thread" not in sends[3] and "call_effect" in repr(sends[3])
+    assert all("discarded by reset" not in repr(body) for body in sends[1:])
+    assert len(sends) == (5 if replacement_status == 400 else 4)
+    if replacement_status == 400:
+        assert repr(sends[-1]).count("new pending input") == 1
+    if replacement_status != 200:
+        notices = harness.rows("notify")
+        assert sum("could not continue this conversation" in row["content_text"] for row in notices) == 1
+        assert "private replacement failure" not in repr(notices)
+    result_rows = [row for row in harness.rows("result") if row["content_text"] == "final reply"]
+    assert len(result_rows) == (0 if replacement_status == 503 else 1)
 
 
 async def test_returned_steer_is_pinned_when_the_failed_request_auto_continues(

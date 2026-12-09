@@ -14,6 +14,7 @@ from storage import device_health_source as sources
 from storage import device_cutover as cut
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
+from tests.fixtures.registry_positions import parent_writer_context
 from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_device_channel_schedule_flow import create as create_alarm
 from tests.test_device_health_cleanup import pair_health_install, phone
@@ -41,38 +42,39 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
     monkeypatch.setenv('AVIBE_HOME',str(home/'instance'))
     monkeypatch.setattr(inbox_events,'is_controller_process',lambda: True)
     monkeypatch.delenv('AVIBE_SESSION_ID',raising=False)
-    ensure_sqlite_state()
-    config = V2Config.load()
-    pair_health_install(config,monkeypatch)
-    if historical_intent:
-        # Before either seal: use the released host sign-out and real owner-check
-        # worker. Both outcomes end the check, not the private enrollment.
-        import time
-        from sqlalchemy import select
-        from storage import device_health_owner_checks as checks, mobile_read_proof as proof
-        from tests.test_instance_device_registry import sign_out
-        from vibe import ui_server
-        _,_,original = phone(config,'test-iphone')
-        response = sign_out(ui_server.app.test_client(), original+'/sign-out','http://127.0.0.1:5123')
-        assert response.status_code == 200 and response.get_json()['health_cleanup_pending']
-        engine = get_cached_sqlite_engine()
-        with engine.begin() as reg:
-            assert proof._pending(reg,old['device_id']) and proof._intent_generation(reg,old['device_id']) != 'initial'
-            if phase == 'expired':
-                reg.execute(checks.checks.update().where(checks.checks.c.mobile_id == old['device_id']).values(expires_at=int(time.time())-1))
-        if phase == 'restored':
-            assert phone(config,'test-iphone')[2] == original
-        assert checks.run_once(lambda:config)
-        with engine.connect() as reg:
-            assert not reg.scalar(select(checks.checks.c.operation)) and not proof._pending(reg,old['device_id'])
-        _,returning,_ = phone(config,'test-iphone')
-    cookie, viewer, did = phone(config,'replacement-installation')
+    with parent_writer_context(monkeypatch, tmp_path):
+        ensure_sqlite_state()
+        config = V2Config.load()
+        pair_health_install(config,monkeypatch)
+        if historical_intent:
+            # Before either seal: use the released host sign-out and real owner-check
+            # worker. Both outcomes end the check, not the private enrollment.
+            import time
+            from sqlalchemy import select
+            from storage import device_health_owner_checks as checks, mobile_read_proof as proof
+            from tests.test_instance_device_registry import sign_out
+            from vibe import ui_server
+            _,_,original = phone(config,'test-iphone')
+            response = sign_out(ui_server.app.test_client(), original+'/sign-out','http://127.0.0.1:5123')
+            assert response.status_code == 200 and response.get_json()['health_cleanup_pending']
+            engine = get_cached_sqlite_engine()
+            with engine.begin() as reg:
+                assert proof._pending(reg,old['device_id']) and proof._intent_generation(reg,old['device_id']) != 'initial'
+                if phase == 'expired':
+                    reg.execute(checks.checks.update().where(checks.checks.c.mobile_id == old['device_id']).values(expires_at=int(time.time())-1))
+            if phase == 'restored':
+                assert phone(config,'test-iphone')[2] == original
+            assert checks.run_once(lambda:config)
+            with engine.connect() as reg:
+                assert not reg.scalar(select(checks.checks.c.operation)) and not proof._pending(reg,old['device_id'])
+            _,returning,_ = phone(config,'test-iphone')
+        cookie, viewer, did = phone(config,'replacement-installation')
     who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=config.remote_access.vibe_cloud.instance_id,
                                instance_kind='personal',instance_role='owner')
     p = Phone(viewer,did,who,paired=True)
     ctx = schedule.Invocation(None,who,open_source=cut.open_paired_source)
-    engine = get_cached_sqlite_engine()
     with serving_paired_origin(monkeypatch, config):
+        engine = get_cached_sqlite_engine()
         with engine.connect() as reg:
             reg.exec_driver_sql('BEGIN')
             paired = cut.open_paired_source(reg)

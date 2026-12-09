@@ -233,7 +233,7 @@ pub fn run_on_main_request<A, T, E, Post, Work, CaptureStack, ReadTrace>(
     work: Work,
     capture_stack: CaptureStack,
     read_trace: ReadTrace,
-) -> Result<T, MainThreadTimeout>
+) -> Result<T, Box<MainThreadTimeout>>
 where
     T: Send + 'static,
     E: fmt::Display,
@@ -291,7 +291,7 @@ where
                 Ok(trace) => bound_text(trace, MAX_TRACE_BYTES),
                 Err(_) => "unavailable (trace read panicked)".to_owned(),
             };
-            Err(MainThreadTimeout {
+            Err(Box::new(MainThreadTimeout {
                 request_id,
                 operation,
                 caller,
@@ -305,7 +305,7 @@ where
                 windows,
                 main_thread_stack,
                 trace_excerpt,
-            })
+            }))
         }
     }
 }
