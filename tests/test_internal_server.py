@@ -489,7 +489,12 @@ def test_health_endpoint(monkeypatch):
     monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
     resp = asyncio.run(_health_round_trip())
     assert resp.status_code == 200
-    assert resp.json() == {"ok": True, "service": "vibe-remote-internal", "version": 1}
+    assert resp.json() == {
+        "ok": True,
+        "service": "vibe-remote-internal",
+        "version": 1,
+        "supported_offline_actions": ["storage_compact"],
+    }
 
 
 def test_health_endpoint_reports_the_controller_runtime_identity(monkeypatch):
@@ -503,6 +508,7 @@ def test_health_endpoint_reports_the_controller_runtime_identity(monkeypatch):
         "service": "vibe-remote-internal",
         "version": 1,
         "desktop_runtime_id": "a" * 64,
+        "supported_offline_actions": ["storage_compact"],
     }
 
 

@@ -891,6 +891,7 @@ def create_app(
         runtime_id = desktop_runtime_id()
         if runtime_id is not None:
             payload["desktop_runtime_id"] = runtime_id
+        payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
 
     @app.post("/internal/restart")
