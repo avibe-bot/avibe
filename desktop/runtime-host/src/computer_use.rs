@@ -46,7 +46,7 @@ pub const VERSION_UNAVAILABLE_REASON: &str = "version_unavailable";
 pub enum ToolProfile {
     #[default]
     Legacy,
-    /// macOS only: the pair 3.2.12rc1..=rc6 approve.
+    /// macOS only: the pair published 3.2.12rc1..=rc9 approve.
     MenuV1,
     SessionDisplayV1,
 }
@@ -113,7 +113,9 @@ impl ToolProfile {
         };
         match parse_release_version(current) {
             Some((release, _)) if release < (3, 2, 12) => (Self::Legacy, VERSION_MAPPED_REASON),
-            Some(((3, 2, 12), Some(1..=6))) => (Self::MenuV1, VERSION_MAPPED_REASON),
+            // Published 3.2.12rc1-rc9 approve the menu pair and do not advertise a
+            // profile. Add a newer release only after reading its own manifest.
+            Some(((3, 2, 12), Some(1..=9))) => (Self::MenuV1, VERSION_MAPPED_REASON),
             _ => (Self::Legacy, VERSION_UNMAPPED_REASON),
         }
     }
@@ -1232,7 +1234,7 @@ mod tests {
 
     #[test]
     fn unmarked_macos_version_maps_only_published_releases() {
-        let menu: Vec<String> = (1..=6).map(|rc| format!("3.2.12rc{rc}")).collect();
+        let menu: Vec<String> = (1..=9).map(|rc| format!("3.2.12rc{rc}")).collect();
         for version in &menu {
             assert_eq!(
                 ToolProfile::for_unmarked_macos_version(Some(version)),
@@ -1252,7 +1254,7 @@ mod tests {
             );
         }
         for version in [
-            "3.2.12rc7",
+            "3.2.12rc10",
             "3.2.12rc0",
             "3.2.12",
             "3.2.13rc1",

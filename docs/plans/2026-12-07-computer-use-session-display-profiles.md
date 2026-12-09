@@ -54,7 +54,7 @@ Selection, after the existing capability eligibility check:
    `20bfe2c6`; its 29 definitions are byte-identical to `73bfd205`, which differs
    only in the `patch_sha256` field.
 3. Otherwise macOS reads `current` from `GET /api/version` once:
-   `3.2.12rc1`–`rc6` → `MenuV1`; any version below 3.2.12 → `Legacy`; anything
+   `3.2.12rc1`–`rc9` → `MenuV1`; any version below 3.2.12 → `Legacy`; anything
    else, or a failed read → `Legacy` with a recorded reason. No tool is tried
    and no path or digest is taken from the Runtime.
 
@@ -65,7 +65,7 @@ table therefore only applies to separately installed Runtimes.
 | Separately installed Runtime | Approves | Selected |
 |---|---|---|
 | PyPI 3.2.7–3.2.11, gh 3.2.10rc*, 3.2.11rc* | 29 | `Legacy` |
-| gh 3.2.12rc1–rc6 wheel | 29, 30 | `MenuV1` (macOS), `Legacy` (Windows) |
+| gh 3.2.12rc1–rc9 wheel | 29, 30 | `MenuV1` (macOS), `Legacy` (Windows) |
 | 3.2.0–3.2.6 | older digests only | `Legacy`; does not work with any current shell (unchanged) |
 | Unknown or unreadable version | — | `Legacy`, new tools off |
 

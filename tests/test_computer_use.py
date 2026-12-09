@@ -104,7 +104,7 @@ def test_mac_only_extension_preserves_every_released_digest_and_old_metadata() -
     current_tools = json.loads(Path("desktop/cua-driver/tools-v0.31.0.json").read_bytes())["tools"]
     assert len(current_tools) == 33
     assert [tool for tool in current_tools if tool["name"] not in {"invoke_menu", *added}] == old_tools
-    # The menu-only snapshot of gh-v3.2.12rc1-rc6 is shipped again as a selectable pair.
+    # The menu-only snapshot of gh-v3.2.12rc1-rc9 is shipped again as a selectable pair.
     menu_bytes = Path("desktop/cua-driver/menu/tools-v0.31.0.json").read_bytes()
     menu_digest = hashlib.sha256(menu_bytes).hexdigest()
     assert menu_digest == "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"

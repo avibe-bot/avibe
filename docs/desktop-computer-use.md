@@ -219,7 +219,7 @@ The Desktop shell enables these three commands only when the Runtime it
 connects to advertises the `session-display-v1` profile; the Runtime bundled
 with the same Desktop always does. A separately installed Runtime without that
 profile keeps the tool list it was released with: on macOS the shell reads its
-version once, uses the menu-capable list for 3.2.12rc1–rc6 and the released
+version once, uses the menu-capable list for 3.2.12rc1–rc9 and the released
 29-tool list otherwise; on Windows every released Runtime uses the 29-tool
 list. In those combinations `observe apps` works and the newer commands report
 `unknown_tool`. A Runtime version the shell cannot read or does not recognize
