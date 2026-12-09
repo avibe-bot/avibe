@@ -26,9 +26,11 @@ def verify(executable: Path) -> tuple[int, int]:
     reader = runpy.run_path(str(READER))
     read_steps = reader["read_steps"]
     seen_steps = set()
+    conversation_paths = set()
+    conversation_contexts = set()
     count = longest = 0
     longest_row = b""
-    continued_prefix = b""
+    continued_prefixes = {}
     with subprocess.Popen([str(executable)], stdout=subprocess.PIPE) as producer:
         assert producer.stdout is not None
         try:
@@ -39,12 +41,13 @@ def verify(executable: Path) -> tuple[int, int]:
                 after_failure = b" result=skipped " in raw and b" detail=after_failure" in raw
                 if b" result=passed_with_issue " in raw:
                     prefix = SIGNIN_PREFIX
-                    if not continued_prefix:
-                        continued_prefix = prefix + raw
+                    landing = b"tabbar" if b" landing=workbench_member " in raw else b"composer"
+                    continued_prefixes.setdefault(landing, prefix + raw)
                 elif b" issues_before=" in raw:
-                    if not continued_prefix:
+                    key = b"composer" if b" landing_by=composer " in raw else b"tabbar"
+                    prefix = continued_prefixes.get(key)
+                    if prefix is None:
                         raise ValueError("Continued row arrived before its Swift fixture predecessor")
-                    prefix = continued_prefix
                 else:
                     prefix = FIRST_FAILURE if after_failure else b""
                 # In an isolated after_failure example with a continued prefix, a missing
@@ -56,13 +59,21 @@ def verify(executable: Path) -> tuple[int, int]:
                 if raw != f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode("ascii"):
                     raise ValueError(f"Swift record {count} did not round-trip byte for byte")
                 seen_steps.add(step)
+                if (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable"):
+                    fields = dict(token.split("=", 1) for token in suffix.split())
+                    conversation_paths.add(fields["lookup_path"])
+                    conversation_contexts.add("issues_before" in fields)
+                    if len(raw) > 418:
+                        raise ValueError("Conversation diagnostics exceeded their closed-field byte budget")
         except BaseException:
             producer.kill()
             raise
         if producer.wait():
             raise ValueError("Swift fixture failed")
-    if seen_steps != set(reader["STEPS"]) or count <= 2**15 or not continued_prefix:
+    if seen_steps != set(reader["STEPS"]) or count <= 2**15 or set(continued_prefixes) != {b"tabbar", b"composer"}:
         raise ValueError("Swift fixtures did not cover the expected step, fingerprint and continuation matrix")
+    if conversation_paths != {"semantic_nav", "geometry", "none"} or conversation_contexts != {True, False}:
+        raise ValueError("Swift fixtures must cover all conversation lookup paths, with and without a prior issue")
     if longest != reader["STEP_LINE_LIMIT"]:
         raise ValueError(f"The longest Swift record ({longest} bytes) must exercise the exact physical line limit")
     rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))

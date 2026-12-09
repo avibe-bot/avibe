@@ -227,6 +227,146 @@ enum RehearsalInstancePredicates {
         return true
     }
 
+    /// Pure geometry matcher for the member bottom tab bar's center `+` button (`open_conversation`
+    /// second path after semantic `<nav>` fails; never used by `open_instance`'s read-only landing
+    /// predicate). Accounts for nonzero window origin (e.g. iPad Split View / Stage Manager) with
+    /// no hardcoded device dimensions: requires both button dimensions in `40...56` pt, horizontal
+    /// center in `[0.4, 0.6]` of window width, and vertical center in `[8/9, 1.0]` of window height.
+    static func matchesCenterPlusGeometry(
+        buttonMinX: Double,
+        buttonMinY: Double,
+        buttonWidth: Double,
+        buttonHeight: Double,
+        windowMinX: Double,
+        windowMinY: Double,
+        windowWidth: Double,
+        windowHeight: Double
+    ) -> Bool {
+        guard buttonMinX.isFinite, buttonMinY.isFinite,
+              buttonWidth.isFinite, buttonHeight.isFinite,
+              windowMinX.isFinite, windowMinY.isFinite,
+              windowWidth.isFinite, windowHeight.isFinite,
+              windowWidth > 0, windowHeight > 0 else {
+            return false
+        }
+        guard buttonWidth >= 40.0, buttonWidth <= 56.0,
+              buttonHeight >= 40.0, buttonHeight <= 56.0 else {
+            return false
+        }
+        let buttonMidX = buttonMinX + buttonWidth / 2.0
+        let buttonMidY = buttonMinY + buttonHeight / 2.0
+        let relX = buttonMidX - windowMinX
+        let relY = buttonMidY - windowMinY
+        // Exact rational boundary checks: x in [0.4, 0.6], y in [8/9, 1.0].
+        guard relX * 10.0 >= windowWidth * 4.0,
+              relX * 10.0 <= windowWidth * 6.0,
+              relY * 9.0 >= windowHeight * 8.0,
+              relY <= windowHeight else {
+            return false
+        }
+        return true
+    }
+
+    enum GeometryPlusSelectionResult<Element> {
+        case picked(Element)
+        case ambiguous(hittableCount: Int)
+        case notHittable(positionedCount: Int)
+        case notFound
+        case invalidWindow
+        case aborted
+    }
+
+    struct GeometryRect: Equatable {
+        let minX: Double
+        let minY: Double
+        let width: Double
+        let height: Double
+
+        var isValid: Bool {
+            minX.isFinite && minY.isFinite && width.isFinite && height.isFinite
+                && width > 0 && height > 0
+                && (minX + width).isFinite && (minY + height).isFinite
+        }
+    }
+
+    /// Single shared lazy geometry selector used directly by BOTH live
+    /// `locateOpenConversationCenterNewButton` and offline predicate fixtures:
+    /// - Validates visible windows lazily and fails closed (`.invalidWindow`) unless exactly one
+    ///   valid window exists, never invoking `loadButtons` when window validation fails.
+    /// - Enumerates buttons lazily and invokes `isButtonHittable` ONLY for buttons whose frame
+    ///   passes `matchesCenterPlusGeometry` (never prefetching hittability across all buttons).
+    /// - Checks `shouldContinue` before and after every callback; returns `.aborted` immediately
+    ///   so callers discard the incomplete round without committing partial diagnostics.
+    static func selectGeometryCenterPlus<Window, Button>(
+        shouldContinue: () -> Bool = { true },
+        loadWindows: () -> [Window],
+        windowFrame: (Window) -> GeometryRect?,
+        loadButtons: () -> [Button],
+        buttonFrame: (Button) -> GeometryRect?,
+        isButtonHittable: (Button) -> Bool
+    ) -> GeometryPlusSelectionResult<Button> {
+        guard shouldContinue() else { return .aborted }
+        let windows = loadWindows()
+        guard shouldContinue() else { return .aborted }
+        var validWindow: GeometryRect?
+        var validWindowCount = 0
+        for window in windows {
+            guard shouldContinue() else { return .aborted }
+            let frame = windowFrame(window)
+            guard shouldContinue() else { return .aborted }
+            if let frame, frame.isValid {
+                validWindowCount += 1
+                validWindow = frame
+                if validWindowCount > 1 {
+                    return .invalidWindow
+                }
+            }
+        }
+        guard validWindowCount == 1, let window = validWindow else {
+            return .invalidWindow
+        }
+
+        guard shouldContinue() else { return .aborted }
+        let buttons = loadButtons()
+        guard shouldContinue() else { return .aborted }
+        var positionedCount = 0
+        var hittableButtons: [Button] = []
+        for button in buttons {
+            guard shouldContinue() else { return .aborted }
+            let frame = buttonFrame(button)
+            guard shouldContinue() else { return .aborted }
+            guard let frame,
+                  matchesCenterPlusGeometry(
+                      buttonMinX: frame.minX,
+                      buttonMinY: frame.minY,
+                      buttonWidth: frame.width,
+                      buttonHeight: frame.height,
+                      windowMinX: window.minX,
+                      windowMinY: window.minY,
+                      windowWidth: window.width,
+                      windowHeight: window.height
+                  ) else {
+                continue
+            }
+            positionedCount += 1
+            let ready = isButtonHittable(button)
+            guard shouldContinue() else { return .aborted }
+            if ready {
+                hittableButtons.append(button)
+            }
+        }
+        if hittableButtons.count == 1 {
+            return .picked(hittableButtons[0])
+        }
+        if hittableButtons.count > 1 {
+            return .ambiguous(hittableCount: hittableButtons.count)
+        }
+        if positionedCount > 0 {
+            return .notHittable(positionedCount: positionedCount)
+        }
+        return .notFound
+    }
+
     /// Maximum saturated `ax_issues` count reported by `open_instance`.
     static var maxIsolatedAXIssues: Int { RehearsalRecordFormatter.maxAXIssues }
 
@@ -503,6 +643,8 @@ enum RehearsalInstancePredicates {
         ]
     }
 }
+
+extension RehearsalInstancePredicates.GeometryPlusSelectionResult: Equatable where Element: Equatable {}
 
 // BEGIN REHEARSAL RECORD FORMATTER
 /// Closed diagnostic classification of the first strict `XCTIssue` in `open_instance`.
@@ -848,12 +990,98 @@ struct RehearsalOpenInstanceObservation: Equatable {
     }
 }
 
+enum RehearsalOpenConversationLookupPath: String, CaseIterable, Equatable {
+    case semanticNav = "semantic_nav"
+    case geometry
+    case none
+}
+
+enum RehearsalOpenConversationUnmetGate: String, CaseIterable, Equatable {
+    case noProject = "no_project"
+    case inboxMissing = "inbox_missing"
+    case plusNotFound = "plus_not_found"
+    case plusAmbiguous = "plus_ambiguous"
+    case plusNotHittable = "plus_not_hittable"
+    case tapNotReturned = "tap_not_returned"
+    case sheetTitle = "sheet_title"
+    case sheetError = "sheet_error"
+    case composerNotReady = "composer_not_ready"
+    case sendNotDisabled = "send_not_disabled"
+    case sendElsewhere = "send_elsewhere"
+    case none
+}
+
+enum RehearsalTriState: String, CaseIterable, Equatable {
+    case `true`
+    case `false`
+    case unknown
+}
+
+enum RehearsalOpenConversationLandingBy: String, CaseIterable, Equatable {
+    case tabbar
+    case composer
+    case unknown
+
+    init(openLanding: RehearsalOpenLanding?) {
+        switch openLanding {
+        case .workbenchMember:
+            self = .tabbar
+        case .workbench:
+            self = .composer
+        default:
+            self = .unknown
+        }
+    }
+}
+
+/// Closed diagnostic group emitted ONLY on `step=open_conversation result=failed
+/// detail=new_conversation_unavailable`, immediately after `detail=...` and before any optional
+/// `issues_before=...`. Never contains coordinates, labels, identifiers, text, or paths.
+/// When a full global `new_total` observation cannot be obtained cleanly, `newTotal` is `0`
+/// (unobserved; never fabricated).
+struct RehearsalOpenConversationDiagnostic: Equatable {
+    let navContainers: Int
+    let inboxItems: Int
+    let workbenchLinks: Int
+    let newInBar: Int
+    let newTotal: Int
+    let lookupPath: RehearsalOpenConversationLookupPath
+    let centerTapped: Bool
+    let sheetTitleSeen: Bool
+    let sheetErrorSeen: Bool
+    let noProjectSeen: Bool
+    let lastUnmet: RehearsalOpenConversationUnmetGate
+    let plusTapReturned: RehearsalTriState
+    let sheetReady: RehearsalTriState
+    let backTappedFirst: Bool
+    let landingBy: RehearsalOpenConversationLandingBy
+
+    var suffix: String {
+        " nav_containers=\(RehearsalRecordFormatter.clampOpenConversationCount(navContainers))"
+            + " inbox_items=\(RehearsalRecordFormatter.clampOpenConversationCount(inboxItems))"
+            + " workbench_links=\(RehearsalRecordFormatter.clampOpenConversationCount(workbenchLinks))"
+            + " new_in_bar=\(RehearsalRecordFormatter.clampOpenConversationCount(newInBar))"
+            + " new_total=\(RehearsalRecordFormatter.clampOpenConversationCount(newTotal))"
+            + " lookup_path=\(lookupPath.rawValue)"
+            + " center_tapped=\(centerTapped ? "true" : "false")"
+            + " sheet_title_seen=\(sheetTitleSeen ? "true" : "false")"
+            + " sheet_error_seen=\(sheetErrorSeen ? "true" : "false")"
+            + " no_project_seen=\(noProjectSeen ? "true" : "false")"
+            + " last_unmet=\(lastUnmet.rawValue)"
+            + " plus_tap_returned=\(plusTapReturned.rawValue)"
+            + " sheet_ready=\(sheetReady.rawValue)"
+            + " back_tapped_first=\(backTappedFirst ? "true" : "false")"
+            + " landing_by=\(landingBy.rawValue)"
+    }
+}
+
 /// Authoritative production `[rehearsal]` step-record formatter called directly by
 /// `ReviewRehearsalUITests.step(...)` and by the standalone Swift fixture generator.
 enum RehearsalRecordFormatter {
     static let maxMilliseconds = 999_999
     static let maxAXIssues = 99
     static let maxIssuesBefore = 99
+    static let maxOpenConversationCount = 9
 
     static func clampMilliseconds(_ ms: Int) -> Int {
         min(maxMilliseconds, max(0, ms))
@@ -861,6 +1089,10 @@ enum RehearsalRecordFormatter {
 
     static func clampIssuesBefore(_ count: Int) -> Int {
         min(maxIssuesBefore, max(0, count))
+    }
+
+    static func clampOpenConversationCount(_ count: Int) -> Int {
+        min(maxOpenConversationCount, max(0, count))
     }
 
     /// Maps the independent secondary non-user bubble signal on an `agent_reply` timeout to its
@@ -882,6 +1114,7 @@ enum RehearsalRecordFormatter {
         ms: Int,
         detail: RehearsalDetail,
         observation: RehearsalOpenInstanceObservation? = nil,
+        openConversationDiagnostic: RehearsalOpenConversationDiagnostic? = nil,
         agentBubble: RehearsalAgentBubble? = nil,
         issuesBefore: Int? = nil
     ) -> String {
@@ -889,6 +1122,11 @@ enum RehearsalRecordFormatter {
         let suffix: String
         if step == .openInstance, result != .skipped, let observation {
             suffix = observation.suffix
+        } else if step == .openConversation,
+                  result == .failed,
+                  detail == .newConversationUnavailable,
+                  let openConversationDiagnostic {
+            suffix = openConversationDiagnostic.suffix
         } else if step == .agentReply, result != .skipped, let agentBubble {
             suffix = " agent_bubble=\(agentBubble.rawValue)"
         } else {
@@ -981,6 +1219,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private typealias ConsentOutcome = RehearsalConsentOutcome
     private typealias ObservationStatus = RehearsalObservationStatus
     private typealias OpenInstanceObservation = RehearsalOpenInstanceObservation
+    private typealias OpenConversationDiagnostic = RehearsalOpenConversationDiagnostic
 
     private struct OAuthConsentTrace {
         var shown = false
@@ -1261,6 +1500,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 ? (.passed, .ok) : (.failed, .notFound)
         }
         var openObservation: OpenInstanceObservation?
+        var settledOpenLanding: OpenLanding?
         var passedWithIssueCount: Int?
         step(
             .openInstance,
@@ -1389,6 +1629,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     )
                     return (.failed, .wrongLanding)
                 }
+                settledOpenLanding = settledWorkbench
                 openObservation = OpenInstanceObservation(
                     issuePhase: .none,
                     issueType: .none,
@@ -1441,6 +1682,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                         || (!consent.tapped && consentOutcome == .notShown)
                     {
                         passedWithIssueCount = expectedRecoveryIssueCount
+                        settledOpenLanding = recoveredWorkbench
                         openObservation = OpenInstanceObservation(
                             issuePhase: .landingProbe,
                             issueType: issueType,
@@ -1516,31 +1758,38 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             )
             return hadIssue ? (.failed, .testIssue) : (.failed, .wrongLanding)
         }
-        step(.openConversation) {
+        var openConversationDiag: OpenConversationDiagnostic?
+        step(
+            .openConversation,
+            openConversationDiagnostic: { outcome in
+                guard outcome.0 == .failed, outcome.1 == .newConversationUnavailable else { return nil }
+                return openConversationDiag
+            }
+        ) {
             let baseline = activeStepIssueBaseline ?? issueCount
-            return openNewConversation(in: web, baseline: baseline)
+            let landingBy = RehearsalOpenConversationLandingBy(openLanding: settledOpenLanding)
+            let result = openNewConversation(in: app, web: web, baseline: baseline, landingBy: landingBy)
+            openConversationDiag = result.diagnostic
+            return result.outcome
         }
         step(.sendMessage) {
             let baseline = activeStepIssueBaseline ?? issueCount
             guard issueCount == baseline,
-                  !text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
+                  let sheetState = inspectNewSessionSheet(in: web, shouldContinue: { issueCount == baseline }),
                   issueCount == baseline,
-                  !text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists,
-                  issueCount == baseline,
-                  !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
-                  issueCount == baseline,
-                  let box = newSessionComposer(in: web, shouldContinue: { issueCount == baseline }),
-                  issueCount == baseline,
-                  isEmpty(box),
+                  sheetState.isReady,
+                  let box = sheetState.uniqueComposer,
                   issueCount == baseline,
                   markerCount(marker, in: web) == 0,
-                  issueCount == baseline,
-                  sendButtonDisabledWhileEmpty(in: web, shouldContinue: { issueCount == baseline }),
                   issueCount == baseline,
                   tap(box, within: 10, baseline: baseline),
                   issueCount == baseline else {
                 return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
+            // Freeze the proven unique sheet dialog as the Send root so an underlying `Send`
+            // outside the dialog can never be tapped if the sheet's own `Send` is not yet ready;
+            // only heading-only sheets (no dialog role) keep full-`web` Send lookup.
+            let sendRoot = sheetState.sheetDialog ?? web
             let draft = "Hello! Please reply with the code \(marker)."
             box.typeText(draft)
             guard issueCount == baseline else { return (.failed, .testIssue) }
@@ -1552,7 +1801,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
             // Deliberately no coordinates, keyboard Return, retry of Send, or alternative send.
-            guard tapSendOnce(in: web, within: 10, baseline: baseline), issueCount == baseline else {
+            guard tapSendOnce(in: sendRoot, within: 10, baseline: baseline), issueCount == baseline else {
                 return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
             var createFailed = false
@@ -1564,7 +1813,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     return true
                 }
                 guard issueCount == baseline,
-                      !text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
+                      !isNewSessionSheetVisible(in: web, shouldContinue: { issueCount == baseline }),
                       issueCount == baseline,
                       web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists,
                       issueCount == baseline,
@@ -1707,6 +1956,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private func step(
         _ step: Step,
         observation: (Outcome) -> OpenInstanceObservation? = { _ in nil },
+        openConversationDiagnostic: (Outcome) -> OpenConversationDiagnostic? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
         acceptedIssueCountForPassedWithIssue: () -> Int? = { nil },
         _ run: () -> Outcome
@@ -1747,6 +1997,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             ms: ms,
             detail: outcome.1,
             observation: observation(outcome),
+            openConversationDiagnostic: openConversationDiagnostic(outcome),
             agentBubble: agentBubble(outcome),
             issuesBefore: recordIssuesBefore
         ))
@@ -2724,67 +2975,753 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return sawSignedInAccount ? .true : .unknown
     }
 
-    private func openNewConversation(in web: XCUIElement, baseline: Int) -> Outcome {
-        // Directly locate the member account's center `+` ("New" / "新建") button in the bottom tab bar
-        // (`WorkbenchMobileTabBar` -> `NewSessionCenter`) on the Workbench landing page without
-        // touching Inbox, existing conversations, or any owner/Main Bot fallback.
-        guard issueCount == baseline else { return (.failed, .testIssue) }
-        let inboxLinkVisible = hittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
-        guard issueCount == baseline else { return (.failed, .testIssue) }
-        let inboxVisible = inboxLinkVisible
-            || hittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
-        guard issueCount == baseline else { return (.failed, .testIssue) }
-        if !inboxVisible {
-            _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 5, baseline: baseline)
-            guard issueCount == baseline else { return (.failed, .testIssue) }
-        }
-        if text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists {
-            return issueCount == baseline ? (.failed, .newConversationUnavailable) : (.failed, .testIssue)
-        }
-        guard issueCount == baseline else { return (.failed, .testIssue) }
-        var tappedCenter = false
-        _ = awaitCondition(15, abort: { self.issueCount != baseline }) {
-            guard self.issueCount == baseline,
-                  !self.text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
-                  self.issueCount == baseline,
-                  let center = self.centerNewTabButton(in: web, shouldContinue: { self.issueCount == baseline }),
-                  self.issueCount == baseline else { return false }
-            center.tap()
-            tappedCenter = true
-            return self.issueCount == baseline
-        }
-        guard issueCount == baseline else { return (.failed, .testIssue) }
-        guard tappedCenter else { return (.failed, .newConversationUnavailable) }
-        // `NewSessionSheet` automatically selects `projects[0]` and the default agent once loaded;
-        // if no project is available or loading fails, fail closed instead of guessing.
-        let sheetReady = awaitCondition(15, abort: { self.issueCount != baseline }) {
-            guard self.issueCount == baseline,
-                  self.text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
-                  self.issueCount == baseline,
-                  !self.text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
-                  self.issueCount == baseline,
-                  !self.text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists,
-                  self.issueCount == baseline,
-                  !self.text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
-                  self.issueCount == baseline,
-                  let box = self.newSessionComposer(in: web, shouldContinue: { self.issueCount == baseline }),
-                  self.issueCount == baseline else { return false }
-            return box.isEnabled
-                && self.issueCount == baseline
-                && self.isEmpty(box)
-                && self.issueCount == baseline
-                && self.sendButtonDisabledWhileEmpty(in: web, shouldContinue: { self.issueCount == baseline })
-                && self.issueCount == baseline
-        }
-        guard issueCount == baseline else { return (.failed, .testIssue) }
-        return sheetReady ? (.passed, .ok) : (.failed, .newConversationUnavailable)
+    private struct OpenConversationLookupSample {
+        let navContainers: Int
+        let inboxItems: Int
+        let workbenchLinks: Int
+        /// Candidate count for the path that was evaluated:
+        /// - `1` when `semantic_nav` or `geometry` picked a unique target;
+        /// - when both paths fail (`lookup_path=none`), `geometry` hittable qualifying count if
+        ///   `> 0` (e.g. `>= 2` ambiguous), else `semantic_nav` hittable candidate count in a
+        ///   unique tab-bar container if `> 0`, else `0`.
+        let newInBar: Int
+        let lookupPath: RehearsalOpenConversationLookupPath
+        let noProjectSeen: Bool
+        let lastUnmet: RehearsalOpenConversationUnmetGate
     }
 
-    private func centerNewTabButton(
+    private enum SheetSendDisabledCheck {
+        case disabledInScope
+        case elsewhere
+        case notDisabled
+    }
+
+    private enum RecognizedNewSessionDialogResult {
+        case absent
+        case unique(XCUIElement)
+        case ambiguous
+    }
+
+    private struct NewSessionSheetState {
+        let sheetDialog: XCUIElement?
+        let titleSeen: Bool
+        let sheetErrorSeen: Bool
+        let noProjectSeen: Bool
+        let uniqueComposer: XCUIElement?
+        let lastUnmet: RehearsalOpenConversationUnmetGate
+        let isReady: Bool
+    }
+
+    /// Locates recognized `NewSessionSheet` ARIA `role="dialog"` containers inside `web`
+    /// (ignoring unrelated popups such as Voice consent, New Project, or Bot Profile).
+    /// Distinguishes `.absent` (0 matches; heading-only fallback allowed), `.unique` (1 match;
+    /// freezes that dialog as the composer/Send root), and `.ambiguous` (>1 matches; fails closed
+    /// without ever falling back to full-`web` heading/Send checks).
+    private func recognizedNewSessionDialog(
         in web: XCUIElement,
         shouldContinue: () -> Bool = { true }
+    ) -> RecognizedNewSessionDialogResult? {
+        guard shouldContinue() else { return nil }
+        let dialogs = web.descendants(matching: .dialog).allElementsBoundByIndex
+        guard shouldContinue() else { return nil }
+        var matched: [XCUIElement] = []
+        for dialog in dialogs {
+            guard shouldContinue() else { return nil }
+            guard dialog.exists, shouldContinue() else { continue }
+            let byDialogLabel = RehearsalInstancePredicates.newSessionTitleLabel.evaluate(with: dialog)
+            guard shouldContinue() else { return nil }
+            if byDialogLabel {
+                matched.append(dialog)
+                continue
+            }
+            let byHeading = dialog.staticTexts.matching(RehearsalInstancePredicates.newSessionTitleLabel).firstMatch.exists
+            guard shouldContinue() else { return nil }
+            if byHeading {
+                matched.append(dialog)
+                continue
+            }
+            if uniqueNewSessionComposer(in: dialog, shouldContinue: shouldContinue) != nil {
+                guard shouldContinue() else { return nil }
+                matched.append(dialog)
+            }
+        }
+        guard shouldContinue() else { return nil }
+        if matched.isEmpty { return .absent }
+        return matched.count == 1 ? .unique(matched[0]) : .ambiguous
+    }
+
+    private func isNewSessionSheetVisible(
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> Bool {
+        guard shouldContinue(),
+              let dialogResult = recognizedNewSessionDialog(in: web, shouldContinue: shouldContinue) else {
+            return false
+        }
+        switch dialogResult {
+        case .unique, .ambiguous:
+            return true
+        case .absent:
+            guard shouldContinue() else { return false }
+            return text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists
+        }
+    }
+
+    /// Evaluates the blank-disabled `Send` gate. Scopes to a proven unique `NewSessionSheet`
+    /// dialog container only when present; if that dialog contains no `Send` button while `web`
+    /// exposes `Send` elsewhere, fails closed as `.elsewhere` (`send_elsewhere`). Without a proven
+    /// dialog container, requires every `Send` button in `web` to exist and be disabled.
+    private func checkSheetSendDisabledWhileEmpty(
+        in web: XCUIElement,
+        sheetDialog: XCUIElement?,
+        shouldContinue: () -> Bool = { true }
+    ) -> SheetSendDisabledCheck? {
+        func allDisabled(_ buttons: [XCUIElement]) -> Bool? {
+            for button in buttons {
+                guard shouldContinue() else { return nil }
+                let exists = button.exists
+                guard shouldContinue() else { return nil }
+                if !exists { return false }
+                let enabled = button.isEnabled
+                guard shouldContinue() else { return nil }
+                if enabled { return false }
+            }
+            return true
+        }
+
+        guard shouldContinue() else { return nil }
+        if let sheetDialog {
+            let sheetSends = sheetDialog.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
+            guard shouldContinue() else { return nil }
+            if !sheetSends.isEmpty {
+                guard let disabled = allDisabled(sheetSends) else { return nil }
+                return disabled ? .disabledInScope : .notDisabled
+            }
+            let webSends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
+            guard shouldContinue() else { return nil }
+            return webSends.isEmpty ? .notDisabled : .elsewhere
+        }
+        let webSends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
+        guard shouldContinue() else { return nil }
+        guard !webSends.isEmpty else { return .notDisabled }
+        guard let disabled = allDisabled(webSends) else { return nil }
+        return disabled ? .disabledInScope : .notDisabled
+    }
+
+    /// Single-poll inspection of `NewSessionSheet`: checks `no_project`, load/create errors, and
+    /// recognized dialog role OR localized exact heading independently so coexistence is recorded
+    /// faithfully, then prioritizes `no_project` -> `sheet_error` -> `sheet_title` ->
+    /// `composer_not_ready` -> `send_elsewhere`/`send_not_disabled`. Multiple matching New Session
+    /// dialogs fail closed (never falling back to full-`web` heading/Send checks). Returns `nil`
+    /// if `shouldContinue` aborts mid-poll so incomplete samples are never committed.
+    private func inspectNewSessionSheet(
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> NewSessionSheetState? {
+        guard shouldContinue() else { return nil }
+        let noProject = text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists
+        guard shouldContinue() else { return nil }
+        let loadError = text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists
+        guard shouldContinue() else { return nil }
+        let createFailed = text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists
+        guard shouldContinue() else { return nil }
+        let sheetError = loadError || createFailed
+        guard let dialogResult = recognizedNewSessionDialog(in: web, shouldContinue: shouldContinue),
+              shouldContinue() else { return nil }
+        let headingSeen = text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists
+        guard shouldContinue() else { return nil }
+
+        let sheetDialog: XCUIElement?
+        let titleSeen: Bool
+        switch dialogResult {
+        case .unique(let dialog):
+            sheetDialog = dialog
+            titleSeen = true
+        case .absent:
+            sheetDialog = nil
+            titleSeen = headingSeen
+        case .ambiguous:
+            // Multiple recognized New Session dialogs: fail closed, never treat as "no dialog".
+            sheetDialog = nil
+            titleSeen = false
+        }
+
+        if noProject {
+            return NewSessionSheetState(
+                sheetDialog: sheetDialog,
+                titleSeen: titleSeen,
+                sheetErrorSeen: sheetError,
+                noProjectSeen: true,
+                uniqueComposer: nil,
+                lastUnmet: .noProject,
+                isReady: false
+            )
+        }
+        if sheetError {
+            return NewSessionSheetState(
+                sheetDialog: sheetDialog,
+                titleSeen: titleSeen,
+                sheetErrorSeen: true,
+                noProjectSeen: false,
+                uniqueComposer: nil,
+                lastUnmet: .sheetError,
+                isReady: false
+            )
+        }
+        guard titleSeen else {
+            return NewSessionSheetState(
+                sheetDialog: nil,
+                titleSeen: false,
+                sheetErrorSeen: false,
+                noProjectSeen: false,
+                uniqueComposer: nil,
+                lastUnmet: .sheetTitle,
+                isReady: false
+            )
+        }
+        let scope = sheetDialog ?? web
+        let box = uniqueNewSessionComposer(in: scope, shouldContinue: shouldContinue)
+        guard shouldContinue() else { return nil }
+        guard let box else {
+            return NewSessionSheetState(
+                sheetDialog: sheetDialog,
+                titleSeen: true,
+                sheetErrorSeen: false,
+                noProjectSeen: false,
+                uniqueComposer: nil,
+                lastUnmet: .composerNotReady,
+                isReady: false
+            )
+        }
+        let enabled = box.isEnabled
+        guard shouldContinue() else { return nil }
+        let empty = enabled && isEmpty(box)
+        guard shouldContinue() else { return nil }
+        guard enabled && empty else {
+            return NewSessionSheetState(
+                sheetDialog: sheetDialog,
+                titleSeen: true,
+                sheetErrorSeen: false,
+                noProjectSeen: false,
+                uniqueComposer: box,
+                lastUnmet: .composerNotReady,
+                isReady: false
+            )
+        }
+        guard let sendCheck = checkSheetSendDisabledWhileEmpty(
+            in: web,
+            sheetDialog: sheetDialog,
+            shouldContinue: shouldContinue
+        ), shouldContinue() else {
+            return nil
+        }
+        let (lastUnmet, isReady): (RehearsalOpenConversationUnmetGate, Bool)
+        switch sendCheck {
+        case .disabledInScope:
+            (lastUnmet, isReady) = (.none, true)
+        case .elsewhere:
+            (lastUnmet, isReady) = (.sendElsewhere, false)
+        case .notDisabled:
+            (lastUnmet, isReady) = (.sendNotDisabled, false)
+        }
+        return NewSessionSheetState(
+            sheetDialog: sheetDialog,
+            titleSeen: true,
+            sheetErrorSeen: false,
+            noProjectSeen: false,
+            uniqueComposer: box,
+            lastUnmet: lastUnmet,
+            isReady: isReady
+        )
+    }
+
+    /// Two-path center `+` selector for `open_conversation` ONLY (never used by `open_instance`'s
+    /// read-only landing predicate):
+    /// 1. `semantic_nav`: unique `<nav>` exposing Inbox + Workbench + unique hittable center `New`.
+    /// 2. `geometry`: when semantic `<nav>` does not pick a target, enumerates `web.buttons` by
+    ///    pure geometry (no label/name/ID matching) inside the unique visible `app.windows` frame,
+    ///    requiring button dimensions `40...56` pt, center `x in [0.4, 0.6]`, `y in [8/9, 1.0]`,
+    ///    and exactly one hittable match. Old label-based band fallback is removed from this action.
+    private func locateOpenConversationCenterNewButton(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        shouldContinue: () -> Bool
+    ) -> (target: XCUIElement?, sample: OpenConversationLookupSample)? {
+        guard shouldContinue() else { return nil }
+        let inboxPredicate = RehearsalInstancePredicates.inboxTabLabel
+        let workbenchPredicate = RehearsalInstancePredicates.workbenchNavLabel
+        let newPredicate = RehearsalInstancePredicates.newSessionCenterLabel
+
+        // Path 1: semantic `<nav>` container
+        let navContainers = web.descendants(matching: .navigationBar).allElementsBoundByIndex
+        guard shouldContinue() else { return nil }
+        var totalInboxInNav = 0
+        var totalWorkbenchInNav = 0
+        var tabBarContainers: [(nav: XCUIElement, inboxItems: [XCUIElement], workbenchLinks: [XCUIElement])] = []
+        for nav in navContainers {
+            guard shouldContinue() else { return nil }
+            let inboxLinks = nav.links.matching(inboxPredicate).allElementsBoundByIndex.filter {
+                shouldContinue() && hittable($0)
+            }
+            guard shouldContinue() else { return nil }
+            let inboxItems = inboxLinks.isEmpty
+                ? nav.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter {
+                    shouldContinue() && hittable($0)
+                }
+                : inboxLinks
+            guard shouldContinue() else { return nil }
+            totalInboxInNav += inboxItems.count
+            let workbenchLinks = nav.links.matching(workbenchPredicate).allElementsBoundByIndex.filter {
+                shouldContinue() && hittable($0)
+            }
+            guard shouldContinue() else { return nil }
+            totalWorkbenchInNav += workbenchLinks.count
+            if !inboxItems.isEmpty && !workbenchLinks.isEmpty {
+                tabBarContainers.append((nav: nav, inboxItems: inboxItems, workbenchLinks: workbenchLinks))
+            }
+        }
+        var semanticNewHittableCount = 0
+        var semanticNewNonHittableCount = 0
+        if tabBarContainers.count == 1,
+           tabBarContainers[0].inboxItems.count == 1,
+           tabBarContainers[0].workbenchLinks.count == 1
+        {
+            let tabBar = tabBarContainers[0]
+            let allNavNewButtons = tabBar.nav.buttons.matching(newPredicate).allElementsBoundByIndex
+            guard shouldContinue() else { return nil }
+            var hittableNavNew: [XCUIElement] = []
+            for button in allNavNewButtons {
+                guard shouldContinue() else { return nil }
+                if hittable(button) {
+                    guard shouldContinue() else { return nil }
+                    hittableNavNew.append(button)
+                } else {
+                    guard shouldContinue() else { return nil }
+                    semanticNewNonHittableCount += 1
+                }
+            }
+            semanticNewHittableCount = hittableNavNew.count
+            if hittableNavNew.count == 1 {
+                let candidate = hittableNavNew[0]
+                let candidateFrame = candidate.frame
+                guard shouldContinue() else { return nil }
+                let inboxFrame = tabBar.inboxItems[0].frame
+                guard shouldContinue() else { return nil }
+                let navFrame = tabBar.nav.frame
+                guard shouldContinue() else { return nil }
+                let barBounds = validFrame(navFrame) ? navFrame : web.frame
+                guard shouldContinue() else { return nil }
+                if validFrame(candidateFrame), validFrame(inboxFrame),
+                   isCenterTabPosition(candidateFrame, inboxFrame: inboxFrame, barBounds: barBounds)
+                {
+                    let sample = OpenConversationLookupSample(
+                        navContainers: navContainers.count,
+                        inboxItems: 1,
+                        workbenchLinks: 1,
+                        newInBar: 1,
+                        lookupPath: .semanticNav,
+                        noProjectSeen: false,
+                        lastUnmet: .none
+                    )
+                    return (candidate, sample)
+                }
+            }
+        }
+
+        // Path 2: pure geometry inside the single visible app window, scoped to `web.buttons`,
+        // delegated directly to the shared lazy `selectGeometryCenterPlus` selector.
+        let geometryResult = RehearsalInstancePredicates.selectGeometryCenterPlus(
+            shouldContinue: shouldContinue,
+            loadWindows: { app.windows.allElementsBoundByIndex },
+            windowFrame: { window in
+                guard shouldContinue(), window.exists, shouldContinue() else { return nil }
+                let frame = window.frame
+                guard shouldContinue(), validFrame(frame) else { return nil }
+                return RehearsalInstancePredicates.GeometryRect(
+                    minX: Double(frame.minX),
+                    minY: Double(frame.minY),
+                    width: Double(frame.width),
+                    height: Double(frame.height)
+                )
+            },
+            loadButtons: { web.buttons.allElementsBoundByIndex },
+            buttonFrame: { button in
+                guard shouldContinue(), button.exists, shouldContinue() else { return nil }
+                let frame = button.frame
+                guard shouldContinue(), validFrame(frame) else { return nil }
+                return RehearsalInstancePredicates.GeometryRect(
+                    minX: Double(frame.minX),
+                    minY: Double(frame.minY),
+                    width: Double(frame.width),
+                    height: Double(frame.height)
+                )
+            },
+            isButtonHittable: { button in
+                hittable(button)
+            }
+        )
+
+        var geometryHittableCount = 0
+        var geometryPositionedCount = 0
+        switch geometryResult {
+        case .aborted:
+            return nil
+        case .picked(let target):
+            let sample = OpenConversationLookupSample(
+                navContainers: navContainers.count,
+                inboxItems: totalInboxInNav,
+                workbenchLinks: totalWorkbenchInNav,
+                newInBar: 1,
+                lookupPath: .geometry,
+                noProjectSeen: false,
+                lastUnmet: .none
+            )
+            return (target, sample)
+        case .ambiguous(let hittableCount):
+            geometryHittableCount = hittableCount
+        case .notHittable(let positionedCount):
+            geometryPositionedCount = positionedCount
+        case .notFound, .invalidWindow:
+            break
+        }
+
+        // Both paths failed: fail closed with `lookup_path=none`.
+        let reportedNewInBar = geometryHittableCount > 0
+            ? geometryHittableCount
+            : semanticNewHittableCount
+        let unmet: RehearsalOpenConversationUnmetGate
+        if geometryHittableCount > 1 || semanticNewHittableCount > 1 {
+            unmet = .plusAmbiguous
+        } else if geometryPositionedCount > 0 || semanticNewNonHittableCount > 0 {
+            unmet = .plusNotHittable
+        } else if navContainers.count > 0 && totalInboxInNav == 0 {
+            unmet = .inboxMissing
+        } else {
+            unmet = .plusNotFound
+        }
+        let sample = OpenConversationLookupSample(
+            navContainers: navContainers.count,
+            inboxItems: totalInboxInNav,
+            workbenchLinks: totalWorkbenchInNav,
+            newInBar: reportedNewInBar,
+            lookupPath: .none,
+            noProjectSeen: false,
+            lastUnmet: unmet
+        )
+        return (nil, sample)
+    }
+
+    /// Runs ONE short-bounded, isolated read-only diagnostic pass ONLY after `open_conversation`
+    /// has already decided `(.failed, .newConversationUnavailable)`. Never changes the failure,
+    /// triggers any action, expands the strict whitelist, or masks any real issue outside the scope.
+    /// If the bounded read times out or raises a diagnostic AX issue, `new_total` remains `0`
+    /// (unobserved; never fabricated).
+    private func finalizeOpenConversationFailureDiagnostic(
+        in web: XCUIElement,
+        lookupSample: OpenConversationLookupSample,
+        sheetSample: NewSessionSheetState?,
+        centerTapped: Bool,
+        plusTapReturned: RehearsalTriState,
+        sheetReady: RehearsalTriState,
+        backTappedFirst: Bool,
+        landingBy: RehearsalOpenConversationLandingBy
+    ) -> OpenConversationDiagnostic {
+        struct BoundedGlobalCounts {
+            let newTotal: Int
+            let inboxItems: Int?
+            let workbenchLinks: Int?
+        }
+
+        let diagDeadline = ProcessInfo.processInfo.systemUptime + Self.fingerprintReadCap
+        let needsPreTapWebBarCounts = !centerTapped && lookupSample.navContainers == 0
+        let globalRead = runDiagnosticObservation(fallback: Optional<BoundedGlobalCounts>.none) { flag in
+            func active() -> Bool {
+                !flag.raised && ProcessInfo.processInfo.systemUptime < diagDeadline
+            }
+            func countHittable(_ query: XCUIElementQuery) -> Int? {
+                guard active() else { return nil }
+                let elements = query.allElementsBoundByIndex
+                guard active() else { return nil }
+                var count = 0
+                for element in elements {
+                    guard active() else { return nil }
+                    if self.hittable(element) {
+                        guard active() else { return nil }
+                        count += 1
+                    }
+                }
+                return count
+            }
+            guard let newTotal = countHittable(web.buttons.matching(RehearsalInstancePredicates.newSessionCenterLabel)) else {
+                return nil
+            }
+            var inboxItems: Int?
+            var workbenchLinks: Int?
+            if needsPreTapWebBarCounts {
+                guard var inboxCount = countHittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel)) else {
+                    return nil
+                }
+                if inboxCount == 0 {
+                    guard let btnCount = countHittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel)) else {
+                        return nil
+                    }
+                    inboxCount = btnCount
+                }
+                inboxItems = inboxCount
+                guard let wbCount = countHittable(web.links.matching(RehearsalInstancePredicates.workbenchNavLabel)) else {
+                    return nil
+                }
+                workbenchLinks = wbCount
+            }
+            guard active() else { return nil }
+            return BoundedGlobalCounts(newTotal: newTotal, inboxItems: inboxItems, workbenchLinks: workbenchLinks)
+        }
+
+        let cleanCounts = globalRead.hadIssue ? nil : globalRead.value
+        let finalInboxItems = cleanCounts?.inboxItems ?? lookupSample.inboxItems
+        let finalWorkbenchLinks = cleanCounts?.workbenchLinks ?? lookupSample.workbenchLinks
+        let finalNewTotal = cleanCounts?.newTotal ?? 0
+        let finalSheetTitleSeen = sheetSample?.titleSeen ?? false
+        let finalSheetErrorSeen = sheetSample?.sheetErrorSeen ?? false
+        let finalNoProjectSeen = sheetSample?.noProjectSeen ?? lookupSample.noProjectSeen
+
+        var finalLastUnmet: RehearsalOpenConversationUnmetGate
+        if let sheetSample {
+            finalLastUnmet = sheetSample.lastUnmet
+        } else if centerTapped && plusTapReturned == .false {
+            finalLastUnmet = .tapNotReturned
+        } else {
+            finalLastUnmet = lookupSample.lastUnmet
+            if finalLastUnmet == .plusNotFound,
+               needsPreTapWebBarCounts,
+               cleanCounts != nil,
+               finalInboxItems == 0
+            {
+                finalLastUnmet = .inboxMissing
+            }
+        }
+
+        return OpenConversationDiagnostic(
+            navContainers: lookupSample.navContainers,
+            inboxItems: finalInboxItems,
+            workbenchLinks: finalWorkbenchLinks,
+            newInBar: lookupSample.newInBar,
+            newTotal: finalNewTotal,
+            lookupPath: centerTapped ? lookupSample.lookupPath : .none,
+            centerTapped: centerTapped,
+            sheetTitleSeen: finalSheetTitleSeen,
+            sheetErrorSeen: finalSheetErrorSeen,
+            noProjectSeen: finalNoProjectSeen,
+            lastUnmet: finalLastUnmet,
+            plusTapReturned: plusTapReturned,
+            sheetReady: sheetReady,
+            backTappedFirst: backTappedFirst,
+            landingBy: landingBy
+        )
+    }
+
+    private func openNewConversation(
+        in app: XCUIApplication,
+        web: XCUIElement,
+        baseline: Int,
+        landingBy: RehearsalOpenConversationLandingBy
+    ) -> (outcome: Outcome, diagnostic: OpenConversationDiagnostic?) {
+        // Locate the member account's center `+` ("New" / "新建") button via semantic `<nav>` first,
+        // then pure geometry inside the visible app window (no old label-based band fallback),
+        // without touching Inbox, existing conversations, or any owner/Main Bot fallback.
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        var backTappedFirst = false
+        let inboxLinkVisible = hittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        let inboxVisible = inboxLinkVisible
+            || hittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        if !inboxVisible {
+            // Single non-blocking Back probe: avoids 5s text-dependent blocking when Inbox text
+            // does not match on the Workbench page while still leaving a pushed chat screen first.
+            let backButton = web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch
+            let backReady = hittable(backButton)
+            guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+            if backReady {
+                backButton.tap()
+                guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+                backTappedFirst = true
+            }
+        }
+        if text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists {
+            guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+            let diag = finalizeOpenConversationFailureDiagnostic(
+                in: web,
+                lookupSample: OpenConversationLookupSample(
+                    navContainers: 0,
+                    inboxItems: inboxVisible ? 1 : 0,
+                    workbenchLinks: 0,
+                    newInBar: 0,
+                    lookupPath: .none,
+                    noProjectSeen: true,
+                    lastUnmet: .noProject
+                ),
+                sheetSample: nil,
+                centerTapped: false,
+                plusTapReturned: .unknown,
+                sheetReady: .unknown,
+                backTappedFirst: backTappedFirst,
+                landingBy: landingBy
+            )
+            return ((.failed, .newConversationUnavailable), diag)
+        }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        // Phase 1: lookup loop bounded by one shared absolute monotonic 15s deadline + fixed
+        // strict-issue baseline. `lookupActive` is threaded into `locateOpenConversationCenterNewButton`
+        // and re-checked after every read, before committing a sample, and immediately before
+        // initiating `center.tap()`. If a synchronous tap initiated before `lookupDeadline` returns
+        // late without a strict issue, `plusTapReturned` records `.true` and `sheetReady` gets its
+        // own independent 15s window.
+        let lookupDeadline = ProcessInfo.processInfo.systemUptime + 15
+        let lookupActive: () -> Bool = {
+            self.issueCount == baseline && ProcessInfo.processInfo.systemUptime < lookupDeadline
+        }
+        var lastCompleteLookupSample: OpenConversationLookupSample?
+        var centerTapped = false
+        var plusTapReturned: RehearsalTriState = .unknown
+        var abortLookupEarly = false
+        while lookupActive() && !abortLookupEarly {
+            let noProject = text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists
+            guard lookupActive() else { break }
+            if noProject {
+                lastCompleteLookupSample = OpenConversationLookupSample(
+                    navContainers: 0,
+                    inboxItems: 0,
+                    workbenchLinks: 0,
+                    newInBar: 0,
+                    lookupPath: .none,
+                    noProjectSeen: true,
+                    lastUnmet: .noProject
+                )
+                abortLookupEarly = true
+                break
+            }
+            guard let probe = locateOpenConversationCenterNewButton(
+                in: app,
+                web: web,
+                shouldContinue: lookupActive
+            ), lookupActive() else {
+                // Deadline expired or strict issue occurred mid-probe: discard incomplete/late
+                // sample and retain any prior complete in-budget sample.
+                break
+            }
+            if let center = probe.target {
+                // Re-check deadline & strict-issue baseline immediately before committing the
+                // winning route and initiating tap so expiry right before tap never commits a
+                // `lookup_path != none` sample with `center_tapped=false`.
+                guard lookupActive() else { break }
+                lastCompleteLookupSample = probe.sample
+                centerTapped = true
+                plusTapReturned = .false
+                center.tap()
+                guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+                plusTapReturned = .true
+                break
+            }
+            lastCompleteLookupSample = probe.sample
+            let remaining = lookupDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 && issueCount == baseline {
+                Thread.sleep(forTimeInterval: min(0.4, remaining))
+            }
+        }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        guard centerTapped, plusTapReturned == .true else {
+            let baseSample = lastCompleteLookupSample ?? OpenConversationLookupSample(
+                navContainers: 0,
+                inboxItems: 0,
+                workbenchLinks: 0,
+                newInBar: 0,
+                lookupPath: .none,
+                noProjectSeen: false,
+                lastUnmet: centerTapped ? .tapNotReturned : .none
+            )
+            let diag = finalizeOpenConversationFailureDiagnostic(
+                in: web,
+                lookupSample: baseSample,
+                sheetSample: nil,
+                centerTapped: centerTapped,
+                plusTapReturned: plusTapReturned,
+                sheetReady: .unknown,
+                backTappedFirst: backTappedFirst,
+                landingBy: landingBy
+            )
+            return ((.failed, .newConversationUnavailable), diag)
+        }
+        // Phase 2: `NewSessionSheet` readiness bounded by its own independent shared absolute
+        // monotonic 15s deadline + fixed strict-issue baseline (`NewSessionSheet` automatically
+        // selects `projects[0]` and the default agent once loaded; fail closed on any doubt).
+        let sheetDeadline = ProcessInfo.processInfo.systemUptime + 15
+        let sheetActive: () -> Bool = {
+            self.issueCount == baseline && ProcessInfo.processInfo.systemUptime < sheetDeadline
+        }
+        var lastCompleteSheetSample: NewSessionSheetState?
+        var sheetReady = false
+        while sheetActive() && !sheetReady {
+            guard let state = inspectNewSessionSheet(
+                in: web,
+                shouldContinue: sheetActive
+            ), sheetActive() else {
+                // Deadline expired or strict issue occurred mid-probe: discard incomplete/late
+                // sample (even if `isReady` was true) and retain any prior complete sample.
+                break
+            }
+            lastCompleteSheetSample = state
+            if state.isReady {
+                sheetReady = true
+                break
+            }
+            let remaining = sheetDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 && issueCount == baseline {
+                Thread.sleep(forTimeInterval: min(0.4, remaining))
+            }
+        }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        if sheetReady {
+            return ((.passed, .ok), nil)
+        }
+        let baseSample = lastCompleteLookupSample ?? OpenConversationLookupSample(
+            navContainers: 0,
+            inboxItems: 0,
+            workbenchLinks: 0,
+            newInBar: 0,
+            lookupPath: .none,
+            noProjectSeen: false,
+            lastUnmet: .none
+        )
+        let diag = finalizeOpenConversationFailureDiagnostic(
+            in: web,
+            lookupSample: baseSample,
+            sheetSample: lastCompleteSheetSample,
+            centerTapped: true,
+            plusTapReturned: .true,
+            sheetReady: lastCompleteSheetSample == nil ? .unknown : .false,
+            backTappedFirst: backTappedFirst,
+            landingBy: landingBy
+        )
+        return ((.failed, .newConversationUnavailable), diag)
+    }
+
+    private func uniqueNewSessionComposer(
+        in scope: XCUIElement,
+        shouldContinue: () -> Bool = { true }
     ) -> XCUIElement? {
-        memberTabBarCenterNewButton(in: web, shouldContinue: shouldContinue)
+        guard shouldContinue() else { return nil }
+        let predicate = RehearsalInstancePredicates.newSessionComposer
+        let textViews = scope.textViews.matching(predicate).allElementsBoundByIndex.filter {
+            shouldContinue() && $0.exists
+        }
+        guard shouldContinue() else { return nil }
+        let textFields = scope.textFields.matching(predicate).allElementsBoundByIndex.filter {
+            shouldContinue() && $0.exists
+        }
+        guard shouldContinue() else { return nil }
+        let all = textViews + textFields
+        return all.count == 1 ? all[0] : nil
     }
 
     private func isCenterTabPosition(
@@ -2927,13 +3864,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return matchingComposer(RehearsalInstancePredicates.homeComposer, in: web, shouldContinue: shouldContinue)
     }
 
-    private func newSessionComposer(
-        in web: XCUIElement,
-        shouldContinue: () -> Bool = { true }
-    ) -> XCUIElement? {
-        matchingComposer(RehearsalInstancePredicates.newSessionComposer, in: web, shouldContinue: shouldContinue)
-    }
-
     private func matchingComposer(
         _ predicate: NSPredicate,
         in web: XCUIElement,
@@ -2948,25 +3878,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return nil
     }
 
-    private func sendButtonDisabledWhileEmpty(
-        in web: XCUIElement,
-        shouldContinue: () -> Bool = { true }
-    ) -> Bool {
-        guard shouldContinue() else { return false }
-        let sends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
-        guard shouldContinue(), !sends.isEmpty else { return false }
-        for button in sends {
-            guard shouldContinue(), button.exists, shouldContinue(), !button.isEnabled, shouldContinue() else {
-                return false
-            }
-        }
-        return true
-    }
-
-    private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval, baseline: Int? = nil) -> Bool {
+    private func tapSendOnce(in root: XCUIElement, within seconds: TimeInterval, baseline: Int? = nil) -> Bool {
         let expected = baseline ?? issueCount
         guard issueCount == expected else { return false }
-        let sends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel)
+        let sends = root.buttons.matching(RehearsalInstancePredicates.sendButtonLabel)
         return awaitCondition(seconds, abort: { self.issueCount != expected }) {
             guard self.issueCount == expected else { return false }
             let candidates = sends.allElementsBoundByIndex
