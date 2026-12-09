@@ -702,21 +702,22 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --bg-page: var(--gradient-console);
 
   /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay).
-     Low-alpha glass tints let blurred conversation shapes read through clearly at rest
-     (no opaque fill or grey wash), while crisp specular inner rims keep each disc distinct. */
-  --voice-target-halo-bg: rgba(210, 230, 255, 0.03);
-  --voice-disc-bg: rgba(255, 255, 255, 0.07);
-  --voice-disc-border: rgba(255, 255, 255, 0.28);
+     Single-pass low-radius blur + whisper-thin film + backlit brightness lets blurred
+     conversation text and bubble edges shine unmistakably through every disc at rest. */
+  --voice-target-halo-bg: rgba(210, 230, 255, 0.035);
+  --voice-disc-brightness: 1.16;
+  --voice-disc-bg: rgba(255, 255, 255, 0.05);
+  --voice-disc-border: rgba(255, 255, 255, 0.34);
   --voice-disc-shadow:
-    inset 0 1px 1px rgba(255, 255, 255, 0.34),
-    inset 0 -1px 2px rgba(0, 0, 0, 0.28),
-    0 8px 24px rgba(0, 0, 0, 0.36);
-  --voice-disc-cancel-bg: rgba(255, 107, 107, 0.09);
-  --voice-disc-cancel-border: rgba(255, 107, 107, 0.48);
-  --voice-disc-lock-bg: rgba(63, 224, 229, 0.08);
-  --voice-disc-lock-border: rgba(63, 224, 229, 0.46);
-  --voice-disc-send-bg: rgba(91, 255, 160, 0.12);
-  --voice-disc-warn-bg: rgba(251, 191, 36, 0.12);
+    inset 0 1px 1.5px rgba(255, 255, 255, 0.44),
+    inset 0 -1px 2px rgba(0, 0, 0, 0.20),
+    0 8px 24px rgba(0, 0, 0, 0.30);
+  --voice-disc-cancel-bg: rgba(255, 107, 107, 0.06);
+  --voice-disc-cancel-border: rgba(255, 107, 107, 0.58);
+  --voice-disc-lock-bg: rgba(63, 224, 229, 0.06);
+  --voice-disc-lock-border: rgba(63, 224, 229, 0.54);
+  --voice-disc-send-bg: rgba(91, 255, 160, 0.09);
+  --voice-disc-warn-bg: rgba(251, 191, 36, 0.09);
 }
 
 @media (prefers-color-scheme: light) {
@@ -897,18 +898,19 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
     /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay). */
     --voice-target-halo-bg: rgba(255, 255, 255, 0.08);
-    --voice-disc-bg: rgba(255, 255, 255, 0.18);
-    --voice-disc-border: rgba(255, 255, 255, 0.88);
+    --voice-disc-brightness: 1.03;
+    --voice-disc-bg: rgba(255, 255, 255, 0.10);
+    --voice-disc-border: rgba(255, 255, 255, 0.92);
     --voice-disc-shadow:
       inset 0 1px 1.5px rgba(255, 255, 255, 0.96),
       inset 0 -1px 2px rgba(8, 8, 18, 0.06),
-      0 8px 24px rgba(8, 8, 18, 0.12);
-    --voice-disc-cancel-bg: rgba(255, 228, 234, 0.20);
-    --voice-disc-cancel-border: rgba(225, 29, 72, 0.42);
-    --voice-disc-lock-bg: rgba(220, 248, 255, 0.20);
-    --voice-disc-lock-border: rgba(8, 145, 178, 0.42);
-    --voice-disc-send-bg: rgba(212, 252, 236, 0.24);
-    --voice-disc-warn-bg: rgba(254, 243, 199, 0.26);
+      0 8px 24px rgba(8, 8, 18, 0.11);
+    --voice-disc-cancel-bg: rgba(255, 224, 232, 0.12);
+    --voice-disc-cancel-border: rgba(225, 29, 72, 0.48);
+    --voice-disc-lock-bg: rgba(214, 246, 255, 0.12);
+    --voice-disc-lock-border: rgba(8, 145, 178, 0.46);
+    --voice-disc-send-bg: rgba(206, 252, 234, 0.15);
+    --voice-disc-warn-bg: rgba(254, 243, 199, 0.18);
   }
 }
 
@@ -1075,18 +1077,19 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   /* Hold-to-talk glass target discs and their frosted aura (VoiceArcOverlay) -
      mirrors the prefers-color-scheme light block above. */
   --voice-target-halo-bg: rgba(255, 255, 255, 0.08);
-  --voice-disc-bg: rgba(255, 255, 255, 0.18);
-  --voice-disc-border: rgba(255, 255, 255, 0.88);
+  --voice-disc-brightness: 1.03;
+  --voice-disc-bg: rgba(255, 255, 255, 0.10);
+  --voice-disc-border: rgba(255, 255, 255, 0.92);
   --voice-disc-shadow:
     inset 0 1px 1.5px rgba(255, 255, 255, 0.96),
     inset 0 -1px 2px rgba(8, 8, 18, 0.06),
-    0 8px 24px rgba(8, 8, 18, 0.12);
-  --voice-disc-cancel-bg: rgba(255, 228, 234, 0.20);
-  --voice-disc-cancel-border: rgba(225, 29, 72, 0.42);
-  --voice-disc-lock-bg: rgba(220, 248, 255, 0.20);
-  --voice-disc-lock-border: rgba(8, 145, 178, 0.42);
-  --voice-disc-send-bg: rgba(212, 252, 236, 0.24);
-  --voice-disc-warn-bg: rgba(254, 243, 199, 0.26);
+    0 8px 24px rgba(8, 8, 18, 0.11);
+  --voice-disc-cancel-bg: rgba(255, 224, 232, 0.12);
+  --voice-disc-cancel-border: rgba(225, 29, 72, 0.48);
+  --voice-disc-lock-bg: rgba(214, 246, 255, 0.12);
+  --voice-disc-lock-border: rgba(8, 145, 178, 0.46);
+  --voice-disc-send-bg: rgba(206, 252, 234, 0.15);
+  --voice-disc-warn-bg: rgba(254, 243, 199, 0.18);
 }
 
 /* The system asks for more contrast: a field's and a card's edge come back as
@@ -1960,37 +1963,43 @@ pre,
   -webkit-mask-image: var(--voice-overlay-halo-mask);
   mask-image: var(--voice-overlay-halo-mask);
 }
-/* Wide, feathered frosted-glass aura around each 68px arc target disc.
-   Rendered as an earlier sibling inside a non-isolated target wrapper (no
-   `isolation: isolate`, no negative z-index) so WebKit never creates a Backdrop
+/* Wide, feathered frosted-glass ring aura around each 68px arc target disc.
+   The center behind the 68px disc (r < 44%) is punched transparent so the disc's own
+   single-pass backdrop-filter blurs the raw conversation directly instead of double-blurring
+   it into an opaque smudge. Rendered as an earlier sibling inside a non-isolated target
+   wrapper (no `isolation: isolate`, no negative z-index) so WebKit never creates a Backdrop
    Root that cuts off `backdrop-filter` from the conversation underneath. */
 .voice-target-halo {
   position: absolute;
-  inset: -34px;
+  inset: -38px;
   border-radius: 9999px;
   pointer-events: none;
   background: var(--voice-target-halo-bg);
-  -webkit-backdrop-filter: blur(8px) saturate(160%);
-  backdrop-filter: blur(8px) saturate(160%);
+  -webkit-backdrop-filter: blur(8px) saturate(155%);
+  backdrop-filter: blur(8px) saturate(155%);
   --voice-target-halo-mask: radial-gradient(
     closest-side,
+    transparent 0%,
+    transparent 44%,
     #000 50%,
-    rgb(0 0 0 / 0.72) 66%,
-    rgb(0 0 0 / 0.36) 80%,
-    rgb(0 0 0 / 0.10) 92%,
+    rgb(0 0 0 / 0.78) 64%,
+    rgb(0 0 0 / 0.40) 79%,
+    rgb(0 0 0 / 0.12) 91%,
     transparent 100%
   );
   -webkit-mask-image: var(--voice-target-halo-mask);
   mask-image: var(--voice-target-halo-mask);
 }
 /* Translucent frosted-glass face shared by all three arc target discs (Lock/Send,
-   Cancel, Edit), with subtle theme-matched glass tint and specular edge highlight. */
+   Cancel, Edit): single-pass optical blur (4.5px) + backlit brightness + thin film
+   keeps blurred text shapes visibly shining through the glass while specular edges
+   and bold icon/label ink stay crisp. */
 .voice-target-disc {
   background: var(--voice-disc-bg);
   border: 1px solid var(--voice-disc-border);
   box-shadow: var(--voice-disc-shadow);
-  -webkit-backdrop-filter: blur(10px) saturate(185%);
-  backdrop-filter: blur(10px) saturate(185%);
+  -webkit-backdrop-filter: blur(2.8px) saturate(185%) brightness(var(--voice-disc-brightness));
+  backdrop-filter: blur(2.8px) saturate(185%) brightness(var(--voice-disc-brightness));
 }
 .voice-target-disc-cancel {
   background: var(--voice-disc-cancel-bg);

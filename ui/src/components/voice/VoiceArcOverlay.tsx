@@ -243,8 +243,6 @@ export function VoiceArcOverlay({
                     ? 'text-cyan-ink'
                     : 'text-foreground';
 
-              const labelTone = dimmed ? 'opacity-65' : undefined;
-
               if (isTapMode) {
                 return (
                   <button
@@ -259,8 +257,8 @@ export function VoiceArcOverlay({
                   >
                     <span className="voice-target-halo" aria-hidden="true" />
                     <span className={faceClass}>
-                      <span className={clsx(iconTone, labelTone)}>{icon}</span>
-                      <span className={labelTone}>{label}</span>
+                      <span className={iconTone}>{icon}</span>
+                      <span>{label}</span>
                     </span>
                   </button>
                 );
@@ -276,8 +274,8 @@ export function VoiceArcOverlay({
                 >
                   <span className="voice-target-halo" aria-hidden="true" />
                   <div className={faceClass}>
-                    <span className={clsx(iconTone, labelTone)}>{icon}</span>
-                    <span className={labelTone}>{label}</span>
+                    <span className={iconTone}>{icon}</span>
+                    <span>{label}</span>
                   </div>
                 </div>
               );
