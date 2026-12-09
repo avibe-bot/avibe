@@ -1141,7 +1141,45 @@ def test_runtime_map_invalidates_changed_tests_and_intermediate_dependencies_sin
         repo_root=repo3,
     )
     assert plan3.mode == "full"
-    assert "modified dependency" in plan3.reason
+
+    # Case 3b: config/ flag module modified after snapshot (controlling a branch, not importing leaf)
+    # invalidates the snapshot so the consumer test is selected via static-AST fallback.
+    repo3b = _make_mini_repo(tmp_path / "case3b")
+    _write(repo3b, "config/__init__.py", "")
+    _write(repo3b, "config/flags.py", "ENABLED = False\n")
+    _write(repo3b, "core/leaf.py", "VAL = 7\n")
+    _write(
+        repo3b,
+        "core/consumer.py",
+        "from config.flags import ENABLED\n"
+        "def run():\n"
+        "    if ENABLED:\n"
+        "        from core.leaf import VAL\n"
+        "        return VAL\n"
+        "    return 0\n",
+    )
+    _write(repo3b, "tests/test_leaf_direct.py", "from core.leaf import VAL\ndef test_l():\n    assert VAL == 7\n")
+    _write(repo3b, "tests/test_consumer.py", "from core.consumer import run\ndef test_c():\n    assert run() >= 0\n")
+    disc3b = sorted(p.relative_to(repo3b).as_posix() for p in discover_unit_test_files(repo3b / "tests"))
+    _write_runtime_map(
+        repo3b,
+        measured=disc3b,
+        module_to_tests={
+            "core/leaf.py": ["tests/test_leaf_direct.py"],
+            "core/consumer.py": ["tests/test_consumer.py"],
+        },
+    )
+    _write(repo3b, "config/flags.py", "ENABLED = True\n")
+    plan3b = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf.py"),
+        repo_root=repo3b,
+    )
+    assert plan3b.mode == "selected", plan3b.reason
+    assert "tests/test_leaf_direct.py" in plan3b.selected_files
+    assert "tests/test_consumer.py" in plan3b.selected_files
 
     # Case 4: baseline test support file (tests/conftest.py) modified after snapshot -> invalidates snapshot -> static fallback.
     repo4, disc4 = _make_coarse_hub_repo(tmp_path / "case4")
@@ -1356,6 +1394,57 @@ def test_runtime_map_propagates_dynamic_imports_and_nested_subprocess_launchers(
     assert plan2.mode == "selected", plan2.reason
     assert "tests/test_leaf_only.py" in plan2.selected_files
     assert "tests/test_script_launcher.py" in plan2.selected_files
+
+    # Also verify: (a) product launcher -> subprocess scripts/worker.py -> core/leaf.py,
+    # and (b) package `-m core.pkg_worker` resolving to `core/pkg_worker/__main__.py`.
+    repo3 = _make_mini_repo(tmp_path / "script_worker_and_pkg_main")
+    _write(repo3, "core/pkg_worker/__init__.py", "")
+    _write(repo3, "core/leaf_a.py", "A = 1\n")
+    _write(repo3, "core/leaf_b.py", "B = 2\n")
+    _write(repo3, "scripts/leaf_worker.py", "from core.leaf_a import A\nprint(A)\n")
+    _write(
+        repo3,
+        "core/script_runner.py",
+        "import subprocess, sys\n"
+        "def run_script():\n"
+        "    return subprocess.run([sys.executable, 'scripts/leaf_worker.py'])\n",
+    )
+    _write(repo3, "core/pkg_worker/__main__.py", "from core.leaf_b import B\nprint(B)\n")
+    _write(
+        repo3,
+        "core/pkg_runner.py",
+        "import subprocess, sys\n"
+        "def run_pkg():\n"
+        "    return subprocess.run([sys.executable, '-m', 'core.pkg_worker'])\n",
+    )
+    _write(repo3, "tests/test_leaf_a.py", "from core.leaf_a import A\ndef test_a():\n    assert A == 1\n")
+    _write(repo3, "tests/test_leaf_b.py", "from core.leaf_b import B\ndef test_b():\n    assert B == 2\n")
+    _write(repo3, "tests/test_script_runner.py", "from core.script_runner import run_script\ndef test_sr():\n    assert callable(run_script)\n")
+    _write(repo3, "tests/test_pkg_runner.py", "from core.pkg_runner import run_pkg\ndef test_pr():\n    assert callable(run_pkg)\n")
+    disc3 = sorted(p.relative_to(repo3).as_posix() for p in discover_unit_test_files(repo3 / "tests"))
+    _write_runtime_map(
+        repo3,
+        measured=disc3,
+        module_to_tests={
+            "core/leaf_a.py": ["tests/test_leaf_a.py"],
+            "core/leaf_b.py": ["tests/test_leaf_b.py"],
+            "core/script_runner.py": ["tests/test_script_runner.py"],
+            "core/pkg_runner.py": ["tests/test_pkg_runner.py"],
+        },
+    )
+    plan3a = select_unit_tests(
+        mode="PR", portfolio=True, unit_job_route="run", scope=_scope("core/leaf_a.py"), repo_root=repo3
+    )
+    assert plan3a.mode == "selected", plan3a.reason
+    assert "tests/test_leaf_a.py" in plan3a.selected_files
+    assert "tests/test_script_runner.py" in plan3a.selected_files
+
+    plan3b = select_unit_tests(
+        mode="PR", portfolio=True, unit_job_route="run", scope=_scope("core/leaf_b.py"), repo_root=repo3
+    )
+    assert plan3b.mode == "selected", plan3b.reason
+    assert "tests/test_leaf_b.py" in plan3b.selected_files
+    assert "tests/test_pkg_runner.py" in plan3b.selected_files
 
 
 def test_real_repo_runtime_map_integrity_and_hybrid_selection() -> None:

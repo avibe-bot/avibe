@@ -646,7 +646,16 @@ def _build_dependency_graphs(
                         resolved = _resolve_mod(nxt.value)
                         exact_target = module_to_file.get(nxt.value)
                         if exact_target is not None:
-                            exec_deps.add(exact_target)
+                            if PurePosixPath(exact_target).name == "__init__.py":
+                                # `python -m pkg` executes `pkg/__main__.py` per runpy.
+                                pkg_main = PurePosixPath(exact_target).with_name("__main__.py").as_posix()
+                                if pkg_main in all_targets:
+                                    exec_deps.add(pkg_main)
+                                    all_deps.add(pkg_main)
+                                else:
+                                    exec_deps.add(exact_target)
+                            else:
+                                exec_deps.add(exact_target)
                         all_deps.update(resolved)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 # CI routing scripts (scripts/ci_*.py) list repo paths in static
@@ -1041,13 +1050,18 @@ def _evaluate_runtime_snapshot_drift(
     current_non_test = collect_snapshot_file_digests(repo_root)
     snap_non_test = runtime_map.file_digests
 
-    # Baseline test environment files (`pyproject.toml`, `uv.lock`, non-test `tests/**/*.py`)
-    # can alter every test process; any addition, removal, or edit invalidates the snapshot.
-    def _is_env_or_test_support(rel: str) -> bool:
-        return rel in SNAPSHOT_ENV_GUARD_FILES or rel.startswith("tests/")
+    # Baseline environment, test support, config/storage, and main.py files are
+    # not tracked in `module_to_tests`; any addition, removal, or edit can flip
+    # branches in arbitrary tests and invalidates the snapshot conservatively.
+    def _is_global_invalidation_path(rel: str) -> bool:
+        return (
+            rel in SNAPSHOT_ENV_GUARD_FILES
+            or rel == "main.py"
+            or rel.startswith(("tests/", "config/", "storage/"))
+        )
 
     for rel in set(current_non_test) | set(snap_non_test):
-        if _is_env_or_test_support(rel) and current_non_test.get(rel) != snap_non_test.get(rel):
+        if _is_global_invalidation_path(rel) and current_non_test.get(rel) != snap_non_test.get(rel):
             return False, set(), set()
         if rel in snap_non_test and rel not in current_non_test:
             # A non-test module recorded at snapshot time was deleted before this
@@ -1064,9 +1078,13 @@ def _evaluate_runtime_snapshot_drift(
     changed_product_set = set(changed_product_py)
     changed_non_test: set[str] = set()
     for rel, digest in current_non_test.items():
-        if _is_env_or_test_support(rel):
+        if _is_global_invalidation_path(rel):
             continue
         if snap_non_test.get(rel) != digest:
+            if rel not in changed_product_set and rel in runtime_map.unbounded_modules:
+                # An unbounded module (> 80 tests) changed since the snapshot and
+                # may alter branches in tests that loaded it -> invalidate snapshot.
+                return False, set(), set()
             changed_non_test.add(rel)
             if rel not in changed_product_set and rel in runtime_map.module_to_tests:
                 stale_tests.update(runtime_map.module_to_tests[rel] & discovered_set)
@@ -1323,17 +1341,19 @@ def select_unit_tests(
                         for caller in sorted(rt_callers):
                             if (
                                 caller in _TOP_LEVEL_APP_ENTRYPOINTS
-                                or caller.startswith("scripts/")
                                 or PurePosixPath(caller).name == "__init__.py"
                             ):
                                 continue
+                            has_launcher = bool(graphs.reverse_exec_refs.get(caller))
                             is_exec_target = (
-                                caller in graphs.main_entrypoints
-                                or caller in graphs.reverse_exec_refs
+                                has_launcher
+                                or (
+                                    caller in graphs.main_entrypoints
+                                    and not caller.startswith("scripts/")
+                                )
                             )
                             if is_exec_target:
                                 exec_targets.add(caller)
-                                has_launcher = bool(graphs.reverse_exec_refs.get(caller))
                                 if (
                                     caller != prod
                                     and caller in graphs.main_entrypoints
