@@ -66,7 +66,7 @@ def test_plan_shards_rejects_invalid_shard_total(tmp_path: Path, shard_total: in
         plan_shards([_test_file(tmp_path, "test_one.py")], shard_total)
 
 
-@pytest.mark.parametrize("shard_total", [1, 8, 16, 24, 30, 32, 48])
+@pytest.mark.parametrize("shard_total", [1, 8, 12, 16, 24, 30, 32, 48])
 def test_measured_plan_runs_every_discovered_file_exactly_once(shard_total: int) -> None:
     files = discover_unit_test_files()
     for weights in (load_timings(), load_timings(DEFAULT_PLANNING_WEIGHTS_PATH)):

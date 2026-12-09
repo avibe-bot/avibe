@@ -215,7 +215,7 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 8
+    assert matrix_size(job, mode='PR') == 12
     assert matrix_size(job, mode='MASTER_FULL') == 16
 
 
@@ -590,8 +590,8 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     assert routed["portfolio"] == "true" and routed["sensitive"] == str(bool(extras)).lower()
     assert routed["docs_only"] == str(docs).lower()
     assert {k for k, v in json.loads(routed["dispatch_jobs"]).items() if v == "run"} == expected_dispatch
-    assert json.loads(routed["unit_shards"]) == list(range(8))
-    assert json.loads(routed["unit_total"]) == [8]
+    assert json.loads(routed["unit_shards"]) == list(range(12))
+    assert json.loads(routed["unit_total"]) == [12]
     assert routed["ui_test_mode"] == "full"
     assert json.loads(routed["ui_test_shards"]) == [1, 2, 3]
     assert json.loads(routed["ui_test_selected_files"]) == []
@@ -1132,9 +1132,9 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
         verify(gate, {k: v for k, v in needs.items() if k != min(jobs)})
     if gate == 'fast-gate':
         for key, bad_value in (
-            ('unit_shards', json.dumps(list(range(7)))),
-            ('unit_shards', json.dumps([0, *range(7)])),
-            ('unit_total', json.dumps([5])),
+            ('unit_shards', json.dumps(list(range(11)))),
+            ('unit_shards', json.dumps([0, *range(11)])),
+            ('unit_total', json.dumps([8])),
             ('unit_python', json.dumps(['3.15'])),
             ('ui_test_shards', json.dumps([1, 2])),
             ('ui_test_shards', json.dumps([1, 1, 2])),
@@ -3093,7 +3093,7 @@ def test_ci_scope_cli_consumes_verified_runtime_map_on_pr_and_ignores_on_master(
     assert res_forged.returncode == 0, res_forged.stdout + res_forged.stderr
     forged_out = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
     assert forged_out["unit_tia_mode"] == "full"
-    assert json.loads(forged_out["unit_shards"]) == list(range(8))
+    assert json.loads(forged_out["unit_shards"]) == list(range(12))
     assert "base SHA does not match" in res_forged.stdout
 
     # MASTER_FULL ignores --python-tia-runtime-map completely.

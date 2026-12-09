@@ -283,13 +283,13 @@ def validate_plan(plan: object) -> dict:
 
 
 # Four-lane prefork Linux unit shards per Python version:
-# - MASTER_FULL runs both 3.12 and 3.15 at 8 shards each (16 runners, 32 lanes/Python).
-# - PR runs the single release-default Python 3.12 at 8 shards (8 runners, 32 lanes).
-# Four prefork workers per 4-vCPU runner with dynamic LPT scheduling eliminate
-# per-file cold import overhead and cut hosted runner slot demand in half (8 vs 16
-# on PRs, 16 vs 32 on master) while keeping slowest shards well under the deadline.
+# - MASTER_FULL runs both 3.12 and 3.15 at 8 shards each (16 runners, 32 lanes/Python),
+#   staying under GitHub's 20-runner concurrency ceiling.
+# - PR runs the single release-default Python 3.12 at 12 shards (12 runners, 48 lanes)
+#   on full-suite PRs (TIA-selected PRs still run 1 shard [0]), cutting per-shard
+#   planned weight by 33% so full-suite PRs finish in ~5-6m even on slower runner SKUs.
 MASTER_UNIT_SHARD_COUNT = 8
-PR_UNIT_SHARD_COUNT = 8
+PR_UNIT_SHARD_COUNT = 12
 
 
 def unit_shards(
