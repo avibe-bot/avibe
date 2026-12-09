@@ -1,5 +1,6 @@
 """Check catalog provenance everywhere and execute native predicates on Darwin."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +29,35 @@ def test_instance_copy_matches_the_same_catalog_keys(tmp_path):
     assert (stale.returncode, stale.stdout, stale.stderr) == (
         1, b"", b"The reviewer test's instance copy does not match both UI catalogs.\n",
     )
+
+
+@pytest.mark.parametrize("center_labels", [("New", "新建"), ("New chat", "新建会话")])
+def test_rollout_copy_accepts_both_catalog_versions_and_requires_legacy(tmp_path, center_labels):
+    python = "/usr/bin/python3" if sys.platform == "darwin" else sys.executable
+    for tag, current in zip(("en", "zh"), center_labels):
+        catalog = json.loads((CATALOGS / f"{tag}.json").read_text(encoding="utf-8"))
+        catalog["appShell"]["newSession"] = current
+        (tmp_path / f"{tag}.json").write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+
+    def run(driver):
+        result = subprocess.run([python, "-I", str(CHECK), str(driver), str(tmp_path)],
+                                capture_output=True, check=False, timeout=8)
+        assert not result.stdout
+        return result.returncode, result.stderr
+
+    assert run(DRIVER) == (0, b"")
+    original = DRIVER.read_text(encoding="utf-8")
+    driver = tmp_path / "driver.swift"
+    rejected = (1, b"The reviewer test's instance copy does not match both UI catalogs.\n")
+    required_labels = [("newSessionCenter", center_labels[0]), ("projectPickerNew", "New")]
+    if center_labels[0] == "New chat":
+        required_labels.append(("newSessionCenter", "New"))
+    for key, required in required_labels:
+        row = next(line for line in original.splitlines() if f"static let {key} =" in line)
+        token = f'"{required}", '
+        assert token in row
+        driver.write_text(original.replace(row, row.replace(token, "")), encoding="utf-8")
+        assert run(driver) == rejected
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Native NSPredicate format parsing requires Darwin Foundation")

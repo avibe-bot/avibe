@@ -13,7 +13,10 @@ enum RehearsalInstanceCopy {
     static let navWorkbench = ["Workbench", "工作台"] // i18n: nav.workbench
     static let navCapabilities = ["Capabilities", "能力"] // i18n: nav.capabilities
     static let navApps = ["Apps", "Apps"] // i18n: nav.apps
-    static let newSessionCenter = ["New", "新建"] // i18n: appShell.newSession
+    // Legacy Demo builds still render `appShell.newSession` as the first two values ("New", "新建").
+    static let newSessionCenter = ["New", "新建", "New chat", "新建会话"] // i18n: appShell.newSession
+    // Legacy Demo builds shared "New"/"新建" (and rendered Chinese "新项目"); only the modern project-only suffix ("New project", "新建项目") is excluded by name.
+    static let projectPickerNew = ["New", "新建", "New project", "新建项目"] // i18n: projects.newProject
     static let newSessionTitle = ["New session", "新建会话"] // i18n: newSession.title
     static let newSessionLoadError = ["Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"] // i18n: newSession.loadError
     static let newSessionCreateFailed = ["Couldn't start the session. Please try again.", "会话创建失败，请重试。"] // i18n: newSession.createFailed
@@ -144,7 +147,22 @@ enum RehearsalInstancePredicates {
     static var workbenchNavLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.navWorkbench) }
     static var capabilitiesNavLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.navCapabilities) }
     static var appsNavLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.navApps) }
+    /// Exact allowlist for all center `+` labels (legacy `"New"`/`"新建"` + renamed
+    /// `"New chat"`/`"新建会话"`). Modern `projectPickerNew` labels (`"New project"`/`"新建项目"`) and
+    /// legacy Chinese `"新项目"` are excluded by this exact allowlist; the legacy shared intersection
+    /// (`"New"`/`"新建"`) is kept out of `newSessionCenterDedicatedNames` so it resolves only through
+    /// the existing `semantic_nav` / `row_geometry` fallback.
     static var newSessionCenterLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionCenter) }
+
+    /// Modern center-only chat button labels (`["New chat", "新建会话"]`), derived mechanically as
+    /// `newSessionCenter \ projectPickerNew`. Used ONLY for `open_conversation`'s `lookup_path=name`
+    /// direct button lookup inside WebView `buttons` (never `staticTexts`/dialogs and never
+    /// `open_instance`'s read-only landing predicate).
+    static var newSessionCenterDedicatedNames: [String] {
+        unique(RehearsalInstanceCopy.newSessionCenter.filter { !RehearsalInstanceCopy.projectPickerNew.contains($0) })
+    }
+
+    static var newSessionCenterDedicatedLabel: NSPredicate { exactLabel(newSessionCenterDedicatedNames) }
     static var newSessionTitleLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionTitle) }
     static var newSessionLoadErrorLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionLoadError) }
     static var newSessionCreateFailedLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.newSessionCreateFailed) }
@@ -292,6 +310,34 @@ enum RehearsalInstancePredicates {
         let w = Int(min(maxMetric, max(0.0, frame.width.rounded())))
         let h = Int(min(maxMetric, max(0.0, frame.height.rounded())))
         return .rect(x: x, y: y, w: w, h: h)
+    }
+
+    enum NameDirectSelectionResult<Element> {
+        case picked(Element)
+        case noUniqueHittableMatch
+        case aborted
+    }
+
+    /// Shared dedicated-name direct selector for `open_conversation` Path 0 (used directly by BOTH
+    /// live `locateOpenConversationCenterNewButton` and offline predicate fixtures; never used by
+    /// read-only `open_instance`). Scoped strictly to WebView buttons matching
+    /// `newSessionCenterDedicatedLabel` (`"New chat"` / `"新建会话"`): requires the matched button
+    /// collection itself to have `count == 1` (so a second non-hittable button never makes the
+    /// first look unique) AND that single button to be hittable. Checks `shouldContinue` before and
+    /// after every callback, aborting immediately on deadline or strict-issue expiry.
+    static func selectUniqueDedicatedNewChatButton<Button>(
+        shouldContinue: () -> Bool = { true },
+        loadDedicatedButtons: () -> [Button],
+        isButtonHittable: (Button) -> Bool
+    ) -> NameDirectSelectionResult<Button> {
+        guard shouldContinue() else { return .aborted }
+        let matches = loadDedicatedButtons()
+        guard shouldContinue() else { return .aborted }
+        guard matches.count == 1 else { return .noUniqueHittableMatch }
+        let candidate = matches[0]
+        let ready = isButtonHittable(candidate)
+        guard shouldContinue() else { return .aborted }
+        return ready ? .picked(candidate) : .noUniqueHittableMatch
     }
 
     struct RowGeometrySnapshot: Equatable {
@@ -827,6 +873,7 @@ enum RehearsalInstancePredicates {
     }
 }
 
+extension RehearsalInstancePredicates.NameDirectSelectionResult: Equatable where Element: Equatable {}
 extension RehearsalInstancePredicates.RowGeometrySelectionResult: Equatable where Element: Equatable {}
 
 // BEGIN REHEARSAL RECORD FORMATTER
@@ -1174,6 +1221,7 @@ struct RehearsalOpenInstanceObservation: Equatable {
 }
 
 enum RehearsalOpenConversationLookupPath: String, CaseIterable, Equatable {
+    case name
     case semanticNav = "semantic_nav"
     case geometry // historical token only; live lookup no longer emits `geometry`
     case rowGeometry = "row_geometry"
@@ -3269,7 +3317,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let inboxItems: Int
         let workbenchLinks: Int
         /// Candidate count for the deciding path in the same poll:
-        /// - `1` when `semantic_nav` or `row_geometry` picked a unique target;
+        /// - `1` when `name`, `semantic_nav`, or `row_geometry` picked a unique target;
         /// - when `row_geometry` failed (`lookup_path=none`), ONLY the same-poll `row_geometry`
         ///   hittable qualifying count (`>= 2` for `.ambiguous`, `0` otherwise)—never overwritten by
         ///   a failed `semantic_nav` pass.
@@ -3545,23 +3593,54 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         )
     }
 
-    /// Two-path center `+` selector for `open_conversation` ONLY (never used by `open_instance`'s
+    /// Three-path center `+` selector for `open_conversation` ONLY (never used by `open_instance`'s
     /// read-only landing predicate):
-    /// 1. `semantic_nav`: unique `<nav>` exposing Inbox + Workbench + unique hittable center `New`.
-    /// 2. `row_geometry`: when semantic `<nav>` does not pick a target, delegates directly to the
-    ///    shared lazy `selectRowGeometryCenterNew` selector using bilingual `New`/`新建` buttons
-    ///    aligned to the real `Inbox`/`Workbench`/(optional `Capabilities`) tab-bar row inside the
-    ///    unique visible app window (no arbitrary-button or absolute `[0.4, 0.6]`/`[8/9, 1.0]` band).
+    /// 0. `name`: unique hittable WebView button matching the renamed dedicated center label
+    ///    (`"New chat"` / `"新建会话"`, never legacy `"New"` / `"新建"`, never `staticTexts`/dialogs).
+    ///    Requires `matches.count == 1` across `web.buttons` (a second non-hittable match fails
+    ///    uniqueness and falls through) with no window/row/geometry prerequisite and no extra AX
+    ///    queries (`new_total` and all 8 geometry fields stay `unknown` if tap/sheet later fails).
+    /// 1. `semantic_nav`: unique `<nav>` exposing Inbox + Workbench + unique hittable center button.
+    /// 2. `row_geometry`: when `name` and semantic `<nav>` do not pick a target, delegates directly
+    ///    to the shared `selectRowGeometryCenterNew` selector using bilingual center buttons aligned
+    ///    to the real `Inbox`/`Workbench`/(optional `Capabilities`) tab-bar row inside the unique
+    ///    visible app window (handles legacy `"New"` / `"新建"` and duplicate-name disambiguation).
     private func locateOpenConversationCenterNewButton(
         in app: XCUIApplication,
         web: XCUIElement,
         shouldContinue: () -> Bool
     ) -> (target: XCUIElement?, sample: OpenConversationLookupSample)? {
         guard shouldContinue() else { return nil }
+        let dedicatedNewPredicate = RehearsalInstancePredicates.newSessionCenterDedicatedLabel
         let inboxPredicate = RehearsalInstancePredicates.inboxTabLabel
         let workbenchPredicate = RehearsalInstancePredicates.workbenchNavLabel
         let capabilitiesPredicate = RehearsalInstancePredicates.capabilitiesNavLabel
         let newPredicate = RehearsalInstancePredicates.newSessionCenterLabel
+
+        // Path 0: unique hittable dedicated-name ("New chat" / "新建会话") WebView button.
+        switch RehearsalInstancePredicates.selectUniqueDedicatedNewChatButton(
+            shouldContinue: shouldContinue,
+            loadDedicatedButtons: {
+                web.buttons.matching(dedicatedNewPredicate).allElementsBoundByIndex
+            },
+            isButtonHittable: { hittable($0) }
+        ) {
+        case .aborted:
+            return nil
+        case .picked(let target):
+            let sample = OpenConversationLookupSample(
+                navContainers: 0,
+                inboxItems: 0,
+                workbenchLinks: 0,
+                newInBar: 1,
+                lookupPath: .name,
+                noProjectSeen: false,
+                lastUnmet: .none
+            )
+            return (target, sample)
+        case .noUniqueHittableMatch:
+            break
+        }
 
         func readValidRect(_ element: XCUIElement) -> RehearsalInstancePredicates.GeometryRect? {
             guard shouldContinue(), element.exists, shouldContinue() else { return nil }
@@ -3762,7 +3841,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     /// Assembles the closed-set `open_conversation` failure diagnostic strictly from the already
     /// captured deciding lookup and sheet polls—performing ZERO post-failure AX reads so
     /// `new_total`, counts, and geometry frames all come from the same deciding sample (or emit
-    /// `unknown` when unobserved, e.g. `invalid_window`, `semantic_nav` early return, or no
+    /// `unknown` when unobserved, e.g. `invalid_window`, `name`/`semantic_nav` early return, or no
     /// complete lookup sample).
     private func finalizeOpenConversationFailureDiagnostic(
         lookupSample: OpenConversationLookupSample,
@@ -3820,8 +3899,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         baseline: Int,
         landingBy: RehearsalOpenConversationLandingBy
     ) -> (outcome: Outcome, diagnostic: OpenConversationDiagnostic?) {
-        // Locate the member account's center `+` ("New" / "新建") button via semantic `<nav>` first,
-        // then pure geometry inside the visible app window (no old label-based band fallback),
+        // Locate the member account's center `+` button via three paths in order:
+        // 0) unique hittable dedicated-name ("New chat" / "新建会话") WebView button (`name`),
+        // 1) semantic `<nav>` tab bar (`semantic_nav`),
+        // 2) row-relative geometry anchored to Inbox/Workbench/(optional Capabilities) (`row_geometry`),
         // without touching Inbox, existing conversations, or any owner/Main Bot fallback.
         guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
         var backTappedFirst = false
