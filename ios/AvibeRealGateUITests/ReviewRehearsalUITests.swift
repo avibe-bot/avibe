@@ -1015,6 +1015,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private var passedOpenWithIssue = false
     private var issueCount = 0
     private var lastStepEndIssueCount = 0
+    private var activeStepIssueBaseline: Int?
     private var activeObservationScope: ObservationScope?
     private var activeOpenIssuePhase: OpenIssuePhase?
     private var activeOpenIssueCallsite: RehearsalOpenIssueCallsite = .other
@@ -1058,8 +1059,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private final class MainSampleTracker: @unchecked Sendable {
         private let lock = NSLock()
         private var _toleratedIssueSeen = false
-        private var _strictIssueSeen = false
-        private var _strictIssueRecordedInOverride = false
+        private var _matcherStrictCount = 0
+        private var _recordOverrideStrictCount = 0
         private var _firstStrictIssue: StrictIssueSummary?
 
         var toleratedIssueSeen: Bool {
@@ -1071,13 +1072,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var strictIssueSeen: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return _strictIssueSeen
+            return _matcherStrictCount > 0 || _recordOverrideStrictCount > 0
         }
 
         var shouldContinue: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return !_toleratedIssueSeen && !_strictIssueSeen
+            return !_toleratedIssueSeen && _matcherStrictCount == 0 && _recordOverrideStrictCount == 0
         }
 
         func markTolerated() {
@@ -1088,7 +1089,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         func markStrictFromMatcher(_ summary: StrictIssueSummary) {
             lock.lock()
-            _strictIssueSeen = true
+            _matcherStrictCount += 1
             if _firstStrictIssue == nil { _firstStrictIssue = summary }
             lock.unlock()
         }
@@ -1096,18 +1097,22 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         func markStrictFromRecordOverride(_ summary: StrictIssueSummary) -> StrictIssueSummary {
             lock.lock()
             defer { lock.unlock() }
-            _strictIssueSeen = true
-            _strictIssueRecordedInOverride = true
+            _recordOverrideStrictCount += 1
             let first = _firstStrictIssue ?? summary
             _firstStrictIssue = first
             return first
         }
 
-        func strictFallbackIfMissedByRecordOverride() -> StrictIssueSummary? {
+        /// Conservatively reconciles the two strict-issue channels using
+        /// `max(_matcherStrictCount, _recordOverrideStrictCount)`: each `record(_:)` call already
+        /// incremented `issueCount` once, so returning `max(0, matcher - recordOverride)` avoids
+        /// double-counting one overlapping issue while never collapsing >=2 matcher-only or
+        /// partially bypassed issues into 1. Preserves `_firstStrictIssue` unchanged.
+        func missedStrictIssueSummary() -> (missedCount: Int, first: StrictIssueSummary?) {
             lock.lock()
             defer { lock.unlock() }
-            guard _strictIssueSeen, !_strictIssueRecordedInOverride else { return nil }
-            return _firstStrictIssue
+            let missed = max(0, _matcherStrictCount - _recordOverrideStrictCount)
+            return (missed, _firstStrictIssue)
         }
     }
 
@@ -1164,8 +1169,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return RehearsalInstancePredicates.isToleratedAXSnapshotCompactDescription(issue.compactDescription)
     }
 
-    private func recordStrictIssue(_ summary: @autoclosure () -> StrictIssueSummary) {
-        issueCount += 1
+    private func recordStrictIssue(_ summary: @autoclosure () -> StrictIssueSummary, count: Int = 1) {
+        guard count > 0 else { return }
+        issueCount += count
         if firstOpenStrictIssue == nil, let phase = activeOpenIssuePhase {
             let first = summary()
             firstOpenStrictIssue = FirstOpenStrictIssue(
@@ -1511,99 +1517,190 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return hadIssue ? (.failed, .testIssue) : (.failed, .wrongLanding)
         }
         step(.openConversation) {
-            openNewConversation(in: web)
+            let baseline = activeStepIssueBaseline ?? issueCount
+            return openNewConversation(in: web, baseline: baseline)
         }
         step(.sendMessage) {
-            guard !text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
+            let baseline = activeStepIssueBaseline ?? issueCount
+            guard issueCount == baseline,
+                  !text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
+                  issueCount == baseline,
                   !text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists,
+                  issueCount == baseline,
                   !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
-                  let box = newSessionComposer(in: web), isEmpty(box), markerCount(marker, in: web) == 0,
-                  sendButtonDisabledWhileEmpty(in: web),
-                  tap(box, within: 10) else { return (.failed, .notHittable) }
+                  issueCount == baseline,
+                  let box = newSessionComposer(in: web, shouldContinue: { issueCount == baseline }),
+                  issueCount == baseline,
+                  isEmpty(box),
+                  issueCount == baseline,
+                  markerCount(marker, in: web) == 0,
+                  issueCount == baseline,
+                  sendButtonDisabledWhileEmpty(in: web, shouldContinue: { issueCount == baseline }),
+                  issueCount == baseline,
+                  tap(box, within: 10, baseline: baseline),
+                  issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+            }
             let draft = "Hello! Please reply with the code \(marker)."
             box.typeText(draft)
-            guard awaitCondition(5, { RehearsalInstancePredicates.exactDraftValue(draft).evaluate(with: box) }) else {
-                return (.failed, .notHittable)
+            guard issueCount == baseline else { return (.failed, .testIssue) }
+            guard awaitCondition(
+                5,
+                abort: { issueCount != baseline },
+                { RehearsalInstancePredicates.exactDraftValue(draft).evaluate(with: box) }
+            ), issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
             // Deliberately no coordinates, keyboard Return, retry of Send, or alternative send.
-            guard tapSendOnce(in: web, within: 10) else { return (.failed, .notHittable) }
+            guard tapSendOnce(in: web, within: 10, baseline: baseline), issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+            }
             var createFailed = false
-            let sent = awaitCondition(30) {
+            let sent = awaitCondition(30, abort: { issueCount != baseline }) {
+                guard issueCount == baseline else { return false }
                 if text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists {
+                    guard issueCount == baseline else { return false }
                     createFailed = true
                     return true
                 }
-                guard !text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
+                guard issueCount == baseline,
+                      !text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
+                      issueCount == baseline,
                       web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists,
-                      let emptied = chatComposer(in: web), isEmpty(emptied) else { return false }
+                      issueCount == baseline,
+                      let emptied = chatComposer(in: web, shouldContinue: { issueCount == baseline }),
+                      issueCount == baseline,
+                      isEmpty(emptied),
+                      issueCount == baseline else { return false }
                 // The Agent may have already replied before the next accessibility poll.
-                return markerCount(marker, in: web) >= 1
+                return markerCount(marker, in: web) >= 1 && issueCount == baseline
             }
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             return (sent && !createFailed) ? (.passed, .ok) : (.failed, .noBubble)
         }
         step(.agentReply, agentBubble: { _ in .unknown }) {
-            if awaitCondition(120, { markerCount(marker, in: web) >= 2 }) {
+            let baseline = activeStepIssueBaseline ?? issueCount
+            guard issueCount == baseline else { return (.failed, .testIssue) }
+            if awaitCondition(120, abort: { issueCount != baseline }, { markerCount(marker, in: web) >= 2 && issueCount == baseline }) {
                 return (.passed, .ok)
             }
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             // `ChatPage.tsx` currently renders user/agent/working/system rows as plain `<div>`s
             // without ARIA roles, labels, or ids, so XCUITest cannot reliably prove non-user
             // bubble presence/absence; fail closed as `agent_bubble=unknown` -> `ax_unread`.
             return (.failed, RehearsalRecordFormatter.agentReplyTimeoutDetail(agentBubble: .unknown))
         }
         step(.voiceConsent) {
+            let baseline = activeStepIssueBaseline ?? issueCount
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             // A fresh simulator does not reset account consent. A hold with a grant can record.
             let consentState = env["REHEARSAL_VOICE_CONSENT_STATE"]
             if consentState == "granted" { return (.skipped, .consentGranted) }
             guard env["REHEARSAL_VOICE_CONSENT_PROBE"] == "true", consentState == "declined" else {
                 return (.skipped, .consentStateUnproven)
             }
-            guard let box = chatComposer(in: web), isEmpty(box), hittable(box) else { return (.skipped, .unavailable) }
+            guard let box = chatComposer(in: web, shouldContinue: { issueCount == baseline }),
+                  issueCount == baseline,
+                  isEmpty(box),
+                  issueCount == baseline,
+                  hittable(box),
+                  issueCount == baseline else {
+                return issueCount == baseline ? (.skipped, .unavailable) : (.failed, .testIssue)
+            }
             box.press(forDuration: 1.2)
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             let consent = text(matching: RehearsalInstancePredicates.voiceConsentTitleLabel, in: web)
-            guard consent.waitForExistence(timeout: 10) else { return (.skipped, .unavailable) }
+            guard consent.waitForExistence(timeout: 10), issueCount == baseline else {
+                return issueCount == baseline ? (.skipped, .unavailable) : (.failed, .testIssue)
+            }
             // Leave without tapping any dialog control. Relaunching with the same language
             // arguments restores the instance with the existing session; this is not a sign-out
             // or a consent answer.
             app.terminate()
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             app.launchArguments = Self.launchLanguage
             app.launch()
-            guard app.wait(for: .runningForeground, timeout: 30) else { return (.failed, .wrongLanding) }
-            return waitForWorkbench(app) ? (.passed, .ok) : (.failed, .wrongLanding)
+            guard issueCount == baseline,
+                  app.wait(for: .runningForeground, timeout: 30),
+                  issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .wrongLanding) : (.failed, .testIssue)
+            }
+            return waitForWorkbench(app) && issueCount == baseline ? (.passed, .ok) : (.failed, .wrongLanding)
         }
         step(.accountAndData) {
+            let baseline = activeStepIssueBaseline ?? issueCount
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             let avatar = web.buttons.matching(RehearsalInstancePredicates.accountAvatarLabel).firstMatch
-            if !hittable(avatar) {
-                _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 10)
+            let avatarHittable = hittable(avatar)
+            guard issueCount == baseline else { return (.failed, .testIssue) }
+            if !avatarHittable {
+                _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 10, baseline: baseline)
+                guard issueCount == baseline else { return (.failed, .testIssue) }
             }
             let accountContext = web.buttons.matching(RehearsalInstancePredicates.switchInstanceLabel).firstMatch
-            guard awaitCondition(15, { hittable(accountContext) && hittable(avatar) }),
-                  tap(avatar, within: 15) else { return (.failed, .notHittable) }
+            guard awaitCondition(
+                15,
+                abort: { issueCount != baseline },
+                { hittable(accountContext) && issueCount == baseline && hittable(avatar) && issueCount == baseline }
+            ), issueCount == baseline,
+                  tap(avatar, within: 15, baseline: baseline),
+                  issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+            }
             // Scroll the presented `#sheet-account` web view, not the runtime web view behind it.
             let accountSheet = app.webViews.containing(.button, identifier: "Account and data").firstMatch
             let row = accountSheet.buttons["Account and data"].firstMatch
-            guard tap(row, within: 20, scroll: accountSheet) else { return (.failed, .notFound) }
-            return awaitCondition(15) { app.buttons["Privacy policy"].firstMatch.exists }
-                ? (.passed, .ok) : (.failed, .notFound)
+            guard issueCount == baseline,
+                  tap(row, within: 20, scroll: accountSheet, baseline: baseline),
+                  issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .notFound) : (.failed, .testIssue)
+            }
+            return awaitCondition(15, abort: { issueCount != baseline }) {
+                app.buttons["Privacy policy"].firstMatch.exists && issueCount == baseline
+            } && issueCount == baseline
+                ? (.passed, .ok) : (issueCount == baseline ? (.failed, .notFound) : (.failed, .testIssue))
         }
         step(.privacyPolicy) {
+            let baseline = activeStepIssueBaseline ?? issueCount
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             // This is the native modal's toolbar, not a title from the webpage. Its host appears
             // once WKWebView reports a URL; no request URL or document text is read out.
             let bar = app.navigationBars["avibe.bot"].firstMatch
             let close = bar.buttons[Self.done].firstMatch
             let viewCount = app.webViews.count
-            guard !bar.exists, tap(app.buttons["Privacy policy"].firstMatch, within: 15) else {
-                return (.failed, .notHittable)
+            guard issueCount == baseline,
+                  !bar.exists,
+                  issueCount == baseline,
+                  tap(app.buttons["Privacy policy"].firstMatch, within: 15, baseline: baseline),
+                  issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
-            guard awaitCondition(20, { hittable(close) && (app.webViews.count > viewCount || !app.buttons["Privacy policy"].firstMatch.exists && app.webViews.count > 0) })
-            else { return (.failed, .notFound) }
+            guard awaitCondition(
+                20,
+                abort: { issueCount != baseline },
+                {
+                    hittable(close)
+                        && issueCount == baseline
+                        && (app.webViews.count > viewCount || !app.buttons["Privacy policy"].firstMatch.exists && app.webViews.count > 0)
+                        && issueCount == baseline
+                }
+            ), issueCount == baseline else {
+                return issueCount == baseline ? (.failed, .notFound) : (.failed, .testIssue)
+            }
             close.tap()
-            return awaitCondition(10) { !bar.exists && app.buttons["Privacy policy"].firstMatch.exists }
-                ? (.passed, .ok) : (.failed, .notFound)
+            guard issueCount == baseline else { return (.failed, .testIssue) }
+            return awaitCondition(10, abort: { issueCount != baseline }) {
+                !bar.exists && issueCount == baseline && app.buttons["Privacy policy"].firstMatch.exists && issueCount == baseline
+            } && issueCount == baseline
+                ? (.passed, .ok) : (issueCount == baseline ? (.failed, .notFound) : (.failed, .testIssue))
         }
         step(.deleteAccountEntry) {
+            let baseline = activeStepIssueBaseline ?? issueCount
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             // Existence only. Never open this row, even on a simulator.
-            app.buttons["Delete account"].firstMatch.waitForExistence(timeout: 10)
-                ? (.passed, .ok) : (.failed, .notFound)
+            let exists = app.buttons["Delete account"].firstMatch.waitForExistence(timeout: 10)
+            guard issueCount == baseline else { return (.failed, .testIssue) }
+            return exists ? (.passed, .ok) : (.failed, .notFound)
         }
     }
 
@@ -1626,6 +1723,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             // fail closed as `test_issue` and latch `failed = true` for all later steps.
             outcome = (.failed, .testIssue)
         } else {
+            activeStepIssueBaseline = before
+            defer { activeStepIssueBaseline = nil }
             outcome = run()
             let allowedPassedWithIssue = step == .openInstance
                 && outcome.0 == .passedWithIssue
@@ -2306,8 +2405,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 return body(tracker)
             }
         }
-        if let missed = tracker.strictFallbackIfMissedByRecordOverride() {
-            recordStrictIssue(missed)
+        let missedSummary = tracker.missedStrictIssueSummary()
+        if missedSummary.missedCount > 0 {
+            if let first = missedSummary.first {
+                recordStrictIssue(first, count: missedSummary.missedCount)
+            } else {
+                issueCount += missedSummary.missedCount
+            }
         }
         let hadStrictIssue = tracker.strictIssueSeen
         let tolerated = tracker.toleratedIssueSeen
@@ -2620,41 +2724,67 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return sawSignedInAccount ? .true : .unknown
     }
 
-    private func openNewConversation(in web: XCUIElement) -> Outcome {
+    private func openNewConversation(in web: XCUIElement, baseline: Int) -> Outcome {
         // Directly locate the member account's center `+` ("New" / "新建") button in the bottom tab bar
         // (`WorkbenchMobileTabBar` -> `NewSessionCenter`) on the Workbench landing page without
         // touching Inbox, existing conversations, or any owner/Main Bot fallback.
-        if !hittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch),
-           !hittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch) {
-            _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 5)
+        guard issueCount == baseline else { return (.failed, .testIssue) }
+        let inboxLinkVisible = hittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
+        guard issueCount == baseline else { return (.failed, .testIssue) }
+        let inboxVisible = inboxLinkVisible
+            || hittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
+        guard issueCount == baseline else { return (.failed, .testIssue) }
+        if !inboxVisible {
+            _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 5, baseline: baseline)
+            guard issueCount == baseline else { return (.failed, .testIssue) }
         }
         if text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists {
-            return (.failed, .newConversationUnavailable)
+            return issueCount == baseline ? (.failed, .newConversationUnavailable) : (.failed, .testIssue)
         }
+        guard issueCount == baseline else { return (.failed, .testIssue) }
         var tappedCenter = false
-        _ = awaitCondition(15) {
-            guard !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
-                  let center = centerNewTabButton(in: web) else { return false }
+        _ = awaitCondition(15, abort: { self.issueCount != baseline }) {
+            guard self.issueCount == baseline,
+                  !self.text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
+                  self.issueCount == baseline,
+                  let center = self.centerNewTabButton(in: web, shouldContinue: { self.issueCount == baseline }),
+                  self.issueCount == baseline else { return false }
             center.tap()
             tappedCenter = true
-            return true
+            return self.issueCount == baseline
         }
+        guard issueCount == baseline else { return (.failed, .testIssue) }
         guard tappedCenter else { return (.failed, .newConversationUnavailable) }
         // `NewSessionSheet` automatically selects `projects[0]` and the default agent once loaded;
         // if no project is available or loading fails, fail closed instead of guessing.
-        let sheetReady = awaitCondition(15) {
-            guard text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
-                  !text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
-                  !text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists,
-                  !text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
-                  let box = newSessionComposer(in: web) else { return false }
-            return box.isEnabled && isEmpty(box) && sendButtonDisabledWhileEmpty(in: web)
+        let sheetReady = awaitCondition(15, abort: { self.issueCount != baseline }) {
+            guard self.issueCount == baseline,
+                  self.text(matching: RehearsalInstancePredicates.newSessionTitleLabel, in: web).exists,
+                  self.issueCount == baseline,
+                  !self.text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists,
+                  self.issueCount == baseline,
+                  !self.text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists,
+                  self.issueCount == baseline,
+                  !self.text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists,
+                  self.issueCount == baseline,
+                  let box = self.newSessionComposer(in: web, shouldContinue: { self.issueCount == baseline }),
+                  self.issueCount == baseline else { return false }
+            return box.isEnabled
+                && self.issueCount == baseline
+                && self.isEmpty(box)
+                && self.issueCount == baseline
+                && self.sendButtonDisabledWhileEmpty(in: web, shouldContinue: { self.issueCount == baseline })
+                && self.issueCount == baseline
         }
+        guard issueCount == baseline else { return (.failed, .testIssue) }
         return sheetReady ? (.passed, .ok) : (.failed, .newConversationUnavailable)
     }
 
-    private func centerNewTabButton(in web: XCUIElement) -> XCUIElement? {
-        memberTabBarCenterNewButton(in: web)
+    private func centerNewTabButton(
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> XCUIElement? {
+        memberTabBarCenterNewButton(in: web, shouldContinue: shouldContinue)
     }
 
     private func isCenterTabPosition(
@@ -2797,8 +2927,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return matchingComposer(RehearsalInstancePredicates.homeComposer, in: web, shouldContinue: shouldContinue)
     }
 
-    private func newSessionComposer(in web: XCUIElement) -> XCUIElement? {
-        matchingComposer(RehearsalInstancePredicates.newSessionComposer, in: web)
+    private func newSessionComposer(
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> XCUIElement? {
+        matchingComposer(RehearsalInstancePredicates.newSessionComposer, in: web, shouldContinue: shouldContinue)
     }
 
     private func matchingComposer(
@@ -2815,18 +2948,39 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return nil
     }
 
-    private func sendButtonDisabledWhileEmpty(in web: XCUIElement) -> Bool {
+    private func sendButtonDisabledWhileEmpty(
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> Bool {
+        guard shouldContinue() else { return false }
         let sends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
-        return !sends.isEmpty && sends.allSatisfy { $0.exists && !$0.isEnabled }
+        guard shouldContinue(), !sends.isEmpty else { return false }
+        for button in sends {
+            guard shouldContinue(), button.exists, shouldContinue(), !button.isEnabled, shouldContinue() else {
+                return false
+            }
+        }
+        return true
     }
 
-    private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval) -> Bool {
+    private func tapSendOnce(in web: XCUIElement, within seconds: TimeInterval, baseline: Int? = nil) -> Bool {
+        let expected = baseline ?? issueCount
+        guard issueCount == expected else { return false }
         let sends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel)
-        return awaitCondition(seconds) {
-            let ready = sends.allElementsBoundByIndex.filter(hittable)
-            guard ready.count == 1 else { return false }
+        return awaitCondition(seconds, abort: { self.issueCount != expected }) {
+            guard self.issueCount == expected else { return false }
+            let candidates = sends.allElementsBoundByIndex
+            guard self.issueCount == expected else { return false }
+            var ready: [XCUIElement] = []
+            for button in candidates {
+                guard self.issueCount == expected else { return false }
+                let isReady = self.hittable(button)
+                guard self.issueCount == expected else { return false }
+                if isReady { ready.append(button) }
+            }
+            guard self.issueCount == expected, ready.count == 1 else { return false }
             ready[0].tap()
-            return true
+            return self.issueCount == expected
         }
     }
 
@@ -2872,20 +3026,49 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return true
     }
 
-    private func tap(_ element: XCUIElement, within seconds: TimeInterval, scroll: XCUIElement? = nil) -> Bool {
-        tap([element], within: seconds, scroll: scroll)
+    private func tap(
+        _ element: XCUIElement,
+        within seconds: TimeInterval,
+        scroll: XCUIElement? = nil,
+        baseline: Int? = nil
+    ) -> Bool {
+        tap([element], within: seconds, scroll: scroll, baseline: baseline)
     }
 
-    private func tap(_ elements: [XCUIElement], within seconds: TimeInterval, scroll: XCUIElement? = nil) -> Bool {
+    private func tap(
+        _ elements: [XCUIElement],
+        within seconds: TimeInterval,
+        scroll: XCUIElement? = nil,
+        baseline: Int? = nil
+    ) -> Bool {
+        if let baseline, issueCount != baseline { return false }
         var swipes = 0
-        return awaitCondition(seconds) {
-            if let element = elements.first(where: hittable) {
-                element.tap()
-                return true
+        return awaitCondition(seconds, abort: { baseline.map { self.issueCount != $0 } ?? false }) {
+            if let baseline, self.issueCount != baseline { return false }
+            for element in elements {
+                if let baseline, self.issueCount != baseline { return false }
+                let ready = self.hittable(element)
+                if let baseline, self.issueCount != baseline { return false }
+                if ready {
+                    element.tap()
+                    return baseline.map { self.issueCount == $0 } ?? true
+                }
             }
-            if let scroll, swipes < 3, elements.contains(where: { $0.exists }) {
-                scroll.swipeUp(velocity: .slow)
-                swipes += 1
+            if let scroll, swipes < 3 {
+                var anyExists = false
+                for element in elements {
+                    if let baseline, self.issueCount != baseline { return false }
+                    if element.exists {
+                        anyExists = true
+                        break
+                    }
+                    if let baseline, self.issueCount != baseline { return false }
+                }
+                if let baseline, self.issueCount != baseline { return false }
+                if anyExists {
+                    scroll.swipeUp(velocity: .slow)
+                    swipes += 1
+                }
             }
             return false
         }
