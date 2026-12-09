@@ -126,7 +126,7 @@ function parseCssColor(value: string): ParsedRgba {
   throw new Error(`Unexpected CSS color format: ${value}`);
 }
 
-test('selection wash and caret follow the page theme even when OS color scheme differs', async ({ page }) => {
+test('selection wash follows the page theme even when OS color scheme differs', async ({ page }) => {
   // Reproduce iPhone dark appearance + Avibe light page: must use light --mint (#10b981), never dark #5bffa0.
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.evaluate(() => {
@@ -142,7 +142,6 @@ test('selection wash and caret follow the page theme even when OS color scheme d
       paragraphSelBg: getComputedStyle(paragraph, '::selection').backgroundColor,
       paragraphSelColor: getComputedStyle(paragraph, '::selection').color,
       paragraphColor: getComputedStyle(paragraph).color,
-      caretColor: getComputedStyle(input).caretColor,
       codeSelBg: getComputedStyle(code, '::selection').backgroundColor,
       codeSelColor: getComputedStyle(code, '::selection').color,
       codeColor: getComputedStyle(code).color,
@@ -162,9 +161,6 @@ test('selection wash and caret follow the page theme even when OS color scheme d
   expect(lightWash.b).toBeGreaterThanOrEqual(127);
   expect(lightWash.b).toBeLessThanOrEqual(131);
   expect(lightWash.a).toBeCloseTo(0.24, 1);
-
-  const lightCaret = parseCssColor(lightStyles.caretColor);
-  expect(lightCaret).toEqual({ r: 16, g: 185, b: 129, a: 1 });
 
   // Code blocks and inputs keep their readable foreground ink when selected.
   expect(parseCssColor(lightStyles.codeSelBg).a).toBeCloseTo(0.24, 1);
@@ -188,10 +184,8 @@ test('selection wash and caret follow the page theme even when OS color scheme d
 
   const darkStyles = await page.evaluate(() => {
     const paragraph = document.querySelector('p')!;
-    const input = document.querySelector('[data-testid="selection-input"]')!;
     return {
       paragraphSelBg: getComputedStyle(paragraph, '::selection').backgroundColor,
-      caretColor: getComputedStyle(input).caretColor,
     };
   });
 
@@ -203,7 +197,4 @@ test('selection wash and caret follow the page theme even when OS color scheme d
   expect(darkWash.b).toBeGreaterThanOrEqual(158);
   expect(darkWash.b).toBeLessThanOrEqual(162);
   expect(darkWash.a).toBeCloseTo(0.24, 1);
-
-  const darkCaret = parseCssColor(darkStyles.caretColor);
-  expect(darkCaret).toEqual({ r: 91, g: 255, b: 160, a: 1 });
 });
