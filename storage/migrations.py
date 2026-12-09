@@ -764,8 +764,14 @@ def _migration_binding(path: Path, cfg: Config | None) -> RegistryBinding | None
     return binding
 
 
-def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sqlite3.Connection:
-    return binding.open_writer(sqlite3.connect) if binding is not None else sqlite3.connect(path)
+def _open_existing_for_write(
+    path: Path, binding: RegistryBinding | None, *, allow_create: bool = False
+) -> sqlite3.Connection:
+    if binding is not None:
+        return binding.open_writer(sqlite3.connect, allow_create=allow_create)
+    if allow_create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(path)
 
 
 def _configure_fresh_empty_database(
@@ -784,12 +790,7 @@ def _configure_fresh_empty_database(
         size = 0
     if size != 0:
         return
-    if binding is not None:
-        connection = binding.open_writer(sqlite3.connect, allow_create=True)
-    else:
-        target_db.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(target_db)
-    with closing(connection) as conn:
+    with closing(_open_existing_for_write(target_db, binding, allow_create=True)) as conn:
         page_count_row = conn.execute("PRAGMA page_count").fetchone()
         if page_count_row is not None and int(page_count_row[0] or 0) == 0:
             conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
