@@ -39,6 +39,8 @@ def verify(executable: Path) -> tuple[int, int]:
     conversation_contexts = set()
     geometry_cases = set()
     longest_conversation = 0
+    longest_send_row = b""
+    longest_send_prefix = b""
     count = longest = 0
     longest_row = b""
     continued_prefixes = {}
@@ -70,6 +72,8 @@ def verify(executable: Path) -> tuple[int, int]:
                 if raw != f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode("ascii"):
                     raise ValueError(f"Swift record {count} did not round-trip byte for byte")
                 seen_steps.add(step)
+                if (step, result, detail) == ("send_message", "failed", "no_bubble") and len(raw) > len(longest_send_row):
+                    longest_send_row, longest_send_prefix = raw, prefix
                 if (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable"):
                     fields = dict(token.split("=", 1) for token in suffix.split())
                     conversation_paths.add(fields["lookup_path"])
@@ -95,18 +99,22 @@ def verify(executable: Path) -> tuple[int, int]:
     rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
     if rows or withheld != {"length": 1}:
         raise ValueError("A Swift row grown one byte beyond the bound must be rejected before parsing")
-    verify_maximum_publication(reader, longest_row)
+    verify_publication(reader, SIGNIN_PREFIX, longest_row, "post_tap_nav=still_list")
+    if len(longest_send_row) != 296:
+        raise ValueError(f"The widest admitted Swift Send diagnostic must exercise 296 physical bytes, got {len(longest_send_row)}")
+    verify_publication(reader, longest_send_prefix, longest_send_row, "send_trace=5:composer_cleared")
+    print(f"Send diagnostics: longest fixture {len(longest_send_row)} bytes (global budget {reader['STEP_LINE_LIMIT']})")
     return count, longest
 
 
-def verify_maximum_publication(reader: dict, row: bytes) -> None:
+def verify_publication(reader: dict, prefix: bytes, row: bytes, matching_password: str) -> None:
     # Feed the actual longest Swift row through the report builder and the same
     # credential scan/attestation command used by the workflow.
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        (directory / "raw-rehearsal.log").write_bytes(SIGNIN_PREFIX + row)
+        (directory / "raw-rehearsal.log").write_bytes(prefix + row)
         report_path = directory / "public-report.log"
-        for password, matched in (("synthetic-control-not-in-the-protocol", False), ("post_tap_nav=still_list", True)):
+        for password, matched in (("synthetic-control-not-in-the-protocol", False), (matching_password, True)):
             scan = subprocess.run(
                 [sys.executable, "-I", str(READER), "scan-password", tmp, "failed"],
                 env={"TEST_RUNNER_REHEARSAL_PASSWORD": password, "PREFLIGHT": "success"},

@@ -27,6 +27,7 @@ struct RehearsalStepContractFixture {
         case issueDiagnostics = "issue_diagnostics"
         case continued
         case openConversationDiagnostics = "open_conversation_diagnostics"
+        case sendDiagnostics = "send_diagnostics"
         case fingerprintBars = "fingerprint_bars"
         case fingerprintNavBools = "fingerprint_nav_bools"
         case lateTestIssuePromotions = "late_test_issue_promotions"
@@ -143,6 +144,7 @@ struct RehearsalStepContractFixture {
             emitIssueDiagnostics()
             emitContinued()
             emitOpenConversationDiagnostics()
+            emitSendDiagnostics()
             emitFingerprintBars()
             emitFingerprintNavBools()
             emitLateTestIssuePromotions()
@@ -160,6 +162,8 @@ struct RehearsalStepContractFixture {
             emitContinued()
         case .openConversationDiagnostics:
             emitOpenConversationDiagnostics()
+        case .sendDiagnostics:
+            emitSendDiagnostics()
         case .fingerprintBars:
             emitFingerprintBars()
         case .fingerprintNavBools:
@@ -215,6 +219,16 @@ struct RehearsalStepContractFixture {
         landingBy: .tabbar
     )
 
+    private static let defaultSendMessageDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
+        sheetVisible: .false,
+        chatBack: .true,
+        composerEmpty: .true,
+        markerCount: 0,
+        createFailed: .false,
+        trace5: .sheetOpen,
+        trace15: .chatBack
+    )
+
     private static func emitNonOpenSteps() {
         let msBounds = [0, RehearsalRecordFormatter.maxMilliseconds]
         let cases: [(RehearsalStep, [(RehearsalResult, RehearsalDetail)])] = [
@@ -251,6 +265,10 @@ struct RehearsalStepContractFixture {
                     (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
                     ? defaultOpenConversationDiag
                     : nil
+                let sendDiag: RehearsalSendMessageDiagnostic? =
+                    (step == .sendMessage && result == .failed && detail == .noBubble)
+                    ? defaultSendMessageDiag
+                    : nil
                 let stepIssue: RehearsalStepIssueDiagnostic? =
                     (result == .failed && detail == .testIssue)
                     ? RehearsalStepIssueDiagnostic(
@@ -269,6 +287,7 @@ struct RehearsalStepContractFixture {
                         ms: ms,
                         detail: detail,
                         openConversationDiagnostic: openConvDiag,
+                        sendMessageDiagnostic: sendDiag,
                         stepIssue: stepIssue
                     ))
                 }
@@ -915,6 +934,10 @@ struct RehearsalStepContractFixture {
                     (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
                     ? defaultContinuedOpenConversationDiag
                     : nil
+                let sendDiag: RehearsalSendMessageDiagnostic? =
+                    (step == .sendMessage && result == .failed && detail == .noBubble)
+                    ? defaultSendMessageDiag
+                    : nil
                 let stepIssue: RehearsalStepIssueDiagnostic? =
                     (result == .failed && detail == .testIssue) ? continuedStepIssue : nil
                 print(RehearsalRecordFormatter.formatRecord(
@@ -923,6 +946,7 @@ struct RehearsalStepContractFixture {
                     ms: 10,
                     detail: detail,
                     openConversationDiagnostic: openConvDiag,
+                    sendMessageDiagnostic: sendDiag,
                     stepIssue: stepIssue,
                     issuesBefore: 1
                 ))
@@ -1495,6 +1519,135 @@ struct RehearsalStepContractFixture {
                     observation: promoted
                 ))
             }
+        }
+    }
+
+    /// Emits closed-set `send_message` `failed/no_bubble` diagnostic wire rows covering:
+    /// early `create_failed` (`source=wait`), normal timeout (`source=probe`) across 3 distinct
+    /// progression phases (`5`/`15`/`30`), boundary recovery (`30:ready` -> `first_unmet=unknown`),
+    /// prior-gate/read-issue `unknown` cases, clock-jump skipped checkpoints, saturated
+    /// `marker_count=9`, exact ordering with `issues_before=1` (and maximal physical line at
+    /// `issues_before=99`), and presence guard proving non-`no_bubble` outcomes emit no snapshot.
+    private static func emitSendDiagnostics() {
+        let diagSamples: [(ms: Int, diag: RehearsalSendMessageDiagnostic, issuesBefore: Int?)] = [
+            // 1. Early `create_failed` (`source=wait`): all unread final fields `unknown`, `30:unknown`.
+            (2_100, .earlyCreateFailed(trace5: .unknown, trace15: .unknown), nil),
+            (8_400, .earlyCreateFailed(trace5: .sheetOpen, trace15: .unknown), nil),
+            (19_200, .earlyCreateFailed(trace5: .sheetOpen, trace15: .chatBack), 1),
+
+            // 2. Normal 30s timeout (`source=probe`) across distinct 5/15/30 progression stages.
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .chatBack
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared
+            ), 1),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .true, chatBack: .false, composerEmpty: .unknown, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .sheetOpen
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .false, composerEmpty: .unknown, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .chatBack
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .true, chatBack: .false, composerEmpty: .unknown, markerCount: 0,
+                createFailed: .true, trace5: .sheetOpen, trace15: .createFailed
+            ), nil),
+
+            // 3. Boundary recovery (`30:ready` -> `first_unmet=unknown`; failure NEVER turns green!)
+            //    and saturated `marker_count=9` (clamped from 15).
+            (30_100, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 1,
+                createFailed: .false, trace5: .chatBack, trace15: .marker
+            ), nil),
+            (30_100, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 15,
+                createFailed: .false, trace5: .sheetOpen, trace15: .marker
+            ), 1),
+
+            // 4. Read-issue / missing-evidence / unlocated-composer / clock-jump `unknown` cases.
+            (30_200, .fromTimeoutProbe(
+                sheetVisible: .unknown, chatBack: .unknown, composerEmpty: .unknown, markerCount: nil,
+                createFailed: .unknown, trace5: .unknown, trace15: .unknown
+            ), nil),
+            (30_200, .fromTimeoutProbe(
+                sheetVisible: .true, chatBack: .false, composerEmpty: .false, markerCount: 0,
+                createFailed: .unknown, trace5: .unknown, trace15: .unknown
+            ), nil),
+            (30_200, .fromTimeoutProbe(
+                sheetVisible: .unknown, chatBack: .false, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .unknown, trace15: .chatBack
+            ), nil),
+            (30_200, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .unknown, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .unknown
+            ), nil),
+            (30_200, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .unknown, markerCount: 0,
+                createFailed: .false, trace5: .unknown, trace15: .unknown
+            ), nil),
+            (30_200, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: nil,
+                createFailed: .false, trace5: .unknown, trace15: .marker
+            ), nil),
+            (30_200, .fromTimeoutProbe(
+                sheetVisible: .true, chatBack: .false, composerEmpty: .unknown, markerCount: 0,
+                createFailed: .false, trace5: .unknown, trace15: .unknown
+            ), nil),
+
+            // Missed +30 start window after valid +5/+15: all-unknown timeout snapshot (`30:unknown`).
+            (35_400, .fromTimeoutProbe(
+                sheetVisible: .unknown, chatBack: .unknown, composerEmpty: .unknown, markerCount: nil,
+                createFailed: .unknown, trace5: .sheetOpen, trace15: .chatBack
+            ), nil),
+
+            // 5. Widest reachable `send_message failed/no_bubble` line under admitted protocol
+            //    (`issues_before=1`; live continuation forbids a non-`test_issue` step at >1 issues).
+            (RehearsalRecordFormatter.maxMilliseconds, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: nil,
+                createFailed: .false, trace5: .composerCleared, trace15: .composerCleared
+            ), 1),
+        ]
+
+        for sample in diagSamples {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .sendMessage,
+                result: .failed,
+                ms: sample.ms,
+                detail: .noBubble,
+                sendMessageDiagnostic: sample.diag,
+                issuesBefore: sample.issuesBefore
+            ))
+        }
+
+        // 6. Presence guard: passed / other failures / skipped `send_message` rows NEVER emit
+        //    the `no_bubble` diagnostic group even when a non-nil struct is passed.
+        let guardStepIssue = RehearsalStepIssueDiagnostic(
+            issueType: .system,
+            issueClass: .snapshotTimeout,
+            issueRawType: .code(2),
+            issueRawValue: .value(2),
+            firstStep: .sendMessage,
+            firstPhase: .stepBody
+        )
+        for (result, detail) in [
+            (RehearsalResult.passed, RehearsalDetail.ok),
+            (.failed, .notHittable),
+            (.failed, .testIssue),
+            (.skipped, .afterFailure),
+        ] {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .sendMessage,
+                result: result,
+                ms: 42,
+                detail: detail,
+                sendMessageDiagnostic: defaultSendMessageDiag,
+                stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
+                issuesBefore: nil
+            ))
         }
     }
 }

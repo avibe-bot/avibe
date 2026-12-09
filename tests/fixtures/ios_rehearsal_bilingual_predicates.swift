@@ -937,6 +937,143 @@ struct RehearsalBilingualPredicatesFixture {
         )
         precondition(agentStrictLine == "[rehearsal] step=agent_reply result=failed ms=10 detail=test_issue issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16 issue_first_step=open_instance issue_first_phase=landing_probe agent_bubble=unknown issues_before=1", agentStrictLine)
 
+        // 13. `send_message` `failed/no_bubble` closed diagnostics: gate priority (`create_failed >
+        //     sheet_open > chat_back > composer_cleared > marker > ready`), prior-`unknown`
+        //     fail-closed blocking, unlocated composer -> `unknown`, boundary recovery (`ready` ->
+        //     `first_unmet=unknown`), `RehearsalSendTraceScheduler` clock-jump protection, count
+        //     saturation at 9, wire format ordering, and presence guard.
+        precondition(RehearsalRecordFormatter.clampSendMarkerCount(-2) == 0)
+        precondition(RehearsalRecordFormatter.clampSendMarkerCount(0) == 0)
+        precondition(RehearsalRecordFormatter.clampSendMarkerCount(9) == 9)
+        precondition(RehearsalRecordFormatter.clampSendMarkerCount(25) == 9)
+
+        // Positive `create_failed == .true` always wins even when all other fields are `.unknown`.
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .true, sheetVisible: .unknown, chatBack: .unknown, composerEmpty: .unknown, markerCount: nil
+        ) == .createFailed)
+        precondition(RehearsalSendMessageDiagnostic.classifyFirstUnmet(
+            createFailed: .true, sheetVisible: .unknown, chatBack: .unknown, composerEmpty: .unknown, markerCount: nil
+        ) == .createFailed)
+
+        // Prior `.unknown` blocks blaming any later gate.
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .unknown, sheetVisible: .true, chatBack: .false, composerEmpty: .false, markerCount: 0
+        ) == .unknown)
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .unknown, chatBack: .false, composerEmpty: .false, markerCount: 0
+        ) == .unknown)
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .false, chatBack: .unknown, composerEmpty: .false, markerCount: 0
+        ) == .unknown)
+        // Unlocated composer (`.unknown`) must never become `composer_cleared` or skip to `marker`.
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .false, chatBack: .true, composerEmpty: .unknown, markerCount: 0
+        ) == .unknown)
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: nil
+        ) == .unknown)
+
+        // Strict priority order when earlier gates are proven satisfied.
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .true, chatBack: .false, composerEmpty: .false, markerCount: 0
+        ) == .sheetOpen)
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .false, chatBack: .false, composerEmpty: .false, markerCount: 0
+        ) == .chatBack)
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0
+        ) == .composerCleared)
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 0
+        ) == .marker)
+        // Boundary recovery: trace says `.ready`, failed snapshot `first_unmet` is `.unknown`.
+        precondition(RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: .false, sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 1
+        ) == .ready)
+        precondition(RehearsalSendMessageDiagnostic.classifyFirstUnmet(
+            createFailed: .false, sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 1
+        ) == .unknown)
+
+        // `RehearsalSendTraceScheduler`: short 2s start windows (`[5, 7]`, `[15, 17]`, `[30, 32]`),
+        // normal pacing, missed +5 window (7.1s), clock jump over +5 to 16s, missed +15 window
+        // (18s), clock jump over +5 & +15 to 30.5s, and missed +30 boundary (>32s -> all-unknown).
+        do {
+            var sched = RehearsalSendTraceScheduler()
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: -1) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: .nan) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 4.9) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 5.0) == .t5)
+            sched.record(.t5, gate: .sheetOpen)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 6.5) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 10.0) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 15.0) == .t15)
+            sched.record(.t15, gate: .chatBack)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 16.5) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 20.0) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 30.0) == nil)
+            precondition(sched.canStartTimeoutBoundaryProbe(elapsed: 30.0))
+            precondition(sched.canStartTimeoutBoundaryProbe(elapsed: 32.0))
+            precondition(!sched.canStartTimeoutBoundaryProbe(elapsed: 29.9))
+            precondition(!sched.canStartTimeoutBoundaryProbe(elapsed: 32.1))
+            precondition(!sched.canStartTimeoutBoundaryProbe(elapsed: .nan))
+            precondition(sched.gate5 == .sheetOpen && sched.gate15 == .chatBack)
+        }
+        do {
+            var sched = RehearsalSendTraceScheduler()
+            // Sync AX jumped past +5 start window `[5, 7]` to 8.0s -> +5 permanently missed,
+            // then landed inside +15 window at 16.0s -> only +15 fires.
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 8.0) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 16.0) == .t15)
+            sched.record(.t15, gate: .marker)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 17.0) == nil)
+            precondition(sched.gate5 == .unknown && sched.gate15 == .marker)
+        }
+        do {
+            var sched = RehearsalSendTraceScheduler()
+            // Sync AX jumped past +5 window (into 18.0s > 17.0s) -> both +5 and +15 missed.
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 18.0) == nil)
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 25.0) == nil)
+            precondition(sched.canStartTimeoutBoundaryProbe(elapsed: 30.5))
+            precondition(sched.gate5 == .unknown && sched.gate15 == .unknown)
+        }
+        do {
+            var sched = RehearsalSendTraceScheduler()
+            // Sync AX jumped past +5 and +15 directly to 35.0s (> 32s) -> all three missed.
+            precondition(sched.nextDueInWaitCheckpoint(elapsed: 35.0) == nil)
+            precondition(!sched.canStartTimeoutBoundaryProbe(elapsed: 35.0))
+            precondition(sched.gate5 == .unknown && sched.gate15 == .unknown)
+        }
+
+        let earlyWaitDiag = RehearsalSendMessageDiagnostic.earlyCreateFailed(trace5: .sheetOpen, trace15: .unknown)
+        let earlyWaitLine = RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage, result: .failed, ms: 8_400, detail: .noBubble,
+            sendMessageDiagnostic: earlyWaitDiag, issuesBefore: 1
+        )
+        precondition(earlyWaitLine == "[rehearsal] step=send_message result=failed ms=8400 detail=no_bubble source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_count=unknown create_failed=true first_unmet=create_failed send_trace=5:sheet_open,15:unknown,30:unknown issues_before=1", earlyWaitLine)
+
+        let timeoutProbeDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
+            sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 15,
+            createFailed: .false, trace5: .sheetOpen, trace15: .marker
+        )
+        let timeoutProbeLine = RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage, result: .failed, ms: 30_100, detail: .noBubble,
+            sendMessageDiagnostic: timeoutProbeDiag, issuesBefore: nil
+        )
+        precondition(timeoutProbeLine == "[rehearsal] step=send_message result=failed ms=30100 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=true marker_count=9 create_failed=false first_unmet=unknown send_trace=5:sheet_open,15:marker,30:ready", timeoutProbeLine)
+
+        for (res, det) in [
+            (RehearsalResult.passed, RehearsalDetail.ok),
+            (.failed, .notHittable),
+            (.failed, .testIssue),
+            (.skipped, .afterFailure),
+        ] {
+            let line = RehearsalRecordFormatter.formatRecord(
+                step: .sendMessage, result: res, ms: 10, detail: det,
+                sendMessageDiagnostic: timeoutProbeDiag, issuesBefore: 1
+            )
+            precondition(!line.contains("source=") && !line.contains("send_trace="), line)
+        }
+
         print("bilingual-predicates=ok")
     }
 }
