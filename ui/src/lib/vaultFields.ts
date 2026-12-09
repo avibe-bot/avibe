@@ -1,7 +1,13 @@
 import type { VaultGeneratedField, VaultSecret } from '@/context/ApiContext';
 
 export const VAULT_FIELD_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
-export const MAX_VAULT_FIELDS = 32;
+export const MAX_VAULT_FIELDS = 128;
+/** Protected secrets stay capped at 32 until the pinned vault-sandbox promotes REVEAL_MAX_FIELDS=128. */
+export const MAX_PROTECTED_VAULT_FIELDS = 32;
+
+export function vaultMaxFields(protection?: string | null): number {
+  return protection === 'protected' ? MAX_PROTECTED_VAULT_FIELDS : MAX_VAULT_FIELDS;
+}
 
 export type VaultFieldNameIssue = 'nameRequired' | 'nameInvalid' | 'nameTaken';
 

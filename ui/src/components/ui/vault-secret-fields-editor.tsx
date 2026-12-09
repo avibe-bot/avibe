@@ -7,7 +7,7 @@ import { vaultErrorMessage } from '@/lib/vaultErrors';
 import { useProtectedVault } from '@/lib/useProtectedVault';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
-import { MAX_VAULT_FIELDS, vaultDefaultField, vaultFieldNameIssue, vaultFieldNames, vaultRecordName } from '@/lib/vaultFields';
+import { vaultDefaultField, vaultFieldNameIssue, vaultFieldNames, vaultMaxFields, vaultRecordName } from '@/lib/vaultFields';
 import { isAvaultAuthorizationRequired } from '@/lib/useAvaultAuthorization';
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
 import { Button } from './button';
@@ -80,9 +80,10 @@ function fieldEditLayout(truth: VaultSecret, finalDefault: string, newField: str
   const newIssue = newField === null ? null : vaultFieldNameIssue(newField, [...extras, finalDefault]);
   const keptCount = names.filter((field) => !removed.includes(field)).length;
   const count = keptCount + (newField === null ? 0 : 1);
-  const overLimit = count > MAX_VAULT_FIELDS;
+  const maxFields = vaultMaxFields(truth.protection);
+  const overLimit = count > maxFields;
   const invalidRemoval = removed.some((field) => !extras.includes(field) || field === finalDefault);
-  return { labelIssue, newIssue, keptCount, count, overLimit,
+  return { labelIssue, newIssue, keptCount, count, maxFields, overLimit,
     valid: labelIssue === null && newIssue === null && !invalidRemoval && !overLimit };
 }
 
@@ -479,7 +480,7 @@ export function VaultSecretFieldsEditor({
       )}
       <VaultFieldList
         onAdd={() => setNewField('')}
-        addDisabled={fieldMutationLocked || newField !== null || keptCount >= MAX_VAULT_FIELDS}
+        addDisabled={fieldMutationLocked || newField !== null || keptCount >= layout.maxFields}
       >
         {fields.filter((field) => !removed.includes(field)).map((field) => {
           const isDefault = field === defaultField;

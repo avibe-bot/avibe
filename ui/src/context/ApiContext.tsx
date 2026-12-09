@@ -445,7 +445,7 @@ export type VaultRequestSpec = {
  * names (`OPENAI_API_KEY`, `DB_URL=PROD_DB_URL`); tag selectors group by tag, with
  * skill selectors carried as `skill:<name>` tags.
  */
-export type VaultSourceSelector = { env?: string[]; tags?: string[] };
+export type VaultSourceSelector = { env?: string[]; env_from?: string[]; tags?: string[] };
 
 /**
  * A grant is a first-class, time-limited authorization for avault to use a fixed set

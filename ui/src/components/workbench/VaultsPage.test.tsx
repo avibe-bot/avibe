@@ -159,7 +159,8 @@ describe('VaultsPage remote audit history', () => {
     renderPage();
 
     const history = await screen.findByRole('button', { name: 'History' });
-    expect(screen.getByRole('button', { name: 'Add secret' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: 'Add secret' }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: 'Import' })).toBeTruthy();
 
     await user.click(history);
 
@@ -172,7 +173,7 @@ describe('VaultsPage remote audit history', () => {
   it('keeps Add secret available to an Editor', async () => {
     renderPage(editor);
 
-    expect(await screen.findByRole('button', { name: 'Add secret' })).toBeTruthy();
+    expect((await screen.findAllByRole('button', { name: 'Add secret' })).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText('Read-only')).toBeNull();
   });
 
@@ -583,7 +584,8 @@ describe('VaultsPage list discovery', () => {
     view.unmount();
     api.listVaultSecrets.mockResolvedValue({ secrets: [] });
     renderPage();
-    await screen.findByText(en.vaults.empty);
+    await screen.findByText(en.vaults.envImport.emptyTitle);
+    expect(screen.getByRole('button', { name: en.vaults.envImport.emptyImportCta })).toBeTruthy();
     expect(screen.queryByText('No matching secrets')).toBeNull();
   });
 

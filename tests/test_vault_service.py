@@ -788,11 +788,11 @@ def test_field_limits_duplicates_and_version_monotonicity(vault):
         with pytest.raises(vs.TooManyFieldsError):
             vs.create_secret(
                 conn, name="INVALID", sealed=_sealed(),
-                fields=[{"name": f"field{i}", "sealed": _sealed()} for i in range(32)],
+                fields=[{"name": f"field{i}", "sealed": _sealed()} for i in range(vs.MAX_SECRET_FIELDS)],
             )
         vs.create_secret(
             conn, name="LOGIN", sealed=_sealed(),
-            fields=[{"name": f"field{i}", "sealed": _sealed()} for i in range(31)],
+            fields=[{"name": f"field{i}", "sealed": _sealed()} for i in range(vs.MAX_SECRET_FIELDS - 1)],
         )
         with pytest.raises(vs.TooManyFieldsError):
             vs.update_secret_field(conn, "LOGIN", "overflow", _sealed(), record="LOGIN.overflow")

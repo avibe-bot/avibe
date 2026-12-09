@@ -57,7 +57,7 @@ import { protectedHdBusy, protectedHdSubmitted, useProtectedHdCreate } from '@/l
 import { ProtectedHdDesignState } from '@/lib/protectedHdDesign';
 import { nameIssueAmong, rememberAddTier, rememberedAddTier, type NameIssue } from '@/lib/vaultNameCheck';
 import { askTurnOffNoteShown, useAskTurnOff } from '@/lib/useAskTurnOff';
-import { MAX_VAULT_FIELDS, VAULT_FIELD_PATTERN, vaultFieldNameIssue, vaultRecordName } from '@/lib/vaultFields';
+import { VAULT_FIELD_PATTERN, vaultFieldNameIssue, vaultMaxFields, vaultRecordName } from '@/lib/vaultFields';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { DEFAULT_PASSWORD_RECIPE, recipeFromSpec, type GenerateRecipe } from '@/lib/vaultGenerate';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
@@ -1429,7 +1429,7 @@ export const VaultSecretForm: React.FC<{
   const staticFields = fieldRows ? (
     <div className="flex flex-col gap-2">
       <VaultFieldsHeader count={fieldRows.length} />
-      <VaultFieldList onAdd={addFieldRow} addDisabled={submitting || fieldRows.length >= MAX_VAULT_FIELDS}>
+      <VaultFieldList onAdd={addFieldRow} addDisabled={submitting || fieldRows.length >= vaultMaxFields(protection)}>
         {fieldRows.map((row, index) => {
           const label = row.name || String(index + 1);
           const nameIssue = fieldNameIssues[index];
