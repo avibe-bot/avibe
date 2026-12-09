@@ -1322,6 +1322,41 @@ def test_runtime_map_propagates_dynamic_imports_and_nested_subprocess_launchers(
     assert "tests/test_mid_launcher.py" in plan.selected_files
     assert "tests/test_outer_launcher.py" in plan.selected_files
 
+    # Also verify path-based worker WITHOUT `__main__` guard AND a launcher under scripts/.
+    repo2 = _make_mini_repo(tmp_path / "path_and_scripts")
+    _write(repo2, "core/sub/__init__.py", "")
+    _write(repo2, "core/sub/leaf.py", "V = 5\n")
+    _write(repo2, "core/sub/plain_worker.py", "from core.sub.leaf import V\nprint(V)\n")
+    _write(
+        repo2,
+        "scripts/worker_launcher.py",
+        "import subprocess, sys\nfrom pathlib import Path\n"
+        "def launch():\n"
+        "    return subprocess.run([sys.executable, str(Path('core/sub/plain_worker.py'))])\n",
+    )
+    _write(repo2, "tests/test_leaf_only.py", "from core.sub.leaf import V\ndef test_v():\n    assert V == 5\n")
+    _write(
+        repo2,
+        "tests/test_script_launcher.py",
+        "from scripts.worker_launcher import launch\ndef test_sl():\n    assert callable(launch)\n",
+    )
+    disc2 = sorted(p.relative_to(repo2).as_posix() for p in discover_unit_test_files(repo2 / "tests"))
+    _write_runtime_map(
+        repo2,
+        measured=disc2,
+        module_to_tests={"core/sub/leaf.py": ["tests/test_leaf_only.py"]},
+    )
+    plan2 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/sub/leaf.py"),
+        repo_root=repo2,
+    )
+    assert plan2.mode == "selected", plan2.reason
+    assert "tests/test_leaf_only.py" in plan2.selected_files
+    assert "tests/test_script_launcher.py" in plan2.selected_files
+
 
 def test_real_repo_runtime_map_integrity_and_hybrid_selection() -> None:
     """Checked-in runtime map validates cleanly and unlocks bounded product files while failing closed on hubs."""

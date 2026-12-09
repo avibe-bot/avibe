@@ -191,13 +191,18 @@ PRODUCT_TREE_GUARD_TESTS: dict[str, tuple[str, ...]] = {
 SCENARIO_CITATION_TEST = "tests/scenarios/test_catalog_citations.py"
 SQLITE_SESSIONS_STORE_TEST = "tests/test_sqlite_sessions_store.py"
 
-# Top-level application entrypoints (always full when edited directly) whose
-# subcommand/route dispatchers lazily import unrelated leaf features.
+# Top-level application/runtime entrypoints (always full when edited directly)
+# whose subcommand/route dispatchers lazily import unrelated leaf features.
 _TOP_LEVEL_APP_ENTRYPOINTS = frozenset({
     "main.py",
+    "config/platform_registry.py",
+    "core/controller.py",
     "vibe/__main__.py",
+    "vibe/api.py",
     "vibe/cli.py",
+    "vibe/runtime.py",
     "vibe/ui_server.py",
+    "vibe/upgrade.py",
 })
 # Subprocess/script-launch capability markers required for a non-test file to be
 # treated as an executable subprocess launcher in `reverse_exec_refs`.
@@ -272,7 +277,6 @@ class _DependencyGraphs:
     reverse_rt_imports: dict[tuple[str, str], set[tuple[str, str]]]
     reverse_exec_refs: dict[str, set[str]]
     main_entrypoints: frozenset[str]
-    explicit_exec_targets: frozenset[str]
     sys_modules_mutating_tests: frozenset[str]
 
 
@@ -577,19 +581,21 @@ def _build_dependency_graphs(
     reverse_rt_imports: dict[tuple[str, str], set[tuple[str, str]]] = {}
     reverse_exec_refs: dict[str, set[str]] = {}
     main_entrypoints: set[str] = set()
-    explicit_exec_targets: set[str] = set()
     sys_modules_mutators: set[str] = set()
 
     for rel in py_files:
         source = (repo_root / rel).read_bytes()
         tree = ast.parse(source, filename=rel)
         is_test_file = rel.startswith("tests/")
-        is_script_file = rel.startswith("scripts/")
+        # CI routing/scope scripts (scripts/ci_*.py) list repo paths in static
+        # routing tables rather than executing them; non-CI scripts under
+        # scripts/ may act as subprocess launchers imported by tests.
+        is_ci_routing_script = rel.startswith("scripts/ci_")
         if is_test_file and _removes_from_sys_modules(tree):
             sys_modules_mutators.add(rel)
         can_launch = False
         has_dynamic_import = False
-        if not is_test_file and not is_script_file:
+        if not is_test_file and not is_ci_routing_script:
             text_full = source.decode("utf-8", errors="ignore")
             can_launch = any(tok in text_full for tok in _LAUNCHER_CAPABILITY_TOKENS)
             has_dynamic_import = any(tok in text_full for tok in _DYNAMIC_IMPORT_TOKENS)
@@ -638,17 +644,16 @@ def _build_dependency_graphs(
                         and isinstance(nxt.value, str)
                     ):
                         resolved = _resolve_mod(nxt.value)
-                        exec_deps.update(resolved)
                         exact_target = module_to_file.get(nxt.value)
                         if exact_target is not None:
-                            explicit_exec_targets.add(exact_target)
+                            exec_deps.add(exact_target)
                         all_deps.update(resolved)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                # CI scripts (scripts/ci_*.py) list repo paths in static routing
-                # tables rather than importing/executing them; edits to scripts/
-                # always fail closed via ALWAYS_FULL_PREFIXES, and real imports
-                # in scripts/ are still tracked above.
-                if is_script_file:
+                # CI routing scripts (scripts/ci_*.py) list repo paths in static
+                # routing tables rather than importing/executing them; edits to
+                # scripts/ always fail closed via ALWAYS_FULL_PREFIXES, and real
+                # imports in scripts/ci_*.py are still tracked above.
+                if is_ci_routing_script:
                     continue
                 text = node.value
                 is_exec_str = can_launch and id(node) not in doc_ids
@@ -683,11 +688,9 @@ def _build_dependency_graphs(
                         all_deps.update(_resolve_mod(dotted))
                     if is_exec_str and "import " in text:
                         for inline_mod in _INLINE_IMPORT_RE.findall(text):
-                            resolved = _resolve_mod(inline_mod)
-                            exec_deps.update(resolved)
                             exact_target = module_to_file.get(inline_mod)
                             if exact_target is not None:
-                                explicit_exec_targets.add(exact_target)
+                                exec_deps.add(exact_target)
 
         if has_main:
             main_entrypoints.add(rel)
@@ -805,7 +808,6 @@ def _build_dependency_graphs(
         reverse_rt_imports=reverse_rt_imports,
         reverse_exec_refs=reverse_exec_refs,
         main_entrypoints=frozenset(main_entrypoints),
-        explicit_exec_targets=frozenset(explicit_exec_targets),
         sys_modules_mutating_tests=frozenset(sys_modules_mutating_tests),
     )
 
@@ -1319,11 +1321,15 @@ def select_unit_tests(
                         )
                         exec_targets = {cur_seed}
                         for caller in sorted(rt_callers):
-                            if caller in _TOP_LEVEL_APP_ENTRYPOINTS:
+                            if (
+                                caller in _TOP_LEVEL_APP_ENTRYPOINTS
+                                or caller.startswith("scripts/")
+                                or PurePosixPath(caller).name == "__init__.py"
+                            ):
                                 continue
                             is_exec_target = (
                                 caller in graphs.main_entrypoints
-                                or caller in graphs.explicit_exec_targets
+                                or caller in graphs.reverse_exec_refs
                             )
                             if is_exec_target:
                                 exec_targets.add(caller)
