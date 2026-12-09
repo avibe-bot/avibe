@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import lzma
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -388,7 +390,16 @@ def download_and_extract_artifact(
                 return None, f"uncompressed artifact JSON exceeds limit ({target_info.file_size} bytes)"
             with zf.open(target_info, "r") as member:
                 data = member.read(MAX_JSON_BYTES + 1)
-    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        lzma.LZMAError,
+        EOFError,
+        OSError,
+        RuntimeError,
+        ValueError,
+    ) as exc:
         return None, f"corrupt artifact zip ({type(exc).__name__})"
 
     if len(data) > MAX_JSON_BYTES:
@@ -562,7 +573,7 @@ def fetch_runtime_map(
             f"drifted={len(selected_drifted)}, bounded={len(validated['module_to_tests'])}, "
             f"unbounded={len(unbounded_set)})",
         )
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+    except Exception as exc:
         _remove_if_exists(out_path)
         return False, f"unexpected error ({type(exc).__name__})"
 

@@ -1226,8 +1226,17 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     assert "does not match workflow run head_sha" in msg_prov
     assert not out_path.exists()
 
-    # 4. Corrupt zip & zip-slip member fail closed.
-    for bad_zip in (b"not-a-zip", _make_artifact_zip(valid_payload, member_name="../escape.json")):
+    # 4. Corrupt zip, corrupted DEFLATE payload (zlib.error), & zip-slip member all fail closed.
+    deflated_corrupt = bytearray(zip_ok)
+    # Corrupt compressed DEFLATE stream inside the member payload while keeping ZIP headers readable.
+    local_header_end = 30 + len("python-tia-runtime-map.json")
+    deflated_corrupt[local_header_end] ^= 0xFF
+    deflated_corrupt[local_header_end + 1] ^= 0xFF
+    for bad_zip in (
+        b"not-a-zip",
+        bytes(deflated_corrupt),
+        _make_artifact_zip(valid_payload, member_name="../escape.json"),
+    ):
         zip_override["2001"] = bad_zip
         ok_bad, _ = fetch_tia_map.fetch_runtime_map(
             repo="avibe-bot/avibe",
@@ -1409,3 +1418,63 @@ def test_runtime_map_propagates_drift_through_shared_test_helpers(tmp_path: Path
     )
     assert overflow_plan.mode == "full"
     assert f"> {MAX_UNMEASURED_TESTS}" in overflow_plan.reason
+
+
+def test_runtime_map_preserves_uninstrumented_subprocess_callers(tmp_path: Path) -> None:
+    """Codex P1 regression: measured tests launching subprocesses with stripped env/PYTHONPATH or -I stay covered."""
+    repo, fanout_tests = _make_fanout_repo(tmp_path)
+    _write(repo, "core/cli_entry.py", "from core.bounded_target import VAL\nprint(VAL)\n")
+    _write(
+        repo,
+        "tests/test_subproc_custom_env.py",
+        "import subprocess, sys\n"
+        "def run_isolated_cli():\n"
+        "    return subprocess.run([sys.executable, '-m', 'core.cli_entry'], env={'PYTHONPATH': '.'})\n"
+        "def test_cli_subproc():\n"
+        "    assert run_isolated_cli is not None\n",
+    )
+    _write(
+        repo,
+        "tests/test_subproc_helper_importer.py",
+        "from tests.test_subproc_custom_env import run_isolated_cli\n"
+        "def test_via_subproc_helper():\n"
+        "    assert run_isolated_cli is not None\n",
+    )
+    _write(
+        repo,
+        "tests/test_subproc_isolated_flag.py",
+        "import subprocess, sys\n"
+        "def test_isolated_flag():\n"
+        "    cmd = [sys.executable, '-I', 'core/cli_entry.py']\n"
+        "    assert cmd[1] == '-I'\n",
+    )
+    _write(
+        repo,
+        "tests/test_unrelated_subproc_env.py",
+        "import subprocess, sys\n"
+        "def test_other():\n"
+        "    assert subprocess.run is not None and {'env': {}} is not None\n",
+    )
+    discovered = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+    rt_map = _make_runtime_map(
+        discovered,
+        {"core/bounded_target.py": ["tests/test_runtime_hit.py"]},
+        unbounded=["core/hub.py"],
+        source_commit="c" * 40,
+    )
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/bounded_target.py"),
+        repo_root=repo,
+        runtime_map=rt_map,
+    )
+    assert plan.mode == "selected", plan.reason
+    selected = set(plan.selected_files)
+    assert "tests/test_runtime_hit.py" in selected
+    assert "tests/test_subproc_custom_env.py" in selected
+    assert "tests/test_subproc_helper_importer.py" in selected
+    assert "tests/test_subproc_isolated_flag.py" in selected
+    assert "tests/test_unrelated_subproc_env.py" not in selected
+    assert not (selected & set(fanout_tests))

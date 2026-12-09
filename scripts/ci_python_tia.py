@@ -592,6 +592,35 @@ _EPHEMERAL_LOADER_NAMES = frozenset({
     "run_path",
     "run_module",
 })
+_SUBPROCESS_EXEC_NAMES = frozenset({
+    "Popen",
+    "create_subprocess_exec",
+    "create_subprocess_shell",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+})
+_TELEMETRY_BYPASS_FLAGS = frozenset({"-I", "-S", "-E"})
+_TELEMETRY_BYPASS_SHELL_FLAG_RE = re.compile(r"(?:^|\s)-[ISE](?:\s|$)")
+_TELEMETRY_BYPASS_ENV_TOKENS = (
+    "PYTHONPATH",
+    "PYTHONNOUSERSITE",
+    "CI_TEST_METRICS",
+    "AVIBE_CI_METRICS",
+)
 
 
 def _is_sys_modules_attr(node: ast.AST) -> bool:
@@ -645,6 +674,45 @@ def _has_ephemeral_module_loader(tree: ast.AST) -> bool:
     return False
 
 
+def _has_subprocess_telemetry_bypass(tree: ast.AST, *, include_custom_env: bool) -> bool:
+    """Return True if AST can spawn Python subprocesses bypassing sitecustomize telemetry.
+
+    Child Python telemetry relies on inherited `PYTHONPATH` and collector env vars.
+    Tests that pass a custom/stripped `env=...` to subprocesses, use `os.exec*`/`os.spawn*`,
+    modify `PYTHONPATH`/`PYTHONNOUSERSITE`/telemetry env vars, or invoke Python with
+    `-I`/`-S`/`-E` can execute repo modules unrecorded by the runtime map.
+    """
+    has_subprocess_api = False
+    has_env_kw = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name == "subprocess" for alias in node.names):
+                has_subprocess_api = True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "subprocess":
+                has_subprocess_api = True
+            if any(alias.name in _SUBPROCESS_EXEC_NAMES for alias in node.names):
+                has_subprocess_api = True
+                if any(alias.name.startswith(("exec", "spawn")) for alias in node.names):
+                    return True
+        elif isinstance(node, ast.Attribute) and node.attr in _SUBPROCESS_EXEC_NAMES:
+            has_subprocess_api = True
+            if node.attr.startswith(("exec", "spawn")):
+                return True
+        elif isinstance(node, ast.Call):
+            if any(kw.arg == "env" for kw in node.keywords):
+                has_env_kw = True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+            if text in _TELEMETRY_BYPASS_FLAGS:
+                return True
+            if any(token in text for token in _TELEMETRY_BYPASS_ENV_TOKENS):
+                return True
+            if "python" in text.lower() and _TELEMETRY_BYPASS_SHELL_FLAG_RE.search(text):
+                return True
+    return include_custom_env and has_subprocess_api and has_env_kw
+
+
 def _analyze_repo_python_graph(
     repo_root: Path,
     *,
@@ -681,12 +749,16 @@ def _analyze_repo_python_graph(
 
     reverse: dict[str, set[str]] = {}
     test_import_reverse: dict[str, set[str]] = {}
-    ephemeral_loaders: set[str] = set()
+    incomplete_telemetry_files: set[str] = set()
     for rel in py_files:
         source = (repo_root / rel).read_bytes()
         tree = ast.parse(source, filename=rel)
-        if _has_ephemeral_module_loader(tree):
-            ephemeral_loaders.add(rel)
+        is_test_tree = rel.startswith("tests/")
+        if _has_ephemeral_module_loader(tree) or _has_subprocess_telemetry_bypass(
+            tree,
+            include_custom_env=is_test_tree,
+        ):
+            incomplete_telemetry_files.add(rel)
         deps: set[str] = set()
         import_deps: set[str] = set()
         for node in ast.walk(tree):
@@ -744,7 +816,7 @@ def _analyze_repo_python_graph(
             for target in import_deps:
                 if target.startswith("tests/"):
                     test_import_reverse.setdefault(target, set()).add(rel)
-    return reverse, test_import_reverse, frozenset(ephemeral_loaders)
+    return reverse, test_import_reverse, frozenset(incomplete_telemetry_files)
 
 
 def build_reverse_dependency_graph(
@@ -1029,8 +1101,9 @@ def select_unit_tests(
                     # 1. Bounded runtime test set (covers parent + child subprocesses on master)
                     # 2. Direct static test importers & string-literal/path/basename references
                     # 3. Static reverse closure over unmeasured/drifted tests & their test importers (<= 20)
-                    # 4. Static reverse closure over tests using ephemeral sys.modules/spec/runpy loaders
-                    # 5. Runtime test sets of drifted bounded non-test or ephemeral-loader dependents
+                    # 4. Static reverse closure over tests with incomplete runtime telemetry
+                    #    (sys.modules mutation, spec_from_file_location/runpy, custom-env/isolated subprocesses)
+                    # 5. Runtime test sets of drifted bounded non-test or incomplete-telemetry product dependents
                     selected.update(runtime_tests)
                     selected.update(f for f in reverse.get(prod, ()) if f in discovered_set)
                     selected.update(static_closure_prod & runtime_ctx.unmeasured_tests)
