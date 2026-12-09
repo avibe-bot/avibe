@@ -2264,7 +2264,12 @@ def _reduce_protocol_observation(
             )
             if source.protocol == "anthropic" else {}
         )
-        if source.protocol == "anthropic" and http_status in (200, 400, 404) and THREAD_UNSUPPORTED in projected_codes:
+        # The thread code is a protocol receipt, not a general Model Hub
+        # diagnostic code. Check the wire fact before the latter allowlist.
+        if (
+            source.protocol == "anthropic" and http_status in (200, 400, 404)
+            and THREAD_UNSUPPORTED in observation.error_code_candidates
+        ):
             observed_thread_fields["error_code"] = THREAD_UNSUPPORTED
         if observed_thread_fields.get("error_code") == THREAD_UNSUPPORTED:
             # The adapter gets a closed code in the Hub receipt. Do not store

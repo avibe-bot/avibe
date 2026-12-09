@@ -21,27 +21,41 @@ from tests.test_model_hub_l3 import InvokeHandle, LiveInvokeHandle, _outcome, _s
 from tests.test_model_hub_vibey_consumer import _vibey_service
 
 
-@pytest.mark.parametrize("first_status,plain_status", [(400, 200), (200, 200), (400, 400), (400, 503)])
-async def test_explicit_thread_rejection_round_trips_through_hub(tmp_path, first_status, plain_status):
+@pytest.mark.parametrize("refusal_form,plain_status", [
+    ("http_text", 200), ("stream_message", 200), ("stream_code", 200), ("http_text", 400), ("http_text", 503),
+])
+async def test_explicit_thread_rejection_round_trips_through_hub(tmp_path, refusal_form, plain_status):
     from types import SimpleNamespace
 
     from core.agent_core.ai.provider import ProviderError
     from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER, THREAD_UNSUPPORTED
-    from core.handlers.model_hub.stream_wire import ProtocolObservation
+    from core.handlers.model_hub.stream_wire import ProtocolObservation, ProtocolSSEState
     from vibe.model_hub_runtime.client import _reduce_protocol_observation
 
     primary = _source("src_primary01", "Claude", vendor="anthropic", protocol="anthropic", model_id="claude-test")
     success = SUCCESS.replace('"usage":{"input_tokens":1}', '"id":"msg_parent","usage":{"input_tokens":23000}')
+    if refusal_form == "http_text":
+        first_status = 400
+        observation = ProtocolObservation(outcome="failed_terminal", error_payload=UNSUPPORTED.encode())
+    else:
+        import json
+
+        first_status = 200
+        error = {"type": "invalid_request_error"}
+        if refusal_form == "stream_code":
+            error.update(code=THREAD_UNSUPPORTED, message="private stream detail")
+        else:
+            error["message"] = UNSUPPORTED
+        tracker = ProtocolSSEState("anthropic")
+        tracker.observe(f'event: error\ndata: {json.dumps({"type": "error", "error": error})}\n\n'.encode())
+        observation = tracker.terminal_observation()
     refusal = _reduce_protocol_observation(
-        ProtocolObservation(
-            outcome="failed_terminal",
-            error_payload=UNSUPPORTED.encode() if first_status == 400 else None,
-            error_message=UNSUPPORTED if first_status == 200 else None,
-        ),
+        observation,
         source=SimpleNamespace(source_id=primary.id, protocol="anthropic"),
         model_id="claude-test", http_status=first_status, stream_started=False,
     )
     assert dict(refusal.thread_error_fields)["error_code"] == THREAD_UNSUPPORTED
+    assert THREAD_UNSUPPORTED not in refusal.error_candidates
     assert refusal.upstream_detail is None
 
     def served():
@@ -63,7 +77,7 @@ async def test_explicit_thread_rejection_round_trips_through_hub(tmp_path, first
         req = replace(
             _request(messages=(first,)),
             endpoint=selection_from_hop(hop).endpoint,
-            thread_observation=ThreadObservation(f"hub-recovery-{first_status}-{plain_status}"),
+            thread_observation=ThreadObservation(f"hub-recovery-{refusal_form}-{plain_status}"),
         )
         events = [e async for e in adapter.stream(req, CancelToken())]
         assert isinstance(events[-1], Done)
