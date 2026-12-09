@@ -1544,6 +1544,7 @@ async def test_hfr_158_live_owner_release_rewinds_skipped_partition_rows(owner_k
         resume_continuation.set()
         owner_released.set()
         first_two_can_finish.set()
+        first_two_finished.set()
         await supervisor.stop()
 
 
@@ -1615,11 +1616,99 @@ async def test_hfr_158_owner_release_before_first_skip_requests_fresh_scan(fail_
         assert not registration.event.is_set()
         return_page.set()
         await asyncio.wait_for(all_processed.wait(), 5)
+        await asyncio.wait_for(asyncio.gather(*registration.workers.values()), 5)
         assert sorted(recovered) == [1, 2]
         assert fresh_scan_seen == [True, True]
+        assert not registration.workers
+        assert not registration.rewind_requested
+        assert not registration.rewind_after_partitions
+        assert not registration.event.is_set()
     finally:
         release_owner.set()
         return_page.set()
+        await supervisor.stop()
+
+
+@pytest.mark.anyio
+async def test_hfr_158_stale_item_does_not_block_free_item_on_same_page() -> None:
+    owner_entered = asyncio.Event()
+    release_owner = asyncio.Event()
+    owner_finished = asyncio.Event()
+    held_page_selected = asyncio.Event()
+    rewind_started = asyncio.Event()
+    return_held_page = threading.Event()
+    return_rewind_page = threading.Event()
+    free_processed = asyncio.Event()
+    fresh_processed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    processed: list[str] = []
+
+    class _MixedPage(RuntimeWorkHandler):
+        ready = False
+
+        def scan(self, *, limit, occupied, cursor):  # noqa: ANN001, ANN202
+            if not self.ready:
+                return [RuntimeWorkItem("session-a", "owner", cursor_key="00", rearm_after_process=False)], False
+            if cursor == "00":
+                page = [
+                    RuntimeWorkItem("session-a", "a-held", cursor_key="01", rearm_after_process=False),
+                    RuntimeWorkItem("session-b", "b", cursor_key="02", rearm_after_process=False),
+                ]
+                assert occupied == frozenset({"session-a"})
+                assert len(page) <= limit
+                loop.call_soon_threadsafe(held_page_selected.set)
+                assert return_held_page.wait(5)
+                return page, False
+            if cursor is None and "a-fresh" not in processed:
+                loop.call_soon_threadsafe(rewind_started.set)
+                assert return_rewind_page.wait(5)
+                # Same durable row as a-held, but observed after release.
+                return [RuntimeWorkItem("session-a", "a-fresh", cursor_key="01", rearm_after_process=False)], False
+            return [], False
+
+        async def process(self, item: RuntimeWorkItem) -> None:
+            observation = str(item.observation)
+            if observation == "owner":
+                owner_entered.set()
+                await release_owner.wait()
+                owner_finished.set()
+                return
+            processed.append(observation)
+            if observation == "b":
+                free_processed.set()
+            if observation == "a-fresh":
+                fresh_processed.set()
+
+    handler = _MixedPage()
+    lane = RuntimeWorkLane.RUN_CALLBACKS
+    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, lane_capacity=3, scan_page_size=2)
+    supervisor.register(lane, handler)
+    registration = supervisor._registrations[lane]
+    await supervisor.activate()
+    try:
+        await asyncio.wait_for(owner_entered.wait(), 5)
+        handler.ready = True
+        supervisor.notify(lane)
+        await asyncio.wait_for(held_page_selected.wait(), 5)
+        release_owner.set()
+        await asyncio.wait_for(owner_finished.wait(), 5)
+        assert not registration.workers
+        assert not registration.rewind_requested
+        assert not registration.event.is_set()
+        return_held_page.set()
+
+        # B must dispatch from the held page; it cannot wait for the rewind.
+        await asyncio.wait_for(free_processed.wait(), 5)
+        assert processed == ["b"]
+        await asyncio.wait_for(rewind_started.wait(), 5)
+        return_rewind_page.set()
+        await asyncio.wait_for(fresh_processed.wait(), 5)
+        await asyncio.wait_for(asyncio.gather(*registration.workers.values()), 5)
+        assert processed == ["b", "a-fresh"]
+    finally:
+        release_owner.set()
+        return_held_page.set()
+        return_rewind_page.set()
         await supervisor.stop()
 
 
