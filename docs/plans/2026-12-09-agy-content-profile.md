@@ -98,6 +98,12 @@ Validation:
 - Changing `agy-builtin-tools` changes the request shape; it requires a new
   conversation. Document this.
 
+Avibe enablement: Avibe renders the engine config, so it writes this block only
+when the owner marker `<state-dir>/enable-antigravity-content-profile` exists.
+The profile stays off otherwise. A running engine reads the marker on its next
+config render/restart. A UI/API toggle follows after the Vibey end-to-end test;
+`agy-user-information` remains reserved and is not rendered.
+
 ## 4. Request transformation
 
 Order (payload barrier): translator output -> envelope/profile -> content

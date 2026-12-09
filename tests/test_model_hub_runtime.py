@@ -11478,3 +11478,36 @@ def test_session_header_reaches_the_engine_only_for_opencode() -> None:
     for backend in ("claude", "codex", "vibey"):
         assert forwarded_caller_headers(backend) == FORWARDED_CALLER_HEADERS
     assert "x-session-id" not in FORWARDED_CALLER_HEADERS
+
+
+def test_antigravity_content_profile_is_opt_in(tmp_path: Path) -> None:
+    """The AGY content profile is off unless the engine config asks for it; when on, it also sets the CLI identity."""
+    store = EngineStateStore(tmp_path / "state")
+    instance_dir, runtime_secrets = store.prepare_instance("install-1")
+    common = dict(
+        host="127.0.0.1", port=18231, auth_dir=store.auth_dir,
+        runtime_secrets=runtime_secrets, sources=store.list_sources(), state_store=store,
+    )
+
+    off = instance_dir / "off.yaml"
+    write_engine_config(off, **common)
+    assert "oauth" not in yaml.safe_load(off.read_text())
+
+    on = instance_dir / "on.yaml"
+    write_engine_config(on, antigravity_content_profile=True, **common)
+    assert yaml.safe_load(on.read_text())["oauth"]["providers"]["antigravity"] == {
+        "client-profile": "cli",
+        "content-profile": "agy",
+        "agy-builtin-tools": "omit",
+        "agy-tool-catalog": "compact",
+    }
+
+
+def test_antigravity_content_profile_marker_is_the_owner_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(supervisor_module, "get_state_dir", lambda: tmp_path)
+    assert not supervisor_module.antigravity_content_profile_opted_in()
+
+    (tmp_path / "enable-antigravity-content-profile").touch()
+    assert supervisor_module.antigravity_content_profile_opted_in()
