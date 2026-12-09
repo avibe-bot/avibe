@@ -1074,12 +1074,16 @@ def _prepare_runtime_context(
             f"{len(unmeasured_tests)} unmeasured/drifted unit tests (> {MAX_UNMEASURED_TESTS})",
         )
 
+    # Retain ALL drifted non-test .py files here (including AST-signature-verified
+    # global invalidators): an unchanged import signature does not prove that a
+    # logic edit left runtime reachability of existing lazy imports unchanged.
+    # Bounded drifted callers therefore still union their runtime tests, while
+    # unbounded drifted callers in static_closure_prod still fail closed to full.
     drifted_non_test_py = frozenset(
         p
         for p in effective_drifted
         if p.endswith(".py")
         and not is_unit_test_path(p)
-        and p not in ast_verified_set
         and (repo_root / p).is_file()
     )
 

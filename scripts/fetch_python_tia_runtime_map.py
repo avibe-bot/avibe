@@ -763,27 +763,6 @@ def fetch_runtime_map(
                         f"global invalidator drifted between {drift_range}: {path} ({ast_reason})",
                     )
                 ast_verified_drifted.append(path)
-                continue
-
-            if (
-                is_ast_drift_verifiable_product_module(path, prefork_baseline=prefork_set)
-                and entry.status == "M"
-                and entry.old_mode == entry.new_mode
-                and ast_checked_count < MAX_AST_VERIFIED_FILES
-                and time.monotonic() < deadline
-            ):
-                ast_checked_count += 1
-                ast_ok, _ = verify_product_module_ast_drift(
-                    repo_root,
-                    selected_cand["head_sha"],
-                    effective_base,
-                    entry,
-                    prefork_baseline=prefork_set,
-                    pr_changed_paths=pr_changed_paths,
-                    timeout=_remaining(),
-                )
-                if ast_ok:
-                    ast_verified_drifted.append(path)
 
         ast_verified_sorted = sorted(ast_verified_drifted)
         enriched = dict(payload)

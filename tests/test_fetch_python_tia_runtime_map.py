@@ -491,30 +491,53 @@ def test_fetch_runtime_map_fails_closed_on_add_delete_rename_mode_change_syntax_
     git(repo, "checkout", "-q", default_branch)
 
 
-def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_unbounded_drift(
+def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_drift_and_lazy_reachability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End-to-end: drifted unbounded hub with identical AST signature unlocks 1-shard runtime TIA."""
+    """End-to-end: AST-verified global invalidator drift unlocks 1-shard TIA while preserving drifted-caller soundness."""
     repo = make_repo(tmp_path / "repo")
     write(repo, "core/__init__.py", "")
+    write(repo, "storage/__init__.py", "")
     write(repo, "core/bounded_leaf.py", "VAL = 1\n")
-    write(repo, "core/hub_controller.py", "from core.bounded_leaf import VAL\nLIMIT = 10\n")
-    write(repo, "core/bounded_peer.py", "from core.bounded_leaf import VAL\nPEER = 1\n")
+    write(repo, "core/hub_fanout.py", "from core.bounded_leaf import VAL\n")
+    write(repo, "core/unrelated_controller.py", "LIMIT = 10\n")
+    write(
+        repo,
+        "storage/lazy_caller.py",
+        "ENABLED = False\n"
+        "def helper():\n"
+        "    if not ENABLED:\n"
+        "        return 0\n"
+        "    from core.bounded_leaf import VAL\n"
+        "    return VAL\n",
+    )
     write(repo, "tests/test_runtime_hit.py", "def test_dyn():\n    assert True\n")
-    write(repo, "tests/test_peer_hit.py", "def test_peer():\n    assert True\n")
-    measured = ["tests/test_runtime_hit.py", "tests/test_peer_hit.py"]
+    write(repo, "tests/test_lazy_caller.py", "def test_caller():\n    assert True\n")
+    measured = ["tests/test_runtime_hit.py", "tests/test_lazy_caller.py"]
     for idx in range(MAX_SELECTED_FILES + 5):
         rel = f"tests/test_hub_{idx:03d}.py"
-        write(repo, rel, "from core.hub_controller import VAL\ndef test_h():\n    assert VAL\n")
+        write(repo, rel, "from core.hub_fanout import VAL\ndef test_h():\n    assert VAL\n")
         measured.append(rel)
     c1 = commit(repo)
 
-    # Master advances with value-only edits to BOTH unbounded core/hub_controller.py and bounded core/bounded_peer.py.
-    write(repo, "core/hub_controller.py", "from core.bounded_leaf import VAL\nLIMIT = 20\n")
-    write(repo, "core/bounded_peer.py", "from core.bounded_leaf import VAL\nPEER = 2\n")
+    # Master advances with value-only edits to:
+    # 1. Unbounded unrelated core/unrelated_controller.py (does not depend on bounded_leaf)
+    # 2. Bounded storage/lazy_caller.py (global invalidator via storage/ prefix) flipping ENABLED=False -> True
+    #    before an existing lazy import of core/bounded_leaf.py (Codex P1 regression).
+    write(repo, "core/unrelated_controller.py", "LIMIT = 20\n")
+    write(
+        repo,
+        "storage/lazy_caller.py",
+        "ENABLED = True\n"
+        "def helper():\n"
+        "    if not ENABLED:\n"
+        "        return 0\n"
+        "    from core.bounded_leaf import VAL\n"
+        "    return VAL\n",
+    )
     commit(repo)
 
-    # Synthetic PR modifies core/bounded_leaf.py (which statically fans out through core/hub_controller.py to >80 tests).
+    # Synthetic PR modifies core/bounded_leaf.py (which statically fans out through core/hub_fanout.py to >80 tests).
     event, merge_sha = synthetic_pr(repo, lambda r: write(r, "core/bounded_leaf.py", "VAL = 2\n"))
     base_sha = event["pull_request"]["base"]["sha"]
 
@@ -522,9 +545,9 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_unbounded_drif
         measured,
         {
             "core/bounded_leaf.py": ["tests/test_runtime_hit.py"],
-            "core/bounded_peer.py": ["tests/test_peer_hit.py"],
+            "storage/lazy_caller.py": ["tests/test_lazy_caller.py"],
         },
-        unbounded=["core/hub_controller.py"],
+        unbounded=["core/hub_fanout.py", "core/unrelated_controller.py"],
         source_commit=c1,
     )
     _stub_gh_api(monkeypatch, head_sha=c1, payload=payload)
@@ -540,8 +563,8 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_unbounded_drif
     assert ok is True, msg
     written = json.loads(out_path.read_text(encoding="utf-8"))
     assert written["fetch_context"]["ast_verified_drifted_files"] == [
-        "core/bounded_peer.py",
-        "core/hub_controller.py",
+        "core/unrelated_controller.py",
+        "storage/lazy_caller.py",
     ]
 
     # Run ci_scope.py end-to-end with the fetched runtime map!
@@ -568,9 +591,36 @@ def test_end_to_end_fetch_and_select_unit_tests_with_ast_verified_unbounded_drif
     outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
     assert outputs["unit_tia_mode"] == "selected", res.stdout
     assert json.loads(outputs["unit_shards"]) == [0]
-    # Because core/bounded_peer.py also had identical AST signature, it didn't drag in test_peer_hit.py!
-    assert json.loads(outputs["unit_tia_files"]) == ["tests/test_runtime_hit.py"]
+    # Codex P1 regression: storage/lazy_caller.py stays in drifted_non_test_py so its
+    # runtime tests (test_lazy_caller.py) are unioned alongside test_runtime_hit.py!
+    assert json.loads(outputs["unit_tia_files"]) == [
+        "tests/test_lazy_caller.py",
+        "tests/test_runtime_hit.py",
+    ]
     assert f"[runtime-map:{c1[:12]}]" in res.stdout
+
+    # If an UNBOUNDED module that DOES statically depend on core/bounded_leaf.py drifted
+    # (even with identical AST signature), select_unit_tests MUST still fail closed to full.
+    unbounded_dependent_map = {
+        **written,
+        "fetch_context": {
+            **written["fetch_context"],
+            "drifted_files": ["core/hub_fanout.py"],
+            "ast_verified_drifted_files": ["core/hub_fanout.py"],
+        },
+    }
+    full_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=scope_of([("M", "100644", "100644", "core/bounded_leaf.py")], True),
+        repo_root=repo,
+        runtime_map=unbounded_dependent_map,
+        expected_base_sha=base_sha,
+        require_verified_fetch=True,
+    )
+    assert full_plan.mode == "full"
+    assert "dependent core/hub_fanout.py of core/bounded_leaf.py is unbounded" in full_plan.reason
 
 
 def test_select_unit_tests_rejects_forged_ast_verified_fetch_context(tmp_path: Path) -> None:

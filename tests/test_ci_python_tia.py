@@ -1316,7 +1316,7 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     )
     assert ok_ast is True, msg_ast
     written_c3 = json.loads(out_path.read_text(encoding="utf-8"))
-    assert "core/shared_unbounded.py" in written_c3["fetch_context"]["ast_verified_drifted_files"]
+    assert written_c3["fetch_context"]["ast_verified_drifted_files"] == ["core/shared_unbounded.py"]
 
     # 6b. Import-edge drift in the same unbounded product module fails closed.
     write(repo, "core/shared_unbounded.py", "from core.leaf import X\nY = X + 2\n")
