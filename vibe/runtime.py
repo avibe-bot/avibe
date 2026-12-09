@@ -369,6 +369,10 @@ def get_restart_status_path() -> Path:
     return paths.get_runtime_restart_status_path()
 
 
+def get_storage_compact_result_path() -> Path:
+    return paths.get_state_dir() / "storage_compact_result.json"
+
+
 def service_credential_migration_ready() -> bool:
     """The lock owner is ready and its upgrade supervisor has finished confirming it.
 

@@ -1389,3 +1389,247 @@ def test_a_restart_from_outside_the_desktop_session_is_seeded_by_the_service_ins
         assert log.count("outside this Mac's desktop session") == (1 if case.warned else 0)
     assert warning.count("outside this Mac's desktop session") == (1 if case.warned else 0)
     assert ("Keychain" in warning) is case.warned
+
+
+def test_offline_action_allowlist_fails_closed(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+
+    with pytest.raises(ValueError, match="unsupported offline_action"):
+        restart_supervisor.schedule_restart(offline_action="rm_rf")
+
+    with pytest.raises(ValueError, match="unsupported offline_action"):
+        restart_supervisor._run_restart_job(
+            job_id="job-bad-action",
+            delay_seconds=0.0,
+            vibe_path=None,
+            trigger="storage_compact",
+            scope="all",
+            offline_action="arbitrary_shell",
+        )
+
+    with pytest.raises(ValueError, match="unsupported offline_action"):
+        restart_supervisor.schedule_handed_over_restart(
+            {
+                "delay_seconds": 0.5,
+                "trigger": "storage_compact",
+                "scope": "all",
+                "prepare_show_runtime": False,
+                "generation": "gen-1",
+                "offline_action": "unknown_action",
+            }
+        )
+
+    with pytest.raises(ValueError, match="requires scope='all'"):
+        restart_supervisor.schedule_restart(scope="service", offline_action="storage_compact")
+
+
+def test_schedule_restart_wires_offline_action_arg(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    calls = {}
+
+    class Lock:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
+    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "atomic_upgrade_lock", Lock)
+    monkeypatch.setattr(restart_supervisor, "outside_desktop_session", lambda: False)
+
+    def fake_popen(command, **kwargs):
+        calls["command"] = command
+        return SimpleNamespace(pid=45999)
+
+    monkeypatch.setattr(restart_supervisor.subprocess, "Popen", fake_popen)
+
+    result = restart_supervisor.schedule_restart(
+        delay_seconds=0.5,
+        vibe_path="/bin/vibe",
+        trigger="storage_compact",
+        scope="all",
+        offline_action="storage_compact",
+    )
+
+    assert result["offline_action"] == "storage_compact"
+    idx = calls["command"].index("--offline-action")
+    assert calls["command"][idx + 1] == "storage_compact"
+    persisted = runtime.read_json(runtime.get_restart_status_path())
+    assert persisted["offline_action"] == "storage_compact"
+
+    ran = {}
+    monkeypatch.setattr(restart_supervisor, "_run_restart_job", lambda **kwargs: ran.update(kwargs) or 0)
+    assert restart_supervisor.main(calls["command"][2:]) == 0
+    assert ran["offline_action"] == "storage_compact"
+
+
+def test_run_restart_job_storage_compact_order_and_vacuum_upgrade(monkeypatch, tmp_path):
+    import contextlib
+    import sqlite3
+    import stat
+
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    ensure_sqlite_state()
+    db_path = paths.get_sqlite_state_path()
+
+    # Force DB into auto_vacuum=NONE (0) to prove offline compaction upgrades it to INCREMENTAL (2).
+    raw = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        raw.execute("PRAGMA auto_vacuum = NONE")
+        raw.execute("VACUUM")
+        assert int(raw.execute("PRAGMA auto_vacuum").fetchone()[0]) == 0
+    finally:
+        raw.close()
+
+    events: list[str] = []
+
+    def fake_stop_runtime(stop_ui=True, runtime_ids=frozenset()):
+        assert stop_ui is True
+        events.append("stop_runtime")
+        return True, {}, 0.01, None, True, 0.01
+
+    def fake_wait_lock_release():
+        events.append("wait_lock_release")
+        return True
+
+    @contextlib.contextmanager
+    def fake_offline_maintenance():
+        events.append("offline_maintenance_enter")
+        try:
+            yield
+        finally:
+            events.append("offline_maintenance_exit")
+
+    def fake_start_runtime(start_ui=True, **kwargs):
+        events.append("start_runtime")
+        runtime.write_status("running", "pid=222", 222, 333)
+        return restart_supervisor.StartedRuntime(222, 333)
+
+    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "desktop_caller_provenance", lambda: frozenset())
+    monkeypatch.setattr(runtime, "desktop_provenance_refusal", lambda **kwargs: None)
+    monkeypatch.setattr(restart_supervisor, "_carry_desktop_identity", lambda: "without a desktop identity")
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", fake_stop_runtime)
+    monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", fake_wait_lock_release)
+    monkeypatch.setattr(runtime, "offline_maintenance", fake_offline_maintenance)
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", fake_start_runtime)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in {222, 333})
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: True)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, **kwargs: pid)
+    monkeypatch.setattr(runtime, "claim_ready_service", lambda pid, **kwargs: None)
+    monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *args, **kwargs: None)
+    monkeypatch.setattr("vibe.desktop_backends.reap_abandoned_desktop_backend_installs", lambda *args: True)
+
+    code = restart_supervisor._run_restart_job(
+        job_id="job-compact-ok",
+        delay_seconds=0.0,
+        vibe_path=None,
+        trigger="storage_compact",
+        scope="all",
+        offline_action="storage_compact",
+    )
+
+    assert code == 0
+    assert events == [
+        "stop_runtime",
+        "wait_lock_release",
+        "offline_maintenance_enter",
+        "offline_maintenance_exit",
+        "start_runtime",
+    ]
+
+    raw_after = sqlite3.connect(str(db_path))
+    try:
+        assert int(raw_after.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2
+    finally:
+        raw_after.close()
+
+    restart_status = runtime.read_json(runtime.get_restart_status_path())
+    assert restart_status["state"] == "succeeded"
+    assert restart_status["ok"] is True
+    assert "offline_compact_seconds" in restart_status["stage_durations"]
+    compact_result = restart_status["compact_result"]
+    assert compact_result["ok"] is True
+    assert compact_result["status"] == "succeeded"
+    assert compact_result["job_id"] == "job-compact-ok"
+    assert compact_result["auto_vacuum_after"] == "INCREMENTAL"
+    assert isinstance(compact_result["before_bytes"], int) and compact_result["before_bytes"] > 0
+    assert isinstance(compact_result["after_bytes"], int) and compact_result["after_bytes"] > 0
+    assert compact_result["freed_bytes"] >= 0
+
+    result_path = runtime.get_storage_compact_result_path()
+    assert result_path.exists()
+    assert stat.S_IMODE(result_path.stat().st_mode) == 0o600
+    assert runtime.read_json(result_path) == compact_result
+
+
+def test_run_restart_job_storage_compact_failure_still_restarts_runtime(monkeypatch, tmp_path):
+    import contextlib
+
+    from storage import sqlite_slimming
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    ensure_sqlite_state()
+
+    started_calls: list[str] = []
+
+    @contextlib.contextmanager
+    def fake_offline_maintenance():
+        yield
+
+    def failing_run_slim(*args, **kwargs):
+        raise RuntimeError("simulated disk full during VACUUM")
+
+    def fake_start_runtime(start_ui=True, **kwargs):
+        started_calls.append("started")
+        runtime.write_status("running", "pid=222", 222, 333)
+        return restart_supervisor.StartedRuntime(222, 333)
+
+    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "desktop_caller_provenance", lambda: frozenset())
+    monkeypatch.setattr(runtime, "desktop_provenance_refusal", lambda **kwargs: None)
+    monkeypatch.setattr(restart_supervisor, "_carry_desktop_identity", lambda: "without a desktop identity")
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda **kwargs: (True, {}, 0.01, None, True, 0.01))
+    monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
+    monkeypatch.setattr(runtime, "offline_maintenance", fake_offline_maintenance)
+    monkeypatch.setattr(sqlite_slimming, "run_slim", failing_run_slim)
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", fake_start_runtime)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in {222, 333})
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: True)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, **kwargs: pid)
+    monkeypatch.setattr(runtime, "claim_ready_service", lambda pid, **kwargs: None)
+    monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *args, **kwargs: None)
+    monkeypatch.setattr("vibe.desktop_backends.reap_abandoned_desktop_backend_installs", lambda *args: True)
+
+    code = restart_supervisor._run_restart_job(
+        job_id="job-compact-fail",
+        delay_seconds=0.0,
+        vibe_path=None,
+        trigger="storage_compact",
+        scope="all",
+        offline_action="storage_compact",
+    )
+
+    assert code == 0
+    assert started_calls == ["started"]
+    restart_status = runtime.read_json(runtime.get_restart_status_path())
+    assert restart_status["state"] == "succeeded"
+    compact_result = restart_status["compact_result"]
+    assert compact_result["ok"] is False
+    assert compact_result["status"] == "failed"
+    assert compact_result["job_id"] == "job-compact-fail"
+    assert "simulated disk full during VACUUM" in compact_result["error"]
+    assert runtime.read_json(runtime.get_storage_compact_result_path()) == compact_result

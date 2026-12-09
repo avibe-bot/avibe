@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import math
 import os
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
@@ -73,6 +74,161 @@ _HANDED_OVER_NOTE = "scheduled by the running service for a caller outside the d
 # A trigger is a label recorded with the job. A request's becomes one argument
 # of the job's command, so it has to look like a label there too.
 _TRIGGER_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_ALLOWED_OFFLINE_ACTIONS = frozenset({"storage_compact"})
+
+
+def _validate_offline_action(offline_action: object, *, scope: str = "all") -> str | None:
+    """Strictly allowlist offline actions executed while the runtime is stopped."""
+    if offline_action is None:
+        return None
+    if not isinstance(offline_action, str) or offline_action not in _ALLOWED_OFFLINE_ACTIONS:
+        raise ValueError(f"unsupported offline_action: {offline_action!r}")
+    if offline_action == "storage_compact" and scope != "all":
+        raise ValueError("offline_action 'storage_compact' requires scope='all'")
+    return offline_action
+
+
+def _run_offline_storage_compact(*, job_id: str, write: Callable[[str], None]) -> dict:
+    """Run offline SQLite slimming + VACUUM while holding the exclusive service lock.
+
+    Always returns a structured ``compact_result`` dict and persists it atomically
+    to ``runtime.get_storage_compact_result_path()`` (mode 0600). Exceptions are
+    caught and recorded so the restart supervisor always proceeds to bring the
+    service and Web UI back online.
+    """
+    from storage import sqlite_slimming
+    from storage.db import create_sqlite_engine
+
+    started_at = time.monotonic()
+    db_path = paths.get_sqlite_state_path()
+    try:
+        before_bytes = db_path.stat().st_size if db_path.exists() else 0
+    except OSError:
+        before_bytes = 0
+    after_bytes: int | None = None
+    auto_vacuum_after: str | None = None
+
+    try:
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(runtime.offline_maintenance())
+            try:
+                before_bytes = db_path.stat().st_size if db_path.exists() else 0
+            except OSError:
+                before_bytes = 0
+            if not db_path.exists():
+                compact_result = {
+                    "ok": True,
+                    "status": "succeeded",
+                    "job_id": job_id,
+                    "before_bytes": 0,
+                    "after_bytes": 0,
+                    "freed_bytes": 0,
+                    "auto_vacuum_after": None,
+                    "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
+                    "finished_at": _now_iso(),
+                    "error": None,
+                }
+            else:
+                engine = create_sqlite_engine(db_path=db_path, read_only=False)
+                # LIFO cleanup closes SQLite before offline_maintenance releases the lock.
+                stack.callback(engine.dispose)
+                slim_result = sqlite_slimming.run_slim(engine, compact=True, db_path=db_path)
+                run_status = str(slim_result.get("status") or "")
+                compaction = slim_result.get("compaction")
+                compaction_dict = compaction if isinstance(compaction, dict) else {}
+                compaction_status = str(compaction_dict.get("status") or "")
+                raw_mode = compaction_dict.get("auto_vacuum_mode")
+                if isinstance(raw_mode, str) and raw_mode:
+                    auto_vacuum_after = raw_mode
+                if run_status != "ok":
+                    error_msg = f"offline storage slimming ended with status: {run_status or 'unknown'}"
+                    compact_result = {
+                        "ok": False,
+                        "status": "failed",
+                        "job_id": job_id,
+                        "before_bytes": before_bytes,
+                        "after_bytes": None,
+                        "freed_bytes": None,
+                        "auto_vacuum_after": auto_vacuum_after,
+                        "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
+                        "finished_at": _now_iso(),
+                        "error": error_msg,
+                    }
+                elif compaction_status in ("vacuumed", "skipped"):
+                    compact_result = {
+                        "ok": True,
+                        "status": "succeeded",
+                        "job_id": job_id,
+                        "before_bytes": before_bytes,
+                        "after_bytes": None,
+                        "freed_bytes": None,
+                        "auto_vacuum_after": auto_vacuum_after,
+                        "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
+                        "finished_at": _now_iso(),
+                        "error": None,
+                    }
+                else:
+                    reason = compaction_dict.get("reason") or compaction_status or "unknown"
+                    compact_result = {
+                        "ok": False,
+                        "status": "failed",
+                        "job_id": job_id,
+                        "before_bytes": before_bytes,
+                        "after_bytes": None,
+                        "freed_bytes": None,
+                        "auto_vacuum_after": auto_vacuum_after,
+                        "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
+                        "finished_at": _now_iso(),
+                        "error": f"offline compaction did not complete: {reason}",
+                    }
+        # Stat after ExitStack closes the engine so WAL truncation is reflected on disk.
+        if db_path.exists():
+            try:
+                after_bytes = db_path.stat().st_size
+            except OSError:
+                after_bytes = None
+        if compact_result["after_bytes"] is None and after_bytes is not None:
+            compact_result["after_bytes"] = after_bytes
+            compact_result["freed_bytes"] = max(0, before_bytes - after_bytes)
+        compact_result["duration_seconds"] = _rounded_seconds(time.monotonic() - started_at)
+        compact_result["finished_at"] = _now_iso()
+    except Exception as exc:  # noqa: BLE001 - compaction failure must never prevent restart recovery
+        logger.warning("Offline storage compaction failed for job %s: %s", job_id, exc, exc_info=True)
+        try:
+            after_bytes = db_path.stat().st_size if db_path.exists() else None
+        except OSError:
+            after_bytes = None
+        compact_result = {
+            "ok": False,
+            "status": "failed",
+            "job_id": job_id,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "freed_bytes": max(0, before_bytes - after_bytes) if after_bytes is not None else None,
+            "auto_vacuum_after": auto_vacuum_after,
+            "duration_seconds": _rounded_seconds(time.monotonic() - started_at),
+            "finished_at": _now_iso(),
+            "error": str(exc),
+        }
+
+    result_path = runtime.get_storage_compact_result_path()
+    try:
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        runtime.write_json(result_path, compact_result)
+    except OSError as exc:
+        write(f"failed to persist storage compact result to {result_path}: {exc}")
+
+    if compact_result["ok"]:
+        write(
+            "offline storage compaction succeeded "
+            f"before_bytes={compact_result['before_bytes']} "
+            f"after_bytes={compact_result['after_bytes']} "
+            f"freed_bytes={compact_result['freed_bytes']} "
+            f"auto_vacuum_after={compact_result['auto_vacuum_after']}"
+        )
+    else:
+        write(f"offline storage compaction failed (continuing startup): {compact_result['error']}")
+    return compact_result
 
 
 class StartedRuntime(NamedTuple):
@@ -417,7 +573,9 @@ def _run_restart_job(
     trigger: str,
     scope: str = "all",
     prepare_show_runtime: bool = False,
+    offline_action: str | None = None,
 ) -> int:
+    validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     # "service": restart only the service process, leaving the Web UI process
     # running (a config change shouldn't tear down the open Web UI). "all"
     # (default, e.g. CLI `vibe restart` / upgrades) restarts both.
@@ -473,6 +631,8 @@ def _run_restart_job(
             "created_at": _now_iso(),
             "stage_durations": stage_durations,
         }
+        if validated_offline_action is not None:
+            payload["offline_action"] = validated_offline_action
         if trigger == "upgrade":
             from vibe import __version__
 
@@ -546,6 +706,19 @@ def _run_restart_job(
             mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
             return fail("service lock did not release after stopping runtime", 2, started_at=restart_started_at)
         mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
+
+        if validated_offline_action == "storage_compact":
+            compact_started_at = time.monotonic()
+            payload["stage"] = "compacting"
+            payload["detail"] = "compacting database"
+            _write_status(payload)
+            runtime.write_status("restarting", "compacting database", None, None)
+            write("running offline storage compaction")
+            compact_result = _run_offline_storage_compact(job_id=job_id, write=write)
+            payload["compact_result"] = compact_result
+            payload.pop("stage", None)
+            payload.pop("detail", None)
+            mark_duration("offline_compact_seconds", compact_started_at)
 
         if outcome := payload.get("upgrade_result"):
             # The old runtime has stopped; no successor is confirmed yet.
@@ -762,16 +935,20 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
         or identity.get("desktop_runtime_id") is not None
     ):
         return None
-    payload = internal_client.schedule_restart_sync(
-        {
-            "delay_seconds": arguments["delay_seconds"],
-            "trigger": arguments["trigger"],
-            "scope": arguments["scope"],
-            "prepare_show_runtime": arguments["prepare_show_runtime"],
-            "generation": generation,
-        }
-    )
+    handover_request = {
+        "delay_seconds": arguments["delay_seconds"],
+        "trigger": arguments["trigger"],
+        "scope": arguments["scope"],
+        "prepare_show_runtime": arguments["prepare_show_runtime"],
+        "generation": generation,
+    }
+    requested_offline_action = arguments.get("offline_action")
+    if requested_offline_action is not None:
+        handover_request["offline_action"] = requested_offline_action
+    payload = internal_client.schedule_restart_sync(handover_request)
     if payload is None:
+        return None
+    if requested_offline_action is not None and payload.get("offline_action") != requested_offline_action:
         return None
     return {**payload, "handed_over": True}
 
@@ -786,6 +963,7 @@ def schedule_restart(
     python_executable: str | None = None,
     source_checkout: Path | None = None,
     try_activation: bool = False,
+    offline_action: str | None = None,
 ) -> dict:
     """Serialize restart seeding with staged install activation.
 
@@ -798,6 +976,7 @@ def schedule_restart(
     """
     from storage.migrations import guard_source_checkout_default_state_bootstrap
 
+    validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     guard_source_checkout_default_state_bootstrap()
     arguments = {
         "delay_seconds": delay_seconds,
@@ -806,6 +985,7 @@ def schedule_restart(
         "scope": scope,
         "prepare_show_runtime": prepare_show_runtime,
         "python_executable": python_executable,
+        "offline_action": validated_offline_action,
     }
     if source_checkout is not None:
         if (python_executable != sys.executable or source_checkout != runtime.get_project_root()
@@ -852,6 +1032,7 @@ def schedule_handed_over_restart(request: Mapping[str, object]) -> dict:
     scope = request.get("scope", "all")
     prepare_show_runtime = request.get("prepare_show_runtime", False)
     generation = request.get("generation")
+    offline_action = request.get("offline_action")
     if (
         isinstance(delay_seconds, bool)
         or not isinstance(delay_seconds, (int, float))
@@ -865,6 +1046,7 @@ def schedule_handed_over_restart(request: Mapping[str, object]) -> dict:
         or not generation
     ):
         raise ValueError("invalid restart request")
+    validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     launcher = get_running_vibe_path()
     if launcher is None or _job_generation(launcher, None) != generation:
         raise HandOverRefused("this service does not restart onto the requested install generation")
@@ -877,6 +1059,7 @@ def schedule_handed_over_restart(request: Mapping[str, object]) -> dict:
         prepare_show_runtime=prepare_show_runtime,
         python_executable=None,
         note=_HANDED_OVER_NOTE,
+        offline_action=validated_offline_action,
     )
 
 
@@ -890,12 +1073,14 @@ def _schedule_restart_locked(
     python_executable: str | None,
     note: str | None = None,
     source_checkout: Path | None = None,
+    offline_action: str | None = None,
 ) -> dict:
     """Spawn the detached restart job while the caller owns activation.
 
     ``note`` is recorded in the job's log: who seeded it, or what its service
     will be missing.
     """
+    validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     job_id = uuid.uuid4().hex[:12]
     invocation = (
         [python_executable, "-c", "from vibe.cli import main; main()", "restart"]
@@ -918,6 +1103,8 @@ def _schedule_restart_locked(
         command.extend(["--vibe-path", vibe_path])
     if prepare_show_runtime:
         command.append("--prepare-show-runtime")
+    if validated_offline_action is not None:
+        command.extend(["--offline-action", validated_offline_action])
     env = get_restart_environment(vibe_path=vibe_path)
     if python_executable:
         env = dict(os.environ if env is None else env)
@@ -945,6 +1132,8 @@ def _schedule_restart_locked(
         "error": None,
         "created_at": _now_iso(),
     }
+    if validated_offline_action is not None:
+        payload["offline_action"] = validated_offline_action
     if trigger == "upgrade":
         record_install_restart_locked(job_id=job_id)
         if outcome := install_restart_result(job_id):
@@ -994,6 +1183,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scope", default="all", choices=("all", "service"))
     parser.add_argument("--vibe-path")
     parser.add_argument("--prepare-show-runtime", action="store_true")
+    parser.add_argument("--offline-action", default=None, choices=sorted(_ALLOWED_OFFLINE_ACTIONS))
     # A released scheduler can replace the package before launching this parser.
     # Accept its retired rollback argv so the normal restart still runs, but do
     # not carry any of these values into job state or behavior.
@@ -1004,14 +1194,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rollback-python", help=argparse.SUPPRESS)
     parser.add_argument("--rollback-main", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    return _run_restart_job(
-        job_id=args.job_id,
-        delay_seconds=max(0.0, args.delay_seconds),
-        vibe_path=args.vibe_path,
-        trigger=args.trigger,
-        scope=args.scope,
-        prepare_show_runtime=args.prepare_show_runtime,
-    )
+    run_kwargs = {
+        "job_id": args.job_id,
+        "delay_seconds": max(0.0, args.delay_seconds),
+        "vibe_path": args.vibe_path,
+        "trigger": args.trigger,
+        "scope": args.scope,
+        "prepare_show_runtime": args.prepare_show_runtime,
+    }
+    if args.offline_action is not None:
+        run_kwargs["offline_action"] = args.offline_action
+    return _run_restart_job(**run_kwargs)
 
 
 if __name__ == "__main__":

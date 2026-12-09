@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import shutil
 import sqlite3
@@ -66,6 +67,8 @@ from storage.models import (
 )
 from storage.skill_catalogs import CatalogReferenceError
 
+logger = logging.getLogger(__name__)
+
 BATCH_ROWS = 500
 SCAN_ROWS = 2000
 ROWID_WINDOW = 5000
@@ -89,6 +92,9 @@ SLIM_CURSOR_KEY = "sqlite_slimming.cursor"
 
 VACUUM_FREE_SPACE_MARGIN_BYTES = 256 * 1024 * 1024
 INCREMENTAL_VACUUM_PAGES = 2000
+STATUS_SCAN_MAX_SECONDS = 3.0
+HEALTHY_RECLAIMABLE_THRESHOLD_BYTES = 50 * 1024 * 1024
+_LEGACY_INDEX_BYTES_PER_ROW_ESTIMATE = 64
 
 # Verified-orphan indexes left behind when ``background_runs`` was renamed to
 # ``agent_runs``. Never add ``ix_messages_session_created`` here: it is pinned
@@ -552,6 +558,101 @@ def _open_turn_session_ids(
             rows = conn.execute(stmt).scalars()
         found.update(str(sid) for sid in rows if sid)
     return found
+
+
+def count_running_agents(
+    conn: Connection,
+    *,
+    tables: Optional[set[str]] = None,
+    indexes: Optional[set[str]] = None,
+) -> int:
+    """Count distinct sessions with an active or waiting turn via partial indexes.
+
+    Strictly O(active) using ``uq_session_turns_live_session`` and
+    ``uq_session_turns_waiting_successor``; never scans ``agent_sessions`` or
+    ``agent_events``.
+    """
+    present_tables = tables if tables is not None else _existing_tables(conn)
+    return len(_open_turn_session_ids(conn, present_tables, indexes=indexes))
+
+
+def compact_disk_space_preflight(
+    db_path: Path,
+    *,
+    database_bytes: Optional[int] = None,
+    free_space_margin_bytes: int = VACUUM_FREE_SPACE_MARGIN_BYTES,
+    disk_usage: Optional[Callable[[str], Any]] = None,
+) -> dict[str, Any]:
+    """Check whether free disk space satisfies offline ``VACUUM`` requirements.
+
+    Shared by ``_offline_compact``, ``GET /api/storage/slim``, and
+    ``POST /api/storage/slim/compact`` so threshold calculations never drift.
+    """
+    if database_bytes is not None:
+        db_bytes = max(int(database_bytes), 0)
+    else:
+        try:
+            db_bytes = db_path.stat().st_size if db_path.exists() else 0
+        except OSError:
+            db_bytes = 0
+    wal_bytes = _wal_size(db_path)
+    effective_db_bytes = max(db_bytes, 1)
+    required_bytes = 2 * effective_db_bytes + wal_bytes + free_space_margin_bytes
+    _disk_usage = disk_usage or shutil.disk_usage
+    try:
+        free_bytes = int(_disk_usage(str(db_path.parent)).free)
+    except OSError:
+        return {
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "disk_free_bytes": None,
+            "disk_required_bytes": required_bytes,
+            "disk_sufficient": False,
+            "disk_shortfall_bytes": required_bytes,
+            "error": "free_space_unknown",
+        }
+    sufficient = free_bytes >= required_bytes
+    shortfall_bytes = max(0, required_bytes - free_bytes)
+    return {
+        "db_bytes": db_bytes,
+        "wal_bytes": wal_bytes,
+        "disk_free_bytes": free_bytes,
+        "disk_required_bytes": required_bytes,
+        "disk_sufficient": sufficient,
+        "disk_shortfall_bytes": shortfall_bytes,
+        "error": None,
+    }
+
+
+def _estimate_legacy_indexes_bytes(
+    conn: Connection,
+    tables: set[str],
+    orphans: list[str],
+    page_size: int,
+) -> int:
+    """O(1) estimate of disk space held by orphan legacy ``ix_background_runs_*`` indexes."""
+    if not orphans:
+        return 0
+    est_rows = 0
+    if _ORPHAN_LEGACY_INDEX_TABLE in tables:
+        min_rid, max_rid = _rowid_bounds(conn, _ORPHAN_LEGACY_INDEX_TABLE)
+        if max_rid > 0 and max_rid >= min_rid:
+            est_rows = max_rid - min_rid + 1
+    min_index_bytes = max(int(page_size or 0), 4096)
+    per_index_bytes = max(min_index_bytes, est_rows * _LEGACY_INDEX_BYTES_PER_ROW_ESTIMATE)
+    return len(orphans) * per_index_bytes
+
+
+def _strided_order(items: list[Any], *, groups: int = 8) -> list[Any]:
+    """Reorder items in round-robin strata so time-bounded scans sample evenly."""
+    count = len(items)
+    if count <= groups:
+        return items
+    step = max(1, count // groups)
+    ordered: list[Any] = []
+    for offset in range(step):
+        ordered.extend(items[offset::step])
+    return ordered
 
 
 def _latest_clean_compaction_info(
@@ -1056,11 +1157,29 @@ def plan_slim(
     *,
     inactive_background_days: int = DEFAULT_INACTIVE_BACKGROUND_DAYS,
     now: Optional[datetime] = None,
+    max_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Strictly read-only preview of reclaimable bytes, orphan indexes, and auto_vacuum."""
+    """Strictly read-only preview of reclaimable bytes, orphan indexes, and auto_vacuum.
+
+    When ``max_seconds`` is ``None`` (CLI default), performs a complete exact scan.
+    When ``max_seconds`` is set (e.g. HTTP status polling on a multi-GB database),
+    bounds scan wall-clock time using strided sampling and proportional estimation
+    so read requests never stall on gigabytes of ``content_json`` overflow pages.
+    """
     days = validate_inactive_background_days(inactive_background_days)
+    if max_seconds is not None and (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not math.isfinite(max_seconds)
+        or max_seconds < 0
+    ):
+        raise ValueError("max_seconds must be a finite non-negative number")
     cutoff = _cutoff_moment(days, now=now)
     cutoff_text = _iso(cutoff)
+    started = time.monotonic()
+    overall_deadline = started + float(max_seconds) if max_seconds is not None else None
+    pass_a_deadline = started + float(max_seconds) * 0.55 if max_seconds is not None else None
+    estimated = False
 
     with engine.connect() as conn:
         tables = _existing_tables(conn)
@@ -1069,22 +1188,54 @@ def plan_slim(
         orphans = _orphan_legacy_indexes_present(conn)
         backfill = _compact_backfill_status(conn, tables, indexes)
         last_run = get_last_run(conn)
+        running_agents_count = count_running_agents(conn, tables=tables, indexes=indexes)
+        legacy_indexes_bytes = _estimate_legacy_indexes_bytes(
+            conn, tables, orphans, int(stats.get("page_size") or 4096)
+        )
 
         # Pass A preview (bounded per eligible session via indexed keyset pagination).
         rules, _fork_watch = _compute_thinking_session_rules(conn, cutoff=cutoff, tables=tables, indexes=indexes)
         thinking_rows = 0
         thinking_bytes = 0
         thinking_sessions_with_hits = 0
-        for rule in rules:
-            session_hits = 0
-            for _row_id, content_json in _iter_thinking_candidates_readonly(conn, rule):
-                stripped = _strip_thinking_signatures_from_json(content_json)
-                if stripped is not None:
-                    session_hits += 1
-                    thinking_rows += 1
-                    thinking_bytes += stripped[1]
-            if session_hits > 0:
-                thinking_sessions_with_hits += 1
+        if rules:
+            ordered_rules = _strided_order(rules) if pass_a_deadline is not None else rules
+            scanned_rules = 0
+            pass_a_truncated = False
+            for rule in ordered_rules:
+                if pass_a_deadline is not None and time.monotonic() >= pass_a_deadline:
+                    pass_a_truncated = True
+                    break
+                session_hits = 0
+                rule_finished = True
+                for _row_id, content_json in _iter_thinking_candidates_readonly(
+                    conn, rule, deadline=pass_a_deadline
+                ):
+                    if pass_a_deadline is not None and time.monotonic() >= pass_a_deadline:
+                        rule_finished = False
+                        pass_a_truncated = True
+                        break
+                    stripped = _strip_thinking_signatures_from_json(content_json)
+                    if stripped is not None:
+                        session_hits += 1
+                        thinking_rows += 1
+                        thinking_bytes += stripped[1]
+                if session_hits > 0:
+                    thinking_sessions_with_hits += 1
+                if rule_finished:
+                    scanned_rules += 1
+                else:
+                    break
+            if pass_a_truncated and scanned_rules > 0 and scanned_rules < len(ordered_rules):
+                scale = len(ordered_rules) / scanned_rules
+                thinking_rows = round(thinking_rows * scale)
+                thinking_bytes = round(thinking_bytes * scale)
+                thinking_sessions_with_hits = min(
+                    len(ordered_rules), round(thinking_sessions_with_hits * scale)
+                )
+                estimated = True
+            elif pass_a_truncated:
+                estimated = True
 
         # Pass B preview (read-only scans in bounded chunks).
         cache_rows = 0
@@ -1096,19 +1247,30 @@ def plan_slim(
 
         if backfill["eligible"]:
             if "messages" in tables:
-                for _row_id, _sid, content_json in _iter_cache_baseline_candidates(conn):
-                    stripped = _strip_cache_baselines_from_json(content_json)
-                    if stripped is not None:
-                        cache_rows += 1
-                        cache_bytes += stripped[2]
+                pass_b1_deadline = (
+                    min(overall_deadline, time.monotonic() + float(max_seconds) * 0.30)
+                    if overall_deadline is not None and max_seconds is not None
+                    else None
+                )
+                cache_rows, cache_bytes, b1_estimated = _scan_cache_baseline_candidates(
+                    conn, deadline=pass_b1_deadline
+                )
+                if b1_estimated:
+                    estimated = True
             if backfill["skill_catalog_ready"] and "agent_events" in tables:
-                for _row_id, content_json in _iter_skill_catalog_candidates(conn):
+                for _row_id, content_json in _iter_skill_catalog_candidates(conn, deadline=overall_deadline):
+                    if overall_deadline is not None and time.monotonic() >= overall_deadline:
+                        estimated = True
+                        break
                     prepared = _prepare_skill_catalog_compaction(content_json)
                     if prepared is not None:
                         skill_rows += 1
                         skill_bytes += prepared[3]
             if backfill["vault_snapshot_ready"] and "vault_audit" in tables:
-                for _row_id, delivery_raw in _iter_vault_audit_candidates(conn):
+                for _row_id, delivery_raw in _iter_vault_audit_candidates(conn, deadline=overall_deadline):
+                    if overall_deadline is not None and time.monotonic() >= overall_deadline:
+                        estimated = True
+                        break
                     extracted = _extract_inline_vault_snapshot(delivery_raw)
                     if extracted is not None:
                         vault_rows += 1
@@ -1124,6 +1286,9 @@ def plan_slim(
         "compact_backfill_skip_reason": backfill["skip_reason"],
         **stats,
         "orphan_legacy_indexes": orphans,
+        "legacy_indexes_bytes": legacy_indexes_bytes,
+        "running_agents_count": running_agents_count,
+        "estimated": estimated,
         "categories": {
             "thinking_signatures": {
                 "eligible_sessions": thinking_sessions_with_hits,
@@ -1150,20 +1315,167 @@ def plan_slim(
     }
 
 
+def build_storage_status_snapshot(
+    engine: Engine,
+    db_path: Path,
+    *,
+    inactive_background_days: int = DEFAULT_INACTIVE_BACKGROUND_DAYS,
+    now: Optional[datetime] = None,
+    max_seconds: Optional[float] = STATUS_SCAN_MAX_SECONDS,
+    fast_only: bool = False,
+    disk_usage: Optional[Callable[[str], Any]] = None,
+    auto_slim_enabled: bool = True,
+) -> dict[str, Any]:
+    """Build the storage slimming status snapshot consumed by ``GET /api/storage/slim``.
+
+    When ``fast_only=True``, reads only O(1) SQLite PRAGMAs, orphan-index metadata,
+    ``state_meta`` last-run info, and O(active) ``session_turns`` counts without
+    touching ``messages`` or ``agent_events`` overflow pages.
+    """
+    if fast_only:
+        with engine.connect() as conn:
+            tables = _existing_tables(conn)
+            indexes = _existing_indexes(conn)
+            stats = _pragma_storage_stats(conn)
+            orphans = _orphan_legacy_indexes_present(conn)
+            last_run = get_last_run(conn)
+            running_agents_count = count_running_agents(conn, tables=tables, indexes=indexes)
+            legacy_indexes_bytes = _estimate_legacy_indexes_bytes(
+                conn, tables, orphans, int(stats.get("page_size") or 4096)
+            )
+        thinking_bytes = 0
+        thinking_rows = 0
+        backfill_bytes = 0
+        backfill_rows = 0
+    else:
+        plan = plan_slim(
+            engine,
+            inactive_background_days=inactive_background_days,
+            now=now,
+            max_seconds=max_seconds,
+        )
+        stats = {
+            "database_bytes": int(plan.get("database_bytes") or 0),
+            "reclaimable_freelist_bytes": int(plan.get("reclaimable_freelist_bytes") or 0),
+            "freelist_count": int(plan.get("freelist_count") or 0),
+            "auto_vacuum_mode": str(plan.get("auto_vacuum_mode") or "NONE"),
+        }
+        orphans = list(plan.get("orphan_legacy_indexes") or [])
+        last_run = plan.get("last_run")
+        running_agents_count = int(plan.get("running_agents_count") or 0)
+        legacy_indexes_bytes = int(plan.get("legacy_indexes_bytes") or 0)
+        categories = plan.get("categories") or {}
+        thinking = categories.get("thinking_signatures") or {}
+        cache = categories.get("cache_baselines") or {}
+        skills = categories.get("skill_catalogs") or {}
+        vault = categories.get("vault_audit_snapshots") or {}
+        thinking_bytes = int(thinking.get("reclaimable_bytes") or 0)
+        thinking_rows = int(thinking.get("eligible_rows") or 0)
+        backfill_bytes = (
+            int(cache.get("reclaimable_bytes") or 0)
+            + int(skills.get("reclaimable_bytes") or 0)
+            + int(vault.get("reclaimable_bytes") or 0)
+        )
+        backfill_rows = (
+            int(cache.get("eligible_rows") or 0)
+            + int(skills.get("eligible_rows") or 0)
+            + int(vault.get("eligible_rows") or 0)
+        )
+
+    try:
+        file_bytes = db_path.stat().st_size if db_path.exists() else 0
+    except OSError:
+        file_bytes = 0
+    db_bytes = file_bytes if file_bytes > 0 else int(stats.get("database_bytes") or 0)
+    preflight = compact_disk_space_preflight(
+        db_path,
+        database_bytes=db_bytes,
+        disk_usage=disk_usage,
+    )
+    freelist_bytes = int(stats.get("reclaimable_freelist_bytes") or 0)
+    freelist_count = int(stats.get("freelist_count") or 0)
+    auto_vacuum = str(stats.get("auto_vacuum_mode") or "NONE")
+
+    raw_breakdown = [
+        {"id": "thinking_signatures", "bytes": thinking_bytes, "count": thinking_rows},
+        {"id": "compact_backfill", "bytes": backfill_bytes, "count": backfill_rows},
+        {"id": "legacy_indexes", "bytes": legacy_indexes_bytes, "count": len(orphans)},
+        {"id": "freelist_pages", "bytes": freelist_bytes, "count": freelist_count},
+    ]
+    breakdown = sorted(
+        (entry for entry in raw_breakdown if entry["bytes"] > 0 or entry["count"] > 0),
+        key=lambda entry: (-entry["bytes"], entry["id"]),
+    )
+
+    reclaimable_bytes = thinking_bytes + backfill_bytes + legacy_indexes_bytes + freelist_bytes
+    estimated_after_bytes = max(0, db_bytes - reclaimable_bytes)
+    active_percent = (
+        max(0, min(100, round((estimated_after_bytes / db_bytes) * 100)))
+        if db_bytes > 0
+        else 100
+    )
+
+    last_run_at: Optional[str] = None
+    last_freed_bytes: Optional[int] = None
+    last_status: Optional[str] = None
+    if isinstance(last_run, dict):
+        raw_finished = last_run.get("finished_at")
+        if isinstance(raw_finished, str) and raw_finished:
+            last_run_at = raw_finished
+        raw_saved = last_run.get("saved_bytes")
+        if isinstance(raw_saved, int) and not isinstance(raw_saved, bool):
+            last_freed_bytes = raw_saved
+        raw_status = last_run.get("status")
+        if isinstance(raw_status, str) and raw_status:
+            last_status = raw_status
+        elif last_run_at is not None:
+            last_status = "ok"
+
+    return {
+        "db_bytes": db_bytes,
+        "wal_bytes": int(preflight["wal_bytes"]),
+        "freelist_bytes": freelist_bytes,
+        "auto_vacuum": auto_vacuum,
+        "reclaimable_bytes": reclaimable_bytes,
+        "estimated_after_bytes": estimated_after_bytes,
+        "active_percent": active_percent,
+        "disk_free_bytes": preflight["disk_free_bytes"],
+        "disk_required_bytes": int(preflight["disk_required_bytes"]),
+        "disk_sufficient": bool(preflight["disk_sufficient"]),
+        "disk_shortfall_bytes": int(preflight["disk_shortfall_bytes"]),
+        "running_agents_count": running_agents_count,
+        "breakdown": breakdown,
+        "orphan_legacy_indexes": orphans,
+        "auto_slim": {
+            "enabled": bool(auto_slim_enabled),
+            "last_run_at": last_run_at,
+            "last_freed_bytes": last_freed_bytes,
+            "last_status": last_status,
+        },
+    }
+
+
 def _rowid_bounds(conn: Connection, table_name: str) -> tuple[int, int]:
     """O(1) B-tree boundary seeks for ``rowid`` window pagination."""
-    assert table_name in {"agent_sessions", "messages", "vault_audit"}
+    assert table_name in {"agent_sessions", "agent_runs", "messages", "vault_audit"}
     min_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MIN(rowid), 0) FROM {table_name}").scalar() or 0)
     max_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MAX(rowid), 0) FROM {table_name}").scalar() or 0)
     return min_rid, max_rid
 
 
-def _iter_thinking_candidates_readonly(conn: Connection, rule: _SessionThinkingRule):
+def _iter_thinking_candidates_readonly(
+    conn: Connection,
+    rule: _SessionThinkingRule,
+    *,
+    deadline: Optional[float] = None,
+):
     """Yield ``(id, content_json)`` for one session via indexed keyset pagination."""
     last_created = ""
     last_id = ""
     last_seq = -1
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         chunk, last_created, last_id, last_seq, done = _fetch_thinking_chunk(
             conn,
             rule,
@@ -1174,6 +1486,50 @@ def _iter_thinking_candidates_readonly(conn: Connection, rule: _SessionThinkingR
         yield from chunk
         if done:
             break
+
+
+def _scan_cache_baseline_candidates(
+    conn: Connection,
+    *,
+    deadline: Optional[float] = None,
+) -> tuple[int, int, bool]:
+    """Scan ``messages`` for Pass B1 cache baselines in bounded ``rowid`` windows.
+
+    Returns ``(rows_count, reclaimable_bytes, estimated)``. When ``deadline`` is
+    set on a large table, visits windows in strided round-robin order and scales
+    proportionally if the time budget expires before all windows finish.
+    """
+    min_rid, max_rid = _rowid_bounds(conn, "messages")
+    if max_rid <= 0:
+        return 0, 0, False
+    windows: list[tuple[int, int]] = []
+    lo = max(min_rid - 1, 0)
+    while lo < max_rid:
+        hi = min(lo + ROWID_WINDOW, max_rid)
+        windows.append((lo, hi))
+        lo = hi
+    if not windows:
+        return 0, 0, False
+    ordered_windows = _strided_order(windows) if deadline is not None else windows
+    cache_rows = 0
+    cache_bytes = 0
+    scanned_windows = 0
+    truncated = False
+    for w_lo, w_hi in ordered_windows:
+        if deadline is not None and time.monotonic() >= deadline:
+            truncated = True
+            break
+        rows = conn.execute(text(_PASS_B1_CACHE_ROWID_SQL), {"lo": w_lo, "hi": w_hi}).all()
+        for _row_id, _session_id, content_json in rows:
+            stripped = _strip_cache_baselines_from_json(str(content_json))
+            if stripped is not None:
+                cache_rows += 1
+                cache_bytes += stripped[2]
+        scanned_windows += 1
+    if truncated and scanned_windows > 0 and scanned_windows < len(ordered_windows):
+        scale = len(ordered_windows) / scanned_windows
+        return round(cache_rows * scale), round(cache_bytes * scale), True
+    return cache_rows, cache_bytes, truncated
 
 
 def _iter_cache_baseline_candidates(conn: Connection):
@@ -1190,11 +1546,13 @@ def _iter_cache_baseline_candidates(conn: Connection):
         lo = hi
 
 
-def _iter_skill_catalog_candidates(conn: Connection):
+def _iter_skill_catalog_candidates(conn: Connection, *, deadline: Optional[float] = None):
     """Yield ``(id, content_json)`` using ``ix_agent_events_skill_created_id``."""
     last_created = ""
     last_id = ""
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         rows = conn.execute(
             text(_PASS_B2_SKILL_CATALOG_SQL),
             {"last_created": last_created, "last_id": last_id, "limit": SCAN_ROWS},
@@ -1208,13 +1566,15 @@ def _iter_skill_catalog_candidates(conn: Connection):
             break
 
 
-def _iter_vault_audit_candidates(conn: Connection):
+def _iter_vault_audit_candidates(conn: Connection, *, deadline: Optional[float] = None):
     """Yield ``(id, delivery)`` for inline ``proxied`` audit rows in bounded ``rowid`` windows."""
     min_rid, max_rid = _rowid_bounds(conn, "vault_audit")
     if max_rid <= 0:
         return
     lo = max(min_rid - 1, 0)
     while lo < max_rid:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         hi = min(lo + ROWID_WINDOW, max_rid)
         rows = conn.execute(text(_PASS_B3_VAULT_ROWID_SQL), {"lo": lo, "hi": hi}).all()
         for row_id, delivery_raw in rows:
@@ -1233,12 +1593,54 @@ class _RunState:
     cancel_event: Optional[threading.Event]
     max_scan_chunks: Optional[int] = None
     deadline_monotonic: Optional[float] = None
+    on_progress: Optional[Callable[[dict[str, Any]], None]] = None
     batches: int = 0
     scan_chunks: int = 0
+    freed_bytes: int = 0
+    current_stage: str = "initializing"
     last_lease_renew: float = field(default_factory=time.monotonic)
     cancelled: bool = False
     lease_lost: bool = False
     budget_reached: bool = False
+
+    def emit_progress(
+        self,
+        stage: Optional[str] = None,
+        *,
+        percent_override: Optional[int] = None,
+    ) -> None:
+        if stage is not None:
+            self.current_stage = stage
+        if self.on_progress is None:
+            return
+        batches_total = int(self.max_batches or 0)
+        if percent_override is not None:
+            percent = max(0, min(100, int(percent_override)))
+        elif batches_total > 0:
+            percent = max(0, min(99, round((self.batches / batches_total) * 100)))
+        else:
+            stage_defaults = {
+                "initializing": 0,
+                "thinking_signatures": 25,
+                "cache_baselines": 55,
+                "skill_catalogs": 70,
+                "vault_audit_snapshots": 80,
+                "incremental_vacuum": 90,
+                "compacting": 90,
+                "completed": 100,
+            }
+            percent = stage_defaults.get(self.current_stage, 0)
+        snapshot = {
+            "stage": self.current_stage,
+            "batches_done": self.batches,
+            "batches_total": batches_total,
+            "freed_bytes": self.freed_bytes,
+            "percent": percent,
+        }
+        try:
+            self.on_progress(snapshot)
+        except Exception:
+            logger.debug("Ignoring storage slimming progress callback error", exc_info=True)
 
     def stop_requested(self) -> bool:
         if self.lease_lost or self.cancelled or self.budget_reached:
@@ -1491,6 +1893,8 @@ def _flush_thinking_batch(
             state.last_lease_renew = time.monotonic()
     if not witness_invalidated:
         state.batches += 1
+        state.freed_bytes += saved_bytes
+        state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes, witness_invalidated
@@ -1657,6 +2061,8 @@ def _flush_cache_baseline_batch(
             ownership = False
         state.last_lease_renew = time.monotonic()
     state.batches += 1
+    state.freed_bytes += saved_bytes
+    state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
@@ -1780,6 +2186,8 @@ def _flush_skill_catalog_batch(
             ownership = False
         state.last_lease_renew = time.monotonic()
     state.batches += 1
+    state.freed_bytes += saved_bytes
+    state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
@@ -1900,6 +2308,8 @@ def _flush_vault_audit_batch(
             ownership = False
         state.last_lease_renew = time.monotonic()
     state.batches += 1
+    state.freed_bytes += saved_bytes
+    state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
@@ -2037,20 +2447,21 @@ def _offline_compact(
         return {"status": "deferred", "reason": "checkpoint_busy", "dropped_indexes": [], **stats}
 
     if db_path is not None:
-        database_bytes = max(stats["database_bytes"], 1)
-        _disk_usage = disk_usage or shutil.disk_usage
-        try:
-            free_bytes = _disk_usage(str(db_path.parent)).free
-        except OSError:
+        preflight = compact_disk_space_preflight(
+            db_path,
+            database_bytes=stats["database_bytes"],
+            free_space_margin_bytes=free_space_margin_bytes,
+            disk_usage=disk_usage,
+        )
+        if preflight["error"] == "free_space_unknown":
             return {"status": "deferred", "reason": "free_space_unknown", "dropped_indexes": [], **stats}
-        required = 2 * database_bytes + _wal_size(db_path) + free_space_margin_bytes
-        if free_bytes < required:
+        if not preflight["disk_sufficient"]:
             return {
                 "status": "deferred",
                 "reason": "insufficient_free_space",
                 "dropped_indexes": [],
-                "free_bytes": free_bytes,
-                "required_bytes": required,
+                "free_bytes": preflight["disk_free_bytes"],
+                "required_bytes": preflight["disk_required_bytes"],
                 **stats,
             }
 
@@ -2792,6 +3203,7 @@ def run_slim(
     max_scan_chunks: Optional[int] = None,
     max_seconds: Optional[float] = None,
     resumable: bool = False,
+    on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Run bounded, idempotent SQLite slimming passes serialized via ``state_meta``."""
     days = validate_inactive_background_days(inactive_background_days)
@@ -2842,6 +3254,7 @@ def run_slim(
         cancel_event=cancel_event,
         max_scan_chunks=max_scan_chunks,
         deadline_monotonic=deadline,
+        on_progress=on_progress,
     )
     try:
         if min_run_interval_seconds is not None:
@@ -2873,6 +3286,7 @@ def run_slim(
         if resumable:
             assert cursor is not None
             if cursor["phase"] == "pass_a" and not state.stop_requested():
+                state.emit_progress(stage="thinking_signatures")
                 res_a = _run_pass_a_resumable(
                     engine,
                     cursor["pass_a"],
@@ -2891,6 +3305,7 @@ def run_slim(
 
             if cursor["phase"] == "pass_b1" and not state.stop_requested():
                 if backfill["eligible"] and "messages" in tables:
+                    state.emit_progress(stage="cache_baselines")
                     res_b1 = _run_pass_b1_cache_baselines(
                         engine,
                         state,
@@ -2909,6 +3324,7 @@ def run_slim(
 
             if cursor["phase"] == "pass_b2" and not state.stop_requested():
                 if backfill["eligible"] and backfill["skill_catalog_ready"] and "agent_events" in tables:
+                    state.emit_progress(stage="skill_catalogs")
                     res_b2 = _run_pass_b2_skill_catalogs(
                         engine,
                         state,
@@ -2929,6 +3345,7 @@ def run_slim(
 
             if cursor["phase"] == "pass_b3" and not state.stop_requested():
                 if backfill["eligible"] and backfill["vault_snapshot_ready"] and "vault_audit" in tables:
+                    state.emit_progress(stage="vault_audit_snapshots")
                     res_b3 = _run_pass_b3_vault_audit(
                         engine,
                         state,
@@ -2945,6 +3362,7 @@ def run_slim(
                 else:
                     cursor["phase"] = "pass_a"
         else:
+            state.emit_progress(stage="thinking_signatures")
             thinking_res = _run_pass_a_thinking(
                 engine,
                 thinking_rules,
@@ -2957,18 +3375,21 @@ def run_slim(
 
             if backfill["eligible"] and not state.stop_requested():
                 if "messages" in tables:
+                    state.emit_progress(stage="cache_baselines")
                     res_b1 = _run_pass_b1_cache_baselines(engine, state)
                     cache_res = {
                         "modified_rows": res_b1["modified_rows"],
                         "saved_bytes": res_b1["saved_bytes"],
                     }
                 if backfill["skill_catalog_ready"] and "agent_events" in tables and not state.stop_requested():
+                    state.emit_progress(stage="skill_catalogs")
                     res_b2 = _run_pass_b2_skill_catalogs(engine, state)
                     skill_res = {
                         "modified_rows": res_b2["modified_rows"],
                         "saved_bytes": res_b2["saved_bytes"],
                     }
                 if backfill["vault_snapshot_ready"] and "vault_audit" in tables and not state.stop_requested():
+                    state.emit_progress(stage="vault_audit_snapshots")
                     res_b3 = _run_pass_b3_vault_audit(engine, state)
                     vault_res = {
                         "modified_rows": res_b3["modified_rows"],
@@ -3042,6 +3463,7 @@ def run_slim(
                     conn,
                     SLIM_MARKER_KEY,
                     {
+                        "status": "ok",
                         "finished_at": _iso(finished),
                         "inactive_background_days": days,
                         "modified_rows": total_modified,
@@ -3106,6 +3528,7 @@ def run_slim(
                     "incremental_reclaimed_pages": 0,
                 }
 
+            state.emit_progress(stage="compacting")
             compaction = _offline_compact(
                 engine,
                 modified_rows=total_modified,
@@ -3143,9 +3566,18 @@ def run_slim(
                 }
         else:
             if cancel_event is None or not cancel_event.is_set():
+                state.emit_progress(stage="incremental_vacuum")
                 inc = run_incremental_vacuum(engine, max_pages=INCREMENTAL_VACUUM_PAGES)
                 incremental_reclaimed_pages = int(inc.get("reclaimed_pages") or 0)
+                if incremental_reclaimed_pages > 0:
+                    try:
+                        with engine.connect() as size_conn:
+                            page_size = int(size_conn.exec_driver_sql("PRAGMA page_size").scalar() or 4096)
+                    except (OperationalError, sqlite3.OperationalError):
+                        page_size = 4096
+                    state.freed_bytes = max(state.freed_bytes, incremental_reclaimed_pages * page_size)
 
+        state.emit_progress(stage="completed", percent_override=100)
         return {
             "status": "ok",
             "inactive_background_days": days,

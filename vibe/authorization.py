@@ -621,6 +621,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("PUT", r"^/api/projects/[^/]+/agents-md$"),
         # General instance settings; mixed writes retain access-administration guards.
         ("GET", r"^/api/doctor$"),
+        ("GET", r"^/api/storage/slim$"),
+        ("POST", r"^/api/storage/slim/(?:online|cancel|compact)$"),
         ("GET", r"^/api/health$"),
         ("GET", r"^/api/macos/login-session$"),
         ("PUT", r"^/api/workbench/prefs$"),
