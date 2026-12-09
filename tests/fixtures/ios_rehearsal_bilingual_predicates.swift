@@ -937,6 +937,147 @@ struct RehearsalBilingualPredicatesFixture {
         )
         precondition(agentStrictLine == "[rehearsal] step=agent_reply result=failed ms=10 detail=test_issue issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16 issue_first_step=open_instance issue_first_phase=landing_probe agent_bubble=unknown issues_before=1", agentStrictLine)
 
+        // 13. Closed-vocabulary `RehearsalSanitizedIssueText` (280 words, bounded streaming parser,
+        //     wholesale URL/path/quoted withholding, double-colon collapse), standalone
+        //     `[rehearsal] issue_text` line formatter, and run-wide first-only / known-first
+        //     suppression (synthetic strings only).
+        let vocab = RehearsalSanitizedIssueText.vocabularyList
+        precondition(vocab.count == 280, "Expected 280 diagnostic vocab words, got \(vocab.count)")
+        precondition(vocab == vocab.sorted(), "Diagnostic vocab must be sorted")
+        precondition(Set(vocab).count == vocab.count, "Diagnostic vocab must be unique")
+        precondition(vocab.allSatisfy { w in
+            !w.isEmpty && w.unicodeScalars.allSatisfy { $0.value >= 0x61 && $0.value <= 0x7A }
+        })
+
+        // Real XCTest-shaped diagnostics preserve whitelisted English + allowed punctuation + `<n>`.
+        precondition(
+            RehearsalSanitizedIssueText(sanitizing: "Failed to get matching snapshot: Error kAXErrorCannotComplete").value
+                == "failed to get matching snapshot: error kaxerrorcannotcomplete"
+        )
+        precondition(
+            RehearsalSanitizedIssueText(sanitizing: "Error getting main window -25204").value
+                == "error getting main window -<n>"
+        )
+
+        // Exact requested synthetic short-code rehearsal sentence + short codes never leak.
+        let rehearsalDraft = RehearsalSanitizedIssueText(
+            sanitizing: "Hello! Please reply with the code rehearsal-a1b2c3d4."
+        ).value
+        precondition(rehearsalDraft == "<w> <w> <w> with the code <w>-<w>.", rehearsalDraft)
+        precondition(!rehearsalDraft.contains("rehearsal") && !rehearsalDraft.contains("a1b2c3d4"))
+
+        let shortCode = RehearsalSanitizedIssueText(sanitizing: "Failed to continue (code: Ab3dE9fK)").value
+        precondition(shortCode == "failed to <w> (code: <w>)", shortCode)
+        let shortCodes = RehearsalSanitizedIssueText(sanitizing: "Code AB12CD / 948271 / x9K2").value
+        precondition(shortCodes == "code <w> <w> <n> <w> <w>", shortCodes)
+
+        // URLs, query params, Unix/Windows/tilde paths, emails, and quoted strings are consumed
+        // wholesale as `<w>` so allowlisted words (`app`, `open`, `error`, `timeout`, `failed`)
+        // cannot escape via `.` / `-` / `:`.
+        let urlParams = RehearsalSanitizedIssueText(
+            sanitizing: "Failed https://demo-app.avibe.bot/open/error-timeout?code=SynthCode99&state=failed.123"
+        ).value
+        precondition(urlParams == "failed <w>", urlParams)
+        precondition(!urlParams.contains("app") && !urlParams.contains("open") && !urlParams.contains("timeout") && !urlParams.contains("Synth"))
+
+        let paths = RehearsalSanitizedIssueText(
+            sanitizing: "Failed /Users/alice/app/error-timeout.swift C:\\Users\\demo\\window-error.log ~/open/failed alice@demo-app.invalid"
+        ).value
+        precondition(paths == "failed <w> <w> <w> <w>", paths)
+
+        // Double colons (`::`, `:::`) collapse to a single colon so GitHub workflow command
+        // delimiters like `::error::` can NEVER survive anywhere in sanitized output.
+        let ghCmd = RehearsalSanitizedIssueText(sanitizing: "::error:: Failed to tap").value
+        precondition(ghCmd == ":error: failed to tap" && !ghCmd.contains("::"), ghCmd)
+        let ghCmdFile = RehearsalSanitizedIssueText(
+            sanitizing: "::error file=ReviewRehearsalUITests.swift,line=42::Synthetic message"
+        ).value
+        precondition(ghCmdFile == ":error <w> message" && !ghCmdFile.contains("::"), ghCmdFile)
+        precondition(RehearsalSanitizedIssueText(sanitizing: "::::").value == ":")
+
+        let synthJWT = RehearsalSanitizedIssueText(
+            sanitizing: "Error eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aCJ9.SynthSig0123456789"
+        ).value
+        precondition(synthJWT == "error <w>.<w>.<w>", synthJWT)
+
+        let synthPubKey = RehearsalSanitizedIssueText(
+            sanitizing: "Failed sb_publishable_SynthKey0123456789abcdef"
+        ).value
+        precondition(synthPubKey == "failed <w>", synthPubKey)
+
+        let synthHex64 = RehearsalSanitizedIssueText(
+            sanitizing: "Hash 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ).value
+        precondition(synthHex64 == "<w> <w>", synthHex64)
+
+        // Chinese / Unicode runs map wholesale to `<w>` and NEVER slice inner ASCII words out of a run.
+        precondition(RehearsalSanitizedIssueText(sanitizing: "新建会话失败").value == "<w>")
+        precondition(RehearsalSanitizedIssueText(sanitizing: "错误error失败").value == "<w>")
+        precondition(RehearsalSanitizedIssueText(sanitizing: "点击失败：按钮未找到 timeout").value == "<w> timeout")
+
+        // Quotes, newlines, tabs, and control characters never leak raw bytes or newlines.
+        let quotedNewline = RehearsalSanitizedIssueText(
+            sanitizing: "Failed to tap \"Synth-app-secret\"\r\n\tLine 2\u{0007}end 'MyLabel'"
+        ).value
+        precondition(quotedNewline == "failed to tap <w> <w> <w> '<w>'", quotedNewline)
+        precondition(!quotedNewline.contains("\n") && !quotedNewline.contains("\r") && !quotedNewline.contains("\"") && !quotedNewline.contains("app"))
+
+        // Overlong (>200 ASCII bytes) & huge inputs: exact 200-byte fit accepted; >200 stops on
+        // word boundary without truncating any token; overlong single spaceless chunk falls back
+        // to `<w>`; huge input stops cleanly within bounded scratch/scan budget.
+        let exact200Input = Array(repeating: "failed", count: 28).joined(separator: " ") + " fail"
+        let exact200Out = RehearsalSanitizedIssueText(sanitizing: exact200Input).value
+        precondition(exact200Out.utf8.count == 200 && exact200Out == exact200Input, "len=\(exact200Out.utf8.count)")
+
+        let overlongInput = Array(repeating: "failed", count: 40).joined(separator: " ")
+        let overlongOut = RehearsalSanitizedIssueText(sanitizing: overlongInput).value
+        precondition(overlongOut.utf8.count == 195 && overlongOut.hasSuffix(" failed"), "len=\(overlongOut.utf8.count)")
+
+        let hugeWordStream = Array(repeating: "failed", count: 5_000).joined(separator: " ")
+        precondition(RehearsalSanitizedIssueText(sanitizing: hugeWordStream).value == overlongOut)
+
+        let hugeSingleChunk = String(repeating: "a", count: 10_000)
+        precondition(RehearsalSanitizedIssueText(sanitizing: hugeSingleChunk).value == "<w>")
+
+        let overlongSingleChunk = Array(repeating: "x", count: 60).joined(separator: ".")
+        precondition(RehearsalSanitizedIssueText(sanitizing: overlongSingleChunk).value == "<w>")
+        let overlongVocabChunk = Array(repeating: "a", count: 101).joined(separator: ".")
+        precondition(RehearsalSanitizedIssueText(sanitizing: overlongVocabChunk).value == "<w>")
+        precondition(RehearsalSanitizedIssueText(sanitizing: "   \n\t  ").value == "<w>")
+
+        // Known-first strict issue suppresses text for any later unknown issue; unknown-first
+        // emits at most once.
+        var textLatch = RehearsalRunFirstIssueLatch()
+        textLatch.recordIfFirst(RehearsalRunFirstIssueRecord(
+            step: .openInstance, phase: .landingProbe, type: .system, issueClass: .snapshotTimeout,
+            rawType: .code(2), rawValue: .value(2),
+            sanitizedUnknownText: RehearsalSanitizedIssueText(sanitizing: "Failed to get snapshot")
+        ))
+        textLatch.recordIfFirst(RehearsalRunFirstIssueRecord(
+            step: .sendMessage, phase: .stepBody, type: .unknownType, issueClass: .unrecognized,
+            rawType: .other, rawValue: .value(16),
+            sanitizedUnknownText: RehearsalSanitizedIssueText(sanitizing: "Error getting main window -25204")
+        ))
+        precondition(textLatch.consumeIssueTextForStepIfEligible() == nil)
+
+        textLatch.reset()
+        let firstUnknownText = RehearsalSanitizedIssueText(sanitizing: "Error getting main window -25204")
+        textLatch.recordIfFirst(RehearsalRunFirstIssueRecord(
+            step: .openInstance, phase: .landingProbe, type: .unknownType, issueClass: .unrecognized,
+            rawType: .other, rawValue: .value(16), sanitizedUnknownText: firstUnknownText
+        ))
+        precondition(textLatch.consumeIssueTextForStepIfEligible() == firstUnknownText)
+        precondition(textLatch.consumeIssueTextForStepIfEligible() == nil, "issue_text must emit at most once per run")
+
+        let formattedIssueTextLine = RehearsalRecordFormatter.formatIssueTextRecord(
+            step: .openInstance, text: firstUnknownText
+        )
+        precondition(formattedIssueTextLine == "[rehearsal] issue_text step=open_instance text=error getting main window -<n>", formattedIssueTextLine)
+        let maximalIssueTextLine = RehearsalRecordFormatter.formatIssueTextRecord(
+            step: .deleteAccountEntry, text: RehearsalSanitizedIssueText(sanitizing: exact200Input)
+        )
+        precondition(maximalIssueTextLine.utf8.count == 254, "len=\(maximalIssueTextLine.utf8.count)")
+
         print("bilingual-predicates=ok")
     }
 }

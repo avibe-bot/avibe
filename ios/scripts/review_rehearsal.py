@@ -302,7 +302,65 @@ def valid_issue_source(raw_type: str, raw_value: str, first_step: str, first_pha
     return first_phase == "step_body"
 
 
-def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
+ISSUE_TEXT_PREFIX = PREFIX + b"issue_text "
+ISSUE_TEXT_LINE = re.compile(rb"\[rehearsal\] issue_text step=(" + STEP_NAME + rb") text=([ -~]+)")
+ISSUE_TEXT_LIMIT = 200
+# Longest step name + 200-byte payload + LF; independent of the step-record budget.
+ISSUE_TEXT_LINE_LIMIT = len(ISSUE_TEXT_PREFIX + b"step= text=\n") + max(map(len, STEPS)) + ISSUE_TEXT_LIMIT
+ISSUE_TEXT_TOKEN = re.compile(rb"[a-z]+|<[wn]>|[.,:()' -]")
+ISSUE_TEXT_VOCAB = frozenset((
+    b"a accessibility action after all already an and any app application are as assert assertion at attribute "
+    b"attributes ax background be because before being between but button by can canceled cancelled cannot code "
+    b"condition connection control coordinate could count crashed current daemon deadline default descendant "
+    b"description determine device dialog did disabled disappeared dismiss do does domain during element elements "
+    b"empty enabled error evaluate evaluating event exceeded exception exist exists expected expired fail failed "
+    b"failure false field find finding first focus focused for foreground found frame from get getting has have "
+    b"hierarchy hit hittable illegal in index input instance internal interrupted into invalid ipc is issue it its "
+    b"kaxerror kaxerroractionunsupported kaxerrorapidisabled kaxerrorattributeunsupported kaxerrorcannotcomplete "
+    b"kaxerrorfailure kaxerrorillegalargument kaxerrorinvalidelement kaxerrorinvaliduielement kaxerrornoerror "
+    b"kaxerrornotenoughprecision kaxerrornotificationnotregistered kaxerrornotificationunsupported "
+    b"kaxerrornotimplemented kaxerrorparameterizedattributeunsupported kaxerrorsuccess keyboard label launch limit "
+    b"link list load loading lost main match matched matches matching maximum message missing multiple navigation "
+    b"neither nil no none nor not nserror nsexception null object obstructed of offscreen on one only open operation "
+    b"or out over page performance pid point predicate process query quiesce quiescence ready regression run running "
+    b"runtime screen scroll seconds server simulator snapshot springboard stalled start started starting state "
+    b"static status step still stop stopped string succeeded success support supported suspended synthesize "
+    b"synthesizing system tab tap tapped tapping target task terminate terminated termination test text that the "
+    b"there this thread threw thrown time timed timeout title to too touch tree true type typing ui uiautomation "
+    b"unable uncaught under unexpected unknown unmatched unresponsive unsupported until update updating valid value "
+    b"verify view views visible wait waited waiting was web webview were when while window windows with within "
+    b"without xcassertion xctassert xctassertequal xctassertfalse xctassertnil xctassertnotnil xctasserttrue "
+    b"xcterror xctest xctfail xctissue xcui xcuielement zero"
+).split())
+
+
+def parse_issue_text(raw: bytes) -> tuple[str, str] | None:
+    match = ISSUE_TEXT_LINE.fullmatch(raw)
+    if match is None:
+        return None
+    step, text = match.groups()
+    if len(text) > ISSUE_TEXT_LIMIT or text != text.strip(b" ") or b"  " in text or b"::" in text:
+        return None
+    # Independently verify the producer's fixed vocabulary. Word/sentinel tokens
+    # can only be adjacent if separated by approved punctuation or a space.
+    canonical = []
+    cursor = 0
+    prior_word = False
+    while cursor < len(text):
+        part = ISSUE_TEXT_TOKEN.match(text, cursor)
+        if part is None:
+            return None
+        token = part[0]
+        word = token in ISSUE_TEXT_VOCAB or token in {b"<w>", b"<n>"}
+        if (not word and token not in b".,:()' -") or (word and prior_word):
+            return None
+        canonical.append(token)
+        cursor = part.end()
+        prior_word = word
+    return step.decode("ascii"), b"".join(canonical).decode("ascii")
+
+
+def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int], tuple[str, str] | None]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
     withheld: dict[str, int] = {}
@@ -312,9 +370,23 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
     continued = False
     prior_landing = ""
     last_issues = 0
+    first_issue_seen = False
+    issue_text_anchor = None
+    issue_text = None
     for raw, reason in private_records(stream, STEP_LINE_LIMIT, prefix=PREFIX[:-1]):
+        expected_text_step, issue_text_anchor = issue_text_anchor, None
         if reason or not raw.startswith(PREFIX):
             note_withheld(withheld, reason or "prefix")
+            continue
+        if raw.startswith(ISSUE_TEXT_PREFIX):
+            if len(raw) + 1 > ISSUE_TEXT_LINE_LIMIT:
+                note_withheld(withheld, "length")
+            elif (parsed := parse_issue_text(raw)) is None:
+                note_withheld(withheld, "alphabet")
+            elif issue_text is not None or parsed[0] != expected_text_step:
+                note_withheld(withheld, "consistency")
+            else:
+                issue_text = parsed
             continue
         match = LINE.fullmatch(raw)
         if match is None:
@@ -409,7 +481,12 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
-    return records, withheld
+        if detail == "test_issue" and not first_issue_seen:
+            first_issue_seen = True
+            if ((kind or other_kind) == "unknown_type" and (first_step or other_first_step) in {step, "between_steps"}
+                    and not count and len(records) == index + 1):
+                issue_text_anchor = step
+    return records, withheld, issue_text
 
 
 def parse_voice_match(match: re.Match[bytes]) -> tuple[str, int, int, str, int, str] | None:
@@ -513,9 +590,10 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     records = {}
     ui_withheld: dict[str, int] = {}
     ui_ran = status != "voice_gate"
+    issue_text = None
     if ui_ran:
         with open_log(directory / "raw-rehearsal.log") as stream:
-            records, ui_withheld = read_steps(stream)
+            records, ui_withheld, issue_text = read_steps(stream)
     voice_data, voice_withheld, voice_output_failed = read_voice(directory / "voice.log")
     withheld = min(99, sum(ui_withheld.values()) + sum(voice_withheld.values()))
     voice, http, chars, words, ms, detail = voice_data
@@ -538,6 +616,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
         if result in ("failed", "passed_with_issue") and ui_failure == "none":
             ui_failure = step
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
+        if issue_text is not None and issue_text[0] == step:
+            rows.append(f"[rehearsal] issue_text step={step} text={issue_text[1]}\n")
     if withheld:
         rows.append(f"[rehearsal] lines_withheld={withheld}\n")
         for source, counts in (("ui", ui_withheld), ("voice", voice_withheld)):
