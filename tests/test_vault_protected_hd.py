@@ -36,6 +36,7 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures/vault_signing/protected-
 FINGERPRINTS = json.loads((Path(__file__).parent / "fixtures/vault_signing/protected-hd-fingerprint-vectors.json").read_text())
 ORIGIN = "https://sandbox.avibe.bot"
 _LEGACY_ROOT_META = WebAuthnTestCredential(rp_id="sandbox.avibe.bot", origin=ORIGIN).wrap_meta()
+_SEED_LEGACY_ROOT_DB = None
 
 
 def payload(case=0, *, setup=None):
@@ -149,18 +150,21 @@ def _accelerate_vault_protected_hd(tmp_path_factory, _sqlite_state_template_fact
         with cache_lock:
             ensured_inodes.add((target.resolve(), st.st_dev, st.st_ino))
 
+    global _SEED_LEGACY_ROOT_DB
     with memoize_migration_policy():
         vault_hd._public_key = cached_public_key
         api._vault_engine = cached_vault_engine
+        _SEED_LEGACY_ROOT_DB = seed_legacy_root_db
         try:
-            yield seed_legacy_root_db
+            yield
         finally:
+            _SEED_LEGACY_ROOT_DB = None
             vault_hd._public_key = orig_public_key
             api._vault_engine = orig_vault_engine
 
 
 @pytest.fixture(autouse=True)
-def no_custody(monkeypatch, request, _accelerate_vault_protected_hd):
+def no_custody(monkeypatch, request):
     for name in ("_run_avault", "avault_status", "_hd_bitcoin_types_available", "avault_hd_seed_import",
                  "_require_avault_hd_seed_surface", "_require_avault_ed25519_surface", "avault_sign", "avault_sign_hd_seed"):
         monkeypatch.setattr(api, name, Mock(side_effect=AssertionError("protected HD must never discover/use avault")))
@@ -168,7 +172,13 @@ def no_custody(monkeypatch, request, _accelerate_vault_protected_hd):
     if not request.node.name.startswith(("test_failed_first_wallet", "test_shared_reconciliation_and_signing_fingerprint")):
         # Test-owned existing legacy root, deliberately without a policy factor.
         # Setup-ceremony cases below start empty and exercise the real owner.
-        _accelerate_vault_protected_hd(paths.get_sqlite_state_path())
+        if _SEED_LEGACY_ROOT_DB is not None:
+            _SEED_LEGACY_ROOT_DB(paths.get_sqlite_state_path())
+        else:
+            with api._vault_engine().begin() as conn:
+                conn.execute(state_meta.insert().values(key=vault_setup.META_KEY,
+                    value_json=json.dumps({"v": 1, "wrap_meta": json.dumps(_LEGACY_ROOT_META), "source": "legacy-record", "factor_id": None}),
+                    updated_at="2026-01-01T00:00:00+00:00"))
 
 
 @pytest.mark.parametrize("case", range(5))
