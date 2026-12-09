@@ -51,6 +51,9 @@ if [[ ${1:-} == --namespace ]]; then
     mount --bind "$volume" "$root/proof"
     mount -o remount,bind,rw,nodev,nosuid "$root/proof"
     if [[ ${!#} == compact-fallback ]]; then
+        # Isolated loopback-only network namespace: prevents localhost port
+        # collisions with concurrent exercise and blocks external egress.
+        ip link set lo up
         # Reuse the installed wheels read-only. The new home, WAL, temp files
         # and caches are on ordinary scratch, not either measured loop image.
         rb "${volume%/*}/final/work" /proof/work
@@ -102,9 +105,13 @@ if (( activate )); then
 fi
 if [[ -n ${RUNNER_TEMP:-} ]]; then rm -f -- "$RUNNER_TEMP/sqlite-compact-result.json"; fi
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sqlite-proof.XXXXXXXX")
-bootstrap=$scratch/bootstrap final=$scratch/final jail=$scratch/jail
-mkdir "$bootstrap" "$final" "$jail"
+bootstrap=$scratch/bootstrap final=$scratch/final jail=$scratch/jail jail_compact=$scratch/jail-compact
+mkdir "$bootstrap" "$final" "$jail" "$jail_compact"
+compact_pid=
 cleanup() {
+    if [[ -n ${compact_pid:-} ]]; then
+        wait "$compact_pid" 2>/dev/null || true
+    fi
     for dir in "$final" "$bootstrap"; do
         if mountpoint -q "$dir"; then priv umount "$dir" || return 1; fi
     done
@@ -133,8 +140,14 @@ make_volume() {
 run_phase() {
     local stage=$1; shift
     local dir=$1; shift
-    priv unshare --mount --propagation private --pid --fork --kill-child -- /bin/bash "$source/scripts/run_sqlite_predecessor_contract.sh" \
-        --namespace "$jail" "$dir" "$source" "$python" "$prefix" "$uv" "$uid" "$gid" \
+    local phase_jail=$jail
+    local unshare_extra=()
+    if [[ $stage == compact-fallback ]]; then
+        phase_jail=$jail_compact
+        unshare_extra=(--net)
+    fi
+    priv unshare --mount --propagation private --pid "${unshare_extra[@]+"${unshare_extra[@]}"}" --fork --kill-child -- /bin/bash "$source/scripts/run_sqlite_predecessor_contract.sh" \
+        --namespace "$phase_jail" "$dir" "$source" "$python" "$prefix" "$uv" "$uid" "$gid" \
         "${AVIBE_BUILD_TAG:-}" "${SETUPTOOLS_SCM_PRETEND_VERSION:-}" "${args[@]}" --capacity-phase "$stage" "$@"
 }
 
@@ -148,12 +161,23 @@ size=$($python -IB - "$bootstrap" <<'PY'
 import json, math, pathlib, sys
 p = pathlib.Path(sys.argv[1]) / 'work'
 r = json.loads((p / 'bootstrap.json').read_text())
-used = sum(f.lstat().st_blocks * 512 for f in p.rglob('*') if not f.is_symlink())
+# Deduplicate hardlinked inodes across venvs because `cp -a` preserves hardlinks
+# within the copied tree; avoids inflating the bounded final image size.
+seen = set()
+used = 0
+for f in p.rglob('*'):
+    if f.is_symlink():
+        continue
+    st = f.lstat()
+    key = (st.st_dev, st.st_ino)
+    if key not in seen:
+        seen.add(key)
+        used += st.st_blocks * 512
 main = r['allocated_main']
 if type(main) is not int or not 0 < main <= used or type(r['seed']['floor']) is not int:
     raise SystemExit('Invalid seeded capacity measurement')
 other = used - main
-print(math.ceil((main + other + r['seed']['floor']) / 1048576) + 128)
+print(math.ceil((main + other + r['seed']['floor']) / 1048576) + 512)
 PY
 )
 make_volume "$final" "$size"
@@ -168,10 +192,23 @@ fi
 priv umount "$bootstrap"
 rm -- "$bootstrap.img"
 rmdir "$bootstrap"
-run_phase exercise "$final" --proof-result /proof/verified.json
+# Run compact-fallback concurrently with exercise: compact-fallback mounts
+# $final/work read-only (only reading immutable bootstrap.json and installed
+# venvs) in its own mount/PID/loopback-only net namespace, writing only to
+# $scratch/compact outside the measured loop image.
 compact=$scratch/compact
 mkdir -p "$compact"/{work,home,tmp,cache}
-run_phase compact-fallback "$compact"
+compact_log=$scratch/compact-fallback.log
+run_phase compact-fallback "$compact" >"$compact_log" 2>&1 &
+compact_pid=$!
+exercise_rc=0
+run_phase exercise "$final" --proof-result /proof/verified.json || exercise_rc=$?
+compact_rc=0
+wait "$compact_pid" || compact_rc=$?
+compact_pid=
+if [[ -f $compact_log ]]; then cat "$compact_log"; fi
+if (( exercise_rc != 0 )); then exit "$exercise_rc"; fi
+if (( compact_rc != 0 )); then exit "$compact_rc"; fi
 # A result is emitted only after the installed-wheel assertions pass in every mode.
 # Missing evidence (including a skipped phase) cannot reach activation.
 release_tag=

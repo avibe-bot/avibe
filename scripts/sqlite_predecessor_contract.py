@@ -9,6 +9,7 @@ children import the selected wheel, not this checkout's product modules.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import errno
 import hashlib
@@ -645,8 +646,48 @@ def _artifacts(home: Path) -> dict[str, bytes]:
 def _logical_db(db: Path) -> str:
     with closing(sqlite3.connect(db)) as conn:
         digest = hashlib.sha256()
-        for statement in conn.iterdump():
-            digest.update(statement.encode('utf-8') + b'\n')
+        (user_version,) = conn.execute('PRAGMA user_version').fetchone()
+        digest.update(b'UV' + struct.pack('<q', user_version))
+        schema = conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        for row in schema:
+            for value in row:
+                if value is None:
+                    digest.update(b'N')
+                else:
+                    encoded = value.encode('utf-8')
+                    digest.update(b'T' + struct.pack('<Q', len(encoded)) + encoded)
+            digest.update(b'\x1e')
+        for kind, name, _, sql in schema:
+            if kind != 'table':
+                continue
+            if sql and re.match(r'\s*CREATE\s+VIRTUAL\s+TABLE\b', sql, re.IGNORECASE):
+                # Virtual table DDL is hashed via sqlite_master above, and its
+                # backing shadow tables appear as ordinary tables in schema.
+                continue
+            quoted = name.replace('"', '""')
+            name_bytes = name.encode('utf-8')
+            digest.update(b'TABLE' + struct.pack('<Q', len(name_bytes)) + name_bytes)
+            cursor = conn.execute(f'SELECT * FROM "{quoted}"')
+            while True:
+                rows = cursor.fetchmany(256)
+                if not rows:
+                    break
+                for row in rows:
+                    for value in row:
+                        if value is None:
+                            digest.update(b'N')
+                        elif isinstance(value, str):
+                            encoded = value.encode('utf-8')
+                            digest.update(b'T' + struct.pack('<Q', len(encoded)) + encoded)
+                        elif isinstance(value, bytes):
+                            digest.update(b'B' + struct.pack('<Q', len(value)) + value)
+                        elif isinstance(value, int):
+                            digest.update(b'I' + struct.pack('<q', value))
+                        else:
+                            digest.update(b'F' + struct.pack('<d', value))
+                    digest.update(b'\x1e')
         return digest.hexdigest()
 
 
@@ -861,7 +902,7 @@ def _build_candidate(work: Path) -> Path:
     venv = work / 'candidate'
     _run('uv', 'venv', '--python', sys.executable, str(venv), timeout=60)
     python = venv / 'bin/python'
-    _run('uv', 'pip', 'install', '--python', str(python), str(wheel), timeout=180)
+    _run('uv', 'pip', 'install', '--compile-bytecode', '--python', str(python), str(wheel), timeout=180)
     version = wheel.name.split('-')[1]
     print(json.dumps({'candidate_wheel': wheel.name, 'version': version,
                       'digest': 'sha256:' + hashlib.sha256(wheel.read_bytes()).hexdigest(),
@@ -1271,10 +1312,17 @@ def _install_wheel(wheel: Path, venv: Path) -> Path:
     _run('uv', 'venv', '--python', sys.executable, str(venv), timeout=60)
     python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     try:
-        _run('uv', 'pip', 'install', '--python', str(python), str(wheel), timeout=180)
+        _run('uv', 'pip', 'install', '--compile-bytecode', '--python', str(python), str(wheel), timeout=180)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f'Failed to install proof wheel {wheel.name}:\n{exc.stderr[-4000:]}') from exc
     return python
+
+
+def _download_and_install_wheel(
+    repo: str, release: dict, work: Path, venv: Path, *, role: str = 'predecessor',
+) -> tuple[Path, PublishedWheelIdentity]:
+    wheel, identity = _published_wheel(repo, release, work, role=role)
+    return _install_wheel(wheel, venv), identity
 
 
 def _compact_middle_version(wheel: dict) -> str:
@@ -1397,18 +1445,61 @@ def _verify_compact_fallback(work: Path, home: Path) -> dict:
 def _seed_pre_cut(repo: str, work: Path) -> dict:
     release = _stable_release(repo, ADDITIVE_WRITER_TAG)
     wheel, identity = _published_wheel(repo, release, work, role='below-parent')
-    venv = work / 'pre-cut-writer'
-    old = _install_wheel(wheel, venv)
-    home = work / 'pre-cut-home'
-    binary = run_probe(old, 'identity', home)
-    if binary['version'] != '3.2.9' or not Path(binary['storage']).is_relative_to(venv):
-        raise RuntimeError(f'Wrong binary for the independent pre-cut proof: {binary}')
-    (home / 'proof-id').write_text(uuid4().hex)
-    _cut_probe('seed', old, binary, home)
-    pairing = _cut_probe('seed-pairing', old, binary, home)['pairing']
-    if _cut_probe('seed-bulk-history', old, binary, home)['new_messages'] != BULK_MESSAGES:
-        raise RuntimeError('Independent additive proof did not populate released history')
-    return {'pairing': pairing, 'wheel': identity}
+    # Only used during bootstrap seeding; keep outside work/ so it is not copied
+    # into the bounded final volume, and remove immediately once seeded.
+    venv = work.parent / 'pre-cut-writer'
+    try:
+        old = _install_wheel(wheel, venv)
+        home = work / 'pre-cut-home'
+        binary = run_probe(old, 'identity', home)
+        if binary['version'] != '3.2.9' or not Path(binary['storage']).is_relative_to(venv):
+            raise RuntimeError(f'Wrong binary for the independent pre-cut proof: {binary}')
+        (home / 'proof-id').write_text(uuid4().hex)
+        _cut_probe('seed', old, binary, home)
+        pairing = _cut_probe('seed-pairing', old, binary, home)['pairing']
+        if _cut_probe('seed-bulk-history', old, binary, home)['new_messages'] != BULK_MESSAGES:
+            raise RuntimeError('Independent additive proof did not populate released history')
+        return {'pairing': pairing, 'wheel': identity}
+    finally:
+        shutil.rmtree(venv, ignore_errors=True)
+
+
+HISTORICAL_CLONE_CONTROLS = (
+    'tests/test_epoch3_low_space.py::test_exact_boundary_clones_before_reserve_or_copies_or_omits',
+    'tests/test_epoch3_low_space.py::test_real_clone_errors_never_authorize_omission',
+    'tests/test_epoch3_low_space.py::test_unproved_paths_keep_reserve_before_any_clone',
+    'tests/test_epoch3_low_space.py::test_partial_conversion_rolls_back_schema_epoch_and_notice',
+)
+
+
+def _run_historical_clone_controls() -> None:
+    # Run the four independent exact-graph mechanism controls concurrently in
+    # isolated basetemp directories (after constrain() has already exited).
+    with tempfile.TemporaryDirectory(prefix='epoch3-clone-controls-') as control_root:
+        def _run_one(item: tuple[int, str]) -> tuple[str, subprocess.CompletedProcess[str]]:
+            index, node = item
+            basetemp = Path(control_root) / f'lane-{index}'
+            result = subprocess.run(
+                [sys.executable, '-m', 'pytest', '-p', 'no:asyncio', '-p', 'no:cacheprovider', '-q',
+                 '--basetemp', str(basetemp), node],
+                cwd=ROOT, capture_output=True, text=True, timeout=180,
+            )
+            return node, result
+
+        with ThreadPoolExecutor(max_workers=len(HISTORICAL_CLONE_CONTROLS)) as pool:
+            results = list(pool.map(_run_one, enumerate(HISTORICAL_CLONE_CONTROLS)))
+        failed = []
+        for node, result in results:
+            if result.stdout:
+                sys.stdout.write(result.stdout)
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            if result.returncode != 0:
+                failed.append(f'{node} (exit {result.returncode})')
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if failed:
+            raise RuntimeError(f'Historical 0088→0089 clone/space/rollback control failed: {", ".join(failed)}')
 
 
 def _verify_pre_cut(work: Path, candidate: Path, parent_reader: Path, seed: dict) -> int:
@@ -1433,13 +1524,7 @@ def _verify_pre_cut(work: Path, candidate: Path, parent_reader: Path, seed: dict
         raise RuntimeError('The additive parent reader changed released data or pairing')
     # Separate historical edge: clone-first, capacity refusal/omission and rollback.
     # These are exact-graph mechanism controls, not a wheel or rollback claim.
-    run = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'no:asyncio', '-p', 'no:cacheprovider', '-q',
-        'tests/test_epoch3_low_space.py::test_exact_boundary_clones_before_reserve_or_copies_or_omits',
-        'tests/test_epoch3_low_space.py::test_real_clone_errors_never_authorize_omission',
-        'tests/test_epoch3_low_space.py::test_unproved_paths_keep_reserve_before_any_clone',
-        'tests/test_epoch3_low_space.py::test_partial_conversion_rolls_back_schema_epoch_and_notice'], cwd=ROOT, timeout=180)
-    if run.returncode:
-        raise RuntimeError('Historical 0088→0089 clone/space/rollback control failed')
+    _run_historical_clone_controls()
     print(json.dumps({'pre_cut_no_copy_epoch': 3, 'additive_parent': profile['revision'],
                       'historical_clone_controls': 'passed'}), flush=True)
     return 3
@@ -1448,26 +1533,64 @@ def _verify_pre_cut(work: Path, candidate: Path, parent_reader: Path, seed: dict
 def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     from scripts.sqlite_proof_capacity import allocated_main, volume_numbers
 
-    release = previous_release(repo, release_tag=tag)
-    if tag is None and release['tag_name'] == COMPACT_HISTORY_TAG:
-        print(f'Latest published stable predecessor for rehearsal: {COMPACT_HISTORY_TAG}', flush=True)
-        print(PREVIEW_LIMIT, flush=True)
-    wheel, predecessor = _published_wheel(repo, release, work)
-    _install_wheel(wheel, work / 'venv')
-    if predecessor['tag'] == COMPACT_HISTORY_TAG:
-        history_python, history_wheel = work / 'venv/bin/python', predecessor
-    else:
-        history = _stable_release(repo, COMPACT_HISTORY_TAG)
-        path, history_wheel = _published_wheel(repo, history, work, role='compact-history')
-        history_python = _install_wheel(path, work / 'compact-writer')
-    middle = _install_compact_middle(repo, work, predecessor)
-    candidate = _build_candidate(work)
-    seed = _seed_cut(candidate, history_python, work / 'state-proof')
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        candidate_future = pool.submit(_build_candidate, work)
+        predecessor_release_future = pool.submit(previous_release, repo, release_tag=tag)
+        history_release_future = pool.submit(_stable_release, repo, COMPACT_HISTORY_TAG)
+        middle_release_future = pool.submit(_compact_middle_release, repo)
+        additive_future = pool.submit(_seed_pre_cut, repo, work)
+
+        release = predecessor_release_future.result()
+        if tag is None and release['tag_name'] == COMPACT_HISTORY_TAG:
+            print(f'Latest published stable predecessor for rehearsal: {COMPACT_HISTORY_TAG}', flush=True)
+            print(PREVIEW_LIMIT, flush=True)
+
+        predecessor_identity = _published_wheel_identity(release, 'predecessor')
+        predecessor_wheel_future = pool.submit(
+            _download_and_install_wheel, repo, release, work, work / 'venv', role='predecessor',
+        )
+
+        history_release = history_release_future.result()
+        middle_release = middle_release_future.result()
+        middle_identity = _published_wheel_identity(middle_release, 'compact-middle')
+        middle_env = _compact_middle_env(middle_identity, predecessor_identity)
+
+        history_future = None
+        if predecessor_identity['tag'] != COMPACT_HISTORY_TAG:
+            history_future = pool.submit(
+                _download_and_install_wheel, repo, history_release, work, work / 'compact-writer',
+                role='compact-history',
+            )
+        middle_future = None
+        if middle_env != 'venv':
+            middle_future = pool.submit(
+                _download_and_install_wheel, repo, middle_release, work, work / middle_env,
+                role='compact-middle',
+            )
+
+        candidate = candidate_future.result()
+        if history_future is not None:
+            history_python, history_wheel = history_future.result()
+        else:
+            history_python, history_wheel = predecessor_wheel_future.result()
+
+        # Start seeding state-proof as soon as candidate + history_python are ready,
+        # overlapping with remaining venv installs and _seed_pre_cut.
+        seed = _seed_cut(candidate, history_python, work / 'state-proof')
+        _, predecessor = predecessor_wheel_future.result()
+        if predecessor != predecessor_identity:
+            raise RuntimeError('Predecessor wheel changed before installation')
+        if middle_future is not None:
+            _, installed_middle = middle_future.result()
+            if installed_middle != middle_identity:
+                raise RuntimeError('Compact middle wheel changed before installation')
+        middle = middle_identity
+        additive = additive_future.result()
+
     volume = _capacity_volume()
     db = work / 'state-proof/state/vibe.sqlite'
     allocated = allocated_main(db, volume.stat().st_dev)
     print(json.dumps({'bootstrap_capacity': volume_numbers(volume, seed['floor'], allocated)}), flush=True)
-    additive = _seed_pre_cut(repo, work)
     with db.open('rb') as file:
         digest = hashlib.file_digest(file, 'sha256').hexdigest()
     record = dict(seed=seed, additive=additive, predecessor=predecessor, compact_middle=middle, history_wheel=history_wheel,
@@ -1497,10 +1620,15 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCa
     tools['verify_paired_device'](proof_home, json.loads((proof_home / 'projection-sources.json').read_text()))
     proofs = proofs._replace(pre_cut_no_copy_epoch=_verify_pre_cut(
         work, candidate, work / record['history_venv'] / 'bin/python', record['additive']))
-    _published_wheel_identity(previous_release(repo, release_tag=tag), 'predecessor', expected=predecessor)
-    _published_wheel_identity(_stable_release(repo, COMPACT_HISTORY_TAG), 'compact-history', expected=record['history_wheel'])
-    _published_wheel_identity(_stable_release(repo, ADDITIVE_WRITER_TAG), 'below-parent', expected=record['additive']['wheel'])
-    _published_wheel_identity(_compact_middle_release(repo), 'compact-middle', expected=record['compact_middle'])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        checks = [
+            pool.submit(lambda: _published_wheel_identity(previous_release(repo, release_tag=tag), 'predecessor', expected=predecessor)),
+            pool.submit(lambda: _published_wheel_identity(_stable_release(repo, COMPACT_HISTORY_TAG), 'compact-history', expected=record['history_wheel'])),
+            pool.submit(lambda: _published_wheel_identity(_stable_release(repo, ADDITIVE_WRITER_TAG), 'below-parent', expected=record['additive']['wheel'])),
+            pool.submit(lambda: _published_wheel_identity(_compact_middle_release(repo), 'compact-middle', expected=record['compact_middle'])),
+        ]
+        for check in checks:
+            check.result()
     return proofs, predecessor['tag']
 
 
