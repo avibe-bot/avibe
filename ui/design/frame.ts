@@ -62,8 +62,6 @@ export interface FrameSpec {
    *  reads them as that phone does. The canvas, a plain browser, reads 0, so an exported page shows
    *  such a frame as its screenshot. */
   safeArea?: FrameSafeArea;
-  /** Render engine for screenshot capture; defaults to chromium. Set 'webkit' for WebKit-sensitive glass/compositing frames. */
-  engine?: 'chromium' | 'webkit';
   render: () => ReactNode;
 }
 

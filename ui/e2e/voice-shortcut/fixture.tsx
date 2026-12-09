@@ -273,15 +273,15 @@ function VoiceCardHeaderHarness() {
   );
 }
 
-/** Isolated hold-to-talk frosted glass harness (`?surface=glass&theme=light|dark&phase=recording|locked|armed`)
+/** Isolated hold-to-talk frosted glass harness (`?surface=glass&theme=light|dark&phase=recording|target|locked|armed`)
  *  rendered over dense high-contrast conversation text at 390×844 so both Chromium and WebKit
- *  can assert Backdrop-Root freedom and Chromium can verify live backdrop-filter blur pixels. */
+ *  can assert Backdrop-Root freedom and halo rim overlap, and Chromium can verify live blur pixels. */
 function VoiceGlassHarness() {
   const params = new URLSearchParams(location.search);
   const theme = params.get('theme') === 'light' ? 'light' : 'dark';
   const rawPhase = params.get('phase');
   const phase = rawPhase === 'locked' || rawPhase === 'armed' ? rawPhase : 'recording';
-  const over = phase === 'armed' ? 'cancel' : 'home';
+  const over = rawPhase === 'target' ? 'lock' : phase === 'armed' ? 'cancel' : 'home';
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
