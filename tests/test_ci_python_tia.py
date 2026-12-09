@@ -514,7 +514,7 @@ def test_validate_unit_matrix_and_fast_gate_enforce_tia_invariants() -> None:
         ("unit_tia_files", json.dumps(["core/controller.py"])),
         ("unit_tia_files", json.dumps([f"tests/test_{i}.py" for i in range(MAX_SELECTED_FILES + 1)])),
         ("unit_shards", json.dumps([0, 1])),
-        ("unit_total", json.dumps([8])),
+        ("unit_total", json.dumps([len(unit_shards(True))])),
     ):
         mutated = {**selected_outputs, key: bad_val}
         assert validate_unit_matrix(mutated, mode="PR", portfolio=True), (key, bad_val)
@@ -522,7 +522,7 @@ def test_validate_unit_matrix_and_fast_gate_enforce_tia_invariants() -> None:
     # Full mode must reject non-empty unit_tia_files or 1-shard matrix.
     full_outputs = {
         "unit_shards": json.dumps(unit_shards(True)),
-        "unit_total": json.dumps([8]),
+        "unit_total": json.dumps([len(unit_shards(True))]),
         "unit_python": json.dumps(["3.12"]),
         "unit_tia_mode": "full",
         "unit_tia_files": valid_files,
