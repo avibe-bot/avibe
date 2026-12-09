@@ -810,7 +810,7 @@ def test_lint_workflow_wires_ui_vitest_tia_safely() -> None:
     assert run_step["env"]["UI_TEST_SELECTED_FILES"] == "${{ needs.changes.outputs.ui_test_selected_files }}"
     assert run_step["env"]["UI_TEST_SHARD"] == "${{ matrix.shard }}"
     assert run_step["env"]["UI_TEST_TOTAL"] == "${{ strategy.job-total }}"
-    assert "npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}" in run_step["run"]
+    assert 'node scripts/ci_vitest_shard.mjs --shard "${UI_TEST_SHARD}" --total "${UI_TEST_TOTAL}" --run' in run_step["run"]
     assert "spawnSync('npx', ['--no-install', 'vitest', 'run', ...files]" in run_step["run"]
     assert "UI_TEST_SELECTED_FILES" not in run_step["run"].split("<<'JS'")[0]
 

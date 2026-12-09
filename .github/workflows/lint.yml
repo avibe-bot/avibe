@@ -219,14 +219,15 @@ jobs:
         run: .venv/bin/python scripts/ci_manifest_guard.py
       - name: Exercise routing, required contexts and workflow contracts
         run: >-
-          .venv/bin/python -m pytest -q
+          .venv/bin/python scripts/ci_manifest_consistency_lanes.py
+          --workers 4
+          -k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'
           tests/test_ci_scope.py tests/test_ci_manifest_guard.py tests/test_ci_native_pr_tests.py
           tests/test_ci_rc_candidate_full.py tests/test_ci_release_backstop.py tests/test_ci_docs_only.py
           tests/test_ci_scenario_evidence.py tests/test_ios_method_gate.py tests/test_ios_candidate_proof.py
           tests/test_ios_workflow_shell_syntax.py
           tests/test_testflight_source_gate.py tests/test_workflow_call_permissions.py
           tests/test_workflow_runner_isolation.py tests/test_repository_guidance.py tests/test_ci_pipeline.py
-          -k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'
 
   python-smoke:
     needs: changes
@@ -384,12 +385,31 @@ jobs:
         working-directory: ui
         run: |
           npm ci
-          npm run validate:theme
+          # Overlap single-threaded theme validation (1 vCPU) with serial typechecks
+          # and dev-event-proxy (at most one `tsc` at a time), then give `lint` and
+          # `typecheck:e2e` exclusive access to all 4 vCPUs.
+          theme_log="$(mktemp)"
+          (
+            npm run validate:theme
+          ) >"$theme_log" 2>&1 &
+          theme_pid=$!
+          tc_status=0
+          npm run typecheck:tests || tc_status=$?
+          if [ "$tc_status" -eq 0 ]; then
+            npm run typecheck:design || tc_status=$?
+          fi
+          if [ "$tc_status" -eq 0 ]; then
+            npm run test:dev-event-proxy || tc_status=$?
+          fi
+          theme_status=0
+          wait "$theme_pid" || theme_status=$?
+          cat "$theme_log"
+          rm -f "$theme_log"
+          if [ "$theme_status" -ne 0 ] || [ "$tc_status" -ne 0 ]; then
+            exit 1
+          fi
           npm run lint
-          npm run typecheck:tests
-          npm run typecheck:design
           npm run typecheck:e2e
-          npm run test:dev-event-proxy
       - name: Validate desktop bootstrap build
         if: needs.changes.outputs.desktop_bootstrap == 'run'
         working-directory: desktop
@@ -482,7 +502,7 @@ jobs:
           process.exit(res.status ?? 1);
           JS
           elif [ "${UI_TEST_MODE:-full}" = "full" ]; then
-            npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+            node scripts/ci_vitest_shard.mjs --shard "${UI_TEST_SHARD}" --total "${UI_TEST_TOTAL}" --run
           else
             echo "Invalid UI_TEST_MODE: ${UI_TEST_MODE}" >&2
             exit 2
