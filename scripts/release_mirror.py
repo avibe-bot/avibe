@@ -17,13 +17,16 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from runpy import run_path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 from urllib.parse import quote
 
 
@@ -84,7 +87,64 @@ _ASSET_TYPES = {
     ".sig": _BINARY_TYPE, ".exe": _BINARY_TYPE, ".msi": _BINARY_TYPE,
 }
 DEFAULT_KEEP_PRERELEASES = 20
+DEFAULT_WORKERS = 8
 INDEX_SCHEMA_VERSION = 1
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+_PRINT_LOCK = threading.Lock()
+
+
+def _print(*args: object, file: Any = None) -> None:
+    with _PRINT_LOCK:
+        print(*args, file=file or sys.stdout, flush=True)
+
+
+def _slot(semaphore: threading.BoundedSemaphore | None):
+    return semaphore if semaphore is not None else nullcontext()
+
+
+def _run_parallel(
+    items: Sequence[_T],
+    fn: Callable[[_T], _R],
+    *,
+    workers: int,
+    fail_fast: bool = True,
+) -> list[_R]:
+    """Run ``fn`` across ``items`` with bounded concurrency and deterministic ordering."""
+    if not items:
+        return []
+    if workers <= 1 or len(items) == 1:
+        return [fn(item) for item in items]
+    results: list[Any] = [None] * len(items)
+    errors: dict[int, BaseException] = {}
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as executor:
+        futures = {executor.submit(fn, item): idx for idx, item in enumerate(items)}
+        for future in as_completed(futures):
+            if future.cancelled():
+                continue
+            idx = futures[future]
+            exc = future.exception()
+            if exc is not None:
+                errors[idx] = exc
+                if fail_fast:
+                    for pending in futures:
+                        pending.cancel()
+            else:
+                results[idx] = future.result()
+    if errors:
+        raise errors[min(errors)]
+    return results
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
 
 _NAME_RE = re.compile(r"[A-Za-z0-9._+-]+")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -184,7 +244,7 @@ def parse_releases(
             continue
         tag = item["tag_name"]
         if repository == LATEST_REPOSITORY and not avibe_asset_tag(tag):
-            print(f"warning: ignoring unsupported Avibe release tag: {tag!a}", file=sys.stderr)
+            _print(f"warning: ignoring unsupported Avibe release tag: {tag!a}", file=sys.stderr)
             continue
         if not _NAME_RE.fullmatch(tag):
             raise MirrorError(f"release tag is not mirrorable: {tag!r}")
@@ -364,7 +424,7 @@ def _indexed_digests(repository: str, index: bytes | None) -> dict[str, str | No
             raise MirrorError("unreadable release digest index") from exc
         # Historical manifest pins may lose discovery, but their objects are never
         # deleted. A selected object absent from the index must pass its R2 HEAD.
-        print(f"warning: ignoring unreadable mirror index: {exc}", file=sys.stderr)
+        _print(f"warning: ignoring unreadable mirror index: {exc}", file=sys.stderr)
         return {}
 
 
@@ -397,7 +457,7 @@ def with_earlier_pins(repository: str, releases: Sequence[Release], index: bytes
         ]
     except (ValueError, KeyError, TypeError) as exc:
         # The objects stay either way (``plan`` never deletes a pinned root); only the index omits them.
-        print(f"warning: ignoring unreadable mirror index: {exc}", file=sys.stderr)
+        _print(f"warning: ignoring unreadable mirror index: {exc}", file=sys.stderr)
         earlier = []
     return sorted([*releases, *earlier], key=lambda release: (release.published_at, release.tag), reverse=True)
 
@@ -579,6 +639,35 @@ class Bucket:
         self._s3api("delete-object", "--key", self._writable(key))
 
 
+class _SharedListingBucket:
+    """Share one initial bucket listing and optional I/O concurrency bound across disjoint roots."""
+
+    def __init__(self, bucket: Bucket, *, io_semaphore: threading.BoundedSemaphore | None = None) -> None:
+        self._bucket = bucket
+        self._io_semaphore = io_semaphore
+        self._lock = threading.Lock()
+        self._objects: dict[str, int] | None = None
+        self._objects_error: BaseException | None = None
+
+    def objects(self) -> dict[str, int]:
+        with self._lock:
+            if self._objects_error is not None:
+                if type(self._objects_error) is MirrorError:
+                    raise MirrorError(str(self._objects_error))
+                raise self._objects_error
+            if self._objects is None:
+                try:
+                    with _slot(self._io_semaphore):
+                        self._objects = dict(self._bucket.objects())
+                except BaseException as exc:
+                    self._objects_error = exc
+                    raise
+            return dict(self._objects)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._bucket, name)
+
+
 def read_retired(bucket: Bucket, key: str) -> dict[str, str]:
     try:
         retired = json.loads(bucket.read(key))
@@ -631,108 +720,280 @@ def admit_desktop(release: Release, pinned_keys: set[str]) -> Release:
     return replace(release, assets=tuple(a for a in release.assets if a.name in admitted), incomplete_signed_stable=incomplete)
 
 
-def reconcile(repository: str, bucket: Bucket, *, keep_prereleases: int, dry_run: bool) -> int:
-    payload = github_releases(repository)
-    if repository in PINNED_BY_MANIFEST:
-        payload = pinned_releases(repository, payload, PINNED_BY_MANIFEST[repository])
-    parsed = parse_releases(repository, payload, tag_commits(repository))
+def _admit_desktop_releases(
+    releases: Sequence[Release],
+    pinned_keys: set[str],
+    *,
+    workers: int,
+    semaphore: threading.BoundedSemaphore | None,
+) -> list[Release]:
+    if any(_STABLE_TAG_RE.fullmatch(r.tag) or _RC_TAG_RE.fullmatch(r.tag) for r in releases):
+        # Prime the cached policy module on the calling thread before spawning workers.
+        _desktop_admission_policy()
+    admitted = list(releases)
+    unpinned_indices: list[int] = []
+    for idx, release in enumerate(releases):
+        canonical = bool(_STABLE_TAG_RE.fullmatch(release.tag) or _RC_TAG_RE.fullmatch(release.tag))
+        if canonical and any(release.key(asset) not in pinned_keys for asset in release.assets):
+            unpinned_indices.append(idx)
+        else:
+            # Non-canonical tags and fully pinned releases perform no network I/O.
+            admitted[idx] = admit_desktop(release, pinned_keys)
+
+    def _admit_one(idx: int) -> Release:
+        with _slot(semaphore):
+            return admit_desktop(releases[idx], pinned_keys)
+
+    for idx, updated in zip(unpinned_indices, _run_parallel(unpinned_indices, _admit_one, workers=workers)):
+        admitted[idx] = updated
+    return admitted
+
+
+def reconcile(
+    repository: str,
+    bucket: Bucket,
+    *,
+    keep_prereleases: int,
+    dry_run: bool,
+    objects: Mapping[str, int] | None = None,
+    workers: int = DEFAULT_WORKERS,
+) -> int:
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
+    semaphore: threading.BoundedSemaphore | None = getattr(bucket, "_io_semaphore", None)
+
+    def _fetch_releases() -> list[dict[str, Any]]:
+        with _slot(semaphore):
+            return github_releases(repository)
+
+    def _fetch_commits() -> dict[str, str]:
+        with _slot(semaphore):
+            return tag_commits(repository)
+
+    def _fetch_objects() -> dict[str, int]:
+        if isinstance(bucket, _SharedListingBucket):
+            return bucket.objects()
+        with _slot(semaphore):
+            return bucket.objects()
+
+    # Phase 1: Read-only preflight. Every GitHub fetch, bucket metadata read,
+    # desktop admission check, digest comparison, and retirement lookup must
+    # complete cleanly before any upload, copy, index write, or deletion starts.
+    if workers <= 1:
+        payload = _fetch_releases()
+        if repository in PINNED_BY_MANIFEST:
+            payload = pinned_releases(repository, payload, PINNED_BY_MANIFEST[repository])
+        commits = _fetch_commits()
+        parsed = parse_releases(repository, payload, commits)
+        resolved_objects = dict(objects) if objects is not None else _fetch_objects()
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, 3 if objects is None else 2)) as executor:
+            payload_future = executor.submit(_fetch_releases)
+            commits_future = executor.submit(_fetch_commits)
+            objects_future = executor.submit(_fetch_objects) if objects is None else None
+        payload = payload_future.result()
+        if repository in PINNED_BY_MANIFEST:
+            payload = pinned_releases(repository, payload, PINNED_BY_MANIFEST[repository])
+        commits = commits_future.result()
+        parsed = parse_releases(repository, payload, commits)
+        resolved_objects = dict(objects) if objects is not None else objects_future.result()
+
     # A listing consisting entirely of ignored releases is not an API outage.
     # Publish no discovery candidates, but do not mass-delete prior objects.
     ignored_only = repository == LATEST_REPOSITORY and not parsed and any(not item["draft"] for item in payload)
     releases = select(parsed, keep_prereleases)
-    objects = bucket.objects()
+
     key = index_key(repository)
-    previous_index = bucket.read(key) if key in objects else None
+    history_key = f"{REPOSITORIES[repository]}{RETIRED_KEY}"
+    latest_keys = (
+        sorted(name for name in resolved_objects if name.startswith(LATEST_PREFIX))
+        if repository == LATEST_REPOSITORY
+        else []
+    )
+    meta_tasks: list[tuple[str, str]] = []
+    if key in resolved_objects:
+        meta_tasks.append(("index", key))
+    meta_tasks.extend(("latest", name) for name in latest_keys)
+    if history_key in resolved_objects:
+        meta_tasks.append(("retired", history_key))
+
+    def _read_meta(task: tuple[str, str]) -> Any:
+        kind, obj_key = task
+        with _slot(semaphore):
+            if kind == "index":
+                return bucket.read(obj_key)
+            if kind == "retired":
+                return read_retired(bucket, obj_key)
+            return bucket.sha256(obj_key)
+
+    meta_results = _run_parallel(meta_tasks, _read_meta, workers=workers)
+    previous_index: bytes | None = None
+    latest: dict[str, str | None] | None = {} if repository == LATEST_REPOSITORY else None
+    retired: dict[str, str] = {}
+    for (kind, obj_key), value in zip(meta_tasks, meta_results):
+        if kind == "index":
+            previous_index = value
+        elif kind == "retired":
+            retired = value
+        elif latest is not None:
+            latest[obj_key] = value
+
     if repository in PINNED_BY_MANIFEST:
         releases = with_earlier_pins(repository, releases, previous_index)
-    latest = (
-        {name: bucket.sha256(name) for name in objects if name.startswith(LATEST_PREFIX)}
-        if repository == LATEST_REPOSITORY
-        else None
-    )
-    history_key = f"{REPOSITORIES[repository]}{RETIRED_KEY}"
-    retired = read_retired(bucket, history_key) if history_key in objects else {}
     if repository == LATEST_REPOSITORY:
         # Pins bypass only first-publication admission, never the immutable digest
         # and metadata checks below. Rejected new names never reach any sink.
-        pinned_keys = objects.keys() | retired.keys() | _indexed_digests(repository, previous_index).keys()
-        releases = [admit_desktop(release, pinned_keys) for release in releases]
-    result = plan(repository, releases, objects, previous_index, latest, retired, ignored_only=ignored_only)
+        pinned_keys = resolved_objects.keys() | retired.keys() | _indexed_digests(repository, previous_index).keys()
+        releases = _admit_desktop_releases(releases, pinned_keys, workers=workers, semaphore=semaphore)
+    result = plan(repository, releases, resolved_objects, previous_index, latest, retired, ignored_only=ignored_only)
     if result.changed:
         raise AssetIntegrityError(repository, *result.changed)
 
     # Preflight the whole root before ANY download, write, alias, index or prune.
     # The active index attests indexed objects; a gated stable or interrupted
     # run may have only the sha256 metadata written alongside the verified bytes.
-    uploads = []
+    uploads: list[tuple[str, Asset]] = []
+    existing_unindexed: list[tuple[str, Asset]] = []
     for name, asset in result.uploads:
-        if name not in objects:
+        if name not in resolved_objects:
             uploads.append((name, asset))
-            continue
-        if error := pin_error(name, bucket.sha256(name), asset.sha256):
+        else:
+            existing_unindexed.append((name, asset))
+
+    retire_need_head = [name for name, prior in result.retire.items() if prior is None]
+    head_keys = list(dict.fromkeys([*(name for name, _ in existing_unindexed), *retire_need_head]))
+
+    def _head_safe(name: str) -> tuple[str | None, BaseException | None]:
+        try:
+            with _slot(semaphore):
+                return bucket.sha256(name), None
+        except BaseException as exc:
+            return None, exc
+
+    head_outcomes = dict(zip(head_keys, _run_parallel(head_keys, _head_safe, workers=workers, fail_fast=False)))
+
+    for name, asset in existing_unindexed:
+        digest, exc = head_outcomes[name]
+        if exc is not None:
+            raise exc
+        if error := pin_error(name, digest, asset.sha256):
             raise AssetIntegrityError(repository, error)
-        if objects[name] != asset.size:
+        if resolved_objects[name] != asset.size:
             raise MirrorError(f"MirroredSizeMismatch: {name}")
 
     for name, prior in result.retire.items():
-        digest = bucket.sha256(name) if prior is None else prior
+        if prior is None:
+            digest, exc = head_outcomes[name]
+            if exc is not None:
+                raise exc
+        else:
+            digest = prior
         if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
             raise MirrorError(f"MissingOrInvalidMirrorDigest: {name}")
         retired[name] = digest
 
     size = sum(asset.size for _, asset in uploads)
-    print(
+    _print(
         f"{repository}: {len(releases)} releases mirrored; "
         f"{len(uploads)} uploads ({size / 1e9:.2f} GB), {len(result.aliases)} latest copies, "
         f"{len(result.deletions)} deletions, index {'unchanged' if result.index == previous_index else 'changed'}"
     )
     if dry_run:
         if result.retire:
-            print(f"would write {history_key}")
+            _print(f"would write {history_key}")
         for upload, _ in uploads:
-            print(f"would upload {upload}")
+            _print(f"would upload {upload}")
         for alias, source, _ in result.aliases:
-            print(f"would copy {source} to {alias}")
+            _print(f"would copy {source} to {alias}")
         for deletion in result.deletions:
-            print(f"would delete {deletion}")
+            _print(f"would delete {deletion}")
     else:
         with tempfile.TemporaryDirectory(prefix="avibe-release-mirror-") as temporary:
-            path = Path(temporary) / "asset"
-            for upload, asset in uploads:
-                download(asset, path)
-                bucket.put(
-                    upload, path, content_type=asset.content_type,
-                    cache_control=IMMUTABLE_CACHE_CONTROL, sha256=asset.sha256,
-                )
-                print(f"uploaded {upload}")
-            # Sources exist now: each was verified earlier or uploaded above.
-            for alias, source, asset in result.aliases:
-                bucket.copy(
-                    source, alias, content_type=asset.content_type, cache_control=MUTABLE_CACHE_CONTROL,
-                    content_disposition=f'attachment; filename="{asset.name}"', sha256=asset.sha256,
-                )
-                print(f"copied {source} to {alias}")
+            temp_dir = Path(temporary)
+            # Phase 2: Concurrent verified downloads and immutable uploads.
+            # Schedule largest assets first when parallel to minimize makespan.
+            scheduled_uploads = (
+                sorted(uploads, key=lambda item: (-item[1].size, item[0])) if workers > 1 else uploads
+            )
+
+            def _upload_one(item: tuple[int, tuple[str, Asset]]) -> None:
+                idx, (upload, asset) = item
+                path = temp_dir / f"asset-{idx}"
+                with _slot(semaphore):
+                    try:
+                        download(asset, path)
+                        bucket.put(
+                            upload,
+                            path,
+                            content_type=asset.content_type,
+                            cache_control=IMMUTABLE_CACHE_CONTROL,
+                            sha256=asset.sha256,
+                        )
+                    finally:
+                        path.unlink(missing_ok=True)
+                _print(f"uploaded {upload}")
+
+            _run_parallel(list(enumerate(scheduled_uploads)), _upload_one, workers=workers)
+
+            # Phase 3: Sources exist now: each was verified in Phase 1 or uploaded in Phase 2.
+            def _copy_one(item: tuple[str, str, Asset]) -> None:
+                alias, source, asset = item
+                with _slot(semaphore):
+                    bucket.copy(
+                        source,
+                        alias,
+                        content_type=asset.content_type,
+                        cache_control=MUTABLE_CACHE_CONTROL,
+                        content_disposition=f'attachment; filename="{asset.name}"',
+                        sha256=asset.sha256,
+                    )
+                _print(f"copied {source} to {alias}")
+
+            _run_parallel(result.aliases, _copy_one, workers=workers)
+
+            # Phase 4: Strict sequential order — persist retired digests first,
+            # then publish the new release index, before any deletion runs.
             if result.retire:
                 history = json.dumps(retired, separators=(",", ":"), sort_keys=True).encode()
-                path.write_bytes(history)
-                bucket.put(
-                    history_key, path, content_type="application/json", cache_control=MUTABLE_CACHE_CONTROL,
-                    sha256=hashlib.sha256(history).hexdigest(),
-                )
+                history_path = temp_dir / "retired.json"
+                with _slot(semaphore):
+                    try:
+                        history_path.write_bytes(history)
+                        bucket.put(
+                            history_key,
+                            history_path,
+                            content_type="application/json",
+                            cache_control=MUTABLE_CACHE_CONTROL,
+                            sha256=hashlib.sha256(history).hexdigest(),
+                        )
+                    finally:
+                        history_path.unlink(missing_ok=True)
             if result.index != previous_index:
-                path.write_bytes(result.index)
-                bucket.put(
-                    key, path, content_type="application/json",
-                    cache_control=MUTABLE_CACHE_CONTROL, sha256=hashlib.sha256(result.index).hexdigest(),
-                )
-                print(f"wrote {key}")
-        # Delete only after the index stops listing these objects.
-        for deletion in result.deletions:
-            bucket.delete(deletion)
-            print(f"deleted {deletion}")
+                index_path = temp_dir / "index.json"
+                with _slot(semaphore):
+                    try:
+                        index_path.write_bytes(result.index)
+                        bucket.put(
+                            key,
+                            index_path,
+                            content_type="application/json",
+                            cache_control=MUTABLE_CACHE_CONTROL,
+                            sha256=hashlib.sha256(result.index).hexdigest(),
+                        )
+                    finally:
+                        index_path.unlink(missing_ok=True)
+                _print(f"wrote {key}")
+
+        # Phase 5: Delete only after the index stops listing these objects.
+        def _delete_one(deletion: str) -> None:
+            with _slot(semaphore):
+                bucket.delete(deletion)
+            _print(f"deleted {deletion}")
+
+        _run_parallel(result.deletions, _delete_one, workers=workers)
     incomplete = [r.tag for r in releases if r.incomplete_signed_stable]
     for tag in incomplete:
-        print(f"error: {repository}: withheld stable {tag}: incomplete signed Desktop set", file=sys.stderr)
+        _print(f"error: {repository}: withheld stable {tag}: incomplete signed Desktop set", file=sys.stderr)
     return int(bool(incomplete))
 
 
@@ -745,21 +1006,49 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--endpoint-url", required=True)
     parser.add_argument("--keep-prereleases", type=int, default=DEFAULT_KEEP_PRERELEASES)
+    parser.add_argument("--workers", type=_positive_int, default=DEFAULT_WORKERS)
     parser.add_argument("--dry-run", action="store_true")
     arguments = parser.parse_args(argv)
-    bucket = Bucket(arguments.bucket, arguments.endpoint_url)
-    status = 0
+    repositories = list(dict.fromkeys(arguments.repository or REPOSITORIES))
+    raw_bucket = Bucket(arguments.bucket, arguments.endpoint_url)
+    io_semaphore = (
+        threading.BoundedSemaphore(arguments.workers)
+        if len(repositories) > 1 and arguments.workers > 1
+        else None
+    )
+    bucket: Any = (
+        _SharedListingBucket(raw_bucket, io_semaphore=io_semaphore)
+        if len(repositories) > 1
+        else raw_bucket
+    )
+
     # Repositories own disjoint roots, so one failing never blocks the others.
-    for repository in arguments.repository or REPOSITORIES:
+    def _reconcile_one(repository: str) -> int:
         try:
             keep_prereleases = 0 if repository in FULL_RELEASES_ONLY else arguments.keep_prereleases
-            status |= reconcile(repository, bucket, keep_prereleases=keep_prereleases, dry_run=arguments.dry_run)
+            return reconcile(
+                repository,
+                bucket,
+                keep_prereleases=keep_prereleases,
+                dry_run=arguments.dry_run,
+                workers=arguments.workers,
+            )
         except AssetIntegrityError as exc:
-            print(exc, file=sys.stderr)
-            status = 1
+            _print(exc, file=sys.stderr)
+            return 1
         except MirrorError as exc:
-            print(f"error: {repository}: {exc}", file=sys.stderr)
-            status = 1
+            _print(f"error: {repository}: {exc}", file=sys.stderr)
+            return 1
+
+    statuses = _run_parallel(
+        repositories,
+        _reconcile_one,
+        workers=min(arguments.workers, len(repositories)),
+        fail_fast=False,
+    )
+    status = 0
+    for code in statuses:
+        status |= code
     return status
 
 

@@ -46,6 +46,7 @@ jobs:
 
       - name: Reconcile published releases with the bucket
         env:
+          PYTHONUNBUFFERED: "1"
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
