@@ -37,7 +37,7 @@ def write_engine_config(
     generation: str = "0",
     engine_version: str | None = None,
     native_responses: bool = False,
-    antigravity_content_profile: bool = False,
+    antigravity_content_profile: bool = True,
 ) -> None:
     _secure_write_text(
         path,
@@ -69,7 +69,7 @@ def render_engine_config(
     generation: str = "0",
     engine_version: str | None = None,
     native_responses: bool = False,
-    antigravity_content_profile: bool = False,
+    antigravity_content_profile: bool = True,
 ) -> str:
     """Render the engine YAML that ``path`` holds, for a start or a hot reload.
 

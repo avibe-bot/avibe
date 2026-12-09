@@ -11480,8 +11480,8 @@ def test_session_header_reaches_the_engine_only_for_opencode() -> None:
     assert "x-session-id" not in FORWARDED_CALLER_HEADERS
 
 
-def test_antigravity_content_profile_is_opt_in(tmp_path: Path) -> None:
-    """The AGY content profile is off unless the engine config asks for it; when on, it also sets the CLI identity."""
+def test_antigravity_content_profile_is_on_by_default(tmp_path: Path) -> None:
+    """Antigravity requests use the AGY CLI identity and content profile unless the kill switch is set."""
     store = EngineStateStore(tmp_path / "state")
     instance_dir, runtime_secrets = store.prepare_instance("install-1")
     common = dict(
@@ -11489,25 +11489,25 @@ def test_antigravity_content_profile_is_opt_in(tmp_path: Path) -> None:
         runtime_secrets=runtime_secrets, sources=store.list_sources(), state_store=store,
     )
 
-    off = instance_dir / "off.yaml"
-    write_engine_config(off, **common)
-    assert "oauth" not in yaml.safe_load(off.read_text())
-
-    on = instance_dir / "on.yaml"
-    write_engine_config(on, antigravity_content_profile=True, **common)
-    assert yaml.safe_load(on.read_text())["oauth"]["providers"]["antigravity"] == {
+    default = instance_dir / "default.yaml"
+    write_engine_config(default, **common)
+    assert yaml.safe_load(default.read_text())["oauth"]["providers"]["antigravity"] == {
         "client-profile": "cli",
         "content-profile": "agy",
         "agy-builtin-tools": "omit",
         "agy-tool-catalog": "compact",
     }
 
+    off = instance_dir / "off.yaml"
+    write_engine_config(off, antigravity_content_profile=False, **common)
+    assert "oauth" not in yaml.safe_load(off.read_text())
 
-def test_antigravity_content_profile_marker_is_the_owner_opt_in(
+
+def test_antigravity_content_profile_kill_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(supervisor_module, "get_state_dir", lambda: tmp_path)
-    assert not supervisor_module.antigravity_content_profile_opted_in()
+    assert supervisor_module.antigravity_content_profile_enabled()
 
-    (tmp_path / "enable-antigravity-content-profile").touch()
-    assert supervisor_module.antigravity_content_profile_opted_in()
+    (tmp_path / "disable-antigravity-content-profile").touch()
+    assert not supervisor_module.antigravity_content_profile_enabled()
