@@ -15,15 +15,25 @@ import yaml
 from scripts.ci_docs_only import full, scope_of
 from scripts.ci_fast_pr import LINUX, verify
 from scripts.ci_python_tia import (
+    DEFAULT_RUNTIME_MAP_PATH,
     MAX_SELECTED_FILES,
     MAX_SELECTED_WEIGHT_SECONDS,
+    MAX_UNMEASURED_TEST_FILES,
     PRODUCT_TREE_GUARD_TESTS,
+    RUNTIME_MAP_SCHEMA_VERSION,
     SCENARIO_CITATION_TEST,
     SQLITE_SESSIONS_STORE_TEST,
     TESTS_TREE_GUARD_TESTS,
     build_reverse_dependency_graph,
+    load_runtime_coverage_map,
     select_ios_contract_tests,
     select_unit_tests,
+)
+from scripts.refresh_python_tia_runtime_map import (
+    build_runtime_map,
+    main as refresh_runtime_map_main,
+    parse_log_files,
+    render_runtime_map_json,
 )
 from scripts.ci_scope import unit_python_versions, unit_shards, validate_unit_matrix
 from scripts.ci_unit_test_shards import discover_unit_test_files, main as shards_main
@@ -139,6 +149,8 @@ def test_pr_without_fast_pr_enabled_never_uses_tia(tmp_path: Path) -> None:
         "tests/scenarios/demo/catalog.yaml",
         "tests/e2e/test_install.py",
         "core/__init__.py",
+        "vibe/__main__.py",
+        "vibe/_fast_cli.py",
         "core/auth.py",
         "core/vault_client.py",
         "core/private_fs.py",
@@ -763,3 +775,420 @@ def test_selected_files_env_does_not_leak_into_nested_unit_runners(
     assert res.returncode == 0, res.stdout + res.stderr
     assert "test_launches_nested_mini_repo PASSED" in res.stdout
     assert "test_unrelated_outer.py" not in res.stdout
+
+
+def _write_runtime_map(
+    repo: Path,
+    *,
+    measured: list[str],
+    module_to_tests: dict[str, list[str]],
+    unbounded: list[str] = (),
+    source_run_id: int = 48220777861,
+    source_commit: str = "5c4e4f62b996935c97ef74f056067416253900e3",
+    max_bounded_tests: int = MAX_SELECTED_FILES,
+) -> Path:
+    idx_map = {t: i for i, t in enumerate(measured)}
+    payload = {
+        "schema_version": RUNTIME_MAP_SCHEMA_VERSION,
+        "source_run_id": source_run_id,
+        "source_commit": source_commit,
+        "max_bounded_tests": max_bounded_tests,
+        "measured_test_files": measured,
+        "unbounded_modules": list(unbounded),
+        "module_to_tests": {
+            mod: sorted(idx_map[t] for t in tests)
+            for mod, tests in module_to_tests.items()
+        },
+    }
+    return _write(repo, DEFAULT_RUNTIME_MAP_PATH.as_posix(), render_runtime_map_json(payload))
+
+
+def _make_coarse_hub_repo(tmp_path: Path, *, fanout: int = MAX_SELECTED_FILES + 5) -> tuple[Path, list[str]]:
+    """Build a synthetic repo where static AST fans out > MAX_SELECTED_FILES through a coarse hub."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "core/lazy_leaf.py", "LEAF = 1\n")
+    _write(
+        repo,
+        "core/coarse_hub.py",
+        "def dispatch(kind):\n    if kind == 'leaf':\n        from core.lazy_leaf import LEAF\n        return LEAF\n    return 0\n",
+    )
+    _write(repo, "tests/test_lazy_leaf_runtime.py", "from core.coarse_hub import dispatch\ndef test_r():\n    assert dispatch('leaf') == 1\n")
+    _write(repo, "tests/test_lazy_leaf_literal.py", "TARGET = 'core/lazy_leaf.py'\ndef test_lit():\n    assert TARGET\n")
+    _write(repo, "tests/leaf_helper_mod.py", "from core.lazy_leaf import LEAF\n")
+    _write(repo, "tests/test_via_helper.py", "from tests.leaf_helper_mod import LEAF\ndef test_h():\n    assert LEAF == 1\n")
+    fanout_tests: list[str] = []
+    for i in range(fanout):
+        rel = f"tests/test_hub_{i:03d}.py"
+        _write(repo, rel, "from core.coarse_hub import dispatch\ndef test_h():\n    assert dispatch('other') == 0\n")
+        fanout_tests.append(rel)
+    discovered = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+    return repo, discovered
+
+
+def test_runtime_map_unlocks_coarse_ast_fanout_and_unions_direct_and_helper_static(tmp_path: Path) -> None:
+    """Bounded runtime coverage unlocks coarse-AST modules while still unioning direct/helper static refs."""
+    repo, discovered = _make_coarse_hub_repo(tmp_path)
+
+    # Without a runtime map, static AST closure fans out through coarse_hub.py -> full.
+    static_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=repo,
+    )
+    assert static_plan.mode == "full"
+
+    # With a runtime map recording only test_lazy_leaf_runtime.py, hybrid selection
+    # unlocks selected mode AND unions direct literal & test-helper dependents.
+    _write_runtime_map(
+        repo,
+        measured=discovered,
+        module_to_tests={"core/lazy_leaf.py": ["tests/test_lazy_leaf_runtime.py"]},
+        unbounded=["core/coarse_hub.py"],
+    )
+    hybrid_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=repo,
+    )
+    assert hybrid_plan.mode == "selected", hybrid_plan.reason
+    assert "product-python[runtime+static]" in hybrid_plan.reason
+    assert "tests/test_lazy_leaf_runtime.py" in hybrid_plan.selected_files
+    assert "tests/test_lazy_leaf_literal.py" in hybrid_plan.selected_files
+    assert "tests/test_via_helper.py" in hybrid_plan.selected_files
+    assert "tests/test_device_import_integrity.py" in hybrid_plan.selected_files
+    assert "tests/test_hub_000.py" not in hybrid_plan.selected_files
+
+
+def test_runtime_map_unbounded_corrupt_and_stale_fail_closed(tmp_path: Path) -> None:
+    """Unbounded modules, corrupt/symlinked runtime maps, and stale maps fail closed."""
+    repo, discovered = _make_coarse_hub_repo(tmp_path / "unbounded")
+    _write_runtime_map(
+        repo,
+        measured=discovered,
+        module_to_tests={"core/lazy_leaf.py": ["tests/test_lazy_leaf_runtime.py"]},
+        unbounded=["core/coarse_hub.py", "core/unrelated.py"],
+    )
+    # Even a module with zero static importers fails closed when marked unbounded.
+    unbounded_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/unrelated.py"),
+        repo_root=repo,
+    )
+    assert unbounded_plan.mode == "full"
+    assert "exceeds" in unbounded_plan.reason
+
+    # Corrupt / invalid runtime map shapes MUST fail closed to full.
+    map_path = repo / DEFAULT_RUNTIME_MAP_PATH
+    for bad_content in (
+        "{not-json",
+        json.dumps({"schema_version": 999}),
+        json.dumps({
+            "schema_version": RUNTIME_MAP_SCHEMA_VERSION,
+            "source_run_id": 1,
+            "source_commit": "abc",
+            "max_bounded_tests": MAX_SELECTED_FILES - 1,
+            "measured_test_files": discovered,
+            "unbounded_modules": [],
+            "module_to_tests": {},
+        }),
+        json.dumps({
+            "schema_version": RUNTIME_MAP_SCHEMA_VERSION,
+            "source_run_id": 1,
+            "source_commit": "abc",
+            "max_bounded_tests": MAX_SELECTED_FILES,
+            "measured_test_files": discovered,
+            "unbounded_modules": ["core/lazy_leaf.py"],
+            "module_to_tests": {"core/lazy_leaf.py": [0]},
+        }),
+        json.dumps({
+            "schema_version": RUNTIME_MAP_SCHEMA_VERSION,
+            "source_run_id": 1,
+            "source_commit": "abc",
+            "max_bounded_tests": MAX_SELECTED_FILES,
+            "measured_test_files": discovered,
+            "unbounded_modules": [],
+            "module_to_tests": {"core/lazy_leaf.py": [len(discovered) + 5]},
+        }),
+    ):
+        map_path.write_text(bad_content, encoding="utf-8")
+        corrupt_plan = select_unit_tests(
+            mode="PR",
+            portfolio=True,
+            unit_job_route="run",
+            scope=_scope("core/lazy_leaf.py"),
+            repo_root=repo,
+        )
+        assert corrupt_plan.mode == "full"
+        assert "runtime coverage map invalid" in corrupt_plan.reason
+
+    # Symlinked runtime map fails closed.
+    target = tmp_path / "external_map.json"
+    target.write_text("{}", encoding="utf-8")
+    map_path.unlink()
+    map_path.symlink_to(target)
+    sym_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=repo,
+    )
+    assert sym_plan.mode == "full"
+    assert "runtime coverage map invalid" in sym_plan.reason
+
+    # Stale runtime map (> MAX_UNMEASURED_TEST_FILES unmeasured tests) falls back
+    # to pure static-AST closure (so coarse-hub leaf fails closed to full).
+    stale_repo, stale_disc = _make_coarse_hub_repo(tmp_path / "stale")
+    _write_runtime_map(
+        stale_repo,
+        measured=stale_disc,
+        module_to_tests={"core/lazy_leaf.py": ["tests/test_lazy_leaf_runtime.py"]},
+        unbounded=["core/coarse_hub.py"],
+    )
+    for i in range(MAX_UNMEASURED_TEST_FILES + 1):
+        _write(stale_repo, f"tests/test_extra_new_{i:03d}.py", "def test_ok():\n    assert True\n")
+    stale_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=stale_repo,
+    )
+    assert stale_plan.mode == "full"
+
+
+def test_runtime_map_includes_unmeasured_tests_and_handles_unobserved_or_pruned_modules(
+    tmp_path: Path,
+) -> None:
+    """New unmeasured tests reaching the module are unioned; unobserved/pruned modules fall back to static."""
+    repo, discovered = _make_coarse_hub_repo(tmp_path)
+    _write_runtime_map(
+        repo,
+        measured=discovered,
+        module_to_tests={"core/lazy_leaf.py": ["tests/test_lazy_leaf_runtime.py"]},
+        unbounded=["core/coarse_hub.py"],
+    )
+
+    # Add two new unmeasured test files after the snapshot: one transitively reaches
+    # core/lazy_leaf.py through coarse_hub.py, and one is completely unrelated.
+    _write(
+        repo,
+        "tests/test_new_transitive.py",
+        "from core.coarse_hub import dispatch\ndef test_new():\n    assert dispatch('leaf') == 1\n",
+    )
+    _write(repo, "tests/test_new_unrelated.py", "def test_other():\n    assert True\n")
+
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected", plan.reason
+    assert "tests/test_new_transitive.py" in plan.selected_files
+    assert "tests/test_new_unrelated.py" not in plan.selected_files
+
+    # Brand-new product module absent from the runtime map falls back to static AST closure.
+    _write(repo, "core/brand_new_leaf.py", "VAL = 9\n")
+    _write(repo, "tests/test_brand_new_leaf.py", "from core.brand_new_leaf import VAL\ndef test_bn():\n    assert VAL == 9\n")
+    new_mod_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/brand_new_leaf.py"),
+        repo_root=repo,
+    )
+    assert new_mod_plan.mode == "selected", new_mod_plan.reason
+    assert "tests/test_brand_new_leaf.py" in new_mod_plan.selected_files
+
+    # If all recorded runtime tests for a module were deleted since the snapshot,
+    # fall back to full static-AST closure (here fanning out > 80 -> full).
+    (repo / "tests/test_lazy_leaf_runtime.py").unlink()
+    pruned_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/lazy_leaf.py"),
+        repo_root=repo,
+    )
+    assert pruned_plan.mode == "full"
+
+
+def test_runtime_map_propagates_subprocess_and_main_script_launchers(tmp_path: Path) -> None:
+    """Modules executed in child subprocesses inherit their launcher's runtime tests (or fail closed)."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "core/workers/__init__.py", "")
+    _write(repo, "core/workers/worker_lib.py", "MAGIC = 7\n")
+    _write(
+        repo,
+        "core/workers/worker_main.py",
+        "from .worker_lib import MAGIC\nif __name__ == '__main__':\n    print(MAGIC)\n",
+    )
+    _write(
+        repo,
+        "core/workers/launcher.py",
+        "import subprocess, sys\ndef run():\n    return subprocess.run([sys.executable, '-m', 'core.workers.worker_main'])\n",
+    )
+    _write(repo, "tests/test_worker_unit.py", "from core.workers.worker_lib import MAGIC\ndef test_u():\n    assert MAGIC == 7\n")
+    _write(repo, "tests/test_launcher_subproc.py", "from core.workers.launcher import run\ndef test_l():\n    assert callable(run)\n")
+    discovered = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+
+    # In master, test_launcher_subproc.py ran worker_main.py in a child process,
+    # so only launcher.py (not worker_main.py or worker_lib.py) appeared in its sys.modules.
+    _write_runtime_map(
+        repo,
+        measured=discovered,
+        module_to_tests={
+            "core/workers/worker_lib.py": ["tests/test_worker_unit.py"],
+            "core/workers/worker_main.py": ["tests/test_worker_unit.py"],
+            "core/workers/launcher.py": ["tests/test_launcher_subproc.py"],
+        },
+    )
+
+    for edited in ("core/workers/worker_main.py", "core/workers/worker_lib.py"):
+        plan = select_unit_tests(
+            mode="PR",
+            portfolio=True,
+            unit_job_route="run",
+            scope=_scope(edited),
+            repo_root=repo,
+        )
+        assert plan.mode == "selected", (edited, plan.reason)
+        assert "tests/test_worker_unit.py" in plan.selected_files
+        assert "tests/test_launcher_subproc.py" in plan.selected_files
+
+    # When the subprocess launcher is unbounded, both worker_main.py and worker_lib.py fail closed.
+    _write_runtime_map(
+        repo,
+        measured=discovered,
+        module_to_tests={
+            "core/workers/worker_lib.py": ["tests/test_worker_unit.py"],
+            "core/workers/worker_main.py": ["tests/test_worker_unit.py"],
+        },
+        unbounded=["core/workers/launcher.py"],
+    )
+    for edited in ("core/workers/worker_main.py", "core/workers/worker_lib.py"):
+        plan = select_unit_tests(
+            mode="PR",
+            portfolio=True,
+            unit_job_route="run",
+            scope=_scope(edited),
+            repo_root=repo,
+        )
+        assert plan.mode == "full", (edited, plan)
+        assert "subprocess/script caller" in plan.reason
+
+
+def test_real_repo_runtime_map_integrity_and_hybrid_selection() -> None:
+    """Checked-in runtime map validates cleanly and unlocks bounded product files while failing closed on hubs."""
+    rt_path = ROOT / DEFAULT_RUNTIME_MAP_PATH
+    rt_map = load_runtime_coverage_map(rt_path)
+    assert rt_map is not None
+    assert len(rt_map.measured_test_files) >= 1000
+    assert rt_map.unbounded_modules.isdisjoint(rt_map.module_to_tests)
+    # Baseline conftest imports must be classified as unbounded (never narrowed).
+    assert "vibe/__init__.py" in rt_map.unbounded_modules
+    assert "vibe/desktop_runtime.py" in rt_map.unbounded_modules
+    assert "core/delivery_target.py" in rt_map.unbounded_modules
+
+    # Previously coarse-AST-blocked leaf product module is now unlocked by hybrid TIA.
+    slack_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("modules/im/slack.py"),
+        repo_root=ROOT,
+    )
+    assert slack_plan.mode == "selected", slack_plan.reason
+    assert "product-python[runtime+static]" in slack_plan.reason
+    assert len(slack_plan.selected_files) <= MAX_SELECTED_FILES
+    assert slack_plan.estimated_weight_seconds <= MAX_SELECTED_WEIGHT_SECONDS
+    assert "tests/test_device_import_integrity.py" in slack_plan.selected_files
+
+    # High-fanout module stays fail-closed to full.
+    hub_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/delivery_target.py"),
+        repo_root=ROOT,
+    )
+    assert hub_plan.mode == "full"
+    assert "exceeds" in hub_plan.reason
+
+
+def test_refresh_python_tia_runtime_map_parses_logs_and_validates(tmp_path: Path) -> None:
+    """refresh_python_tia_runtime_map.py builds valid compact maps and rejects malformed/incomplete logs."""
+    repo = tmp_path / "repo"
+    _write(repo, "tests/test_alpha.py", "def test_a():\n    assert True\n")
+    _write(repo, "tests/test_beta.py", "def test_b():\n    assert True\n")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "shard-0.log").write_text(
+        "prefix CI_TEST_METRICS "
+        + json.dumps({
+            "file": "tests/test_alpha.py",
+            "loaded_repo_modules": ["core/leaf.py", "tests/test_alpha.py", "scripts/ci_pytest_metrics.py"],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    (logs / "shard-1.log").write_text(
+        "CI_TEST_METRICS "
+        + json.dumps({
+            "file": "tests/test_beta.py",
+            "loaded_repo_modules": ["core/leaf.py", "modules/other.py", "tests/test_beta.py"],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "runtime.json"
+    rc = refresh_runtime_map_main([
+        "--logs-dir", str(logs),
+        "--source-commit", "deadbeef",
+        "--source-run-id-meta", "12345",
+        "--repo-root", str(repo),
+        "--output", str(out),
+    ])
+    assert rc == 0
+    loaded = load_runtime_coverage_map(out)
+    assert loaded is not None
+    assert loaded.source_run_id == 12345
+    assert loaded.source_commit == "deadbeef"
+    assert loaded.measured_test_files == frozenset({"tests/test_alpha.py", "tests/test_beta.py"})
+    assert loaded.module_to_tests["core/leaf.py"] == frozenset({"tests/test_alpha.py", "tests/test_beta.py"})
+    assert loaded.module_to_tests["modules/other.py"] == frozenset({"tests/test_beta.py"})
+    # Non-product modules (tests/*, scripts/*) are excluded from the compact map.
+    assert "tests/test_alpha.py" not in loaded.module_to_tests
+    assert "scripts/ci_pytest_metrics.py" not in loaded.module_to_tests
+
+    # High-fanout module (> max_bounded_tests) is routed to unbounded_modules.
+    many_telemetry = {
+        f"tests/test_m_{i:03d}.py": {"core/wide.py", "core/narrow.py"} if i == 0 else {"core/wide.py"}
+        for i in range(MAX_SELECTED_FILES + 2)
+    }
+    built = build_runtime_map(many_telemetry, source_run_id=9, source_commit="abc")
+    assert "core/wide.py" in built["unbounded_modules"]
+    assert "core/wide.py" not in built["module_to_tests"]
+    assert built["module_to_tests"]["core/narrow.py"] == [0]
+
+    # Missing loaded_repo_modules field or duplicate test files are rejected.
+    bad_log = tmp_path / "bad.log"
+    bad_log.write_text('CI_TEST_METRICS {"file": "tests/test_alpha.py"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="missing 'loaded_repo_modules'"):
+        parse_log_files([bad_log])
+
+    # Incomplete coverage fails without --allow-incomplete.
+    _write(repo, "tests/test_gamma.py", "def test_g():\n    assert True\n")
+    assert refresh_runtime_map_main([
+        "--logs-dir", str(logs),
+        "--repo-root", str(repo),
+        "--output", str(tmp_path / "incomplete.json"),
+    ]) == 1

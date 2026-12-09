@@ -4,19 +4,25 @@ Selects a minimal, verified unit-test subset on 1 runner (4 prefork lanes) for
 eligible portfolio PRs (`FAST_PR_ENABLED=true`):
 - test-only PRs (`tests/**/test_*.py`)
 - `ios/` contract-only PRs
-- leaf product Python PRs (`core/`, `modules/`, `vibe/`) with bounded reverse
-  AST + literal dependency closures
+- eligible product Python PRs (`core/`, `modules/`, `vibe/`) using a sound,
+  fail-closed hybrid runtime coverage map (`scripts/ci_python_tia_runtime.json`,
+  built from green `master` `loaded_repo_modules` telemetry) combined with
+  static AST + string-literal + subprocess-launcher + unmeasured-test delta
+  closures
 
 Non-negotiable fail-closed invariants:
 - `MASTER_FULL`, `MG_THIN`, and PRs without `FAST_PR_ENABLED=true` ALWAYS run
   the full suite (`mode="full"`).
 - Any non-routable, unknown, shared/config/storage/migration/security/auth/
-  Vault/device-cutover, symlink, or deleted non-test file ALWAYS falls back to
-  `mode="full"`.
+  Vault/device-cutover, package `__init__.py`/`__main__.py`, symlink, or
+  deleted non-test file ALWAYS falls back to `mode="full"`.
 - A deleted `tests/**/test_*.py` file is eligible only if it has zero reverse
   importers/references in the repository and zero scenario-catalog citations.
-- Zero selected files, > 80 selected files, > 360s estimated weight, or any
-  AST parse error ALWAYS fails closed to `mode="full"`.
+- Modules exceeding `MAX_SELECTED_FILES` runtime tests (`unbounded_modules`),
+  corrupt runtime maps, stale runtime maps (> `MAX_UNMEASURED_TEST_FILES`
+  unmeasured unit tests -> static fallback), zero selected files, > 80
+  selected files, > 360s estimated weight, or any AST parse error ALWAYS fail
+  closed to `mode="full"` (or pure static-AST closure where sound).
 
 Stdlib-only: executed inside the `changes` job before third-party dependencies
 are installed.
@@ -26,6 +32,7 @@ from __future__ import annotations
 import ast
 from collections import deque
 from dataclasses import dataclass
+import json
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
@@ -46,6 +53,10 @@ MAX_SELECTED_FILES = 80
 # weights such as the 34-file iOS contract suite at ~261s cumulative).
 MAX_SELECTED_WEIGHT_SECONDS = 360.0
 DEFAULT_UNMEASURED_SCALE = 0.02
+
+DEFAULT_RUNTIME_MAP_PATH = Path("scripts/ci_python_tia_runtime.json")
+RUNTIME_MAP_SCHEMA_VERSION = 1
+MAX_UNMEASURED_TEST_FILES = 50
 
 PYTHON_GRAPH_ROOTS = (
     "core",
@@ -117,6 +128,7 @@ SENSITIVE_PRODUCT_FILES = frozenset({
     "core/controller.py",
     "core/internal_server.py",
     "core/managed_runtime.py",
+    "vibe/_fast_cli.py",
     "vibe/authorization.py",
     "vibe/permissions.py",
     "vibe/remote_access.py",
@@ -170,6 +182,9 @@ PRODUCT_TREE_GUARD_TESTS: dict[str, tuple[str, ...]] = {
 SCENARIO_CITATION_TEST = "tests/scenarios/test_catalog_citations.py"
 SQLITE_SESSIONS_STORE_TEST = "tests/test_sqlite_sessions_store.py"
 
+# Top-level app entrypoints whose direct test refs are unrelated to leaf worker scripts.
+_TOP_LEVEL_APP_ENTRYPOINTS = frozenset({"main.py", "vibe/__main__.py"})
+
 _IOS_REF_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])ios/")
 _IOS_REF_JOIN_RE = re.compile(r"/\s*['\"]ios['\"]")
 _IOS_REF_IMPORT_RE = re.compile(r"\b(?:from|import)\s+ios(?:\.|\b)")
@@ -182,6 +197,9 @@ _PY_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]+\.py")
 _REPO_DOTTED_MOD_RE = re.compile(
     r"\b(?:core|modules|vibe|storage|config|tests|ios|scripts)(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b"
 )
+_INLINE_IMPORT_RE = re.compile(
+    r"\b(?:from|import)\s+((?:core|modules|vibe|storage|config|ios|scripts)\.[A-Za-z_][A-Za-z0-9_.]*)"
+)
 _SCENARIO_TEST_CITE_RE = re.compile(r"tests/[A-Za-z0-9_./-]+\.py")
 
 
@@ -193,6 +211,26 @@ class TiaPlan:
     reason: str
     selected_files: tuple[str, ...] = ()
     estimated_weight_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class RuntimeCoverageMap:
+    """Validated runtime module-to-test coverage snapshot from green master."""
+
+    source_run_id: int | None
+    source_commit: str
+    max_bounded_tests: int
+    measured_test_files: frozenset[str]
+    unbounded_modules: frozenset[str]
+    module_to_tests: dict[str, frozenset[str]]
+
+
+@dataclass(frozen=True)
+class _DependencyGraphs:
+    reverse_all: dict[str, set[str]]
+    reverse_imports: dict[str, set[str]]
+    reverse_exec_refs: dict[str, set[str]]
+    main_entrypoints: frozenset[str]
 
 
 def is_unit_test_path(path: str) -> bool:
@@ -210,7 +248,7 @@ def is_unit_test_path(path: str) -> bool:
 def _is_sensitive_product_path(path: str) -> bool:
     if path in SENSITIVE_PRODUCT_FILES or path.startswith(SENSITIVE_PRODUCT_PREFIXES):
         return True
-    if PurePosixPath(path).name == "__init__.py":
+    if PurePosixPath(path).name in ("__init__.py", "__main__.py"):
         return True
     return SENSITIVE_PRODUCT_NAME_RE.search(path) is not None
 
@@ -225,8 +263,6 @@ def _module_name_for_path(rel_path: str) -> str:
 
 def _package_parts_for_path(rel_path: str) -> tuple[str, ...]:
     pure = PurePosixPath(rel_path)
-    if pure.name == "__init__.py":
-        return pure.parent.parts
     return pure.parent.parts
 
 
@@ -302,16 +338,29 @@ def _collect_repo_python_files(repo_root: Path) -> list[str]:
     return sorted(set(files))
 
 
-def build_reverse_dependency_graph(
+def _is_main_guard_if(node: ast.If) -> bool:
+    if not isinstance(node.test, ast.Compare) or len(node.test.comparators) != 1:
+        return False
+    left = node.test.left
+    right = node.test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def _build_dependency_graphs(
     repo_root: Path,
     *,
     extra_target_files: tuple[str, ...] = (),
-) -> dict[str, set[str]]:
-    """Build `{target_py: {dependent_py, ...}}` from AST imports and string literals.
-
-    Raises `SyntaxError` or `OSError` on unreadable/unparseable repository Python
-    files so callers fail closed to the full suite.
-    """
+) -> _DependencyGraphs:
     py_files = _collect_repo_python_files(repo_root)
     all_targets = set(py_files) | set(extra_target_files)
     module_to_file: dict[str, str] = {}
@@ -336,37 +385,84 @@ def build_reverse_dependency_graph(
                 resolved.append(target)
         return resolved
 
-    reverse: dict[str, set[str]] = {}
+    reverse_all: dict[str, set[str]] = {}
+    reverse_imports: dict[str, set[str]] = {}
+    reverse_exec_refs: dict[str, set[str]] = {}
+    main_entrypoints: set[str] = set()
+
     for rel in py_files:
         source = (repo_root / rel).read_bytes()
         tree = ast.parse(source, filename=rel)
-        deps: set[str] = set()
+        is_test_file = rel.startswith("tests/")
+        is_script_file = rel.startswith("scripts/")
+
+        doc_ids: set[int] = set()
+        imp_deps: set[str] = set()
+        all_deps: set[str] = set()
+        exec_deps: set[str] = set()
+        has_main = False
+
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
+            if not is_test_file and isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    doc_ids.add(id(node.body[0].value))
+            elif not is_test_file and isinstance(node, ast.If):
+                if not has_main and _is_main_guard_if(node):
+                    has_main = True
+            elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    deps.update(_resolve_mod(alias.name))
+                    resolved = _resolve_mod(alias.name)
+                    imp_deps.update(resolved)
+                    all_deps.update(resolved)
             elif isinstance(node, ast.ImportFrom):
                 base_mod = _resolve_relative_module(rel, node.module, node.level)
                 if base_mod:
-                    deps.update(_resolve_mod(base_mod))
+                    resolved = _resolve_mod(base_mod)
+                    imp_deps.update(resolved)
+                    all_deps.update(resolved)
                     for alias in node.names:
                         if alias.name != "*":
-                            deps.update(_resolve_mod(f"{base_mod}.{alias.name}"))
+                            sub = _resolve_mod(f"{base_mod}.{alias.name}")
+                            imp_deps.update(sub)
+                            all_deps.update(sub)
+            elif isinstance(node, (ast.List, ast.Tuple)) and not is_test_file and not is_script_file:
+                # Detect `["-m", "core.pkg.mod"]` subprocess module invocations.
+                elts = node.elts
+                for idx in range(len(elts) - 1):
+                    cur, nxt = elts[idx], elts[idx + 1]
+                    if (
+                        isinstance(cur, ast.Constant)
+                        and cur.value == "-m"
+                        and isinstance(nxt, ast.Constant)
+                        and isinstance(nxt.value, str)
+                    ):
+                        resolved = _resolve_mod(nxt.value)
+                        exec_deps.update(resolved)
+                        all_deps.update(resolved)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 # CI scripts (scripts/ci_*.py) list repo paths in static routing
                 # tables rather than importing/executing them; edits to scripts/
                 # always fail closed via ALWAYS_FULL_PREFIXES, and real imports
                 # in scripts/ are still tracked above.
-                if rel.startswith("scripts/"):
+                if is_script_file:
                     continue
                 text = node.value
+                is_exec_str = not is_test_file and id(node) not in doc_ids
                 if ".py" in text:
+                    py_hits: set[str] = set()
                     if text in all_targets:
-                        deps.add(text)
+                        py_hits.add(text)
                     else:
                         for candidate in _REPO_PY_PATH_RE.findall(text):
                             if candidate in all_targets:
-                                deps.add(candidate)
+                                py_hits.add(candidate)
                     # Also resolve sibling/relative script filenames (e.g.
                     # Path(__file__).with_name("job_wrapper.py")) and bare
                     # non-test helper script names executed via subprocess.
@@ -375,17 +471,190 @@ def build_reverse_dependency_graph(
                         if rel_dir and rel_dir != ".":
                             sibling = posixpath.normpath(f"{rel_dir}/{token}")
                             if sibling in all_targets:
-                                deps.add(sibling)
+                                py_hits.add(sibling)
                         base = PurePosixPath(token).name
                         if base in basename_to_non_test_files:
-                            deps.update(basename_to_non_test_files[base])
+                            py_hits.update(basename_to_non_test_files[base])
+                    all_deps.update(py_hits)
+                    if is_exec_str:
+                        exec_deps.update(py_hits)
                 if "." in text:
                     for dotted in _REPO_DOTTED_MOD_RE.findall(text):
-                        deps.update(_resolve_mod(dotted))
-        deps.discard(rel)
-        for target in deps:
-            reverse.setdefault(target, set()).add(rel)
-    return reverse
+                        all_deps.update(_resolve_mod(dotted))
+                    if is_exec_str and "import " in text:
+                        for inline_mod in _INLINE_IMPORT_RE.findall(text):
+                            exec_deps.update(_resolve_mod(inline_mod))
+
+        if has_main:
+            main_entrypoints.add(rel)
+
+        imp_deps.discard(rel)
+        all_deps.discard(rel)
+        exec_deps.discard(rel)
+        for target in all_deps:
+            reverse_all.setdefault(target, set()).add(rel)
+        for target in imp_deps:
+            reverse_imports.setdefault(target, set()).add(rel)
+        for target in exec_deps:
+            reverse_exec_refs.setdefault(target, set()).add(rel)
+
+    return _DependencyGraphs(
+        reverse_all=reverse_all,
+        reverse_imports=reverse_imports,
+        reverse_exec_refs=reverse_exec_refs,
+        main_entrypoints=frozenset(main_entrypoints),
+    )
+
+
+def build_reverse_dependency_graph(
+    repo_root: Path,
+    *,
+    extra_target_files: tuple[str, ...] = (),
+) -> dict[str, set[str]]:
+    """Build `{target_py: {dependent_py, ...}}` from AST imports and string literals.
+
+    Raises `SyntaxError` or `OSError` on unreadable/unparseable repository Python
+    files so callers fail closed to the full suite.
+    """
+    return _build_dependency_graphs(
+        repo_root,
+        extra_target_files=extra_target_files,
+    ).reverse_all
+
+
+def load_runtime_coverage_map(path: Path) -> RuntimeCoverageMap | None:
+    """Load and strictly validate a runtime coverage snapshot JSON.
+
+    Returns `None` when the file does not exist (allowing pure static-AST
+    fallback in minimal repos). Raises `ValueError` or `OSError` when an
+    existing file is unreadable, symlinked, or fails schema validation so
+    callers fail closed to `mode="full"`.
+    """
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"runtime coverage map must be a regular file: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("runtime coverage map root must be a JSON object")
+
+    schema_version = raw.get("schema_version")
+    if type(schema_version) is not int or schema_version != RUNTIME_MAP_SCHEMA_VERSION:
+        raise ValueError(f"unsupported runtime coverage schema_version: {schema_version!r}")
+
+    source_run_id = raw.get("source_run_id")
+    if source_run_id is not None and type(source_run_id) is not int:
+        raise ValueError(f"invalid source_run_id: {source_run_id!r}")
+
+    source_commit = raw.get("source_commit")
+    if not isinstance(source_commit, str):
+        raise ValueError(f"invalid source_commit: {source_commit!r}")
+
+    max_bounded = raw.get("max_bounded_tests")
+    if type(max_bounded) is not int or max_bounded < MAX_SELECTED_FILES:
+        raise ValueError(
+            f"invalid max_bounded_tests ({max_bounded!r}); must be int >= {MAX_SELECTED_FILES}"
+        )
+
+    measured_raw = raw.get("measured_test_files")
+    if (
+        not isinstance(measured_raw, list)
+        or not measured_raw
+        or any(not isinstance(item, str) or not is_unit_test_path(item) for item in measured_raw)
+    ):
+        raise ValueError("measured_test_files must be a non-empty list of valid unit test paths")
+    if len(set(measured_raw)) != len(measured_raw):
+        raise ValueError("measured_test_files contains duplicate entries")
+
+    unbounded_raw = raw.get("unbounded_modules")
+    if not isinstance(unbounded_raw, list) or any(
+        not isinstance(item, str) or not well_formed(item) or not item.endswith(".py")
+        for item in unbounded_raw
+    ):
+        raise ValueError("unbounded_modules must be a list of valid repo .py paths")
+    if len(set(unbounded_raw)) != len(unbounded_raw):
+        raise ValueError("unbounded_modules contains duplicate entries")
+    unbounded_set = frozenset(unbounded_raw)
+
+    mapping_raw = raw.get("module_to_tests")
+    if not isinstance(mapping_raw, dict):
+        raise ValueError("module_to_tests must be a JSON object")
+
+    num_tests = len(measured_raw)
+    module_to_tests: dict[str, frozenset[str]] = {}
+    for mod, indices in mapping_raw.items():
+        if not isinstance(mod, str) or not well_formed(mod) or not mod.endswith(".py"):
+            raise ValueError(f"invalid module key in module_to_tests: {mod!r}")
+        if mod in unbounded_set:
+            raise ValueError(f"module appears in both unbounded_modules and module_to_tests: {mod}")
+        if (
+            not isinstance(indices, list)
+            or not indices
+            or len(indices) > max_bounded
+            or any(type(i) is not int or i < 0 or i >= num_tests for i in indices)
+        ):
+            raise ValueError(f"invalid test index list for module {mod}")
+        if len(set(indices)) != len(indices):
+            raise ValueError(f"duplicate test indices for module {mod}")
+        module_to_tests[mod] = frozenset(measured_raw[i] for i in indices)
+
+    return RuntimeCoverageMap(
+        source_run_id=source_run_id,
+        source_commit=source_commit,
+        max_bounded_tests=max_bounded,
+        measured_test_files=frozenset(measured_raw),
+        unbounded_modules=unbounded_set,
+        module_to_tests=module_to_tests,
+    )
+
+
+def _static_test_closure(
+    seeds: list[str] | tuple[str, ...],
+    reverse_all: dict[str, set[str]],
+    target_tests: set[str] | frozenset[str],
+) -> set[str]:
+    visited: set[str] = set(seeds)
+    queue: deque[str] = deque(seeds)
+    while queue:
+        current = queue.popleft()
+        for dep in reverse_all.get(current, ()):
+            if dep not in visited:
+                visited.add(dep)
+                queue.append(dep)
+    return {f for f in visited if f in target_tests}
+
+
+def _direct_and_test_helper_dependents(
+    seed: str,
+    reverse_all: dict[str, set[str]],
+    discovered_set: set[str],
+) -> set[str]:
+    """Return unit tests that directly reference `seed` or import a non-test `tests/` helper that does.
+
+    Stops at discovered unit-test files rather than walking test-to-test edges:
+    a second test file that imports a helper from a test file containing only a
+    string-literal path fixture does not execute `seed`, whereas any test file
+    that actually executes `seed` via another test file is already recorded in
+    the runtime map.
+    """
+    selected: set[str] = set()
+    visited_helpers: set[str] = set()
+    queue: deque[str] = deque()
+    for dep in reverse_all.get(seed, ()):
+        if dep in discovered_set:
+            selected.add(dep)
+        elif dep.startswith("tests/") and dep not in visited_helpers:
+            visited_helpers.add(dep)
+            queue.append(dep)
+    while queue:
+        current = queue.popleft()
+        for dep in reverse_all.get(current, ()):
+            if dep in discovered_set:
+                selected.add(dep)
+            elif dep.startswith("tests/") and dep not in visited_helpers:
+                visited_helpers.add(dep)
+                queue.append(dep)
+    return selected
 
 
 def _load_planning_weights(repo_root: Path) -> dict[str, float]:
@@ -503,6 +772,7 @@ def select_unit_tests(
         return TiaPlan("full", "no unit test files discovered; failing closed to full suite")
 
     selected: set[str] = set()
+    used_runtime_map = False
 
     # Pure ios/ PR with no Python changes avoids full-repo AST parsing.
     if changed_ios_files:
@@ -510,13 +780,37 @@ def select_unit_tests(
 
     needs_ast = bool(changed_unit_tests or deleted_unit_tests or changed_product_py or changed_ios_py)
     if needs_ast:
+        runtime_map: RuntimeCoverageMap | None = None
+        unmeasured_tests: set[str] = set()
+        runtime_fresh = False
+        if changed_product_py:
+            try:
+                runtime_map = load_runtime_coverage_map(repo_root / DEFAULT_RUNTIME_MAP_PATH)
+            except (OSError, ValueError) as exc:
+                return TiaPlan(
+                    "full",
+                    f"runtime coverage map invalid ({type(exc).__name__}: {exc}); failing closed",
+                )
+            if runtime_map is not None:
+                unmeasured_tests = discovered_set - runtime_map.measured_test_files
+                runtime_fresh = len(unmeasured_tests) <= MAX_UNMEASURED_TEST_FILES
+                if runtime_fresh:
+                    for prod in changed_product_py:
+                        if prod in runtime_map.unbounded_modules:
+                            return TiaPlan(
+                                "full",
+                                f"runtime coverage for {prod} exceeds {runtime_map.max_bounded_tests} "
+                                "test files; using full 8 shards",
+                            )
+
         try:
-            reverse = build_reverse_dependency_graph(
+            graphs = _build_dependency_graphs(
                 repo_root,
                 extra_target_files=tuple(deleted_unit_tests),
             )
         except (OSError, SyntaxError, ValueError) as exc:
             return TiaPlan("full", f"AST dependency graph failed ({type(exc).__name__}); failing closed")
+        reverse = graphs.reverse_all
 
         scenario_cited = _scenario_cited_test_files(repo_root)
         for deleted in deleted_unit_tests:
@@ -532,16 +826,10 @@ def select_unit_tests(
                     f"deleted test {deleted} is cited in scenario catalog; failing closed",
                 )
 
-        seeds = [*changed_unit_tests, *changed_product_py, *changed_ios_py]
-        visited: set[str] = set(seeds)
-        queue: deque[str] = deque(seeds)
-        while queue:
-            current = queue.popleft()
-            for dep in reverse.get(current, ()):
-                if dep not in visited:
-                    visited.add(dep)
-                    queue.append(dep)
-        selected.update(f for f in visited if f in discovered_set)
+        # Test files and ios/*.py changes always use full static-AST closure.
+        non_product_seeds = [*changed_unit_tests, *changed_ios_py]
+        if non_product_seeds:
+            selected.update(_static_test_closure(non_product_seeds, reverse, discovered_set))
 
         if changed_unit_tests or deleted_unit_tests:
             for guard in TESTS_TREE_GUARD_TESTS:
@@ -552,6 +840,73 @@ def select_unit_tests(
                     selected.add(SCENARIO_CITATION_TEST)
 
         if changed_product_py:
+            if runtime_map is None or not runtime_fresh:
+                # No snapshot or stale snapshot (> MAX_UNMEASURED_TEST_FILES) -> pure static-AST fallback.
+                selected.update(_static_test_closure(changed_product_py, reverse, discovered_set))
+            else:
+                for prod in changed_product_py:
+                    rt_tests = runtime_map.module_to_tests.get(prod)
+                    if rt_tests is None:
+                        # Brand-new or unobserved module in master -> pure static-AST fallback.
+                        selected.update(_static_test_closure([prod], reverse, discovered_set))
+                        continue
+                    active_rt = rt_tests & discovered_set
+                    if not active_rt:
+                        # All recorded runtime tests disappeared since snapshot -> pure static-AST fallback.
+                        selected.update(_static_test_closure([prod], reverse, discovered_set))
+                        continue
+
+                    used_runtime_map = True
+                    selected.update(active_rt)
+                    selected.update(_direct_and_test_helper_dependents(prod, reverse, discovered_set))
+
+                    # Subprocess-execution soundness: if `prod` (or a leaf __main__
+                    # script directly importing `prod`) is referenced via a non-docstring
+                    # `.py` filename/path, inline import, or `-m` launcher string in a
+                    # non-test module `L`, propagate `L`'s runtime tests (or fail closed
+                    # if `L` is unbounded) because child-process imports do not appear
+                    # in the parent pytest process's `sys.modules`.
+                    exec_targets = {prod}
+                    for imp_caller in graphs.reverse_imports.get(prod, ()):
+                        if (
+                            imp_caller in graphs.main_entrypoints
+                            and imp_caller not in _TOP_LEVEL_APP_ENTRYPOINTS
+                        ):
+                            exec_targets.add(imp_caller)
+                            selected.update(
+                                _direct_and_test_helper_dependents(imp_caller, reverse, discovered_set)
+                            )
+
+                    for target in sorted(exec_targets):
+                        for launcher in sorted(graphs.reverse_exec_refs.get(target, ())):
+                            if launcher in runtime_map.unbounded_modules:
+                                return TiaPlan(
+                                    "full",
+                                    f"subprocess/script caller {launcher} of {target} exceeds "
+                                    f"{runtime_map.max_bounded_tests} runtime tests; using full 8 shards",
+                                )
+                            launcher_rt = runtime_map.module_to_tests.get(launcher)
+                            if launcher_rt is None:
+                                selected.update(_static_test_closure([launcher], reverse, discovered_set))
+                            else:
+                                active_launcher_rt = launcher_rt & discovered_set
+                                if not active_launcher_rt:
+                                    selected.update(
+                                        _static_test_closure([launcher], reverse, discovered_set)
+                                    )
+                                else:
+                                    selected.update(active_launcher_rt)
+                                    selected.update(
+                                        _direct_and_test_helper_dependents(
+                                            launcher, reverse, discovered_set
+                                        )
+                                    )
+
+                    # Include any unit test added since the runtime snapshot that
+                    # statically reaches `prod` (even transitively).
+                    if unmeasured_tests:
+                        selected.update(_static_test_closure([prod], reverse, unmeasured_tests))
+
             changed_roots = {p.split("/", 1)[0] for p in changed_product_py}
             for guard, scanned_roots in PRODUCT_TREE_GUARD_TESTS.items():
                 if guard in discovered_set and (changed_roots & set(scanned_roots)):
@@ -583,7 +938,7 @@ def select_unit_tests(
     if changed_unit_tests or deleted_unit_tests:
         categories.append("tests")
     if changed_product_py:
-        categories.append("leaf-python")
+        categories.append("product-python[runtime+static]" if used_runtime_map else "leaf-python")
     if changed_ios_files:
         categories.append("ios")
     category_label = "+".join(categories)
