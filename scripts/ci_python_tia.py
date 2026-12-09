@@ -4,6 +4,8 @@ Selects a minimal, verified unit-test subset on 1 runner (4 prefork lanes) for
 eligible portfolio PRs (`FAST_PR_ENABLED=true`):
 - test-only PRs (`tests/**/test_*.py`)
 - `ios/` contract-only PRs
+- eligible `ui/src/**` and `ui/design/**` PRs via dynamically discovered
+  AST + path-literal `ui/`-reader closures
 - leaf product Python PRs (`core/`, `modules/`, `vibe/`) with bounded reverse
   AST + literal dependency closures
 
@@ -11,11 +13,12 @@ Non-negotiable fail-closed invariants:
 - `MASTER_FULL`, `MG_THIN`, and PRs without `FAST_PR_ENABLED=true` ALWAYS run
   the full suite (`mode="full"`).
 - Any non-routable, unknown, shared/config/storage/migration/security/auth/
-  Vault/device-cutover, symlink, or deleted non-test file ALWAYS falls back to
-  `mode="full"`.
+  Vault/device-cutover, symlink, risky/config `ui/` root, or deleted non-test
+  Python/`ios/` file ALWAYS falls back to `mode="full"`.
 - A deleted `tests/**/test_*.py` file is eligible only if it has zero reverse
-  importers/references in the repository and zero scenario-catalog citations.
-- Zero selected files, > 80 selected files, > 360s estimated weight, or any
+  importers/references in the repository and zero scenario-catalog citations;
+  a deleted eligible `ui/` file fails closed if cited in any scenario catalog.
+- Zero selected files, > 80 selected files, > 520s estimated weight, or any
   AST parse error ALWAYS fails closed to `mode="full"`.
 
 Stdlib-only: executed inside the `changes` job before third-party dependencies
@@ -42,10 +45,10 @@ from scripts.ci_unit_test_shards import (
 )
 
 MAX_SELECTED_FILES = 80
-# 360s cumulative file weight across 4 parallel prefork lanes is ~90s wall time
-# on 1 runner (well under 2 minutes, with headroom for refreshed post-Wave-1+2
-# weights such as the 34-file iOS contract suite at ~261s cumulative).
-MAX_SELECTED_WEIGHT_SECONDS = 360.0
+# 520s cumulative file weight across 4 parallel prefork lanes is ~130s wall time
+# on 1 runner (aligned across Wave 5 PRs for refreshed post-Wave-4 timings such
+# as the 36-file iOS contract suite at ~404s and UI i18n contract closures).
+MAX_SELECTED_WEIGHT_SECONDS = 520.0
 DEFAULT_UNMEASURED_SCALE = 0.02
 
 RUNTIME_MAP_SCHEMA_VERSION = 1
@@ -78,6 +81,22 @@ PYTHON_GRAPH_ROOTS = (
     "scripts",
 )
 ELIGIBLE_PRODUCT_ROOTS = ("core/", "modules/", "vibe/")
+ELIGIBLE_UI_PREFIXES = ("ui/src/", "ui/design/")
+# Risky/config/native/desktop-bridge UI paths that always fail closed to the
+# full 8-shard Python unit suite even though they live under `ui/src/`.
+PROTECTED_UI_PREFIXES = (
+    "ui/src/i18n/desktop/",
+    "ui/src/desktop/",
+    "ui/src/lib/native",
+    "ui/src/lib/useNative",
+)
+PROTECTED_UI_FILES = frozenset({
+    "ui/src/index.css",
+    "ui/src/lib/desktopShell.ts",
+    "ui/src/lib/applicationRoutes.ts",
+    "ui/src/apps/nativeWindowCloseGuard.ts",
+    "ui/src/pet/petBridge.ts",
+})
 
 # Paths that always require the full 8-shard unit suite on PRs.
 ALWAYS_FULL_PREFIXES = (
@@ -91,7 +110,6 @@ ALWAYS_FULL_PREFIXES = (
     "packaging/",
     "assets/",
     "docs/plans/",
-    "ui/",
     "desktop/",
     "tests/e2e/",
     "tests/fixtures/",
@@ -203,6 +221,12 @@ _REPO_DOTTED_MOD_RE = re.compile(
     r"\b(?:core|modules|vibe|storage|config|tests|ios|scripts)(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b"
 )
 _SCENARIO_TEST_CITE_RE = re.compile(r"tests/[A-Za-z0-9_./-]+\.py")
+_SCENARIO_UI_CITE_RE = re.compile(r"ui/[A-Za-z0-9_./-]+")
+_UI_EMBEDDED_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_/@-])(?:\./)?(ui/[A-Za-z0-9_./{}-]*)""")
+_UI_REF_WILDCARD_RE = re.compile(r"[*?\[\{]")
+_REPO_ROOT_CONVENTION_NAMES = frozenset({"ROOT", "REPO_ROOT"})
+_PATH_CTOR_NAMES = frozenset({"Path", "PurePath", "PurePosixPath", "join", "joinpath"})
+_SUBPROCESS_CALL_NAMES = frozenset({"run", "check_output", "check_call", "Popen", "call"})
 
 
 @dataclass(frozen=True)
@@ -567,6 +591,732 @@ def _scenario_cited_test_files(repo_root: Path) -> set[str]:
     return cited
 
 
+def _scenario_cited_ui_files(repo_root: Path) -> set[str]:
+    scenarios_dir = repo_root / "tests" / "scenarios"
+    if not scenarios_dir.is_dir():
+        return set()
+    cited: set[str] = set()
+    catalogs = [scenarios_dir / "INDEX.yaml", *sorted(scenarios_dir.glob("*/catalog.yaml"))]
+    for catalog in catalogs:
+        if not catalog.is_file():
+            continue
+        try:
+            text = catalog.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in _SCENARIO_UI_CITE_RE.findall(text):
+            cited.add(match)
+    return cited
+
+
+def is_eligible_ui_path(path: str) -> bool:
+    """Return True if a `ui/` path is eligible for sound Python TIA narrowing."""
+    if not well_formed(path) or not path.startswith(ELIGIBLE_UI_PREFIXES):
+        return False
+    if path.endswith(".py"):
+        return False
+    if path in PROTECTED_UI_FILES or path.startswith(PROTECTED_UI_PREFIXES):
+        return False
+    return True
+
+
+def _ast_static_str(node: ast.AST) -> tuple[str | None, bool]:
+    """Return `(text, is_complete)` for a string Constant or JoinedStr static prefix."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value, True
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            else:
+                return "".join(parts), False
+        return "".join(parts), True
+    return None, False
+
+
+def _file_parents_depth(expr: ast.AST) -> int | None:
+    """Return how many parent hops above `__file__` `expr` climbs, or None if unrelated.
+
+    Recognizes `Path(__file__).parent...`, `Path(__file__).resolve().parents[N]`,
+    and `os.path.dirname(...)` chains in O(depth) time without walking subtrees.
+    """
+    if isinstance(expr, ast.Name) and expr.id == "__file__":
+        return -1
+    if isinstance(expr, ast.Subscript):
+        if isinstance(expr.value, ast.Attribute) and expr.value.attr == "parents":
+            base_depth = _file_parents_depth(expr.value.value)
+            if base_depth is not None and isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, int):
+                return max(0, base_depth) + expr.slice.value + 1
+        return None
+    if isinstance(expr, ast.Attribute):
+        if expr.attr == "parent":
+            base_depth = _file_parents_depth(expr.value)
+            if base_depth is not None:
+                return max(0, base_depth) + 1
+        return None
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in ("resolve", "absolute"):
+            return _file_parents_depth(expr.func.value)
+        fn = (
+            expr.func.id
+            if isinstance(expr.func, ast.Name)
+            else (expr.func.attr if isinstance(expr.func, ast.Attribute) else "")
+        )
+        if fn in ("Path", "PurePath", "PurePosixPath") and len(expr.args) == 1:
+            base_depth = _file_parents_depth(expr.args[0])
+            if base_depth is not None:
+                return max(0, base_depth)
+        if fn == "dirname" and len(expr.args) == 1:
+            base_depth = _file_parents_depth(expr.args[0])
+            if base_depth is not None:
+                return max(0, base_depth) + 1
+        if fn in ("abspath", "realpath") and len(expr.args) == 1:
+            return _file_parents_depth(expr.args[0])
+    return None
+
+
+def _expr_is_repo_root(
+    expr: ast.AST,
+    repo_root_names: set[str],
+    *,
+    expected_depth: int | None = None,
+) -> bool:
+    """Return True if an AST expression statically references the repository root."""
+    if isinstance(expr, ast.Name):
+        return expr.id in repo_root_names or expr.id in _REPO_ROOT_CONVENTION_NAMES
+    if isinstance(expr, ast.Call):
+        fn = (
+            expr.func.id
+            if isinstance(expr.func, ast.Name)
+            else (expr.func.attr if isinstance(expr.func, ast.Attribute) else "")
+        )
+        if fn == "cwd" and isinstance(expr.func, ast.Attribute):
+            return True
+        if fn == "str" and len(expr.args) == 1:
+            return _expr_is_repo_root(expr.args[0], repo_root_names, expected_depth=expected_depth)
+        if fn in ("Path", "PurePath", "PurePosixPath"):
+            if not expr.args:
+                return True
+            if isinstance(expr.args[0], ast.Constant) and expr.args[0].value in (".", ""):
+                return True
+    depth = _file_parents_depth(expr)
+    if depth is None:
+        return False
+    if expected_depth is None:
+        return depth >= 1
+    return depth == expected_depth
+
+
+def _extract_literal_strings(expr: ast.AST) -> list[str]:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [expr.value]
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        return [
+            elt.value
+            for elt in expr.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+        ]
+    return []
+
+
+def _is_main_guard(stmt: ast.AST) -> bool:
+    """Return True if `stmt` is `if __name__ == '__main__':` (never runs on import)."""
+    if not isinstance(stmt, ast.If) or not isinstance(stmt.test, ast.Compare):
+        return False
+    if len(stmt.test.ops) != 1 or not isinstance(stmt.test.ops[0], ast.Eq) or len(stmt.test.comparators) != 1:
+        return False
+    left, right = stmt.test.left, stmt.test.comparators[0]
+    return (
+        (isinstance(left, ast.Name) and left.id == "__name__" and isinstance(right, ast.Constant) and right.value == "__main__")
+        or (isinstance(right, ast.Name) and right.id == "__name__" and isinstance(left, ast.Constant) and left.value == "__main__")
+    )
+
+
+def _collect_string_bindings(nodes: list[ast.AST]) -> dict[str, set[str]]:
+    """Collect literal string bindings from assignments, `for` loops, and comprehensions."""
+    bindings: dict[str, set[str]] = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            vals = _extract_literal_strings(node.value)
+            if vals:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        bindings.setdefault(target.id, set()).update(vals)
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            vals = _extract_literal_strings(node.iter)
+            if vals:
+                bindings.setdefault(node.target.id, set()).update(vals)
+        elif isinstance(node, ast.comprehension) and isinstance(node.target, ast.Name):
+            vals = _extract_literal_strings(node.iter)
+            if vals:
+                bindings.setdefault(node.target.id, set()).update(vals)
+    return bindings
+
+
+def _normalize_ui_ref(repo_root: Path, raw: str, complete: bool) -> tuple[str, bool] | None:
+    """Normalize a raw `ui` reference into `(path_or_prefix, is_prefix)`."""
+    cleaned = raw.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned in ("ui", "ui/"):
+        return ("ui/", True)
+    if not cleaned.startswith("ui/"):
+        return None
+    wild = _UI_REF_WILDCARD_RE.search(cleaned)
+    if wild is not None:
+        cleaned = cleaned[: wild.start()]
+        complete = False
+    trimmed = cleaned.rstrip("/")
+    if not trimmed or trimmed == "ui":
+        return ("ui/", True)
+    parts = [part for part in trimmed.split("/") if part and part != "."]
+    if ".." in parts:
+        return ("ui/", True)
+    norm = "/".join(parts)
+    if not complete:
+        if cleaned.endswith("/") or "." not in parts[-1]:
+            return (f"{norm}/", True)
+        parent = "/".join(parts[:-1])
+        return (f"{parent}/" if parent else "ui/", True)
+    if (repo_root / norm).is_dir() or cleaned.endswith("/") or "." not in parts[-1]:
+        return (f"{norm}/", True)
+    return (norm, False)
+
+
+_NON_UI_GLOB_PREFIXES = (
+    "core/",
+    "modules/",
+    "vibe/",
+    "storage/",
+    "config/",
+    "tests/",
+    "ios/",
+    "desktop/",
+    "scripts/",
+    "skills/",
+    "docs/",
+    "assets/",
+    "packaging/",
+    "patches/",
+    "npm/",
+    ".github/",
+)
+_UI_SOURCE_SCAN_MARKERS = (b"ui", b"ls-files", b"rglob", b"glob", b"walk")
+
+
+def _glob_pattern_can_hit_ui(arg: ast.AST | None, str_bindings: dict[str, set[str]]) -> bool:
+    """Return True if a `ROOT.glob(pattern)` / `ROOT.rglob(pattern)` pattern could touch `ui/`."""
+    if arg is None:
+        return True
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        pat = arg.value.replace("\\", "/").lstrip("./")
+        if pat.endswith(".py") or pat.startswith(_NON_UI_GLOB_PREFIXES):
+            return False
+        return True
+    if isinstance(arg, ast.Name) and arg.id in str_bindings:
+        vals = str_bindings[arg.id]
+        if vals and all(
+            v.replace("\\", "/").lstrip("./").endswith(".py")
+            or v.replace("\\", "/").lstrip("./").startswith(_NON_UI_GLOB_PREFIXES)
+            for v in vals
+        ):
+            return False
+    return True
+
+
+def _collect_symbol_ui_refs(
+    repo_root: Path,
+    nodes: list[ast.AST],
+    *,
+    rel_path: str,
+    skip_embedded: bool,
+    docstrings: set[int],
+    repo_root_names: set[str],
+    module_str_bindings: dict[str, set[str]],
+) -> tuple[set[str], set[str], bool]:
+    """Extract `(exact_files, dir_prefixes, has_param_ui_root_scan)` for one symbol."""
+    expected_depth = len(PurePosixPath(rel_path).parts)
+    exact: set[str] = set()
+    prefixes: set[str] = set()
+    has_param_ui_root_scan = False
+    str_bindings = {k: set(v) for k, v in module_str_bindings.items()}
+    for k, v in _collect_string_bindings(nodes).items():
+        str_bindings.setdefault(k, set()).update(v)
+
+    def _record(raw: str, complete: bool) -> None:
+        normalized = _normalize_ui_ref(repo_root, raw, complete)
+        if normalized is None:
+            return
+        norm, is_prefix = normalized
+        if is_prefix:
+            prefixes.add(norm)
+        else:
+            exact.add(norm)
+
+    div_children: set[int] = {
+        id(node.left)
+        for node in nodes
+        if isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Div)
+        and isinstance(node.left, ast.BinOp)
+        and isinstance(node.left.op, ast.Div)
+    }
+
+    for node in nodes:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and id(node) not in div_children:
+            chain: list[ast.AST] = []
+            cur: ast.AST = node
+            while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+                chain.append(cur.right)
+                cur = cur.left
+            chain.append(cur)
+            chain.reverse()
+            # Handle `ROOT / var` where `var` iterates/binds `"ui"` or `"ui/..."`.
+            if len(chain) >= 2 and _expr_is_repo_root(chain[0], repo_root_names):
+                seg1 = chain[1]
+                if isinstance(seg1, ast.Name) and seg1.id in str_bindings:
+                    for bound in str_bindings[seg1.id]:
+                        cleaned_b = bound.replace("\\", "/").strip("/")
+                        if cleaned_b == "ui" or cleaned_b.startswith("ui/"):
+                            _record(cleaned_b, len(chain) == 2)
+            for idx, seg in enumerate(chain):
+                text, complete = _ast_static_str(seg)
+                if text is None:
+                    continue
+                cleaned = text.replace("\\", "/").strip("/")
+                if cleaned == "ui" or cleaned.startswith("ui/"):
+                    parts = [cleaned]
+                    full_complete = complete
+                    if complete:
+                        for nxt in chain[idx + 1 :]:
+                            nt, nc = _ast_static_str(nxt)
+                            if nt is None:
+                                full_complete = False
+                                break
+                            parts.append(nt.replace("\\", "/").lstrip("/"))
+                            if not nc:
+                                full_complete = False
+                                break
+                    joined = "/".join(p for p in parts if p)
+                    if joined == "ui" and idx > 0 and not _expr_is_repo_root(chain[0], repo_root_names):
+                        has_param_ui_root_scan = True
+                        break
+                    _record(joined, full_complete)
+                    break
+
+        elif isinstance(node, ast.Call):
+            fn = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if fn in _PATH_CTOR_NAMES:
+                if (
+                    len(node.args) >= 2
+                    and _expr_is_repo_root(node.args[0], repo_root_names)
+                    and isinstance(node.args[1], ast.Name)
+                    and node.args[1].id in str_bindings
+                ):
+                    for bound in str_bindings[node.args[1].id]:
+                        cleaned_b = bound.replace("\\", "/").strip("/")
+                        if cleaned_b == "ui" or cleaned_b.startswith("ui/"):
+                            _record(cleaned_b, len(node.args) == 2)
+                for idx, arg in enumerate(node.args):
+                    text, complete = _ast_static_str(arg)
+                    if text is None:
+                        continue
+                    cleaned = text.replace("\\", "/").strip("/")
+                    if cleaned == "ui" or cleaned.startswith("ui/"):
+                        parts = [cleaned]
+                        full_complete = complete
+                        if complete:
+                            for nxt in node.args[idx + 1 :]:
+                                nt, nc = _ast_static_str(nxt)
+                                if nt is None:
+                                    full_complete = False
+                                    break
+                                parts.append(nt.replace("\\", "/").lstrip("/"))
+                                if not nc:
+                                    full_complete = False
+                                    break
+                        joined = "/".join(p for p in parts if p)
+                        if joined == "ui" and idx > 0 and not _expr_is_repo_root(node.args[0], repo_root_names):
+                            has_param_ui_root_scan = True
+                            break
+                        _record(joined, full_complete)
+                        break
+
+            # Detect broad `ROOT.rglob(...)` / `os.walk(ROOT)` not restricted to `*.py` or non-`ui/` roots.
+            if fn in ("rglob", "glob") and isinstance(node.func, ast.Attribute):
+                if _expr_is_repo_root(node.func.value, repo_root_names, expected_depth=expected_depth):
+                    pattern_arg = node.args[0] if node.args else None
+                    if _glob_pattern_can_hit_ui(pattern_arg, str_bindings):
+                        prefixes.add("ui/")
+            elif fn == "walk" and node.args and _expr_is_repo_root(
+                node.args[0], repo_root_names, expected_depth=expected_depth
+            ):
+                prefixes.add("ui/")
+
+            # Detect broad `git ls-files` scans not restricted to `*.py` or `--error-unmatch`.
+            str_args: list[str] = []
+            for arg in node.args:
+                if isinstance(arg, (ast.List, ast.Tuple)):
+                    str_args.extend(
+                        elt.value
+                        for elt in arg.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    )
+                elif isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    str_args.append(arg.value)
+            if (
+                "git" in str_args
+                and "ls-files" in str_args
+                and not any(s.endswith(".py") for s in str_args)
+                and "--error-unmatch" not in str_args
+            ):
+                cwd_kw = next((kw.value for kw in node.keywords if kw.arg == "cwd"), None)
+                if fn in _SUBPROCESS_CALL_NAMES:
+                    if cwd_kw is None or _expr_is_repo_root(cwd_kw, repo_root_names):
+                        prefixes.add("ui/")
+                    else:
+                        has_param_ui_root_scan = True
+                else:
+                    if cwd_kw is not None and _expr_is_repo_root(cwd_kw, repo_root_names):
+                        prefixes.add("ui/")
+                    elif any(_expr_is_repo_root(a, repo_root_names) for a in node.args[1:]):
+                        prefixes.add("ui/")
+                    else:
+                        has_param_ui_root_scan = True
+
+        if not skip_embedded:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+                for match in _UI_EMBEDDED_PATH_RE.finditer(node.value):
+                    _record(match.group(1), True)
+            elif isinstance(node, ast.JoinedStr):
+                text, complete = _ast_static_str(node)
+                if text:
+                    for match in _UI_EMBEDDED_PATH_RE.finditer(text):
+                        _record(match.group(1), complete)
+
+    return exact, prefixes, has_param_ui_root_scan
+
+
+def select_ui_contract_tests(
+    repo_root: Path,
+    changed_ui_paths: list[str] | tuple[str, ...],
+    discovered: list[str],
+) -> set[str]:
+    """Dynamically discover all Python unit tests that can be affected by `changed_ui_paths`.
+
+    Performs a symbol-level AST + path-literal scan across all repository Python
+    files (`tests/`, `core/`, `modules/`, `vibe/`, `storage/`, `config/`, `ios/`,
+    `scripts/`, `main.py`) and propagates transitively through imports, helper
+    calls, and test script references. Raises `SyntaxError` / `OSError` on
+    unparseable/unreadable repository Python files so callers fail closed.
+    """
+    discovered_set = set(discovered)
+    py_files = _collect_repo_python_files(repo_root)
+    all_targets = set(py_files)
+    module_to_file: dict[str, str] = {}
+    for rel in sorted(all_targets):
+        mod = _module_name_for_path(rel)
+        if mod:
+            module_to_file[mod] = rel
+
+    def _resolve_mod(mod: str) -> list[str]:
+        resolved: list[str] = []
+        parts = mod.split(".")
+        for length in range(len(parts), 0, -1):
+            target = module_to_file.get(".".join(parts[:length]))
+            if target is not None:
+                resolved.append(target)
+        return resolved
+
+    sym_rev: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    repo_root_call_rev: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    file_symbols: dict[str, set[str]] = {}
+    sym_ui_refs: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
+    param_ui_root_syms: set[tuple[str, str]] = set()
+
+    def _add_edge(src_node: tuple[str, str], dep_node: tuple[str, str]) -> None:
+        if src_node != dep_node:
+            sym_rev.setdefault(src_node, set()).add(dep_node)
+
+    def _add_root_call(src_node: tuple[str, str], dep_node: tuple[str, str]) -> None:
+        if src_node != dep_node:
+            repo_root_call_rev.setdefault(src_node, set()).add(dep_node)
+
+    for rel in py_files:
+        source = (repo_root / rel).read_bytes()
+        tree = ast.parse(source, filename=rel)
+        expected_depth = len(PurePosixPath(rel).parts)
+        has_ui_scan_marker = any(marker in source for marker in _UI_SOURCE_SCAN_MARKERS)
+
+        top_defs: dict[str, list[ast.AST]] = {"<module>": []}
+        defined_names: set[str] = set()
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined_names.add(stmt.name)
+                top_defs.setdefault(stmt.name, []).append(stmt)
+            elif _is_main_guard(stmt):
+                # `if __name__ == "__main__":` never runs on import; keep it isolated from `<module>`.
+                top_defs.setdefault("<__main__>", []).append(stmt)
+            else:
+                top_defs["<module>"].append(stmt)
+
+        # Single AST walk per symbol, reused across docstring, repo-root, UI-ref, and import analysis.
+        sym_nodes: dict[str, list[ast.AST]] = {
+            sym_name: list(ast.walk(ast.Module(body=stmts, type_ignores=[])))
+            for sym_name, stmts in top_defs.items()
+        }
+        for node in sym_nodes["<module>"]:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                defined_names.add(node.id)
+        file_symbols[rel] = set(top_defs.keys()) | defined_names
+        for name in defined_names:
+            _add_edge((rel, "<module>"), (rel, name))
+
+        docstrings: set[int] = set()
+        if (
+            tree.body
+            and isinstance(tree.body[0], ast.Expr)
+            and isinstance(tree.body[0].value, ast.Constant)
+            and isinstance(tree.body[0].value.value, str)
+        ):
+            docstrings.add(id(tree.body[0].value))
+
+        assigns: list[tuple[list[str], ast.AST]] = []
+        check_root_assigns = (
+            b"__file__" in source or b".cwd(" in source or b"Path(" in source or b"ROOT" in source
+        )
+        for nodes in sym_nodes.values():
+            for node in nodes:
+                if (
+                    isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    docstrings.add(id(node.body[0].value))
+                if check_root_assigns:
+                    if isinstance(node, ast.Assign):
+                        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                        if targets:
+                            assigns.append((targets, node.value))
+                    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                        assigns.append(([node.target.id], node.value))
+        repo_root_names: set[str] = set()
+        if assigns:
+            changed = True
+            while changed:
+                changed = False
+                for targets, value in assigns:
+                    if _expr_is_repo_root(value, repo_root_names, expected_depth=expected_depth):
+                        for target in targets:
+                            if target not in repo_root_names:
+                                repo_root_names.add(target)
+                                changed = True
+
+        module_str_bindings = _collect_string_bindings(sym_nodes["<module>"]) if has_ui_scan_marker else {}
+
+        mod_level_aliases: dict[str, str] = {}
+        mod_level_sym_imports: dict[str, tuple[str, str]] = {}
+        for stmt in sym_nodes["<module>"]:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    tf = module_to_file.get(alias.name)
+                    if tf is not None:
+                        mod_level_aliases[alias.asname or alias.name] = tf
+            elif isinstance(stmt, ast.ImportFrom):
+                base_mod = _resolve_relative_module(rel, stmt.module, stmt.level)
+                if base_mod:
+                    resolved_base = _resolve_mod(base_mod)
+                    for alias in stmt.names:
+                        if alias.name == "*":
+                            continue
+                        sub_tf = module_to_file.get(f"{base_mod}.{alias.name}")
+                        if sub_tf is not None:
+                            mod_level_aliases[alias.asname or alias.name] = sub_tf
+                        elif resolved_base:
+                            mod_level_sym_imports[alias.asname or alias.name] = (resolved_base[0], alias.name)
+
+        skip_ui = rel == "scripts/ci_python_tia.py" or not has_ui_scan_marker
+        skip_embedded = rel.startswith("scripts/")
+
+        for sym_name, nodes in sym_nodes.items():
+            cur_node = (rel, sym_name)
+            if not skip_ui:
+                exact, prefixes, has_param_scan = _collect_symbol_ui_refs(
+                    repo_root,
+                    nodes,
+                    rel_path=rel,
+                    skip_embedded=skip_embedded,
+                    docstrings=docstrings,
+                    repo_root_names=repo_root_names,
+                    module_str_bindings=module_str_bindings,
+                )
+                if exact or prefixes:
+                    sym_ui_refs[cur_node] = (exact, prefixes)
+                if has_param_scan:
+                    param_ui_root_syms.add(cur_node)
+
+            local_aliases = dict(mod_level_aliases)
+            local_sym_imports = dict(mod_level_sym_imports)
+            for node in nodes:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        tf = module_to_file.get(alias.name)
+                        for rtf in _resolve_mod(alias.name):
+                            _add_edge((rtf, "<module>"), cur_node)
+                        if tf is not None:
+                            local_aliases[alias.asname or alias.name] = tf
+                elif isinstance(node, ast.ImportFrom):
+                    base_mod = _resolve_relative_module(rel, node.module, node.level)
+                    if base_mod:
+                        resolved_base = _resolve_mod(base_mod)
+                        for alias in node.names:
+                            if alias.name == "*":
+                                for tf in resolved_base:
+                                    _add_edge((tf, "<any>"), cur_node)
+                            else:
+                                sub_tf = module_to_file.get(f"{base_mod}.{alias.name}")
+                                if sub_tf is not None:
+                                    for rtf in _resolve_mod(f"{base_mod}.{alias.name}"):
+                                        _add_edge((rtf, "<module>"), cur_node)
+                                    local_aliases[alias.asname or alias.name] = sub_tf
+                                else:
+                                    for tf in resolved_base:
+                                        _add_edge((tf, alias.name), cur_node)
+                                        _add_edge((tf, "<module>"), cur_node)
+                                    if resolved_base:
+                                        local_sym_imports[alias.asname or alias.name] = (
+                                            resolved_base[0],
+                                            alias.name,
+                                        )
+
+            # Track `alias.attr` Name nodes so bare module alias uses (e.g. `getattr(mod, ...)`)
+            # fall back conservatively to `<any>` without building a full parent_map.
+            attr_name_ids: set[int] = set()
+            if local_aliases:
+                for node in nodes:
+                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                        if node.value.id in local_aliases:
+                            tf = local_aliases[node.value.id]
+                            _add_edge((tf, node.attr), cur_node)
+                            _add_edge((tf, "<module>"), cur_node)
+                            attr_name_ids.add(id(node.value))
+
+            for node in nodes:
+                if isinstance(node, ast.Name):
+                    if node.id in top_defs and node.id != sym_name:
+                        _add_edge((rel, node.id), cur_node)
+                    if local_aliases and node.id in local_aliases and id(node) not in attr_name_ids:
+                        if isinstance(node.ctx, ast.Load):
+                            _add_edge((local_aliases[node.id], "<any>"), cur_node)
+                elif isinstance(node, ast.Attribute) and local_aliases:
+                    if not isinstance(node.value, ast.Name):
+                        parts: list[str] = []
+                        cur_expr: ast.AST = node
+                        while isinstance(cur_expr, ast.Attribute):
+                            parts.append(cur_expr.attr)
+                            cur_expr = cur_expr.value
+                        if isinstance(cur_expr, ast.Name):
+                            parts.append(cur_expr.id)
+                            parts.reverse()
+                            dotted_mod = ".".join(parts[:-1])
+                            if dotted_mod in local_aliases:
+                                tf = local_aliases[dotted_mod]
+                                _add_edge((tf, parts[-1]), cur_node)
+                                _add_edge((tf, "<module>"), cur_node)
+                elif isinstance(node, ast.Call):
+                    if node.args or node.keywords:
+                        has_root_arg = any(
+                            _expr_is_repo_root(arg, repo_root_names, expected_depth=expected_depth)
+                            for arg in (*node.args, *(kw.value for kw in node.keywords))
+                        )
+                        if has_root_arg:
+                            callee = node.func
+                            if isinstance(callee, ast.Name):
+                                if callee.id in top_defs:
+                                    _add_root_call((rel, callee.id), cur_node)
+                                if callee.id in local_sym_imports:
+                                    _add_root_call(local_sym_imports[callee.id], cur_node)
+                            elif isinstance(callee, ast.Attribute):
+                                if isinstance(callee.value, ast.Name) and callee.value.id in local_aliases:
+                                    _add_root_call((local_aliases[callee.value.id], callee.attr), cur_node)
+                                elif local_aliases:
+                                    c_parts: list[str] = []
+                                    c_expr: ast.AST = callee
+                                    while isinstance(c_expr, ast.Attribute):
+                                        c_parts.append(c_expr.attr)
+                                        c_expr = c_expr.value
+                                    if isinstance(c_expr, ast.Name):
+                                        c_parts.append(c_expr.id)
+                                        c_parts.reverse()
+                                        dotted_c = ".".join(c_parts[:-1])
+                                        if dotted_c in local_aliases:
+                                            _add_root_call((local_aliases[dotted_c], c_parts[-1]), cur_node)
+                elif (
+                    rel.startswith("tests/")
+                    and isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and id(node) not in docstrings
+                ):
+                    txt = node.value
+                    if ".py" in txt:
+                        if txt in all_targets:
+                            _add_edge((txt, "<any>"), cur_node)
+                        else:
+                            for cand in _REPO_PY_PATH_RE.findall(txt):
+                                if cand in all_targets:
+                                    _add_edge((cand, "<any>"), cur_node)
+                    if "." in txt:
+                        for dotted in _REPO_DOTTED_MOD_RE.findall(txt):
+                            for tf in _resolve_mod(dotted):
+                                _add_edge((tf, "<any>"), cur_node)
+
+    for rel, syms in file_symbols.items():
+        is_unit = rel in discovered_set
+        for sym in syms:
+            if is_unit and sym.startswith("test_"):
+                continue
+            _add_edge((rel, sym), (rel, "<any>"))
+
+    # Propagate parameterized `repo_root / "ui"` helpers to callers passing repo-root expressions.
+    param_closure: set[tuple[str, str]] = set(param_ui_root_syms)
+    param_queue: deque[tuple[str, str]] = deque(sorted(param_ui_root_syms))
+    activated_param_callers: set[tuple[str, str]] = set()
+    while param_queue:
+        cur = param_queue.popleft()
+        for caller in repo_root_call_rev.get(cur, ()):
+            activated_param_callers.add(caller)
+        for dep in sym_rev.get(cur, ()):
+            # Stay inside named helper functions (never `test_*` or broad `<any>`) until a caller passes repo root.
+            if not (dep[0] in discovered_set and dep[1].startswith("test_")) and dep[1] != "<any>" and dep not in param_closure:
+                param_closure.add(dep)
+                param_queue.append(dep)
+
+    seeds: set[tuple[str, str]] = set(activated_param_callers)
+    for node_key, (exact, prefixes) in sym_ui_refs.items():
+        for ui_path in changed_ui_paths:
+            if ui_path in exact or any(ui_path.startswith(pref) for pref in prefixes):
+                seeds.add(node_key)
+                break
+
+    visited: set[tuple[str, str]] = set(seeds)
+    queue: deque[tuple[str, str]] = deque(sorted(seeds))
+    while queue:
+        cur = queue.popleft()
+        for nxt in sym_rev.get(cur, ()):
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+
+    return {rel for rel, _ in visited if rel in discovered_set}
+
+
 def _collect_repo_python_files(repo_root: Path) -> list[str]:
     files: list[str] = []
     main_py = repo_root / "main.py"
@@ -893,6 +1643,8 @@ def select_unit_tests(
     changed_product_py: list[str] = []
     changed_ios_files: list[str] = []
     changed_ios_py: list[str] = []
+    changed_ui_files: list[str] = []
+    deleted_ui_files: list[str] = []
 
     for path in paths:
         if not well_formed(path):
@@ -936,9 +1688,25 @@ def select_unit_tests(
                 changed_ios_py.append(path)
             continue
 
+        if path.startswith("ui/"):
+            if not is_eligible_ui_path(path):
+                return TiaPlan("full", f"protected/non-eligible UI path requires full suite: {path}")
+            if disk_path.exists() and not disk_path.is_file():
+                return TiaPlan("full", f"non-file path under ui/: {path}")
+            if not disk_path.exists():
+                deleted_ui_files.append(path)
+            changed_ui_files.append(path)
+            continue
+
         return TiaPlan("full", f"ineligible path requires full suite: {path}")
 
-    if not (changed_unit_tests or deleted_unit_tests or changed_product_py or changed_ios_files):
+    if not (
+        changed_unit_tests
+        or deleted_unit_tests
+        or changed_product_py
+        or changed_ios_files
+        or changed_ui_files
+    ):
         return TiaPlan("full", "no TIA-eligible non-narrative paths found")
 
     tests_root = repo_root / "tests"
@@ -967,6 +1735,20 @@ def select_unit_tests(
     # Pure ios/ PR with no Python changes avoids full-repo AST parsing.
     if changed_ios_files:
         selected.update(select_ios_contract_tests(repo_root, discovered))
+
+    if changed_ui_files:
+        if deleted_ui_files:
+            scenario_cited_ui = _scenario_cited_ui_files(repo_root)
+            for deleted_ui in deleted_ui_files:
+                if deleted_ui in scenario_cited_ui:
+                    return TiaPlan(
+                        "full",
+                        _annotate(f"deleted UI path {deleted_ui} is cited in scenario catalog; failing closed"),
+                    )
+        try:
+            selected.update(select_ui_contract_tests(repo_root, changed_ui_files, discovered))
+        except (OSError, SyntaxError, ValueError) as exc:
+            return TiaPlan("full", _annotate(f"UI AST dependency scan failed ({type(exc).__name__}); failing closed"))
 
     needs_ast = bool(changed_unit_tests or deleted_unit_tests or changed_product_py or changed_ios_py)
     if needs_ast:
@@ -1149,6 +1931,13 @@ def select_unit_tests(
         categories.append("leaf-python")
     if changed_ios_files:
         categories.append("ios")
+    if changed_ui_files:
+        if all(p.startswith("ui/design/") for p in changed_ui_files):
+            categories.append("ui-design")
+        elif any(p.startswith("ui/src/i18n/") for p in changed_ui_files):
+            categories.append("ui-i18n")
+        else:
+            categories.append("ui-src")
     category_label = "+".join(categories)
     return TiaPlan(
         mode="selected",
