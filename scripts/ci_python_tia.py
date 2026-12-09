@@ -244,6 +244,10 @@ _REPO_DOTTED_MOD_RE = re.compile(
 _INLINE_IMPORT_RE = re.compile(
     r"\b(?:from|import)\s+((?:core|modules|vibe|storage|config|ios|scripts)\.[A-Za-z_][A-Za-z0-9_.]*)"
 )
+_INLINE_FROM_IMPORT_RE = re.compile(
+    r"\bfrom\s+((?:core|modules|vibe|storage|config|ios|scripts)(?:\.[A-Za-z_][A-Za-z0-9_.]*)?)"
+    r"\s+import\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
 _SCENARIO_TEST_CITE_RE = re.compile(r"tests/[A-Za-z0-9_./-]+\.py")
 
 
@@ -595,21 +599,37 @@ def _build_dependency_graphs(
             sys_modules_mutators.add(rel)
         can_launch = False
         has_dynamic_import = False
-        if not is_test_file and not is_ci_routing_script:
+        if not is_ci_routing_script:
             text_full = source.decode("utf-8", errors="ignore")
             can_launch = any(tok in text_full for tok in _LAUNCHER_CAPABILITY_TOKENS)
-            has_dynamic_import = any(tok in text_full for tok in _DYNAMIC_IMPORT_TOKENS)
+            if not is_test_file:
+                has_dynamic_import = any(tok in text_full for tok in _DYNAMIC_IMPORT_TOKENS)
 
         doc_ids: set[int] = set()
         all_deps: set[str] = set()
         exec_deps: set[str] = set()
         has_main = False
 
+        def _record_exec_module(mod_name: str, exec_target: str) -> None:
+            exec_deps.add(exec_target)
+            all_deps.add(exec_target)
+            parts = mod_name.split(".")
+            for length in range(1, len(parts) + 1):
+                anc = module_to_file.get(".".join(parts[:length]))
+                if (
+                    anc is not None
+                    and anc != exec_target
+                    and PurePosixPath(anc).name == "__init__.py"
+                ):
+                    reverse_rt_imports.setdefault((anc, "eager"), set()).add(
+                        (exec_target, "full")
+                    )
+
         # ast.walk traverses in BFS order, so parent Module/ClassDef/FunctionDef
         # nodes register their docstring ast.Constant ids before those constants
         # are visited.
         for node in ast.walk(tree):
-            if not is_test_file and isinstance(
+            if isinstance(
                 node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
             ):
                 if (
@@ -647,15 +667,15 @@ def _build_dependency_graphs(
                         exact_target = module_to_file.get(nxt.value)
                         if exact_target is not None:
                             if PurePosixPath(exact_target).name == "__init__.py":
-                                # `python -m pkg` executes `pkg/__main__.py` per runpy.
+                                # `python -m pkg` initializes `pkg/__init__.py` and
+                                # executes `pkg/__main__.py` per runpy.
                                 pkg_main = PurePosixPath(exact_target).with_name("__main__.py").as_posix()
                                 if pkg_main in all_targets:
-                                    exec_deps.add(pkg_main)
-                                    all_deps.add(pkg_main)
+                                    _record_exec_module(nxt.value, pkg_main)
                                 else:
-                                    exec_deps.add(exact_target)
+                                    _record_exec_module(nxt.value, exact_target)
                             else:
-                                exec_deps.add(exact_target)
+                                _record_exec_module(nxt.value, exact_target)
                         all_deps.update(resolved)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 # CI routing scripts (scripts/ci_*.py) list repo paths in static
@@ -699,7 +719,17 @@ def _build_dependency_graphs(
                         for inline_mod in _INLINE_IMPORT_RE.findall(text):
                             exact_target = module_to_file.get(inline_mod)
                             if exact_target is not None:
-                                exec_deps.add(exact_target)
+                                _record_exec_module(inline_mod, exact_target)
+                if is_exec_str and "import " in text:
+                    for base_mod, imported_name in _INLINE_FROM_IMPORT_RE.findall(text):
+                        sub_mod = f"{base_mod}.{imported_name}"
+                        sub_target = module_to_file.get(sub_mod)
+                        if sub_target is not None:
+                            _record_exec_module(sub_mod, sub_target)
+                        else:
+                            base_target = module_to_file.get(base_mod)
+                            if base_target is not None:
+                                _record_exec_module(base_mod, base_target)
 
         if has_main:
             main_entrypoints.add(rel)
@@ -1068,6 +1098,11 @@ def _evaluate_runtime_snapshot_drift(
             # PR (e.g., flipping `try: import old except ImportError: import leaf`).
             # Conservatively invalidate the snapshot to pure static-AST closure.
             return False, set(), set()
+        if rel not in snap_non_test and rel in current_non_test:
+            # A non-test module was added after the snapshot (which can satisfy a
+            # previously caught `ImportError` in an unchanged consumer and enable a
+            # code path into `prod`). Conservatively invalidate the snapshot.
+            return False, set(), set()
 
     stale_tests: set[str] = set()
     for test_rel in discovered:
@@ -1339,12 +1374,11 @@ def select_unit_tests(
                         )
                         exec_targets = {cur_seed}
                         for caller in sorted(rt_callers):
-                            if (
-                                caller in _TOP_LEVEL_APP_ENTRYPOINTS
-                                or PurePosixPath(caller).name == "__init__.py"
-                            ):
+                            if caller in _TOP_LEVEL_APP_ENTRYPOINTS:
                                 continue
                             has_launcher = bool(graphs.reverse_exec_refs.get(caller))
+                            if PurePosixPath(caller).name == "__init__.py" and not has_launcher:
+                                continue
                             is_exec_target = (
                                 has_launcher
                                 or (
@@ -1371,6 +1405,16 @@ def select_unit_tests(
                                 if launcher == prod or launcher in propagated_launchers:
                                     continue
                                 propagated_launchers.add(launcher)
+                                if launcher in discovered_set:
+                                    selected.add(launcher)
+                                    continue
+                                if launcher.startswith("tests/"):
+                                    selected.update(
+                                        _direct_and_test_helper_dependents(
+                                            launcher, reverse, discovered_set
+                                        )
+                                    )
+                                    continue
                                 fail_plan = _propagate_module(
                                     launcher,
                                     reason_prefix=f"subprocess/script caller of {target}",

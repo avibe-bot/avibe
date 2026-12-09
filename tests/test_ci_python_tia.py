@@ -1181,6 +1181,44 @@ def test_runtime_map_invalidates_changed_tests_and_intermediate_dependencies_sin
     assert "tests/test_leaf_direct.py" in plan3b.selected_files
     assert "tests/test_consumer.py" in plan3b.selected_files
 
+    # Case 3c: newly added product module after snapshot satisfies a previously caught
+    # `ImportError` in an unchanged consumer -> invalidates snapshot -> static fallback.
+    repo3c = _make_mini_repo(tmp_path / "case3c")
+    _write(repo3c, "core/leaf.py", "VAL = 9\n")
+    _write(
+        repo3c,
+        "core/consumer.py",
+        "def run():\n"
+        "    try:\n"
+        "        import core.optional\n"
+        "    except ImportError:\n"
+        "        return 0\n"
+        "    from core.leaf import VAL\n"
+        "    return VAL\n",
+    )
+    _write(repo3c, "tests/test_leaf_direct.py", "from core.leaf import VAL\ndef test_l():\n    assert VAL == 9\n")
+    _write(repo3c, "tests/test_consumer.py", "from core.consumer import run\ndef test_c():\n    assert run() >= 0\n")
+    disc3c = sorted(p.relative_to(repo3c).as_posix() for p in discover_unit_test_files(repo3c / "tests"))
+    _write_runtime_map(
+        repo3c,
+        measured=disc3c,
+        module_to_tests={
+            "core/leaf.py": ["tests/test_leaf_direct.py"],
+            "core/consumer.py": ["tests/test_consumer.py"],
+        },
+    )
+    _write(repo3c, "core/optional.py", "PRESENT = True\n")
+    plan3c = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf.py"),
+        repo_root=repo3c,
+    )
+    assert plan3c.mode == "selected", plan3c.reason
+    assert "tests/test_leaf_direct.py" in plan3c.selected_files
+    assert "tests/test_consumer.py" in plan3c.selected_files
+
     # Case 4: baseline test support file (tests/conftest.py) modified after snapshot -> invalidates snapshot -> static fallback.
     repo4, disc4 = _make_coarse_hub_repo(tmp_path / "case4")
     _write(repo4, "tests/conftest.py", "# initial\n")
@@ -1445,6 +1483,61 @@ def test_runtime_map_propagates_dynamic_imports_and_nested_subprocess_launchers(
     assert plan3b.mode == "selected", plan3b.reason
     assert "tests/test_leaf_b.py" in plan3b.selected_files
     assert "tests/test_pkg_runner.py" in plan3b.selected_files
+
+    # Also verify: (c) package `-m core.pkg_init_worker` where `__init__.py` imports leaf
+    # and `__main__.py` is empty, and (d) test-defined subprocess launcher (`python -c`)
+    # importing a consumer without a `__main__` guard.
+    repo4 = _make_mini_repo(tmp_path / "pkg_init_and_test_launcher")
+    _write(repo4, "core/leaf_c.py", "C = 3\n")
+    _write(repo4, "core/pkg_init_worker/__init__.py", "from core.leaf_c import C\nprint(C)\n")
+    _write(repo4, "core/pkg_init_worker/__main__.py", "")
+    _write(
+        repo4,
+        "core/pkg_init_runner.py",
+        "import subprocess, sys\n"
+        "def run():\n"
+        "    return subprocess.run([sys.executable, '-m', 'core.pkg_init_worker'])\n",
+    )
+    _write(repo4, "core/leaf_d.py", "D = 4\n")
+    _write(repo4, "core/leaf_d_consumer.py", "from core.leaf_d import D\nVALUE = D + 1\n")
+    _write(repo4, "tests/test_leaf_c.py", "from core.leaf_c import C\ndef test_c():\n    assert C == 3\n")
+    _write(
+        repo4,
+        "tests/test_pkg_init_runner.py",
+        "from core.pkg_init_runner import run\ndef test_r():\n    assert callable(run)\n",
+    )
+    _write(repo4, "tests/test_leaf_d.py", "from core.leaf_d import D\ndef test_d():\n    assert D == 4\n")
+    _write(
+        repo4,
+        "tests/test_inline_child.py",
+        "import subprocess, sys\n"
+        "def test_child():\n"
+        "    cmd = [sys.executable, '-c', 'from core.leaf_d_consumer import VALUE; print(VALUE)']\n"
+        "    assert cmd\n",
+    )
+    disc4 = sorted(p.relative_to(repo4).as_posix() for p in discover_unit_test_files(repo4 / "tests"))
+    _write_runtime_map(
+        repo4,
+        measured=disc4,
+        module_to_tests={
+            "core/leaf_c.py": ["tests/test_leaf_c.py"],
+            "core/pkg_init_runner.py": ["tests/test_pkg_init_runner.py"],
+            "core/leaf_d.py": ["tests/test_leaf_d.py"],
+        },
+    )
+    plan4c = select_unit_tests(
+        mode="PR", portfolio=True, unit_job_route="run", scope=_scope("core/leaf_c.py"), repo_root=repo4
+    )
+    assert plan4c.mode == "selected", plan4c.reason
+    assert "tests/test_leaf_c.py" in plan4c.selected_files
+    assert "tests/test_pkg_init_runner.py" in plan4c.selected_files
+
+    plan4d = select_unit_tests(
+        mode="PR", portfolio=True, unit_job_route="run", scope=_scope("core/leaf_d.py"), repo_root=repo4
+    )
+    assert plan4d.mode == "selected", plan4d.reason
+    assert "tests/test_leaf_d.py" in plan4d.selected_files
+    assert "tests/test_inline_child.py" in plan4d.selected_files
 
 
 def test_real_repo_runtime_map_integrity_and_hybrid_selection() -> None:
