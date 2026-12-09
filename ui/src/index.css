@@ -1111,20 +1111,11 @@ html,
 body {
   background: var(--color-background);
   color: var(--color-foreground);
-  caret-color: var(--mint);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   letter-spacing: 0;
   margin: 0;
-}
-
-/* Text selection highlight follows the page's active theme (never the OS dark/light
-   appearance when an explicit Web theme is set): calm emerald on light (--mint: #10b981),
-   soft mint on dark (--mint: #5bffa0). `.vr-pdf-text ::selection` overrides this inside
-   PDF text layers where glyph ink stays transparent. */
-::selection {
-  background-color: color-mix(in srgb, var(--mint) 24%, transparent);
 }
 
 /* Page-family glow utilities. On desktop (md+), applied on the document-scrolling
