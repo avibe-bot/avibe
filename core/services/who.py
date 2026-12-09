@@ -532,7 +532,7 @@ class Roster:
         wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.tasks]
         if not wanted:
             return
-        from sqlalchemy import and_, case, func, select
+        from sqlalchemy import and_, case, func, select, union_all
         from storage.background import definition_owner_session_id_expression
         from storage.models import agent_sessions as s_tbl, run_definitions as d
 
@@ -543,30 +543,47 @@ class Roster:
             (d.c.session_policy.is_distinct_from("create_per_run"), d.c.session_id),
             else_=None,
         )
-        raw_tasks: dict[str, list[tuple[str, str | None]]] = {sid: [] for sid in wanted}
-        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
-            stmt = (
-                select(effective_owner.label("owner_sid"), d.c.id, func.substr(d.c.name, 1, 120))
-                .select_from(
-                    d.outerjoin(
-                        owner_s,
-                        and_(owner_s.c.id == owner_expr, owner_s.c.status != "archived"),
-                    )
-                )
-                .where(
-                    d.c.definition_type == "scheduled",
-                    d.c.enabled == 1,
-                    d.c.deleted_at.is_(None),
-                    d.c.retired_at.is_(None),
-                    effective_owner.in_(chunk),
+        base_stmt = (
+            select(effective_owner.label("owner_sid"), d.c.id, func.substr(d.c.name, 1, 120).label("name"))
+            .select_from(
+                d.outerjoin(
+                    owner_s,
+                    and_(owner_s.c.id == owner_expr, owner_s.c.status != "archived"),
                 )
             )
-            if len(chunk) == 1:
-                stmt = stmt.limit(COUNT_WINDOW + 1)
-            for owner_sid, did, name in self.conn.execute(stmt):
+            .where(
+                d.c.definition_type == "scheduled",
+                d.c.enabled == 1,
+                d.c.deleted_at.is_(None),
+                d.c.retired_at.is_(None),
+            )
+        )
+        raw_tasks: dict[str, list[tuple[str, str | None]]] = {sid: [] for sid in wanted}
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            rows = self.conn.execute(base_stmt.where(effective_owner.in_(chunk)).limit(COUNT_WINDOW + 1)).all()
+            for owner_sid, did, name in rows:
                 bucket = raw_tasks.get(owner_sid)
                 if bucket is not None and len(bucket) <= COUNT_WINDOW:
                     bucket.append((did, name))
+            if len(rows) > COUNT_WINDOW and len(chunk) > 1:
+                # Keep the fast single-query path bounded; if a heavy owner fills
+                # the shared COUNT_WINDOW+1 cap, finish only incomplete owners
+                # with per-owner SQL LIMIT COUNT_WINDOW+1.
+                remaining = [sid for sid in chunk if len(raw_tasks[sid]) <= COUNT_WINDOW]
+                for sid in remaining:
+                    raw_tasks[sid] = []
+                for subchunk in _chunks(remaining, _UNION_BATCH_SIZE):
+                    if len(subchunk) == 1:
+                        fallback_stmt = base_stmt.where(effective_owner == subchunk[0]).limit(COUNT_WINDOW + 1)
+                    else:
+                        fallback_stmt = union_all(
+                            *(
+                                select(base_stmt.where(effective_owner == sid).limit(COUNT_WINDOW + 1).subquery())
+                                for sid in subchunk
+                            )
+                        )
+                    for owner_sid, did, name in self.conn.execute(fallback_stmt):
+                        raw_tasks[owner_sid].append((did, name))
         need_body = []
         for sid in wanted:
             slots = max(0, 2 - len(batch.watches.get(sid, ())))

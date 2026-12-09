@@ -934,3 +934,50 @@ def test_batched_dispatch_and_live_state_bound_duplicate_queued_runs_in_sql(db):
     assert captured, "Expected agent_runs queries to run"
     rows_fetched = [len(db.exec_driver_sql(s, p).all()) for s, p in captured]
     assert all(count <= 1 for count in rows_fetched), list(zip(rows_fetched, captured))
+
+
+def test_batched_task_prefetch_preserves_per_owner_sql_limits(db):
+    """A heavy task backlog on one owner must stay bounded in SQL without starving sibling owners."""
+    from core.services.who import COUNT_WINDOW
+
+    session(db, "heavy")
+    session(db, "light")
+    session(db, "light2")
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'scheduled','heavy',1,?,?,'{}')",
+        [(f"ht{i}", f"Heavy {i}", AT, AT) for i in range(COUNT_WINDOW + 250)],
+    )
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'scheduled','light',1,?,?,'{}')",
+        [(f"lt{i}", f"Light {i}", AT, AT) for i in range(2)],
+    )
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'scheduled','light2',1,?,?,'{}')",
+        [("lt2-0", "Light2 0", AT, AT)],
+    )
+    captured: list[tuple[str, object]] = []
+    listener = lambda c, cu, s, p, *_: captured.append((s, p)) if "FROM run_definitions" in s and "LEFT OUTER JOIN" in s else None
+    event.listen(db, "before_cursor_execute", listener)
+    try:
+        payload = Roster(db, None, NOW).snapshot(all_rows=True)
+    finally:
+        event.remove(db, "before_cursor_execute", listener)
+
+    rows = {r["session_id"]: r for r in payload["sessions"]["recent"]}
+    assert rows["heavy"]["waits_detail"]["more_definitions_is_lower_bound"]
+    assert rows["heavy"]["waits_detail"]["more_definitions"] == COUNT_WINDOW - 2
+    assert rows["light"]["waits"] == ['Task "Light 0"', 'Task "Light 1"']
+    assert rows["light2"]["waits"] == ['Task "Light2 0"']
+    assert captured, "Expected batched scheduled task queries to run"
+    for sql, params in captured:
+        fetched = len(db.exec_driver_sql(sql, params).all())
+        assert fetched <= COUNT_WINDOW + 1, (fetched, sql)
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        coroutines = {step.removeprefix("CO-ROUTINE ") for step in plan if step.startswith("CO-ROUTINE ")}
+        assert not any(
+            (step.startswith("SCAN ") and step.removeprefix("SCAN ") not in coroutines) or "TEMP B-TREE" in step
+            for step in plan
+        ), (sql, plan)
