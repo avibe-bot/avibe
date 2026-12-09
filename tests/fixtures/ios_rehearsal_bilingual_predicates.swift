@@ -173,6 +173,146 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(RehearsalRecordFormatter.clampIssuesBefore(99) == 99)
         precondition(RehearsalRecordFormatter.clampIssuesBefore(150) == 99)
 
+        // 10. Geometry center `+` selection (width 390, width 440, nonzero-origin iPad window,
+        //     high ProjectPicker New excluded, size/zone boundaries, multiple targets fail closed,
+        //     not-hittable separated from not-found, missing/ambiguous windows fail closed).
+        let phone390 = P.GeometryWindowFrame(minX: 0, minY: 0, width: 390, height: 844)
+        precondition(P.selectGeometryCenterPlus(
+            windows: [phone390],
+            buttons: [
+                // ProjectPicker `New` chip high above the bottom tab bar
+                P.GeometryButtonCandidate(minX: 171, minY: 540, width: 48, height: 48, isHittable: true),
+                // Left/right tab controls
+                P.GeometryButtonCandidate(minX: 16, minY: 762, width: 48, height: 48, isHittable: true),
+                P.GeometryButtonCandidate(minX: 326, minY: 762, width: 48, height: 48, isHittable: true),
+                // Real 48x48 center `+` button: midX=195 (0.50), midY=786 (0.931 >= 8/9)
+                P.GeometryButtonCandidate(minX: 171, minY: 762, width: 48, height: 48, isHittable: true),
+            ]
+        ) == .picked(index: 3))
+
+        let phone440 = P.GeometryWindowFrame(minX: 0, minY: 0, width: 440, height: 956)
+        precondition(P.selectGeometryCenterPlus(
+            windows: [phone440],
+            buttons: [
+                // High ProjectPicker `New` chip (centered horizontally, above 8/9 and wrong height)
+                P.GeometryButtonCandidate(minX: 188, minY: 640, width: 64, height: 32, isHittable: true),
+                // High 48x48 button just above y = 8/9 * 956 = 849.78pt (midY = 848)
+                P.GeometryButtonCandidate(minX: 196, minY: 824, width: 48, height: 48, isHittable: true),
+                // Real 48x48 center `+` button on iPhone 18 Pro: midX=220 (0.50), midY=898 (0.939)
+                P.GeometryButtonCandidate(minX: 196, minY: 874, width: 48, height: 48, isHittable: true),
+            ]
+        ) == .picked(index: 2))
+
+        // Nonzero-origin iPad window (e.g. Split View / Stage Manager): origin=(320, 64), size=(440, 900)
+        // Exact y = 8/9 * 900 = 800pt relative -> midY = 64 + 800 = 864pt.
+        let ipadSplit = P.GeometryWindowFrame(minX: 320, minY: 64, width: 440, height: 900)
+        precondition(P.selectGeometryCenterPlus(
+            windows: [ipadSplit],
+            buttons: [
+                // Origin-naive coordinate (would match origin (0,0) only) must be excluded!
+                P.GeometryButtonCandidate(minX: 196, minY: 816, width: 48, height: 48, isHittable: true),
+                // True center button inside nonzero-origin iPad window: midX=320+220, midY=64+840
+                P.GeometryButtonCandidate(minX: 320 + 196, minY: 64 + 816, width: 48, height: 48, isHittable: true),
+            ]
+        ) == .picked(index: 1))
+        // Exact rational boundaries on ipadSplit: width/height 40..56, relX in [0.4, 0.6], relY in [8/9, 1.0]
+        precondition(P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 176 - 20, buttonMinY: 64 + 800 - 20, buttonWidth: 40, buttonHeight: 40,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+        precondition(P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 264 - 28, buttonMinY: 64 + 900 - 28, buttonWidth: 56, buttonHeight: 56,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+        precondition(!P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 175.9 - 24, buttonMinY: 64 + 840 - 24, buttonWidth: 48, buttonHeight: 48,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+        precondition(!P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 264.1 - 24, buttonMinY: 64 + 840 - 24, buttonWidth: 48, buttonHeight: 48,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+        precondition(!P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 220 - 24, buttonMinY: 64 + 799.9 - 24, buttonWidth: 48, buttonHeight: 48,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+        precondition(!P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 220 - 24, buttonMinY: 64 + 900.1 - 24, buttonWidth: 48, buttonHeight: 48,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+        precondition(!P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 220 - 19.95, buttonMinY: 64 + 840 - 24, buttonWidth: 39.9, buttonHeight: 48,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+        precondition(!P.matchesCenterPlusGeometry(
+            buttonMinX: 320 + 220 - 24, buttonMinY: 64 + 840 - 28.05, buttonWidth: 48, buttonHeight: 56.1,
+            windowMinX: 320, windowMinY: 64, windowWidth: 440, windowHeight: 900
+        ))
+
+        // Multiple qualifying center targets MUST fail closed as ambiguous!
+        precondition(P.selectGeometryCenterPlus(
+            windows: [phone440],
+            buttons: [
+                P.GeometryButtonCandidate(minX: 196, minY: 874, width: 48, height: 48, isHittable: true),
+                P.GeometryButtonCandidate(minX: 200, minY: 878, width: 44, height: 44, isHittable: true),
+            ]
+        ) == .ambiguous(hittableCount: 2))
+
+        // Qualifying size+position but NOT hittable MUST be separated from notFound!
+        precondition(P.selectGeometryCenterPlus(
+            windows: [phone440],
+            buttons: [
+                P.GeometryButtonCandidate(minX: 196, minY: 874, width: 48, height: 48, isHittable: false),
+            ]
+        ) == .notHittable(positionedCount: 1))
+        precondition(P.selectGeometryCenterPlus(
+            windows: [phone440],
+            buttons: [
+                P.GeometryButtonCandidate(minX: 196, minY: 500, width: 48, height: 48, isHittable: true),
+            ]
+        ) == .notFound)
+
+        // Missing or ambiguous app windows MUST fail closed!
+        precondition(P.selectGeometryCenterPlus(
+            windows: [],
+            buttons: [P.GeometryButtonCandidate(minX: 196, minY: 874, width: 48, height: 48, isHittable: true)]
+        ) == .invalidWindow)
+        precondition(P.selectGeometryCenterPlus(
+            windows: [phone440, ipadSplit],
+            buttons: [P.GeometryButtonCandidate(minX: 196, minY: 874, width: 48, height: 48, isHittable: true)]
+        ) == .invalidWindow)
+
+        // 11. `open_conversation` diagnostic clamping, `landing_by` mapping, and presence guard.
+        precondition(RehearsalRecordFormatter.clampOpenConversationCount(-3) == 0)
+        precondition(RehearsalRecordFormatter.clampOpenConversationCount(0) == 0)
+        precondition(RehearsalRecordFormatter.clampOpenConversationCount(9) == 9)
+        precondition(RehearsalRecordFormatter.clampOpenConversationCount(42) == 9)
+        precondition(RehearsalOpenConversationLandingBy(openLanding: .workbenchMember) == .tabbar)
+        precondition(RehearsalOpenConversationLandingBy(openLanding: .workbench) == .composer)
+        precondition(RehearsalOpenConversationLandingBy(openLanding: .other) == .unknown)
+        precondition(RehearsalOpenConversationLandingBy(openLanding: nil) == .unknown)
+
+        let sampleDiag = RehearsalOpenConversationDiagnostic(
+            navContainers: 12, inboxItems: 1, workbenchLinks: 1, newInBar: 1, newTotal: 15,
+            lookupPath: .geometry, centerTapped: true, sheetTitleSeen: true, sheetErrorSeen: false,
+            noProjectSeen: false, lastUnmet: .sendElsewhere, plusTapReturned: .true,
+            sheetReady: .false, backTappedFirst: false, landingBy: .composer
+        )
+        let failedLine = RehearsalRecordFormatter.formatRecord(
+            step: .openConversation, result: .failed, ms: 16_800,
+            detail: .newConversationUnavailable, openConversationDiagnostic: sampleDiag, issuesBefore: 1
+        )
+        precondition(failedLine.hasSuffix(
+            " detail=new_conversation_unavailable nav_containers=9 inbox_items=1 workbench_links=1 new_in_bar=1 new_total=9 lookup_path=geometry center_tapped=true sheet_title_seen=true sheet_error_seen=false no_project_seen=false last_unmet=send_elsewhere plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer issues_before=1"
+        ), failedLine)
+        for (res, det) in [(RehearsalResult.passed, RehearsalDetail.ok), (.failed, .testIssue), (.skipped, .afterFailure)] {
+            let line = RehearsalRecordFormatter.formatRecord(
+                step: .openConversation, result: res, ms: 10,
+                detail: det, openConversationDiagnostic: sampleDiag, issuesBefore: 1
+            )
+            precondition(!line.contains("nav_containers=") && !line.contains("lookup_path="), line)
+        }
+
         print("bilingual-predicates=ok")
     }
 }

@@ -47,6 +47,11 @@ ISSUE_CALLSITES = (
     "page_classify", "loading", "awaiting", "consent_recheck", "wrapper", "row_tap", "composer_query", "nav_query", "other",
 )
 READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
+CONVERSATION_FIELDS = (
+    "nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total", "lookup_path",
+    "center_tapped", "sheet_title_seen", "sheet_error_seen", "no_project_seen", "last_unmet",
+    "plus_tap_returned", "sheet_ready", "back_tapped_first", "landing_by",
+)
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
     + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
@@ -66,7 +71,15 @@ LINE = re.compile(
     rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
-    rb"(?: agent_bubble=(true|false|unknown))?(?: issues_before=([1-9][0-9]?))?"
+    rb"(?: agent_bubble=(true|false|unknown))?"
+    rb"(?: nav_containers=([0-9]) inbox_items=([0-9]) workbench_links=([0-9]) new_in_bar=([0-9]) new_total=([0-9])"
+    rb" lookup_path=(semantic_nav|geometry|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
+    rb" sheet_error_seen=(true|false) no_project_seen=(true|false)"
+    rb" last_unmet=(no_project|inbox_missing|plus_not_found|plus_ambiguous|plus_not_hittable|tap_not_returned|"
+    rb"sheet_title|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
+    rb" plus_tap_returned=(true|false|unknown) sheet_ready=(true|false|unknown)"
+    rb" back_tapped_first=(true|false) landing_by=(tabbar|composer|unknown))?"
+    rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -77,8 +90,8 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
-# Longest legal failed landing_probe: the previous 575-byte row plus 97 bytes
-# for the four issue fields (including spaces). Continuation and later rows are shorter.
+# The full failed landing_probe fingerprint is still longest; its fields are
+# mutually exclusive with the shorter open_conversation diagnostics group.
 STEP_LINE_LIMIT = 672
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
@@ -202,6 +215,36 @@ def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
     return kinds == [kind for kind in allowed if kind in kinds]
 
 
+CONVERSATION_BEFORE_TAP = {"no_project", "inbox_missing", "plus_not_found", "plus_ambiguous", "plus_not_hittable", "none"}
+
+
+def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
+    _, _, _, new_in_bar, _, lookup, tapped, title, error, no_project, unmet, returned, ready, _, landing_by = fields
+    if prior_landing and landing_by != {"workbench": "composer", "workbench_member": "tabbar"}.get(prior_landing, "unknown"):
+        return False
+    if (no_project == "true") != (unmet == "no_project"):
+        return False
+    if tapped == "false":
+        return (lookup, returned, ready, title, error) == ("none", "unknown", "unknown", "false", "false") and unmet in CONVERSATION_BEFORE_TAP
+    if lookup == "none" or new_in_bar == "0":
+        return False
+    if returned == "false":
+        return (ready, unmet, title, error) == ("unknown", "tap_not_returned", "false", "false")
+    if returned != "true":
+        return False
+    if ready == "unknown":
+        return (unmet, title, error) == ("none", "false", "false")
+    if ready != "false":
+        return False
+    if no_project == "true":
+        return True
+    if error == "true":
+        return unmet == "sheet_error"
+    if title == "false":
+        return unmet == "sheet_title"
+    return unmet in {"composer_not_ready", "send_not_disabled", "send_elsewhere"}
+
+
 def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
@@ -210,6 +253,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
     last_index = -1
     failed = False
     continued = False
+    prior_landing = ""
     last_issues = 0
     for raw, reason in private_records(stream, STEP_LINE_LIMIT, prefix=PREFIX[:-1]):
         if reason or not raw.startswith(PREFIX):
@@ -223,10 +267,11 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
          issue_callsite, ax_issues, tapped, consent, reads, landing, account, observation, *tail) = (
             (field or b"").decode("ascii") for field in match.groups()
         )
-        *page, agent_bubble, issues_before = tail
+        page = tail[:len(PAGE_FIELDS)]
+        agent_bubble, *conversation, issues_before = tail[len(PAGE_FIELDS):]
         index = STEPS.index(step)
-        if len(page) != len(PAGE_FIELDS) or index <= last_index:
-            note_withheld(withheld, "other" if len(page) != len(PAGE_FIELDS) else "consistency")
+        if index <= last_index:
+            note_withheld(withheld, "consistency")
             continue
         if failed:
             valid = (result, detail) == ("skipped", "after_failure")
@@ -255,6 +300,10 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = valid and bool(agent_bubble) and (expected_bubble is None or agent_bubble == expected_bubble)
         else:
             valid = valid and not agent_bubble
+        needs_conversation = (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable")
+        valid = valid and bool(conversation[0]) == needs_conversation
+        if needs_conversation:
+            valid = valid and valid_conversation_fields(conversation, prior_landing)
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -267,6 +316,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             note_withheld(withheld, "consistency")
             continue
         continued |= result == "passed_with_issue"
+        if step == "open_instance" and result in ("passed", "passed_with_issue"):
+            prior_landing = landing
         last_issues = count
         failed |= result == "failed" or detail == "after_failure"
         last_index = index
@@ -278,7 +329,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
-                ("agent_bubble", agent_bubble), ("issues_before", issues_before),
+                ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)

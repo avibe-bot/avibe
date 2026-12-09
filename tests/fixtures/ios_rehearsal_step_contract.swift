@@ -26,6 +26,7 @@ struct RehearsalStepContractFixture {
         case openPassedWithIssue = "open_passed_with_issue"
         case issueDiagnostics = "issue_diagnostics"
         case continued
+        case openConversationDiagnostics = "open_conversation_diagnostics"
         case fingerprintBars = "fingerprint_bars"
         case fingerprintNavBools = "fingerprint_nav_bools"
         case lateTestIssuePromotions = "late_test_issue_promotions"
@@ -141,6 +142,7 @@ struct RehearsalStepContractFixture {
             emitOpenPassedWithIssue()
             emitIssueDiagnostics()
             emitContinued()
+            emitOpenConversationDiagnostics()
             emitFingerprintBars()
             emitFingerprintNavBools()
             emitLateTestIssuePromotions()
@@ -156,6 +158,8 @@ struct RehearsalStepContractFixture {
             emitIssueDiagnostics()
         case .continued:
             emitContinued()
+        case .openConversationDiagnostics:
+            emitOpenConversationDiagnostics()
         case .fingerprintBars:
             emitFingerprintBars()
         case .fingerprintNavBools:
@@ -164,6 +168,42 @@ struct RehearsalStepContractFixture {
             emitLateTestIssuePromotions()
         }
     }
+
+    private static let defaultOpenConversationDiag = RehearsalOpenConversationDiagnostic(
+        navContainers: 0,
+        inboxItems: 1,
+        workbenchLinks: 1,
+        newInBar: 0,
+        newTotal: 0,
+        lookupPath: .none,
+        centerTapped: false,
+        sheetTitleSeen: false,
+        sheetErrorSeen: false,
+        noProjectSeen: false,
+        lastUnmet: .plusNotFound,
+        plusTapReturned: .unknown,
+        sheetReady: .unknown,
+        backTappedFirst: false,
+        landingBy: .composer
+    )
+
+    private static let defaultContinuedOpenConversationDiag = RehearsalOpenConversationDiagnostic(
+        navContainers: 1,
+        inboxItems: 1,
+        workbenchLinks: 1,
+        newInBar: 1,
+        newTotal: 1,
+        lookupPath: .semanticNav,
+        centerTapped: true,
+        sheetTitleSeen: true,
+        sheetErrorSeen: false,
+        noProjectSeen: false,
+        lastUnmet: .composerNotReady,
+        plusTapReturned: .true,
+        sheetReady: .false,
+        backTappedFirst: false,
+        landingBy: .tabbar
+    )
 
     private static func emitNonOpenSteps() {
         let msBounds = [0, RehearsalRecordFormatter.maxMilliseconds]
@@ -197,8 +237,18 @@ struct RehearsalStepContractFixture {
         ]
         for (step, outcomes) in cases {
             for (result, detail) in outcomes {
+                let openConvDiag: RehearsalOpenConversationDiagnostic? =
+                    (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
+                    ? defaultOpenConversationDiag
+                    : nil
                 for ms in msBounds {
-                    print(RehearsalRecordFormatter.formatRecord(step: step, result: result, ms: ms, detail: detail))
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: step,
+                        result: result,
+                        ms: ms,
+                        detail: detail,
+                        openConversationDiagnostic: openConvDiag
+                    ))
                 }
             }
         }
@@ -618,7 +668,18 @@ struct RehearsalStepContractFixture {
         ]
         for (step, outcomes) in postOpenCases {
             for (result, detail) in outcomes {
-                print(RehearsalRecordFormatter.formatRecord(step: step, result: result, ms: 10, detail: detail, issuesBefore: 1))
+                let openConvDiag: RehearsalOpenConversationDiagnostic? =
+                    (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
+                    ? defaultContinuedOpenConversationDiag
+                    : nil
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: step,
+                    result: result,
+                    ms: 10,
+                    detail: detail,
+                    openConversationDiagnostic: openConvDiag,
+                    issuesBefore: 1
+                ))
             }
         }
         for bubble in RehearsalAgentBubble.allCases {
@@ -643,6 +704,230 @@ struct RehearsalStepContractFixture {
             print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .failed, ms: ms, detail: .testIssue, agentBubble: .unknown, issuesBefore: count))
             print(RehearsalRecordFormatter.formatRecord(step: .agentReply, result: .skipped, ms: 0, detail: .afterFailure, agentBubble: nil, issuesBefore: count))
             print(RehearsalRecordFormatter.formatRecord(step: .deleteAccountEntry, result: .skipped, ms: 0, detail: .afterFailure, issuesBefore: count))
+        }
+    }
+
+    private static func emitOpenConversationDiagnostics() {
+        let maxCount = RehearsalRecordFormatter.maxOpenConversationCount
+        let countSamples = [0, 1, maxCount]
+
+        // 1. Pre-tap failures (`center_tapped=false`, `lookup_path=none`, `plus_tap_returned=unknown`,
+        //    `sheet_ready=unknown`, `sheet_title_seen=false`, `sheet_error_seen=false`) across all
+        //    count bounds (0, 1, 9), `back_tapped_first`, `landing_by`, and every pre-tap `last_unmet`.
+        let preTapGates: [(RehearsalOpenConversationUnmetGate, Bool, Int, Int)] = [
+            (.noProject, true, 0, 0),
+            (.inboxMissing, false, 0, 0),
+            (.plusNotFound, false, 1, 0),
+            (.plusAmbiguous, false, 1, 2),
+            (.plusAmbiguous, false, maxCount, maxCount),
+            (.plusNotHittable, false, 1, 0),
+            (.none, false, 0, 0),
+        ]
+        for (gate, noProject, inboxCount, newInBar) in preTapGates {
+            for backTapped in [false, true] {
+                for landingBy in RehearsalOpenConversationLandingBy.allCases {
+                    let diag = RehearsalOpenConversationDiagnostic(
+                        navContainers: gate == .inboxMissing ? 0 : maxCount,
+                        inboxItems: inboxCount,
+                        workbenchLinks: gate == .inboxMissing ? 0 : maxCount,
+                        newInBar: newInBar,
+                        newTotal: maxCount,
+                        lookupPath: .none,
+                        centerTapped: false,
+                        sheetTitleSeen: false,
+                        sheetErrorSeen: false,
+                        noProjectSeen: noProject,
+                        lastUnmet: gate,
+                        plusTapReturned: .unknown,
+                        sheetReady: .unknown,
+                        backTappedFirst: backTapped,
+                        landingBy: landingBy
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: backTapped ? RehearsalRecordFormatter.maxMilliseconds : 0,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: diag,
+                        issuesBefore: nil
+                    ))
+                    // For continued (`issues_before=...`) rows, Python prepends the first
+                    // `passed_with_issue` anchor (`landing=workbench_member` -> `landing_by=tabbar`).
+                    if landingBy == .tabbar {
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openConversation,
+                            result: .failed,
+                            ms: RehearsalRecordFormatter.maxMilliseconds,
+                            detail: .newConversationUnavailable,
+                            openConversationDiagnostic: diag,
+                            issuesBefore: 1
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 2. Tap attempted but not returned (`center_tapped=true`, `plus_tap_returned=false`,
+        //    `sheet_ready=unknown`, `last_unmet=tap_not_returned`) across both active lookup paths.
+        for path in [RehearsalOpenConversationLookupPath.semanticNav, .geometry] {
+            for backTapped in [false, true] {
+                for landingBy in RehearsalOpenConversationLandingBy.allCases {
+                    let diag = RehearsalOpenConversationDiagnostic(
+                        navContainers: path == .semanticNav ? 1 : 0,
+                        inboxItems: path == .semanticNav ? 1 : 0,
+                        workbenchLinks: path == .semanticNav ? 1 : 0,
+                        newInBar: 1,
+                        newTotal: 1,
+                        lookupPath: path,
+                        centerTapped: true,
+                        sheetTitleSeen: false,
+                        sheetErrorSeen: false,
+                        noProjectSeen: false,
+                        lastUnmet: .tapNotReturned,
+                        plusTapReturned: .false,
+                        sheetReady: .unknown,
+                        backTappedFirst: backTapped,
+                        landingBy: landingBy
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: 500,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: diag,
+                        issuesBefore: nil
+                    ))
+                    if landingBy == .tabbar {
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openConversation,
+                            result: .failed,
+                            ms: 500,
+                            detail: .newConversationUnavailable,
+                            openConversationDiagnostic: diag,
+                            issuesBefore: 1
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 3. Post-tap sheet failures (`center_tapped=true`, `plus_tap_returned=true`) across both
+        //    active lookup paths, all 8 coexistence combinations of `(sheet_title_seen,
+        //    sheet_error_seen, no_project_seen)`, every post-tap `last_unmet`, and `sheet_ready`
+        //    in `{false, unknown}` (never `true` on a failed record).
+        for path in [RehearsalOpenConversationLookupPath.semanticNav, .geometry] {
+            for mask in 0..<8 {
+                let titleSeen = (mask & 1) != 0
+                let errorSeen = (mask & 2) != 0
+                let noProjectSeen = (mask & 4) != 0
+                let gates: [RehearsalOpenConversationUnmetGate]
+                if noProjectSeen {
+                    gates = [.noProject]
+                } else if errorSeen {
+                    gates = [.sheetError]
+                } else if !titleSeen {
+                    gates = [.sheetTitle]
+                } else {
+                    gates = [.composerNotReady, .sendNotDisabled, .sendElsewhere]
+                }
+                for gate in gates {
+                    let diag = RehearsalOpenConversationDiagnostic(
+                        navContainers: path == .semanticNav ? 1 : 0,
+                        inboxItems: path == .semanticNav ? 1 : 0,
+                        workbenchLinks: path == .semanticNav ? 1 : 0,
+                        newInBar: 1,
+                        newTotal: path == .semanticNav ? 1 : 2,
+                        lookupPath: path,
+                        centerTapped: true,
+                        sheetTitleSeen: titleSeen,
+                        sheetErrorSeen: errorSeen,
+                        noProjectSeen: noProjectSeen,
+                        lastUnmet: gate,
+                        plusTapReturned: .true,
+                        sheetReady: .false,
+                        backTappedFirst: false,
+                        landingBy: .composer
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: 16_800,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: diag,
+                        issuesBefore: nil
+                    ))
+                    let continuedDiag = RehearsalOpenConversationDiagnostic(
+                        navContainers: diag.navContainers,
+                        inboxItems: diag.inboxItems,
+                        workbenchLinks: diag.workbenchLinks,
+                        newInBar: diag.newInBar,
+                        newTotal: diag.newTotal,
+                        lookupPath: diag.lookupPath,
+                        centerTapped: diag.centerTapped,
+                        sheetTitleSeen: diag.sheetTitleSeen,
+                        sheetErrorSeen: diag.sheetErrorSeen,
+                        noProjectSeen: diag.noProjectSeen,
+                        lastUnmet: diag.lastUnmet,
+                        plusTapReturned: diag.plusTapReturned,
+                        sheetReady: diag.sheetReady,
+                        backTappedFirst: true,
+                        landingBy: .tabbar
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: RehearsalRecordFormatter.maxMilliseconds,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: continuedDiag,
+                        issuesBefore: 1
+                    ))
+                }
+            }
+            // Post-tap unsampled sheet timeout (`sheet_ready=unknown`, `last_unmet=none`) + max counts (9)
+            for count in countSamples {
+                let diag = RehearsalOpenConversationDiagnostic(
+                    navContainers: count,
+                    inboxItems: count,
+                    workbenchLinks: count,
+                    newInBar: max(1, count),
+                    newTotal: count,
+                    lookupPath: path,
+                    centerTapped: true,
+                    sheetTitleSeen: false,
+                    sheetErrorSeen: false,
+                    noProjectSeen: false,
+                    lastUnmet: .none,
+                    plusTapReturned: .true,
+                    sheetReady: .unknown,
+                    backTappedFirst: count == maxCount,
+                    landingBy: .tabbar
+                )
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .openConversation,
+                    result: .failed,
+                    ms: count == 0 ? 0 : RehearsalRecordFormatter.maxMilliseconds,
+                    detail: .newConversationUnavailable,
+                    openConversationDiagnostic: diag,
+                    issuesBefore: count == maxCount ? 1 : nil
+                ))
+            }
+        }
+
+        // 4. Verify presence guard: `open_conversation` passed/test_issue/skipped NEVER emit the
+        //    diagnostic group even if a non-nil diagnostic struct is passed to `formatRecord`.
+        for (result, detail) in [
+            (RehearsalResult.passed, RehearsalDetail.ok),
+            (.failed, .testIssue),
+            (.skipped, .afterFailure),
+        ] {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openConversation,
+                result: result,
+                ms: 42,
+                detail: detail,
+                openConversationDiagnostic: defaultOpenConversationDiag,
+                issuesBefore: nil
+            ))
         }
     }
 
