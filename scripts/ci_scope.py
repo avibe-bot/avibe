@@ -19,6 +19,28 @@ if __name__ == "__main__":
 from scripts.ci_desktop_bootstrap_paths import desktop_bootstrap_route
 from scripts.ci_docs_only import Scope, classify, narrative_path, well_formed
 
+REHEARSAL_CONTRACT_FILES = frozenset({
+    "ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift",
+    "ios/scripts/review_rehearsal.py",
+    "tests/check_ios_rehearsal_swift_contract.py",
+    "tests/fixtures/ios_rehearsal_step_contract.swift",
+    "tests/fixtures/ios_rehearsal_bilingual_predicates.swift",
+    "tests/test_ios_rehearsal_instance_copy.py",
+    "tests/test_ios_review_rehearsal.py",
+    ".github/workflows/ios-review-rehearsal.yml",
+    ".github/workflows/lint.yml",
+    "scripts/ci_scope.py",
+})
+
+
+def rehearsal_contract_route(scope: Scope | None) -> str:
+    # Use the complete, verified range (not GitHub's bounded path-filter list).
+    # A master backstop or unverified range must still check the contract.
+    if scope is None or not scope.verified_checkout:
+        return "run"
+    return "run" if not REHEARSAL_CONTRACT_FILES.isdisjoint(scope.verified_paths) else "skip"
+
+
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
     "ruff", "show-router-integration",
@@ -579,6 +601,7 @@ def main() -> int:
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
+                stream.write(f"rehearsal_contract={rehearsal_contract_route(scope)}\n")
                 stream.write(f"main_flow_smoke={main_flow_smoke}\nu1_update_check={u1_update_check}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")

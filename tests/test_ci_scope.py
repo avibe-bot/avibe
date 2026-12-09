@@ -23,6 +23,7 @@ from scripts.ci_scope import (
     heavy_routes,
     make_plan,
     mode_for_event,
+    rehearsal_contract_route,
     unit_python_versions,
     unit_shards,
     validate_plan,
@@ -331,6 +332,35 @@ def test_design_fixture_and_added_reserved_names_remain_covered():
 
 def workflow():
     return yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text())
+
+
+@pytest.mark.parametrize("path", [
+    "ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift",
+    "ios/scripts/review_rehearsal.py",
+    "tests/check_ios_rehearsal_swift_contract.py",
+    "tests/fixtures/ios_rehearsal_step_contract.swift",
+    ".github/workflows/lint.yml",
+    "scripts/ci_scope.py",
+])
+def test_rehearsal_contract_is_required_for_each_input_in_a_verified_diff(path):
+    changed = scope("docs/guide.md", path)._replace(
+        verified_checkout="9" * 40, verified_paths=("docs/guide.md", path),
+    )
+    assert rehearsal_contract_route(changed) == "run"
+
+
+def test_rehearsal_contract_is_inside_the_required_change_job():
+    assert rehearsal_contract_route(None) == "run"
+    assert rehearsal_contract_route(scope("docs/guide.md")) == "run"
+    assert rehearsal_contract_route(scope("docs/guide.md")._replace(
+        verified_checkout="9" * 40, verified_paths=("docs/guide.md",),
+    )) == "skip"
+    jobs = workflow()["jobs"]
+    step, = (step for step in jobs["changes"]["steps"] if "check_ios_rehearsal_swift_contract.py" in step.get("run", ""))
+    assert step["if"] == "steps.scope.outputs.rehearsal_contract == 'run'"
+    assert not step.get("continue-on-error")
+    for gate in ("fast-gate", "master-full-backstop"):
+        assert "changes" in jobs[gate]["needs"]
 
 
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():

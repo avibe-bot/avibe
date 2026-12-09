@@ -68,7 +68,7 @@ jobs:
     # Sole scope authority: preserve proven docs-only PRs; otherwise run cheap
     # checks and route heavy work. Queue combinations are thin, master is full.
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -97,6 +97,9 @@ jobs:
           GITHUB_ACTOR_ID: ${{ github.actor_id }}
           GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: python3 scripts/ci_scope.py
+      - name: Verify Swift rehearsal records against the Python reader
+        if: steps.scope.outputs.rehearsal_contract == 'run'
+        run: python3 -I tests/check_ios_rehearsal_swift_contract.py
       - name: Verify desktop shared i18n catalog contract
         run: python3 scripts/ci_desktop_i18n_contract.py
       - name: Verify desktop sources do not reference mobile-only UI
