@@ -700,6 +700,24 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
   /* Legacy alias for any page still using --bg-page directly. */
   --bg-page: var(--gradient-console);
+
+  /* Hold-to-talk glass target discs and their progressive frosted-glass aura (VoiceArcOverlay).
+     Single-pass low-radius blur + whisper-thin film + backlit brightness lets blurred
+     conversation text and bubble edges shine unmistakably through every disc at rest. */
+  --voice-target-halo-bg: rgba(210, 230, 255, 0.02);
+  --voice-disc-brightness: 1.16;
+  --voice-disc-bg: rgba(255, 255, 255, 0.05);
+  --voice-disc-border: rgba(255, 255, 255, 0.34);
+  --voice-disc-shadow:
+    inset 0 1px 1.5px rgba(255, 255, 255, 0.44),
+    inset 0 -1px 2px rgba(0, 0, 0, 0.20),
+    0 8px 24px rgba(0, 0, 0, 0.30);
+  --voice-disc-cancel-bg: rgba(255, 107, 107, 0.06);
+  --voice-disc-cancel-border: rgba(255, 107, 107, 0.58);
+  --voice-disc-lock-bg: rgba(63, 224, 229, 0.06);
+  --voice-disc-lock-border: rgba(63, 224, 229, 0.54);
+  --voice-disc-send-bg: rgba(91, 255, 160, 0.09);
+  --voice-disc-warn-bg: rgba(251, 191, 36, 0.09);
 }
 
 @media (prefers-color-scheme: light) {
@@ -877,6 +895,22 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --selected-glow-spread: 0px;
     --selected-glow-alpha: 75%;
     --bot-selected-edge: #2ee6a6;
+
+    /* Hold-to-talk glass target discs and their progressive frosted-glass aura (VoiceArcOverlay). */
+    --voice-target-halo-bg: rgba(255, 255, 255, 0.035);
+    --voice-disc-brightness: 1.03;
+    --voice-disc-bg: rgba(255, 255, 255, 0.10);
+    --voice-disc-border: rgba(255, 255, 255, 0.92);
+    --voice-disc-shadow:
+      inset 0 1px 1.5px rgba(255, 255, 255, 0.96),
+      inset 0 -1px 2px rgba(8, 8, 18, 0.06),
+      0 8px 24px rgba(8, 8, 18, 0.11);
+    --voice-disc-cancel-bg: rgba(255, 224, 232, 0.12);
+    --voice-disc-cancel-border: rgba(225, 29, 72, 0.48);
+    --voice-disc-lock-bg: rgba(214, 246, 255, 0.12);
+    --voice-disc-lock-border: rgba(8, 145, 178, 0.46);
+    --voice-disc-send-bg: rgba(206, 252, 234, 0.15);
+    --voice-disc-warn-bg: rgba(254, 243, 199, 0.18);
   }
 }
 
@@ -1039,6 +1073,23 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --switch-onboarding-border-on: #00000000;
   --switch-onboarding-thumb-off: #ffffff;
   --switch-onboarding-thumb-on: #ffffff;
+
+  /* Hold-to-talk glass target discs and their progressive frosted-glass aura (VoiceArcOverlay) -
+     mirrors the prefers-color-scheme light block above. */
+  --voice-target-halo-bg: rgba(255, 255, 255, 0.035);
+  --voice-disc-brightness: 1.03;
+  --voice-disc-bg: rgba(255, 255, 255, 0.10);
+  --voice-disc-border: rgba(255, 255, 255, 0.92);
+  --voice-disc-shadow:
+    inset 0 1px 1.5px rgba(255, 255, 255, 0.96),
+    inset 0 -1px 2px rgba(8, 8, 18, 0.06),
+    0 8px 24px rgba(8, 8, 18, 0.11);
+  --voice-disc-cancel-bg: rgba(255, 224, 232, 0.12);
+  --voice-disc-cancel-border: rgba(225, 29, 72, 0.48);
+  --voice-disc-lock-bg: rgba(214, 246, 255, 0.12);
+  --voice-disc-lock-border: rgba(8, 145, 178, 0.46);
+  --voice-disc-send-bg: rgba(206, 252, 234, 0.15);
+  --voice-disc-warn-bg: rgba(254, 243, 199, 0.18);
 }
 
 /* The system asks for more contrast: a field's and a card's edge come back as
@@ -1886,8 +1937,7 @@ pre,
    2026-11-05): no overlay text ever sits bare on the page's own text. Each sits under what it
    belongs to (a negative z-index in that element's stacking context), so the element stays sharp. */
 .voice-card-halo,
-.voice-overlay-halo,
-.voice-target-halo {
+.voice-overlay-halo {
   position: absolute;
   z-index: -1;
   pointer-events: none;
@@ -1913,21 +1963,115 @@ pre,
   -webkit-mask-image: var(--voice-overlay-halo-mask);
   mask-image: var(--voice-overlay-halo-mask);
 }
-/* Tight circular separation around each 68px arc target disc; fades smoothly to transparent
-   inside the 10px halo (closest-side so 100% meets the circle edge with no hard rim). */
-.voice-target-halo {
-  --voice-target-halo-mask: radial-gradient(
-    closest-side,
-    #000 74%,
-    rgb(0 0 0 / 0.8) 81%,
-    rgb(0 0 0 / 0.44) 88%,
-    rgb(0 0 0 / 0.14) 94%,
-    transparent 100%
-  );
-  inset: -10px;
+/* Progressive frosted-glass aura around each 68px arc target disc (3 concentric
+   backdrop-filter rings matching the disc's ~3px frost at the rim and stepping
+   monotonically down 3.2px -> 2.2px -> 1.2px -> 0px across a 46px radius out to
+   r=80px). Exact px mask stops reach full #000 at r=31px (3px inside the 34px disc
+   rim, and still inside a 0.94x scaled disc's 32px rim) so there is zero unblurred
+   gap at any DPR, while r < 27px stays transparent so the disc interior keeps its
+   crisp single-pass glass and r <= 80px stays inside the 390px phone edges without
+   edge-mirroring. Rendered as earlier siblings inside a non-isolated target wrapper
+   (no `isolation: isolate`, no negative z-index). */
+.voice-target-halo,
+.voice-target-halo-mid,
+.voice-target-halo-outer {
+  position: absolute;
   border-radius: 9999px;
+  pointer-events: none;
+  background: var(--voice-target-halo-bg);
+}
+.voice-target-halo {
+  inset: -18px;
+  -webkit-backdrop-filter: blur(2.4px) saturate(145%);
+  backdrop-filter: blur(2.4px) saturate(145%);
+  --voice-target-halo-mask: radial-gradient(
+    circle,
+    transparent 0px,
+    transparent 27px,
+    #000 31px,
+    #000 35px,
+    rgb(0 0 0 / 0.5) 43px,
+    transparent 52px
+  );
   -webkit-mask-image: var(--voice-target-halo-mask);
   mask-image: var(--voice-target-halo-mask);
+}
+.voice-target-halo-mid {
+  inset: -32px;
+  -webkit-backdrop-filter: blur(1.8px) saturate(135%);
+  backdrop-filter: blur(1.8px) saturate(135%);
+  --voice-target-halo-mid-mask: radial-gradient(
+    circle,
+    transparent 0px,
+    transparent 27px,
+    #000 31px,
+    #000 42px,
+    rgb(0 0 0 / 0.48) 54px,
+    transparent 66px
+  );
+  -webkit-mask-image: var(--voice-target-halo-mid-mask);
+  mask-image: var(--voice-target-halo-mid-mask);
+}
+.voice-target-halo-outer {
+  inset: -46px;
+  -webkit-backdrop-filter: blur(1.2px) saturate(125%);
+  backdrop-filter: blur(1.2px) saturate(125%);
+  --voice-target-halo-outer-mask: radial-gradient(
+    circle,
+    transparent 0px,
+    transparent 27px,
+    #000 31px,
+    #000 48px,
+    rgb(0 0 0 / 0.50) 60px,
+    rgb(0 0 0 / 0.16) 71px,
+    transparent 80px
+  );
+  -webkit-mask-image: var(--voice-target-halo-outer-mask);
+  mask-image: var(--voice-target-halo-outer-mask);
+}
+/* Translucent frosted-glass face shared by all three arc target discs (Lock/Send,
+   Cancel, Edit): single-pass optical blur (4.5px) + backlit brightness + thin film
+   keeps blurred text shapes visibly shining through the glass while specular edges
+   and bold icon/label ink stay crisp. */
+.voice-target-disc {
+  background: var(--voice-disc-bg);
+  border: 1px solid var(--voice-disc-border);
+  box-shadow: var(--voice-disc-shadow);
+  -webkit-backdrop-filter: blur(2.8px) saturate(185%) brightness(var(--voice-disc-brightness));
+  backdrop-filter: blur(2.8px) saturate(185%) brightness(var(--voice-disc-brightness));
+}
+.voice-target-disc-cancel {
+  background: var(--voice-disc-cancel-bg);
+  border-color: var(--voice-disc-cancel-border);
+}
+.voice-target-disc-lock {
+  background: var(--voice-disc-lock-bg);
+  border-color: var(--voice-disc-lock-border);
+}
+.voice-target-disc-send {
+  background: var(--voice-disc-send-bg);
+  border: 2px solid var(--mint);
+  box-shadow: var(--voice-disc-shadow), var(--shadow-glow-md-mint);
+}
+.voice-target-disc-warn {
+  background: var(--voice-disc-warn-bg);
+  border: 2px solid var(--gold);
+  box-shadow: var(--voice-disc-shadow), var(--shadow-glow-md-gold);
+}
+.voice-target-disc-active-cancel {
+  background: color-mix(in srgb, var(--destructive) 32%, var(--voice-disc-bg));
+  border: 2px solid var(--destructive);
+  box-shadow: var(--voice-disc-shadow), 0 8px 28px color-mix(in srgb, var(--destructive) 36%, transparent);
+}
+.voice-target-disc-active-lock {
+  background: color-mix(in srgb, var(--cyan) 30%, var(--voice-disc-bg));
+  border: 2px solid var(--cyan);
+  box-shadow: var(--voice-disc-shadow), 0 8px 28px color-mix(in srgb, var(--cyan) 34%, transparent);
+}
+.voice-target-disc-active-edit {
+  background: color-mix(in srgb, var(--foreground) 22%, var(--voice-disc-bg));
+  border: 2px solid color-mix(in srgb, var(--foreground) 78%, transparent);
+  box-shadow: var(--voice-disc-shadow), 0 8px 24px color-mix(in srgb, var(--foreground) 18%, transparent);
 }
 /* The cancel target (a 56px ×, 8px gap, a 16px hint line) has one halo made of two ellipses
    joined: one around the ×, set a little above it and wide, so the page's header beside and above
@@ -1979,7 +2123,7 @@ pre,
   animation: voice-rec-blink 1.1s ease-in-out infinite;
 }
 .voice-target-snap {
-  animation: voice-target-snap 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: voice-target-snap 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
 }
 .voice-ring-ping {
   animation: voice-ring-ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;

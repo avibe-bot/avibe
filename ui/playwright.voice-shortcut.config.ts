@@ -77,7 +77,7 @@ export default defineConfig<VoiceWorkletOptions>({
     // Chromium's fake media device.
     {
       name: 'webkit',
-      testMatch: /caret\.spec\.ts/,
+      testMatch: /(?:caret|glass)\.spec\.ts/,
       use: { ...devices['Desktop Safari'], permissions: [], launchOptions: {} },
     },
   ],
