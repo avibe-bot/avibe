@@ -264,6 +264,7 @@ class _DependencyGraphs:
     reverse_exec_refs: dict[str, set[str]]
     main_entrypoints: frozenset[str]
     explicit_exec_targets: frozenset[str]
+    sys_modules_mutating_tests: frozenset[str]
 
 
 def is_unit_test_path(path: str) -> bool:
@@ -447,6 +448,63 @@ def _iter_runtime_import_nodes(stmts: list[ast.stmt], *, skip_getattr: bool):
             yield from _iter_runtime_import_nodes(case.body, skip_getattr=skip_getattr)
 
 
+def _is_sys_modules_expr(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "modules"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+    )
+
+
+def _is_sys_modules_arg(node: ast.AST) -> bool:
+    return _is_sys_modules_expr(node) or (
+        isinstance(node, ast.Constant) and node.value == "sys.modules"
+    )
+
+
+def _removes_from_sys_modules(tree: ast.AST) -> bool:
+    """Return True if AST can remove or bulk-restore entries from `sys.modules`.
+
+    Tests that bulk-restore `sys.modules` (e.g., `patch.dict(sys.modules, ...)`)
+    or delete entries (`del sys.modules[...]`, `sys.modules.pop(...)`,
+    `sys.modules.clear()`, `monkeypatch.delitem(sys.modules, ...)`) can evict
+    imported modules before end-of-file `loaded_repo_modules` telemetry runs,
+    so they conservatively retain full transitive static-AST coverage.
+    Plain `sys.modules[k] = v` / `monkeypatch.setitem(sys.modules, k, v)` only
+    assigns or restores the named key `k` itself (already covered by direct
+    static literal matching when `k` names a repo module) and never evicts
+    unrelated transitive imports.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Subscript) and _is_sys_modules_expr(target.value):
+                    return True
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                if func.attr in ("pop", "popitem", "clear") and _is_sys_modules_expr(func.value):
+                    return True
+                if func.attr in ("dict", "delitem", "patch"):
+                    if any(_is_sys_modules_arg(arg) for arg in node.args):
+                        return True
+                    if any(_is_sys_modules_arg(kw.value) for kw in node.keywords):
+                        return True
+                if func.attr == "setattr" and len(node.args) >= 2:
+                    if (
+                        isinstance(node.args[0], ast.Name)
+                        and node.args[0].id == "sys"
+                        and isinstance(node.args[1], ast.Constant)
+                        and node.args[1].value == "modules"
+                    ):
+                        return True
+            elif isinstance(func, ast.Name) and func.id == "patch":
+                if any(_is_sys_modules_arg(arg) for arg in node.args):
+                    return True
+    return False
+
+
 def _build_dependency_graphs(
     repo_root: Path,
     *,
@@ -481,12 +539,15 @@ def _build_dependency_graphs(
     reverse_exec_refs: dict[str, set[str]] = {}
     main_entrypoints: set[str] = set()
     explicit_exec_targets: set[str] = set()
+    sys_modules_mutators: set[str] = set()
 
     for rel in py_files:
         source = (repo_root / rel).read_bytes()
         tree = ast.parse(source, filename=rel)
         is_test_file = rel.startswith("tests/")
         is_script_file = rel.startswith("scripts/")
+        if is_test_file and _removes_from_sys_modules(tree):
+            sys_modules_mutators.add(rel)
         can_launch = False
         if not is_test_file and not is_script_file:
             text_full = source.decode("utf-8", errors="ignore")
@@ -648,12 +709,32 @@ def _build_dependency_graphs(
         for target in exec_deps:
             reverse_exec_refs.setdefault(target, set()).add(rel)
 
+    sys_modules_mutating_tests: set[str] = set()
+    for mutator in sys_modules_mutators:
+        if is_unit_test_path(mutator):
+            sys_modules_mutating_tests.add(mutator)
+        else:
+            # Propagate non-test `tests/` helpers that mutate `sys.modules` to
+            # every unit test importing them.
+            queue_m: deque[str] = deque([mutator])
+            seen_m: set[str] = {mutator}
+            while queue_m:
+                cur_m = queue_m.popleft()
+                for dep in reverse_all.get(cur_m, ()):
+                    if dep.startswith("tests/") and dep not in seen_m:
+                        seen_m.add(dep)
+                        if is_unit_test_path(dep):
+                            sys_modules_mutating_tests.add(dep)
+                        else:
+                            queue_m.append(dep)
+
     return _DependencyGraphs(
         reverse_all=reverse_all,
         reverse_rt_imports=reverse_rt_imports,
         reverse_exec_refs=reverse_exec_refs,
         main_entrypoints=frozenset(main_entrypoints),
         explicit_exec_targets=frozenset(explicit_exec_targets),
+        sys_modules_mutating_tests=frozenset(sys_modules_mutating_tests),
     )
 
 
@@ -1187,15 +1268,19 @@ def select_unit_tests(
                             if fail_plan is not None:
                                 return fail_plan
 
-                    # Snapshot-drift soundness: include any added/modified/invalidated
-                    # unit test that statically reaches `prod`, and propagate any
-                    # non-test module modified since the snapshot that statically
-                    # reaches `prod` (failing closed if that intermediate module is
-                    # unbounded).
-                    if stale_tests or changed_non_test:
+                    # Snapshot-drift and sys.modules-mutation soundness: include any
+                    # added/modified/invalidated unit test OR any test that mutates/
+                    # context-restores `sys.modules` (where end-of-file telemetry can
+                    # miss removed imports) that statically reaches `prod`, and
+                    # propagate any non-test module modified since the snapshot that
+                    # statically reaches `prod` (failing closed if unbounded).
+                    static_fallback_tests = stale_tests | (
+                        graphs.sys_modules_mutating_tests & discovered_set
+                    )
+                    if static_fallback_tests or changed_non_test:
                         rev_nodes = _reverse_closure_nodes([prod], reverse)
-                        if stale_tests:
-                            selected.update(stale_tests & rev_nodes)
+                        if static_fallback_tests:
+                            selected.update(static_fallback_tests & rev_nodes)
                         for mod in sorted((changed_non_test & rev_nodes) - {prod}):
                             fail_plan = _propagate_module(
                                 mod,

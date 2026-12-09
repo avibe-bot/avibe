@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -81,36 +82,57 @@ def _hash_git_blobs(repo_root: Path, path_to_oid: dict[str, str]) -> dict[str, s
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     input_bytes = ("\n".join(unique_oids) + "\n").encode("utf-8")
-    proc.stdin.write(input_bytes)
-    proc.stdin.close()
+    write_error: list[BaseException] = []
+
+    # Feed requests from a writer thread while the main thread drains stdout so
+    # full-repo snapshots never deadlock when both stdin and stdout pipes fill.
+    def _feed_stdin() -> None:
+        try:
+            proc.stdin.write(input_bytes)
+        except BaseException as exc:
+            write_error.append(exc)
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    writer = threading.Thread(target=_feed_stdin, daemon=True)
+    writer.start()
 
     oid_digests: dict[str, str] = {}
-    for expected_oid in unique_oids:
-        header = proc.stdout.readline()
-        if not header:
-            stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
-            proc.wait()
-            raise RuntimeError(f"git cat-file --batch ended prematurely on {expected_oid}: {stderr}")
-        parts = header.decode("utf-8", errors="replace").strip().split()
-        if len(parts) != 3 or parts[1] != "blob":
-            proc.kill()
-            proc.wait()
-            raise RuntimeError(f"Unexpected git cat-file header for {expected_oid}: {header!r}")
-        size = int(parts[2])
-        body = proc.stdout.read(size)
-        if len(body) != size:
-            proc.kill()
-            proc.wait()
-            raise RuntimeError(f"Truncated git blob for {expected_oid}: expected {size}, got {len(body)}")
-        trailing = proc.stdout.read(1)
-        if trailing != b"\n":
-            proc.kill()
-            proc.wait()
-            raise RuntimeError(f"Malformed git cat-file framing after {expected_oid}")
-        oid_digests[expected_oid] = hashlib.sha256(body).hexdigest()[:DIGEST_HEX_LEN]
+    try:
+        for expected_oid in unique_oids:
+            header = proc.stdout.readline()
+            if not header:
+                stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"git cat-file --batch ended prematurely on {expected_oid}: {stderr}"
+                )
+            parts = header.decode("utf-8", errors="replace").strip().split()
+            if len(parts) != 3 or parts[1] != "blob":
+                raise RuntimeError(f"Unexpected git cat-file header for {expected_oid}: {header!r}")
+            size = int(parts[2])
+            body = proc.stdout.read(size)
+            if len(body) != size:
+                raise RuntimeError(
+                    f"Truncated git blob for {expected_oid}: expected {size}, got {len(body)}"
+                )
+            trailing = proc.stdout.read(1)
+            if trailing != b"\n":
+                raise RuntimeError(f"Malformed git cat-file framing after {expected_oid}")
+            oid_digests[expected_oid] = hashlib.sha256(body).hexdigest()[:DIGEST_HEX_LEN]
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        writer.join(timeout=5.0)
+        raise
 
+    writer.join(timeout=5.0)
     stderr = proc.stderr.read().decode("utf-8", errors="replace").strip()
     rc = proc.wait()
+    if write_error:
+        raise RuntimeError(f"Failed feeding git cat-file stdin: {write_error[0]}") from write_error[0]
     if rc != 0:
         raise RuntimeError(f"git cat-file --batch failed (rc={rc}): {stderr}")
     return {rel: oid_digests[oid] for rel, oid in path_to_oid.items()}
@@ -369,7 +391,7 @@ def _fetch_run_logs(
     for shard_idx in range(expected_total):
         job_id, _ = matched_shards[shard_idx]
         proc = subprocess.run(
-            ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job_id}/logs"],
+            ["gh", "run", "view", str(run_id), "--repo", repo, "--job", str(job_id), "--log"],
             capture_output=True,
             text=True,
             check=False,

@@ -32,7 +32,9 @@ from scripts.ci_python_tia import (
     select_unit_tests,
 )
 from scripts.refresh_python_tia_runtime_map import (
+    _fetch_run_logs,
     build_runtime_map,
+    collect_git_commit_snapshot,
     main as refresh_runtime_map_main,
     parse_log_files,
     render_runtime_map_json,
@@ -1438,3 +1440,83 @@ def test_refresh_runtime_map_hashes_source_commit_not_newer_working_tree(tmp_pat
         "--repo-root", str(repo),
         "--output", str(tmp_path / "missing_commit.json"),
     ]) == 1
+
+
+def test_runtime_map_preserves_transitive_coverage_for_sys_modules_restoring_tests(
+    tmp_path: Path,
+) -> None:
+    """Tests that restore/evict sys.modules (e.g. patch.dict(sys.modules, ...)) retain transitive static coverage."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "core/leaf.py", "VAL = 42\n")
+    _write(repo, "core/consumer.py", "from core.leaf import VAL\ndef get_val():\n    return VAL\n")
+    _write(repo, "tests/test_leaf_direct.py", "from core.leaf import VAL\ndef test_l():\n    assert VAL == 42\n")
+    _write(
+        repo,
+        "tests/test_consumer_patched.py",
+        "import sys\nfrom unittest.mock import patch\n"
+        "def test_c():\n"
+        "    with patch.dict(sys.modules, {}, clear=False):\n"
+        "        from core.consumer import get_val\n"
+        "        assert get_val() == 42\n",
+    )
+    disc = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+
+    # Because patch.dict(sys.modules, {}, clear=False) evicted core.consumer and core.leaf
+    # on context exit, end-of-file telemetry recorded neither module for test_consumer_patched.py.
+    _write_runtime_map(
+        repo,
+        measured=disc,
+        module_to_tests={"core/leaf.py": ["tests/test_leaf_direct.py"]},
+    )
+
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected", plan.reason
+    assert "tests/test_leaf_direct.py" in plan.selected_files
+    assert "tests/test_consumer_patched.py" in plan.selected_files
+
+
+def test_refresh_runtime_map_streams_full_git_snapshot_and_uses_gh_run_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full-repo git cat-file batching never deadlocks and _fetch_run_logs uses portable `gh run view --log`."""
+    # Exercise full-repo blob streaming across all 1,100+ tests and 900+ non-test files at HEAD.
+    discovered = sorted(p.relative_to(ROOT).as_posix() for p in discover_unit_test_files(ROOT / "tests"))
+    measured_digests, file_digests, git_discovered = collect_git_commit_snapshot(ROOT, "HEAD", discovered)
+    assert len(measured_digests) == len(discovered)
+    assert len(file_digests) >= 900
+    assert set(discovered) <= git_discovered
+
+    # Verify _fetch_run_logs calls `gh run view --job --log` (never `--allow-escape-sequences`).
+    seen_commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        seen_commands.append(list(cmd))
+        if cmd[:2] == ["gh", "api"] and cmd[2].endswith("/runs/42"):
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"conclusion": "success", "head_branch": "master", "head_sha": "abc123"}), stderr=""
+            )
+        if cmd[:2] == ["gh", "api"] and "/jobs" in cmd[2]:
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=json.dumps({
+                    "jobs": [{"id": 777, "name": "unit-tests (Python 3.12, 0/1)", "conclusion": "success"}],
+                }),
+                stderr="",
+            )
+        if cmd[:3] == ["gh", "run", "view"]:
+            log_line = "CI_TEST_METRICS " + json.dumps({"file": "tests/test_a.py", "loaded_repo_modules": ["core/a.py"]})
+            return subprocess.CompletedProcess(cmd, 0, stdout=log_line + "\n", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr("scripts.refresh_python_tia_runtime_map.subprocess.run", fake_run)
+    sha, records = _fetch_run_logs(repo="avibe-bot/avibe", run_id=42, python_version="3.12")
+    assert sha == "abc123"
+    assert records == {"tests/test_a.py": {"core/a.py"}}
+    assert any(cmd[:3] == ["gh", "run", "view"] and "--log" in cmd for cmd in seen_commands)
+    assert all("--allow-escape-sequences" not in cmd for cmd in seen_commands)
