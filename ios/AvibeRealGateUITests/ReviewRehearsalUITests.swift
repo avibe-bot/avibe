@@ -227,55 +227,6 @@ enum RehearsalInstancePredicates {
         return true
     }
 
-    /// Pure geometry matcher for the member bottom tab bar's center `+` button (`open_conversation`
-    /// second path after semantic `<nav>` fails; never used by `open_instance`'s read-only landing
-    /// predicate). Accounts for nonzero window origin (e.g. iPad Split View / Stage Manager) with
-    /// no hardcoded device dimensions: requires both button dimensions in `40...56` pt, horizontal
-    /// center in `[0.4, 0.6]` of window width, and vertical center in `[8/9, 1.0]` of window height.
-    static func matchesCenterPlusGeometry(
-        buttonMinX: Double,
-        buttonMinY: Double,
-        buttonWidth: Double,
-        buttonHeight: Double,
-        windowMinX: Double,
-        windowMinY: Double,
-        windowWidth: Double,
-        windowHeight: Double
-    ) -> Bool {
-        guard buttonMinX.isFinite, buttonMinY.isFinite,
-              buttonWidth.isFinite, buttonHeight.isFinite,
-              windowMinX.isFinite, windowMinY.isFinite,
-              windowWidth.isFinite, windowHeight.isFinite,
-              windowWidth > 0, windowHeight > 0 else {
-            return false
-        }
-        guard buttonWidth >= 40.0, buttonWidth <= 56.0,
-              buttonHeight >= 40.0, buttonHeight <= 56.0 else {
-            return false
-        }
-        let buttonMidX = buttonMinX + buttonWidth / 2.0
-        let buttonMidY = buttonMinY + buttonHeight / 2.0
-        let relX = buttonMidX - windowMinX
-        let relY = buttonMidY - windowMinY
-        // Exact rational boundary checks: x in [0.4, 0.6], y in [8/9, 1.0].
-        guard relX * 10.0 >= windowWidth * 4.0,
-              relX * 10.0 <= windowWidth * 6.0,
-              relY * 9.0 >= windowHeight * 8.0,
-              relY <= windowHeight else {
-            return false
-        }
-        return true
-    }
-
-    enum GeometryPlusSelectionResult<Element> {
-        case picked(Element)
-        case ambiguous(hittableCount: Int)
-        case notHittable(positionedCount: Int)
-        case notFound
-        case invalidWindow
-        case aborted
-    }
-
     struct GeometryRect: Equatable {
         let minX: Double
         let minY: Double
@@ -287,25 +238,136 @@ enum RehearsalInstancePredicates {
                 && width > 0 && height > 0
                 && (minX + width).isFinite && (minY + height).isFinite
         }
+
+        var midX: Double { minX + width / 2.0 }
+        var midY: Double { minY + height / 2.0 }
     }
 
-    /// Single shared lazy geometry selector used directly by BOTH live
+    /// Pure row-relative geometry matcher for a bilingual `New`/`新建` button in the bottom tab
+    /// bar (`open_conversation` second path `row_geometry` after semantic `<nav>` fails; never
+    /// used by `open_instance`'s read-only landing predicate). Requires reasonable button size
+    /// (`40...56` pt), same horizontal row as `Inbox` (`|button.midY - inbox.midY| < inbox.height`),
+    /// strictly right of `Workbench`, and strictly left of `Capabilities` when present. Uses no
+    /// absolute window `y` band or `[0.4, 0.6]` `x` band.
+    static func matchesRowNewGeometry(
+        button: GeometryRect,
+        inbox: GeometryRect,
+        workbench: GeometryRect,
+        capabilities: GeometryRect?
+    ) -> Bool {
+        guard button.isValid, inbox.isValid, workbench.isValid else { return false }
+        guard button.width >= 40.0, button.width <= 56.0,
+              button.height >= 40.0, button.height <= 56.0 else {
+            return false
+        }
+        guard abs(button.midY - inbox.midY) < inbox.height else { return false }
+        guard button.midX > workbench.midX else { return false }
+        if let capabilities {
+            guard capabilities.isValid, button.midX < capabilities.midX else { return false }
+        }
+        return true
+    }
+
+    static func encodeDiagDimension(_ value: Double?) -> RehearsalDiagDimension {
+        guard let value, value.isFinite, value > 0 else { return .unknown }
+        let clamped = min(Double(RehearsalRecordFormatter.maxDiagMetric), max(0.0, value.rounded()))
+        return .pt(Int(clamped))
+    }
+
+    /// Encodes `elementFrame` relative to a proven single valid `window` frame:
+    /// `x = round(((midX - window.minX) / window.width) * 100)` clamped to `0...999`,
+    /// `y = round(((midY - window.minY) / window.height) * 100)` clamped to `0...999`,
+    /// `w = round(width)` and `h = round(height)` clamped to `0...999`. Does NOT add WebView offset.
+    static func encodeDiagFrame(_ elementFrame: GeometryRect?, in window: GeometryRect?) -> RehearsalDiagFrame {
+        guard let frame = elementFrame, frame.isValid,
+              let window, window.isValid else {
+            return .unknown
+        }
+        let relXPct = ((frame.midX - window.minX) / window.width) * 100.0
+        let relYPct = ((frame.midY - window.minY) / window.height) * 100.0
+        guard relXPct.isFinite, relYPct.isFinite else { return .unknown }
+        let maxMetric = Double(RehearsalRecordFormatter.maxDiagMetric)
+        let x = Int(min(maxMetric, max(0.0, relXPct.rounded())))
+        let y = Int(min(maxMetric, max(0.0, relYPct.rounded())))
+        let w = Int(min(maxMetric, max(0.0, frame.width.rounded())))
+        let h = Int(min(maxMetric, max(0.0, frame.height.rounded())))
+        return .rect(x: x, y: y, w: w, h: h)
+    }
+
+    struct RowGeometrySnapshot: Equatable {
+        let windowW: RehearsalDiagDimension
+        let windowH: RehearsalDiagDimension
+        let webW: RehearsalDiagDimension
+        let webH: RehearsalDiagDimension
+        let inboxFrame: RehearsalDiagFrame
+        let workbenchFrame: RehearsalDiagFrame
+        let new1Frame: RehearsalDiagFrame
+        let new2Frame: RehearsalDiagFrame
+        let newTotal: Int?
+
+        static let unknown = RowGeometrySnapshot(
+            windowW: .unknown,
+            windowH: .unknown,
+            webW: .unknown,
+            webH: .unknown,
+            inboxFrame: .unknown,
+            workbenchFrame: .unknown,
+            new1Frame: .unknown,
+            new2Frame: .unknown,
+            newTotal: nil
+        )
+    }
+
+    enum RowGeometrySelectionResult<Element> {
+        case picked(element: Element, inboxCount: Int, workbenchCount: Int, snapshot: RowGeometrySnapshot)
+        case invalidWindow(snapshot: RowGeometrySnapshot)
+        case anchorMissing(inboxCount: Int, workbenchCount: Int, snapshot: RowGeometrySnapshot)
+        case ambiguous(hittableCount: Int, inboxCount: Int, workbenchCount: Int, snapshot: RowGeometrySnapshot)
+        case notHittable(positionedCount: Int, inboxCount: Int, workbenchCount: Int, snapshot: RowGeometrySnapshot)
+        case noGeometryMatch(inboxCount: Int, workbenchCount: Int, snapshot: RowGeometrySnapshot)
+        case aborted
+    }
+
+    /// Single shared row-geometry selector used directly by BOTH live
     /// `locateOpenConversationCenterNewButton` and offline predicate fixtures:
-    /// - Validates visible windows lazily and fails closed (`.invalidWindow`) unless exactly one
-    ///   valid window exists, never invoking `loadButtons` when window validation fails.
-    /// - Enumerates buttons lazily and invokes `isButtonHittable` ONLY for buttons whose frame
-    ///   passes `matchesCenterPlusGeometry` (never prefetching hittability across all buttons).
-    /// - Checks `shouldContinue` before and after every callback; returns `.aborted` immediately
-    ///   so callers discard the incomplete round without committing partial diagnostics.
-    static func selectGeometryCenterPlus<Window, Button>(
+    /// 1. Reads WebView dimensions independently (preserved even when window validation fails).
+    /// 2. Validates visible app windows lazily and fails closed (`.invalidWindow`, all window dims,
+    ///    frames, and `newTotal` `unknown`/`nil`, never calling anchor/button loaders) unless
+    ///    exactly one valid window exists.
+    /// 3. Reads `Inbox`, `Workbench`, existing `Capabilities` anchors (distinguishing true absence
+    ///    from present-but-non-hittable/bad-frame/ambiguous), and bilingual `New`/`新建` WebView
+    ///    buttons in the SAME deciding poll—reusing a single frame + hittable pass over matched
+    ///    `New` buttons to compute BOTH WebView-wide `new_total` and sorted `new1_frame`/`new2_frame`
+    ///    (never doing a post-failure AX read or full-tree scan).
+    /// 4. Requires unique valid `Inbox` & `Workbench` in left-to-right order on the same row
+    ///    (`|midY diff| < inbox.height`), plus consistent hittable `Capabilities` right of
+    ///    `Workbench` on the same row whenever any `Capabilities` element exists; otherwise fails
+    ///    closed as `.anchorMissing`.
+    /// 5. Filters bilingual `New` buttons via `matchesRowNewGeometry` using the already-sampled
+    ///    hittable bit (at most one `isButtonHittable` call per matched `New` button). Checks
+    ///    `shouldContinue` before/after every callback and returns `.aborted` immediately on
+    ///    deadline/strict-issue expiry.
+    static func selectRowGeometryCenterNew<Window, Anchor, Button>(
         shouldContinue: () -> Bool = { true },
+        loadWebFrame: () -> GeometryRect?,
         loadWindows: () -> [Window],
         windowFrame: (Window) -> GeometryRect?,
-        loadButtons: () -> [Button],
+        loadInboxAnchors: () -> [Anchor],
+        loadWorkbenchAnchors: () -> [Anchor],
+        loadCapabilitiesAnchors: () -> [Anchor],
+        isCapabilitiesHittable: (Anchor) -> Bool,
+        anchorFrame: (Anchor) -> GeometryRect?,
+        loadNewButtons: () -> [Button],
         buttonFrame: (Button) -> GeometryRect?,
         isButtonHittable: (Button) -> Bool
-    ) -> GeometryPlusSelectionResult<Button> {
+    ) -> RowGeometrySelectionResult<Button> {
         guard shouldContinue() else { return .aborted }
+        let rawWebFrame = loadWebFrame()
+        guard shouldContinue() else { return .aborted }
+        let validWeb = (rawWebFrame?.isValid == true) ? rawWebFrame : nil
+        let webW = encodeDiagDimension(validWeb?.width)
+        let webH = encodeDiagDimension(validWeb?.height)
+
         let windows = loadWindows()
         guard shouldContinue() else { return .aborted }
         var validWindow: GeometryRect?
@@ -318,53 +380,174 @@ enum RehearsalInstancePredicates {
                 validWindowCount += 1
                 validWindow = frame
                 if validWindowCount > 1 {
-                    return .invalidWindow
+                    let snap = RowGeometrySnapshot(
+                        windowW: .unknown,
+                        windowH: .unknown,
+                        webW: webW,
+                        webH: webH,
+                        inboxFrame: .unknown,
+                        workbenchFrame: .unknown,
+                        new1Frame: .unknown,
+                        new2Frame: .unknown,
+                        newTotal: nil
+                    )
+                    return .invalidWindow(snapshot: snap)
                 }
             }
         }
         guard validWindowCount == 1, let window = validWindow else {
-            return .invalidWindow
+            let snap = RowGeometrySnapshot(
+                windowW: .unknown,
+                windowH: .unknown,
+                webW: webW,
+                webH: webH,
+                inboxFrame: .unknown,
+                workbenchFrame: .unknown,
+                new1Frame: .unknown,
+                new2Frame: .unknown,
+                newTotal: nil
+            )
+            return .invalidWindow(snapshot: snap)
         }
+        let windowW = encodeDiagDimension(window.width)
+        let windowH = encodeDiagDimension(window.height)
 
         guard shouldContinue() else { return .aborted }
-        let buttons = loadButtons()
+        let inboxAnchors = loadInboxAnchors()
         guard shouldContinue() else { return .aborted }
-        var positionedCount = 0
-        var hittableButtons: [Button] = []
-        for button in buttons {
+        var validInboxRect: GeometryRect?
+        if inboxAnchors.count == 1 {
+            let rect = anchorFrame(inboxAnchors[0])
             guard shouldContinue() else { return .aborted }
-            let frame = buttonFrame(button)
+            if let rect, rect.isValid { validInboxRect = rect }
+        }
+
+        let workbenchAnchors = loadWorkbenchAnchors()
+        guard shouldContinue() else { return .aborted }
+        var validWorkbenchRect: GeometryRect?
+        if workbenchAnchors.count == 1 {
+            let rect = anchorFrame(workbenchAnchors[0])
             guard shouldContinue() else { return .aborted }
-            guard let frame,
-                  matchesCenterPlusGeometry(
-                      buttonMinX: frame.minX,
-                      buttonMinY: frame.minY,
-                      buttonWidth: frame.width,
-                      buttonHeight: frame.height,
-                      windowMinX: window.minX,
-                      windowMinY: window.minY,
-                      windowWidth: window.width,
-                      windowHeight: window.height
-                  ) else {
-                continue
+            if let rect, rect.isValid { validWorkbenchRect = rect }
+        }
+
+        let capabilitiesAnchors = loadCapabilitiesAnchors()
+        guard shouldContinue() else { return .aborted }
+        var validCapRect: GeometryRect?
+        var capAnchorInvalid = false
+        if capabilitiesAnchors.count == 1 {
+            let cap = capabilitiesAnchors[0]
+            let capHittable = isCapabilitiesHittable(cap)
+            guard shouldContinue() else { return .aborted }
+            if capHittable {
+                let rect = anchorFrame(cap)
+                guard shouldContinue() else { return .aborted }
+                if let rect, rect.isValid {
+                    validCapRect = rect
+                } else {
+                    capAnchorInvalid = true
+                }
+            } else {
+                capAnchorInvalid = true
             }
-            positionedCount += 1
+        } else if capabilitiesAnchors.count > 1 {
+            capAnchorInvalid = true
+        }
+
+        let newButtons = loadNewButtons()
+        guard shouldContinue() else { return .aborted }
+        var newTotalCount = 0
+        var validNewButtons: [(button: Button, rect: GeometryRect, isHittable: Bool)] = []
+        for button in newButtons {
+            guard shouldContinue() else { return .aborted }
+            let rect = buttonFrame(button)
+            guard shouldContinue() else { return .aborted }
             let ready = isButtonHittable(button)
             guard shouldContinue() else { return .aborted }
             if ready {
-                hittableButtons.append(button)
+                newTotalCount += 1
+            }
+            if let rect, rect.isValid {
+                validNewButtons.append((button, rect, ready))
             }
         }
-        if hittableButtons.count == 1 {
-            return .picked(hittableButtons[0])
+        let sortedNew = validNewButtons.sorted { lhs, rhs in
+            if lhs.rect.minY != rhs.rect.minY { return lhs.rect.minY < rhs.rect.minY }
+            if lhs.rect.minX != rhs.rect.minX { return lhs.rect.minX < rhs.rect.minX }
+            if lhs.rect.width != rhs.rect.width { return lhs.rect.width < rhs.rect.width }
+            return lhs.rect.height < rhs.rect.height
         }
-        if hittableButtons.count > 1 {
-            return .ambiguous(hittableCount: hittableButtons.count)
+        let snapshot = RowGeometrySnapshot(
+            windowW: windowW,
+            windowH: windowH,
+            webW: webW,
+            webH: webH,
+            inboxFrame: encodeDiagFrame(validInboxRect, in: window),
+            workbenchFrame: encodeDiagFrame(validWorkbenchRect, in: window),
+            new1Frame: sortedNew.count >= 1 ? encodeDiagFrame(sortedNew[0].rect, in: window) : .unknown,
+            new2Frame: sortedNew.count >= 2 ? encodeDiagFrame(sortedNew[1].rect, in: window) : .unknown,
+            newTotal: newTotalCount
+        )
+
+        guard let inboxRect = validInboxRect,
+              let workbenchRect = validWorkbenchRect,
+              !capAnchorInvalid,
+              inboxRect.midX < workbenchRect.midX,
+              abs(workbenchRect.midY - inboxRect.midY) < inboxRect.height else {
+            return .anchorMissing(
+                inboxCount: inboxAnchors.count,
+                workbenchCount: workbenchAnchors.count,
+                snapshot: snapshot
+            )
+        }
+        if let capRect = validCapRect {
+            guard workbenchRect.midX < capRect.midX,
+                  abs(capRect.midY - inboxRect.midY) < inboxRect.height else {
+                return .anchorMissing(
+                    inboxCount: inboxAnchors.count,
+                    workbenchCount: workbenchAnchors.count,
+                    snapshot: snapshot
+                )
+            }
+        }
+
+        var positionedCount = 0
+        var hittableCandidates: [Button] = []
+        for candidate in sortedNew {
+            guard shouldContinue() else { return .aborted }
+            guard matchesRowNewGeometry(
+                button: candidate.rect,
+                inbox: inboxRect,
+                workbench: workbenchRect,
+                capabilities: validCapRect
+            ) else {
+                continue
+            }
+            positionedCount += 1
+            if candidate.isHittable {
+                hittableCandidates.append(candidate.button)
+            }
+        }
+        if hittableCandidates.count == 1 {
+            return .picked(element: hittableCandidates[0], inboxCount: 1, workbenchCount: 1, snapshot: snapshot)
+        }
+        if hittableCandidates.count > 1 {
+            return .ambiguous(
+                hittableCount: hittableCandidates.count,
+                inboxCount: 1,
+                workbenchCount: 1,
+                snapshot: snapshot
+            )
         }
         if positionedCount > 0 {
-            return .notHittable(positionedCount: positionedCount)
+            return .notHittable(
+                positionedCount: positionedCount,
+                inboxCount: 1,
+                workbenchCount: 1,
+                snapshot: snapshot
+            )
         }
-        return .notFound
+        return .noGeometryMatch(inboxCount: 1, workbenchCount: 1, snapshot: snapshot)
     }
 
     /// Maximum saturated `ax_issues` count reported by `open_instance`.
@@ -644,7 +827,7 @@ enum RehearsalInstancePredicates {
     }
 }
 
-extension RehearsalInstancePredicates.GeometryPlusSelectionResult: Equatable where Element: Equatable {}
+extension RehearsalInstancePredicates.RowGeometrySelectionResult: Equatable where Element: Equatable {}
 
 // BEGIN REHEARSAL RECORD FORMATTER
 /// Closed diagnostic classification of the first strict `XCTIssue` in `open_instance`.
@@ -992,16 +1175,18 @@ struct RehearsalOpenInstanceObservation: Equatable {
 
 enum RehearsalOpenConversationLookupPath: String, CaseIterable, Equatable {
     case semanticNav = "semantic_nav"
-    case geometry
+    case geometry // historical token only; live lookup no longer emits `geometry`
+    case rowGeometry = "row_geometry"
     case none
 }
 
 enum RehearsalOpenConversationUnmetGate: String, CaseIterable, Equatable {
     case noProject = "no_project"
-    case inboxMissing = "inbox_missing"
-    case plusNotFound = "plus_not_found"
-    case plusAmbiguous = "plus_ambiguous"
-    case plusNotHittable = "plus_not_hittable"
+    case invalidWindow = "invalid_window"
+    case anchorMissing = "anchor_missing"
+    case noGeometryMatch = "no_geometry_match"
+    case ambiguous
+    case notHittable = "not_hittable"
     case tapNotReturned = "tap_not_returned"
     case sheetTitle = "sheet_title"
     case sheetError = "sheet_error"
@@ -1034,17 +1219,49 @@ enum RehearsalOpenConversationLandingBy: String, CaseIterable, Equatable {
     }
 }
 
+enum RehearsalDiagDimension: Equatable {
+    case unknown
+    case pt(Int)
+
+    var rawValue: String {
+        switch self {
+        case .unknown:
+            return "unknown"
+        case .pt(let value):
+            return "\(RehearsalRecordFormatter.clampDiagMetric(value))"
+        }
+    }
+}
+
+enum RehearsalDiagFrame: Equatable {
+    case unknown
+    case rect(x: Int, y: Int, w: Int, h: Int)
+
+    var rawValue: String {
+        switch self {
+        case .unknown:
+            return "unknown"
+        case .rect(let x, let y, let w, let h):
+            let cx = RehearsalRecordFormatter.clampDiagMetric(x)
+            let cy = RehearsalRecordFormatter.clampDiagMetric(y)
+            let cw = RehearsalRecordFormatter.clampDiagMetric(w)
+            let ch = RehearsalRecordFormatter.clampDiagMetric(h)
+            return "\(cx),\(cy),\(cw),\(ch)"
+        }
+    }
+}
+
 /// Closed diagnostic group emitted ONLY on `step=open_conversation result=failed
 /// detail=new_conversation_unavailable`, immediately after `detail=...` and before any optional
-/// `issues_before=...`. Never contains coordinates, labels, identifiers, text, or paths.
-/// When a full global `new_total` observation cannot be obtained cleanly, `newTotal` is `0`
-/// (unobserved; never fabricated).
+/// `issues_before=...`. Never contains raw coordinates, labels, identifiers, text, or paths.
+/// `new_total` and dimension/frame values come strictly from the deciding lookup poll (never
+/// fabricated by post-failure reads); `unknown` marks any unobserved metric or invalid window.
 struct RehearsalOpenConversationDiagnostic: Equatable {
     let navContainers: Int
     let inboxItems: Int
     let workbenchLinks: Int
     let newInBar: Int
-    let newTotal: Int
+    let newTotal: Int?
     let lookupPath: RehearsalOpenConversationLookupPath
     let centerTapped: Bool
     let sheetTitleSeen: Bool
@@ -1055,13 +1272,72 @@ struct RehearsalOpenConversationDiagnostic: Equatable {
     let sheetReady: RehearsalTriState
     let backTappedFirst: Bool
     let landingBy: RehearsalOpenConversationLandingBy
+    let windowW: RehearsalDiagDimension
+    let windowH: RehearsalDiagDimension
+    let webW: RehearsalDiagDimension
+    let webH: RehearsalDiagDimension
+    let inboxFrame: RehearsalDiagFrame
+    let workbenchFrame: RehearsalDiagFrame
+    let new1Frame: RehearsalDiagFrame
+    let new2Frame: RehearsalDiagFrame
+
+    init(
+        navContainers: Int,
+        inboxItems: Int,
+        workbenchLinks: Int,
+        newInBar: Int,
+        newTotal: Int?,
+        lookupPath: RehearsalOpenConversationLookupPath,
+        centerTapped: Bool,
+        sheetTitleSeen: Bool,
+        sheetErrorSeen: Bool,
+        noProjectSeen: Bool,
+        lastUnmet: RehearsalOpenConversationUnmetGate,
+        plusTapReturned: RehearsalTriState,
+        sheetReady: RehearsalTriState,
+        backTappedFirst: Bool,
+        landingBy: RehearsalOpenConversationLandingBy,
+        windowW: RehearsalDiagDimension = .unknown,
+        windowH: RehearsalDiagDimension = .unknown,
+        webW: RehearsalDiagDimension = .unknown,
+        webH: RehearsalDiagDimension = .unknown,
+        inboxFrame: RehearsalDiagFrame = .unknown,
+        workbenchFrame: RehearsalDiagFrame = .unknown,
+        new1Frame: RehearsalDiagFrame = .unknown,
+        new2Frame: RehearsalDiagFrame = .unknown
+    ) {
+        self.navContainers = navContainers
+        self.inboxItems = inboxItems
+        self.workbenchLinks = workbenchLinks
+        self.newInBar = newInBar
+        self.newTotal = newTotal
+        self.lookupPath = lookupPath
+        self.centerTapped = centerTapped
+        self.sheetTitleSeen = sheetTitleSeen
+        self.sheetErrorSeen = sheetErrorSeen
+        self.noProjectSeen = noProjectSeen
+        self.lastUnmet = lastUnmet
+        self.plusTapReturned = plusTapReturned
+        self.sheetReady = sheetReady
+        self.backTappedFirst = backTappedFirst
+        self.landingBy = landingBy
+        self.windowW = windowW
+        self.windowH = windowH
+        self.webW = webW
+        self.webH = webH
+        self.inboxFrame = inboxFrame
+        self.workbenchFrame = workbenchFrame
+        self.new1Frame = new1Frame
+        self.new2Frame = new2Frame
+    }
 
     var suffix: String {
-        " nav_containers=\(RehearsalRecordFormatter.clampOpenConversationCount(navContainers))"
+        let newTotalToken = newTotal.map { "\(RehearsalRecordFormatter.clampOpenConversationCount($0))" } ?? "unknown"
+        return " nav_containers=\(RehearsalRecordFormatter.clampOpenConversationCount(navContainers))"
             + " inbox_items=\(RehearsalRecordFormatter.clampOpenConversationCount(inboxItems))"
             + " workbench_links=\(RehearsalRecordFormatter.clampOpenConversationCount(workbenchLinks))"
             + " new_in_bar=\(RehearsalRecordFormatter.clampOpenConversationCount(newInBar))"
-            + " new_total=\(RehearsalRecordFormatter.clampOpenConversationCount(newTotal))"
+            + " new_total=\(newTotalToken)"
             + " lookup_path=\(lookupPath.rawValue)"
             + " center_tapped=\(centerTapped ? "true" : "false")"
             + " sheet_title_seen=\(sheetTitleSeen ? "true" : "false")"
@@ -1072,6 +1348,14 @@ struct RehearsalOpenConversationDiagnostic: Equatable {
             + " sheet_ready=\(sheetReady.rawValue)"
             + " back_tapped_first=\(backTappedFirst ? "true" : "false")"
             + " landing_by=\(landingBy.rawValue)"
+            + " window_w=\(windowW.rawValue)"
+            + " window_h=\(windowH.rawValue)"
+            + " web_w=\(webW.rawValue)"
+            + " web_h=\(webH.rawValue)"
+            + " inbox_frame=\(inboxFrame.rawValue)"
+            + " workbench_frame=\(workbenchFrame.rawValue)"
+            + " new1_frame=\(new1Frame.rawValue)"
+            + " new2_frame=\(new2Frame.rawValue)"
     }
 }
 
@@ -1082,6 +1366,7 @@ enum RehearsalRecordFormatter {
     static let maxAXIssues = 99
     static let maxIssuesBefore = 99
     static let maxOpenConversationCount = 9
+    static let maxDiagMetric = 999
 
     static func clampMilliseconds(_ ms: Int) -> Int {
         min(maxMilliseconds, max(0, ms))
@@ -1093,6 +1378,10 @@ enum RehearsalRecordFormatter {
 
     static func clampOpenConversationCount(_ count: Int) -> Int {
         min(maxOpenConversationCount, max(0, count))
+    }
+
+    static func clampDiagMetric(_ value: Int) -> Int {
+        min(maxDiagMetric, max(0, value))
     }
 
     /// Maps the independent secondary non-user bubble signal on an `agent_reply` timeout to its
@@ -2979,15 +3268,36 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let navContainers: Int
         let inboxItems: Int
         let workbenchLinks: Int
-        /// Candidate count for the path that was evaluated:
-        /// - `1` when `semantic_nav` or `geometry` picked a unique target;
-        /// - when both paths fail (`lookup_path=none`), `geometry` hittable qualifying count if
-        ///   `> 0` (e.g. `>= 2` ambiguous), else `semantic_nav` hittable candidate count in a
-        ///   unique tab-bar container if `> 0`, else `0`.
+        /// Candidate count for the deciding path in the same poll:
+        /// - `1` when `semantic_nav` or `row_geometry` picked a unique target;
+        /// - when `row_geometry` failed (`lookup_path=none`), ONLY the same-poll `row_geometry`
+        ///   hittable qualifying count (`>= 2` for `.ambiguous`, `0` otherwise)—never overwritten by
+        ///   a failed `semantic_nav` pass.
         let newInBar: Int
         let lookupPath: RehearsalOpenConversationLookupPath
         let noProjectSeen: Bool
         let lastUnmet: RehearsalOpenConversationUnmetGate
+        let geometrySnapshot: RehearsalInstancePredicates.RowGeometrySnapshot
+
+        init(
+            navContainers: Int,
+            inboxItems: Int,
+            workbenchLinks: Int,
+            newInBar: Int,
+            lookupPath: RehearsalOpenConversationLookupPath,
+            noProjectSeen: Bool,
+            lastUnmet: RehearsalOpenConversationUnmetGate,
+            geometrySnapshot: RehearsalInstancePredicates.RowGeometrySnapshot = .unknown
+        ) {
+            self.navContainers = navContainers
+            self.inboxItems = inboxItems
+            self.workbenchLinks = workbenchLinks
+            self.newInBar = newInBar
+            self.lookupPath = lookupPath
+            self.noProjectSeen = noProjectSeen
+            self.lastUnmet = lastUnmet
+            self.geometrySnapshot = geometrySnapshot
+        }
     }
 
     private enum SheetSendDisabledCheck {
@@ -3238,10 +3548,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     /// Two-path center `+` selector for `open_conversation` ONLY (never used by `open_instance`'s
     /// read-only landing predicate):
     /// 1. `semantic_nav`: unique `<nav>` exposing Inbox + Workbench + unique hittable center `New`.
-    /// 2. `geometry`: when semantic `<nav>` does not pick a target, enumerates `web.buttons` by
-    ///    pure geometry (no label/name/ID matching) inside the unique visible `app.windows` frame,
-    ///    requiring button dimensions `40...56` pt, center `x in [0.4, 0.6]`, `y in [8/9, 1.0]`,
-    ///    and exactly one hittable match. Old label-based band fallback is removed from this action.
+    /// 2. `row_geometry`: when semantic `<nav>` does not pick a target, delegates directly to the
+    ///    shared lazy `selectRowGeometryCenterNew` selector using bilingual `New`/`新建` buttons
+    ///    aligned to the real `Inbox`/`Workbench`/(optional `Capabilities`) tab-bar row inside the
+    ///    unique visible app window (no arbitrary-button or absolute `[0.4, 0.6]`/`[8/9, 1.0]` band).
     private func locateOpenConversationCenterNewButton(
         in app: XCUIApplication,
         web: XCUIElement,
@@ -3250,7 +3560,20 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         guard shouldContinue() else { return nil }
         let inboxPredicate = RehearsalInstancePredicates.inboxTabLabel
         let workbenchPredicate = RehearsalInstancePredicates.workbenchNavLabel
+        let capabilitiesPredicate = RehearsalInstancePredicates.capabilitiesNavLabel
         let newPredicate = RehearsalInstancePredicates.newSessionCenterLabel
+
+        func readValidRect(_ element: XCUIElement) -> RehearsalInstancePredicates.GeometryRect? {
+            guard shouldContinue(), element.exists, shouldContinue() else { return nil }
+            let frame = element.frame
+            guard shouldContinue(), validFrame(frame) else { return nil }
+            return RehearsalInstancePredicates.GeometryRect(
+                minX: Double(frame.minX),
+                minY: Double(frame.minY),
+                width: Double(frame.width),
+                height: Double(frame.height)
+            )
+        }
 
         // Path 1: semantic `<nav>` container
         let navContainers = web.descendants(matching: .navigationBar).allElementsBoundByIndex
@@ -3280,8 +3603,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 tabBarContainers.append((nav: nav, inboxItems: inboxItems, workbenchLinks: workbenchLinks))
             }
         }
-        var semanticNewHittableCount = 0
-        var semanticNewNonHittableCount = 0
         if tabBarContainers.count == 1,
            tabBarContainers[0].inboxItems.count == 1,
            tabBarContainers[0].workbenchLinks.count == 1
@@ -3295,12 +3616,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 if hittable(button) {
                     guard shouldContinue() else { return nil }
                     hittableNavNew.append(button)
-                } else {
-                    guard shouldContinue() else { return nil }
-                    semanticNewNonHittableCount += 1
                 }
             }
-            semanticNewHittableCount = hittableNavNew.count
             if hittableNavNew.count == 1 {
                 let candidate = hittableNavNew[0]
                 let candidateFrame = candidate.frame
@@ -3328,96 +3645,126 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
         }
 
-        // Path 2: pure geometry inside the single visible app window, scoped to `web.buttons`,
-        // delegated directly to the shared lazy `selectGeometryCenterPlus` selector.
-        let geometryResult = RehearsalInstancePredicates.selectGeometryCenterPlus(
+        // Path 2: row-relative geometry anchored to bilingual `Inbox`/`Workbench`/(optional
+        // `Capabilities`) and bilingual `New`/`新建` WebView buttons in the same deciding poll.
+        let rowResult = RehearsalInstancePredicates.selectRowGeometryCenterNew(
             shouldContinue: shouldContinue,
+            loadWebFrame: { readValidRect(web) },
             loadWindows: { app.windows.allElementsBoundByIndex },
-            windowFrame: { window in
-                guard shouldContinue(), window.exists, shouldContinue() else { return nil }
-                let frame = window.frame
-                guard shouldContinue(), validFrame(frame) else { return nil }
-                return RehearsalInstancePredicates.GeometryRect(
-                    minX: Double(frame.minX),
-                    minY: Double(frame.minY),
-                    width: Double(frame.width),
-                    height: Double(frame.height)
-                )
+            windowFrame: { readValidRect($0) },
+            loadInboxAnchors: {
+                let links = web.links.matching(inboxPredicate).allElementsBoundByIndex.filter {
+                    shouldContinue() && hittable($0)
+                }
+                guard shouldContinue() else { return [] }
+                if !links.isEmpty { return links }
+                return web.buttons.matching(inboxPredicate).allElementsBoundByIndex.filter {
+                    shouldContinue() && hittable($0)
+                }
             },
-            loadButtons: { web.buttons.allElementsBoundByIndex },
-            buttonFrame: { button in
-                guard shouldContinue(), button.exists, shouldContinue() else { return nil }
-                let frame = button.frame
-                guard shouldContinue(), validFrame(frame) else { return nil }
-                return RehearsalInstancePredicates.GeometryRect(
-                    minX: Double(frame.minX),
-                    minY: Double(frame.minY),
-                    width: Double(frame.width),
-                    height: Double(frame.height)
-                )
+            loadWorkbenchAnchors: {
+                web.links.matching(workbenchPredicate).allElementsBoundByIndex.filter {
+                    shouldContinue() && hittable($0)
+                }
             },
-            isButtonHittable: { button in
-                hittable(button)
-            }
+            loadCapabilitiesAnchors: {
+                let links = web.links.matching(capabilitiesPredicate).allElementsBoundByIndex
+                guard shouldContinue() else { return [] }
+                return links.filter { shouldContinue() && $0.exists }
+            },
+            isCapabilitiesHittable: { hittable($0) },
+            anchorFrame: { readValidRect($0) },
+            loadNewButtons: {
+                web.buttons.matching(newPredicate).allElementsBoundByIndex
+            },
+            buttonFrame: { readValidRect($0) },
+            isButtonHittable: { hittable($0) }
         )
 
-        var geometryHittableCount = 0
-        var geometryPositionedCount = 0
-        switch geometryResult {
+        switch rowResult {
         case .aborted:
             return nil
-        case .picked(let target):
+        case .picked(let target, let inboxCount, let workbenchCount, let snapshot):
+            let sample = OpenConversationLookupSample(
+                navContainers: navContainers.count,
+                inboxItems: inboxCount,
+                workbenchLinks: workbenchCount,
+                newInBar: 1,
+                lookupPath: .rowGeometry,
+                noProjectSeen: false,
+                lastUnmet: .none,
+                geometrySnapshot: snapshot
+            )
+            return (target, sample)
+        case .invalidWindow(let snapshot):
             let sample = OpenConversationLookupSample(
                 navContainers: navContainers.count,
                 inboxItems: totalInboxInNav,
                 workbenchLinks: totalWorkbenchInNav,
-                newInBar: 1,
-                lookupPath: .geometry,
+                newInBar: 0,
+                lookupPath: .none,
                 noProjectSeen: false,
-                lastUnmet: .none
+                lastUnmet: .invalidWindow,
+                geometrySnapshot: snapshot
             )
-            return (target, sample)
-        case .ambiguous(let hittableCount):
-            geometryHittableCount = hittableCount
-        case .notHittable(let positionedCount):
-            geometryPositionedCount = positionedCount
-        case .notFound, .invalidWindow:
-            break
+            return (nil, sample)
+        case .anchorMissing(let inboxCount, let workbenchCount, let snapshot):
+            let sample = OpenConversationLookupSample(
+                navContainers: navContainers.count,
+                inboxItems: inboxCount,
+                workbenchLinks: workbenchCount,
+                newInBar: 0,
+                lookupPath: .none,
+                noProjectSeen: false,
+                lastUnmet: .anchorMissing,
+                geometrySnapshot: snapshot
+            )
+            return (nil, sample)
+        case .ambiguous(let hittableCount, let inboxCount, let workbenchCount, let snapshot):
+            let sample = OpenConversationLookupSample(
+                navContainers: navContainers.count,
+                inboxItems: inboxCount,
+                workbenchLinks: workbenchCount,
+                newInBar: hittableCount,
+                lookupPath: .none,
+                noProjectSeen: false,
+                lastUnmet: .ambiguous,
+                geometrySnapshot: snapshot
+            )
+            return (nil, sample)
+        case .notHittable(_, let inboxCount, let workbenchCount, let snapshot):
+            let sample = OpenConversationLookupSample(
+                navContainers: navContainers.count,
+                inboxItems: inboxCount,
+                workbenchLinks: workbenchCount,
+                newInBar: 0,
+                lookupPath: .none,
+                noProjectSeen: false,
+                lastUnmet: .notHittable,
+                geometrySnapshot: snapshot
+            )
+            return (nil, sample)
+        case .noGeometryMatch(let inboxCount, let workbenchCount, let snapshot):
+            let sample = OpenConversationLookupSample(
+                navContainers: navContainers.count,
+                inboxItems: inboxCount,
+                workbenchLinks: workbenchCount,
+                newInBar: 0,
+                lookupPath: .none,
+                noProjectSeen: false,
+                lastUnmet: .noGeometryMatch,
+                geometrySnapshot: snapshot
+            )
+            return (nil, sample)
         }
-
-        // Both paths failed: fail closed with `lookup_path=none`.
-        let reportedNewInBar = geometryHittableCount > 0
-            ? geometryHittableCount
-            : semanticNewHittableCount
-        let unmet: RehearsalOpenConversationUnmetGate
-        if geometryHittableCount > 1 || semanticNewHittableCount > 1 {
-            unmet = .plusAmbiguous
-        } else if geometryPositionedCount > 0 || semanticNewNonHittableCount > 0 {
-            unmet = .plusNotHittable
-        } else if navContainers.count > 0 && totalInboxInNav == 0 {
-            unmet = .inboxMissing
-        } else {
-            unmet = .plusNotFound
-        }
-        let sample = OpenConversationLookupSample(
-            navContainers: navContainers.count,
-            inboxItems: totalInboxInNav,
-            workbenchLinks: totalWorkbenchInNav,
-            newInBar: reportedNewInBar,
-            lookupPath: .none,
-            noProjectSeen: false,
-            lastUnmet: unmet
-        )
-        return (nil, sample)
     }
 
-    /// Runs ONE short-bounded, isolated read-only diagnostic pass ONLY after `open_conversation`
-    /// has already decided `(.failed, .newConversationUnavailable)`. Never changes the failure,
-    /// triggers any action, expands the strict whitelist, or masks any real issue outside the scope.
-    /// If the bounded read times out or raises a diagnostic AX issue, `new_total` remains `0`
-    /// (unobserved; never fabricated).
+    /// Assembles the closed-set `open_conversation` failure diagnostic strictly from the already
+    /// captured deciding lookup and sheet polls—performing ZERO post-failure AX reads so
+    /// `new_total`, counts, and geometry frames all come from the same deciding sample (or emit
+    /// `unknown` when unobserved, e.g. `invalid_window`, `semantic_nav` early return, or no
+    /// complete lookup sample).
     private func finalizeOpenConversationFailureDiagnostic(
-        in web: XCUIElement,
         lookupSample: OpenConversationLookupSample,
         sheetSample: NewSessionSheetState?,
         centerTapped: Bool,
@@ -3426,87 +3773,26 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         backTappedFirst: Bool,
         landingBy: RehearsalOpenConversationLandingBy
     ) -> OpenConversationDiagnostic {
-        struct BoundedGlobalCounts {
-            let newTotal: Int
-            let inboxItems: Int?
-            let workbenchLinks: Int?
-        }
-
-        let diagDeadline = ProcessInfo.processInfo.systemUptime + Self.fingerprintReadCap
-        let needsPreTapWebBarCounts = !centerTapped && lookupSample.navContainers == 0
-        let globalRead = runDiagnosticObservation(fallback: Optional<BoundedGlobalCounts>.none) { flag in
-            func active() -> Bool {
-                !flag.raised && ProcessInfo.processInfo.systemUptime < diagDeadline
-            }
-            func countHittable(_ query: XCUIElementQuery) -> Int? {
-                guard active() else { return nil }
-                let elements = query.allElementsBoundByIndex
-                guard active() else { return nil }
-                var count = 0
-                for element in elements {
-                    guard active() else { return nil }
-                    if self.hittable(element) {
-                        guard active() else { return nil }
-                        count += 1
-                    }
-                }
-                return count
-            }
-            guard let newTotal = countHittable(web.buttons.matching(RehearsalInstancePredicates.newSessionCenterLabel)) else {
-                return nil
-            }
-            var inboxItems: Int?
-            var workbenchLinks: Int?
-            if needsPreTapWebBarCounts {
-                guard var inboxCount = countHittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel)) else {
-                    return nil
-                }
-                if inboxCount == 0 {
-                    guard let btnCount = countHittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel)) else {
-                        return nil
-                    }
-                    inboxCount = btnCount
-                }
-                inboxItems = inboxCount
-                guard let wbCount = countHittable(web.links.matching(RehearsalInstancePredicates.workbenchNavLabel)) else {
-                    return nil
-                }
-                workbenchLinks = wbCount
-            }
-            guard active() else { return nil }
-            return BoundedGlobalCounts(newTotal: newTotal, inboxItems: inboxItems, workbenchLinks: workbenchLinks)
-        }
-
-        let cleanCounts = globalRead.hadIssue ? nil : globalRead.value
-        let finalInboxItems = cleanCounts?.inboxItems ?? lookupSample.inboxItems
-        let finalWorkbenchLinks = cleanCounts?.workbenchLinks ?? lookupSample.workbenchLinks
-        let finalNewTotal = cleanCounts?.newTotal ?? 0
         let finalSheetTitleSeen = sheetSample?.titleSeen ?? false
         let finalSheetErrorSeen = sheetSample?.sheetErrorSeen ?? false
         let finalNoProjectSeen = sheetSample?.noProjectSeen ?? lookupSample.noProjectSeen
 
-        var finalLastUnmet: RehearsalOpenConversationUnmetGate
+        let finalLastUnmet: RehearsalOpenConversationUnmetGate
         if let sheetSample {
             finalLastUnmet = sheetSample.lastUnmet
         } else if centerTapped && plusTapReturned == .false {
             finalLastUnmet = .tapNotReturned
         } else {
             finalLastUnmet = lookupSample.lastUnmet
-            if finalLastUnmet == .plusNotFound,
-               needsPreTapWebBarCounts,
-               cleanCounts != nil,
-               finalInboxItems == 0
-            {
-                finalLastUnmet = .inboxMissing
-            }
         }
+        let snap = lookupSample.geometrySnapshot
 
         return OpenConversationDiagnostic(
             navContainers: lookupSample.navContainers,
-            inboxItems: finalInboxItems,
-            workbenchLinks: finalWorkbenchLinks,
+            inboxItems: lookupSample.inboxItems,
+            workbenchLinks: lookupSample.workbenchLinks,
             newInBar: lookupSample.newInBar,
-            newTotal: finalNewTotal,
+            newTotal: snap.newTotal,
             lookupPath: centerTapped ? lookupSample.lookupPath : .none,
             centerTapped: centerTapped,
             sheetTitleSeen: finalSheetTitleSeen,
@@ -3516,7 +3802,15 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             plusTapReturned: plusTapReturned,
             sheetReady: sheetReady,
             backTappedFirst: backTappedFirst,
-            landingBy: landingBy
+            landingBy: landingBy,
+            windowW: snap.windowW,
+            windowH: snap.windowH,
+            webW: snap.webW,
+            webH: snap.webH,
+            inboxFrame: snap.inboxFrame,
+            workbenchFrame: snap.workbenchFrame,
+            new1Frame: snap.new1Frame,
+            new2Frame: snap.new2Frame
         )
     }
 
@@ -3551,7 +3845,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         if text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists {
             guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
             let diag = finalizeOpenConversationFailureDiagnostic(
-                in: web,
                 lookupSample: OpenConversationLookupSample(
                     navContainers: 0,
                     inboxItems: inboxVisible ? 1 : 0,
@@ -3641,7 +3934,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 lastUnmet: centerTapped ? .tapNotReturned : .none
             )
             let diag = finalizeOpenConversationFailureDiagnostic(
-                in: web,
                 lookupSample: baseSample,
                 sheetSample: nil,
                 centerTapped: centerTapped,
@@ -3694,7 +3986,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             lastUnmet: .none
         )
         let diag = finalizeOpenConversationFailureDiagnostic(
-            in: web,
             lookupSample: baseSample,
             sheetSample: lastCompleteSheetSample,
             centerTapped: true,
