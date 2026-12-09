@@ -264,7 +264,7 @@ def _parse_single_mention_code_span(
 def _iter_slices(
     text: str,
     *,
-    unwrap_mention_code_spans: bool = False,
+    unwrap_mention_code_spans: bool = True,
     include_bare_sessions: bool = False,
 ) -> Iterable[tuple[int, int, str, tuple[str, str] | None]]:
     """Yield ``(start, end, kind, marker_target)`` partitioning *text*.
@@ -387,7 +387,7 @@ def extract_mention_candidates(
     text: str,
     *,
     include_bare_sessions: bool = False,
-    unwrap_mention_code_spans: bool = False,
+    unwrap_mention_code_spans: bool = True,
 ) -> tuple[list[str], list[str], list[str]]:
     """Return deduplicated ``(session_ids, bot_handles, agent_names)`` referenced in prose."""
     if not _might_contain_mentions(text, include_bare_sessions=include_bare_sessions):
@@ -604,16 +604,19 @@ def render_mentions_as_text(
     include_bare_sessions: bool = True,
     link_session_url: Callable[[str], str | None] | None = None,
     escape_markdown: bool = False,
-    unwrap_mention_code_spans: bool = False,
+    unwrap_mention_code_spans: bool = True,
 ) -> str:
     """Replace resolved mention markers in *text* with readable titles or links.
 
-    Unresolved markers, code spans, fenced/indented code blocks, autolinks, and
-    ordinary Markdown links stay verbatim. A Markdown link whose destination is
-    literally a resolved mention marker (``[label](#<id>)``) is rendered as that
-    mention so it never becomes a dead link. When *escape_markdown* is True (IM
-    delivery), untrusted titles and display names have Markdown metacharacters
-    escaped.
+    Unresolved markers, mixed/multiline code spans, fenced/indented code blocks,
+    autolinks, and ordinary Markdown links stay verbatim. When
+    *unwrap_mention_code_spans* is True (the default), a single-line inline code
+    span whose entire content is one resolved mention token is rendered like the
+    same mention outside code, while unresolved spans stay exact as written. A
+    Markdown link whose destination is literally a resolved mention marker
+    (``[label](#<id>)``) is rendered as that mention so it never becomes a dead
+    link. When *escape_markdown* is True (IM delivery), untrusted titles and
+    display names have Markdown metacharacters escaped.
     """
     if not text or resolved.is_empty():
         return text
@@ -773,7 +776,7 @@ def render_plain_mentions_in_conn(
     text: str,
     *,
     include_bare_sessions: bool = True,
-    unwrap_mention_code_spans: bool = False,
+    unwrap_mention_code_spans: bool = True,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     language: str | None = None,
     config: V2Config | None = None,
