@@ -1080,7 +1080,7 @@ final class WebViewController: UIViewController {
         }
         let created = makeWebViewFactory().makeWebView(delegate: self)
         retainedWebView = created
-        Self.applyWebViewTintColor(for: pageColorScheme, to: created)
+        created.tintColor = Self.resolvedWebViewTintColor(for: pageColorScheme)
         observePrimaryNavigationState(created)
         created.addGestureRecognizer(NativeHoldTouchObserver())
         NativeHoldCapture.shared.watch(created)
@@ -2082,7 +2082,9 @@ final class WebViewController: UIViewController {
     /// Resolves the app's `AccentColor` for the reported page scheme so text
     /// selection handles follow the page rather than the system appearance
     /// while the WebView's `overrideUserInterfaceStyle` stays `.unspecified`.
-    static func resolvedWebViewTintColor(for scheme: PageColorScheme?) -> UIColor? {
+    private static func resolvedWebViewTintColor(
+        for scheme: PageColorScheme?
+    ) -> UIColor? {
         let style: UIUserInterfaceStyle
         switch scheme {
         case .light:
@@ -2096,19 +2098,13 @@ final class WebViewController: UIViewController {
             .resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
     }
 
-    static func applyWebViewTintColor(for scheme: PageColorScheme?, to view: UIView) {
-        view.tintColor = resolvedWebViewTintColor(for: scheme)
-    }
-
     private func updatePageColorScheme() {
         let scheme = primaryLoadFailed ? nil : reportedPageColorScheme
         guard pageColorScheme != scheme else {
             return
         }
         pageColorScheme = scheme
-        if let webView = retainedWebView {
-            Self.applyWebViewTintColor(for: scheme, to: webView)
-        }
+        retainedWebView?.tintColor = Self.resolvedWebViewTintColor(for: scheme)
         setNeedsStatusBarAppearanceUpdate()
         pageColorSchemeChanged(scheme)
     }
