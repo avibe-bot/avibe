@@ -37,6 +37,7 @@ from vibe import remote_access
 from vibe import upgrade
 from storage.lock import MigrationLockTimeout
 from tests.fake_pid_helpers import fake_pid
+from tests.fixtures.ready_child import SLEEPER_ARGS, ready_child
 
 
 def _make_fake_uv_tool(
@@ -682,14 +683,77 @@ def test_a_supervisor_launch_of_an_older_install_is_warned_not_refused(
     assert f"{split.installer_launcher} doctor repair stable-launchers" in error
 
 
+def _record_status_generation(monkeypatch, old_launcher):
+    """Observe the status decision once, without another process-table or filesystem read."""
+    import psutil
+
+    lookup, decide = upgrade.process_generation, upgrade.generation_downgrade
+    cmdline, exe = psutil.Process.cmdline, psutil.Process.exe
+    version, newest = upgrade.generation_version, upgrade.newest_launcher_selection
+    seen = {
+        "owner_pid": None, "cmdline": "not read", "old_path_matched": None, "generation": None,
+        "process_version": "not read", "newest_version": "not read", "reason": "no generation decision",
+    }
+
+    def process_generation(pid):
+        seen["owner_pid"] = pid
+
+        def read_cmdline(process):
+            if process.pid != pid:
+                return cmdline(process)
+            try:
+                args = cmdline(process)
+            except (psutil.Error, OSError) as exc:
+                seen["cmdline"] = type(exc).__name__
+                raise
+            seen.update(cmdline="read", old_path_matched=any(arg.strip('"') == str(old_launcher) for arg in args))
+            return args
+
+        def read_exe(process):
+            if process.pid != pid:
+                return exe(process)
+            try:
+                return exe(process)
+            except (psutil.Error, OSError) as exc:
+                seen["exe_error"] = type(exc).__name__
+                raise
+
+        with patch.object(psutil.Process, "cmdline", read_cmdline), patch.object(psutil.Process, "exe", read_exe):
+            generation = lookup(pid)
+        seen["generation"] = generation.name if generation else None
+        return generation
+
+    def generation_downgrade(generation):
+        def read_version(path):
+            value = version(path)
+            if path == generation and seen["process_version"] == "not read":
+                seen["process_version"] = value
+            return value
+
+        def select(launchers):
+            selection = newest(launchers)
+            seen["newest_version"] = selection.version if selection else None
+            seen["reason"] = "no unique newest" if selection is None else (
+                "same generation" if selection.generation == generation else "newest did not outrank process"
+            )
+            return selection
+
+        seen["reason"] = "no managed process generation" if generation is None else "unknown process version"
+        with patch.object(upgrade, "generation_version", read_version), patch.object(upgrade, "newest_launcher_selection", select):
+            result = decide(generation)
+        if result is not None:
+            seen["reason"] = "downgrade returned"
+        return result
+
+    monkeypatch.setattr(upgrade, "process_generation", process_generation)
+    monkeypatch.setattr(upgrade, "generation_downgrade", generation_downgrade)
+    return seen
+
+
 def test_status_and_doctor_report_a_service_older_than_the_last_activation(split_launchers, monkeypatch):
     split = split_launchers
-    # A real process whose argv names the old install, as a supervisor
-    # started from the stale launcher would look.
-    service = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)", str(split.old / "uv" / "tools" / "avibe-os" / "bin" / "vibe")]
-    )
-    try:
+    old_launcher = split.old / "uv" / "tools" / "avibe-os" / "bin" / "vibe"
+    with ready_child([*SLEEPER_ARGS, str(old_launcher)]) as service:
         monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **kwargs: (False, service.pid))
         expected = {
             "generation": str(split.old),
@@ -699,13 +763,14 @@ def test_status_and_doctor_report_a_service_older_than_the_last_activation(split
             "launcher": str(split.installer_launcher),
         }
 
-        status = json.loads(runtime.render_status(detect_extra_processes=False))
+        with monkeypatch.context() as status_patch:
+            decision = _record_status_generation(status_patch, old_launcher)
+            status = json.loads(runtime.render_status(detect_extra_processes=False))
         items = cli._service_generation_items()
-    finally:
-        service.kill()
-        service.wait()
 
     assert status["service_owner_pid"] == service.pid
+    if "generation_downgrade" not in status:
+        pytest.fail(f"status omitted generation_downgrade: {decision}")
     assert status["generation_downgrade"] == expected
     assert [item["status"] for item in items] == ["warn"]
     assert "1.4.0" in items[0]["message"] and "1.5.0" in items[0]["message"]
