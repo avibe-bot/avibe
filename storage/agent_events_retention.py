@@ -1,16 +1,24 @@
-"""Bounded retention for internal agent trace events (avibe#1506 lane B).
+"""Bounded retention for internal agent trace and audit events (avibe#1506 lane B).
 
-This module owns automatic ``agent_events`` retention. Tool-trace retention
-and Skill retention have independent allowlists and time windows. The tool
-eligibility property, shared by planning, execution, and tests:
+This module owns automatic ``agent_events`` retention. Tool-trace retention,
+audit retention, and Skill retention have independent allowlists.
 
-    Only parseable rows with ``event_type='tool_call'`` AND
-    ``visibility='trace'`` AND ``created_at`` strictly older than the retention
-    cutoff are ever removable. Unparseable timestamps are preserved.
+* Tool-trace eligibility: only parseable rows with ``event_type='tool_call'``
+  AND ``visibility='trace'`` AND ``created_at`` strictly older than the
+  retention cutoff are removable.
+* Audit eligibility: only parseable rows with ``visibility='audit'`` AND
+  ``event_type IN ('fork_turn', 'model_attempt')`` AND ``context_seq IS NULL``
+  AND ``created_at`` strictly older than the retention cutoff are removable,
+  and never for a session with an open/live turn, nor the newest row per
+  ``(session_id, event_type)`` of an active (non-archived) session so
+  ``SQLiteTranscriptStore.load_cache_attempts`` keeps its cache-restoration
+  fallback.
+* Unparseable timestamps are always preserved.
 
 ``run_skill_retention`` separately removes only the two Skill trace types and
 expired Skill daily buckets. User messages, deliveries, session/run records,
-Vault audit data, non-trace events, and newer traces remain untouched.
+Vault audit data, context events (``visibility='context'``), non-allowlisted
+audit events (such as ``bot_handle_request``), and newer events remain untouched.
 
 Operational shape:
 
@@ -37,11 +45,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from sqlalchemy import Engine, LargeBinary, delete, func, select, cast
+from sqlalchemy import Engine, LargeBinary, cast, delete, exists, func, literal, select, tuple_
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.engine import Connection
 
-from storage.models import agent_events, skill_usage_daily, state_meta
+from storage.models import agent_events, agent_sessions, session_turns, skill_usage_daily, state_meta
 from vibe.trace_retention_policy import (
     DEFAULT_RETENTION_DAYS,
     MAX_RETENTION_DAYS,
@@ -63,6 +71,7 @@ VACUUM_FREE_SPACE_MARGIN_BYTES = 256 * 1024 * 1024
 
 RETENTION_MARKER_KEY = "agent_events_trace_retention.last_run"
 RETENTION_LEASE_KEY = "agent_events_trace_retention.lease"
+AUDIT_RETENTION_EVENT_TYPES: tuple[str, ...] = ("fork_turn", "model_attempt")
 
 
 def run_skill_retention(engine: Engine, *, now=None, cancel_event=None, max_batches: int = 10) -> dict:
@@ -211,6 +220,74 @@ def eligible_filter(cutoff: str):
     )
 
 
+def eligible_audit_filter(cutoff: str):
+    """The single audit eligibility predicate shared by plan and delete.
+
+    Allowlists only ``visibility='audit'`` rows with ``event_type`` in
+    ``('fork_turn', 'model_attempt')``, ``context_seq IS NULL``, and a
+    parseable ``created_at < cutoff``.
+
+    Safety guards:
+    * Excludes sessions with an open/live or waiting ``session_turns`` row
+      (using ``uq_session_turns_live_session`` and
+      ``uq_session_turns_waiting_successor`` via SQL literal state matches).
+    * For active (non-archived) sessions, preserves the newest row per
+      ``(session_id, event_type)`` in ``(created_at, id)`` order so
+      ``SQLiteTranscriptStore.load_cache_attempts`` keeps its fallback even
+      when ``session_cache_state`` is absent or stale.
+
+    Relies on ``ix_agent_events_created_visibility_type (created_at,
+    visibility, event_type)`` when present without ``INDEXED BY``, so older
+    databases without that index fall back safely instead of raising.
+    """
+    newer = agent_events.alias("newer_audit")
+    has_live_turn = exists(
+        select(literal(1)).where(
+            session_turns.c.session_id == agent_events.c.session_id,
+            session_turns.c.state.in_(
+                [
+                    literal("starting", literal_execute=True),
+                    literal("active", literal_execute=True),
+                ]
+            ),
+        )
+    )
+    has_waiting_turn = exists(
+        select(literal(1)).where(
+            session_turns.c.session_id == agent_events.c.session_id,
+            session_turns.c.state == literal("waiting", literal_execute=True),
+        )
+    )
+    is_active_session = exists(
+        select(literal(1)).where(
+            agent_sessions.c.id == agent_events.c.session_id,
+            agent_sessions.c.status != "archived",
+        )
+    )
+    has_newer_same_type = exists(
+        select(literal(1)).where(
+            newer.c.session_id == agent_events.c.session_id,
+            newer.c.event_type == agent_events.c.event_type,
+            tuple_(newer.c.created_at, newer.c.id)
+            > tuple_(agent_events.c.created_at, agent_events.c.id),
+        )
+    )
+    return (
+        (agent_events.c.visibility == "audit")
+        & agent_events.c.event_type.in_(AUDIT_RETENTION_EVENT_TYPES)
+        & agent_events.c.context_seq.is_(None)
+        & func.datetime(agent_events.c.created_at).is_not(None)
+        & (agent_events.c.created_at < cutoff)
+        & ~has_live_turn
+        & ~has_waiting_turn
+        & (
+            agent_events.c.session_id.is_(None)
+            | ~is_active_session
+            | has_newer_same_type
+        )
+    )
+
+
 def plan(conn: Connection, *, retention_days: int, now: Optional[datetime] = None) -> dict[str, Any]:
     """Dry-run report: how many eligible rows exist and their logical payload size.
 
@@ -228,14 +305,25 @@ def plan(conn: Connection, *, retention_days: int, now: Optional[datetime] = Non
         + _blob_bytes(agent_events.c.content_json)
         + _blob_bytes(agent_events.c.metadata_json)
     )
-    row = conn.execute(
+    trace_row = conn.execute(
         select(func.count(), logical_bytes).where(eligible_filter(cutoff))
     ).one()
+    audit_row = conn.execute(
+        select(func.count(), logical_bytes).where(eligible_audit_filter(cutoff))
+    ).one()
+    trace_count = int(trace_row[0] or 0)
+    trace_bytes = int(trace_row[1] or 0)
+    audit_count = int(audit_row[0] or 0)
+    audit_bytes = int(audit_row[1] or 0)
     return {
         "retention_days": normalize_retention_days(retention_days),
         "cutoff": cutoff,
-        "eligible_count": int(row[0] or 0),
-        "eligible_logical_bytes": int(row[1] or 0),
+        "eligible_count": trace_count + audit_count,
+        "eligible_logical_bytes": trace_bytes + audit_bytes,
+        "eligible_trace_rows": trace_count,
+        "eligible_trace_logical_bytes": trace_bytes,
+        "eligible_audit_rows": audit_count,
+        "eligible_audit_logical_bytes": audit_bytes,
     }
 
 
@@ -248,6 +336,25 @@ def _delete_batch(conn: Connection, cutoff: str, batch_rows: int) -> int:
                 .order_by(agent_events.c.created_at, agent_events.c.id)
                 .limit(batch_rows)
             )
+        )
+    )
+    return int(result.rowcount or 0)
+
+
+def _audit_batch_select(cutoff: str, batch_rows: int):
+    """Select one bounded oldest-first batch of eligible audit event ids."""
+    return (
+        select(agent_events.c.id)
+        .where(eligible_audit_filter(cutoff))
+        .order_by(agent_events.c.created_at)
+        .limit(batch_rows)
+    )
+
+
+def _delete_audit_batch(conn: Connection, cutoff: str, batch_rows: int) -> int:
+    result = conn.execute(
+        delete(agent_events).where(
+            agent_events.c.id.in_(_audit_batch_select(cutoff, batch_rows))
         )
     )
     return int(result.rowcount or 0)
@@ -296,30 +403,42 @@ def run_retention(
     the lease is renewed between batches so long runs stay owned.
     """
     cutoff = cutoff_iso(retention_days, now=now)
-    deleted_rows = 0
+    deleted_trace_rows = 0
+    deleted_audit_rows = 0
     batches = 0
     lease_lost = False
     cancelled = False
+    trace_done = False
     while max_batches is None or batches < max_batches:
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
         ownership = True
+        removed_trace = 0
+        removed_audit = 0
         with engine.begin() as conn:
-            removed = _delete_batch(conn, cutoff, batch_rows)
+            if not trace_done:
+                removed_trace = _delete_batch(conn, cutoff, batch_rows)
+                if removed_trace == 0:
+                    trace_done = True
+            if trace_done:
+                removed_audit = _delete_audit_batch(conn, cutoff, batch_rows)
             if lease_token is not None and not renew_lease(conn, lease_token):
                 ownership = False
         batches += 1
+        removed = removed_trace + removed_audit
         if not ownership:
             # The committed batch is counted, but ownership was lost mid-run:
             # propagate the loss so run_once skips the marker write and
             # compaction rather than racing the replacement runner.
             lease_lost = True
-            deleted_rows += removed
+            deleted_trace_rows += removed_trace
+            deleted_audit_rows += removed_audit
             break
         if removed == 0:
             break
-        deleted_rows += removed
+        deleted_trace_rows += removed_trace
+        deleted_audit_rows += removed_audit
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
@@ -327,7 +446,9 @@ def run_retention(
             between_batches()
     return {
         "cutoff": cutoff,
-        "deleted_rows": deleted_rows,
+        "deleted_rows": deleted_trace_rows + deleted_audit_rows,
+        "deleted_trace_rows": deleted_trace_rows,
+        "deleted_audit_rows": deleted_audit_rows,
         "batches": batches,
         **({"lease_lost": True} if lease_lost else {}),
         **({"cancelled": True} if cancelled and not lease_lost else {}),
@@ -617,13 +738,18 @@ def run_once(
             lease_token=token,
             cancel_event=cancel_event,
         )
+        deleted_rows = int(result["deleted_rows"])
+        deleted_audit_rows = int(result.get("deleted_audit_rows", 0))
+        deleted_trace_rows = int(result.get("deleted_trace_rows", deleted_rows - deleted_audit_rows))
         if result.get("lease_lost"):
             # Ownership was lost mid-run: skip the marker write and compaction
             # so this runner never reports success or VACUUMs beside the
             # replacement runner.
             return {
                 "status": "lease_lost",
-                "deleted_rows": result["deleted_rows"],
+                "deleted_rows": deleted_rows,
+                "deleted_trace_rows": deleted_trace_rows,
+                "deleted_audit_rows": deleted_audit_rows,
                 "cutoff": result["cutoff"],
             }
         if result.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
@@ -631,7 +757,9 @@ def run_once(
             # durable, but no marker or compaction claims a complete pass.
             return {
                 "status": "cancelled",
-                "deleted_rows": result["deleted_rows"],
+                "deleted_rows": deleted_rows,
+                "deleted_trace_rows": deleted_trace_rows,
+                "deleted_audit_rows": deleted_audit_rows,
                 "batches": result["batches"],
                 "cutoff": result["cutoff"],
             }
@@ -642,7 +770,9 @@ def run_once(
                 RETENTION_MARKER_KEY,
                 {
                     "finished_at": _iso(finished),
-                    "deleted_rows": result["deleted_rows"],
+                    "deleted_rows": deleted_rows,
+                    "deleted_trace_rows": deleted_trace_rows,
+                    "deleted_audit_rows": deleted_audit_rows,
                     "retention_days": normalize_retention_days(retention_days),
                     "duration_seconds": round(time.monotonic() - started, 3),
                 },
@@ -674,7 +804,9 @@ def run_once(
             if lease_replaced["flag"]:
                 return {
                     "status": "ok_with_contested_compaction",
-                    "deleted_rows": result["deleted_rows"],
+                    "deleted_rows": deleted_rows,
+                    "deleted_trace_rows": deleted_trace_rows,
+                    "deleted_audit_rows": deleted_audit_rows,
                     "batches": result["batches"],
                     "cutoff": result["cutoff"],
                     "duration_seconds": round(time.monotonic() - started, 3),
@@ -689,7 +821,9 @@ def run_once(
                     compaction = {**compaction, "status": "deferred", "reason": "lease_lost_during_compaction"}
                 return {
                     "status": "ok_with_contested_compaction",
-                    "deleted_rows": result["deleted_rows"],
+                    "deleted_rows": deleted_rows,
+                    "deleted_trace_rows": deleted_trace_rows,
+                    "deleted_audit_rows": deleted_audit_rows,
                     "batches": result["batches"],
                     "cutoff": result["cutoff"],
                     "duration_seconds": round(time.monotonic() - started, 3),
@@ -701,7 +835,9 @@ def run_once(
             if not renewed_after:
                 return {
                     "status": "ok_with_contested_compaction",
-                    "deleted_rows": result["deleted_rows"],
+                    "deleted_rows": deleted_rows,
+                    "deleted_trace_rows": deleted_trace_rows,
+                    "deleted_audit_rows": deleted_audit_rows,
                     "batches": result["batches"],
                     "cutoff": result["cutoff"],
                     "duration_seconds": round(time.monotonic() - started, 3),
@@ -714,7 +850,9 @@ def run_once(
                 # CLI does not claim deletion stopped partway.
                 return {
                     "status": "ok_with_contested_compaction",
-                    "deleted_rows": result["deleted_rows"],
+                    "deleted_rows": deleted_rows,
+                    "deleted_trace_rows": deleted_trace_rows,
+                    "deleted_audit_rows": deleted_audit_rows,
                     "batches": result["batches"],
                     "cutoff": result["cutoff"],
                     "duration_seconds": round(time.monotonic() - started, 3),
@@ -729,7 +867,9 @@ def run_once(
             incremental_reclaimed_pages = int(inc.get("reclaimed_pages") or 0)
         return {
             "status": "ok",
-            "deleted_rows": result["deleted_rows"],
+            "deleted_rows": deleted_rows,
+            "deleted_trace_rows": deleted_trace_rows,
+            "deleted_audit_rows": deleted_audit_rows,
             "batches": result["batches"],
             "cutoff": result["cutoff"],
             "duration_seconds": round(time.monotonic() - started, 3),

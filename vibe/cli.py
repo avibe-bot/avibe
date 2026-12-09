@@ -8852,9 +8852,19 @@ def _print_data_retention_human(payload: dict) -> None:
     mode = str(payload.get("mode") or "run")
     if mode == "plan":
         plan = payload.get("plan") or {}
-        print(
-            "{count} trace row(s) older than {days} day(s) are eligible ({size} of payload text).".format(count=int(plan.get("eligible_count") or 0), size=_format_byte_size(int(plan.get("eligible_logical_bytes") or 0)), days=int(plan.get("retention_days") or _retention.DEFAULT_RETENTION_DAYS))
-        )
+        total_rows = int(plan.get("eligible_count") or 0)
+        audit_rows = int(plan.get("eligible_audit_rows") or 0)
+        trace_rows = int(plan.get("eligible_trace_rows", total_rows - audit_rows) or 0)
+        days = int(plan.get("retention_days") or _retention.DEFAULT_RETENTION_DAYS)
+        size = _format_byte_size(int(plan.get("eligible_logical_bytes") or 0))
+        if audit_rows:
+            print(
+                f"{total_rows} event row(s) older than {days} day(s) are eligible ({size} of payload text; {trace_rows} trace, {audit_rows} audit)."
+            )
+        else:
+            print(
+                f"{total_rows} trace row(s) older than {days} day(s) are eligible ({size} of payload text)."
+            )
         last = payload.get("last_run") or {}
         if last:
             print("Last retention run: {at}, deleted {rows} row(s).".format(at=str(last.get("finished_at")), rows=int(last.get("deleted_rows") or 0)))
@@ -8868,8 +8878,16 @@ def _print_data_retention_human(payload: dict) -> None:
         )
         return
     status = str(payload.get("status") or "unknown")
+    deleted_total = int(payload.get("deleted_rows") or 0)
+    deleted_audit = int(payload.get("deleted_audit_rows") or 0)
+    deleted_trace = int(payload.get("deleted_trace_rows", deleted_total - deleted_audit) or 0)
+    deleted_summary = (
+        f"Retention pass deleted {deleted_total} event row(s) ({deleted_trace} trace, {deleted_audit} audit)."
+        if deleted_audit
+        else f"Retention pass deleted {deleted_total} trace row(s)."
+    )
     if status == "ok":
-        print("Retention pass deleted {rows} trace row(s).".format(rows=int(payload.get("deleted_rows") or 0)))
+        print(deleted_summary)
         compaction = payload.get("compaction") or {}
         compaction_status = str(compaction.get("status") or "not_attempted")
         if compaction_status == "vacuumed":
@@ -8891,7 +8909,7 @@ def _print_data_retention_human(payload: dict) -> None:
     elif status == "cancelled":
         print("Retention stopped at a batch boundary; no completion was recorded.")
     elif status == "ok_with_contested_compaction":
-        print("Retention pass deleted {rows} trace row(s).".format(rows=int(payload.get("deleted_rows") or 0)))
+        print(deleted_summary)
         print("Compaction deferred ({reason}); rows are deleted, disk space returns on a later safe pass.".format(reason="compaction was not safe to run"))
     else:
         print(f"retention status: {status}")
