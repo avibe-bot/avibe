@@ -347,10 +347,12 @@ def consume_health_consent(token, data, *, open_source=None):
         return w.consume(token, data['id'], data['lease_token'], data['metrics'], data['approval'])
 
 
-def upload_health_days(token, data, *, open_source=None):
+def upload_health_days(token, data, *, open_source=None, on_link=None):
     _enabled()
     from core.handlers.device_health_transaction import live_writer
     with _preflight_read() as db:
-        registry.known_device(db, token, int(time.time()))
+        link = registry.known_device(db, token, int(time.time()))
+        if on_link is not None:
+            on_link(link)
     with live_writer(token=token, upload=data, open_source=open_source) as w:
         return w.upload(token, data)

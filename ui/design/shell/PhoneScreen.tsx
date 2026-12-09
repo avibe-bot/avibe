@@ -33,13 +33,18 @@ export function PhoneScreen({
   bare?: boolean;
 }) {
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
+    <div
+      className={clsx(
+        'flex h-full flex-col overflow-hidden text-foreground',
+        flat ? 'bg-background' : 'page-glow-console',
+      )}
+    >
       {header ?? <MobileBrandHeader />}
       <main
         className={clsx(
           'min-h-0 flex-1 pb-(--mobile-nav-clearance)',
           bare ? 'flex flex-col' : 'overflow-y-auto',
-          flat ? 'bg-background' : 'page-glow-console',
+          flat && 'bg-background',
         )}
       >
         {bare ? children : <div className="mx-auto w-full px-4 pt-4 pb-5">{children}</div>}
@@ -79,7 +84,7 @@ export function ShippedTabBar({ inboxBadge = 0 }: { inboxBadge?: number }) {
 
 /** The Owner's bar with the main Bot in one phase of a press (WorkbenchMobileTabBar draws the same
  *  center from a live hold). */
-export function BotCenterTabBar({ inboxBadge = 0, phase }: { inboxBadge?: number; phase: BotCenterPhase }) {
+export function BotCenterTabBar({ inboxBadge = 0, phase, hidden = false }: { inboxBadge?: number; phase: BotCenterPhase; hidden?: boolean }) {
   const { t } = useTranslation();
   const items = useShippedTabs(inboxBadge);
   const { mainBot, displayName, statusBySession } = useBots();
@@ -97,6 +102,7 @@ export function BotCenterTabBar({ inboxBadge = 0, phase }: { inboxBadge?: number
         running: statusBySession[mainBot.session_id] === 'running',
         onClick: () => {},
         phase,
+        hidden,
       }}
     />
   );
@@ -108,13 +114,24 @@ export function MainBotVoiceLayer({ hold }: { hold: Partial<HoldView> }) {
   if (!mainBot) return null;
   const view: HoldView = {
     phase: 'idle',
+    over: 'home',
+    settleFor: null,
     interruptReason: null,
     text: '',
     stash: '',
+    editText: '',
+    setEditText: () => {},
     seconds: 0,
     outcome: null,
+    canUndoCancel: false,
     canRetry: true,
     sendInterrupted: () => {},
+    sendLocked: () => {},
+    cancelLocked: () => {},
+    editLocked: () => {},
+    undoCancel: () => {},
+    sendEdited: () => {},
+    cancelEdit: () => {},
     retry: () => {},
     discard: () => {},
     dismiss: () => {},

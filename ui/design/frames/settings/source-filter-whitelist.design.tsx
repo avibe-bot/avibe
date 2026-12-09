@@ -231,12 +231,12 @@ const OPEN_PICKER: FrameStep[] = [
 const OPEN_PICKER_SEARCH_Q4: FrameStep[] = [
   ...OPEN_PICKER,
   'role=switch[name="{t:settings.experimental.sourceFilter.picker.includeBackground}"]',
-  { fill: 'role=searchbox[name="{t:settings.experimental.sourceFilter.picker.searchLabel}"]', text: 'Q4' },
+  { fill: 'role=textbox[name="{t:settings.experimental.sourceFilter.picker.searchLabel}"]', text: 'Q4' },
 ];
 
 const OPEN_PICKER_NO_RESULTS: FrameStep[] = [
   ...OPEN_PICKER,
-  { fill: 'role=searchbox[name="{t:settings.experimental.sourceFilter.picker.searchLabel}"]', text: 'audit-q4' },
+  { fill: 'role=textbox[name="{t:settings.experimental.sourceFilter.picker.searchLabel}"]', text: 'audit-q4' },
 ];
 
 const listFrame = (

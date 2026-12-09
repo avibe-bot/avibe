@@ -209,11 +209,14 @@
 		A15B00000000000000000017 /* TurnActivity.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000004 /* TurnActivity.xcstrings */; };
 		A15B00000000000000000018 /* TurnActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000005 /* TurnActivityTests.swift */; };
 		1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = 2E00000000000000000000A7 /* system_schedule_contract_vectors.json */; };
+		1E00000000000000000000B1 /* mobile_health_real_shaped_upload.json in Resources */ = {isa = PBXBuildFile; fileRef = 2E00000000000000000000B1 /* mobile_health_real_shaped_upload.json */; };
 		A15B00000000000000000019 /* contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000006 /* contract_vectors.json */; };
 		F10000000000000000000021 /* HealthSeedHelperApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* HealthSeedHelperApp.swift */; };
 		F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000011 /* RealInstanceGateUITests.swift */; };
 		F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000012 /* HealthRecordingUITests.swift */; };
 		F30000000000000000000023 /* FirstOpenRoundUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000013 /* FirstOpenRoundUITests.swift */; };
+		A0D05E000000000000000024 /* SendProbeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D05E000000000000000014 /* SendProbeUITests.swift */; };
+		A0D0AA000000000000000002 /* ReviewRehearsalUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D0AA000000000000000001 /* ReviewRehearsalUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -444,6 +447,7 @@
 		A15A00000000000000000004 /* TurnActivity.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = "TurnActivity.xcstrings"; sourceTree = "<group>"; };
 		A15A00000000000000000005 /* TurnActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TurnActivityTests.swift"; sourceTree = "<group>"; };
 		2E00000000000000000000A7 /* system_schedule_contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/system_schedule_contract_vectors.json"; sourceTree = "<group>"; };
+		2E00000000000000000000B1 /* mobile_health_real_shaped_upload.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/mobile_health_real_shaped_upload.json"; sourceTree = "<group>"; };
 		A15A00000000000000000006 /* contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/live_activity/contract_vectors.json"; sourceTree = "<group>"; };
 		F10000000000000000000003 /* AvibeHealthSeedHelper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AvibeHealthSeedHelper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F10000000000000000000011 /* HealthSeedHelperApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthSeedHelperApp.swift; sourceTree = "<group>"; };
@@ -453,6 +457,8 @@
 		F30000000000000000000011 /* RealInstanceGateUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealInstanceGateUITests.swift; sourceTree = "<group>"; };
 		F30000000000000000000012 /* HealthRecordingUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthRecordingUITests.swift; sourceTree = "<group>"; };
 		F30000000000000000000013 /* FirstOpenRoundUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstOpenRoundUITests.swift; sourceTree = "<group>"; };
+		A0D05E000000000000000014 /* SendProbeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendProbeUITests.swift; sourceTree = "<group>"; };
+		A0D0AA000000000000000001 /* ReviewRehearsalUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewRehearsalUITests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -535,6 +541,7 @@
 				700000000000000000000002 /* Avibe */,
 				A15A00000000000000000006 /* contract_vectors.json */,
 				2E00000000000000000000A7 /* system_schedule_contract_vectors.json */,
+				2E00000000000000000000B1 /* mobile_health_real_shaped_upload.json */,
 				200000000000000000000169 /* direct_probation_cases.json */,
 				3F00000000000000000000A4 /* device_channel_wire */,
 				700000000000000000000009 /* AvibeSheetFixture */,
@@ -807,8 +814,10 @@
 			isa = PBXGroup;
 			children = (
 				F30000000000000000000013 /* FirstOpenRoundUITests.swift */,
+				A0D05E000000000000000014 /* SendProbeUITests.swift */,
 				F30000000000000000000012 /* HealthRecordingUITests.swift */,
 				F30000000000000000000011 /* RealInstanceGateUITests.swift */,
+				A0D0AA000000000000000001 /* ReviewRehearsalUITests.swift */,
 			);
 			path = AvibeRealGateUITests;
 			sourceTree = "<group>";
@@ -1070,6 +1079,7 @@
 				1000000000000000000000AB /* relay-apns-envelope.json in Resources */,
 				A15B00000000000000000019 /* contract_vectors.json in Resources */,
 				1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */,
+				1E00000000000000000000B1 /* mobile_health_real_shaped_upload.json in Resources */,
 				100000000000000000000169 /* direct_probation_cases.json in Resources */,
 				3F00000000000000000000A2 /* device_channel_wire in Resources */,
 				1000000000000000000000AC /* instance-webpush-receiver.json in Resources */,
@@ -1485,8 +1495,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				F30000000000000000000023 /* FirstOpenRoundUITests.swift in Sources */,
+				A0D05E000000000000000024 /* SendProbeUITests.swift in Sources */,
 				F30000000000000000000022 /* HealthRecordingUITests.swift in Sources */,
 				F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */,
+				A0D0AA000000000000000002 /* ReviewRehearsalUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

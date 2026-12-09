@@ -3318,6 +3318,73 @@ final class NavigationPolicyTests: XCTestCase {
     }
 
     @MainActor
+    func testTrackedAttachmentReportsRealBytesAndExportReadinessWithoutPath() async throws {
+        let attempt = "0123456789abcdef0123456789abcdef"
+        let headersSent = FixtureEvent(description: "attachment prefix delivered")
+        let release = DispatchSemaphore(value: 0)
+        let bodyCount = 256 * 1024
+        let server = try LocalHTTPServer { request in
+            if request.path == "/api/media/sample",
+               request.queryItems.contains(URLQueryItem(name: "avibe_attempt", value: attempt)) {
+                return LocalHTTPResponse(
+                    status: 200,
+                    headers: [
+                        ("Content-Type", "application/octet-stream"),
+                        ("Content-Disposition", "attachment; filename=\"sample.bin\""),
+                    ],
+                    body: Data(repeating: 0x41, count: bodyCount),
+                    headersSentEvent: headersSent,
+                    bodyRelease: release
+                )
+            }
+            return .html("""
+                <!doctype html><title>Attachment fixture</title>
+                <a id="download" download href="/api/media/sample?download=1&amp;avibe_attempt=\(attempt)">Download</a>
+                <script>
+                  window.__avibeOwnsAttachmentAttempt = id => id === '\(attempt)';
+                  window.reports = [];
+                  window.addEventListener('avibe:attachment-progress', e => window.reports.push(e.detail));
+                </script>
+                """)
+        }
+        let base = try await server.start()
+        defer { release.signal(); server.stop() }
+        let origin = try XCTUnwrap(WebOrigin(url: base, requiresHTTPS: false))
+        let controller = makeRuntimeController(instanceOrigin: origin)
+        let window = host(controller)
+        defer {
+            window.isHidden = true
+            _ = controller.invalidateForAccountTransition()
+        }
+        let webView = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? WKWebView }.first)
+        let probe = NavigationResponseProbe()
+        webView.navigationDelegate = probe
+        webView.load(URLRequest(url: base))
+        await fulfillment(of: [probe.finishedExpectation], timeout: 30)
+        // Production admits only HTTPS. Let this loopback fixture create a real
+        // WKDownload, then exercise the production action/delegate callbacks.
+        probe.downloadFixture = controller
+        _ = try await webView.evaluateJavaScript("document.querySelector('#download').click()")
+        await fulfillment(of: [headersSent.expectation], timeout: 15)
+        try await waitUntil("WKDownload read exactly the 64 KiB server prefix") {
+            let value = try? await webView.evaluateJavaScript("""
+                reports.some(r => r.id === '\(attempt)' && r.kind === 'progress'
+                  && r.received === 65536 && r.total === \(bodyCount))
+                """)
+            return (value as? Bool) == true
+        }
+        release.signal()
+        try await waitUntil("WKDownload completed its temporary export without reporting a save location") {
+            let value = try? await webView.evaluateJavaScript("""
+                reports.some(r => r.id === '\(attempt)' && r.kind === 'exportReady'
+                  && Object.keys(r).sort().join(',') === 'id,kind')
+                  && !reports.some(r => r.kind === 'saved')
+                """)
+            return (value as? Bool) == true
+        }
+    }
+
+    @MainActor
     func testInvalidatedRuntimeCancelsDownloadsAndRemovesTemporaryDestinations() async throws {
         let headersSent = FixtureEvent(
             description: "download response prefix sent"
@@ -4717,6 +4784,23 @@ private final class NavigationResponseProbe: NSObject, WKNavigationDelegate {
         description: "fixture navigation finished"
     )
     private(set) var navigationResponse: WKNavigationResponse?
+    weak var downloadFixture: WebViewController?
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        decisionHandler(downloadFixture != nil && navigationAction.shouldPerformDownload ? .download : .allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        downloadFixture?.webView(webView, navigationAction: navigationAction, didBecome: download)
+    }
 
     func webView(
         _ webView: WKWebView,

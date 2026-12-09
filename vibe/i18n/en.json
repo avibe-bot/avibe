@@ -23,6 +23,7 @@
   },
   "storage": {
     "update": {
+      "serviceUpdatePending": "Avibe has not finished updating. Restart Avibe, then try again.",
       "insufficientSpaceUnchanged": "Not enough free disk space, so the update didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
       "cliCacheHint": "Old package files may be taking the space: uv cache prune frees them."
     },

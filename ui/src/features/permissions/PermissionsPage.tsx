@@ -36,6 +36,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { SearchBox } from '@/components/ui/search-box';
 import { Label } from '@/components/ui/label';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { Select } from '@/components/ui/select';
@@ -51,6 +52,7 @@ import {
 import {
   hasDuplicateAccessEntries,
   hasDuplicateProjectBindings,
+  normalizeAccessRole,
   normalizePrincipal,
   projectMode,
   requiresAccessNarrowing,
@@ -390,7 +392,7 @@ function AccessEntryDialog({
       expectedInstanceId.current = response.projection.instance.id;
       setKind(editing?.kind ?? 'email');
       setValue(editing?.value ?? '');
-      setRole(editing?.role ?? 'viewer');
+      setRole(editing ? normalizeAccessRole(editing.role) : 'viewer');
       setRevision(response.projection.instance.authorization_revision);
       setError(undefined);
       setConflict(false);
@@ -585,7 +587,6 @@ function AccessEntryDialog({
               ariaLabel={t('permissions.fields.role')}
               options={[
                 { id: 'viewer', label: t('permissions.roles.viewer') },
-                { id: 'editor', label: t('permissions.roles.editor') },
                 { id: 'member', label: t('permissions.roles.member') },
               ]}
             />
@@ -1321,6 +1322,7 @@ export function PermissionsPage() {
               {projection.access.entries.map((entry) => {
                 const Icon = principalIcon(entry.kind);
                 const entryKey = accessEntryKey(entry);
+                const displayRole = normalizeAccessRole(entry.role);
                 return (
                   <div key={entryKey} className="grid gap-3 border-b border-border px-4 py-3 last:border-0 md:grid-cols-[minmax(220px,1fr)_150px_120px_84px] md:items-center">
                     <div className="flex min-w-0 items-center gap-3">
@@ -1328,7 +1330,7 @@ export function PermissionsPage() {
                       <span className="truncate text-[12px] font-semibold">{displayPrincipal(entry.kind, entry.value, groups)}</span>
                     </div>
                     <Badge variant="secondary">{t(`permissions.principals.${entry.kind}`)}</Badge>
-                    <Badge variant={entry.role === 'viewer' ? 'secondary' : 'success'}>{entry.role === 'viewer' ? <Eye className="size-3" /> : <Pencil className="size-3" />}{t(`permissions.roles.${entry.role}`)}</Badge>
+                    <Badge variant={displayRole === 'viewer' ? 'secondary' : 'success'}>{displayRole === 'viewer' ? <Eye className="size-3" /> : <Pencil className="size-3" />}{t(`permissions.roles.${displayRole}`)}</Badge>
                     <div className="flex justify-end gap-1">
                       {accessMembersEditable ? <><Button type="button" size="icon" variant="ghost" aria-label={t('permissions.actions.editAccess')} onClick={() => setEditingAccess(entryKey)}><Pencil className="size-4" /></Button><Button type="button" size="icon" variant="ghost" aria-label={t('permissions.actions.removeAccess')} onClick={() => { setRemovingAccess(entryKey); setRemovalInstanceId(projection.instance.id); setRemovalConflict(false); setRemovalRefreshRequired(false); setRemovalError(undefined); }}><Trash2 className="size-4 text-destructive-ink" /></Button></> : null}
                     </div>
@@ -1345,7 +1347,7 @@ export function PermissionsPage() {
               <h2 className="text-[15px] font-semibold">{t('permissions.projects.title')}</h2>
               <p className="mt-0.5 text-[12px] text-muted">{t('permissions.projects.description')}</p>
             </div>
-            <Input className="h-9 sm:w-64" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('permissions.projects.searchPlaceholder')} />
+            <SearchBox className="sm:w-64" value={search} onValueChange={setSearch} placeholder={t('permissions.projects.searchPlaceholder')} />
           </div>
           {filteredProjects.length === 0 ? (
             <EmptyState icon={FolderKey} title={t('permissions.projects.emptyTitle')} body={t('permissions.projects.emptyBody')} />

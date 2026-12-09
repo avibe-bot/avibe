@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Compass, Loader2, Plus, Search, Star } from 'lucide-react';
+import { Check, Compass, Loader2, Plus, Star } from 'lucide-react';
 import { GithubIcon } from '@/components/visual/GithubIcon';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
@@ -8,6 +8,7 @@ import type { SkillScope, SkillSearchItem } from '../../../context/ApiContext';
 import { useToast } from '../../../context/ToastContext';
 import { AiScoreBadge } from './QualityMeter';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
+import { SearchBox } from '../../ui/search-box';
 import { errorMessage } from '@/lib/errorMessage';
 
 export interface BrowseRegistryDialogProps {
@@ -93,19 +94,15 @@ export function BrowseRegistryDialog({ scope, projectId, installedNames, onClose
         </div>
 
         <div className="flex flex-col gap-3.5 p-5">
-          <div className="flex min-w-0 items-center gap-2.5 rounded-[10px] border border-edge bg-surface px-3.5 py-2.5 shadow-elevation-0">
-            <Search className="size-[15px] shrink-0 text-muted" />
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t('skills.browse.searchPlaceholder')}
-              className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted"
-            />
-            {loading ? <Loader2 className="size-3.5 animate-spin text-muted" /> : (
+          <SearchBox
+            autoFocus
+            value={query}
+            onValueChange={setQuery}
+            placeholder={t('skills.browse.searchPlaceholder')}
+            trailing={loading ? <Loader2 className="size-3.5 animate-spin text-muted" /> : (
               <span className="font-mono text-[10.5px] text-muted">{t('skills.browse.resultsCount', { count: results.length })}</span>
             )}
-          </div>
+          />
 
           {tags.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5">

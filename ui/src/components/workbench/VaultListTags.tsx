@@ -8,8 +8,8 @@ import { Badge } from '../ui/badge';
 import { badgeVariants } from '../ui/badge-variants';
 import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
-import { Input } from '../ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import { SearchBox } from '../ui/search-box';
 
 export function VaultFilterTag({ tag, active, onToggle, removable = false }: {
   tag: string;
@@ -72,12 +72,12 @@ export function VaultTagDropdown({ secrets, selected, onToggle, onClear }: {
       </PopoverTrigger>
       <PopoverContent align="start" className="max-w-[calc(100vw-2rem)] p-0" aria-label={t('vaults.filter.tags')}>
         <div className="border-b border-border p-2">
-          <Input
+          <SearchBox
+            size="sm"
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onValueChange={setQuery}
             aria-label={t('vaults.filter.searchTags')}
             placeholder={t('vaults.filter.searchTagsPlaceholder', { count: counts.length })}
-            className="h-8"
           />
         </div>
         <div className="max-h-72 overflow-y-auto p-1">

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire, device_poll_wake
 from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
-from core.mobile_health_contract import MobileError, integer, object_fields, text
+from core.mobile_health_contract import HeldPollStillLocked, MobileError, PairedSourceLocked, at_field, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage.resource_access_service import metadata_with_resource_user_context
 from storage import device_legacy_attach as legacy
@@ -52,7 +52,7 @@ def invocation(*, open_source=None):
 
 def _caller(ctx):
     active = current_invocation_authority()
-    if not isinstance(ctx, Invocation) or (active is not None and active != ctx.authority) or not ctx.authority.has_role('editor'):
+    if not isinstance(ctx, Invocation) or (active is not None and active != ctx.authority) or not ctx.authority.has_role('member'):
         raise MobileError('instance_access_forbidden', 403)
     if ctx.authority.is_remote and not (ctx.authority.subject and ctx.authority.instance_id):
         raise MobileError('instance_access_forbidden', 403)
@@ -704,9 +704,36 @@ class _HeldPoll:
     epoch: str
     target: object
     presenting: bool = False
+    seal_retry_until: float | None = None
 
 
-def _claim_scan(token, data, *, detached, poll, until, open_source=None):
+def _claim_hint(token, options, *, open_source, detached, poll, until, recheck):
+    from core.handlers import device_native_delivery as native
+    retried = False
+    while True:
+        try:
+            selected = native.hint(token, claim=options, open_source=open_source)
+            break
+        except PairedSourceLocked:
+            if poll is None:  # A zero-wait claim keeps the ordinary refusal.
+                raise
+            # hint() has closed the registry snapshot. Only this held request
+            # waits; neither SQLite's busy timeout nor startup changes.
+            now = time.monotonic()
+            if poll.seal_retry_until is None:
+                poll.seal_retry_until = min(until, now + 1.0)
+            remaining = poll.seal_retry_until - now
+            if detached.detached.wait(min(.05, max(0, remaining))):
+                raise MobileError('poll_detached', 409) from None
+            if time.monotonic() >= poll.seal_retry_until:
+                raise HeldPollStillLocked() from None
+            retried = True
+    if retried and recheck is not None:
+        recheck()  # No snapshot/lock held; the writer still proves pairing and first-lease deadline.
+    return selected
+
+
+def _claim_scan(token, data, *, detached, poll, until, open_source=None, recheck=None):
     """One admitted scan: return a wire reply, or (None, next wall-clock deadline)."""
     if detached.is_set():
         raise MobileError('poll_detached', 409)
@@ -714,7 +741,7 @@ def _claim_scan(token, data, *, detached, poll, until, open_source=None):
     from core.handlers.mobile_health import LiveOwnerUnavailable
     fallback = False
     options = {k: data[k] for k in ('allow_create', 'exclude', 'request_id') if k in data}
-    selected = native.hint(token, claim=options, open_source=open_source)
+    selected = _claim_hint(token, options, open_source=open_source, detached=detached, poll=poll, until=until, recheck=recheck)
     if selected and selected.operation in wire.HEALTH:
         try:
             return native.health_scan(token, options, selected, detached=detached, poll=poll, until=until, open_source=open_source)
@@ -800,7 +827,8 @@ def claim_once(token, data, *, detached=None, open_source=None, recheck=None):
                 device_poll_wake.changed()
         while True:
             generation = device_poll_wake.generation() if wait else None
-            reply, deadline = _claim_scan(token, data, detached=detached, poll=poll, until=until, open_source=open_source)
+            reply, deadline = _claim_scan(token, data, detached=detached, poll=poll, until=until,
+                                          open_source=open_source, recheck=recheck)
             if reply is not None:
                 return reply
             # IPC or replacement during the scan is visible before sleeping. Never
@@ -902,14 +930,15 @@ def progress(token, data, *, open_source=None):
         return {'state': req['state']}
 
 
-def result(token, data, *, open_source=None):
+def result(token, data, *, open_source=None, on_link=None):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
-    text(data['id']); integer(data['generation'],1,2**31-1)
-    _lease_input(data['lease_token'])
+    at_field('id', text, data['id'])
+    at_field('generation', integer, data['generation'], 1, 2**31-1)
+    at_field('lease_token', _lease_input, data['lease_token'])
     if not isinstance(data['operation'], str) or data['operation'] not in wire.SCHEDULE | wire.HEALTH:
-        raise MobileError('invalid_operation')
+        raise MobileError('invalid_operation', field='operation')
     if data['operation'] in wire.SCHEDULE:
-        text(data['item_id'])
+        at_field('item_id', text, data['item_id'])
         receipt = wire.parse_schedule_receipt(data['receipt'])
         if (receipt['requestId'], receipt['operationId'], receipt['kind']) != (
                 data['id'], data['item_id'], data['operation'].partition('.')[0]):
@@ -918,9 +947,9 @@ def result(token, data, *, open_source=None):
     else:
         wire.parse_health_receipt(data['receipt'], data['lease_token'])
         if data['item_id'] is not None:
-            raise MobileError('invalid_payload')
+            raise MobileError('invalid_payload', field='item_id')
     from core.handlers import device_native_delivery as native
-    selected = native.hint(token, request_id=data['id'], open_source=open_source)
+    selected = native.hint(token, request_id=data['id'], open_source=open_source, on_link=on_link)
     if selected and selected.operation in wire.HEALTH:
         return native.health_status_update(token, data, selected, progress=False, open_source=open_source)
     with _release(token=token, existing_queue=True, open_source=open_source) as (_, private, _, now, row):

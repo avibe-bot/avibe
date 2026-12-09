@@ -1248,7 +1248,8 @@ describe('AppShell remote Apps access', () => {
     view.rerender(tree());
 
     expect((await screen.findByRole('button', { name: 'appShell.accountMenuLabel' })).textContent).toBe('M');
-    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
+    // Viewer retains the read-only Apps drawer to reach Show Pages without registering a second account avatar.
+    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
     expect(call.mock.calls.filter(([method]) => method === 'app.setAccountActionAvailable')).toEqual([
       ['app.setAccountActionAvailable', { available: true }],
     ]);
@@ -1331,8 +1332,9 @@ describe('AppShell remote Apps access', () => {
     expect(screen.getByTestId('window-layer')).toBeTruthy();
   });
 
-  it('hides Apps surfaces and redirects App routes for non-Organization remote users', async () => {
+  it('hides Apps surfaces and redirects App routes when neither chat nor Show Pages is allowed', async () => {
     instanceAuth.capabilities.can_chat = false;
+    instanceAuth.capabilities.can_use_show_pages = false;
 
     render(
       <MemoryRouter initialEntries={['/apps/library']}>
@@ -1446,7 +1448,7 @@ describe('AppShell remote Apps access', () => {
     expect(screen.queryByTestId('redirected-workbench')).toBeNull();
   });
 
-  it('still withholds Editor-only Apps from a Viewer', async () => {
+  it('exposes read-only Apps/Library entry for a Viewer while withholding Editor-only built-in Apps', async () => {
     instanceAuth.capabilities.can_manage_instance = false;
     instanceAuth.capabilities.can_chat = false;
     instanceAuth.capabilities.can_use_show_pages = true;
@@ -1462,8 +1464,82 @@ describe('AppShell remote Apps access', () => {
       </MemoryRouter>,
     );
 
+    expect(await screen.findByTestId('library-surface')).toBeTruthy();
+    expect(screen.getByTestId('apps-launcher')).toBeTruthy();
+    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
+    expect(screen.getByTestId('window-layer')).toBeTruthy();
+    expect(screen.getByTestId('dock-provider').getAttribute('data-enabled')).toBe('false');
+
+    for (const editorPath of ['/apps/files', '/apps/terminal', '/apps/editor']) {
+      cleanup();
+      render(
+        <MemoryRouter initialEntries={[editorPath]}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path={editorPath.slice(1)} element={<div data-testid="editor-app-surface" />} />
+              <Route index element={<div data-testid="workbench-surface" />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+      expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
+      expect(screen.queryByTestId('editor-app-surface')).toBeNull();
+    }
+  });
+
+  it('redirects a Member away from Owner-only Settings › Experimental routes without mounting them', async () => {
+    instanceAuth.capabilities.can_manage_instance = true;
+    instanceAuth.capabilities.is_instance_owner = false;
+
+    for (const path of ['/settings/experimental', '/settings/experimental/source-filter', '/settings/experimental/voicebox']) {
+      cleanup();
+      render(
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="settings/experimental/*" element={<div data-testid="experimental-surface" />} />
+              <Route path="settings/experimental" element={<div data-testid="experimental-surface" />} />
+              <Route index element={<div data-testid="workbench-surface" />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+      expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
+      expect(screen.queryByTestId('experimental-surface')).toBeNull();
+    }
+  });
+
+  it('redirects lower roles away from Settings › Computer Use without mounting it, while allowing instance managers', async () => {
+    instanceAuth.capabilities.can_manage_instance = false;
+    instanceAuth.capabilities.can_chat = false;
+
+    render(
+      <MemoryRouter initialEntries={['/settings/computer-use']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="settings/computer-use" element={<div data-testid="computer-use-surface" />} />
+            <Route index element={<div data-testid="workbench-surface" />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
     expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
-    expect(screen.queryByTestId('library-surface')).toBeNull();
+    expect(screen.queryByTestId('computer-use-surface')).toBeNull();
+
+    cleanup();
+    instanceAuth.capabilities.can_manage_instance = true;
+    instanceAuth.capabilities.is_instance_owner = false;
+    render(
+      <MemoryRouter initialEntries={['/settings/computer-use']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="settings/computer-use" element={<div data-testid="computer-use-surface" />} />
+            <Route index element={<div data-testid="workbench-surface" />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('computer-use-surface')).toBeTruthy();
   });
 });
 
@@ -1611,4 +1687,70 @@ it('shows the startup disk-space refusal under Stopped in the Web sidebar and om
     status.state = 'ready';
     status.startup_refusal = undefined;
   }
+});
+
+it('keeps the mobile page glow on the non-scrolling shell instead of the scrolling main', () => {
+  viewport.isDesktop = false;
+  for (const path of ['/vaults', '/agents', '/inbox', '/projects']) {
+    const view = render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="*" element={<div />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    const main = view.container.querySelector('main#app-shell-scroll')!;
+    const shell = main.parentElement!;
+    expect(shell.className.split(/\s+/)).toContain('max-md:page-glow-console');
+    expect(shell.className.split(/\s+/)).toContain('md:bg-background');
+    expect(main.className.split(/\s+/)).toContain('md:page-glow-console');
+    expect(main.className.split(/\s+/)).not.toContain('page-glow-console');
+    cleanup();
+  }
+
+  const homeView = render(
+    <MemoryRouter initialEntries={['/']}>
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route index element={<div />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  const homeMain = homeView.container.querySelector('main#app-shell-scroll')!;
+  const homeShell = homeMain.parentElement!;
+  expect(homeShell.className.split(/\s+/)).toContain('bg-background');
+  expect(homeShell.className).not.toContain('page-glow-');
+  expect(homeMain.className.split(/\s+/)).toContain('bg-background');
+  expect(homeMain.className).not.toContain('page-glow-');
+  cleanup();
+
+  // Settings opened over Home must still take the settings glow on phones.
+  const homeOrigin = {
+    historyIndex: 0,
+    location: { pathname: '/', search: '', hash: '', state: null, key: 'home-origin' },
+  };
+  const settingsOverHome = render(
+    <MemoryRouter
+      initialEntries={[
+        '/',
+        { pathname: '/settings/general', state: settingsOverlayStateForOrigin(homeOrigin, null) },
+      ]}
+      initialIndex={1}
+    >
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route path="settings/general" element={<div />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+  const settingsMain = settingsOverHome.container.querySelector('main#app-shell-scroll')!;
+  const settingsShell = settingsMain.parentElement!;
+  expect(settingsShell.className.split(/\s+/)).toContain('max-md:page-glow-settings');
+  expect(settingsShell.className.split(/\s+/)).toContain('md:bg-background');
+  expect(settingsMain.className.split(/\s+/)).toContain('md:page-glow-settings');
+  expect(settingsMain.className.split(/\s+/)).not.toContain('page-glow-settings');
 });

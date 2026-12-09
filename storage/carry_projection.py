@@ -16,6 +16,7 @@ from typing import Iterable
 from sqlalchemy import select, text
 from sqlalchemy.engine import Connection
 
+from core.agent_core.harness.projection import is_reset_payload
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import UserMessage
 from storage.models import agent_sessions, message_deliveries, messages, session_turns
@@ -56,7 +57,8 @@ class CarryProjection:
         return epochs[-1] if seq is None else epochs[bisect_left(seqs, seq)]
 
     def clean_checkpoint(self, seq, payload) -> bool:
-        return payload.get("carry_projection", "") == self.before(seq)
+        # A reset is a boundary, not a summary derived from the superseded inputs.
+        return is_reset_payload(seq, payload) or payload.get("carry_projection", "") == self.before(seq)
 
     def apply(self, entries: Iterable[ContextEntry]):
         for row in entries:

@@ -12,10 +12,29 @@ from tests.test_model_hub_streamed_overload import event, ending, output
 
 CODE = "upstream_http2_stream_error"
 DETAIL = "Upstream HTTP/2 stream failed"
+READ_ERROR = "upstream_stream_read_error"
+READ_DETAIL = "Upstream response stream was interrupted"
+THINKING = event({"type": "response.reasoning_summary_text.delta", "delta": "private thinking"})
 
 
 def failure(error):
     return event({"type": "error", **error})
+
+
+def read_failure(envelope, *, output_snapshot=None, **fields):
+    if envelope == "error":
+        return failure({"code": READ_ERROR, "message": "different wording", **fields})
+    wire = {
+        "type": "response.failed",
+        "response": {
+            "status": "failed", "error": {"code": READ_ERROR, "message": READ_DETAIL},
+            **({"output": output_snapshot} if output_snapshot is not None else {}),
+        },
+        **fields,
+    }
+    if envelope == "named_response.failed":
+        return event(wire).replace(b'"type": "response.failed", ', b'', 1)
+    return event(wire)
 
 
 @pytest.mark.parametrize("first,prefix,tools,retry", [
@@ -60,19 +79,75 @@ async def test_transport_replay_scope(tmp_path, first, prefix, tools, retry, cap
         assert audited == []
 
 
-async def test_replacement_streams_live_and_cannot_replay_again(tmp_path, caplog):
-    """MH-RETRY-HTTP2-001: committed replacement output and its terminal failure are final."""
+@pytest.mark.parametrize("wire,prefix,request_fields,retry,audited", [
+    pytest.param(read_failure("error"), b"", {}, True, True, id="read-error-before-output"),
+    pytest.param(read_failure("response.failed", output_snapshot=[]), THINKING, {}, True, True,
+                 id="read-failed-during-thinking"),
+    pytest.param(read_failure("named_response.failed"), b"", {}, True, True, id="read-failed-event-only"),
+    pytest.param(read_failure("response.failed", code=CODE), THINKING, {}, False, False, id="read-conflicting-codes"),
+    pytest.param(read_failure("response.failed", code={}), THINKING, {}, False, False, id="read-malformed-second-code"),
+    pytest.param(failure({"message": READ_DETAIL}), THINKING, {}, False, False, id="read-message-is-not-a-code"),
+    pytest.param(read_failure("response.failed"), event({"type": "response.web_search_call.searching"}),
+                 {}, False, True, id="read-hosted-tool"),
+    pytest.param(read_failure("response.failed", output_snapshot=[{"type": "web_search_call"}]), THINKING,
+                 {}, False, True, id="read-hosted-tool-in-terminal-snapshot"),
+    pytest.param(read_failure("response.failed"), THINKING, {"previous_response_id": "resp_fixture"},
+                 False, True, id="read-previous-response"),
+    pytest.param(read_failure("response.failed"), THINKING, {"conversation": "conv_fixture"},
+                 False, True, id="read-conversation"),
+    pytest.param(read_failure("response.failed"), THINKING, {"background": True}, False, True, id="read-background"),
+])
+async def test_stream_read_error_uses_private_replay_scope(tmp_path, wire, prefix, request_fields, retry, audited, caplog):
+    """MH-RETRY-HTTP2-001: the missing exact code shares the existing replay and its guards."""
+    service, clock, models = configured_service(tmp_path, sources=[
+        _source("src_exact001", "First"), _source("src_spare001", "Backup"),
+    ])
+    calls = []
+    original = prefix + wire
+    final = output("winner") + ending()
+
+    async def respond(request):
+        calls.append(await request.json())
+        return web.Response(body=original if len(calls) == 1 else final, content_type="text/event-stream")
+
+    async with loopback_engine(tmp_path, service, respond):
+        async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+            async with client.post(url, headers=headers, json={
+                "model": "shared-model", "stream": True, "input": "committed history", **request_fields,
+            }) as response:
+                assert response.status == 200
+                assert await response.read() == (final if retry else original)
+            await gateway._drain_turn_requests("turn_lifecycle")
+            if retry:
+                assert gateway.correlation.terminal_projection("turn_lifecycle", backend="codex") is None
+    assert calls == [calls[0]] * (2 if retry else 1)
+    assert clock.delays == []
+    assert service.store.load().sources[0].state.status != "cooldown"
+    replay_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Responses transport failure")]
+    assert len(replay_logs) == int(audited)
+    if replay_logs:
+        assert f"resent={retry}" in replay_logs[0]
+
+
+@pytest.mark.parametrize("second_envelope,private", [("http2", True), ("response.failed", True), ("response.failed", False)])
+async def test_replacement_streams_live_and_cannot_replay_again(tmp_path, caplog, second_envelope, private):
+    """MH-RETRY-HTTP2-001: after actual delivery, the error is terminal with or without a prior resend."""
     service, clock, models = configured_service(tmp_path)
+    if not private:
+        service.recovery.window_seconds = 0
     calls = 0
     release = asyncio.Event()
     final_text = output("delivered")
-    final_error = failure({"code": CODE, "message": "final error only"})
+    final_error = (failure({"code": CODE, "message": "final error only"}) if second_envelope == "http2"
+                   else read_failure(second_envelope))
+    first_error = (failure({"code": CODE, "message": DETAIL}) if second_envelope == "http2"
+                   else read_failure("error"))
 
     async def respond(request):
         nonlocal calls
         calls += 1
-        if calls == 1:
-            return web.Response(body=failure({"code": CODE, "message": DETAIL}), content_type="text/event-stream")
+        if private and calls == 1:
+            return web.Response(body=first_error, content_type="text/event-stream")
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         await response.write(final_text)
@@ -90,9 +165,16 @@ async def test_replacement_streams_live_and_cannot_replay_again(tmp_path, caplog
             finally:
                 release.set()
             await gateway._drain_turn_requests("turn_lifecycle")
-    assert calls == 2 and clock.delays == []
-    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Responses transport failure")] == [
+            projection = gateway.correlation.terminal_projection("turn_lifecycle", backend="codex")
+            assert projection is not None and projection.outcome == "failed_terminal"
+            assert projection.last_upstream_failure.detail == (
+                "final error only" if second_envelope == "http2" else READ_DETAIL
+            )
+    assert calls == (2 if private else 1) and clock.delays == []
+    reports = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Responses transport failure")]
+    assert reports == ([
         "Responses transport failure text_delivered=no hosted_tool_seen=False resent=True resend_outcome=failed",
+    ] if private else []) + [
         "Responses transport failure text_delivered=unknown hosted_tool_seen=False resent=False resend_outcome=not_resent",
     ]
 

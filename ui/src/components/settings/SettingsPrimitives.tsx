@@ -1,7 +1,5 @@
 import React from 'react';
 import clsx from 'clsx';
-import { Search } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
 import { Input } from '../ui/input';
 import { Select } from '../ui/select';
 
@@ -149,28 +147,6 @@ export const CompactSelect: React.FC<React.SelectHTMLAttributes<HTMLSelectElemen
   className,
   ...props
 }) => <Select className="text-[12px]" wrapperClassName={className} {...props} />;
-
-type SearchFieldProps = Omit<React.InputHTMLAttributes<HTMLInputElement>, 'type'> & {
-  icon?: LucideIcon;
-  containerClassName?: string;
-};
-
-// Search input with leading icon — the unified field surface (Input) at 13px
-// with room for the icon. (Previously a one-off bg-surface + mint-border shell.)
-export const SearchField: React.FC<SearchFieldProps> = ({
-  icon: Icon = Search,
-  className,
-  containerClassName,
-  ...props
-}) => (
-  <div className={clsx('relative', containerClassName)}>
-    <Icon
-      size={14}
-      className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-muted"
-    />
-    <Input type="search" className={clsx('pl-9 pr-3 text-[13px]', className)} {...props} />
-  </div>
-);
 
 // ui/design: settings/messaging/default. On: cornerRadius 9999,
 // fill --mint, blur 8 #5BFFA055 glow, 38×22 with knob inset 3.

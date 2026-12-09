@@ -150,6 +150,8 @@ struct HealthSyncState: Codable {
     var completed: [String: HealthPendingResult] = [:]
     var uploads: [String] = []
     var initialBackfillPending = true
+    /// A 426 (update required) on the legacy paths, its only cause now;
+    /// lifted by adoption onto a device link.
     var suspended = false
     var cleanupPending = false
     var committedDeviceID: String?
@@ -226,6 +228,10 @@ final class HealthDeviceStore {
         let stateURL = directory.appendingPathComponent("state.json")
         if FileManager.default.fileExists(atPath: stateURL.path) {
             state = try JSONDecoder().decode(HealthSyncState.self, from: Data(contentsOf: stateURL))
+            // Older builds also suspended for a refused upload, for good. On
+            // the device link that was the only cause (adoption clears the
+            // flag and the link's 426 never sets it), so it is lifted here.
+            if state.suspended, state.channelLink != nil { state.suspended = false }
         } else {
             state = HealthSyncState()
         }

@@ -75,6 +75,7 @@ import pytest
 
 from tests import network_guard, process_reaper
 from tests.fake_pid_helpers import PID_LIMIT
+from tests.fixtures.post_cut_graph import successor  # noqa: F401 -- pytest fixture
 from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
 
 pytest_plugins = ('tests.fixtures.guarded_device_home', 'tests.fixtures.device_moved_home')
@@ -515,17 +516,20 @@ def _restore_template_seeder_bindings(raw_ensure: object, *, wrapper: object | N
 def _sqlite_state_template_factory(tmp_path_factory):
     """Lazily build one empty SQLite database at the current migration head."""
 
-    template_path: Path | None = None
+    template_paths: dict[tuple, Path] = {}
     build_lock = threading.Lock()
 
-    def get_template() -> Path:
-        nonlocal template_path
-        if template_path is not None:
-            return template_path
+    def get_template(*, pre_cut=False) -> Path:
+        from storage import migrations
 
         with build_lock:
-            if template_path is not None:
-                return template_path
+            # Fault graphs and table/column successors can run in one pytest
+            # process. A clone belongs to the graph that built it, not its caller.
+            cfg = migrations.alembic_config()
+            key = (pre_cut, cfg.get_main_option('script_location'),
+                   tuple(migrations._script_directory(cfg).get_heads()))
+            if key in template_paths:
+                return template_paths[key]
 
             from sqlalchemy.exc import SAWarning
 
@@ -545,19 +549,75 @@ def _sqlite_state_template_factory(tmp_path_factory):
                     category=SAWarning,
                     message=r"Skipped unsupported reflection of expression-based index ix_agent_runs_.*",
                 )
-                raw_ensure(
-                    db_path=built_path,
-                    state_dir=state_dir,
-                    primary_platform="avibe",
-                )
+                if pre_cut:
+                    from tests.fixtures.registry_positions import seed_empty_predecessor
+                    seed_empty_predecessor(built_path, test_root=template_root)
+                else:
+                    raw_ensure(
+                        db_path=built_path,
+                        state_dir=state_dir,
+                        primary_platform="avibe",
+                    )
             # The template is copied as one file into each test home. Checkpoint the
             # WAL first so no untracked -wal/-shm sidecars are needed by a clone.
             with closing(sqlite3.connect(built_path)) as connection:
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            template_path = built_path
-            return template_path
+            template_paths[key] = built_path
+            return built_path
 
     return get_template
+
+
+@pytest.fixture
+def registry_shape(request):
+    """Install the selected successor before building a seed or trimming a fault graph."""
+    shape = getattr(request, 'param', 'installed')
+    if shape != 'installed':
+        request.getfixturevalue('successor')(shape)
+    return shape
+
+
+@pytest.fixture
+def precut_registry(tmp_path, _sqlite_state_template_factory, registry_shape):
+    """Require the real epoch-3 parent. An optional second path is local to the test."""
+    from config import paths
+
+    def seed(path):
+        path = path.resolve()
+        path.relative_to(tmp_path.resolve())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _seed_absent_sqlite_database(_sqlite_state_template_factory(pre_cut=True), path)
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+        return path
+
+    seed(paths.get_sqlite_state_path())
+    return seed
+
+
+@pytest.fixture
+def historical_parent_graph(monkeypatch, tmp_path, registry_shape):
+    """A graph/model pair for source controls of migrations through the parent."""
+    from tests.fixtures.registry_positions import parent_writer_context
+
+    with parent_writer_context(monkeypatch, tmp_path):
+        yield
+
+
+@pytest.fixture
+def original_cut_graph(monkeypatch, tmp_path):
+    from tests.fixtures.registry_positions import parent_writer_context
+
+    with parent_writer_context(monkeypatch, tmp_path, through_cut=True) as graph:
+        # The sentinel test may extend this fixture-owned copy, not repatch the graph pointer.
+        graph.resolve().relative_to(tmp_path.resolve())
+        yield graph
+
+
+@pytest.fixture
+def historical_parent_writer(precut_registry, historical_parent_graph):
+    """A seeded parent for retained writers, never permission for a candidate opener."""
+    return precut_registry
 
 
 @pytest.fixture
@@ -571,7 +631,7 @@ def restore_state_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def sqlite_db_factory(tmp_path, _sqlite_state_template_factory):
+def sqlite_db_factory(tmp_path, _sqlite_state_template_factory, request):
     """Give behavioral tests independent, fully initialized state databases.
 
     This is opt-in: migration/import tests still initialize their own empty DBs.
@@ -583,7 +643,8 @@ def sqlite_db_factory(tmp_path, _sqlite_state_template_factory):
         db_path = db_path.resolve()
         db_path.relative_to(tmp_path.resolve())
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        source_path = template if template is not None else _sqlite_state_template_factory()
+        source_path = template if template is not None else _sqlite_state_template_factory(
+            pre_cut='precut_registry' in request.fixturenames)
         with source_path.open("rb") as source, db_path.open("xb") as target:
             shutil.copyfileobj(source, target)
         return db_path
@@ -894,7 +955,9 @@ def _seed_sqlite_state_template(
         yield
         return
 
-    template_factory = _sqlite_state_template_factory
+    def template_factory():
+        return _sqlite_state_template_factory(pre_cut='precut_registry' in request.fixturenames)
+
     if _module_uses_default_sqlite_state(request):
         from config import paths
 
@@ -992,8 +1055,7 @@ def _seed_sqlite_state_template(
 def _reset_cached_sqlite_engines():
     """Keep process-local SQLite caches scoped to each isolated test.
 
-    Both caches key on the resolved database path, so a rebuilt home never
-    inherits a previous test's engine or its "already migrated" result.
+    Reset both path-keyed state and the revision/epoch cached for the installed graph.
     """
 
     def _reset() -> None:
@@ -1005,6 +1067,12 @@ def _reset_cached_sqlite_engines():
         importer = sys.modules.get("storage.importer")
         if importer is not None:
             importer.reset_ensured_sqlite_state()
+            for name in ('_installed_schema_revision', '_installed_schema_epoch'):
+                cache = getattr(importer, name, None)
+                if cache is not None:
+                    cache.cache_clear()
+                elif isinstance(importer, type(sys)):
+                    raise AttributeError(f'storage.importer is missing {name}')  # Only partial test doubles may omit it.
 
     _reset()
     yield

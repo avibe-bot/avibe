@@ -618,6 +618,7 @@ def test_revoked_chat_permission_precedes_operation_replay(answer_route, tmp_pat
     (tmp_path / "authorization-query-plans.json").write_text(json.dumps(plans, indent=2))
 
 
+@pytest.mark.usefixtures('historical_parent_writer')
 def test_answer_migration_preserves_existing_rows_and_epoch(answer_route):
     import sqlite3
     from alembic import command

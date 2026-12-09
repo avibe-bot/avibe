@@ -168,12 +168,23 @@ struct HealthDayAggregation {
         ]
     }
 
+    /// HealthKit cumulativeSum splits step samples that cross midnight into
+    /// fractional doubles; the Health upload contract carries whole steps.
+    /// Uses `.toNearestOrEven` to match Python `round()` on the server.
+    private static func stepCount(_ value: Double) -> Int64? {
+        guard value.isFinite, value >= 0 else { return nil }
+        let rounded = value.rounded(.toNearestOrEven)
+        guard rounded <= Double((Int64(1) << 53) - 1) else { return nil }
+        return Int64(rounded)
+    }
+
     func steps(_ quantities: [Date: Quantity], queriedAt: Date) -> [[String: Any]] {
         days.map { day in
             let quantity = quantities[day.start]
+            let count = quantity.flatMap { Self.stepCount($0.value) }
             return item(
-                metric: "steps", day: day, value: quantity.map { ["count": $0.value] },
-                latest: quantity?.latestSampleEnd, queriedAt: queriedAt
+                metric: "steps", day: day, value: count.map { ["count": $0] },
+                latest: count == nil ? nil : quantity?.latestSampleEnd, queriedAt: queriedAt
             )
         }
     }

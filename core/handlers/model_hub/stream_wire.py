@@ -1182,6 +1182,8 @@ def _protocol_projection_paths(protocol: str) -> frozenset[JSONPath]:
         paths.update(
             (error_path, (*error_path, "type"), (*error_path, "code"), (*error_path, "message"))
         )
+    if protocol == "openai_responses":
+        paths.add(("response", "output"))
     if taxonomy.sequence_number_path is not None:
         paths.add(taxonomy.sequence_number_path)
     if taxonomy.hosted_items is not None:
@@ -1363,8 +1365,16 @@ class ProtocolFactProjector:
             )
             type_candidates = self._machine_candidates("type", error_paths)
             code_candidates = self._machine_candidates("code", error_paths)
+            transport_failure = self._responses_transport_failure(event_name)
+            # A terminal snapshot may be the first evidence of a hosted tool.
+            # Only an omitted or empty output array can clear that ambiguity.
+            output_path = ("response", "output")
+            hosted_activity = transport_failure and event_name == "response.failed" and (
+                output_path in self._nonempty or output_path in self._maps or output_path in self._scalars
+            )
             return ProtocolObservation(
                 outcome=envelope.terminal_outcome,
+                hosted_activity=hosted_activity,
                 model_output_started=model_output_started,
                 error_envelope_paths=(
                     envelope.error_envelope_paths
@@ -1373,7 +1383,7 @@ class ProtocolFactProjector:
                 ),
                 sequence_number=sequence_number,
                 usage=usage,
-                responses_transport_failure=self._responses_transport_failure(event_name),
+                responses_transport_failure=transport_failure,
                 error_message=self._error_message(error_paths),
                 error_type_candidates=(
                     type_candidates
@@ -1555,14 +1565,26 @@ class ProtocolFactProjector:
         return False
 
     def _responses_transport_failure(self, event: str | None) -> bool:
-        if self.protocol != "openai_responses" or event != "error" or self._scalars.get(("type",)) != "error":
+        if self.protocol != "openai_responses":
             return False
-        # The relay's root code and the engine's nested code are the same wire
-        # fact. An elided or malformed second code must not hide a conflict.
-        paths = (("code",), ("error", "code"))
-        values = [self._scalars.get(p) for p in paths if p in self._scalars or p in self._nonempty
-                  or p in self._maps or p in self._arrays]
-        return bool(values) and all(value == "upstream_http2_stream_error" for value in values)
+        if event == "error" and self._scalars.get(("type",)) == "error":
+            authoritative = (("code",), ("error", "code"))
+            allowed = ("upstream_http2_stream_error", "upstream_stream_read_error")
+        elif event == "response.failed":
+            # The terminal-envelope selector already verified the Responses shape.
+            authoritative = (("response", "error", "code"),)
+            allowed = ("upstream_stream_read_error",)
+        else:
+            return False
+        # A code must be in the frame's actual error envelope. Reject a different,
+        # malformed or elided second code even when it is outside that envelope.
+        paths = (("code",), ("error", "code"), ("response", "error", "code"))
+        values = [self._field(path) for path in paths if path in self._scalars or path in self._nonempty
+                  or path in self._maps or path in self._arrays]
+        return any(
+            (code := self._scalars.get(path)) in allowed and all(value == code for value in values)
+            for path in authoritative
+        )
 
     def _error_message(self, error_paths: tuple[ErrorEnvelopePath, ...]) -> str | None:
         for error_path in error_paths:

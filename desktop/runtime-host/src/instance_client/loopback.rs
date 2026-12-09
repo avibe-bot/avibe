@@ -608,6 +608,47 @@ mod tests {
         }
     }
 
+    const REBIND_BUDGET: Duration = Duration::from_secs(2);
+    const REBIND_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+    #[derive(Debug)]
+    struct RebindError {
+        port: u16,
+        last_error: std::io::Error,
+    }
+
+    impl std::fmt::Display for RebindError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "failed to rebind 127.0.0.1:{}: {}", self.port, self.last_error)
+        }
+    }
+
+    async fn rebind_loopback_port(port: u16, budget: Duration) -> Result<TcpListener, RebindError> {
+        rebind_loopback_port_with_hook(port, budget, || {}).await
+    }
+
+    async fn rebind_loopback_port_with_hook(
+        port: u16,
+        budget: Duration,
+        mut on_addr_in_use: impl FnMut(),
+    ) -> Result<TcpListener, RebindError> {
+        let deadline = Instant::now() + budget;
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => return Ok(listener),
+                Err(last_error) if last_error.kind() == std::io::ErrorKind::AddrInUse => {
+                    on_addr_in_use();
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(RebindError { port, last_error });
+                    }
+                    tokio::time::sleep(remaining.min(REBIND_RETRY_INTERVAL)).await;
+                }
+                Err(last_error) => return Err(RebindError { port, last_error }),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn grace_deadline_releases_the_listener_and_idle_connections() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -624,8 +665,50 @@ mod tests {
                 .unwrap(),
             0
         );
-        // Rebinding proves the listener released its address without relying on a race-prone connect.
-        let _rebound = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        drop(idle);
+        // Rebinding the same port proves the listener released its address; bound only transient AddrInUse.
+        let _rebound = rebind_loopback_port(port, REBIND_BUDGET)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    #[tokio::test]
+    async fn rebind_loopback_port_handles_transient_and_persistent_occupation() {
+        // Controlled positive case: transient occupation released synchronously after first AddrInUse.
+        let holder = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (saw_busy_tx, saw_busy_rx) = tokio::sync::oneshot::channel();
+        let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+        let release_task = tokio::spawn(async move {
+            saw_busy_rx.await.unwrap();
+            drop(holder);
+            let _ = released_tx.send(());
+        });
+        let mut saw_busy_tx = Some(saw_busy_tx);
+        let rebound = rebind_loopback_port_with_hook(port, REBIND_BUDGET, || {
+            if let Some(tx) = saw_busy_tx.take() {
+                let _ = tx.send(());
+            }
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+        released_rx.await.unwrap();
+        release_task.await.unwrap();
+        assert_eq!(rebound.local_addr().unwrap().port(), port);
+        drop(rebound);
+
+        // Controlled negative case: listener held across the entire budget must fail with port and OS error.
+        let held = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let err = rebind_loopback_port(held_port, Duration::from_millis(80))
+            .await
+            .expect_err("persistent occupation must fail after the rebind budget");
+        assert_eq!(err.port, held_port);
+        assert_eq!(err.last_error.kind(), std::io::ErrorKind::AddrInUse);
+        let message = err.to_string();
+        assert!(message.contains(&held_port.to_string()), "{message}");
+        assert!(message.contains(&err.last_error.to_string()), "{message}");
+        drop(held);
     }
 
     #[test]

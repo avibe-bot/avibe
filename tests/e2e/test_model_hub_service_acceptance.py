@@ -838,8 +838,12 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
                 flush=True,
             )
         registry = service.avibe_home / 'state' / 'vibe.sqlite'
+        # Ask the installed candidate, not the checkout or a fixed release stamp.
+        head = service.python('-c', 'from alembic.script import ScriptDirectory; '
+                              'from storage.migrations import alembic_config; '
+                              'print(ScriptDirectory.from_config(alembic_config()).get_current_head())').stdout.strip()
         with contextlib.closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(head,)]
             receipt, = db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
             assert json.loads(receipt)['phase'] == 'paired'
         with _upstream(protocol='openai_chat', models=[_CHAT_MODEL], required_api_key=_CHAT_KEY) as chat:

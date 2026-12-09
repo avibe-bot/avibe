@@ -119,18 +119,16 @@ def reset_ensured_sqlite_state() -> None:
 
 @lru_cache(maxsize=1)
 def _installed_schema_revision() -> str | None:
-    from alembic.script import ScriptDirectory
-    from storage.migrations import alembic_config
+    from storage.migrations import _script_directory, alembic_config
 
-    return ScriptDirectory.from_config(alembic_config()).get_current_head()
+    return _script_directory(alembic_config()).get_current_head()
 
 
 @lru_cache(maxsize=1)
 def _installed_schema_epoch() -> int:
-    from alembic.script import ScriptDirectory
-    from storage.migrations import alembic_config, declared_compatibility_epoch
+    from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
 
-    script = ScriptDirectory.from_config(alembic_config())
+    script = _script_directory(alembic_config())
     return declared_compatibility_epoch(script, set(script.get_heads()))
 
 
@@ -205,7 +203,8 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 return False
             from storage.device_migration_target import cut_epoch, device_boundary
             from storage.migrations import alembic_config, _script_directory
-            cut = device_boundary(_script_directory(alembic_config(target_db)))
+            graph = _script_directory(alembic_config(target_db))
+            cut = device_boundary(graph)
             boundary_epoch = cut_epoch(cut) if cut is not None else None
             stamp, epoch = rows[0][0], parse_compatibility_epoch(rows[0][5])
             require_supported_compatibility_epoch(epoch)
@@ -216,6 +215,12 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 from storage.device_migration_target import live_guard
                 if live_guard(sqlite_url(target_db)) is not None:
                     return False
+                # Receipts at the ceiling do not establish that a later build's
+                # application schema exists. Let locked preflight classify it.
+                if not previously_ensured and set(graph.get_heads()) != {cut.revision}:
+                    from storage.migrations import _compatible_schema_problem
+                    if _compatible_schema_problem(conn, script=graph):
+                        return False
             elif stamp != _installed_schema_revision() or epoch != _installed_schema_epoch():
                 return False
             if stamp == '20261114_0089':
@@ -223,7 +228,16 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
             # Import repair already completed in this process on this inode.
             # A fresh home need not have a terminal deferred-context receipt.
             # Its memo substitutes only for import receipts, never cut admission.
-            return previously_ensured or _valid_import_receipts(rows[0][1:5])
+            if previously_ensured:
+                return True
+            receipts = rows[0][1:5]
+            if _valid_import_receipts(receipts):
+                return True
+            if receipts[2] is None and _valid_import_receipts(receipts, allow_missing_deferred=True):
+                from storage.resource_access_service import unpaired_deferred_import_is_noop
+
+                return unpaired_deferred_import_is_noop(conn, target_db, allow_missing_config=True)
+            return False
     except sqlite3.OperationalError as exc:
         from storage.db import _is_sqlite_busy
 
@@ -402,6 +416,9 @@ def repair_sqlite_state(
             else:
                 report = replace(report, backup_attempt_id=backup_attempt)
             prune_state_backups(target_state_dir / "backups")
+        elif decision.fresh_registry and report.backup_path is not None:
+            # The completed JSON import owns this snapshot, not the no-copy SQLite edge.
+            prune_state_backups(target_state_dir / "backups", sqlite_retention=None)
         with _ensured_lock:
             _remember_ensure(ensured_key, report)
         return report

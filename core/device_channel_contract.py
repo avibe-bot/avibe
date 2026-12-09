@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from core.mobile_health_contract import METRICS, PHONE_ERRORS, MobileError, metrics, object_fields, text, timezone_name, validate_result
+from core.mobile_health_contract import METRICS, PHONE_ERRORS, MobileError, at_field, metrics, object_fields, text, timezone_name, validate_result
 
 SCHEDULE = frozenset({'alarm.create', 'alarm.cancel', 'reminder.create', 'reminder.cancel'})
 HEALTH = frozenset({'health.connect', 'health.refresh'})
@@ -120,9 +120,9 @@ def parse_health_receipt(receipt, lease):
     object_fields(receipt, {'outcome'}, {'result', 'error'})
     scope = METRICS
     if receipt['outcome'] == 'succeeded':
-        values = object_fields(receipt.get('result'), {'metrics'})['metrics']
+        values = at_field('result', object_fields, receipt.get('result'), {'metrics'})['metrics']
         if not isinstance(values, dict):
-            raise MobileError('invalid_payload')
+            raise MobileError('invalid_payload', field='metrics')
         scope = metrics(list(values))
     validate_result({**receipt, 'claim_token': lease}, scope)
     return receipt

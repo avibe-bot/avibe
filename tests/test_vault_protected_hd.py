@@ -20,7 +20,7 @@ import pytest
 from sqlalchemy import select
 
 from storage import resource_access_service, vault_hd, vault_protected_hd, vault_service, vault_setup
-from storage.models import metadata, resource_access_policies, state_meta, vault_audit, vault_auth_factors, vault_requests, vault_secrets
+from storage.models import resource_access_policies, state_meta, vault_audit, vault_auth_factors, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
 from tests.ui_server_test_helpers import csrf_headers
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
@@ -216,10 +216,10 @@ def test_reconciliation_refuses_other_record_classifications(classification):
     assert (error.value.code, error.value.status) == ("invalid_hd_wallet", 409)
 
 
-@pytest.mark.parametrize("role", ["viewer", "editor", "member", "owner"])
+@pytest.mark.parametrize("role", ["viewer", "member", "owner"])
 def test_reconciliation_reuses_create_authority_and_actual_saved_id_acl(role):
     value = payload()
-    creator = resource_access_service.ResourceUserContext(instance_role="editor", subject="creator")
+    creator = resource_access_service.ResourceUserContext(instance_role="member", subject="creator")
     created = api.create_vault_secret(value, user_context=creator)["reconciliation"]
     context = resource_access_service.ResourceUserContext(instance_role=role, subject="creator")
     if role == "viewer":
@@ -229,14 +229,11 @@ def test_reconciliation_reuses_create_authority_and_actual_saved_id_acl(role):
     else:
         assert api.get_vault_hd_reconciliation(value["name"], user_context=context)["reconciliation"] == created
 
-    # A nonremote Editor has create authority but still needs this saved ID's
-    # private use ACL. Active remote-organization Editors intentionally retain
-    # the existing runtime access rule rather than a new ownership policy.
-    direct_other = resource_access_service.ResourceUserContext(instance_role="editor", subject="other")
-    with pytest.raises(api.VaultApiError) as error:
-        api.get_vault_hd_reconciliation(value["name"], user_context=direct_other)
-    assert (error.value.code, error.value.status) == ("resource_access_forbidden", 403)
-    remote_other = resource_access_service.ResourceUserContext(instance_role="editor", subject="other", is_remote=True,
+    # Instance Members manage current-instance resources directly, both for
+    # direct contexts and validated remote sessions.
+    direct_other = resource_access_service.ResourceUserContext(instance_role="member", subject="other")
+    assert api.get_vault_hd_reconciliation(value["name"], user_context=direct_other)["reconciliation"] == created
+    remote_other = resource_access_service.ResourceUserContext(instance_role="member", subject="other", is_remote=True,
         organization_id="org-test", organization_member_id="member-test", organization_role="member",
         instance_access_source="organization_group")
     assert api.get_vault_hd_reconciliation(value["name"], user_context=remote_other)["reconciliation"] == created
@@ -250,14 +247,14 @@ def test_reconciliation_http_uses_create_floor_and_saved_acl_without_auth_except
 
     value = payload()
     api.create_vault_secret(value, user_context=resource_access_service.ResourceUserContext(
-        instance_role="editor", subject="creator"))
+        instance_role="member", subject="creator"))
     config = save_config(tmp_path)
     path = f"/api/vault/secrets/{value['name']}/hd-reconciliation"
     assert http_authorization_policy("GET", path).minimum_role == http_authorization_policy(
-        "POST", "/api/vault/secrets").minimum_role == "editor"
+        "POST", "/api/vault/secrets").minimum_role == "member"
     for role, subject, status, code in [
         (None, None, 401, None), ("viewer", "creator", 403, "instance_access_forbidden"),
-        ("editor", "other", 403, "resource_access_forbidden"),
+        ("editor", "other", 200, None),
         ("editor", "creator", 200, None), ("member", "other", 200, None), ("owner", "other", 200, None),
     ]:
         client = app.test_client()
@@ -277,14 +274,15 @@ def test_reconciliation_is_read_only_and_ignores_cosmetic_settings(monkeypatch):
     initial = api.create_vault_secret(value)["reconciliation"]
     api.update_vault_hd_account(value["name"], {})
     api.update_vault_hd_account(value["name"], {"name": "Daily"}, account=1)
-    with api._vault_engine().connect() as conn:
-        before = {table.name: list(conn.execute(select(table)).mappings()) for table in metadata.tables.values()}
+    def snapshot():
+        with api._vault_engine().connect() as conn:
+            return tuple(conn.connection.driver_connection.iterdump())
+
+    before = snapshot()
     publish = Mock(side_effect=AssertionError("GET must not publish or mutate"))
     monkeypatch.setattr(api, "_publish_vaults_updated", publish)
     assert api.get_vault_hd_reconciliation(value["name"])["reconciliation"] == initial
-    with api._vault_engine().connect() as conn:
-        after = {table.name: list(conn.execute(select(table)).mappings()) for table in metadata.tables.values()}
-    assert after == before
+    assert snapshot() == before
     publish.assert_not_called()
 
 
@@ -420,7 +418,7 @@ def test_caught_create_failure_rolls_back_record_resource_audit_and_provision(fa
         monkeypatch.setattr(vault_service, "fulfill_pending_provision_requests_for_secret", Mock(side_effect=RuntimeError("synthetic fulfil failure")))
     with api._vault_engine().begin() as conn:
         with pytest.raises((vault_service.InvalidHdWalletError, RuntimeError)):
-            storage_create(conn, value, user_context=resource_access_service.ResourceUserContext(instance_role="editor", subject="creator", is_remote=True))
+            storage_create(conn, value, user_context=resource_access_service.ResourceUserContext(instance_role="member", subject="creator", is_remote=True))
     assert rows(vault_secrets) == rows(vault_audit) == rows(resource_access_policies) == rows(vault_requests) == []
 
 
@@ -813,7 +811,7 @@ def test_same_name_concurrent_create_and_duplicate_refusal_do_not_replace_winner
         try:
             with engine.begin() as conn:
                 result = storage_create(conn, value, user_context=resource_access_service.ResourceUserContext(
-                    instance_role="editor", subject="creator", is_remote=True))
+                    instance_role="member", subject="creator", is_remote=True))
             return result["name"]
         except vault_service.SecretExistsError:
             return "refused"

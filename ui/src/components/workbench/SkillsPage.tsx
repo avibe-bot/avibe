@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Compass, Download, Info, Loader2, Lock, Plus, RefreshCw, Search, Terminal, WandSparkles } from 'lucide-react';
+import { Compass, Download, Info, Loader2, Lock, Plus, RefreshCw, Terminal, WandSparkles } from 'lucide-react';
 import clsx from 'clsx';
 import { useSearchParams } from 'react-router-dom';
 
@@ -8,6 +8,7 @@ import { useApi } from '../../context/ApiContext';
 import type { SkillBrief, SkillCheckItem, SkillScope, WorkbenchProject } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/button';
+import { SearchBox } from '../ui/search-box';
 import { SegmentedRadio } from '../ui/segmented';
 import { WorkbenchPageHeader } from './WorkbenchPageHeader';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -299,15 +300,12 @@ export const SkillsPage: React.FC = () => {
         {scope === 'project' && projects.length > 0 ? (
           <ProjectPicker projects={projects} value={projectId} onChange={setProjectId} />
         ) : null}
-        <div className="flex min-w-[220px] flex-1 items-center gap-2 rounded-md border border-edge bg-surface px-3 py-2 shadow-elevation-0">
-          <Search className="size-3.5 shrink-0 text-muted" />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t(showMcp ? (scope === 'project' ? 'mcpHub.searchProjectPlaceholder' : 'mcpHub.searchPlaceholder') : (scope === 'project' ? 'skills.searchProjectPlaceholder' : 'skills.searchPlaceholder'))}
-            className="flex-1 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted"
-          />
-        </div>
+        <SearchBox
+          value={search}
+          onValueChange={setSearch}
+          placeholder={t(showMcp ? (scope === 'project' ? 'mcpHub.searchProjectPlaceholder' : 'mcpHub.searchPlaceholder') : (scope === 'project' ? 'skills.searchProjectPlaceholder' : 'skills.searchPlaceholder'))}
+          className="min-w-[220px] flex-1"
+        />
 
         {showMcp ? (
           capabilities.is_instance_owner && mcpHubShown ? (

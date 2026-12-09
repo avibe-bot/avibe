@@ -1,27 +1,18 @@
 """Record-based stops never signal a different execution. Only test-owned children run here."""
+import io
+import json
 import os
 import signal
-import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 
 import pytest
 
 from config import paths
+from tests.fake_pid_helpers import fake_pid
 from vibe import restart_supervisor, runtime
-
-
-@contextmanager
-def child(argv, cwd):
-    proc = subprocess.Popen([sys.executable, *argv], cwd=cwd)
-    try:
-        yield proc
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=5)
+from tests.fixtures.ready_child import READY_SLEEP, SLEEPER_ARGS, ready_child
 
 
 @pytest.fixture
@@ -85,7 +76,7 @@ def test_interrupted_publication_keeps_the_visible_record_verifiable(home, monke
 @pytest.mark.parametrize("legacy", [True, False])
 def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
     path = paths.get_runtime_pid_path() if role == "service" else paths.get_runtime_ui_pid_path()
-    with child(["-c", "import time; time.sleep(60)"], home) as foreign:
+    with ready_child(SLEEPER_ARGS, home) as foreign:
         if legacy:
             path.write_text(str(foreign.pid), encoding="utf-8")
         else:
@@ -93,14 +84,187 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
             with monkeypatch.context() as m:
                 m.setattr(runtime, "process_start_token", lambda pid: "previous boot:previous start")
                 runtime._write_runtime_pid(path, foreign.pid)
+        reads = []
         if role == "ui":
+            if legacy:
+                # Observe the decision's actual input, not a second read after the stop.
+                real_cmdline = runtime.psutil.Process.cmdline
+
+                def observe(process):
+                    if process.pid != foreign.pid:
+                        return real_cmdline(process)
+                    try:
+                        args = real_cmdline(process)
+                    except (runtime.psutil.Error, OSError) as exc:
+                        reads.append(type(exc).__name__)
+                        raise
+                    reads.append("readable-mismatch" if args and args[1:] == SLEEPER_ARGS
+                                 else "unexpected-argv" if args else "empty")
+                    return args
+
+                monkeypatch.setattr(runtime.psutil.Process, "cmdline", observe)
             restart_supervisor._stop_ui_for_restart(frozenset())
         else:
             # Selection saw the former owner; its observation is not signal authority.
             monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: foreign.pid)
             restart_supervisor._stop_service_for_restart(frozenset())
+        diagnostic = f"recorded pid={foreign.pid}, stop cmdline={reads or 'not read'}"
+        assert foreign.poll() is None, diagnostic
+        if role == "service" and legacy and sys.platform == "linux":
+            assert path.read_text() == str(foreign.pid)  # Unconfirmed live service, not a known dead generation.
+        else:
+            assert not path.exists(), diagnostic
+        if legacy and role == "ui":
+            assert reads == ["readable-mismatch"], diagnostic
+
+
+@pytest.mark.parametrize("unreadable", ["empty", "denied"])
+def test_legacy_ui_stop_keeps_unverifiable_live_record(home, monkeypatch, unreadable):
+    path = paths.get_runtime_ui_pid_path()
+    with ready_child(SLEEPER_ARGS, home) as foreign:
+        path.write_text(str(foreign.pid), encoding="utf-8")
+        real_cmdline = runtime.psutil.Process.cmdline
+        reads = []
+
+        def cannot_verify(process):
+            if process.pid != foreign.pid:
+                return real_cmdline(process)
+            reads.append(process.pid)
+            if unreadable == "empty":
+                return []
+            raise runtime.psutil.AccessDenied(process.pid)
+
+        monkeypatch.setattr(runtime.psutil.Process, "cmdline", cannot_verify)
+        stopped, *_ = restart_supervisor._stop_ui_for_restart(frozenset())
+        assert not stopped and reads == [foreign.pid]
         assert foreign.poll() is None
-        assert not path.exists()
+        assert path.read_text() == str(foreign.pid)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="models Linux procfs and pidfd signals")
+@pytest.mark.parametrize("evidence,refusal", [
+    ("holder", None), ("package-entry", None), ("other-home", "holder_mismatch"),
+    ("different-holder", "holder_mismatch"), ("reused", "generation_mismatch"),
+    ("unavailable", "listing_unavailable"), ("readable-foreign", "holder_mismatch"),
+    ("stale-pidfile", "holder_mismatch"), ("maintenance", "role_unproved"),
+    ("symlink", "unsafe_lock_path"), ("hardlink", "unsafe_lock_path"),
+    ("ancestor-proc", "namespace_mismatch"), ("different-device", "holder_mismatch"),
+    ("generation-changed", "generation_mismatch"), ("signal-denied", "signal_unavailable"),
+    ("docker-entry", None), ("restricted-relative", "role_unproved"), ("fd-mismatch", "descriptor_mismatch"),
+    ("recorded-extra", None),
+])
+def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypatch, caplog, evidence, refusal):
+    # Model the Linux kernel boundary, not the stop decision. A real 3.2.10
+    # home has a decimal pidfile AND a separate service.lock birth token.
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    pid = fake_pid()
+    path = paths.get_runtime_pid_path()
+    recorded = pid + 1 if evidence == "stale-pidfile" else pid
+    path.write_text(str(recorded))
+    lock = runtime.get_service_lock_path()
+    lock.write_text(json.dumps({"pid": pid, "start_token": "boot:11"}))
+    other = home / "other.lock"
+    other.touch()
+    if evidence in {"symlink", "hardlink"}:
+        lock.replace(other)
+        if evidence == "symlink":
+            lock.symlink_to(other)
+        else:
+            os.link(other, lock)
+    st = (other if evidence in {"other-home", "readable-foreign", "stale-pidfile"} else lock).stat()
+    major = os.major(st.st_dev) + (evidence == "different-device")
+    inode = f"{major:02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    holder = pid + 1 if evidence == "different-holder" else pid
+    kernel_row = f"1: FLOCK ADVISORY WRITE {holder} {inode} 0 EOF\n"
+    original_open = Path.open
+    fd_dir = home / "fd"
+    fd_dir.mkdir()
+    (fd_dir / "3").symlink_to(other if evidence == "fd-mismatch" else lock)
+    scandir = os.scandir
+
+    def scan(path):
+        if str(path) == f"/proc/{pid}/fd":
+            if evidence in {"fd-mismatch", "package-entry"}:
+                return scandir(fd_dir)
+            raise PermissionError
+        return scandir(path)
+
+    def open_path(path, *args, **kwargs):
+        if str(path) == "/proc/self/status":
+            ns = f"{os.getpid()}\t{os.getpid()}" if evidence == "ancestor-proc" else str(os.getpid())
+            return io.BytesIO(f"NSpid:\t{ns}\n".encode())
+        if str(path) == "/proc/locks":
+            if evidence == "unavailable":
+                raise PermissionError
+            return io.StringIO(kernel_row)
+        return original_open(path, *args, **kwargs)
+
+    def denied():
+        raise runtime.psutil.AccessDenied(pid)
+
+    signals = []
+    read_fd, write_fd = os.pipe()
+    try:
+        monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(os, "scandir", scan)
+        monkeypatch.setattr(Path, "open", open_path)
+        monkeypatch.setattr(os, "pidfd_open", lambda target: os.dup(read_fd) if target == pid else pytest.fail(), raising=False)
+
+        def send(fd, sig):
+            if evidence == "signal-denied":
+                raise PermissionError
+            signals.append((os.fstat(fd), sig))
+
+        monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
+        monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("numeric PID must not receive a signal"))
+        monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: pid)
+        if evidence == "ancestor-proc":
+            # Owner and an independently selected, unstamped extra. Namespace
+            # mismatch must refuse BOTH, not just the first candidate.
+            monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **_: [pid + 2])
+        elif evidence == "recorded-extra":
+            monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: None)
+            monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **_: [pid])
+        monkeypatch.setattr(runtime, "pid_alive", lambda target: target in {pid, pid + 2} and not signals)
+        monkeypatch.setattr(runtime, "get_process_command", lambda _: None)
+        tokens = iter(["boot:11", "boot:12"])
+        monkeypatch.setattr(runtime, "process_start_token", lambda _: next(tokens) if evidence == "generation-changed"
+                            else "boot:12" if evidence == "reused" else "boot:11")
+        argv = ["python", "-m", "vibe.service_main"]
+        if evidence == "maintenance":
+            argv = ["python", "-m", "vibe.cli", "maintenance"]
+        elif evidence == "package-entry":
+            entry = home / "vibe/service_main.py"
+            entry.parent.mkdir()
+            entry.touch()
+            (entry.parent / "runtime.py").touch()
+            argv = ["python", "-IB", str(entry), "service-argument"]
+        elif evidence in {"docker-entry", "restricted-relative"}:
+            for marker in ("main.py", "core/controller.py", "vibe/runtime.py"):
+                (home / marker).parent.mkdir(exist_ok=True)
+                (home / marker).touch()
+            argv = ["python", "main.py"]
+        cwd_readable = evidence in {"readable-foreign", "stale-pidfile", "docker-entry", "recorded-extra"}
+        monkeypatch.setattr(runtime.psutil, "Process", lambda target: SimpleNamespace(
+            cmdline=lambda: argv,
+            cwd=(lambda: str(home)) if target != pid or cwd_readable else denied,
+            environ=lambda: {"AVIBE_HOME": str(home)},
+            is_running=lambda: True, send_signal=lambda sig: signals.append((None, sig)),
+        ))
+        if refusal is None:
+            assert runtime.stop_service()
+            assert signals == [(None if evidence == "recorded-extra" else os.fstat(read_fd), signal.SIGTERM)]
+            assert not path.exists()
+        else:
+            assert not runtime.stop_service()
+            assert signals == []
+            assert path.read_text() == str(recorded)
+            assert refusal in caplog.text
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 @pytest.mark.parametrize("record_kind", ["legacy", "current", "stale"])
@@ -109,9 +273,9 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
     for marker in ("vibe/runtime.py", "core/controller.py"):
         (home / marker).parent.mkdir(exist_ok=True)
         (home / marker).touch()
-    (home / "main.py").write_text("import time; time.sleep(60)", encoding="utf-8")
+    (home / "main.py").write_text(READY_SLEEP, encoding="utf-8")
     path = paths.get_runtime_pid_path()
-    with child([str(home / "main.py")], home) as service:
+    with ready_child([str(home / "main.py")], home) as service:
         if record_kind == "legacy":
             path.write_text(str(service.pid), encoding="utf-8")
         elif record_kind == "stale":
@@ -120,6 +284,12 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
                 runtime._record_service_pid_reservation(service.pid)
         else:
             runtime._record_service_pid_reservation(service.pid)
+        if record_kind == "legacy" and sys.platform == "linux":
+            # Even a genuine-looking checkout entry has no authority over this home.
+            assert not runtime.stop_service()
+            assert service.poll() is None
+            assert path.read_text() == str(service.pid)
+            return
         assert runtime.stop_service()
         if record_kind == "stale":
             assert service.poll() is None
@@ -133,12 +303,12 @@ def test_legacy_ui_stop_recognizes_released_entry(home, docker):
     (home / "vibe").mkdir()
     (home / "vibe/__init__.py").touch()
     (home / "vibe/ui_server.py").write_text(
-        "import time\ndef run_ui_server(host, port): time.sleep(60)\n", encoding="utf-8"
+        f"def run_ui_server(host, port):\n    {READY_SLEEP}\n", encoding="utf-8"
     )
     argv = ["-c", "\nfrom vibe.ui_server import run_ui_server\nrun_ui_server('0.0.0.0', 5123)\n"] if docker else (
         runtime.ui_server_argv(sys.executable, "127.0.0.1", 5123)[1:]
     )
-    with child(argv, home) as ui:
+    with ready_child(argv, home) as ui:
         path = paths.get_runtime_ui_pid_path()
         path.write_text(str(ui.pid), encoding="utf-8")
         assert runtime.stop_ui(stop_remote_access=False)
@@ -148,7 +318,7 @@ def test_legacy_ui_stop_recognizes_released_entry(home, docker):
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows terminates via a single process handle")
 def test_pid_reuse_after_term_does_not_escalate(home, monkeypatch):
-    with child(["-c", "import time; time.sleep(60)"], home) as proc:
+    with ready_child(SLEEPER_ARGS, home) as proc:
         path = paths.get_runtime_ui_pid_path()
         runtime._write_runtime_pid(path, proc.pid)
         signals = []

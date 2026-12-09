@@ -24,6 +24,9 @@ export type AgentReference = {
   name: string;
   agent_id?: string;
   backend?: string;
+  /** Whether the current reader can open this Agent on the Agents page. Set by
+   *  read-time server enrichment; omitted on optimistic/legacy composer sidecars. */
+  openable?: boolean;
 };
 
 export type SessionReference = {
@@ -135,7 +138,7 @@ function parseMarkerLinkDestination(linkDest: string): { kind: MentionTarget; va
   return null;
 }
 
-function normalizeAgentKey(name: string): string {
+export function normalizeAgentKey(name: string): string {
   return name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
 }
 

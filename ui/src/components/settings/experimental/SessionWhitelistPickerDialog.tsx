@@ -9,7 +9,7 @@
 // - Cancel/close discards draft changes without sending any PUT; Save sends only `session_ids`.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, Search, X } from 'lucide-react';
+import { Loader2, Search } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
@@ -22,8 +22,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { SearchBox } from '@/components/ui/search-box';
 import { Switch } from '@/components/ui/switch';
-import { SearchField } from '../SettingsPrimitives';
 import {
   sourceFilterApi,
   type SourceFilterSessionEntry,
@@ -293,29 +293,14 @@ export const SessionWhitelistPickerDialog: React.FC<SessionWhitelistPickerDialog
 
         {/* Sticky search field */}
         <div className="shrink-0 border-b border-border bg-surface px-4 py-3 md:px-5">
-          <div className="relative">
-            <SearchField
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              maxLength={200}
-              placeholder={t('settings.experimental.sourceFilter.picker.searchPlaceholder')}
-              aria-label={t('settings.experimental.sourceFilter.picker.searchLabel')}
-              className={clsx(
-                '[&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden',
-                searching && 'pr-9',
-              )}
-            />
-            {searching && (
-              <button
-                type="button"
-                aria-label={t('settings.experimental.sourceFilter.picker.clearSearch')}
-                onClick={() => setQuery('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted hover:text-foreground"
-              >
-                <X className="size-3.5" />
-              </button>
-            )}
-          </div>
+          <SearchBox
+            value={query}
+            onValueChange={setQuery}
+            maxLength={200}
+            clearLabel={t('settings.experimental.sourceFilter.picker.clearSearch')}
+            placeholder={t('settings.experimental.sourceFilter.picker.searchPlaceholder')}
+            aria-label={t('settings.experimental.sourceFilter.picker.searchLabel')}
+          />
         </div>
 
         {/* Scrollable results list */}

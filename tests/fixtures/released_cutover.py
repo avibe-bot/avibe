@@ -80,8 +80,13 @@ def main(tree, home, role):
     if role in guarded or role.startswith('pair-copy-'):
         from tests.fixtures.cutover_admission import admitted
         if role in ('v1-upgrade','pair-copy-prepare'):
-            from storage.importer import ensure_sqlite_state
-            ensure_sqlite_state()
+            # These checkpoint controls manually seal an existing released registry.
+            # Stage its schema at the parent without making an ordinary candidate open.
+            from storage.migrations import run_migrations
+            from tests.fixtures.registry_positions import PARENT
+            db = paths.get_sqlite_state_path()
+            assert db.is_file()
+            run_migrations(db, revision=PARENT)
         from storage.device_cutover_admission import CutoverUILease
         with CutoverUILease() as gate:
             predecessors = [(int(pid), start) for pid,start in zip(sys.argv[4::2],sys.argv[5::2],strict=True)]
@@ -137,6 +142,10 @@ def exercise(home, role, guard=None):
     if role in ('v1-producer', 'v1-upgrade'):
         from tests.test_mobile_health import device_for, pair_device, upload_payload
         if role == 'v1-producer':
+            # This is an upgrade of an installation, not a private file beside
+            # a missing registry. Let the actual tagged build create both.
+            from storage.importer import ensure_sqlite_state
+            ensure_sqlite_state()
             store = mobile_store.MobileStore()
             phone, _ = pair_device(store, names=['steps'])
             ack = store.upload(device_for(store, phone), upload_payload(seq=14, names=('steps',)))

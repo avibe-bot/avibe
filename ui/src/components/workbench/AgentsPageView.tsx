@@ -17,7 +17,6 @@ import {
   Lock,
   Plus,
   RefreshCw,
-  Search,
   Upload,
 } from 'lucide-react';
 import clsx from 'clsx';
@@ -31,6 +30,7 @@ import { Badge } from '../ui/badge';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Button } from '../ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import { SearchBox } from '../ui/search-box';
 import { BackendAvatar } from '../visual';
 import { BotLimitReason } from './bots/BotLimitReason';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -181,15 +181,12 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
       {/* The Definitions tab stays mounted while Running shows, so the open panel keeps its edits. */}
       <div className={clsx('flex flex-col gap-5', !definitions && 'hidden')}>
         <div className={clsx('flex flex-wrap items-center gap-2.5', detailOpen && 'max-lg:hidden')}>
-          <div className="flex h-9 w-full items-center gap-2 rounded-md border border-field-edge px-3 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring sm:w-80 bg-field">
-            <Search className="size-3.5 shrink-0 text-muted" />
-            <input
-              value={search}
-              onChange={(event) => onSearchChange(event.target.value)}
-              placeholder={bots !== null ? t('agents.searchPlaceholderWithBots') : t('agents.searchPlaceholder')}
-              className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
-            />
-          </div>
+          <SearchBox
+            value={search}
+            onValueChange={onSearchChange}
+            placeholder={bots !== null ? t('agents.searchPlaceholderWithBots') : t('agents.searchPlaceholder')}
+            className="w-full sm:w-80"
+          />
           <BackendFilter value={backendFilter} onChange={onBackendFilterChange} />
         </div>
 
@@ -381,21 +378,32 @@ function BotCard({
   const name = botDisplayName(bot, t('bots.mainDefaultName'));
   const role = botRole(bot, t('bots.mainRole'));
   return (
-    <button type="button" aria-current={selected ? 'true' : undefined} onClick={onSelect} className={clsx(rowClass(selected), 'py-3')}>
-      <BotAvatar avatar={bot.avatar} name={name} size={40} inList />
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex items-center gap-1.5">
-          <span className="truncate text-sm font-semibold text-foreground">{name}</span>
-          {bot.builtin && (
-            <Badge variant="success" className="shrink-0 px-1.5 py-0">
-              {t('bots.mainBadge')}
-            </Badge>
-          )}
+    <button
+      type="button"
+      aria-current={selected ? 'true' : undefined}
+      onClick={onSelect}
+      className={clsx(rowClass(selected), 'min-w-0 flex-wrap content-center gap-y-2 py-3')}
+    >
+      <span className="flex min-w-0 flex-1 basis-40 items-center gap-3">
+        <BotAvatar avatar={bot.avatar} name={name} size={40} inList />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <span title={name} className="min-w-0 truncate text-sm font-semibold text-foreground">{name}</span>
+            {bot.builtin && (
+              <Badge variant="success" title={t('bots.mainBadge')} className="max-w-full shrink-0 px-1.5 py-0">
+                <span className="truncate">{t('bots.mainBadge')}</span>
+              </Badge>
+            )}
+          </span>
+          {role && <span title={role} className="truncate text-xs text-muted">{role}</span>}
         </span>
-        {role && <span className="truncate text-xs text-muted">{role}</span>}
       </span>
       {modelMissing && (
-        <Badge variant="warning" className="shrink-0">
+        <Badge
+          variant="warning"
+          title={t('settings.models.gateway.agentIssues.modelMissing')}
+          className="max-w-full shrink-0 whitespace-normal break-words text-left leading-snug"
+        >
           {t('settings.models.gateway.agentIssues.modelMissing')}
         </Badge>
       )}

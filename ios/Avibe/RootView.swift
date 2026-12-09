@@ -86,11 +86,15 @@ struct RootView: View {
             if let confirmation = appModel.systemScheduleConfirmation {
                 SystemScheduleConfirmationOverlay(
                     confirmation: confirmation,
+                    now: appModel.currentSystemScheduleDate,
                     confirm: {
                         appModel.confirmSystemSchedule(id: confirmation.id)
                     },
                     cancel: {
                         appModel.denySystemSchedule(id: confirmation.id)
+                    },
+                    deferConfirmation: {
+                        appModel.deferSystemSchedule(id: confirmation.id)
                     }
                 )
             }
@@ -129,152 +133,371 @@ struct RootView: View {
     }
 }
 
+struct SystemScheduleHeroDisplay: Equatable {
+    let timeText: String
+    let dateText: String
+    let crossTimeZoneBadge: String?
+
+    static func make(
+        fireAt: Date,
+        timeZoneIdentifier: String,
+        now: Date = Date(),
+        deviceTimeZone: TimeZone = .current,
+        locale: Locale = .current
+    ) -> SystemScheduleHeroDisplay {
+        let targetZone = TimeZone(identifier: timeZoneIdentifier) ?? deviceTimeZone
+
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = locale
+        timeFormatter.timeZone = targetZone
+        timeFormatter.dateFormat = "HH:mm"
+        let timeText = timeFormatter.string(from: fireAt)
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = targetZone
+        let dayFormatter = DateFormatter()
+        dayFormatter.locale = locale
+        dayFormatter.timeZone = targetZone
+        dayFormatter.setLocalizedDateFormatFromTemplate("MMMMdEEE")
+        let formattedDay = dayFormatter.string(from: fireAt)
+
+        let dateText: String
+        let isToday = calendar.isDate(fireAt, inSameDayAs: now)
+        let isTomorrow = calendar.date(byAdding: .day, value: 1, to: now)
+            .map { calendar.isDate(fireAt, inSameDayAs: $0) } ?? false
+        if isToday || isTomorrow {
+            let relativeFormatter = RelativeDateTimeFormatter()
+            relativeFormatter.locale = locale
+            relativeFormatter.dateTimeStyle = .named
+            relativeFormatter.unitsStyle = .full
+            let rawRelative = relativeFormatter.localizedString(from: DateComponents(day: isToday ? 0 : 1))
+            let relativeDay = rawRelative.prefix(1).uppercased(with: locale) + rawRelative.dropFirst()
+            dateText = "\(relativeDay) · \(formattedDay)"
+        } else {
+            dateText = formattedDay
+        }
+
+        let crossTimeZoneBadge: String?
+        if targetZone.secondsFromGMT(for: fireAt) != deviceTimeZone.secondsFromGMT(for: fireAt) {
+            let shortZone = targetZone.localizedName(for: .shortGeneric, locale: locale)
+                ?? targetZone.abbreviation(for: fireAt)
+                ?? timeZoneIdentifier
+            let offsetSeconds = targetZone.secondsFromGMT(for: fireAt)
+            let sign = offsetSeconds >= 0 ? "+" : "-"
+            let absSeconds = abs(offsetSeconds)
+            let hours = absSeconds / 3600
+            let minutes = (absSeconds % 3600) / 60
+            let utcLabel = minutes == 0
+                ? "UTC\(sign)\(hours)"
+                : String(format: "UTC%@%d:%02d", sign, hours, minutes)
+            crossTimeZoneBadge = "\(shortZone) · \(utcLabel)"
+        } else {
+            crossTimeZoneBadge = nil
+        }
+
+        return SystemScheduleHeroDisplay(
+            timeText: timeText,
+            dateText: dateText,
+            crossTimeZoneBadge: crossTimeZoneBadge
+        )
+    }
+}
+
 private struct SystemScheduleConfirmationOverlay: View {
     let confirmation: SystemScheduleConfirmation
+    let now: Date
     let confirm: () -> Void
     let cancel: () -> Void
+    let deferConfirmation: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AccessibilityFocusState private var titleIsFocused: Bool
+    @State private var dragOffset: CGFloat = 0
     private let accessibilityAnnouncer =
         SystemScheduleAccessibilityAnnouncer.live
 
-    private var kindKey: String {
-        confirmation.request.kind == .alarm
-            ? "system_schedule.kind.alarm"
-            : "system_schedule.kind.reminder"
-    }
+    private var isAlarm: Bool { confirmation.request.kind == .alarm }
 
-    private var titleKey: String {
-        confirmation.request.kind == .alarm
-            ? "system_schedule.confirm.alarm.title"
-            : "system_schedule.confirm.reminder.title"
+    private var canDefer: Bool { confirmation.canDefer && !confirmation.isSubmitting }
+
+    private var headerTitleKey: String {
+        isAlarm
+            ? "system_schedule.confirm.alarm.action"
+            : "system_schedule.confirm.reminder.action"
     }
 
     private var disclosureKey: String {
-        confirmation.request.kind == .alarm
+        isAlarm
             ? "system_schedule.confirm.alarm.disclosure"
             : "system_schedule.confirm.reminder.disclosure"
     }
 
     private var actionKey: String {
-        confirmation.request.kind == .alarm
+        isAlarm
             ? "system_schedule.confirm.alarm.action"
             : "system_schedule.confirm.reminder.action"
     }
 
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.28)
-                .ignoresSafeArea()
+    private var iconTint: Color {
+        isAlarm ? .orange : .cyan
+    }
 
-            GeometryReader { geometry in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        HStack(spacing: 12) {
-                            Image(
-                                systemName: confirmation.request.kind == .alarm
-                                    ? "alarm.fill"
-                                    : "checklist"
-                            )
-                            .font(.title2)
-                            .foregroundStyle(.tint)
-                            Text(LocalizedStringKey(titleKey))
-                                .font(.title3.weight(.semibold))
-                                .accessibilityFocused($titleIsFocused)
-                        }
-
-                        Text(confirmation.request.title)
-                            .font(.headline)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        VStack(spacing: 10) {
-                            SystemScheduleDetailRow(
-                                label: "system_schedule.confirm.type",
-                                value: NSLocalizedString(kindKey, comment: "")
-                            )
-                            SystemScheduleDetailRow(
-                                label: "system_schedule.confirm.when",
-                                value: systemScheduleDateTimeText(
-                                    confirmation.request.fireAt,
-                                    timeZoneIdentifier:
-                                        confirmation.request.timeZoneIdentifier
-                                )
-                            )
-                            SystemScheduleDetailRow(
-                                label: "system_schedule.confirm.time_zone",
-                                value: confirmation.request.timeZoneIdentifier
-                            )
-                            SystemScheduleDetailRow(
-                                label: "system_schedule.confirm.instance",
-                                value: confirmation.instanceName
-                            )
-                            if confirmation.request.hasSession {
-                                SystemScheduleDetailRow(
-                                    label: "system_schedule.confirm.session",
-                                    value: confirmation.request.sessionID,
-                                    monospaced: true
-                                )
-                            }
-                        }
-
-                        Text(LocalizedStringKey(disclosureKey))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if confirmation.isSubmitting {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                Text("system_schedule.confirm.submitting")
-                                    .font(.subheadline.weight(.medium))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .accessibilityIdentifier(
-                                "system-schedule-submitting"
-                            )
-                        } else {
-                            HStack(spacing: 12) {
-                                Button("common.cancel", action: cancel)
-                                    .buttonStyle(.bordered)
-                                    .frame(maxWidth: .infinity)
-                                    .accessibilityIdentifier(
-                                        "system-schedule-cancel"
-                                    )
-                                Button(action: confirm) {
-                                    Text(LocalizedStringKey(actionKey))
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .foregroundStyle(AvibeStyle.onAccent)
-                                .accessibilityIdentifier(
-                                    "system-schedule-confirm"
-                                )
-                            }
-                            .controlSize(.large)
-                        }
-                    }
-                    .padding(22)
+    private var sheetDragGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                guard canDefer else { return }
+                dragOffset = max(0, value.translation.height)
+            }
+            .onEnded { value in
+                guard canDefer else {
+                    dragOffset = 0
+                    return
                 }
-                .scrollBounceBehavior(.basedOnSize)
+                if value.translation.height > 72 || value.predictedEndTranslation.height > 140 {
+                    dragOffset = 0
+                    deferConfirmation()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        dragOffset = 0
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func declineButton(fullWidth: Bool) -> some View {
+        Button(action: cancel) {
+            Text("system_schedule.confirm.decline")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
                 .frame(
-                    maxWidth: 380,
-                    maxHeight: max(0, geometry.size.height - 40)
+                    minWidth: fullWidth ? nil : 96,
+                    maxWidth: fullWidth ? .infinity : nil,
+                    minHeight: 48,
+                    maxHeight: .infinity
                 )
                 .background(
-                    Color(uiColor: .systemBackground),
-                    in: RoundedRectangle(
-                        cornerRadius: 20,
+                    Color(uiColor: .secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("system-schedule-cancel")
+    }
+
+    @ViewBuilder
+    private var confirmButton: some View {
+        Button(action: confirm) {
+            Text(LocalizedStringKey(actionKey))
+                .font(.body.weight(.semibold))
+                .foregroundStyle(AvibeStyle.onAccent)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 48, maxHeight: .infinity)
+                .background(
+                    AvibeStyle.accent,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("system-schedule-confirm")
+    }
+
+    @ViewBuilder
+    private func sheetBody(hero: SystemScheduleHeroDisplay) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(iconTint.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: isAlarm ? "alarm.fill" : "checklist")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(iconTint)
+                }
+                Text(LocalizedStringKey(headerTitleKey))
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityFocused($titleIsFocused)
+                Spacer(minLength: 8)
+                if canDefer {
+                    Button(action: deferConfirmation) {
+                        Text("system_schedule.confirm.later")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Color(uiColor: .secondarySystemBackground),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("system-schedule-defer")
+                }
+            }
+
+            HStack(alignment: .lastTextBaseline, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(hero.timeText)
+                        .font(.system(size: 44, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Text(hero.dateText)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if let badge = hero.crossTimeZoneBadge {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.caption2.weight(.semibold))
+                        Text(badge)
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.orange.opacity(0.12), in: Capsule())
+                    .overlay(
+                        Capsule().stroke(.orange.opacity(0.35), lineWidth: 1)
+                    )
+                }
+            }
+            .padding(.top, 18)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(confirmation.request.title)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(AvibeStyle.accent)
+                        .frame(width: 6, height: 6)
+                    Text(
+                        String.localizedStringWithFormat(
+                            String(localized: "system_schedule.confirm.from_instance"),
+                            confirmation.instanceName
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(
+                Color(uiColor: .secondarySystemBackground),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .padding(.top, 18)
+
+            Text(LocalizedStringKey(disclosureKey))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
+
+            Group {
+                if confirmation.isSubmitting {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(AvibeStyle.onAccent)
+                        Text("system_schedule.confirm.submitting")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(AvibeStyle.onAccent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(
+                        AvibeStyle.accent.opacity(0.85),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .accessibilityIdentifier("system-schedule-submitting")
+                } else if dynamicTypeSize.isAccessibilitySize {
+                    VStack(spacing: 10) {
+                        confirmButton
+                        declineButton(fullWidth: true)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        declineButton(fullWidth: false)
+                        confirmButton
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.top, 16)
+        }
+    }
+
+    var body: some View {
+        let hero = SystemScheduleHeroDisplay.make(
+            fireAt: confirmation.request.fireAt,
+            timeZoneIdentifier: confirmation.request.timeZoneIdentifier,
+            now: now
+        )
+
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    if canDefer {
+                        deferConfirmation()
+                    }
+                }
+
+            GeometryReader { geometry in
+                VStack(alignment: .leading, spacing: 0) {
+                    if confirmation.canDefer {
+                        Capsule()
+                            .fill(Color.secondary.opacity(confirmation.isSubmitting ? 0.18 : 0.35))
+                            .frame(width: 40, height: 5)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 10)
+                            .padding(.bottom, 14)
+                            .contentShape(Rectangle())
+                            .gesture(sheetDragGesture)
+                    } else {
+                        Spacer().frame(height: 29)
+                    }
+
+                    ViewThatFits(in: .vertical) {
+                        sheetBody(hero: hero)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .gesture(sheetDragGesture)
+                        ScrollView {
+                            sheetBody(hero: hero)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+                .frame(maxWidth: 500)
+                .frame(maxHeight: max(0, geometry.size.height - 20))
+                .background {
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 28,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 28,
                         style: .continuous
                     )
-                )
-                .shadow(color: .black.opacity(0.22), radius: 28, y: 14)
-                .position(
-                    x: geometry.size.width / 2,
-                    y: geometry.size.height / 2
-                )
+                    .fill(Color(uiColor: .systemBackground))
+                    .ignoresSafeArea(edges: .bottom)
+                    .shadow(color: .black.opacity(0.22), radius: 28, y: -8)
+                }
+                .offset(y: max(0, dragOffset))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
-            .padding(.horizontal, 20)
         }
         .accessibilityIdentifier("system-schedule-confirmation")
         .accessibilityAddTraits(.isModal)
@@ -289,36 +512,6 @@ private struct SystemScheduleConfirmationOverlay: View {
             accessibilityAnnouncer.didDismiss()
         }
     }
-}
-
-private struct SystemScheduleDetailRow: View {
-    let label: LocalizedStringKey
-    let value: String
-    var monospaced = false
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(label)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 12)
-            Text(value)
-                .font(monospaced ? .caption.monospaced() : .subheadline)
-                .multilineTextAlignment(.trailing)
-                .lineLimit(3)
-        }
-    }
-}
-
-private func systemScheduleDateTimeText(
-    _ date: Date,
-    timeZoneIdentifier: String
-) -> String {
-    let formatter = DateFormatter()
-    formatter.locale = .current
-    formatter.timeZone = TimeZone(identifier: timeZoneIdentifier)
-    formatter.dateStyle = .full
-    formatter.timeStyle = .medium
-    return formatter.string(from: date)
 }
 
 private struct BrowserScreen: View {

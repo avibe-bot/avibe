@@ -24,6 +24,7 @@ export const settlingMeter = [
 const byPhase: Partial<Record<HoldPhase, readonly number[]>> = {
   listening: quietMeter,
   recording: speakingMeter,
+  locked: speakingMeter,
   armed: armedMeter,
   settling: settlingMeter,
 };

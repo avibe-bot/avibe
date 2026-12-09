@@ -1077,6 +1077,198 @@ test('long names, roles, and Agent descriptions keep the Bot dialog at its width
   expect(denied).toEqual([]);
 });
 
+// ui/design: agents/bots-redesign/no-model-1100: when a Bot has no model selected, its
+// Main and "No model selected" chips must stay inside the Bot card without colliding
+// with each other or the neighbouring "Add a Bot" card across desktop widths (1024-1400 px),
+// while phone width keeps its single-row layout.
+test('Bot card chips stay inside the card and clear Add a Bot from 1024 to 1400 px', async ({ page }) => {
+  const noModelAgents = AGENTS
+    .filter((agent) => agent.name === 'main' || agent.name === 'vibey' || agent.name === 'reviewer')
+    .map((agent) => (agent.name === 'main' || agent.name === 'vibey' ? { ...agent, model: null, reasoning_effort: null } : agent));
+  const { denied } = await serveBots(page, 'en', [MAIN]);
+  await page.route(
+    (url) => url.pathname === '/api/agents',
+    (route) => route.fulfill({ json: { ok: true, agents: noModelAgents, default_agent_name: 'vibey' } }),
+  );
+  for (const agent of noModelAgents) {
+    await page.route(`**/api/agents/${agent.name}`, (route) => route.fulfill({ json: {
+      ok: true,
+      agent: { ...agent, display_name: agent.name, archived_at: null, updated_at: ago(60), system_prompt: null, metadata: {}, created_at: ago(600) },
+    } }));
+  }
+  await page.route(
+    (url) => url.pathname === '/api/models/agents',
+    (route) => route.fulfill({ json: {
+      agents: [{
+        backend: 'vibey',
+        cli_present: false,
+        mode: 'hub',
+        menu_kind: 'fixed',
+        named_agents: [
+          { name: 'main', effective_model_id: null, supply_status: null },
+          { name: 'vibey', effective_model_id: null, supply_status: null },
+        ],
+      }],
+    } }),
+  );
+
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await open(page, '/agents?agent=vibey', { lang: 'en', theme: 'light' });
+
+  const mainContent = page.getByRole('main');
+  const botCard = mainContent.getByRole('button', { name: /Vibey.*Main.*No model selected/ });
+  const addBotCard = mainContent.getByRole('button', { name: 'Add a Bot' });
+  await expect(botCard).toBeVisible();
+  await expect(addBotCard).toBeVisible();
+  await expect(mainContent.locator('aside')).toBeVisible();
+
+  type Rect = { left: number; right: number; top: number; bottom: number; width: number; height: number };
+  const overlaps = (a: Rect, b: Rect) =>
+    a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+  const inside = (inner: Rect, outer: Rect) =>
+    inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5
+    && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+
+  const measure = async () => {
+    const cardRect = await botCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const addRect = await addBotCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const nameRect = await botCard.getByText('Vibey', { exact: true }).evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const mainChip = await botCard.getByText('Main', { exact: true }).evaluate((el) => {
+      const chip = el.closest('.rounded-full') ?? el;
+      const r = chip.getBoundingClientRect();
+      return {
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        truncated: el.scrollWidth > el.clientWidth + 1,
+      };
+    });
+    const missingChip = await botCard.getByText('No model selected', { exact: true }).evaluate((el) => {
+      const chip = el.closest('.rounded-full') ?? el;
+      const r = chip.getBoundingClientRect();
+      return {
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        truncated: el.scrollWidth > el.clientWidth + 1,
+      };
+    });
+    return {
+      cardRect,
+      addRect,
+      nameRect,
+      mainChipRect: mainChip.rect,
+      missingChipRect: missingChip.rect,
+      mainTruncated: mainChip.truncated,
+      missingTruncated: missingChip.truncated,
+    };
+  };
+
+  // Truncated Bot name/role and chips expose full copy through title attributes.
+  await expect(botCard.getByText('Vibey', { exact: true })).toHaveAttribute('title', 'Vibey');
+  await expect(botCard.locator('span.text-muted')).toHaveAttribute('title', /\S+/);
+  await expect(botCard.getByText('Main', { exact: true }).locator('xpath=ancestor-or-self::*[contains(@class,"rounded-full")][1]')).toHaveAttribute('title', 'Main');
+  await expect(botCard.getByText('No model selected', { exact: true })).toHaveAttribute('title', 'No model selected');
+
+  for (const width of [1024, 1100, 1200, 1280, 1400]) {
+    await page.setViewportSize({ width, height: 900 });
+    const { cardRect, addRect, nameRect, mainChipRect, missingChipRect, mainTruncated, missingTruncated } = await measure();
+    expect(nameRect.width, `Bot name collapsed at ${width}px`).toBeGreaterThan(20);
+    expect(inside(nameRect, cardRect), `Bot name overflowed card at ${width}px`).toBe(true);
+    expect(inside(mainChipRect, cardRect), `Main chip overflowed card at ${width}px`).toBe(true);
+    expect(inside(missingChipRect, cardRect), `No model selected chip overflowed card at ${width}px`).toBe(true);
+    expect(overlaps(mainChipRect, missingChipRect), `Chips overlapped at ${width}px`).toBe(false);
+    expect(overlaps(missingChipRect, addRect), `No model selected chip overlapped Add a Bot at ${width}px`).toBe(false);
+    expect(overlaps(mainChipRect, addRect), `Main chip overlapped Add a Bot at ${width}px`).toBe(false);
+    expect(missingTruncated, `No model selected chip truncated at ${width}px`).toBe(false);
+    if (width >= 1100) expect(mainTruncated, `Main chip truncated at ${width}px`).toBe(false);
+  }
+
+  // Phone width keeps the warning chip beside the Bot name on one row.
+  await page.setViewportSize(PHONE);
+  await open(page, '/agents', { lang: 'en', theme: 'light' });
+  await expect(botCard).toBeVisible();
+  const { cardRect, addRect, nameRect, mainChipRect, missingChipRect } = await measure();
+  expect(inside(mainChipRect, cardRect), 'Main chip overflowed card on phone').toBe(true);
+  expect(inside(missingChipRect, cardRect), 'No model selected chip overflowed card on phone').toBe(true);
+  expect(overlaps(mainChipRect, missingChipRect), 'Chips overlapped on phone').toBe(false);
+  expect(overlaps(missingChipRect, addRect), 'Chip overlapped Add a Bot on phone').toBe(false);
+  expect(missingChipRect.left, 'Phone keeps No model selected to the right of Main').toBeGreaterThan(mainChipRect.right);
+  expect(Math.abs((missingChipRect.top + missingChipRect.bottom) / 2 - (cardRect.top + cardRect.bottom) / 2)).toBeLessThan(8);
+  expect(nameRect.width).toBeGreaterThan(20);
+
+  // A long Chinese Bot name and role also keep their chip inside the card and expose full titles.
+  const longZhBot: FixtureBot = {
+    handle: 'cso',
+    display_name: '首席安全与合规审查伙伴',
+    avatar: { kind: 'emoji', emoji: '🛡️', hue: 200 },
+    role: '负责依赖与权限的安全审计并每周汇报',
+  };
+  await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: [MAIN, longZhBot].map((bot) => payload(bot)) } }));
+  await page.route(
+    (url) => url.pathname === '/api/models/agents',
+    (route) => route.fulfill({ json: {
+      agents: [{
+        backend: 'vibey',
+        cli_present: false,
+        mode: 'hub',
+        menu_kind: 'fixed',
+        named_agents: [
+          { name: 'main', effective_model_id: null, supply_status: null },
+          { name: 'cso', effective_model_id: null, supply_status: null },
+          { name: 'vibey', effective_model_id: null, supply_status: null },
+        ],
+      }],
+    } }),
+  );
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await open(page, '/agents?agent=vibey', { lang: 'en', theme: 'light' });
+  const zhCard = mainContent.getByRole('button', { name: /首席安全与合规审查伙伴.*No model selected/ });
+  await expect(zhCard).toBeVisible();
+  await expect(addBotCard).toBeVisible();
+  await expect(mainContent.locator('aside')).toBeVisible();
+  await expect(zhCard.getByText(longZhBot.display_name, { exact: true })).toHaveAttribute('title', longZhBot.display_name);
+  await expect(zhCard.getByText(longZhBot.role, { exact: true })).toHaveAttribute('title', longZhBot.role);
+  for (const width of [1024, 1100]) {
+    await page.setViewportSize({ width, height: 900 });
+    const zhBox = await zhCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const mainBox = await botCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const zhAddBox = await addBotCard.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const zhNameRect = await zhCard.getByText(longZhBot.display_name, { exact: true }).evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    });
+    const zhMissing = await zhCard.getByText('No model selected', { exact: true }).evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+        truncated: el.scrollWidth > el.clientWidth + 1,
+      };
+    });
+    expect(zhNameRect.width, `Chinese Bot name collapsed at ${width}px`).toBeGreaterThan(20);
+    expect(inside(zhNameRect, zhBox), `Chinese Bot name overflowed card at ${width}px`).toBe(true);
+    expect(inside(zhMissing.rect, zhBox), `Chinese Bot chip overflowed card at ${width}px`).toBe(true);
+    expect(overlaps(zhMissing.rect, mainBox), `Chinese Bot chip overlapped Main Bot at ${width}px`).toBe(false);
+    expect(overlaps(zhMissing.rect, zhAddBox), `Chinese Bot chip overlapped Add a Bot at ${width}px`).toBe(false);
+    expect(zhMissing.truncated, `Chinese Bot chip truncated at ${width}px`).toBe(false);
+  }
+  expect(denied).toEqual([]);
+});
+
 // The browser half of the server's Bot-removal contract (docs/plans/bots.md D1):
 // once a Bot is removed its Session is hidden, so every open tab drops it from
 // the Inbox and badges the server's number, without a reload. The fixture is the

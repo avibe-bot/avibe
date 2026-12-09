@@ -25,13 +25,14 @@ def _arguments(request: ControlRequest) -> Namespace:
         "auth": "", "url": "", "method": "GET", "header": None,
         "body_b64": None, "input_error": None, "session_id": None,
         "caller_pid": None, "approval_wait": None, "no_approval_wait": False,
+        "provision_request_id": None,
     }
     if request.operation == "vault.fetch.await":
         defaults = {"request_id": "", "timeout": 0.0, "session_id": None}
     if request.arguments.keys() - defaults.keys():
         raise ValueError("Unknown Vault fetch arguments")
     values = {**defaults, **request.arguments}
-    for key in ("auth", "url", "method", "body_b64", "session_id", "request_id"):
+    for key in ("auth", "url", "method", "body_b64", "session_id", "request_id", "provision_request_id"):
         if key in values and values[key] is not None and not isinstance(values[key], str):
             raise ValueError("Invalid Vault fetch arguments")
     for key in ("approval_wait", "timeout"):
@@ -66,6 +67,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
     if args.input_error is not None:
         return result(args.input_error, execution="not_executed")
     name = args.auth
+    provision_request_id = getattr(args, "provision_request_id", None)
     grant = one_shot_grant = None
     handoff_started = False
     requester = {"source": "cli", "pid": args.caller_pid}
@@ -76,25 +78,34 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         headers = cli._parse_headers(args.header)
         method = cli._vault_fetch_method(args.method)
         host = cli._vault_fetch_host(args.url)
-        with engine.connect() as conn:
-            record_meta = vault_service.get_secret_record_meta(conn, name)
+        with engine.connect() as conn, conn.begin_nested():
+            if provision_request_id is not None:
+                vault_service.require_temporary_provision_deliveries(conn, [provision_request_id], [name], mode="fetch")
+            record_meta = vault_service.get_secret_record_meta(
+                conn, name, delivery_mode="fetch", include_temporary_binding=True,
+            )
+        provision_request_id = record_meta.get("temporary_request_id")
         name = str(record_meta["record_name"])
         request = cli._build_vault_fetch_request(
             engine, name=name, url=args.url, host=host, method=method,
-            headers=headers, body=args.body, help_command=HELP,
+            headers=headers, body=args.body, help_command=HELP, record_meta=record_meta,
         )
         delivery = {"mode": "fetch", "host": host, "method": method}
+        if provision_request_id is not None:
+            delivery["temporary_provision_request_ids"] = [provision_request_id]
         if args.session_id:
             delivery["session_id"] = args.session_id
         approval_wait = cli._vault_approval_wait_seconds(args, help_command=HELP)
         grant, one_shot_grant, captured = cli._resolve_single_vault_delivery(
             engine, name, requester=requester, delivery=delivery, purpose="fetch",
+            provision_request_id=provision_request_id,
         )
         request = cli._build_vault_fetch_request(
             engine, name=name, url=args.url, host=host, method=method,
             headers=headers, body=args.body, help_command=HELP, record_meta=captured.metadata,
         )
         sealed = captured.envelope
+        cli._check_vault_temporary_handoff(engine, [captured.identity], mode="fetch")
         handoff_started = True
         if grant is not None:
             response = api.avault_agent_deliver_fetch(
@@ -146,7 +157,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                 (vault_service.FieldsNotSupportedError, "fields_not_supported"),
                 (vault_service.UnsupportedProtectionError, "protected_tier_unavailable"),
             )
-            error = exc
+            error = cli._vault_expired_error(engine, exc, help_command=HELP) if isinstance(exc, vault_service.SecretExpiredError) else exc
             for error_type, code in codes:
                 if isinstance(exc, error_type):
                     text = f"secret '{args.auth}' not found" if code == "secret_not_found" else str(exc)
@@ -161,6 +172,8 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             and approval_wait > 0
         ):
             response["approval"] = {"auth": name, "request_id": exc.details["request_id"], "timeout": approval_wait}
+            if provision_request_id is not None:
+                response["approval"]["provision_request_id"] = provision_request_id
         if execution == "execution_unknown":
             payload["execution"] = execution
             payload.setdefault("hint", "The request may have executed. Do not retry blindly.")

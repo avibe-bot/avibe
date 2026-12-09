@@ -367,11 +367,136 @@ final class HealthDataReaderTests: XCTestCase {
         XCTAssertTrue(rows[0]["value"] is NSNull)
         XCTAssertTrue(rows[0]["latest_sample_end_at"] is NSNull)
         XCTAssertEqual(rows[1]["availability"] as? String, "ok")
-        XCTAssertEqual(try value(rows[1])["count"] as? Double, 0)
+        XCTAssertEqual(try value(rows[1])["count"] as? Int64, 0)
         XCTAssertEqual(rows[1]["latest_sample_end_at"] as? String, "2026-11-18T02:42:00Z")
         XCTAssertEqual(rows[1]["timezone"] as? String, "Asia/Shanghai")
         XCTAssertEqual(rows[0]["closed"] as? Bool, true)
         XCTAssertEqual(rows[1]["closed"] as? Bool, false)
+    }
+
+    // Observable contract: fractional HealthKit step sums (midnight splits /
+    // merged sources) serialize as whole integer counts matching the server contract
+    // (half-to-even rounding).
+    // Credible regression: raw Double serializes with decimals and fails server 422,
+    // or .5 tie-breaking diverges from server `round()`.
+    func testFractionalStepSumsRoundToWholeIntegerCounts() throws {
+        let aggregation = try window(days: 5)
+        let end = date("2026-11-18T00:05:00+08:00")
+        let rows = aggregation.steps([
+            aggregation.days[0].start: .init(value: 4812.375, latestSampleEnd: end),
+            aggregation.days[1].start: .init(value: 4812.5, latestSampleEnd: end),
+            aggregation.days[2].start: .init(value: 4813.5, latestSampleEnd: end),
+            aggregation.days[3].start: .init(value: 4812.6, latestSampleEnd: end),
+            aggregation.days[4].start: .init(value: Double.nan, latestSampleEnd: end),
+        ], queriedAt: aggregation.now)
+        XCTAssertEqual(try value(rows[0])["count"] as? Int64, 4812)
+        XCTAssertEqual(try value(rows[1])["count"] as? Int64, 4812)
+        XCTAssertEqual(try value(rows[2])["count"] as? Int64, 4814)
+        XCTAssertEqual(try value(rows[3])["count"] as? Int64, 4813)
+        XCTAssertEqual(rows[4]["availability"] as? String, "empty")
+        XCTAssertTrue(rows[4]["value"] is NSNull)
+        XCTAssertTrue(rows[4]["latest_sample_end_at"] is NSNull)
+        let encoded = try XCTUnwrap(String(
+            data: try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys]),
+            encoding: .utf8
+        ))
+        XCTAssertTrue(encoded.contains("\"count\":4812"), encoded)
+        XCTAssertTrue(encoded.contains("\"count\":4813"), encoded)
+        XCTAssertTrue(encoded.contains("\"count\":4814"), encoded)
+        XCTAssertFalse(encoded.contains("4812.375"), encoded)
+        XCTAssertFalse(encoded.contains("4812.5"), encoded)
+        XCTAssertFalse(encoded.contains("4813.5"), encoded)
+        XCTAssertFalse(encoded.contains("4812.6"), encoded)
+    }
+
+    // Observable contract: the App's own upload for real-phone shapes of all
+    // seven metrics (fractional sums, steps split at midnight, two sources, an
+    // empty and a very large day), built by its aggregation and serialised by
+    // its outbox, is the checked-in fixture that `tests/test_mobile_health.py`
+    // passes through the instance's contract. The fixture is the contract
+    // between the two languages.
+    // Credible regression: the App's output drifts from what the instance
+    // accepts while each side's own tests pass (1.0 (78.1) sent fractional steps).
+    func testARealShapedUploadIsTheCheckedInContractFixture() throws {
+        let aggregation = try window(days: 5)
+        let now = aggregation.now
+        let d = aggregation.days.map(\.start)
+        func q(_ value: Double, _ latest: String) -> HealthDayAggregation.Quantity {
+            .init(value: value, latestSampleEnd: date(latest))
+        }
+        func run(_ start: Date, seconds: TimeInterval, kcal: Double, meters: Double) -> HKWorkout {
+            HKWorkout(activityType: .running, start: start, end: start.addingTimeInterval(seconds), duration: seconds,
+                      totalEnergyBurned: HKQuantity(unit: .kilocalorie(), doubleValue: kcal),
+                      totalDistance: HKQuantity(unit: .meter(), doubleValue: meters), metadata: nil)
+        }
+        func resting(_ time: String, _ bpm: Double) -> HKQuantitySample {
+            HKQuantitySample(type: HKQuantityType(.restingHeartRate),
+                             quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: bpm),
+                             start: date(time), end: date(time))
+        }
+        let largeDay = date("2026-11-14T06:00:00+08:00")
+        let workouts = (0..<12).map { run(largeDay.addingTimeInterval(Double($0) * 75 * 60), seconds: 3330, kcal: 380.25, meters: 8402.75) }
+            + [run(date("2026-11-16T07:00:00+08:00"), seconds: 2550, kcal: 402.5, meters: 6012.5),
+               HKWorkout(activityType: .walking, start: date("2026-11-16T18:00:00+08:00"), end: date("2026-11-16T18:30:00+08:00"))]
+        let results: [String: Result<[[String: Any]], Error>] = [
+            // Day 15 is empty for every metric.
+            "steps": .success(aggregation.steps([
+                d[0]: q(98765.5, "2026-11-14T21:00:00+08:00"),
+                // A walk across midnight plus two overlapping devices.
+                d[2]: q(3284.6875, "2026-11-16T09:30:00+08:00"),
+                d[3]: q(4320.5, "2026-11-17T10:30:00+08:00"),
+                d[4]: q(1234.4999, "2026-11-18T11:45:00+08:00"),
+            ], queriedAt: now)),
+            "activity": .success(aggregation.activity(exercise: [
+                d[0]: q(312.5, "2026-11-14T20:40:30+08:00"),
+                d[2]: q(42.5, "2026-11-16T07:42:30+08:00"),
+                d[3]: q(0, "2026-11-17T10:00:00+08:00"),
+            ], energy: [
+                d[0]: q(2875.125, "2026-11-14T21:00:00+08:00"),
+                d[2]: q(312.75, "2026-11-16T07:42:00+08:00"),
+                d[3]: q(55.5, "2026-11-17T18:00:00+08:00"),
+                d[4]: q(120.25, "2026-11-18T11:00:00+08:00"),
+            ], queriedAt: now)),
+            "workouts": .success(aggregation.workouts(workouts, queriedAt: now)),
+            "sleep": .success(aggregation.sleep([
+                sleep("2026-11-13T20:00:00+08:00", "2026-11-14T04:30:00+08:00", .asleepCore),
+                sleep("2026-11-14T04:30:00+08:00", "2026-11-14T04:45:00+08:00", .awake),
+                sleep("2026-11-14T04:45:00+08:00", "2026-11-14T09:05:00+08:00", .asleepREM),
+                sleep("2026-11-15T23:30:00+08:00", "2026-11-16T06:15:00+08:00", .asleepDeep),
+                sleep("2026-11-15T23:00:00+08:00", "2026-11-16T05:00:00+08:00", .asleepCore, source: "ring"),
+                sleep("2026-11-15T22:45:00+08:00", "2026-11-16T06:30:00+08:00", .inBed, source: "phone"),
+                sleep("2026-11-16T23:10:00+08:00", "2026-11-17T06:40:00+08:00", .asleepUnspecified, source: "phone"),
+                sleep("2026-11-17T13:00:00+08:00", "2026-11-17T13:20:30+08:00", .asleepCore),
+                sleep("2026-11-17T23:00:00+08:00", "2026-11-18T07:00:00+08:00", .asleepCore),
+            ], queriedAt: now)),
+            "heart_rate": .success(aggregation.heart("heart_rate", statistics: [
+                d[0]: .init(minimum: 52.5, average: 88.125, maximum: 124.5, latest: date("2026-11-14T23:55:00+08:00")),
+                d[2]: .init(minimum: 61.5, average: 94.1875, maximum: 148.75, latest: date("2026-11-16T12:00:00+08:00")),
+                d[3]: .init(minimum: 58, average: 71.25, maximum: 102, latest: date("2026-11-17T21:30:00+08:00")),
+                d[4]: .init(minimum: 60.5, average: 66.75, maximum: 80.25, latest: date("2026-11-18T11:50:00+08:00")),
+            ], queriedAt: now)),
+            "resting_heart_rate": .success(aggregation.restingHeartRate([
+                resting("2026-11-14T08:00:00+08:00", 49.5),
+                // Two sources' estimates on one day: the latest one.
+                resting("2026-11-16T07:00:00+08:00", 57.25), resting("2026-11-16T09:00:00+08:00", 58.5),
+                resting("2026-11-17T08:30:00+08:00", 55),
+            ], queriedAt: now)),
+            "hrv": .success(aggregation.heart("hrv", statistics: [
+                d[0]: .init(minimum: nil, average: 35.625, maximum: nil, latest: date("2026-11-14T03:00:00+08:00")),
+                d[2]: .init(minimum: nil, average: 39.9375, maximum: nil, latest: date("2026-11-16T04:00:00+08:00")),
+                d[4]: .init(minimum: nil, average: 44.5, maximum: nil, latest: date("2026-11-18T05:00:00+08:00")),
+            ], queriedAt: now)),
+        ]
+        let upload = aggregation.window(results: results, computedAt: now, metrics: HealthQueryWindow.metrics)
+        // Serialised as it is sent: through the outbox's own writer.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outbox = try HealthDeviceStore(directory: directory)
+        let sent = try Data(contentsOf: outbox.file(try outbox.enqueue(upload.payload(sequence: 1))))
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "mobile_health_real_shaped_upload", withExtension: "json"))
+        let expected = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? NSDictionary)
+        let actual = try XCTUnwrap(JSONSerialization.jsonObject(with: sent) as? NSDictionary)
+        XCTAssertEqual(actual, expected, String(decoding: sent, as: UTF8.self))
     }
 
     func testActivityRequiresBothQuantitiesAndUsesTheirRealLatestSampleEnd() throws {

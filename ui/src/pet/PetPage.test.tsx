@@ -476,7 +476,7 @@ describe('PetPage Vibey conversation', () => {
       session_id: 'ses_main', builtin: true, hide_details: true,
     };
     const bots = {
-      enabled: true, bots: [mainBot], loaded: true, listed: true, mainBot, statusBySession: {},
+      enabled: true, canManage: true, bots: [mainBot], loaded: true, listed: true, mainBot, limit: null, atLimit: false, statusBySession: {},
       botForSession: (id: string | null | undefined) => (id === 'ses_main' ? mainBot : undefined),
       botForAgent: () => undefined, botForHandle: () => undefined, displayName: () => 'Vibey',
       afterWrite: async () => undefined, holdOrder: () => () => undefined, setHideDetails: async () => false,

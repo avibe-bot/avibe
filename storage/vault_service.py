@@ -48,11 +48,18 @@ from storage.models import (
     vault_operation_challenges,
     vault_requests,
     vault_secrets,
+    vault_temporary_lifetimes,
     message_deliveries,
     session_turns,
 )
 from storage.vault_addresses import derive_addresses
 from storage.vault_crypto import Sealed
+from storage.vault_temporary import MAX_TEMPORARY_MINUTES, MIN_TEMPORARY_MINUTES
+
+_TEMPORARY_PROVISION_TYPE = "temporary_provision"
+_PROVISION_TYPES = ("provision", _TEMPORARY_PROVISION_TYPE)
+_TEMPORARY_FIELDS_MARKER = "temporary_v1"
+
 logger = logging.getLogger(__name__)
 
 SKILL_TAG_PREFIX = "skill:"
@@ -135,6 +142,8 @@ class DeliveryIdentity:
     name: str
     field: str
     access_snapshot: dict[str, Any] | None
+    expires_at: str | None = None
+    provision_request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +245,26 @@ class SecretNameCaseConflictError(VaultServiceError):
 
 class SecretNotFoundError(VaultServiceError):
     pass
+
+
+class SecretExpiredError(VaultServiceError):
+    code = "secret_expired"
+
+    def __init__(self, name: str, secret_id: str | None = None):
+        super().__init__(f"temporary secret '{name}' expired")
+        self.secret_id = secret_id
+
+
+class TemporarySecretImmutableError(VaultServiceError):
+    code = "temporary_secret_immutable"
+
+
+class TemporarySecretDeliveryError(VaultServiceError):
+    code = "temporary_secret_delivery_forbidden"
+
+
+class TemporarySecretReleaseError(VaultServiceError):
+    code = "temporary_secret_release_forbidden"
 
 
 class VaultSecretAccessError(VaultServiceError):
@@ -647,7 +676,7 @@ def _find_pending_provision_name_case_insensitive(conn: Connection, name: str) -
     return conn.execute(
         select(vault_requests.c.secret_name)
         .where(
-            vault_requests.c.request_type == "provision",
+            vault_requests.c.request_type.in_(_PROVISION_TYPES),
             vault_requests.c.status == "pending",
             func.lower(vault_requests.c.secret_name) == _secret_name_case_key(name),
         )
@@ -669,7 +698,7 @@ def _preflight_secret_create_name(
     provision_row: dict[str, Any] | None = None
     if provision_request_id:
         provision_row = _load_request_row(conn, provision_request_id)
-        if provision_row.get("request_type") != "provision":
+        if provision_row.get("request_type") not in _PROVISION_TYPES:
             raise InvalidRequestError("secret create must complete a provision request")
         if provision_row.get("secret_name") != name:
             raise InvalidRequestError("provision request secret name does not match")
@@ -682,9 +711,34 @@ def _preflight_secret_create_name(
     pending_name = _find_pending_provision_name_case_insensitive(conn, name)
     if pending_name is not None and pending_name != name:
         raise SecretNameCaseConflictError(name, pending_name)
+    pending_temporary = _pending_temporary_request_id(conn, name)
+    if pending_temporary is not None and pending_temporary != provision_request_id:
+        raise InvalidRequestError("temporary secret must be saved through its request")
     if existing_secret:
         raise SecretExistsError(name)
     return provision_row, bool(existing_secret)
+
+
+def _pending_temporary_request_id(conn: Connection, name: str) -> str | None:
+    return conn.execute(select(vault_requests.c.id).where(
+        vault_requests.c.secret_name == name,
+        vault_requests.c.request_type == _TEMPORARY_PROVISION_TYPE,
+        vault_requests.c.status == "pending",
+    ).limit(1)).scalar_one_or_none()
+
+
+def is_temporary_provision(conn: Connection, request_id: str) -> bool:
+    return conn.execute(select(vault_requests.c.request_type).where(
+        vault_requests.c.id == request_id,
+    )).scalar_one_or_none() == _TEMPORARY_PROVISION_TYPE
+
+
+def _requested_temporary_minutes(row: dict[str, Any]) -> int:
+    delivery = _loads(row.get("delivery"))
+    minutes = delivery.get("temporary_minutes") if isinstance(delivery, dict) else None
+    if type(minutes) is not int or not MIN_TEMPORARY_MINUTES <= minutes <= MAX_TEMPORARY_MINUTES:
+        raise InvalidRequestError("temporary request has invalid lifetime")
+    return minutes
 
 
 def preflight_secret_create(
@@ -744,10 +798,13 @@ def _extra_field_rows(row: dict[str, Any] | None, *, strict: bool = False) -> li
     Default-record reads remain available when extras are corrupt. Any caller
     that writes fields or needs an extra record must fail closed instead.
     """
-    if not row or row.get("fields") is None:
+    raw_fields = row.get("fields") if row else None
+    if row and _is_temporary(row):
+        raw_fields = _temporary_metadata(row).get("fields")
+    if raw_fields is None:
         return []
     try:
-        raw = json.loads(row["fields"])
+        raw = json.loads(raw_fields)
         if not isinstance(raw, list) or len(raw) >= MAX_SECRET_FIELDS:
             raise ValueError("invalid field array")
         seen = {_default_field_name(row)}
@@ -805,13 +862,22 @@ def _record_entries(row: dict[str, Any], *, strict: bool = False) -> list[dict[s
     return entries
 
 
-def _resolve_record_ref(conn: Connection, ref: str, *, user_context: Any = None) -> tuple[dict[str, Any], dict[str, Any]]:
+def _resolve_record_ref(
+    conn: Connection, ref: str, *, user_context: Any = None, delivery_mode: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     raw = str(ref or "").strip()
     parts = raw.split(".", 1)
     secret_name = parts[0]
     if not vault_crypto.is_valid_secret_name(secret_name):
         raise InvalidSecretNameError(secret_name)
-    row = require_secret_access(conn, secret_name, user_context=user_context)
+    try:
+        row = require_secret_access(conn, secret_name, user_context=user_context)
+    except SecretNotFoundError:
+        if delivery_mode in {"run", "fetch"} and _latest_delete_was_expiry(conn, secret_name, user_context):
+            raise SecretExpiredError(secret_name) from None
+        raise
+    if delivery_mode is not None:
+        _check_temporary_delivery(row, delivery_mode)
     field_ref = parts[1] if len(parts) == 2 else None
     default_field = _default_field_name(row)
     if field_ref is not None and row.get("kind") == "keypair":
@@ -844,16 +910,29 @@ def secret_record_names(secret: dict[str, Any]) -> list[str]:
     return result
 
 
-def get_secret_record_meta(conn: Connection, ref: str, *, user_context: Any = None) -> dict[str, Any]:
-    row, entry = _resolve_record_ref(conn, ref, user_context=user_context)
+def get_secret_record_meta(
+    conn: Connection, ref: str, *, user_context: Any = None, delivery_mode: str | None = None,
+    include_temporary_binding: bool = False,
+) -> dict[str, Any]:
+    row, entry = _resolve_record_ref(conn, ref, user_context=user_context, delivery_mode=delivery_mode)
     payload = _meta_payload(row)
+    if include_temporary_binding and _is_temporary(row):
+        payload["temporary_request_id"] = row["temporary_request_id"]
     payload["record_name"] = str(entry["name"])
     payload["field"] = str(entry["field"])
     return payload
 
 
 def require_secret_management(conn: Connection, name: str, *, user_context: Any = None) -> dict[str, Any]:
-    return _require_secret_resource_management(conn, _require_row(conn, name), resolve_resource_access_context(user_context))
+    return _require_editable(_require_secret_resource_management(
+        conn, _require_row(conn, name), resolve_resource_access_context(user_context),
+    ))
+
+
+def _require_editable(row: dict[str, Any]) -> dict[str, Any]:
+    if _is_temporary(row):
+        raise TemporarySecretImmutableError(f"temporary secret '{row['name']}' cannot be edited")
+    return row
 
 
 def _reject_provision_spec_secret_fields(value: Any, *, path: str = "spec") -> None:
@@ -1172,6 +1251,8 @@ def _meta_payload(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
     }
+    if _is_temporary(row):
+        payload.update(temporary=True, expires_at=row["temporary_expires_at"])
     generated = _generated_metadata(row)
     if generated:
         payload["generated"] = generated
@@ -1227,7 +1308,46 @@ def _meta_payload(row: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _has_temporary_fields(row: dict[str, Any]) -> bool:
+    raw = row.get("fields")
+    return isinstance(raw, str) and raw.startswith('{"temporary_v1":')
+
+
+def _is_temporary(row: dict[str, Any]) -> bool:
+    return row.get("temporary_request_id") is not None or _has_temporary_fields(row)
+
+
+_TEMPORARY_PARENT_METADATA = ("tags", "public_meta", "policy")
+
+
+def _temporary_bundle(row: dict[str, Any]) -> dict[str, Any]:
+    stored = _loads(row.get("fields"))
+    bundle = stored.get(_TEMPORARY_FIELDS_MARKER) if isinstance(stored, dict) else None
+    return bundle if isinstance(bundle, dict) else {}
+
+
+def _temporary_parent_matches(row: dict[str, Any]) -> bool:
+    return (
+        bool(row.get("temporary_request_id"))
+        and row.get("temporary_parent_updated_at") == row.get("updated_at")
+        and row.get("kind") == "static" and row.get("protection") == "standard"
+        and all(row.get(key) is None for key in ("ciphertext", "nonce", "wrap_meta"))
+        and _has_temporary_fields(row)
+        # Released metadata writers intentionally do not advance updated_at.
+        and _temporary_bundle(row).get("parent_metadata") == [row.get(key) for key in _TEMPORARY_PARENT_METADATA]
+    )
+
+
+def _temporary_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    return _temporary_bundle(row) if _temporary_parent_matches(row) else {}
+
+
 def _row_sealed(row: dict[str, Any]) -> Sealed:
+    if _is_temporary(row):
+        payload = _temporary_metadata(row)
+        if not all(isinstance(payload.get(key), str) and payload[key] for key in ("ciphertext", "nonce", "wrap_meta")):
+            raise FieldsCorruptError(f"secret {row['name']!r} has a corrupt temporary envelope")
+        row = payload
     return Sealed(ciphertext=row["ciphertext"], nonce=row["nonce"], wrap_meta=row["wrap_meta"])
 
 
@@ -1676,7 +1796,7 @@ def _request_row_payload(
         card = _hydrate_card_unlock_material(conn, row, card, signing_row=signing_row)
     payload = {
         "id": row["id"],
-        "request_type": row["request_type"],
+        "request_type": "provision" if row["request_type"] == _TEMPORARY_PROVISION_TYPE else row["request_type"],
         "secret_name": row.get("secret_name"),
         "requester": _public_requester_payload(requester),
         "delivery": delivery if isinstance(delivery, dict) else delivery,
@@ -1687,6 +1807,8 @@ def _request_row_payload(
         "expires_at": row.get("expires_at"),
         "card": card if isinstance(card, dict) else None,
     }
+    if row["request_type"] == _TEMPORARY_PROVISION_TYPE:
+        payload.update(temporary=True, temporary_minutes=_requested_temporary_minutes(row))
     # Advisory only: do not parse, mutate or add to the signed operation context.
     # The same conditional copy applies to nonce, blockhash and opaque messages.
     if (
@@ -2152,7 +2274,7 @@ def _expire_pending_requests(conn: Connection, *, provision_name: str | None = N
     ).where(vault_requests.c.status == "pending")
     if provision_name is not None:
         query = query.where(
-            vault_requests.c.request_type == "provision",
+            vault_requests.c.request_type.in_(_PROVISION_TYPES),
             func.lower(vault_requests.c.secret_name) == _secret_name_case_key(provision_name),
         )
     for batch in conn.execute(query).mappings().partitions(128):
@@ -2219,9 +2341,22 @@ def provision_field_hint(metadata: dict[str, Any]) -> str:
     return usage + " Tag and skill selectors deliver every field."
 
 
+def temporary_provision_usage(metadata: dict[str, Any], request_id: str) -> str:
+    """Continuation command carries the request identity as well as the human name."""
+    name = str(metadata["name"])
+    if has_named_field_shape(metadata):
+        fields = ", ".join(str(field) for field in metadata["fields"])
+        detail = f" Fields: {fields}; select one with --env {name}.FIELD."
+    else:
+        detail = ""
+    return f" Use `vibe vault run --provision-request-id {request_id} --env {name} -- <command>`.{detail}"
+
+
 def _build_request_callback_message(row: dict[str, Any]) -> str:
     """Agent-facing text delivered to the requesting session when a request resolves."""
     request_type = str(row.get("request_type") or "")
+    if request_type == _TEMPORARY_PROVISION_TYPE:
+        request_type = "provision"
     status = str(row.get("status") or "")
     request_id = str(row.get("id") or "").strip()
     name = str(row.get("secret_name") or "").strip()
@@ -2237,12 +2372,26 @@ def _build_request_callback_message(row: dict[str, Any]) -> str:
         if request_type == "delete":
             return f"The user approved deleting the secret{label}; it has been deleted. Continue the task."
         if request_type == "provision":
-            usage = f" You can use it, e.g. `vibe vault run --env {name} -- <command>`." if name else ""
             current = row.get("provision_secret")
-            if name and isinstance(current, dict) and has_named_field_shape(current):
+            if row.get("request_type") == _TEMPORARY_PROVISION_TYPE:
+                if not isinstance(current, dict):
+                    return f"The temporary secret for Vault request {request_id} is no longer available. Do not use a replacement by name."
+                usage = temporary_provision_usage(current, request_id)
+            elif name and isinstance(current, dict) and has_named_field_shape(current):
                 usage = provision_field_hint(current)
+            else:
+                usage = f" You can use it, e.g. `vibe vault run --env {name} -- <command>`." if name else ""
             return f"The user provided your {subject}; the secret is now available.{usage} Continue the task."
         if request_type == "access":
+            _, delivery = _request_json_payloads(row)
+            pins = delivery.get("temporary_provision_request_ids") if isinstance(delivery, dict) else None
+            if isinstance(pins, list) and pins and all(isinstance(pin, str) and re.fullmatch(r"vrq_[0-9a-f]+", pin) for pin in pins):
+                flags = " ".join(f"--provision-request-id {pin}" for pin in pins)
+                mode = delivery.get("mode")
+                if mode in {"run", "fetch"}:
+                    return (f"The user approved your {subject}; the grant is ready. "
+                            f"Repeat the original `vibe vault {mode}` command with `{flags}`. "
+                            "If the temporary secret is no longer available, do not use a replacement by name.")
             return f"The user approved your {subject}; the grant is ready. Continue the task."
         if request_type == "sign":
             # The public signature is the deliverable — the agent needs it to continue. It's stored
@@ -2397,15 +2546,44 @@ def list_pending_request_callbacks(
     return rows
 
 
+def _require_temporary_provision_row(conn: Connection, request_id: str, names: set[str]) -> dict[str, Any]:
+    secret = conn.execute(_select_vault_secret_states().where(
+        vault_temporary_lifetimes.c.request_id == request_id,
+        vault_secrets.c.name.in_(names),
+    )).mappings().first()
+    if secret is None or not _temporary_parent_matches(secret):
+        raise SecretNotFoundError("temporary secret for this provision request")
+    return _require_secret_resource_access(conn, dict(secret), resolve_resource_access_context())
+
+
+def get_temporary_provision_secret(conn: Connection, request_id: str, name: str) -> dict[str, Any] | None:
+    """Metadata for the one row a fulfilled request created; do not resolve by name."""
+    try:
+        row = _require_temporary_provision_row(conn, request_id, {name})
+    except SecretNotFoundError:
+        return None
+    return None if _temporary_is_due(row) else _meta_payload(row)
+
+
+def require_temporary_provision_deliveries(conn: Connection, request_ids: list[str], refs: list[str], *, mode: str) -> None:
+    """A continuation can only use the exact live row made by each request."""
+    names = {ref.split(".", 1)[0] for ref in refs}
+    for request_id in dict.fromkeys(request_ids):
+        _check_temporary_delivery(_require_temporary_provision_row(conn, request_id, names), mode)
+
+
 def _attach_provision_projection(conn: Connection, row: dict[str, Any]) -> None:
-    if row.get("request_type") != "provision" or row.get("status") != "fulfilled":
+    if row.get("request_type") not in _PROVISION_TYPES or row.get("status") != "fulfilled":
+        return
+    if row["request_type"] == _TEMPORARY_PROVISION_TYPE:
+        current = get_temporary_provision_secret(conn, row["id"], row["secret_name"])
+        if current is not None:
+            row["provision_secret"] = current
         return
     # Transient callback projection: use the user's actual current fields,
     # never the requested hints and never any envelope/value material.
     secret = conn.execute(
-        select(vault_secrets.c.name, vault_secrets.c.kind, vault_secrets.c.id,
-               vault_secrets.c.public_meta, vault_secrets.c.fields, vault_secrets.c.updated_at)
-        .where(vault_secrets.c.name == row.get("secret_name"))
+        _select_vault_secret_states().where(vault_secrets.c.name == row.get("secret_name"))
     ).mappings().first()
     if secret is not None:
         current = _field_metadata(dict(secret))
@@ -2515,7 +2693,7 @@ def _require_request_secret_access(
     """Authorize a request before hydrating or mutating its member secrets."""
 
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return
     member_names = _request_member_names(row)
     if not member_names:
@@ -2529,7 +2707,7 @@ def _require_request_secret_access(
         # instance owner may inspect or decide those owner-level requests.
         if (
             context.is_instance_owner
-            and row.get("request_type") == "provision"
+            and row.get("request_type") in _PROVISION_TYPES
         ):
             return
         raise VaultSecretAccessError("Vault secret access is not permitted.")
@@ -3253,8 +3431,18 @@ def audit(
     )
 
 
+def _select_vault_secret_states():
+    side = vault_temporary_lifetimes.c
+    return select(
+        vault_secrets,
+        side.request_id.label("temporary_request_id"),
+        side.expires_at.label("temporary_expires_at"),
+        side.parent_updated_at.label("temporary_parent_updated_at"),
+    ).select_from(vault_secrets.outerjoin(vault_temporary_lifetimes, vault_secrets.c.id == side.secret_id))
+
+
 def _require_row(conn: Connection, name: str) -> dict[str, Any]:
-    row = conn.execute(select(vault_secrets).where(vault_secrets.c.name == name)).mappings().first()
+    row = conn.execute(_select_vault_secret_states().where(vault_secrets.c.name == name)).mappings().first()
     if row is None:
         raise SecretNotFoundError(name)
     return dict(row)
@@ -3305,7 +3493,7 @@ def _require_secret_resource_management(conn: Connection, row: dict[str, Any], u
 
 def require_secret_create_access(*, user_context: Any = None):
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return context
     raise VaultSecretAccessError("Vault secret access is not permitted.")
 
@@ -3324,7 +3512,7 @@ def _require_secret_names_access(
     management: bool = False,
 ) -> None:
     context = resolve_resource_access_context(user_context)
-    if context.has_role("editor"):
+    if context.has_role("member"):
         return
     member_names = sorted({str(name) for name in names if str(name)})
     if not member_names:
@@ -3825,7 +4013,7 @@ def create_signing_policy_challenge(
             or "account" in payload and (type(payload["account"]) is not int or not 0 <= payload["account"] < 20)):
         raise InvalidRequestError("policy challenge requires always_ask:false and an optional integer account")
     _reserve_signing_policy_target(conn, name)
-    row = _require_secret_resource_management(conn, _require_row(conn, name), user_context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, name), user_context))
     if (row.get("signer_kind") == vault_hd.SIGNER_KIND) != ("account" in payload):
         raise InvalidRequestError("account is required only for an HD policy target")
     try:
@@ -3928,7 +4116,7 @@ def complete_signing_policy_downgrade(
         raise SigningPolicyError("authz_required", "Fresh Passkey authorization is required")
     _reserve_signing_policy_target(conn, name)
     with conn.begin_nested():
-        row = _require_secret_resource_management(conn, _require_row(conn, name), user_context)
+        row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, name), user_context))
         account = context["target"]["account"]
         # Route binding is checked independently of the supplied context digest.
         if context["target"]["name"] != name or context["target"]["secretId"] != row["id"]:
@@ -4114,12 +4302,16 @@ def fulfill_pending_provision_requests_for_secret(
         status = conn.execute(select(vault_requests.c.status).where(vault_requests.c.id == required_request_id)).scalar_one()
         if status != "pending":
             raise InvalidRequestError("provision request has expired" if status == "expired" else "provision request is not pending")
+    request_scope = vault_requests.c.request_type == "provision"
+    if required_request_id is not None:
+        request_scope = or_(request_scope, vault_requests.c.id == required_request_id)
     result = conn.execute(
         vault_requests.update()
         .where(
-            vault_requests.c.request_type == "provision",
+            vault_requests.c.request_type.in_(_PROVISION_TYPES),
             vault_requests.c.secret_name == name,
             vault_requests.c.status == "pending",
+            request_scope,
         )
         .values(status="fulfilled", decided_at=decision.isoformat(), callback_status="pending")
     )
@@ -4157,8 +4349,9 @@ def create_secret(
     A caller catching later record-validation/audit errors cannot retain a
     registration or root from a failed first create.
     """
-    establishing = establishing_vmk and protection == "protected"
-    protected_hd = signer_kind == vault_hd.SIGNER_KIND and protection == "protected"
+    temporary = provision_request_id is not None and is_temporary_provision(conn, provision_request_id)
+    establishing = establishing_vmk and protection == "protected" and not temporary
+    protected_hd = signer_kind == vault_hd.SIGNER_KIND and protection == "protected" and not temporary
     atomic = establishing or protected_hd or provision_request_id is not None
     if atomic:
         require_secret_create_access(user_context=user_context)
@@ -4212,6 +4405,10 @@ def _create_secret(
     HD creators may opt account 0 into confirmation on the initial INSERT. This
     does not grant any authority to edit an existing wallet's signing policy.
     """
+    if provision_request_id and is_temporary_provision(conn, provision_request_id):
+        protection, kind, signer_kind = "standard", "static", None
+        tags, public_meta, establishing_vmk = None, None, False
+        accounts = expected_account0 = account0_always_ask = _UNSET
     if account0_always_ask is not _UNSET:
         if signer_kind != vault_hd.SIGNER_KIND or kind != "keypair" or protection != "standard":
             raise InvalidRequestError("account0_always_ask is only valid for standard HD seed imports")
@@ -4256,14 +4453,15 @@ def _create_secret(
     elif protected_hd:
         _require_protected_hd_current_root(conn, sealed.wrap_meta)
 
-    provision_row, _existing_secret = _preflight_secret_create_name(
-        conn,
-        name=name,
-        provision_request_id=provision_request_id,
+    provision_row, _existing_secret = _preflight_secret_create_name(conn, name=name, provision_request_id=provision_request_id)
+    temporary_minutes = (
+        _requested_temporary_minutes(provision_row)
+        if provision_row is not None and provision_row["request_type"] == _TEMPORARY_PROVISION_TYPE else None
     )
-
     secret_id = _id("vlt")
-    now = _now()
+    saved_at = datetime.now(timezone.utc)
+    now = saved_at.isoformat()
+    expires_at = (saved_at + timedelta(minutes=temporary_minutes)).isoformat(timespec="microseconds") if temporary_minutes is not None else None
     normalized_tags = _normalize_tags(tags)
     public_meta = dict(public_meta or {})
     if "generated" in public_meta:
@@ -4343,22 +4541,36 @@ def _create_secret(
         public_meta.pop("default_field", None)
     else:
         public_meta["default_field"] = normalized_default_field
+    stored_tags = json.dumps(normalized_tags) if normalized_tags else None
+    stored_meta = json.dumps(public_meta) if public_meta else None
+    stored_policy = json.dumps(policy) if policy else None
+    field_envelopes = json.dumps(stored_fields) if stored_fields else None
+    temporary = expires_at is not None
+    if temporary:
+        # The legacy reader accepts only an array in fields, never this object.
+        # Keep all bytes in the already denylisted table, rather than opening a
+        # new read-only SQL path under an older executable's exact denylist.
+        field_envelopes = json.dumps({_TEMPORARY_FIELDS_MARKER: {
+            "ciphertext": sealed.ciphertext, "nonce": sealed.nonce,
+            "wrap_meta": sealed.wrap_meta, "fields": field_envelopes,
+            "parent_metadata": [stored_tags, stored_meta, stored_policy],
+        }})
     try:
         conn.execute(
             vault_secrets.insert().values(
                 id=secret_id,
                 name=name,
-                tags=json.dumps(normalized_tags) if normalized_tags else None,
+                tags=stored_tags,
                 kind=kind,
                 protection=protection,
                 signer_kind=signer_kind,
                 source=source,
-                ciphertext=sealed.ciphertext,
-                nonce=sealed.nonce,
-                wrap_meta=sealed.wrap_meta,
-                fields=json.dumps(stored_fields) if stored_fields else None,
-                public_meta=json.dumps(public_meta) if public_meta else None,
-                policy=json.dumps(policy) if policy else None,
+                ciphertext=None if temporary else sealed.ciphertext,
+                nonce=None if temporary else sealed.nonce,
+                wrap_meta=None if temporary else sealed.wrap_meta,
+                fields=field_envelopes,
+                public_meta=stored_meta,
+                policy=stored_policy,
                 use_count=0,
                 created_at=now,
                 updated_at=now,
@@ -4387,6 +4599,11 @@ def _create_secret(
         except ValueError as exc:
             raise InvalidHdWalletError(str(exc)) from exc
         reconciliation = _protected_hd_reconciliation(inserted)
+    if temporary:
+        conn.execute(vault_temporary_lifetimes.insert().values(
+            secret_id=secret_id, request_id=provision_row["id"], expires_at=expires_at,
+            parent_updated_at=now,
+        ))
     _register_created_secret_resource_policy(conn, secret_id, context)
     audit(conn, "created", secret_name=name)
     # A request-specific create still uses only that request's spec. If it timed
@@ -4425,7 +4642,7 @@ def update_secret_tags(
     user_context: Any = None,
 ) -> dict[str, Any]:
     context = resolve_resource_access_context(user_context)
-    row = _require_secret_resource_management(conn, _require_row(conn, secret_name), context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
     normalized = _normalize_tags(tags)
     conn.execute(
         vault_secrets.update()
@@ -4457,7 +4674,7 @@ def update_secret_metadata(
     """
 
     context = resolve_resource_access_context(user_context)
-    row = _require_secret_resource_management(conn, _require_row(conn, secret_name), context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
     values: dict[str, Any] = {}
     fields: list[str] = []
     public_meta: dict[str, Any] | None = None
@@ -4576,7 +4793,7 @@ def update_secret_classification(
     user_context: Any = None,
 ) -> dict[str, Any]:
     context = resolve_resource_access_context(user_context)
-    row = _require_secret_resource_management(conn, _require_row(conn, secret_name), context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
     values: dict[str, Any] = {}
     if kind is not None:
         normalized_kind = kind.strip().lower()
@@ -4756,7 +4973,7 @@ def update_hd_account(
     if "always_ask" in changes and type(changes["always_ask"]) is not bool:
         raise InvalidRequestError("always_ask must be a boolean")
     conn.execute(vault_secrets.update().where(vault_secrets.c.name == name).values(updated_at=vault_secrets.c.updated_at))
-    row = _require_secret_resource_management(conn, _require_row(conn, name), user_context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, name), user_context))
     if row.get("kind") != "keypair" or row.get("signer_kind") != vault_hd.SIGNER_KIND:
         raise InvalidRequestError("account settings require an HD seed wallet")
     meta = _public_meta(row.get("public_meta"))
@@ -4799,7 +5016,7 @@ def store_pubkey_pin(
 ) -> dict[str, Any]:
     """Store avault pubkey pin/attestation metadata without touching value fields."""
     context = resolve_resource_access_context(user_context)
-    row = _require_secret_resource_management(conn, _require_row(conn, name), context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, name), context))
     public_meta = _public_meta(row.get("public_meta"))
     public_meta["avault_pubkey_pin"] = {
         key: value
@@ -4889,7 +5106,7 @@ def list_secrets(
     from storage import resource_access_service
 
     context = resolve_resource_access_context(user_context)
-    stmt = select(vault_secrets).order_by(vault_secrets.c.name)
+    stmt = _select_vault_secret_states().order_by(vault_secrets.c.name)
     raw_rows = [dict(row) for row in conn.execute(stmt).mappings()]
     accessible_rows = resource_access_service.filter_accessible_resources(
         context,
@@ -4897,7 +5114,7 @@ def list_secrets(
         raw_rows,
         connection=conn,
     )
-    rows = [_meta_payload(row) for row in accessible_rows]
+    rows = [_meta_payload(row) for row in accessible_rows if not _is_temporary(row) or _temporary_parent_matches(row)]
     normalized_tags = _normalize_secret_filter_values([tag] if tag is not None else [], field="tags")
     normalized_tags.extend(_normalize_secret_filter_values(tags, field="tags"))
     normalized_tags = list(dict.fromkeys(normalized_tags))
@@ -4977,7 +5194,7 @@ def rotate_secret(
     user_context: Any = None,
 ) -> dict[str, Any]:
     context = resolve_resource_access_context(user_context)
-    row = _require_secret_resource_management(conn, _require_row(conn, name), context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, name), context))
     if row.get("signer_kind") == vault_hd.SIGNER_KIND:
         raise InvalidRequestError("an HD seed wallet cannot be rotated as a value; create a new wallet instead")
     if not _envelope_allows_record_kind(sealed, "keypair" if row.get("kind") == "keypair" else "static"):
@@ -5046,7 +5263,7 @@ def update_secret_field(
     user_context: Any = None,
 ) -> dict[str, Any]:
     context = resolve_resource_access_context(user_context)
-    row = _require_secret_resource_management(conn, _require_row(conn, secret_name), context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
     field_name = _validate_field_name(field_name)
     snapshot_updated_at = row.get("updated_at")
     if expected_updated_at is not None and snapshot_updated_at != expected_updated_at:
@@ -5173,7 +5390,7 @@ def update_secret_fields(
         raise InvalidRequestError("expected_updated_at is required")
     context = resolve_resource_access_context(user_context)
     try:
-        row = _require_secret_resource_management(conn, _require_row(conn, secret_name), context)
+        row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
     except SecretNotFoundError as exc:
         raise SecretConflictError(f"secret {secret_name!r} was removed while fields were being updated") from exc
     if row["updated_at"] != expected_updated_at:
@@ -5265,7 +5482,7 @@ def remove_secret_field(
     user_context: Any = None,
 ) -> dict[str, Any]:
     context = resolve_resource_access_context(user_context)
-    row = _require_secret_resource_management(conn, _require_row(conn, secret_name), context)
+    row = _require_editable(_require_secret_resource_management(conn, _require_row(conn, secret_name), context))
     field_name = _validate_field_name(field_name)
     snapshot_updated_at = row.get("updated_at")
     if expected_updated_at is not None and snapshot_updated_at != expected_updated_at:
@@ -5306,11 +5523,18 @@ def delete_secret(
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     user_context: Any = None,
 ) -> None:
-    from storage import resource_access_service
-
     _reserve_vault_setup(conn)
     context = resolve_resource_access_context(user_context)
     row = _require_secret_resource_management(conn, _require_row(conn, name), context)
+    _delete_secret_row(conn, row, cache=cache, reason="owner_deleted")
+
+
+def _delete_secret_row(
+    conn: Connection, row: dict[str, Any], *, reason: str, cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
+) -> None:
+    from storage import resource_access_service
+
+    name = row["name"]
     if row.get("protection") == "protected":
         _preserve_legacy_vault_setup(conn)
     audit_snapshot = _build_audit_access_snapshot(conn, [name])
@@ -5342,9 +5566,129 @@ def delete_secret(
         audit(conn, "delete-fulfilled", secret_name=name, request_id=request_id, access_snapshot=audit_snapshot)
     _expire_pending_requests_for_secret(conn, name, reason="request-expired-envelope-changed")
     _expire_active_grants_for_secret(conn, name, cache=cache, reason="grant-expired-envelope-changed")
-    conn.execute(vault_secrets.delete().where(vault_secrets.c.name == name))
+    history = None
+    secure_delete = None
+    if _is_temporary(row):
+        history = {"temporary": True, "secret_id": row["id"], "reason": reason,
+                   "created_at": row["created_at"], "use_count": row["use_count"]}
+        # Do not keep sealed bytes in freed SQLite cells or in history. This
+        # cannot revoke a copy that was already handed off or backed up.
+        secure_delete = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
+        conn.exec_driver_sql("PRAGMA secure_delete=ON")
+    try:
+        conn.execute(vault_secrets.delete().where(vault_secrets.c.id == row["id"]))
+        if _is_temporary(row):
+            conn.execute(vault_temporary_lifetimes.delete().where(vault_temporary_lifetimes.c.secret_id == row["id"]))
+    finally:
+        if secure_delete is not None:
+            conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
     resource_access_service.delete_resource_policy(conn, "vault_secret", str(row["id"]))
-    audit(conn, "deleted", secret_name=name, access_snapshot=audit_snapshot)
+    audit(conn, "deleted", secret_name=name, delivery=history, access_snapshot=audit_snapshot)
+
+
+def release_temporary_secret(conn: Connection, name: str) -> None:
+    """Early deletion shares the Vault use authorization of run/fetch."""
+    from storage.agent_session_rows import reserve_write_lock
+
+    reserve_write_lock(conn)
+    row = require_secret_access(conn, name)
+    if not _temporary_parent_matches(row):
+        raise TemporarySecretReleaseError("vault release only deletes temporary secrets")
+    _delete_secret_row(conn, row, reason="expired" if _temporary_is_due(row) else "released")
+
+
+def _temporary_is_due(row: dict[str, Any]) -> bool:
+    expiry = _parse_iso_datetime(row.get("temporary_expires_at"))
+    return expiry is None or expiry <= _parse_iso_datetime(_now())
+
+
+def _check_temporary_delivery(row: dict[str, Any], mode: str) -> None:
+    if not _is_temporary(row):
+        return
+    if mode not in {"run", "fetch"}:
+        raise TemporarySecretDeliveryError("temporary secrets can only be delivered by vault run or fetch")
+    if _temporary_is_due(row):
+        raise SecretExpiredError(row["name"], row["id"])
+    if not _temporary_parent_matches(row):
+        raise SecretNotFoundError(row["name"])
+
+
+def expire_temporary_secret(conn: Connection, secret_id: str) -> None:
+    from storage.agent_session_rows import reserve_write_lock
+
+    reserve_write_lock(conn)
+    side = vault_temporary_lifetimes.c
+    where_id = side.secret_id == secret_id
+    life = conn.execute(select(vault_temporary_lifetimes).where(where_id)).mappings().first()
+    parent = conn.execute(_select_vault_secret_states().where(vault_secrets.c.id == secret_id)).mappings().first()
+    if parent is None:
+        if life is not None:
+            conn.execute(vault_temporary_lifetimes.delete().where(where_id))
+        return
+    row = dict(parent)
+    if not _is_temporary(row):
+        return
+    if _temporary_parent_matches(row):
+        if _temporary_is_due(row):
+            _delete_secret_row(conn, row, reason="expired")
+        return
+    if _has_temporary_fields(row):
+        if all(row.get(key) is None for key in ("ciphertext", "nonce", "wrap_meta")):
+            _delete_secret_row(conn, row, reason="expired")
+            return
+        # An older writer legitimately added an ordinary default envelope to
+        # this parent. Erase only the obsolete temporary bundle, not its value.
+        secure_delete = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
+        conn.exec_driver_sql("PRAGMA secure_delete=ON")
+        try:
+            conn.execute(vault_secrets.update().where(vault_secrets.c.id == secret_id).values(fields=None))
+        finally:
+            conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
+    conn.execute(vault_temporary_lifetimes.delete().where(where_id))
+
+
+def sweep_temporary_secrets(engine: Any, *, limit: int = 32) -> int:
+    side = vault_temporary_lifetimes.c
+    with engine.connect() as conn:
+        ids = conn.execute(select(side.secret_id).where(
+            side.expires_at <= _parse_iso_datetime(_now()).isoformat(timespec="microseconds"),
+        ).order_by(side.expires_at).limit(limit)).scalars().all()
+    for secret_id in ids:
+        with engine.begin() as conn:
+            expire_temporary_secret(conn, secret_id)
+    return len(ids)
+
+
+def _latest_delete_was_expiry(conn: Connection, name: str, user_context: Any) -> bool:
+    from storage import resource_access_service
+
+    # The audit page's broader read permission must not reveal the existence
+    # of a secret the caller could not use while it was live.
+    row = conn.execute(select(vault_audit).where(
+        vault_audit.c.secret_name == name, vault_audit.c.event == "deleted",
+    ).order_by(vault_audit.c.ts.desc(), vault_audit.c.id.desc()).limit(1)).mappings().first()
+    if row is None:
+        return False
+    delivery = _loads(row["delivery"])
+    if not isinstance(delivery, dict) or delivery.get("temporary") is not True or delivery.get("reason") != "expired":
+        return False
+    payload = dict(row)
+    present, snapshot = _audit_access_snapshot(payload, snapshots=_load_audit_access_snapshots(conn, [payload]))
+    if not present or snapshot is None or len(snapshot["resources"]) != 1:
+        return False
+    resource = snapshot["resources"][0]
+    if not isinstance(resource, dict) or resource.get("name") != name or "policy" not in resource:
+        return False
+    secret_id = resource.get("resource_id")
+    if not isinstance(secret_id, str) or not secret_id:
+        return False
+    policy = resource["policy"]
+    if policy is None:
+        # No stored ACL is meaningful. Preserve the live no-policy role rules.
+        policy = {"resource_kind": "vault_secret", "resource_id": secret_id, "group_ids": []}
+    if not isinstance(policy, dict) or (policy.get("resource_kind"), policy.get("resource_id")) != ("vault_secret", secret_id):
+        return False
+    return resource_access_service.can_use_resource_policy_snapshot(resolve_resource_access_context(user_context), policy)
 
 
 def get_secret_policy(conn: Connection, name: str, *, user_context: Any = None) -> dict[str, Any]:
@@ -5355,7 +5699,7 @@ def get_secret_policy(conn: Connection, name: str, *, user_context: Any = None) 
 
 def get_envelope(conn: Connection, name: str, *, user_context: Any = None) -> Sealed:
     """Return one standard-tier record envelope for ``NAME`` or ``NAME.field``."""
-    row, entry = _resolve_record_ref(conn, name, user_context=user_context)
+    row, entry = _resolve_record_ref(conn, name, user_context=user_context, delivery_mode="envelope")
     if row.get("protection") != "standard":
         raise UnsupportedProtectionError(f"{name} is protected-tier; use resident-agent grant delivery")
     _reject_keypair_value_delivery(row, str(row["name"]))
@@ -5374,13 +5718,29 @@ def get_protected_record_envelope(conn: Connection, name: str, *, user_context: 
     return get_protected_envelope(conn, name, user_context=user_context)
 
 
-def record_proxy_use(conn: Connection, identity: DeliveryIdentity, *, requester: Any = None, delivery: Any = None) -> None:
-    """Record an actual egress from its pre-handoff identity, even after deletion."""
-    conn.execute(
+def _increment_confirmed_use(conn: Connection, identity: DeliveryIdentity) -> None:
+    changed = conn.execute(
         vault_secrets.update()
         .where(vault_secrets.c.id == identity.secret_id)
         .values(last_used_at=_now(), use_count=vault_secrets.c.use_count + 1)
     )
+    if changed.rowcount or identity.expires_at is None:
+        return
+    # Delivery can complete after the sweep or owner deletion. Amend only the
+    # matching value-free tombstone, even when the name has since been reused.
+    deleted = vault_audit.c
+    value = case((func.json_valid(deleted.delivery), deleted.delivery), else_="{}")
+    conn.execute(vault_audit.update().where(
+        deleted.secret_name == identity.name,
+        deleted.event == "deleted",
+        func.json_extract(value, "$.temporary") == 1,
+        func.json_extract(value, "$.secret_id") == identity.secret_id,
+    ).values(delivery=func.json_set(value, "$.use_count", func.json_extract(value, "$.use_count") + 1)))
+
+
+def record_proxy_use(conn: Connection, identity: DeliveryIdentity, *, requester: Any = None, delivery: Any = None) -> None:
+    """Record an actual egress from its pre-handoff identity, even after deletion."""
+    _increment_confirmed_use(conn, identity)
     delivery_payload = dict(delivery) if isinstance(delivery, dict) else {}
     delivery_payload["field"] = identity.field
     audit(conn, "proxied", secret_name=identity.name, requester=requester, delivery=delivery_payload, access_snapshot=identity.access_snapshot)
@@ -5461,7 +5821,7 @@ def get_envelopes(conn: Connection, names: list[str], *, user_context: Any = Non
     context = resolve_resource_access_context(user_context)
     out: dict[str, Sealed] = {}
     for ref in names:
-        row, entry = _resolve_record_ref(conn, ref, user_context=context)
+        row, entry = _resolve_record_ref(conn, ref, user_context=context, delivery_mode="envelope")
         if row.get("protection") != "standard":
             raise UnsupportedProtectionError(f"{ref} is protected-tier; use resident-agent grant delivery")
         _reject_keypair_value_delivery(row, str(row["name"]))
@@ -5498,7 +5858,10 @@ def get_signing_envelope(
     return get_key_envelope(conn, name, user_context=user_context)
 
 
-def capture_deliveries(conn: Connection, refs: list[str], *, user_context: Any = None) -> list[CapturedDelivery]:
+def capture_deliveries(
+    conn: Connection, refs: list[str], *, user_context: Any = None, delivery_mode: str = "run",
+    temporary_pins: dict[str, DeliveryIdentity] | None = None, provision_request_ids: list[str] | None = None,
+) -> list[CapturedDelivery]:
     """Read envelopes, identities and policies from one actual SQLite snapshot.
 
     A bare SELECT does not start a transaction under sqlite3's legacy mode.
@@ -5509,9 +5872,16 @@ def capture_deliveries(conn: Connection, refs: list[str], *, user_context: Any =
 
     deliveries: list[CapturedDelivery] = []
     with conn.begin_nested():
+        if provision_request_ids:
+            require_temporary_provision_deliveries(conn, provision_request_ids, refs, mode=delivery_mode)
+        if temporary_pins:
+            require_live_temporary_deliveries(conn, list(temporary_pins.values()), mode=delivery_mode)
         for ref in refs:
-            row, entry = _resolve_record_ref(conn, ref, user_context=user_context)
+            row, entry = _resolve_record_ref(conn, ref, user_context=user_context, delivery_mode=delivery_mode)
             name, secret_id = str(row["name"]), str(row["id"])
+            pinned = (temporary_pins or {}).get(ref)
+            if pinned is not None and (secret_id != pinned.secret_id or entry["field"] != pinned.field):
+                raise SecretNotFoundError(name)
             _reject_keypair_value_delivery(row, name)
             snapshot = {"version": 1, "resources": [{
                 "name": name,
@@ -5520,7 +5890,8 @@ def capture_deliveries(conn: Connection, refs: list[str], *, user_context: Any =
             }]}
             deliveries.append(CapturedDelivery(
                 entry["envelope"],
-                DeliveryIdentity(secret_id, name, str(entry["field"]), snapshot),
+                DeliveryIdentity(secret_id, name, str(entry["field"]), snapshot, row.get("temporary_expires_at"),
+                                 row.get("temporary_request_id")),
                 _meta_payload(row),
             ))
     return deliveries
@@ -5544,6 +5915,20 @@ def require_current_deliveries(conn: Connection, deliveries: list[CapturedDelive
             raise SecretConflictError(f"secret {identity.name!r} changed while preparing delivery; retry before handoff")
 
 
+def require_live_temporary_deliveries(conn: Connection, identities: list[DeliveryIdentity], *, mode: str) -> None:
+    """Recheck temporary identities immediately before passing envelopes to avault."""
+    for identity in {item.secret_id: item for item in identities if item.expires_at is not None}.values():
+        row = conn.execute(_select_vault_secret_states().where(vault_secrets.c.id == identity.secret_id)).mappings().first()
+        if row is None:
+            if _parse_iso_datetime(identity.expires_at) <= _parse_iso_datetime(_now()):
+                raise SecretExpiredError(identity.name)
+            raise SecretNotFoundError(identity.name)
+        current = dict(row)
+        if not _is_temporary(current) or current["name"] != identity.name or current.get("temporary_expires_at") != identity.expires_at:
+            raise SecretNotFoundError(identity.name)
+        _check_temporary_delivery(current, mode)
+
+
 def record_deliveries(conn: Connection, identities: list[DeliveryIdentity], *, requester: Any = None, mode: str | None = None) -> None:
     """Bookkeep a completed handoff without resolving records a second time."""
     delivered: dict[str, tuple[DeliveryIdentity, list[str]]] = {}
@@ -5552,11 +5937,7 @@ def record_deliveries(conn: Connection, identities: list[DeliveryIdentity], *, r
         if identity.field not in fields:
             fields.append(identity.field)
     for identity, fields in delivered.values():
-        conn.execute(
-            vault_secrets.update()
-            .where(vault_secrets.c.id == identity.secret_id)
-            .values(last_used_at=_now(), use_count=vault_secrets.c.use_count + 1)
-        )
+        _increment_confirmed_use(conn, identity)
         audit(
             conn,
             "delivered",
@@ -5611,6 +5992,7 @@ def create_provision_request(
     spec: dict[str, Any] | None = None,
     requester: Any = None,
     message_id: str | None = None,
+    temporary_minutes: int | None = None,
     user_context: Any = None,
 ) -> dict[str, Any]:
     """Record an agent's request for a missing secret (dynamic ask).
@@ -5625,14 +6007,31 @@ def create_provision_request(
     created = datetime.now(timezone.utc)
     now = created.isoformat()
     expires_at = (created + timedelta(seconds=DEFAULT_PROVISION_REQUEST_TTL_SECONDS)).isoformat()
+    if temporary_minutes is not None and (
+        type(temporary_minutes) is not int or not MIN_TEMPORARY_MINUTES <= temporary_minutes <= MAX_TEMPORARY_MINUTES
+    ):
+        raise InvalidRequestError("temporary minutes must be an integer from 5 to 1440")
+    from storage.agent_session_rows import reserve_write_lock
+
+    # Serialize both request types with each other before checking for a
+    # temporary reservation. Ordinary same-name provision siblings still work.
+    reserve_write_lock(conn)
     existing_name = _find_secret_name_case_insensitive(conn, name)
     if existing_name is not None and existing_name != name:
         raise SecretNameCaseConflictError(name, existing_name)
     already = existing_name == name
+    if already and temporary_minutes is not None:
+        raise SecretExistsError(name)
     pending_name = _find_pending_provision_name_case_insensitive(conn, name)
     if pending_name is not None and pending_name != name:
         raise SecretNameCaseConflictError(name, pending_name)
+    if pending_name is not None and (temporary_minutes is not None or _pending_temporary_request_id(conn, name)):
+        raise InvalidRequestError("a pending provision request already occupies this name")
     status = "fulfilled" if already else "pending"
+    if temporary_minutes is not None and (spec is None or isinstance(spec, dict)):
+        spec = {**(spec or {}), "kind": "static", "protection": "standard"}
+        for key in ("tags", "links"):
+            spec.pop(key, None)
     normalized_spec = normalize_provision_spec(spec)
     context = resolve_resource_access_context(user_context)
     requester_payload = dict(requester) if isinstance(requester, dict) else requester
@@ -5643,8 +6042,13 @@ def create_provision_request(
         _, derived_turn_id = _active_session_turn_anchor(conn, session_id)
         if derived_turn_id and not str(requester_payload.get("turn_id") or "").strip():
             requester_payload["turn_id"] = derived_turn_id
-    card = _secure_input_card(name, request_id=request_id, reason=reason, spec=normalized_spec, session_id=session_id)
+    card = _secure_input_card(
+        name, request_id=request_id, reason=reason, spec=normalized_spec, session_id=session_id,
+        temporary=temporary_minutes is not None,
+    )
     delivery_payload: dict[str, Any] = {"card": card}
+    if temporary_minutes is not None:
+        delivery_payload["temporary_minutes"] = temporary_minutes
     if reason:
         delivery_payload["reason"] = reason
     if normalized_spec:
@@ -5654,7 +6058,7 @@ def create_provision_request(
         conn.execute(
             vault_requests.insert().values(
                 id=request_id,
-                request_type="provision",
+                request_type="provision" if temporary_minutes is None else _TEMPORARY_PROVISION_TYPE,
                 secret_name=name,
                 requester=json.dumps(stored_requester) if stored_requester is not None else None,
                 delivery=json.dumps(delivery_payload),
@@ -5678,6 +6082,7 @@ def create_provision_request(
         "created_at": now,
         "expires_at": expires_at,
         "card": card,
+        **({"temporary": True, "temporary_minutes": temporary_minutes} if temporary_minutes is not None else {}),
     }
 
 
@@ -5709,6 +6114,7 @@ def _secure_input_card(
     reason: str | None = None,
     spec: dict[str, Any] | None = None,
     session_id: str | None = None,
+    temporary: bool = False,
 ) -> dict[str, Any]:
     normalized_spec = normalize_provision_spec(spec)
     card = {
@@ -5719,7 +6125,7 @@ def _secure_input_card(
         # (mirrors approval_card); UI reads resolve it into a display/link summary.
         "session_id": session_id,
         "reason": reason,
-        "protection_options": ["standard", "protected"],
+        "protection_options": ["standard"] if temporary else ["standard", "protected"],
         "default_protection": normalized_spec.get("protection") or "protected",
         "value": None,
     }
@@ -5781,6 +6187,7 @@ def expand_value_delivery_selector(
     skills: list[str] | None = None,
     source_selector: dict[str, Any] | None = None,
     user_context: Any = None,
+    delivery_mode: str | None = None,
 ) -> dict[str, Any]:
     selector = _source_selector_payload(source_selector or {"env": env or [], "tags": tags or [], "skills": skills or []})
     context = resolve_resource_access_context(user_context)
@@ -5816,7 +6223,7 @@ def expand_value_delivery_selector(
 
     for env_spec in selector.get("env") or []:
         env_name, record_ref = _parse_env_selector(str(env_spec))
-        row, entry = _resolve_record_ref(conn, record_ref, user_context=context)
+        row, entry = _resolve_record_ref(conn, record_ref, user_context=context, delivery_mode=delivery_mode)
         add_selection(row, entry, env_name)
 
     for tag in selector.get("tags") or []:
@@ -6951,11 +7358,13 @@ def list_requests(
     query = select(*_request_collection_columns()).order_by(vault_requests.c.created_at.desc(), vault_requests.c.id.desc())
     if status is not None:
         query = query.where(vault_requests.c.status == status)
-    if request_type is not None:
+    if request_type == "provision":
+        query = query.where(vault_requests.c.request_type.in_(_PROVISION_TYPES))
+    elif request_type is not None:
         query = query.where(vault_requests.c.request_type == request_type)
     # Preserve BOTH original count branches, including SQL negative LIMIT versus
     # Python negative slicing. Retaining metadata never retains NEW proof blobs.
-    has_full_runtime_access = context.has_role("editor")
+    has_full_runtime_access = context.has_role("member")
     requires_post_filter = session is not None or not has_full_runtime_access
     if not requires_post_filter:
         query = query.limit(limit)
@@ -6997,7 +7406,7 @@ def resolve_pending_provision_request_by_name(
             select(vault_requests)
             .where(
                 vault_requests.c.status == "pending",
-                vault_requests.c.request_type == "provision",
+                vault_requests.c.request_type.in_(_PROVISION_TYPES),
                 vault_requests.c.secret_name == name,
             )
             .order_by(vault_requests.c.created_at.desc(), vault_requests.c.id.desc())
@@ -7030,7 +7439,7 @@ def get_pending_provision_request(
             .where(
                 vault_requests.c.id == request_id,
                 vault_requests.c.status == "pending",
-                vault_requests.c.request_type == "provision",
+                vault_requests.c.request_type.in_(_PROVISION_TYPES),
             )
             .limit(1)
         )
@@ -7190,7 +7599,7 @@ def expire_session_requests(conn: Connection, session_id: str, *, reason: str = 
         for row in conn.execute(
             select(vault_requests).where(
                 vault_requests.c.status == "pending",
-                vault_requests.c.request_type.in_(("access", "sign", "delete", "provision")),
+                vault_requests.c.request_type.in_(("access", "sign", "delete", *_PROVISION_TYPES)),
             )
         ).mappings()
         if _request_session_id(dict(row)) == session_id
@@ -7576,7 +7985,7 @@ def list_grants(
         query = query.where(or_(vault_grants.c.session_id.is_(None), vault_grants.c.session_id == session_id))
     context = resolve_resource_access_context(user_context)
     rows = [dict(row) for row in conn.execute(query).mappings()]
-    if not context.has_role("editor"):
+    if not context.has_role("member"):
         accessible_rows: list[dict[str, Any]] = []
         for row in rows:
             try:
@@ -7948,7 +8357,7 @@ def resolve_secret_access(
     expire the grant and re-run this resolver to create a fresh approval request.
     """
     context = resolve_resource_access_context(user_context)
-    row, record_entry = _resolve_record_ref(conn, name, user_context=context)
+    row, record_entry = _resolve_record_ref(conn, name, user_context=context, delivery_mode=purpose)
     secret_name = str(row["name"])
     record_name = str(record_entry["name"])
     if purpose not in GRANT_PURPOSES:
@@ -8067,9 +8476,9 @@ def _audit_snapshot_allows(context: Any, snapshot: dict[str, Any]) -> bool:
 
 
 def _audit_fast_path_allowed(context: Any) -> bool:
-    """Allow local Owner administration and validated remote Editor access."""
+    """Allow local Owner administration and validated remote Member access."""
 
-    return context.is_instance_owner or (context.is_remote and context.has_role("editor"))
+    return context.is_instance_owner or (context.is_remote and context.has_role("member"))
 
 
 def _audit_reference_names_for_row(
@@ -8199,7 +8608,7 @@ def _require_audit_row_access(
     )
     if not names:
         if (
-            context.has_role("editor")
+            context.has_role("member")
         ):
             return
         raise VaultSecretAccessError("Vault secret access is not permitted.")

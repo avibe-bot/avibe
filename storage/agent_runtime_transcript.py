@@ -81,7 +81,11 @@ def _checkpoint(conn: Connection, chain: Chain, before: int | None = None, *, pr
                 + "ORDER BY context_seq DESC LIMIT 1"
             )
             row = conn.execute(query, {"member": member, "bound": bound}).mappings().first()
-            if row is None or projection.clean_checkpoint(row["context_seq"], _metadata(row)):
+            if row is None:
+                break
+            from storage.agent_transcript import _event_entry
+
+            if projection.clean_checkpoint(row["context_seq"], _event_entry(member, row).payload):
                 break
             # An opaque old summary is not safe merely because a newer capsule lists its refs.
             bound = row["context_seq"] - 1

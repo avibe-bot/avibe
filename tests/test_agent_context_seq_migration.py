@@ -25,7 +25,7 @@ def _index_sql(conn, name):
     return row[0] if row else None
 
 
-def test_context_seq_upgrade_and_downgrade_keep_released_rows(tmp_path):
+def test_context_seq_upgrade_and_downgrade_keep_released_rows(tmp_path, historical_parent_graph):
     path = tmp_path / "state.sqlite"
     migrations.run_migrations(path, revision="20260923_0062")
     stamp = "2026-09-30T00:00:00.000000Z"

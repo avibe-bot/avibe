@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.handlers import devices, mobile_health
-from core.mobile_health_contract import LEGACY_METRICS, MobileError, validate_result, validate_upload
+from core.mobile_health_contract import LEGACY_METRICS, METRICS, MobileError, validate_result, validate_upload
 from storage import mobile_store
 from storage.mobile_store import MobileStore
 from tests.ui_server_test_helpers import _save_config, csrf_headers
@@ -266,10 +266,10 @@ def channel_owner(prepare_moved_device, monkeypatch):
 
         def configure():
             config.save()
-            assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=kind)["ready"]
             return config
 
         source = prepare_moved_device("empty-file", configure=configure)
+        assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=kind)["ready"]
         env = signed_phones(config)
         phone, _ = env.add("health-owner-phone")
         phone.ctx = replace(phone.ctx, instance_kind=kind)
@@ -282,6 +282,69 @@ def upload_days(phone, ctx, grant, payload=None):
     body = upload_payload(seq=2, names=["steps"]) if payload is None else payload
     ack = devices.upload_health_days(phone.token, dict(body, grant_id=grant, stream="recent"), open_source=ctx.open_source)
     assert (ack["accepted_seq"], ack["grant_id"]) == (body["device_seq"], grant)
+
+
+def test_health_refusal_warning_on_device_ingress(channel_owner, monkeypatch, caplog):
+    from tests.fixtures.device_serving_origin import paired_http_client
+    from tests.test_device_health_service import connect
+    from vibe.ui_device_channel_routes import DAYS_PATH, RESULT_PATH
+
+    phone, ctx, config, _ = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    headers = {'Authorization': 'Bearer ' + phone.token}
+    body = dict(upload_payload(seq=2, names=['steps']), stream='recent', grant_id=grant)
+    prefix = f'health_refused route=device_upload status=422 code=invalid_payload device={phone.device[:8]} '
+    with paired_http_client(monkeypatch, config) as client:
+        caplog.clear()
+        body['items'][0]['value']['count'] = -2.5  # Fractional and remains invalid if positive fractions normalize.
+        response = client.put(DAYS_PATH, headers=headers, json=body)
+        assert (response.status_code, response.json()) == (422, {'ok': False, 'code': 'invalid_payload', 'device_channel': 1})
+        assert caplog.record_tuples == [('vibe.health_refusal_log', 30, prefix + 'app_version=1 field=steps')]
+
+        caplog.clear()
+        body['items'][0]['value']['count'] = 3
+        assert client.put(DAYS_PATH, headers=headers, json=body).status_code == 200
+        assert not caplog.records
+
+        caplog.clear()
+        response = client.post(RESULT_PATH, headers=headers, json={
+            'id': 'unused', 'lease_token': 'a' * 43, 'generation': 1, 'operation': 'health.refresh',
+            'item_id': None, 'receipt': {'outcome': 'private@example.test'},
+        })
+        assert response.status_code == 422
+        # The receipt grammar precedes credential lookup. Don't identify a phone from request data.
+        assert caplog.record_tuples == [('vibe.health_refusal_log', 30, 'health_refused route=device_result status=422 '
+                                        'code=invalid_payload device=unknown app_version=unknown field=outcome')]
+
+
+def test_legacy_health_refusals_hide_untrusted_input(paired_store, monkeypatch, caplog):
+    from vibe import ui_mobile_routes as routes
+    from vibe.ui_compat import CompatApp
+
+    # Exercise the legacy handler without changing the shipping retirement fence.
+    app = CompatApp()
+    routes.register_mobile_routes(app)
+    monkeypatch.setattr(routes, 'MobileStore', lambda: paired_store)
+    monkeypatch.setattr(routes, 'current_identity', lambda _: IDENTITY)
+    paired, req = pair_device(paired_store)
+    headers = {'Authorization': 'Bearer ' + paired['credential']}
+    hostile = 'unknown_metric_private@example.test' + 'x' * 1000
+    with paired_store.transaction() as db:
+        db.execute('UPDATE devices SET app_version=? WHERE id=?', (hostile, paired['device_id']))
+    client = app.test_client()
+    payload = upload_payload()
+    payload['window']['metrics'] = [hostile]
+    payload['items'][0]['value'] = 'private@example.test'
+    caplog.clear()
+    assert client.put(routes.DEVICE_PREFIX + '/health/days', headers=headers, json=payload).status_code == 422
+    assert caplog.record_tuples == [('vibe.health_refusal_log', 30, 'health_refused route=mobile_upload status=422 '
+                                    f'code=unsupported_metric device={paired["device_id"][:8]} app_version=unknown field=unknown')]
+    caplog.clear()
+    result = client.post(f'{routes.DEVICE_PREFIX}/requests/{req["id"]}/result', headers=headers,
+                         json={'outcome': hostile, 'claim_token': 'unused'})
+    assert result.status_code == 422
+    assert caplog.record_tuples == [('vibe.health_refusal_log', 30, 'health_refused route=mobile_result status=422 '
+                                    f'code=invalid_payload device={paired["device_id"][:8]} app_version=unknown field=outcome')]
 
 
 def test_refresh_timeout_retains_existing_data_and_never_reports_success(channel_owner):
@@ -1410,3 +1473,42 @@ def test_heart_rounding_tolerance_never_hides_invalid_ranges(value):
     with pytest.raises(MobileError) as error:
         validate_upload(payload, allowed_metrics=["heart_rate"])
     assert (error.value.code, error.value.status) == ("invalid_payload", 422)
+
+
+@pytest.mark.parametrize("raw_count,expected", [
+    (4812.375, 4812),
+    (4812.5, 4812),
+    (4813.5, 4814),
+    (4812.6, 4813),
+    (-0.0, 0),
+    (float(2**53 - 1), 2**53 - 1),
+])
+def test_steps_fractional_count_normalizes_to_whole_steps_on_upload(paired_store, raw_count, expected):
+    paired, _ = pair_device(paired_store, names=["steps"])
+    device = device_for(paired_store, paired)
+    payload = upload_payload(seq=1, day="2026-11-18", names=("steps",))
+    payload["items"][0]["value"] = {"count": raw_count}
+    paired_store.upload(device, payload)
+    result = paired_store.read(["steps"], "2026-11-18", "2026-11-18", caller="test")
+    stored = result["metrics"]["steps"]["items"][0]["value"]["count"]
+    assert stored == expected and type(stored) is int
+
+
+@pytest.mark.parametrize("bad_count", [
+    -0.5, -1, True, False, float("nan"), float("inf"), float("-inf"), float(2**53), "4812", None,
+])
+def test_steps_rejects_invalid_counts(bad_count):
+    payload = upload_payload(names=("steps",))
+    payload["items"][0]["value"] = {"count": bad_count}
+    with pytest.raises(MobileError) as error:
+        validate_upload(payload, allowed_metrics=["steps"])
+    assert (error.value.code, error.value.status) == ("invalid_payload", 422)
+
+
+def test_the_apps_real_shaped_upload_passes_the_contract_unchanged():
+    """The App's own serialised upload for real-phone shapes (fractional sums,
+    a midnight split, two sources, an empty and a very large day) is pinned to
+    this file by `HealthDataReaderTests`; the contract accepts it as it is."""
+    sent = json.loads((Path(__file__).parent / "fixtures" / "mobile_health_real_shaped_upload.json").read_text())
+    assert sent["window"]["metrics"] == list(METRICS)
+    assert validate_upload(json.loads(json.dumps(sent)), allowed_metrics=list(METRICS)) == sent

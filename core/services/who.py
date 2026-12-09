@@ -121,7 +121,7 @@ class WhoNotFound(ValueError):
 
 
 def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
-    if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, owner=True):
+    if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, can_read=True):
         raise WhoNotFound(f"No Session {session_id}.")
     if line is not None:
         if not line.strip():
@@ -184,7 +184,7 @@ class Roster:
         if not is_bot_session_id(sid) or sid in self.bots:
             return False
         if self._hidden_bots is None:
-            self._hidden_bots = hidden_bot_session_ids(self.conn, owner=True)
+            self._hidden_bots = hidden_bot_session_ids(self.conn, can_read=True)
         return sid in self._hidden_bots
 
     def query(self, sql, *args):

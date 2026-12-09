@@ -62,6 +62,7 @@ struct NativeShellMetadata: Equatable {
         "app": 1,
         "showHomeScreen": 1,
         "appLock": 1,
+        "attachmentProgress": 1,
         "badge": 1,
         "c1.share_draft": 1,
         "device": 1,
@@ -74,7 +75,9 @@ struct NativeShellMetadata: Equatable {
         "systemSchedule": 1,
         "viewport": 1,
         "voice": 1,
-        "voiceCapture": 1,
+        // 2: adds `voice.captureKeepAwake` to keep the screen awake while a
+        // locked take runs.
+        "voiceCapture": 2,
         // The App recognises a hold on the page's surfaces itself
         // (`voice.holdSurfaces`, `voice.holdAdopt`, `voice.holdReject`).
         // 2: a tap is never taken for a hold, however late the App learns
@@ -170,6 +173,8 @@ struct NativeShellMetadata: Equatable {
         if deviceLink {
             // `device.linkChallenge` and `device.linkRedeem` (#4510).
             capabilities["deviceLink"] = 1
+            // `device.openRequest` opens the native confirmation sheet for a pending schedule request.
+            capabilities["deviceOpenRequest"] = 1
             // This App asks the page for Health's signed approval:
             // `window.avibeDevice.healthApproval({id, metrics, display_id})`
             // (#4510 D7, part b). The page exposes it only when this is set.
@@ -314,6 +319,7 @@ enum NativeBridgeMethod: String, CaseIterable {
     case deviceDescribe = "device.describe"
     case deviceLinkChallenge = "device.linkChallenge"
     case deviceLinkRedeem = "device.linkRedeem"
+    case deviceOpenRequest = "device.openRequest"
     case directStatus = "direct.status"
     case directHandover = "direct.handover"
     case directPreference = "direct.preference"
@@ -346,6 +352,7 @@ enum NativeBridgeMethod: String, CaseIterable {
     case voiceCapturePrepare = "voice.capturePrepare"
     case voiceCaptureStart = "voice.captureStart"
     case voiceCaptureStop = "voice.captureStop"
+    case voiceCaptureKeepAwake = "voice.captureKeepAwake"
     case voiceHoldSurfaces = "voice.holdSurfaces"
     case voiceHoldAdopt = "voice.holdAdopt"
     case voiceHoldReject = "voice.holdReject"
@@ -1080,6 +1087,15 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 )
                 return
             }
+            if request.method == .deviceOpenRequest {
+                handleDeviceOpenRequest(
+                    request,
+                    sourceWebView: message.webView,
+                    instanceOrigin: policy.instanceOrigin,
+                    replyHandler: replyHandler
+                )
+                return
+            }
             if request.method == .systemScheduleCapabilities
                 || request.method == .systemScheduleRequest
                 || request.method == .systemScheduleCancel
@@ -1294,6 +1310,58 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             case .forbidden: self.reply(replyHandler, error: .forbidden)
             case .busy: self.reply(replyHandler, error: .busy)
             }
+        }
+    }
+
+    private static func isValidScheduleRequestID(_ value: String) -> Bool {
+        guard
+            value.hasPrefix("dreq_") || value.hasPrefix("ssr_"),
+            (1...128).contains(value.utf8.count)
+        else {
+            return false
+        }
+        return value.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D
+                || byte == 0x5F
+                || byte == 0x2E
+        }
+    }
+
+    private func handleDeviceOpenRequest(
+        _ request: NativeBridgeRequest,
+        sourceWebView: WKWebView?,
+        instanceOrigin: WebOrigin,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard metadata.deviceLink else {
+            reply(replyHandler, error: .unsupported)
+            return
+        }
+        guard
+            request.params.count == 1,
+            let requestID = request.params["requestId"] as? String,
+            Self.isValidScheduleRequestID(requestID)
+        else {
+            reply(
+                replyHandler,
+                error: .invalidArgument("device.openRequest requires a valid schedule requestId.")
+            )
+            return
+        }
+        guard let sourceWebView, let admission = deviceLinkAdmission(sourceWebView, instanceOrigin) else {
+            reply(replyHandler, error: .forbidden)
+            return
+        }
+        Task { @MainActor [weak self] in
+            let opened = await admission.openRequest(requestID)
+            guard let self else {
+                replyHandler(nil, nil)
+                return
+            }
+            self.reply(replyHandler, result: ["opened": opened])
         }
     }
 
@@ -1946,7 +2014,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             reply(replyHandler, result: ["ok": true])
         case .pushStatus, .pushSubscribe, .pushUnsubscribe, .pushOpenedAck,
              .systemScheduleCapabilities, .systemScheduleRequest,
-             .systemScheduleCancel, .deviceLinkChallenge, .deviceLinkRedeem:
+             .systemScheduleCancel, .deviceLinkChallenge, .deviceLinkRedeem, .deviceOpenRequest:
             reply(replyHandler, error: .unsupported)
         case .hapticsImpact:
             guard
@@ -2011,6 +2079,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 result: ["state": microphonePermissionState()]
             )
         case .voiceCapturePrepare, .voiceCaptureStart, .voiceCaptureStop,
+             .voiceCaptureKeepAwake,
              .voiceHoldSurfaces, .voiceHoldAdopt, .voiceHoldReject:
             handleVoiceCapture(request, sourceWebView: sourceWebView, replyHandler: replyHandler)
         }
@@ -2155,6 +2224,16 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 return
             }
             capture.reject(take: take, webView: sourceWebView)
+            reply(replyHandler, result: NSNull())
+        case .voiceCaptureKeepAwake:
+            guard request.params.count == 1,
+                  let flag = request.params["enabled"] as? NSNumber,
+                  CFGetTypeID(flag) == CFBooleanGetTypeID()
+            else {
+                reply(replyHandler, error: .invalidArgument("voice.captureKeepAwake requires enabled."))
+                return
+            }
+            capture.setKeepAwake(flag.boolValue, webView: sourceWebView)
             reply(replyHandler, result: NSNull())
         default:
             guard request.params.count == 1, let take = NativeHoldCapture.isValidTake(request.params["take"]) else {

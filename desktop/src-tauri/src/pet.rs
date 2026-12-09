@@ -672,6 +672,8 @@ pub fn reconcile(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         apply_shortcuts(&handle);
         reconcile_now(&handle);
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::pet_occlusion::changed(&handle);
     });
 }
 
@@ -845,6 +847,8 @@ fn deliver_summon(app: &AppHandle, window: Option<WebviewWindow>, intent: PetInt
     };
     if intent != PetIntent::Release {
         let _ = window.show();
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::pet_occlusion::changed(app);
         pet.poll_wake.notify_one();
         let _ = window.set_focus();
     }
@@ -892,6 +896,8 @@ fn is_pet_page(origin: Option<&LoopbackOrigin>, url: &Url) -> bool {
 pub fn page_loading(app: &AppHandle) {
     if let Some(pet) = app.try_state::<Pet>() {
         pet.page_loading();
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::pet_occlusion::changed(app);
     }
 }
 
@@ -908,6 +914,8 @@ pub fn hide(app: &AppHandle) {
             );
         }
         let _ = window.hide();
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::pet_occlusion::changed(app);
     }
 }
 
@@ -1026,6 +1034,8 @@ fn resize(app: &AppHandle, window: &WebviewWindow, origin: (f64, f64), size: (f6
     }
     let token = lock(&app.state::<Pet>().reveal).hide();
     set_alpha(window, 0.0);
+    #[cfg(target_os = "macos")]
+    crate::pet_occlusion::changed(app);
     set_frame(window, origin, size);
     dispatch(
         window,
@@ -1046,6 +1056,8 @@ fn show_drawn(app: &AppHandle, token: u64) {
     }
     if let Some(window) = app.get_webview_window(PET_WINDOW) {
         set_alpha(&window, 1.0);
+        #[cfg(target_os = "macos")]
+        crate::pet_occlusion::changed(app);
     }
 }
 
@@ -1373,6 +1385,8 @@ pub fn pet_ready(window: WebviewWindow, layouts: Option<bool>) -> Result<ReadyRe
     // window was built without focus.
     if ready.summon_pending.is_some() {
         let _ = window.show();
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::pet_occlusion::changed(window.app_handle());
         pet.poll_wake.notify_one();
         let _ = window.set_focus();
     }
@@ -1643,7 +1657,33 @@ pub fn pet_hit_regions(window: WebviewWindow, rects: Vec<HitRect>) -> Result<(),
         return Err("Invalid pet hit regions.".to_owned());
     }
     *lock(&window.state::<Pet>().hit_regions) = rects;
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::pet_occlusion::changed(window.app_handle());
     Ok(())
+}
+
+/// Only the visible Mini on the same instance as the receiving Workbench.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn visible_occlusion(app: &AppHandle, current: &Url) -> Option<(Webview, Vec<HitRect>)> {
+    let pet = app.try_state::<Pet>()?;
+    if !lock(&pet.window_origin)
+        .as_ref()
+        .is_some_and(|origin| origin.matches_url_origin(current))
+    {
+        return None;
+    }
+    let window = app.get_webview_window(PET_WINDOW)?;
+    if !window.is_visible().ok()? || window.is_minimized().ok()? {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if lock(&pet.reveal).hidden() {
+        return None;
+    }
+    // The typing backdrop is transparent but intentionally catches input.
+    // Honor that existing hit region too so Reveal remains clickable.
+    let regions = lock(&pet.hit_regions).clone();
+    (!regions.is_empty()).then(|| (window.as_ref().clone(), regions))
 }
 
 #[tauri::command]

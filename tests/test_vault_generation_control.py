@@ -239,7 +239,7 @@ def test_authenticated_service_generates_and_preserves_unrelated_metadata(engine
     assert known_plaintext not in json.dumps(response) + json.dumps(audits) + output.out + output.err + caplog.text
 
 
-def test_service_requires_editor_before_custody(engine, monkeypatch):
+def test_service_requires_member_before_custody(engine, monkeypatch):
     from vibe.authorization import AuthorizationContext
 
     monkeypatch.setattr(cli, "_cli_invocation_authority", lambda env: AuthorizationContext(is_remote=True))
@@ -247,7 +247,7 @@ def test_service_requires_editor_before_custody(engine, monkeypatch):
     monkeypatch.setattr(api, "avault_generate_secret", custody)
     response = _run({})
     assert response["payload"]["code"] == "instance_access_forbidden"
-    assert cli._CLI_COMMAND_FLOORS[("vault", "generate")] == "editor"
+    assert cli._CLI_COMMAND_FLOORS[("vault", "generate")] == "member"
     custody.assert_not_called()
     assert _counts(engine) == (0, 0)
 

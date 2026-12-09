@@ -12,7 +12,7 @@ import type { VibeAgentBrief, WorkbenchEventHandlers, WorkbenchProject } from '.
 import type { InstanceCapabilities, InstanceRole } from '../../lib/sessionInfo';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
-import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { modelsApi } from '../settings/models/modelsApi';
 import type { AgentSupply } from '../settings/models/types';
 import { AgentsPage } from './AgentsPage';
@@ -311,7 +311,7 @@ describe('AgentsPage contextual selection', () => {
       bots: {
         enabled: true, bots: [cso], loaded: true, listed: true, mainBot: null, statusBySession: {},
         botForSession: () => undefined, botForAgent: (name) => (name === 'cso' ? cso : undefined), botForHandle: () => cso,
-        displayName: (bot) => bot.display_name, afterWrite: vi.fn(), moveBot: vi.fn(), openProfile: vi.fn(),
+        displayName: (bot) => bot.display_name, afterWrite: vi.fn(), moveBot: vi.fn(), openProfile: vi.fn(), canManage: true,
         profileRequest: null, closeProfile: vi.fn(),
       },
     });
@@ -320,6 +320,11 @@ describe('AgentsPage contextual selection', () => {
     await waitFor(() => expect(
       within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing'),
     ).toBeTruthy());
+    expect(within(card('Security lead')).getByText('Security lead').getAttribute('title')).toBe('Security lead');
+    expect(within(card('Security lead')).getByText('audits').getAttribute('title')).toBe('audits');
+    expect(
+      within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing').getAttribute('title'),
+    ).toBe('settings.models.gateway.agentIssues.modelMissing');
     expect(within(card('vibey')).queryByText('settings.models.gateway.agentIssues.modelMissing')).toBeNull();
   });
 
@@ -3184,13 +3189,13 @@ describe('AgentsPage reconnect reconciliation', () => {
 // is management. These render the capabilities the server projects for each
 // role and follow the click through to the API call it should reach.
 describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition management', () => {
-  const roleTree = (role: InstanceRole) => (
+  const roleTree = (role: InstanceRole, capabilities: InstanceCapabilities = capabilitiesFor(role)) => (
     <InstanceAuthorizationContext.Provider
       value={{
         remote: true,
         instanceKind: 'organization',
         instanceRole: role,
-        capabilities: capabilitiesFor(role),
+        capabilities,
       }}
     >
       <MemoryRouter initialEntries={['/agents']}>
@@ -3199,9 +3204,9 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
     </InstanceAuthorizationContext.Provider>
   );
 
-  const renderAsRole = (api: FakeApi, role: InstanceRole) => {
+  const renderAsRole = (api: FakeApi, role: InstanceRole, capabilities?: InstanceCapabilities) => {
     apiRef.current = api;
-    return render(roleTree(role));
+    return render(roleTree(role, capabilities));
   };
 
   const agentApi = (agent = brief('agent-a', 'A')) =>
@@ -3213,7 +3218,7 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
     api.listProjects.mockResolvedValue({
       projects: [project('chat-ok', true), project('read-only', false)],
     });
-    renderAsRole(api, 'editor');
+    renderAsRole(api, 'member', USE_WITHOUT_MANAGE_CAPABILITIES);
 
     await waitFor(() => expect(screen.getByText('agents.detail.run')).toBeTruthy());
     // Management stays denied on the same render that offers Run.
@@ -3269,7 +3274,7 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
     const api = agentApi();
     api.listProjects.mockResolvedValue({ projects: [project('chat-ok', true)] });
     apiRef.current = api;
-    const view = render(roleTree('editor'));
+    const view = render(roleTree('member', USE_WITHOUT_MANAGE_CAPABILITIES));
 
     await waitFor(() => expect(screen.getByText('agents.detail.run')).toBeTruthy());
     fireEvent.click(screen.getByText('agents.detail.run').closest('button')!);
@@ -3283,7 +3288,7 @@ describe('PERMISSIONS-020 AgentsPage Run authority is independent of definition 
   it('cannot launch when no Project admits this editor', async () => {
     const api = agentApi();
     api.listProjects.mockResolvedValue({ projects: [project('read-only', false)] });
-    renderAsRole(api, 'editor');
+    renderAsRole(api, 'member', USE_WITHOUT_MANAGE_CAPABILITIES);
 
     await waitFor(() => expect(screen.getByText('agents.detail.run')).toBeTruthy());
     fireEvent.click(screen.getByText('agents.detail.run').closest('button')!);
@@ -3310,6 +3315,7 @@ const bot = (handle: string, displayName: string, role: string, builtin = false)
 
 const botsState = (bots: Bot[], extra: Partial<BotsState> = {}): BotsState => ({
   enabled: true,
+  canManage: true,
   bots,
   loaded: true,
   listed: true,
@@ -3496,5 +3502,16 @@ describe('AgentsPage Bots and Agents', () => {
     expect(screen.queryByText(/^bots\.limit\./)).toBeNull();
     fireEvent.click(add);
     expect(bots.openProfile).toHaveBeenCalledWith({ kind: 'create' });
+  });
+
+  it('hides Bots management and Set as Bot for non-owners even when they can manage Agents', async () => {
+    const bots = botsState([mainBot, cso], { enabled: true, canManage: false, limit: null, atLimit: false });
+    renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
+    await waitFor(() => expect(agentRow('helper')).toBeTruthy());
+
+    expect(screen.queryByText('bots.addLabel')).toBeNull();
+    fireEvent.click(agentRow('helper')!);
+    await waitFor(() => expect(within(panel()).getByDisplayValue('helper')).toBeTruthy());
+    expect(within(panel()).queryByText('bots.agents.setAsBot')).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 {
   "extends": "../../tsconfig.app.json",
-  "compilerOptions": { "types": ["node", "vite/client"] },
+  "compilerOptions": { "types": ["vite/client", "node"] },
   "include": ["./**/*.ts", "./**/*.tsx", "../../src/i18n/i18next.d.ts"],
   "exclude": []
 }

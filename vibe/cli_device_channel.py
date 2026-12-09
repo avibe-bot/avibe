@@ -1157,6 +1157,13 @@ def execute(args, write: Callable[[dict], None]) -> int:
             write(shown(call.fn(*call.args, **call.kwargs)))
         return 0
     except Exception as error:  # noqa: BLE001 - only coded refusals become output
+        from storage.migrations import ServiceUpdatePending
+
+        if isinstance(error, ServiceUpdatePending):
+            from vibe.cli import _task_error_payload
+
+            write(_task_error_payload(error))
+            return 1
         code = getattr(error, "code", None)
         if not isinstance(code, str):
             raise

@@ -23,6 +23,7 @@
   },
   "storage": {
     "update": {
+      "serviceUpdatePending": "Avibe 还没完成更新，重启 Avibe 后再试。",
       "insufficientSpaceUnchanged": "磁盘空间不够，更新没有开始，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
       "cliCacheHint": "旧的软件包文件可能占着空间：运行 uv cache prune 可以释放。"
     },

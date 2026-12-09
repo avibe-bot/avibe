@@ -25,6 +25,8 @@ import textwrap
 from pathlib import Path
 
 import pytest
+
+from tests.fixtures.post_cut_graph import successor  # noqa: F401
 from alembic.script.revision import Revision
 
 from scripts import migration_release_guard as guard
@@ -797,11 +799,15 @@ def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path
     db.parent.mkdir(parents=True, exist_ok=True)
     config = guard._alembic_config(db)
     guard.command.upgrade(config, '20261201_0106')
-    assert background_tables_ready(db)  # Released names are required before the cut.
-    with closing(sqlite3.connect(db)) as reg, reg:
-        reg.execute('DROP TABLE system_schedule_attempts')
-        reg.execute('DROP TABLE system_schedule_operations')
-    assert not background_tables_ready(db)
+    # This damage control predates the cut. A later binary cannot attest to
+    # ordinary availability at 0106 using tables introduced after 0106.
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path):
+        assert background_tables_ready(db)
+        with closing(sqlite3.connect(db)) as reg, reg:
+            reg.execute('DROP TABLE system_schedule_attempts')
+            reg.execute('DROP TABLE system_schedule_operations')
+        assert not background_tables_ready(db)
     runtime.acquire_service_instance_lock()
     try:
         with runtime.service_database_preparation():
@@ -836,21 +842,72 @@ def test_unusable_0107_without_schedule_tables_upgrades_to_current_head(tmp_path
 
 
 @pytest.mark.no_sqlite_template
-def test_background_store_initializes_missing_ordinary_schema(tmp_path, monkeypatch):
+def test_background_store_constructor_initializes_absent_registry_at_head(tmp_path, monkeypatch):
     from contextlib import closing
     from config import paths
     from storage import background
+    from tests.fixtures.registry_positions import installed_head
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'new-instance'))
+    db = paths.get_sqlite_state_path()
+    assert not db.exists()
+    with closing(background.SQLiteBackgroundTaskStore(db)):
+        assert guard.stamped_revision(db) == installed_head()
+        assert background_tables_ready(db)
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('held_parent', [False, True], ids=['released-0025', 'held-0106-refuses-before-preparation'])
+def test_service_prepares_missing_ordinary_schema_before_background_store_opens(tmp_path, monkeypatch, successor, held_parent):
+    from contextlib import closing
+    from config import paths
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from storage import background, migrations
+    from tests.fixtures.post_cut_graph import NEXT
+    from tests.fixtures.registry_positions import (
+        PARENT, assert_refusal_preserved_database, installed_head, seed_empty_predecessor, sqlite_file_snapshot,
+    )
+    from tests.test_sqlite_migration_preflight import _snapshot
+    from vibe import runtime
+    import main
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     db = paths.get_sqlite_state_path()
     db.parent.mkdir(parents=True, exist_ok=True)
-    # An ordinary forward migration (not an invented repair of a damaged epoch).
-    guard.command.upgrade(guard._alembic_config(db), '20260627_0025')
-    missing = guard.HEAD_TABLES - guard.table_names(db) - {'device_sealed_system_schedule_operations',
-                                                          'device_sealed_system_schedule_attempts'}
+    if held_parent:
+        successor('table')
+        seed_empty_predecessor(db, test_root=tmp_path)
+        missing = {'opener_fixture'}
+        assert guard.stamped_revision(db) == PARENT and missing.isdisjoint(guard.table_names(db))
+        # _snapshot opens SQLite. Take both physical observations outside that reader,
+        # so only the refused constructor can create files between them.
+        before = _snapshot(db)
+        physical = sqlite_file_snapshot(db)
+        assert set(physical) == {db.name}  # closed WAL-mode home, initially no sidecars
+        assert physical[db.name][18:20] == b'\x02\x02'
+        with pytest.raises(migrations.ServiceUpdatePending) as pending:
+            background.SQLiteBackgroundTaskStore(db)
+        assert_refusal_preserved_database(db, physical)
+        assert pending.value.code == 'service_update_pending'
+        assert _snapshot(db) == before
+        expected = NEXT
+    else:
+        # Preserve the real released layout and its full missing-table inventory.
+        guard.command.upgrade(guard._alembic_config(db), '20260627_0025')
+        missing = guard.HEAD_TABLES - guard.table_names(db) - {'device_sealed_system_schedule_operations',
+                                                              'device_sealed_system_schedule_attempts'}
+        expected = installed_head()
     assert missing and not background_tables_ready(db)
+    runtime.acquire_service_instance_lock()
+    try:
+        main.prepare_sqlite_state(V2Config.default())
+    finally:
+        runtime.release_service_instance_lock()
+    assert guard.stamped_revision(db) == expected
+    assert missing <= guard.table_names(db)
     with closing(background.SQLiteBackgroundTaskStore(db)):
-        assert missing <= guard.table_names(db)
         assert background_tables_ready(db)
 
 
@@ -1575,6 +1632,44 @@ def test_supported_releases_reach_head_over_populated_databases(capsys):
 
 
 @requires_release_history
+def test_post_cut_openers_on_installed_graph(tmp_path):
+    guard.run_probe(Path(sys.executable), 'post-cut-openers', tmp_path, current=True)
+
+
+def test_collect_problems_reports_failed_post_cut_probe(monkeypatch):
+    for name in ('releases_with_state_but_no_graph', 'rechained_revisions', 'edited_released_bodies',
+                 'spent_body_edit_declarations', 'migration_safety_problems', 'migration_compatibility_problems'):
+        monkeypatch.setattr(guard, name, lambda *args: [])
+    monkeypatch.setattr(guard, 'fresh_install_tables', lambda: guard.HEAD_TABLES)
+    monkeypatch.setattr(guard, 'new_slot_collisions', lambda baseline: {})
+    monkeypatch.setattr(guard, 'unrepairable_releases', lambda: ({}, {}))
+
+    def failed(python, action, home, *, current):
+        assert python == Path(sys.executable) and action == 'post-cut-openers' and current
+        raise RuntimeError('broken opener')
+
+    monkeypatch.setattr(guard, 'run_probe', failed)
+    assert guard.collect_problems('v0.0.0', include_upgrade=True)[1] == ['Post-cut application opener: broken opener']
+
+
+@requires_release_history
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('broken_fresh_open', [False, True])
+def test_release_proof_with_additive_successor(successor, monkeypatch, broken_fresh_open):
+    from config import paths
+    from scripts.migration_release_openers import check_openers
+    from storage import importer, migrations
+
+    successor()
+    home = paths.get_sqlite_state_path().parent.parent
+    if broken_fresh_open:
+        monkeypatch.setattr(importer, 'ensure_sqlite_state', lambda **kw: migrations.run_migrations(revision='20261201_0106'))
+        with pytest.raises(guard.MigrationGuardError, match='Fresh non-service open did not reach head'):
+            check_openers(home)
+    else:
+        check_openers(home)
+
+
 def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
     from storage.device_cutover_admission import CutoverNotReady
 

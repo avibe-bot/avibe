@@ -25,7 +25,7 @@ def _context(
     *,
     group_ids: frozenset[str] | None = frozenset({"group-engineering"}),
     role: str = "member",
-    instance_role: str = "editor",
+    instance_role: str = "member",
     is_remote: bool = True,
 ) -> resource_access_service.ResourceUserContext:
     return resource_access_service.ResourceUserContext(
@@ -249,13 +249,13 @@ def test_active_org_member_reads_and_denies_all_vault_requests(vault) -> None:
 
 def test_delete_request_approval_requires_resource_management(vault) -> None:
     owner = _context("owner-1", instance_role="owner")
-    member = _context("member-1")
+    viewer = _context("viewer-1", instance_role="viewer")
     with vault.begin() as conn:
         _create_secret(conn, "PRIVATE_DELETE")
         _set_policy(conn, "PRIVATE_DELETE", access_level="private")
         request = vault_service.create_delete_request(conn, "PRIVATE_DELETE", user_context=owner)
         with pytest.raises(vault_service.VaultSecretAccessError):
-            vault_service.approve_delete_request(conn, request["id"], user_context=member)
+            vault_service.approve_delete_request(conn, request["id"], user_context=viewer)
         row = conn.execute(select(vault_requests).where(vault_requests.c.id == request["id"])).mappings().one()
 
     assert row["status"] == "pending"
@@ -404,6 +404,7 @@ def test_deleted_secret_audit_is_visible_to_active_org_members_without_exposing_
 
 def test_acl_filtered_audit_uses_bounded_keyset_batches_until_limit_is_visible(vault, monkeypatch) -> None:
     member = _context("member-1", is_remote=False)
+    viewer = _context("viewer-1", instance_role="viewer", is_remote=False)
     monkeypatch.setattr(vault_service, "_REMOTE_AUDIT_MIN_BATCH_SIZE", 2)
     monkeypatch.setattr(vault_service, "_REMOTE_AUDIT_MAX_BATCH_SIZE", 2)
     with vault.begin() as conn:
@@ -420,8 +421,10 @@ def test_acl_filtered_audit_uses_bounded_keyset_batches_until_limit_is_visible(v
             )
 
         visible = vault_service.list_audit(conn, limit=1, user_context=member)
+        viewer_visible = vault_service.list_audit(conn, limit=1, user_context=viewer)
 
-    assert [row["event"] for row in visible] == ["batch-visible"]
+    assert [row["event"] for row in visible] == ["batch-hidden-4"]
+    assert viewer_visible == []
     assert vault_service._AUDIT_ACCESS_SNAPSHOT_KEY not in json.dumps(visible)
 
 
@@ -559,14 +562,22 @@ def test_active_org_admin_can_manage_public_vault_secret(vault) -> None:
             "PUBLIC_MANAGEMENT",
             user_context=_context("member-1"),
         )["name"] == "PUBLIC_MANAGEMENT"
-        # Instance Editor cannot manage secrets, regardless of Organization role.
+        # Instance Viewer cannot manage secrets, regardless of Organization role.
         with pytest.raises(vault_service.VaultSecretAccessError):
             vault_service.update_secret_metadata(
                 conn,
                 "PUBLIC_MANAGEMENT",
-                description="member update",
-                user_context=_context("member-1"),
+                description="viewer update",
+                user_context=_context("viewer-admin", role="admin", instance_role="viewer"),
             )
+        # Instance Member can manage secrets.
+        member_updated = vault_service.update_secret_metadata(
+            conn,
+            "PUBLIC_MANAGEMENT",
+            description="member update",
+            user_context=_context("member-1"),
+        )
+        assert member_updated["description"] == "member update"
         updated = vault_service.update_secret_metadata(
             conn,
             "PUBLIC_MANAGEMENT",
@@ -743,7 +754,7 @@ def test_narrowed_vault_release_failure_stays_pending_until_retry_succeeds(vault
     ]
 
 
-@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
 def test_secret_management_follows_instance_manager_capability(vault, role):
     context = _context("manager", instance_role=role)
     with vault.begin() as conn:
@@ -774,7 +785,7 @@ def test_secret_management_follows_instance_manager_capability(vault, role):
 
 
 @pytest.mark.parametrize("policy", ["missing", "foreign"])
-@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
 def test_direct_secret_operations_preserve_protected_approval_and_lower_role_acl(vault, policy, role):
     context = _context("manager", instance_role=role, is_remote=False)
     with vault.begin() as conn:

@@ -1,7 +1,7 @@
 //! Downloads use the initiating WKWebView's cookie store. WebKit writes into
 //! a private directory; only a completed, quarantined file enters Downloads.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io,
     ptr::NonNull,
     time::{SystemTime, UNIX_EPOCH},
@@ -12,10 +12,11 @@ use objc2::{
     define_class, msg_send,
     rc::{Retained, Weak},
     runtime::{NSObject, ProtocolObject},
-    DefinedClass, MainThreadOnly,
+    sel, DefinedClass, MainThreadOnly,
 };
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSObjectProtocol, NSString, NSURLRequest, NSURLResponse, NSURL,
+    NSData, NSError, NSHTTPURLResponse, NSObjectProtocol, NSProgressReporting, NSString, NSTimer, NSURLRequest,
+    NSURLResponse, NSURL,
 };
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKDownloadRedirectPolicy, WKNavigationAction, WKNavigationActionPolicy, WKWebView,
@@ -54,9 +55,11 @@ pub(crate) fn invalidate(app: &AppHandle) {
         });
         for (download, delegate) in stale {
             unsafe { download.cancel(None) };
-            delegate.finish(&download, false);
+            delegate.finish(&download, Err("interrupted"));
         }
     });
+    let owner = app.clone();
+    let _ = app.run_on_main_thread(move || super::actions::invalidate(&owner));
 }
 
 fn native_url(url: Option<Retained<NSURL>>) -> Option<Url> {
@@ -93,6 +96,12 @@ impl Owner {
         if let Some(view) = self.current() {
             let name = serde_json::to_string(&name).expect("serializable name");
             let script = format!("window.dispatchEvent(new CustomEvent('avibe:attachment-saved', {{detail:{name}}}))");
+            unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+        }
+    }
+
+    fn report_attempt(&self, attempt: &super::Attempt, kind: &str, fields: serde_json::Value) {
+        if let Some((view, script)) = self.current().zip(attempt.script(kind, fields)) {
             unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
         }
     }
@@ -135,6 +144,10 @@ pub(crate) fn action(
         runtime,
         native: weak,
     };
+    let attempt = owner
+        .app
+        .get_webview(&label)
+        .and_then(|window| super::Attempt::capture(&window, &current, target));
     let request = unsafe { action.request() };
     let url = target.clone();
     let callback = RcBlock::new(move |download: NonNull<WKDownload>| unsafe {
@@ -142,19 +155,64 @@ pub(crate) fn action(
         let delegate = Delegate::alloc(download.mtm()).set_ivars(Fields {
             owner: owner.clone(),
             target: url.clone(),
+            attempt: attempt.clone(),
+            timer: RefCell::new(None),
+            last_received: Cell::new(0),
             pending: RefCell::new(None),
         });
         let delegate: Retained<Delegate> = msg_send![super(delegate), init];
         download.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        delegate.report("started", serde_json::json!({}));
         DOWNLOADS.with_borrow_mut(|d| d.push((download, delegate)));
     });
     unsafe { view.startDownloadUsingRequest_completionHandler(&request, &callback) };
     Some(WKNavigationActionPolicy::Cancel)
 }
 
+/// WKWebView still has the initiating frame and navigation gesture here.
+pub(crate) fn completion_action(view: &WKWebView, action: &WKNavigationAction, target: &Url) -> bool {
+    if !super::actions::action_url(target) {
+        return false;
+    }
+    let deliver = || {
+        let (_, app, label) = VIEWS.with_borrow(|views| {
+            views
+                .iter()
+                .find(|(weak, _, _)| weak.load().is_some_and(|v| std::ptr::eq(&*v, view)))
+                .cloned()
+        })?;
+        let current = native_url(unsafe { view.URL() })?;
+        let frame = unsafe { action.sourceFrame()? };
+        if !unsafe { frame.isMainFrame() && action.targetFrame().is_some_and(|frame| frame.isMainFrame()) }
+            || native_url(unsafe { frame.request().URL() }).is_none_or(|url| url.origin() != current.origin())
+        {
+            return None;
+        }
+        let receiver = app.get_webview(&label)?;
+        // LinkActivated classifies the navigation, not its user gesture (a
+        // script can click a link). WKNavigationAction's macOS SPI reports
+        // WebKit's processing-user-gesture bit. Fail closed if unavailable.
+        let user = unsafe {
+            action.navigationType() == objc2_web_kit::WKNavigationType::LinkActivated
+                && action.respondsToSelector(sel!(_isUserInitiated))
+                && {
+                    let initiated: objc2::runtime::Bool = msg_send![action, _isUserInitiated];
+                    initiated.as_bool()
+                }
+        };
+        super::actions::request(&receiver, &current, target, user);
+        Some(())
+    };
+    let _ = deliver();
+    true // Always consume this private route; never hand it to generic launch.
+}
+
 struct Fields {
     owner: Owner,
     target: Url,
+    attempt: Option<super::Attempt>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    last_received: Cell<i64>,
     pending: RefCell<Option<(TempDir, String)>>,
 }
 define_class!(
@@ -173,12 +231,14 @@ define_class!(
             done: &DynBlock<dyn Fn(*mut NSURL)>,
         ) {
             let state = self.ivars();
+            let mut reason = "unavailable";
             let destination = (|| {
                 state.owner.current()?;
                 let response = response.downcast_ref::<NSHTTPURLResponse>()?;
                 if response.statusCode() != 200 || native_url(response.URL())? != state.target {
                     return None;
                 }
+                reason = "save";
                 let downloads = state.owner.app.path().download_dir().ok()?;
                 let temp = tempfile::Builder::new()
                     .prefix(".avibe-download-")
@@ -191,8 +251,15 @@ define_class!(
             done.call((destination
                 .as_ref()
                 .map_or(std::ptr::null_mut(), |v| Retained::as_ptr(v).cast_mut()),));
-            if destination.is_none() {
-                self.finish(download, false);
+            if destination.is_some() {
+                let encoded = response
+                    .downcast_ref::<NSHTTPURLResponse>()
+                    .and_then(|r| r.valueForHTTPHeaderField(&NSString::from_str("Content-Encoding")))
+                    .is_some();
+                let total = if encoded { -1 } else { response.expectedContentLength() };
+                self.observe(download, total);
+            } else {
+                self.finish(download, Err(reason));
             }
         }
         #[unsafe(method(download:willPerformHTTPRedirection:newRequest:decisionHandler:))]
@@ -204,20 +271,68 @@ define_class!(
             done: &DynBlock<dyn Fn(WKDownloadRedirectPolicy)>,
         ) {
             done.call((WKDownloadRedirectPolicy::Cancel,));
-            self.finish(download, false);
+            self.finish(download, Err("unavailable"));
         }
         #[unsafe(method(downloadDidFinish:))]
         unsafe fn completed(&self, download: &WKDownload) {
-            self.finish(download, true);
+            self.finish(download, Ok(()));
         }
         #[unsafe(method(download:didFailWithError:resumeData:))]
-        unsafe fn failed(&self, download: &WKDownload, _: &NSError, _: Option<&NSData>) {
-            self.finish(download, false);
+        unsafe fn failed(&self, download: &WKDownload, error: &NSError, _: Option<&NSData>) {
+            self.finish(
+                download,
+                Err(if error.domain().to_string() == "NSURLErrorDomain" {
+                    "connection"
+                } else {
+                    "save"
+                }),
+            );
         }
     }
 );
 impl Delegate {
-    fn finish(&self, download: &WKDownload, success: bool) {
+    fn report(&self, kind: &str, fields: serde_json::Value) {
+        let state = self.ivars();
+        if let Some(attempt) = &state.attempt {
+            state.owner.report_attempt(attempt, kind, fields);
+        }
+    }
+
+    fn observe(&self, download: &WKDownload, total: i64) {
+        let state = self.ivars();
+        if state.attempt.is_none() {
+            return;
+        }
+        let pointer = std::ptr::from_ref(download) as usize;
+        let tick = RcBlock::new(move |timer: NonNull<NSTimer>| {
+            // The timer captures only Send values. Native objects remain in
+            // the same main-thread registry that owns the delegate.
+            let entry = DOWNLOADS.with_borrow(|entries| {
+                entries
+                    .iter()
+                    .find(|(download, _)| std::ptr::from_ref(&**download) as usize == pointer)
+                    .cloned()
+            });
+            let Some((download, delegate)) = entry else {
+                unsafe { timer.as_ref().invalidate() };
+                return;
+            };
+            let fields = delegate.ivars();
+            if fields.owner.current().is_none() || !fields.attempt.as_ref().is_some_and(|a| a.document.current()) {
+                unsafe { timer.as_ref().invalidate() };
+                return;
+            }
+            let received = download.progress().completedUnitCount();
+            if received > fields.last_received.get() {
+                fields.last_received.set(received);
+                delegate.report("progress", serde_json::json!({"received": received, "total": total}));
+            }
+        });
+        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.12, true, &tick) };
+        state.timer.replace(Some(timer));
+    }
+
+    fn finish(&self, download: &WKDownload, outcome: Result<(), &str>) {
         let active = DOWNLOADS.with_borrow_mut(|entries| {
             let i = entries.iter().position(|(d, _)| std::ptr::eq(&**d, download))?;
             Some(entries.swap_remove(i))
@@ -226,14 +341,42 @@ impl Delegate {
             return;
         }
         let state = self.ivars();
-        let name = state.pending.take().and_then(|(temp, name)| {
-            if success && state.owner.current().is_some() {
-                publish(&temp, &name).ok()
+        if let Some(timer) = state.timer.take() {
+            timer.invalidate();
+        }
+        let saved = state.pending.take().and_then(|(temp, name)| {
+            if outcome.is_ok() && state.owner.current().is_some() {
+                let source = state
+                    .attempt
+                    .as_ref()
+                    .and_then(|_| std::fs::File::open(temp.path().join("attachment")).ok());
+                let name = publish(&temp, &name).ok()?;
+                let actions = state
+                    .attempt
+                    .as_ref()
+                    .zip(source.as_ref())
+                    .and_then(|(attempt, source)| {
+                        let receiver = state.owner.app.get_webview(attempt.document.label())?;
+                        let path = temp.path().parent()?.join(&name);
+                        Some(super::actions::remember(attempt, &receiver, path, Some(source)))
+                    });
+                Some((name, actions))
             } else {
                 None
             }
         });
-        state.owner.report(name.as_deref());
+        if state.attempt.is_some() {
+            if let Some((name, actions)) = &saved {
+                self.report(
+                    "saved",
+                    serde_json::json!({"inDownloads": true, "location": name, "actions": actions}),
+                );
+            } else {
+                self.report("failed", serde_json::json!({"reason": outcome.err().unwrap_or("save")}));
+            }
+        } else {
+            state.owner.report(saved.as_ref().map(|(name, _)| name.as_str()));
+        }
     }
 }
 

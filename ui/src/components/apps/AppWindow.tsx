@@ -376,7 +376,8 @@ export const AppWindow: React.FC<{
             open-in-new-tab — up to four size-6 controls plus gaps (108px), so both
             clusters reserve w-28 (112px) to keep them from crowding the title. */}
         <div className={clsx('flex shrink-0 items-center justify-end gap-1', showpageSid ? 'w-28' : 'w-[52px]')}>
-          {active && showpageSid && annotationHost?.src && !win.minimized && exitKind === null && (
+          {active && showpageSid && annotationHost?.src && !win.minimized && exitKind === null
+            && capabilities.can_chat && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}

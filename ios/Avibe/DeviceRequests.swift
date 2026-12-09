@@ -15,6 +15,8 @@ enum DeviceRequestOperation: String, CaseIterable {
 
     /// Health requests carry no item.
     var hasItem: Bool { self != .healthConnect && self != .healthRefresh }
+    /// Operations gated behind `allow_create` on claim.
+    var isCreate: Bool { self == .alarmCreate || self == .reminderCreate || self == .healthConnect }
 }
 
 /// One request leased to this iPhone.
@@ -312,7 +314,12 @@ final class DeviceRequestReporter {
     }
 
     /// The decision is on screen now (not merely alerted).
+    func didPresent(_ claim: DeviceRequestClaim) {
+        loop?.markPresented(claim)
+    }
+
     func presented(_ claim: DeviceRequestClaim) async {
+        loop?.markPresented(claim)
         await loop?.sendProgress(claim)
     }
 
@@ -322,6 +329,14 @@ final class DeviceRequestReporter {
     /// decision. Never settles anything.
     func claimAgain(_ claim: DeviceRequestClaim) {
         loop?.markClaimAgain(claim)
+    }
+
+    /// The user deferred this confirmation ("Later"): hold this lease out of
+    /// background/foreground polling until its request deadline so it does not
+    /// pop up again uninvited, while still allowing an explicit exact claim
+    /// from the Inbox card or push notification.
+    func deferLease(_ claim: DeviceRequestClaim) {
+        loop?.markDeferred(claim)
     }
 
     /// Health's signed approval for the request, consumed by its instance.
@@ -444,12 +459,37 @@ final class DeviceRequestLoop {
     /// fence is no longer `pollFence` acts on nothing it receives.
     private var poll: (link: DeviceLinkUse, fence: UUID, task: Task<Void, Never>)?
     private(set) var pollFence = UUID()
+    private struct OpenRequestCooldownKey: Hashable {
+        let accountID: String
+        let instanceID: String
+        let requestID: String
+    }
+
+    private struct PresentationWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     /// Leases handed to a handler and not finished yet.
     private var inFlight: Set<DeviceLeaseKey> = []
+    /// Active request IDs by lease key while in flight.
+    private var inFlightRequests: [DeviceLeaseKey: String] = [:]
+    /// Continuations waiting for a handler to actually present a confirmation
+    /// (`device.openRequest` with `awaitPresentation: true`).
+    private var presentationWaiters: [DeviceLeaseKey: [PresentationWaiter]] = [:]
     /// Leases received and not settled (handed back, unreadable or with no
     /// handler): excluded from claims for a while, so an instance does not
     /// hand them straight back.
     private var heldBack: [DeviceLeaseKey: Date] = [:]
+    /// Cooldown for server-confirmed missed page-triggered `device.openRequest`
+    /// claims, keyed by `(accountID, instanceID, requestID)` against a
+    /// monotonic clock so repeated taps on unknown or expired requests do not
+    /// spam zero-wait `POST /requests/claim` calls.
+    private var openRequestCooldown: [OpenRequestCooldownKey: TimeInterval] = [:]
+    static let openRequestMissCooldownSeconds: TimeInterval = 3
+    private static let maxOpenRequestCooldowns = 64
+    private let monotonicNow: () -> TimeInterval
+    private let presentationWaitTimeout: Duration
     /// Links that stopped claiming for this process (an App update
     /// relaunches it), by the exact credential refused: a new link of the
     /// same instance claims again.
@@ -501,6 +541,8 @@ final class DeviceRequestLoop {
         exactPresentable: (@MainActor (String, DeviceRequestOperation) -> Bool)? = nil,
         manifestBody: @escaping @MainActor () -> [String: Any],
         now: @escaping () -> Date = Date.init,
+        monotonicNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        presentationWaitTimeout: Duration = .seconds(5),
         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.links = links
@@ -514,6 +556,8 @@ final class DeviceRequestLoop {
         self.exactPresentable = exactPresentable ?? { instanceID, _ in presentable(instanceID) }
         self.manifestBody = manifestBody
         self.now = now
+        self.monotonicNow = monotonicNow
+        self.presentationWaitTimeout = presentationWaitTimeout
         self.sleep = sleep
     }
 
@@ -666,6 +710,30 @@ final class DeviceRequestLoop {
         claimAgain.insert(claim.leaseKey)
     }
 
+    fileprivate func markPresented(_ claim: DeviceRequestClaim) {
+        guard let waiters = presentationWaiters.removeValue(forKey: claim.leaseKey) else { return }
+        for waiter in waiters {
+            waiter.continuation.resume(returning: true)
+        }
+    }
+
+    private func resolvePresentationWaiter(key: DeviceLeaseKey, id: UUID, result: Bool) {
+        guard var waiters = presentationWaiters[key],
+              let index = waiters.firstIndex(where: { $0.id == id })
+        else { return }
+        let waiter = waiters.remove(at: index)
+        if waiters.isEmpty {
+            presentationWaiters.removeValue(forKey: key)
+        } else {
+            presentationWaiters[key] = waiters
+        }
+        waiter.continuation.resume(returning: result)
+    }
+
+    fileprivate func markDeferred(_ claim: DeviceRequestClaim) {
+        heldBack[claim.leaseKey] = max(claim.deadlineAt, holdBackUntil(claim))
+    }
+
     /// `POST /requests/consent {id, lease_token, metrics, approval}` over the
     /// claim's own link, under its floors and route. The approval never goes
     /// anywhere else and is never logged.
@@ -776,23 +844,90 @@ final class DeviceRequestLoop {
     /// its handler.
     func claimExact(
         requestID: String, instanceID: String, operation: DeviceRequestOperation? = nil,
+        allowedOperations: Set<DeviceRequestOperation>? = nil,
         target: (accountID: String, origin: String)? = nil,
-        stillWanted: (@MainActor () -> Bool)? = nil
+        stillWanted: (@MainActor () -> Bool)? = nil,
+        awaitPresentation: Bool = false,
+        throttled: Bool = false
     ) async -> Bool {
         guard requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
               DeviceRequestClaim.validIdentifier(requestID) != nil,
-              let accountID = accountID(),
-              let link = links.use(accountID: accountID, instanceID: instanceID),
-              target.map({ $0.accountID == link.accountID && Self.sameOrigin($0.origin, link.origin) }) ?? true,
-              stopped[instanceID]?.bearer != link.bearer,
-              let claims = await claim(link, wait: 0, allowCreate: operation.map { exactPresentable(instanceID, $0) } ?? presentable(instanceID), requestID: requestID),
-              // Exactly the request named, of the operation the notification
-              // named: anything else the instance answers with is not acted on.
-              let exact = claims.first(where: { $0.id == requestID && (operation == nil || $0.operation == operation) })
+              let accountID = accountID()
         else {
             return false
         }
-        return await dispatch(exact, still: { [weak self] in self?.isActive() == true && stillWanted?() != false })
+        let cooldownKey = OpenRequestCooldownKey(accountID: accountID, instanceID: instanceID, requestID: requestID)
+        if throttled {
+            let current = monotonicNow()
+            openRequestCooldown = openRequestCooldown.filter { $0.value > current }
+            if let until = openRequestCooldown[cooldownKey], until > current {
+                return false
+            }
+        }
+        func recordMiss() {
+            guard throttled else { return }
+            let current = monotonicNow()
+            openRequestCooldown = openRequestCooldown.filter { $0.value > current }
+            if openRequestCooldown.count >= Self.maxOpenRequestCooldowns,
+               let oldest = openRequestCooldown.min(by: { $0.value < $1.value })?.key
+            {
+                openRequestCooldown.removeValue(forKey: oldest)
+            }
+            openRequestCooldown[cooldownKey] = current + Self.openRequestMissCooldownSeconds
+        }
+        let allowCreate: Bool
+        if let operation {
+            allowCreate = exactPresentable(instanceID, operation)
+        } else if let allowedOperations {
+            allowCreate = allowedOperations.contains { exactPresentable(instanceID, $0) }
+        } else {
+            allowCreate = presentable(instanceID)
+        }
+        guard let link = links.use(accountID: accountID, instanceID: instanceID),
+              target.map({ $0.accountID == link.accountID && Self.sameOrigin($0.origin, link.origin) }) ?? true,
+              stopped[instanceID]?.bearer != link.bearer
+        else {
+            return false
+        }
+        let wasInFlight = inFlightRequests.contains {
+            $0.key.accountID == link.accountID && $0.key.instanceID == link.instanceID && $0.value == requestID
+        }
+        guard let claims = await claim(link, wait: 0, allowCreate: allowCreate, requestID: requestID) else {
+            // Transient network, route, or local-receipt error: never throttle a legitimate retry.
+            return false
+        }
+        // Exactly the request named, of the operation the caller
+        // permitted: anything else the instance answers with is not acted on.
+        guard let exact = claims.first(where: {
+            $0.id == requestID
+                && (operation == nil || $0.operation == operation)
+                && (allowedOperations == nil || allowedOperations!.contains($0.operation))
+        }) else {
+            // Record a miss only when the instance affirmatively answered a
+            // claim that was allowed to lease the requested operation and the
+            // request was not simply excluded because it is already in flight.
+            let mayHaveWithheldCreate = !allowCreate && (
+                (operation?.isCreate == true)
+                    || (allowedOperations?.contains(where: \.isCreate) == true)
+                    || (operation == nil && allowedOperations == nil)
+            )
+            let isInFlightNow = inFlightRequests.contains {
+                $0.key.accountID == link.accountID && $0.key.instanceID == link.instanceID && $0.value == requestID
+            }
+            if !mayHaveWithheldCreate && !wasInFlight && !isInFlightNow {
+                recordMiss()
+            }
+            return false
+        }
+        let opened = await dispatch(
+            exact,
+            still: { [weak self] in self?.isActive() == true && stillWanted?() != false },
+            awaitPresentation: awaitPresentation
+        )
+        if opened, throttled {
+            openRequestCooldown.removeValue(forKey: cooldownKey)
+        }
+        return opened
     }
 
     /// How long a lease handed back is left out of claims: not past its
@@ -891,10 +1026,16 @@ final class DeviceRequestLoop {
     /// absence of a kept receipt are checked again inside the handler's own
     /// task, right before the handler runs; true once it actually runs.
     @discardableResult
-    private func dispatch(_ claim: DeviceRequestClaim, still: @escaping @MainActor () -> Bool) async -> Bool {
+    private func dispatch(
+        _ claim: DeviceRequestClaim,
+        still: @escaping @MainActor () -> Bool,
+        awaitPresentation: Bool = false
+    ) async -> Bool {
         let key = claim.leaseKey
         guard let handler = handlers[claim.operation], !inFlight.contains(key) else { return false }
         inFlight.insert(key)
+        inFlightRequests[key] = claim.id
+        let priorHoldBack = heldBack[key]
         let reporter = reporter
         return await withCheckedContinuation { (handedOver: CheckedContinuation<Bool, Never>) in
             Task { @MainActor [weak self] in
@@ -903,12 +1044,34 @@ final class DeviceRequestLoop {
                       let kept = try? self.results.load(), !kept.contains(where: { $0.leaseKey == key })
                 else {
                     self?.inFlight.remove(key)
+                    self?.inFlightRequests.removeValue(forKey: key)
                     handedOver.resume(returning: false)
                     return
                 }
-                handedOver.resume(returning: true)
+                var timeoutTask: Task<Void, Never>?
+                if awaitPresentation {
+                    let waiterID = UUID()
+                    self.presentationWaiters[key, default: []].append(
+                        PresentationWaiter(id: waiterID, continuation: handedOver)
+                    )
+                    let timeout = self.presentationWaitTimeout
+                    timeoutTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: timeout)
+                        guard !Task.isCancelled, let self else { return }
+                        self.resolvePresentationWaiter(key: key, id: waiterID, result: false)
+                    }
+                } else {
+                    handedOver.resume(returning: true)
+                }
                 await handler.handle(claim, reporter: reporter)
+                timeoutTask?.cancel()
+                if let unpresented = self.presentationWaiters.removeValue(forKey: key) {
+                    for waiter in unpresented {
+                        waiter.continuation.resume(returning: false)
+                    }
+                }
                 self.inFlight.remove(key)
+                self.inFlightRequests.removeValue(forKey: key)
                 if self.claimAgain.remove(key) != nil {
                     // Overtaken decision: asked for again as new, never held
                     // back; only over the link and account it was claimed on.
@@ -917,11 +1080,16 @@ final class DeviceRequestLoop {
                     }
                     return
                 }
-                // Handed back without a receipt: not asked for again for a
-                // while (it stays this iPhone's lease), then offered again.
-                let settled = (try? self.results.load())?.contains { $0.leaseKey == key } ?? true
-                if !settled {
-                    self.heldBack[key] = self.holdBackUntil(claim)
+                // Handed back without a receipt: preserve any stronger hold-back
+                // (such as an explicit "Later" deferral until deadline) so a failed
+                // re-open or transient receipt-store read error never drops a deferral.
+                let settled = (try? self.results.load())?.contains { $0.leaseKey == key } ?? false
+                if settled {
+                    self.heldBack.removeValue(forKey: key)
+                } else {
+                    let existing = self.heldBack[key]
+                    let floor = self.holdBackUntil(claim)
+                    self.heldBack[key] = [existing, priorHoldBack, floor].compactMap { $0 }.max() ?? floor
                 }
             }
         }

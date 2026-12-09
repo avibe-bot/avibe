@@ -35,7 +35,7 @@ def _organization_context(
     subject: str,
     *,
     group_ids: frozenset[str] | None = frozenset({"group-engineering"}),
-    instance_role: str = "editor",
+    instance_role: str = "member",
     organization_role: str = "member",
 ) -> resource_access_service.ResourceUserContext:
     return resource_access_service.ResourceUserContext(
@@ -153,8 +153,9 @@ def test_configured_default_admission_respects_the_callers_agent_acl(monkeypatch
     from vibe.ui_server import _require_workbench_send_target
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    store, seeded = _seed_agents_with_policies()
+    store, _ = _seed_agents_with_policies()
     member = _organization_context("other", group_ids=None)
+    viewer = _organization_context("viewer-1", instance_role="viewer", group_ids=None)
     try:
         with store.engine.begin() as conn:
             key = registry.create(conn, name="Private assistant", verified=registry.CheckedCommand("peer", False, []))
@@ -164,15 +165,16 @@ def test_configured_default_admission_respects_the_callers_agent_acl(monkeypatch
             )
         _set_default_agent_row(store, key)
         with store.engine.begin() as conn:
-            assert ensure_session_agent_access(conn, {}, user_context=member).id == seeded["public"].id
+            assert ensure_session_agent_access(conn, {}, user_context=member).id == key
             _require_workbench_send_target(conn, {}, member)
+            _require_workbench_send_target(conn, {"agent_id": key}, member)
             with pytest.raises(VibeAgentAccessError):
-                _require_workbench_send_target(conn, {"agent_id": key}, member)
+                _require_workbench_send_target(conn, {"agent_id": key}, viewer)
             registry.change(conn, key, enabled=False)
-            # A disabled explicit default fails closed without disclosing its label.
-            with pytest.raises(VibeAgentAccessError) as denied:
+            # Member can resolve the private default, but may not start it disabled.
+            with pytest.raises(registry.ConfiguredAssistantRefusal) as denied:
                 _require_workbench_send_target(conn, {}, member)
-            assert "Private assistant" not in str(denied.value)
+            assert denied.value.code == "assistant_disabled"
     finally:
         store.close()
 
@@ -187,12 +189,17 @@ def test_active_org_agent_catalog_includes_every_builtin_and_acl_shape(monkeypat
             agent.name
             for agent in store.list_agents(user_context=_organization_context("member-2", group_ids=None))
         }
+        viewer_names = {
+            agent.name
+            for agent in store.list_agents(user_context=_organization_context("viewer-1", instance_role="viewer"))
+        }
     finally:
         store.close()
 
     assert owner_names == {"private-agent", "public-agent", "scope-agent"}
-    assert member_names == {"public-agent", "scope-agent"}
-    assert no_group_names == {"public-agent"}
+    assert member_names == {"private-agent", "public-agent", "scope-agent"}
+    assert no_group_names == {"private-agent", "public-agent", "scope-agent"}
+    assert viewer_names == set()
 
 
 def test_agent_removal_deletes_resource_policy_and_groups(monkeypatch, tmp_path) -> None:
@@ -267,8 +274,8 @@ def test_active_org_agent_management_is_allowed_inside_the_store(monkeypatch, tm
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     store, agents = _seed_agents_with_policies()
     member = _organization_context("member-1", instance_role="member")
-    editor = _organization_context("editor-1")
-    resource_owner_editor = _organization_context("owner-1")
+    viewer = _organization_context("viewer-1", instance_role="viewer")
+    resource_owner_viewer = _organization_context("owner-1", instance_role="viewer")
     admin = resource_access_service.ResourceUserContext(
         subject="admin-1",
         email="admin-1@example.com",
@@ -294,29 +301,22 @@ def test_active_org_agent_management_is_allowed_inside_the_store(monkeypatch, tm
                     connection=connection,
                 )
                 assert not resource_access_service.can_manage_resource_acl(
-                    editor,
+                    viewer,
                     "agent",
                     agent.id,
                     connection=connection,
                 )
-            for agent in agents.values():
-                assert resource_access_service.can_manage_resource_acl(
-                    resource_owner_editor,
+                assert not resource_access_service.can_manage_resource_acl(
+                    resource_owner_viewer,
                     "agent",
                     agent.id,
                     connection=connection,
                 )
-            assert not resource_access_service.can_manage_resource_acl(
-                resource_owner_editor,
-                "agent",
-                builtin.id,
-                connection=connection,
-            )
 
         with pytest.raises(VibeAgentAccessError):
-            store.update(agents["public"].name, description="editor update", user_context=editor)
+            store.update(agents["public"].name, description="viewer update", user_context=viewer)
         with pytest.raises(VibeAgentAccessError):
-            store.remove(agents["public"].name, user_context=editor)
+            store.remove(agents["public"].name, user_context=viewer)
         member_updated = store.update(
             agents["public"].name,
             description="member update",
@@ -473,20 +473,28 @@ def test_editor_creating_default_session_validates_without_pinning(monkeypatch, 
                 now="2026-08-13T00:00:00Z",
             )
 
-        # An unusable instance default degrades on create -- and the substitute is
-        # written into the row, because it exists only in this caller's frame of
-        # reference. See
-        # ``test_unpinned_session_dispatches_the_agent_the_default_degraded_to``.
+        # Member can use a private default directly without degrading or pinning,
+        # while Viewer is denied.
         _set_default_agent_row(store, agents["private"].name)
         with engine.begin() as connection:
-            degraded = workbench_sessions_service.create_session(
+            unpinned_private = workbench_sessions_service.create_session(
                 connection,
                 scope_id=scope_id,
                 agent_backend="",
                 user_context=_organization_context("member-1"),
             )
-        assert degraded["agent_id"] not in (None, agents["private"].id)
-        assert degraded["agent_backend"]
+            with pytest.raises(VibeAgentAccessError):
+                workbench_sessions_service.create_session(
+                    connection,
+                    scope_id=scope_id,
+                    agent_backend="",
+                    user_context=_organization_context("viewer-1", instance_role="viewer"),
+                )
+        assert (
+            unpinned_private["agent_id"],
+            unpinned_private["agent_name"],
+            unpinned_private["agent_backend"],
+        ) == (None, None, "")
 
         store.set_default_agent_name(agents["public"].name)
         with engine.begin() as connection:
@@ -539,10 +547,11 @@ def test_unpinned_session_dispatches_the_agent_the_default_degraded_to(monkeypat
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     store, agents = _seed_agents_with_policies()
     engine = get_cached_sqlite_engine()
-    member = _organization_context("editor-1", instance_role="editor")
+    member = _organization_context("member-1", instance_role="member")
+    viewer = _organization_context("viewer-1", instance_role="viewer")
     try:
-        # The configured instance default is another owner's private Agent; the
-        # caller is entitled to others.
+        # The configured instance default is another owner's private Agent;
+        # Member can use it directly without degrading or pinning on create.
         _set_default_agent_row(store, agents["private"].name)
         with engine.begin() as connection:
             scope_id = upsert_scope(
@@ -558,8 +567,8 @@ def test_unpinned_session_dispatches_the_agent_the_default_degraded_to(monkeypat
                 agent_backend="",
                 user_context=member,
             )
-        assert session["agent_id"] not in (None, agents["private"].id)
-        assert session["agent_backend"]
+        assert session["agent_id"] is None
+        assert session["agent_backend"] == ""
 
         resolver_calls: list[str] = []
 
@@ -585,32 +594,36 @@ def test_unpinned_session_dispatches_the_agent_the_default_degraded_to(monkeypat
                 session["id"],
                 context,
             )
-        assert backend == session["agent_backend"]
-        assert resolver_calls == []
+        assert backend == agents["private"].backend
+        assert resolver_calls == [session["id"]]
 
-        # The gate that retired the first message: the Agent the Session is bound
-        # to is one this caller may actually use.
         with engine.connect() as connection:
             reloaded = workbench_sessions_service.get_session(connection, session["id"])
             effective = ensure_session_agent_access(connection, reloaded, user_context=member)
         assert effective is not None
-        assert effective.id == session["agent_id"]
+        assert effective.id == agents["private"].id
 
-        # The configured default is untouched -- degrading is per caller, not a
-        # rewrite of instance routing.
+        # The configured default is untouched.
         with store.engine.connect() as connection:
             assert resolve_effective_default_agent(connection).id == agents["private"].id
 
-        # An explicit pick is a stated intent, not an advisory hint, so the same
-        # inaccessible Agent still errors instead of silently substituting.
+        # Member can explicitly pick the private Agent; Viewer still errors.
         with engine.begin() as connection:
+            explicit = workbench_sessions_service.create_session(
+                connection,
+                scope_id=scope_id,
+                agent_backend="",
+                agent_id=agents["private"].id,
+                user_context=member,
+            )
+            assert explicit["agent_id"] == agents["private"].id
             with pytest.raises(VibeAgentAccessError):
                 workbench_sessions_service.create_session(
                     connection,
                     scope_id=scope_id,
                     agent_backend="",
                     agent_id=agents["private"].id,
-                    user_context=member,
+                    user_context=viewer,
                 )
     finally:
         store.close()
@@ -667,7 +680,7 @@ def test_legacy_runtime_fallbacks_follow_management_entitlement(monkeypatch, tmp
     store = VibeAgentStore()
     try:
         with store.engine.connect() as connection:
-            for role in ("viewer", "editor", "member", "owner"):
+            for role in ("viewer", "member", "owner"):
                 context = _organization_context(f"{role}-1", instance_role=role)
                 if context.can_manage_agents:
                     assert (
@@ -800,7 +813,7 @@ def test_editor_agent_selection_and_harness_bindings_follow_acl(monkeypatch, tmp
     store.close()
     context = _organization_context("member-1")
 
-    # Editors may read only Agents allowed by Agent ACL and cannot manage them.
+    # Members may read and manage every Agent; Viewers remain below Agent access/management.
     client = app.test_client()
     client.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
@@ -808,7 +821,7 @@ def test_editor_agent_selection_and_harness_bindings_follow_acl(monkeypatch, tmp
             config,
             subject="member-1",
             groups=["group-engineering"],
-            instance_role="editor",
+            instance_role="member",
         ),
         domain="alex.avibe.bot",
     )
@@ -817,21 +830,13 @@ def test_editor_agent_selection_and_harness_bindings_follow_acl(monkeypatch, tmp
         base_url="https://alex.avibe.bot",
         environ_base=_remote_peer(),
     )
-    assert response.status_code == 403
+    assert response.status_code == 200
     catalog = client.get("/api/agents", base_url="https://alex.avibe.bot", environ_base=_remote_peer())
     assert catalog.status_code == 200
-    assert {"public-agent", "scope-agent"} == {
-        agent["name"] for agent in catalog.get_json()["agents"]
-    }
-    # Editor and Viewer remain below the Agent-management tier.
-    denied_mutation = client.patch(
-        "/api/agents/public-agent",
-        json={"description": "member update"},
-        headers=csrf_headers(client, "https://alex.avibe.bot"),
-        base_url="https://alex.avibe.bot",
-        environ_base=_remote_peer(),
+    assert {"private-agent", "public-agent", "scope-agent", builtin.name}.issubset(
+        {agent["name"] for agent in catalog.get_json()["agents"]}
     )
-    assert denied_mutation.status_code == 403
+    # Viewer remains below the Agent-access and Agent-management tier.
     client.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
         _organization_cookie(
@@ -842,6 +847,12 @@ def test_editor_agent_selection_and_harness_bindings_follow_acl(monkeypatch, tmp
         ),
         domain="alex.avibe.bot",
     )
+    denied_viewer_read = client.get(
+        "/api/agents/private-agent",
+        base_url="https://alex.avibe.bot",
+        environ_base=_remote_peer(),
+    )
+    assert denied_viewer_read.status_code == 403
     denied_viewer_mutation = client.patch(
         f"/api/agents/{builtin.name}",
         json={"enabled": False, "model": "gpt-5.4-mini"},
@@ -892,16 +903,22 @@ def test_editor_agent_selection_and_harness_bindings_follow_acl(monkeypatch, tmp
             environ_base=_remote_peer(),
         )
         assert default_mutation.status_code == 200
-    degraded_context = _organization_context("editor-1", group_ids=None)
+    member_without_groups = _organization_context("member-2", group_ids=None)
+    viewer_without_groups = _organization_context("viewer-1", instance_role="viewer", group_ids=None)
     engine = get_cached_sqlite_engine()
     with engine.connect() as connection:
         configured_default = resolve_effective_default_agent(connection)
-        degraded_default = ensure_default_agent_access(
+        member_default = ensure_default_agent_access(
             connection,
-            user_context=degraded_context,
+            user_context=member_without_groups,
         )
+        with pytest.raises(VibeAgentAccessError):
+            ensure_default_agent_access(
+                connection,
+                user_context=viewer_without_groups,
+            )
     assert configured_default.id == agents[_restricted_agent_keys()[-1]].id
-    assert degraded_default.id == agents["public"].id
+    assert member_default.id == configured_default.id
     shared_default = client.post(
         "/api/agents/default",
         json={"name": agents["public"].name},
@@ -984,11 +1001,17 @@ def test_only_owner_can_create_or_import_agents(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     store = VibeAgentStore()
     try:
+        created = store.create(
+            name="member-agent",
+            backend="codex",
+            user_context=_organization_context("member-1"),
+        )
+        assert created.name == "member-agent"
         with pytest.raises(VibeAgentAccessError):
             store.create(
-                name="editor-agent",
+                name="viewer-agent",
                 backend="codex",
-                user_context=_organization_context("member-1"),
+                user_context=_organization_context("viewer-1", instance_role="viewer"),
             )
         with pytest.raises(VibeAgentAccessError):
             store.create(
@@ -1040,7 +1063,7 @@ def test_agent_create_registers_acl_for_every_creating_subject(monkeypatch, tmp_
     try:
         created: list[tuple[resource_access_service.ResourceUserContext, VibeAgent]] = []
         for organization in (False, True):
-            for role in ("viewer", "editor", "member", "owner"):
+            for role in ("viewer", "member", "owner"):
                 context = _create_acl_principal(role, organization=organization)
                 name = f"{role}-{'org' if organization else 'personal'}-agent"
                 if not context.can_manage_agents:
@@ -1072,12 +1095,12 @@ def test_agent_create_registers_acl_for_every_creating_subject(monkeypatch, tmp_
         org_member_agent = next(
             agent for ctx, agent in created if ctx.instance_role == "member" and ctx.organization_id
         )
-        org_editor = _create_acl_principal("editor", organization=True)
-        org_visible = {item.id for item in store.list_agents(user_context=org_editor)}
+        org_viewer = _create_acl_principal("viewer", organization=True)
+        org_visible = {item.id for item in store.list_agents(user_context=org_viewer)}
         assert org_member_agent.id not in org_visible
         personal_visible = {
             item.id
-            for item in store.list_agents(user_context=_create_acl_principal("editor", organization=False))
+            for item in store.list_agents(user_context=_create_acl_principal("viewer", organization=False))
         }
         assert personal_member_agent.id not in personal_visible
         assert org_member.can_manage_agents
@@ -1298,13 +1321,7 @@ def test_scheduled_claim_uses_definition_authority_after_restart(
                 agent_name=task.agent_name, user_context=_organization_context("editor-b"),
             )
         elif change == "agent-revoked":
-            with agent_store.engine.begin() as connection:
-                connection.execute(
-                    resource_access_policies.update().where(
-                        resource_access_policies.c.resource_kind == "agent",
-                        resource_access_policies.c.resource_id == agents["public"].id,
-                    ).values(access_level="private")
-                )
+            assert agent_store.remove(agents["public"].name) is True
         elif change == "removed":
             assert definitions.remove_task(task.id)
 
@@ -1316,7 +1333,7 @@ def test_scheduled_claim_uses_definition_authority_after_restart(
             assert observed == []
             assert completed["status"] == "failed"
             expected_error = (
-                "Agent access is not permitted." if change == "agent-revoked"
+                "Agent not found" if change == "agent-revoked"
                 else f"task '{task.id}' not found"
             )
             assert completed["error"] == expected_error
@@ -1328,7 +1345,7 @@ def test_scheduled_claim_uses_definition_authority_after_restart(
             assert caller.resource_user_context["sub"] == (
                 "editor-b" if change == "edited" else "creator-a"
             )
-            assert caller.resource_user_context["vibe_instance_role"] == "editor"
+            assert caller.resource_user_context["vibe_instance_role"] == "member"
         assert (key in completed["metadata"]) is keep_run_snapshot
         if keep_run_snapshot:
             assert completed["metadata"][key]["sub"] == "creator-a"
@@ -1546,7 +1563,7 @@ def test_project_runtime_uses_acls_while_harness_remains_editor_wide(monkeypatch
             config,
             subject="member-1",
             groups=["group-engineering"],
-            instance_role="editor",
+            instance_role="member",
         ),
         domain="alex.avibe.bot",
     )
@@ -1591,50 +1608,55 @@ def test_project_runtime_uses_acls_while_harness_remains_editor_wide(monkeypatch
     }
     graph_body = ui_server._authorized_graph_payload(
         _organization_context("member-1"),
-        graph_payload,
+        dict(graph_payload),
     )
-    assert {node["session_id"] for node in graph_body["nodes"]} == {allowed_session["id"]}
-    assert graph_body["edges"] == [
-        {
-            "kind": "trigger",
-            "from": "def:task-allowed",
-            "to": allowed_session["id"],
-        }
-    ]
-    assert graph_body["trigger_nodes"] == [{"definition_id": "task-allowed"}]
-    assert graph_body["counts"] == agent_graph._counts(graph_body["nodes"])
+    assert {node["session_id"] for node in graph_body["nodes"]} == {
+        allowed_session["id"],
+        denied_session["id"],
+    }
+    assert len(graph_body["edges"]) == 2
+    assert len(graph_body["trigger_nodes"]) == 2
+
+    viewer_graph_body = ui_server._authorized_graph_payload(
+        _organization_context("viewer-1", instance_role="viewer"),
+        dict(graph_payload),
+    )
+    assert viewer_graph_body["nodes"] == []
+    assert viewer_graph_body["edges"] == []
+    assert viewer_graph_body["trigger_nodes"] == []
+    assert viewer_graph_body["counts"] == agent_graph._counts([])
 
     running = client.get("/api/running-agents", **remote)
     assert running.status_code == 200
     running_body = running.get_json()
     running_ids = {row.get("session_id") for row in running_body.get("agents") or []}
-    assert running_ids == {allowed_session["id"]}
+    assert running_ids == {allowed_session["id"], denied_session["id"]}
     assert running_body["counts"] == {
-        "total": 1,
-        "active": 0,
+        "total": 2,
+        "active": 1,
         "idle": 1,
         "orphan": 0,
-        "by_backend": {"codex": 1},
+        "by_backend": {"codex": 2},
     }
 
     favorites = client.get("/api/browse/favorites", **remote)
     assert favorites.status_code == 200
-    denied_browse = client.post(
+    member_browse = client.post(
         "/api/browse",
         json={"path": "~"},
         headers=csrf_headers(client, "https://alex.avibe.bot"),
         **remote,
     )
-    assert denied_browse.status_code == 403
+    assert member_browse.status_code == 200
 
-    deny_end = client.post(
+    allow_private_end = client.post(
         "/api/running-agents/end",
         json={"session_id": denied_session["id"], "agent_name": agents["private"].name},
         headers=csrf_headers(client, "https://alex.avibe.bot"),
         **remote,
     )
-    assert deny_end.status_code == 404
-    assert ended == []
+    assert allow_private_end.status_code == 200
+    assert len(ended) == 1
 
     allow_end = client.post(
         "/api/running-agents/end",
@@ -1643,7 +1665,7 @@ def test_project_runtime_uses_acls_while_harness_remains_editor_wide(monkeypatch
         **remote,
     )
     assert allow_end.status_code == 200
-    assert ended
+    assert len(ended) == 2
 
     tasks = client.get("/api/harness/tasks", **remote).get_json()["tasks"]
     watches = client.get("/api/harness/watches", **remote).get_json()["watches"]

@@ -233,7 +233,7 @@ def test_resolve_mentions_uses_live_titles_enforces_access_and_uses_pk_index(tmp
             .where(agent_sessions.c.id == "sesalpha1234")
             .values(title="Renamed Live Title")
         )
-    # Create a Bot so @<bot:product> and its Bot session resolve for Owner only.
+    # Create a Bot so @<bot:product> follows the shared roster; # keeps its current boundary.
     BotService(VibeAgentStore(db_path)).create_bot(
         display_name="产品伙伴",
         handle="product",
@@ -304,7 +304,7 @@ def test_resolve_mentions_uses_live_titles_enforces_access_and_uses_pk_index(tmp
             language="en",
         )
         assert set(viewer_resolved.sessions) == {"sesalpha1234", "sesuntitled1"}
-        assert viewer_resolved.bots == {}
+        assert set(viewer_resolved.bots) == {"product"}
 
 
 def test_transcript_and_inbox_previews_enrich_mentions_per_reader(tmp_path, monkeypatch):
@@ -380,14 +380,14 @@ def test_transcript_and_inbox_previews_enrich_mentions_per_reader(tmp_path, monk
         assert msg["content"]["references"] == expected_refs
         assert harness_msg["content"]["references"] == expected_refs
 
-        # Restricted viewer gets only openable Session refs; Bot refs and unshared Agent refs are omitted.
+        # Restricted viewer still gets no unshared Agent references, but may resolve the visible Bot.
         viewer_transcript = messages_service.list_session_messages(
             conn,
             session_id="sesmain00001",
             authorization_context=_viewer_context("viewer-1"),
         )
         assert viewer_transcript["messages"][1]["content"]["references"] == [
-            expected_refs[0],
+            ref for ref in expected_refs if ref == expected_refs[0] or ref["kind"] == "bot"
         ]
 
         inbox = messages_service.list_inbox_sessions(
@@ -400,6 +400,60 @@ def test_transcript_and_inbox_previews_enrich_mentions_per_reader(tmp_path, monk
         assert row["preview_text"] == (
             "好，已经起了一个后台 @vibey（登录跳转修复），同时同步 @产品伙伴，忽略 #<sesmissing99> 和 @<agent:ghost>。"
         )
+
+
+def test_user_message_agent_references_mark_openable_from_live_agents(tmp_path, monkeypatch):
+    db_path, engine = _setup_db(tmp_path, monkeypatch)
+    with engine.begin() as conn:
+        _, scope_a = _seed_project_session(
+            conn,
+            project_name="Main",
+            folder=str(tmp_path / "main"),
+            session_id="sesmain00001",
+            title="Main Chat",
+        )
+    store = VibeAgentStore(db_path)
+    store.create(name="vibey", backend="vibey")
+    store.create(name="retired", backend="vibey")
+    store.remove("retired")
+    with engine.begin() as conn:
+        messages_service.append(
+            conn,
+            scope_id=scope_a,
+            session_id="sesmain00001",
+            platform="avibe",
+            author="user",
+            source="web",
+            message_type="text",
+            text="Ask @<agent:vibey> and @<agent:retired>.",
+            content={
+                "references": [
+                    {"kind": "agent", "name": "vibey"},
+                    {"kind": "agent", "name": "retired"},
+                ]
+            },
+        )
+
+    with engine.connect() as conn:
+        owner_transcript = messages_service.list_session_messages(
+            conn,
+            session_id="sesmain00001",
+            authorization_context=_owner_context(),
+        )
+        assert owner_transcript["messages"][0]["content"]["references"] == [
+            {"kind": "agent", "name": "vibey", "openable": True},
+            {"kind": "agent", "name": "retired", "openable": False},
+        ]
+
+        viewer_transcript = messages_service.list_session_messages(
+            conn,
+            session_id="sesmain00001",
+            authorization_context=_viewer_context("viewer-1"),
+        )
+        assert viewer_transcript["messages"][0]["content"]["references"] == [
+            {"kind": "agent", "name": "vibey", "openable": False},
+            {"kind": "agent", "name": "retired", "openable": False},
+        ]
 
 
 def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeypatch):
@@ -622,7 +676,7 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
         )
         assert projected_inbox["data"]["preview_text"] == "Started 登录跳转修复."
 
-        # Non-owner viewer on SSE receives neither restricted-Project nor Bot mentions.
+        # Non-owner viewer on SSE is allowed Bot mentions, not restricted-Project mentions.
         with engine.begin() as conn:
             proj_secret, _ = _seed_project_session(
                 conn,
@@ -675,7 +729,8 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
                 "session_id": "sesw34zgzgcvp",
                 "title": "登录跳转修复",
                 "openable": True,
-            }
+            },
+            {"kind": "bot", "handle": "product", "display_name": "产品伙伴"},
         ]
 
         secret_inbox = json.dumps(
@@ -693,10 +748,9 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
             )
             or "{}"
         )
-        assert viewer_inbox["data"]["preview_text"] == "See #sessecret001 and @<bot:product>."
+        assert viewer_inbox["data"]["preview_text"] == "See #sessecret001 and @产品伙伴."
 
-        # Live Harness message.new rows are enriched per reader too (owner sees openable
-        # Session + Bot refs; restricted viewer sees only openable Session refs).
+        # Live Harness message.new rows obey the same Project and Bot boundaries.
         harness_sse = json.dumps(
             {
                 "type": "message.new",
@@ -747,7 +801,8 @@ def test_web_push_resolves_mentions_before_truncation(tmp_path):
                 "session_id": "sesw34zgzgcvp",
                 "title": "登录跳转修复",
                 "openable": True,
-            }
+            },
+            {"kind": "bot", "handle": "product", "display_name": "产品伙伴"},
         ]
 
 

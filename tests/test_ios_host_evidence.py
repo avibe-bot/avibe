@@ -231,8 +231,12 @@ def test_the_script_prints_only_matching_names_and_a_count_of_the_others(tmp_pat
     lines = done.stdout.splitlines()
     assert f"[host-evidence] networking crash report name={matching.name} mtime={int(now - 5)}" in lines
     assert "[host-evidence] networking crash reports other names=1" in lines
+    # A printed mtime is an epoch number: its digits change with the clock and can spell "771" by chance.
+    # The hostile words must be absent from everything that is not that number.
+    outside_mtime = re.sub(r"\bmtime=\d+", "mtime=", done.stdout)
+    assert outside_mtime != done.stdout
     for word in ("runner", "mac-mini", "771", ".crash"):
-        assert word not in done.stdout
+        assert word not in outside_mtime
     # Only unmatched names: the count, and no "none" claim.
     matching.unlink()
     only_other = _run_script(tmp_path, SIMULATOR_ID="", CRASH_REPORT_DIR=str(reports), EVIDENCE_WINDOW_SECONDS="600")

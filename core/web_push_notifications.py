@@ -1071,28 +1071,17 @@ def _owners_hidden_from_session(
     user_keys: list[str],
     contexts: dict[str, AuthorizationContext],
 ) -> list[str]:
-    """Owners whose Inbox leaves this Session out, so a push would open a conversation they cannot see.
+    """Subscription owners who cannot read this Bot conversation."""
+    from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 
-    ``hidden_bot_session_ids`` owns that set, as it does for ``GET /api/inbox`` and the
-    event stream: a removed Bot's Session for the Owner, every Bot's for anyone else
-    (``docs/plans/bots.md`` D1). Only ids in the Bots' namespace pay for the read. A
-    remote owner without a current context is treated as unable to see it.
-    """
-
-    from storage.agent_session_rows import is_bot_session_id
-
-    if not session_id or not is_bot_session_id(session_id):
+    if not session_id or not is_bot_session_id(session_id) or not is_bot_session(conn, session_id):
         return []
-    from core.bots import hidden_bot_session_ids
-
-    hidden: list[str] = []
-    for user_key in user_keys:
-        context = None if user_key == "local" else contexts.get(user_key)
-        if user_key != "local" and context is None:
-            hidden.append(user_key)
-        elif session_id in hidden_bot_session_ids(conn, context):
-            hidden.append(user_key)
-    return hidden
+    if visible_bot_session_agent_id(conn, session_id) is None:
+        return list(user_keys)
+    return [
+        key for key in user_keys
+        if key != "local" and (key not in contexts or not contexts[key].can_read_instance)
+    ]
 
 
 def _badge_count_for_user_key(
@@ -1133,6 +1122,7 @@ def _badge_count_for_user_key(
         conn,
         platform="avibe",
         scope_ids=scope_ids,
+        include_visible_bots=user_key == "local" or contexts[user_key].can_read_instance,
         hidden_session_ids=hidden_session_ids,
     )
     category_counts = split_unread_counts(

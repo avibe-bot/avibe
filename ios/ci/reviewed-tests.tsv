@@ -736,6 +736,7 @@ AvibeTests	FormAccessoryBarTests	testHidingTwiceKeepsTheSameSubclass	NIGHTLY	0.0
 AvibeTests	FormAccessoryBarTests	testInstanceWebViewsShowNoFormAccessoryBar	NIGHTLY	0.0	keyboard bar: visible in an RC
 AvibeTests	FormAccessoryBarTests	testTheSignInPageKeepsWebKitsDefaultAccessory	NIGHTLY	0.0	keyboard bar: visible in an RC
 AvibeTests	FormAccessoryBarTests	testVoiceConsentMarkerIsReadFromTheInstancePage	NIGHTLY	7.0	keyboard bar: visible in an RC
+AvibeTests	HealthDataReaderTests	testARealShapedUploadIsTheCheckedInContractFixture	GATING	0.0	App/instance upload contract: the App's real-shaped upload must equal the fixture the instance contract accepts (the 78.1 fractional-steps miss)
 AvibeTests	HealthDataReaderTests	testActivityRequiresBothQuantitiesAndUsesTheirRealLatestSampleEnd	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testHeartAverageIsClampedBeforeBuildingTheUploadPayload	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testHeartDailySummariesPreserveEmptyRealZeroAndSampleFreshness	GATING	0.0	class default
@@ -760,6 +761,7 @@ AvibeTests	HealthDataReaderTests	testTheConsentPageSaysWhereTheDataMayGoBeforeAl
 AvibeTests	HealthDataReaderTests	testUnspecifiedSleepFromAnotherSourceDoesNotSuppressTheOnlyStageSource	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testWorkoutActivityNamesIncludeModernTypesAndUnknownFallback	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testWorkoutsBelongToTheirStartDayAndKeepMissingOptionalQuantitiesAbsent	GATING	0.0	class default
+AvibeTests	HealthSyncTests	testA422IsTriedAgainAtTheNextWakeWhileA426StillSuspends	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testABindingTicketComesOnlyFromTheConnectedPairingInFront	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	HealthSyncTests	testAConnectForAnotherInstanceAccountOrOriginShowsNoSheet	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAConsentThatWasNotSentLeavesNoIntent	NIGHTLY	0.1	Health flow the owner walks in an RC
@@ -792,7 +794,10 @@ AvibeTests	HealthSyncTests	testAPausedPollLoopCannotClearTheNextEpochsHandle	NIG
 AvibeTests	HealthSyncTests	testAProofThatLapsesDuringAWaitIsNotSent	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAReadInFlightWhenItsGrantIsRefusedSendsNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testARefreshIsReceiptedAfterItsRecentWindowAndOnlyWithinTheGrant	NIGHTLY	0.1	Health flow the owner walks in an RC
+AvibeTests	HealthSyncTests	testARefusedHistorySliceIsReadAgainInTheNextWakeNotThisOne	GATING	0.3	history on the link: a rejected slice must neither stop the walk nor be uploaded again in a loop within one wake
 AvibeTests	HealthSyncTests	testARefusedLegacyUploadReadsAgainUnderTheCurrentGrant	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testARefusedRefreshUploadOnTheLegacyRouteKeepsItsReadStates	NIGHTLY	0.3	Health flow the owner walks in an RC
+AvibeTests	HealthSyncTests	testARefusedUploadIsDroppedAloneAndTheNextDeliveryUploadsAgain	GATING	0.1	upload boundary: a rejected upload must not silence Health for good (App 1.0 (78.1) on the owner's phone)
 AvibeTests	HealthSyncTests	testARenameAnsweredWhileIdleEndsTheDeviceBeforeASignOutCouldRevokeIt	GATING	0.3	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAReplacementThatCannotSaveItsIdentityKeepsItsRecoveryRecord	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAResumeArrivingDuringRestorationStillConverges	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -820,6 +825,7 @@ AvibeTests	HealthSyncTests	testAnExpansionOnAnAdoptedLinkKeepsTheDeviceAndWidens
 AvibeTests	HealthSyncTests	testAnIgnoredSignOutLeavesTheConsentRecord	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnOlderInstanceIsNotAskedAgainWhileOtherFailuresAreAfterTheirWait	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnOlderManifestResponseCannotUndoApprovedHeartConsent	NIGHTLY	0.1	Health flow the owner walks in an RC
+AvibeTests	HealthSyncTests	testAnOnLinkSuspensionAnOlderBuildLeftIsLiftedAtTheNextLaunch	GATING	0.1	upload boundary: a phone an older build left suspended on the link after a rejected upload must recover by itself
 AvibeTests	HealthSyncTests	testAnOriginTheConfirmedListNoLongerHasIsDisconnectedWithoutAnyRequest	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnOvertakenDecisionLeavesNoDeviceAndIsClaimedAgain	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnUnansweredHealthKitSheetIsReleasedByTheDeadline	NIGHTLY	0.6	Health flow the owner walks in an RC
@@ -952,7 +958,6 @@ AvibeTests	HealthSyncTests	testUncommittedAndDifferentWebsiteStoreCredentialsFai
 AvibeTests	HealthSyncTests	testUnknown403RetainsCommittedOutboxAndCredential	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testUnknownAccountNeverRestoresAndLaterAccountWithoutSelectionRejectsOldCredentials	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testUnreadableStorageWithoutCleanupIntentIsRetained	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testUnrecognized422And426StillSuspendInsteadOfRetrying	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testUnreturnedConsentDismissalFailsWithoutClaimingUserDeclined	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testUploadsCarryTheirGrantAndOnlyAMatchingAckClearsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWhileTheReleaseSwitchIsOffAnOfferChangesNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
@@ -1197,7 +1202,7 @@ AvibeTests	NativeHoldCaptureTests	testTheInputStartsAtTheLaterOfPreparedAndItsTi
 AvibeTests	NativeHoldCaptureTests	testThePageHearsItsTakeAsEvents	NIGHTLY	3.6	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testThePressesWorkIsFinishedBeforeTheSessionsNextOwner	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheShellAdvertisesItsOwnHoldRecognition	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
-AvibeTests	NativeHoldCaptureTests	testTheShellAdvertisesVoiceCaptureAndItsThreeMethods	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testTheShellAdvertisesVoiceCaptureAndItsMethods	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheSurfacesArgumentIsAShortListOfPlainRectangles	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheSurfacesTimeOrTheAppsDefault	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheSwitchForStartingAtRecognitionIsOffAndForInternalBuildsOnly	NIGHTLY	0.0	cut to reach the 10 minute gate: class default

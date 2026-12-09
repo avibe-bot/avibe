@@ -85,7 +85,7 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
         installation(channel, owner[1], 'never-linked', 'owner')
         newest_witness('witness')
         assert proof.prepare_schedule_proof() and validated(cfg).witness_subject == 'A'
-        caller = replace(devices.invocation(), session_id='origin', authority=AuthorizationContext(instance_role='editor', instance_id=instance,
+        caller = replace(devices.invocation(), session_id='origin', authority=AuthorizationContext(instance_role='member', instance_id=instance,
             subject='C', email='C@example.invalid', instance_kind='personal', instance_access_source='email', is_remote=True))
         engine = get_cached_sqlite_engine()
         with engine.begin() as db:
@@ -134,7 +134,7 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
         with engine.connect() as db:
             run = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:' + req['id'])).mappings().one()
             saved = json.loads(run['metadata_json'])[access.RESOURCE_USER_CONTEXT_METADATA_KEY]
-            assert (saved['sub'], saved['vibe_instance_role']) == ('C', 'editor')
+            assert (saved['sub'], saved['vibe_instance_role']) == ('C', 'member')
 
 
 @pytest.mark.parametrize('bad', ['missing', 'revoked', 'wrong_scope', 'malformed_claims', 'wrong_claim_instance',

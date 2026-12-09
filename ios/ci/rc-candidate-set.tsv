@@ -158,6 +158,7 @@ AvibeTests	DirectRendezvousFetcherTests	testAServiceWorkerThatControlsTheDocumen
 AvibeTests	DirectRendezvousFetcherTests	testNothingIsAskedBeforeTheInstancesDocumentAndItsCookieAreThere	RETAIN_NOT_AUTOMATIC	1.2	Readiness ordering (no document, no CSRF cookie -> pageNotReady). Functional.
 AvibeTests	DirectRendezvousFetcherTests	testTheRequestIsTheInstancesOwnAndItsAnswerComesBackUnchanged	RETAIN_NOT_AUTOMATIC	1.6	Rendezvous wire: headers, body, error mapping, redirect and size refusals, only the instance origin asked. Functional: a break leaves the direct path unused (public fallback). The redirect case carries only the public client endpoint id, no credential.
 AvibeTests	DirectRendezvousFetcherTests	testThisAppsWebViewsHaveNoServiceWorkerContainer	RETAIN_NOT_AUTOMATIC	1.0	Premise guard on WebKit: no service worker container in the App WebViews. Catches an iOS change; nightly catches it in time.
+AvibeTests	HealthDataReaderTests	testARealShapedUploadIsTheCheckedInContractFixture	BOUNDARY_CONFIRMED	0.0	App/instance upload contract: the App's real-shaped upload must equal the fixture the instance contract accepts (the 78.1 fractional-steps miss)
 AvibeTests	HealthDataReaderTests	testActivityRequiresBothQuantitiesAndUsesTheirRealLatestSampleEnd	RETAIN_NOT_AUTOMATIC	0.0	Functional activity aggregation requiring both exercise minutes and active energy and taking the max latest sample end.
 AvibeTests	HealthDataReaderTests	testHeartAverageIsClampedBeforeBuildingTheUploadPayload	RETAIN_NOT_AUTOMATIC	0.0	Functional floating-point edge-case check clamping heart_rate average within [min, max].
 AvibeTests	HealthDataReaderTests	testHeartDailySummariesPreserveEmptyRealZeroAndSampleFreshness	RETAIN_NOT_AUTOMATIC	0.0	Functional check of heart_rate/hrv aggregation distinguishing empty days from recorded 0 and recording latest_sample_end_at.
@@ -194,7 +195,9 @@ AvibeTests	HealthSyncTests	testALinkOnlyDeviceNeverReachesALegacyEndpoint	BOUNDA
 AvibeTests	HealthSyncTests	testALinkOrAccountChangedBetweenAttemptsEndsTheRetryAndChangesNothing	BOUNDARY_CONFIRMED	0.3	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAListedOriginOrAnUnknownListKeepsTheConnection	BOUNDARY_CONFIRMED	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testALostConsentReplyIsSentAgainAndTheGrantIsCommittedOnce	BOUNDARY_CONFIRMED	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testARefusedHistorySliceIsReadAgainInTheNextWakeNotThisOne	BOUNDARY_CONFIRMED	0.3	history on the link: a rejected slice must neither stop the walk nor be uploaded again in a loop within one wake
 AvibeTests	HealthSyncTests	testARefusedLegacyUploadReadsAgainUnderTheCurrentGrant	BOUNDARY_CONFIRMED	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testARefusedUploadIsDroppedAloneAndTheNextDeliveryUploadsAgain	BOUNDARY_CONFIRMED	0.1	upload boundary: a rejected upload must not silence Health for good (App 1.0 (78.1) on the owner's phone)
 AvibeTests	HealthSyncTests	testARenameAnsweredWhileIdleEndsTheDeviceBeforeASignOutCouldRevokeIt	BOUNDARY_CONFIRMED	0.3	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testARetiredGrantStopsTheHistoryWalkUntilANewGrant	BOUNDARY_CONFIRMED	0.3	history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
 AvibeTests	HealthSyncTests	testARevokedDeviceReconnectedInTheSameForegroundPollsAgain	BOUNDARY_CONFIRMED	0.1	credential/upload boundary by name
@@ -202,6 +205,7 @@ AvibeTests	HealthSyncTests	testAccountDiscoveryInterruptionDuringHeartConsentPre
 AvibeTests	HealthSyncTests	testAcknowledgedUploadSurvivesAccountAuthorizationGatesWithoutRetransmission	BOUNDARY_CONFIRMED	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnAccountLeftWithNoInstanceEndsAnIdleDeviceWithoutARevoke	BOUNDARY_CONFIRMED	0.3	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnIgnoredSignOutLeavesTheConsentRecord	BOUNDARY_CONFIRMED	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAnOnLinkSuspensionAnOlderBuildLeftIsLiftedAtTheNextLaunch	BOUNDARY_CONFIRMED	0.1	upload boundary: a phone an older build left suspended on the link after a rejected upload must recover by itself
 AvibeTests	HealthSyncTests	testAnOriginTheConfirmedListNoLongerHasIsDisconnectedWithoutAnyRequest	BOUNDARY_CONFIRMED	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnUnreadableCredentialNeverReplacesAnExistingDevice	BOUNDARY_CONFIRMED	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testApprovedHeartExpansionSurvivesTemporaryAccountLossDuringManifest	BOUNDARY_CONFIRMED	0.1	credential/upload boundary by name

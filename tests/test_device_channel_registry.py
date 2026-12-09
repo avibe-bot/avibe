@@ -229,6 +229,7 @@ def test_withdrawal_does_not_restart_the_issuance_window(engine):
     assert issue(engine, now=160)[1]
 
 
+@pytest.mark.usefixtures('historical_parent_writer')
 @pytest.mark.parametrize('engine', ['guarded'], indirect=True)
 @pytest.mark.parametrize('ships', [False, True])
 @pytest.mark.parametrize('operation', ['list', 'settings', 'cookie', 'binding'])

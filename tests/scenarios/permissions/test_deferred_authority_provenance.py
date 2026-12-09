@@ -50,7 +50,7 @@ from storage.vault_crypto import Sealed
 from vibe import cli
 from vibe.authorization import AuthorizationContext, invocation_authority
 
-ORG_EDITOR_EMAIL = "editor@example.com"
+BOUND_VIEWER_EMAIL = "viewer@example.com"
 # The instance id the paired test configuration binds to. A stored snapshot is
 # only honoured while it still belongs to this installation, so a context that
 # will be read back through the execution guard has to carry it.
@@ -64,7 +64,7 @@ PAIRED_INSTANCE_ID = "inst_123"
 CLAIMS_ISSUED_AT = int(time.time())
 
 
-def _remote(role: str = "editor", *, instance_kind: str = "personal") -> AuthorizationContext:
+def _remote(role: str = "member", *, instance_kind: str = "personal") -> AuthorizationContext:
     return AuthorizationContext(
         instance_role=role,
         subject=f"{role}-subject",
@@ -84,15 +84,14 @@ def _expected_snapshot(context: AuthorizationContext) -> dict:
     return dict(metadata_with_resource_user_context({}, context)[RESOURCE_USER_CONTEXT_METADATA_KEY])
 
 
-def _org_editor() -> AuthorizationContext:
-    """An Organization Editor: the one role a Project policy can actually revoke.
+def _org_member() -> AuthorizationContext:
+    return _remote("member", instance_kind="organization")
 
-    Personal instances hand every Editor their instance role regardless of
-    policy, so a Personal caller cannot express "reachable" and "unreachable" as
-    two different sessions.
-    """
 
-    return _remote("editor", instance_kind="organization")
+def _org_viewer() -> AuthorizationContext:
+    """An Organization Viewer matched by an editor Project binding (still capped at Viewer)."""
+
+    return _remote("viewer", instance_kind="organization")
 
 
 def _bind_project(conn, project_id: str, *, revision: int, emails: list[str]) -> None:
@@ -160,29 +159,53 @@ def turn_targets(tmp_path, monkeypatch):
             group_ids=[],
         )
         project = projects_service.create_project(conn, str(folder), display_name="授权项目")
-        _bind_project(conn, project["id"], revision=1, emails=[ORG_EDITOR_EMAIL])
+        _bind_project(conn, project["id"], revision=1, emails=[BOUND_VIEWER_EMAIL])
         reachable = create_session(
             conn,
             scope_id=project["scope_id"],
             agent_backend=agent.backend,
             agent_name=agent.name,
         )
-        # No scope: a standalone session belongs to no Project, so only runtime
-        # management reaches it. This is the canonical forbidden target.
-        unreachable = create_session(
+        # Standalone session: reachable by Member/Owner/local, never by Viewer.
+        standalone = create_session(
             conn,
             scope_id=None,
             agent_backend=agent.backend,
             agent_name=agent.name,
         )
-    assert reachable["agent_id"] and unreachable["agent_id"]
+        # Bot session: Owner-only, so even a Member cannot target it.
+        now = reachable["created_at"]
+        if (
+            conn.execute(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main").limit(1)).first()
+            is None
+        ):
+            conn.execute(
+                agent_sessions.insert().values(
+                    id="ses_main",
+                    scope_id=None,
+                    agent_id=agent.id,
+                    agent_name=agent.name,
+                    agent_backend=agent.backend,
+                    agent_variant="default",
+                    session_anchor="anchor_main_bot",
+                    native_session_id="",
+                    status="active",
+                    metadata_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                    last_active_at=now,
+                )
+            )
+    assert reachable["agent_id"] and standalone["agent_id"]
 
     return SimpleNamespace(
+        config=config,
         engine=engine,
         agent=agent,
         project=project,
         reachable=reachable["id"],
-        unreachable=unreachable["id"],
+        standalone=standalone["id"],
+        bot_session="ses_main",
     )
 
 
@@ -319,7 +342,6 @@ def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatc
     ensure_sqlite_state()
     context = _remote()
     engine = create_sqlite_engine()
-    sqlite_metadata.create_all(engine)
     with engine.begin() as conn:
         vs.create_secret(conn, name="R_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
@@ -370,7 +392,6 @@ def test_permissions_024_a_local_requests_auto_resume_stays_local(monkeypatch, t
 
     ensure_sqlite_state()
     engine = create_sqlite_engine()
-    sqlite_metadata.create_all(engine)
     with engine.begin() as conn:
         vs.create_secret(conn, name="L_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
@@ -428,7 +449,7 @@ def test_permissions_024_a_request_cannot_name_a_session_its_caller_cannot_resum
 
     monkeypatch.setattr(vs, "approval_card", composed)
     monkeypatch.setattr(vs, "_secure_input_card", composed)
-    context = _org_editor()
+    context = _org_viewer()
     with turn_targets.engine.begin() as conn:
         vs.create_secret(conn, name="TARGET_KEY", sealed=_sealed(), protection="protected")
     with turn_targets.engine.connect() as conn:
@@ -440,15 +461,15 @@ def test_permissions_024_a_request_cannot_name_a_session_its_caller_cannot_resum
                 vs.create_access_request(
                     conn,
                     "TARGET_KEY",
-                    requester={"session_id": turn_targets.unreachable},
-                    delivery={"session_id": turn_targets.unreachable},
+                    requester={"session_id": turn_targets.reachable},
+                    delivery={"session_id": turn_targets.reachable},
                     user_context=context,
                 )
             else:
                 vs.create_provision_request(
                     conn,
                     "MISSING_KEY",
-                    requester={"session_id": turn_targets.unreachable},
+                    requester={"session_id": turn_targets.reachable},
                     user_context=context,
                 )
 
@@ -457,16 +478,12 @@ def test_permissions_024_a_request_cannot_name_a_session_its_caller_cannot_resum
         assert conn.execute(select(func.count()).select_from(vault_audit)).scalar_one() == audit_before
 
 
-@pytest.mark.parametrize("caller", ["editor", "member", "local"])
+@pytest.mark.parametrize("caller", ["member", "owner", "local"])
 def test_permissions_024_a_reachable_target_still_records_the_request(turn_targets, caller):
-    """PERMISSIONS-024: the check narrows nothing a caller could already reach.
-
-    The Editor is bound to the Project; runtime management reaches every session
-    without one; and a local caller is unchanged, target and shape both.
-    """
+    """PERMISSIONS-024: the check narrows nothing a caller could already reach."""
 
     context = None if caller == "local" else _remote(caller, instance_kind="organization")
-    session_id = turn_targets.unreachable if caller != "editor" else turn_targets.reachable
+    session_id = turn_targets.standalone
     with turn_targets.engine.begin() as conn:
         vs.create_secret(conn, name=f"OK_KEY_{caller}", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
@@ -487,7 +504,7 @@ def test_permissions_024_a_reachable_target_still_records_the_request(turn_targe
 
 def test_permissions_024_a_request_that_names_no_session_is_unchanged(turn_targets):
     """PERMISSIONS-024: a request resuming nothing keeps working; this is not a shape rule."""
-    context = _org_editor()
+    context = _org_member()
     with turn_targets.engine.begin() as conn:
         vs.create_secret(conn, name="FREE_KEY", sealed=_sealed(), protection="protected")
         anonymous = vs.create_access_request(
@@ -680,7 +697,7 @@ def test_permissions_027_an_admitted_reservation_is_still_admitted_at_execution(
 
     from core.session_turns import SessionTurnManager
 
-    context = _org_editor()
+    context = _org_member()
     event = _reserve_dispatch(turn_targets.reachable, "show_evt_chain", context)
 
     with turn_targets.engine.connect() as conn:
@@ -693,35 +710,31 @@ def test_permissions_027_revoking_access_after_the_reservation_stops_the_turn(tu
     """PERMISSIONS-027: the recorded snapshot is re-decided, not trusted as a past approval."""
     from core.session_turns import SessionTurnManager
 
-    event = _reserve_dispatch(turn_targets.reachable, "show_evt_revoked", _org_editor())
+    event = _reserve_dispatch(turn_targets.reachable, "show_evt_revoked", _org_member())
 
-    with turn_targets.engine.begin() as conn:
-        _bind_project(
-            conn,
-            turn_targets.project["id"],
-            revision=2,
-            emails=["someone-else@example.com"],
-        )
+    # Moving the instance pairing invalidates the stored snapshot at execution.
+    turn_targets.config.remote_access.vibe_cloud.instance_id = "inst_revoked"
+    turn_targets.config.save()
 
     with turn_targets.engine.connect() as conn:
         delivery = message_deliveries.get_delivery(conn, event["delivery_id"])
         assert (
             SessionTurnManager._remote_delivery_execution_denial(conn, delivery)
-            == "remote_project_access_forbidden"
+            == "remote_chat_access_forbidden"
         )
 
 
 def test_permissions_027_an_unreachable_session_is_refused_before_the_reservation(turn_targets):
-    """PERMISSIONS-027: a forbidden target costs no row, no Delivery and no queued turn.
+    """PERMISSIONS-027: a forbidden target costs no row, no Delivery and no queued turn."""
 
-    The refusal reads as "not found", which is what chat access answers
-    everywhere else: someone who cannot reach a session should not learn from the
-    refusal that it exists.
-    """
+    with pytest.raises(ShowSessionEventError) as viewer_refused:
+        _reserve_dispatch(turn_targets.reachable, "show_evt_viewer_refused", _org_viewer())
+    assert viewer_refused.value.code == "session_access_forbidden"
 
-    with pytest.raises(ShowSessionEventError) as refused:
-        _reserve_dispatch(turn_targets.unreachable, "show_evt_refused", _org_editor())
-    assert refused.value.code == "session_not_found"
+    # Bot sessions are Owner-only: a Member gets "not found" before any write.
+    with pytest.raises(ShowSessionEventError) as bot_refused:
+        _reserve_dispatch(turn_targets.bot_session, "show_evt_bot_refused", _org_member())
+    assert bot_refused.value.code == "session_not_found"
 
     with turn_targets.engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(show_session_events_table)).scalar_one() == 0
@@ -729,7 +742,11 @@ def test_permissions_027_an_unreachable_session_is_refused_before_the_reservatio
             conn.execute(
                 select(func.count())
                 .select_from(message_deliveries_table)
-                .where(message_deliveries_table.c.session_id == turn_targets.unreachable)
+                .where(
+                    message_deliveries_table.c.session_id.in_(
+                        [turn_targets.reachable, turn_targets.bot_session]
+                    )
+                )
             ).scalar_one()
             == 0
         )
@@ -739,7 +756,7 @@ def test_permissions_027_an_unreachable_session_is_refused_before_the_reservatio
 def test_permissions_027_local_and_management_callers_keep_the_same_targets(turn_targets, caller):
     """PERMISSIONS-027: the new refusal narrows nobody who could already reach the session."""
     context = None if caller == "local" else _remote(caller, instance_kind="organization")
-    event = _reserve_dispatch(turn_targets.unreachable, f"show_evt_{caller}", context)
+    event = _reserve_dispatch(turn_targets.standalone, f"show_evt_{caller}", context)
 
     stored = _stored_delivery_metadata(event["delivery_id"])
     assert (RESOURCE_USER_CONTEXT_METADATA_KEY in stored) is (caller != "local")
@@ -761,22 +778,25 @@ def test_permissions_027_the_cli_fails_the_command_when_its_reservation_is_refus
     monkeypatch.setattr(cli, "_post_show_event_to_live_ui", lambda *a, **k: wrote.append("live"))
     monkeypatch.setattr(ui_server, "record_local_show_event", lambda *a, **k: wrote.append("local"))
 
-    exit_code = _run_cli(
-        monkeypatch,
-        [
-            "show",
-            "event",
-            "--session-id",
-            turn_targets.unreachable,
-            "--dispatch",
-            "--event-json",
-            json.dumps(_dispatching_payload("show_evt_cli_refused")),
-            "--json",
-        ],
-        _org_editor(),
-    )
-
-    assert exit_code == 1
+    for session_id, context, event_id in (
+        (turn_targets.reachable, _org_viewer(), "show_evt_cli_viewer_refused"),
+        (turn_targets.bot_session, _org_member(), "show_evt_cli_member_bot_refused"),
+    ):
+        exit_code = _run_cli(
+            monkeypatch,
+            [
+                "show",
+                "event",
+                "--session-id",
+                session_id,
+                "--dispatch",
+                "--event-json",
+                json.dumps(_dispatching_payload(event_id)),
+                "--json",
+            ],
+            context,
+        )
+        assert exit_code == 1
     assert wrote == []
     with turn_targets.engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(show_session_events_table)).scalar_one() == 0
@@ -787,12 +807,12 @@ def test_permissions_027_an_offline_cli_dispatch_still_runs_as_its_caller(monkey
 
     The fallback resolves no caller at all, so without the pre-reservation it
     would write this turn as the host Owner. One Delivery exists afterwards, and
-    it belongs to the Editor who typed the command.
+    it belongs to the Member who typed the command.
     """
 
     from vibe import ui_server
 
-    context = _org_editor()
+    context = _org_member()
     monkeypatch.setattr(cli, "_post_show_event_to_live_ui", lambda *a, **k: None)
 
     async def settled(event_payload):

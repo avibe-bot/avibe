@@ -36,6 +36,8 @@ mod notifications;
 mod paste_code;
 mod pet;
 mod pet_native;
+#[cfg(any(windows, target_os = "macos"))]
+mod pet_occlusion;
 mod show_entry;
 mod show_links;
 mod show_share;
@@ -2131,6 +2133,14 @@ fn build_main_window(
     } else {
         builder
     };
+    #[cfg(any(windows, target_os = "macos"))]
+    let builder = if instance_client::enabled(app) {
+        builder
+            .initialization_script(instance_downloads::MARKER)
+            .initialization_script(pet_occlusion::MARKER)
+    } else {
+        builder
+    };
     let builder = builder
         .initialization_script(pet::DESKTOP_PET_MARKER)
         .initialization_script(pet::DESKTOP_PET_SETTINGS_MARKER)
@@ -2298,6 +2308,12 @@ fn build_main_child(
     #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
     {
         builder = builder.initialization_script(DESKTOP_COMPUTER_USE_MARKER);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        builder = builder
+            .initialization_script(instance_downloads::MARKER)
+            .initialization_script(pet_occlusion::MARKER);
     }
     let size = physical
         .inner_size()
@@ -2518,6 +2534,8 @@ fn main_document_finished(webview: &tauri::Webview) {
     #[cfg(target_os = "macos")]
     macos_title_bar::sync(webview);
     instance_client::page_loaded(webview.app_handle());
+    #[cfg(any(windows, target_os = "macos"))]
+    pet_occlusion::changed(webview.app_handle());
     if instance_client::enabled(webview.app_handle())
         && !webview
             .url()
@@ -2593,8 +2611,15 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     let mut updates_requested = false;
     let mut workbench_arguments = Vec::new();
+    // Only launcher activations that brought their Show window forward: the
+    // main window must not flash in front of it.
+    let mut focused_only = !arguments.is_empty();
     for argument in arguments {
         let argument: &str = argument.as_ref();
+        if show_entry::focus(app, argument) {
+            continue;
+        }
+        focused_only = false;
         if show_entry::receive(app, argument) {
             continue;
         } else if argument == updater::OPEN_URL {
@@ -2605,6 +2630,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
             }
             workbench_arguments.push(argument.to_owned());
         }
+    }
+    if focused_only {
+        return;
     }
     if updates_requested {
         request_desktop_updates(app);
@@ -3196,6 +3224,8 @@ pub fn run() {
                         }
                     }
                     if let RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. } = event {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        instance_downloads::view_destroyed(&label);
                         if label == MAIN_WINDOW { instance_client::window_destroyed(app); }
                     }
                     if let RunEvent::WindowEvent {
@@ -3225,6 +3255,12 @@ pub fn run() {
                     {
                         if label == pet::PET_WINDOW {
                             pet::window_moved(app);
+                        }
+                    }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if let RunEvent::WindowEvent { label, event: WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) | WindowEvent::Destroyed, .. } = event {
+                        if label == MAIN_WINDOW || label == pet::PET_WINDOW {
+                            pet_occlusion::changed(app);
                         }
                     }
                     if let RunEvent::ExitRequested { api, code, .. } = event {
@@ -3303,6 +3339,7 @@ pub fn run() {
             show_entry::desktop_show_status
         ])
         .setup(|app| {
+            show_entry::refresh_installed(app.handle());
             #[cfg(feature = "bundled-runtime")]
             let bootstrap_log = BootstrapLog::at(app.path().app_local_data_dir()?.join(BOOTSTRAP_LOG_NAME));
             let host = {

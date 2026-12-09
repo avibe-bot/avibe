@@ -20,7 +20,8 @@ import XCTest
 ///
 /// The round prints one closed line, `[rounds] round=<k> arm=<probes_off|probes_on>
 /// first=<workbench|signin|other> second=<workbench|signin|other|none> fresh=<true|false>
-/// row_online_after=<whole seconds from the row first listed to first seen online>`, and,
+/// row_online_after=<whole seconds from the row first listed to first seen online>
+/// other_view=<`otherViews` token|none> other_view_count=<0...9>`, and,
 /// only when the first open landed on sign-in, each step of the second open after it:
 /// `cancel_found=<bool> back_via=<cancel|menu|none> back_at_list=<bool> row_found=<bool>
 /// row_tapped=<bool> second_class=<workbench|signin|instance-list|consent|error|unknown|none>`
@@ -46,9 +47,17 @@ import XCTest
 /// when the first open's tap was made, and when the screen it landed on was first seen (before the
 /// hold that decides it; the workflow reads the App's cookie files' modification time and count at
 /// those moments).
+/// `other_view` names what the App shows when the first open landed on `other` (`none` for any
+/// other landing, and when nothing in the list was true): the first true of the `otherViews`
+/// list in its fixed order, by existence queries on the App's own identifiers and on the gate's screen
+/// class only (nothing is tapped, no label text is read or printed, no screenshot is taken);
+/// `other_view_count` is how many of the list were true, clamped to 9. The read is bounded by
+/// `otherViewSeconds`; a query that raised an XCTest issue ends it, as in the controls read.
 /// It never fails for where it landed: that is the measurement. It fails only when
-/// it could not measure (configuration, sign-in, the instance row of the first open). No
-/// screenshots, no attachments, no label text, host or address in any line.
+/// it could not measure (configuration, sign-in, the instance row of the first open).
+/// When the test body does not emit a landing, teardown tries the same existence queries before
+/// terminating the App. A missing App or incomplete read is `unknown`, not a guessed screen.
+/// No screenshots, no attachments, no label text, host or address in any line.
 final class FirstOpenRoundUITests: RealGateUITestCase {
     override var capturesScreenshots: Bool { false }
 
@@ -65,9 +74,30 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     ]
     /// The most the controls read may take (checked between reads; one read is bounded by XCTest).
     static let reachableSeconds: TimeInterval = 20
+    /// The most the read of a landing on `other` may take (the same way).
+    static let otherViewSeconds: TimeInterval = 20
+    /// What a first open that landed on `other` can show, in the order the first true one is printed
+    /// (the workflow's step reads exactly these tokens). `web-blank` is a web view with none of the
+    /// web screens below it, `no-webview` has no web view at all.
+    static let otherViews = [
+        "system-alert", "not-foreground", "health-consent", "listener-failure", "open-timeout",
+        "open-notice", "loading", "web-error", "consent", "instance-list", "signin-page",
+        "onboarding-welcome", "workbench", "web-blank", "no-webview",
+    ]
+    /// A text only the App's own onboarding shows: its welcome greeting or title, or its email
+    /// step's title.
+    static var onboardingPredicate: NSPredicate {
+        NSPredicate(
+            format: "label CONTAINS %@ OR label BEGINSWITH %@ OR label == %@",
+            "I’m Vibey", "Your AI partner", "It starts with an email."
+        )
+    }
 
     /// Epoch seconds: when the screen the last `waitForLanding` returned was first seen.
     private var landingSeenAt = 0
+    private var roundIdentity: (index: Int, arm: String)?
+    private var roundApp: XCUIApplication?
+    private var printedLanding = false
 
     enum Landed: String {
         case workbench
@@ -97,6 +127,12 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         var rowTapped = false
         var screenClass = "none"
         var startedAt = 0
+    }
+
+    /// What the App showed when the first open landed on `other`, as printed.
+    struct OtherView {
+        var name = "none"
+        var count = 0
     }
 
     /// What a person could reach when a round landed on sign-in, as printed: `true`/`false` or a
@@ -130,14 +166,15 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_ARM probes_off or probes_on")
             return
         }
+        roundIdentity = (roundIndex, arm)
         let config = loadConfigOrFail()
         let deadline = Date().addingTimeInterval(8 * 60)
 
         let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
+        roundApp = avibe
         avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
             + armArguments
         avibe.launch()
-        defer { avibe.terminate() }
         guard avibe.wait(for: .runningForeground, timeout: 30) else {
             XCTFail("Stage 2 (sign-in): Avibe did not reach runningForeground within 30s")
             return
@@ -157,10 +194,12 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         let first = waitForLanding(in: avibe, host: config.instanceHost)
         // An open that settled on neither screen: when its wait ended.
         let landedAt = landingSeenAt > 0 ? landingSeenAt : Int(Date().timeIntervalSince1970)
+        // The landing is read at once, while the screen is the one the wait ended on.
+        let view = first == .other ? otherView(in: avibe) : OtherView()
         // Read before the second open's first tap, while the page is the one the round held.
         let reach: Reachable? = first == .signin ? reachable(in: avibe) : nil
         let second: SecondOpen? = first == .signin ? secondOpen(in: avibe, host: config.instanceHost, deadline: deadline) : nil
-        var line = "[rounds] round=\(roundIndex) arm=\(arm) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter)"
+        var line = "[rounds] round=\(roundIndex) arm=\(arm) first=\(first.rawValue) second=\(second?.landed.rawValue ?? "none") fresh=\(fresh) row_online_after=\(firstRow.onlineAfter) other_view=\(view.name) other_view_count=\(view.count)"
         if let second {
             line += " cancel_found=\(second.cancelFound) back_via=\(second.backVia) back_at_list=\(second.backAtList) row_found=\(second.rowFound) row_tapped=\(second.rowTapped) second_class=\(second.screenClass) second_from=\(second.startedAt)"
         }
@@ -169,6 +208,20 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         }
         line += "\n[rounds] marks round=\(roundIndex) arm=\(arm) list_at=\(firstRow.onlineAt) tap_at=\(firstRow.tappedAt) landed_at=\(landedAt)"
         print(line)
+        printedLanding = true
+    }
+
+    override func tearDown() {
+        defer { super.tearDown() }
+        // An assertion can stop the test body before it reaches its own failure branch. Read
+        // here, before terminating the App, if XCTest could still run teardown.
+        if !printedLanding, let round = roundIdentity {
+            let view = roundApp.map { otherView(in: $0, requireComplete: true) } ?? OtherView(name: "unknown")
+            print("[rounds] noresult round=\(round.index) arm=\(round.arm) noresult_view=\(view.name) noresult_view_count=\(view.count)")
+        }
+        if let app = roundApp, app.state != .notRunning {
+            app.terminate()
+        }
     }
 
     /// Set by the expected-failure matcher when a query inside the controls read raised an issue.
@@ -184,17 +237,11 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     private func reachable(in app: XCUIApplication) -> Reachable {
         let end = Date().addingTimeInterval(Self.reachableSeconds)
         let flag = IssueFlag()
-        let options = XCTExpectedFailure.Options()
-        options.isStrict = false
-        options.issueMatcher = { _ in
-            flag.raised = true
-            return true
-        }
         // An expected failure may still stop a test that does not continue after failures.
         let continuing = continueAfterFailure
         continueAfterFailure = true
         defer { continueAfterFailure = continuing }
-        return XCTExpectFailure("the controls read is diagnostic only", options: options) { () -> Reachable in
+        return XCTExpectFailure("the controls read is diagnostic only", options: Self.diagnosticOptions(flag)) { () -> Reachable in
             let bannerID = "runtime-open-awaiting-user"
             let cancel = NSPredicate(format: "label ==[c] %@", "Cancel")
             let webView = app.webViews.firstMatch
@@ -223,7 +270,7 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                 (\.webStatics, { webExists ? clamped(webView.staticTexts.count) : "0" }),
                 // The App's own onboarding: the welcome greeting and title, the email step's title.
                 (\.onboardingWelcome, {
-                    "\(webExists && webView.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ OR label BEGINSWITH %@ OR label == %@", "I’m Vibey", "Your AI partner", "It starts with an email.")).firstMatch.exists)"
+                    "\(webExists && webView.staticTexts.matching(Self.onboardingPredicate).firstMatch.exists)"
                 }),
                 (\.appList, { "\(webExists && self.isOnInstancesOrEmptyScreen(in: webView))" }),
                 // avibe.bot's own login page: its header link and its sign-up link (not in the App).
@@ -240,6 +287,93 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
                     result[keyPath: field] = value
                 }
             }
+            return result
+        }
+    }
+
+    /// Options for a diagnostic read: an XCTest issue it raises is expected, and sets the flag.
+    private static func diagnosticOptions(_ flag: IssueFlag) -> XCTExpectedFailure.Options {
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { _ in
+            flag.raised = true
+            return true
+        }
+        return options
+    }
+
+    /// What the App shows after a first open that landed on `other`, by existence queries only
+    /// (the App's own identifiers, and the gate's screen class): the first true token of
+    /// `otherViews` in its order and how many were true. A token whose read did not happen in
+    /// time, or after a query raised an XCTest issue, is not true, and the tokens before it were
+    /// all read, so the name is the first true of those read.
+    private func otherView(in app: XCUIApplication, requireComplete: Bool = false) -> OtherView {
+        let end = Date().addingTimeInterval(Self.otherViewSeconds)
+        let flag = IssueFlag()
+        let continuing = continueAfterFailure
+        continueAfterFailure = true
+        defer { continueAfterFailure = continuing }
+        return XCTExpectFailure("the landing read is diagnostic only", options: Self.diagnosticOptions(flag)) { () -> OtherView in
+            func appCanBeQueried() -> Bool {
+                let state = app.state
+                return !flag.raised && state != .notRunning && state != .unknown
+            }
+            if requireComplete && !appCanBeQueried() {
+                return OtherView(name: "unknown")
+            }
+            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            let webView = app.webViews.firstMatch
+            var webExists = false
+            var screen = "unknown"
+            var onboarding = false
+            func shown(_ identifier: String) -> Bool {
+                app.descendants(matching: .any)[identifier].firstMatch.exists
+            }
+            // In `otherViews` order; the entry with no token reads the web view and its class once,
+            // before the web tokens (the native ones need no web view).
+            let reads: [(String?, () -> Bool)] = [
+                ("system-alert", { springboard.alerts.firstMatch.exists || app.alerts.firstMatch.exists }),
+                ("not-foreground", { app.state != .runningForeground }),
+                ("health-consent", { shown("health.allow") }),
+                ("listener-failure", { shown("listener-recovery-failure") }),
+                ("open-timeout", { shown("runtime-open-timeout-notice") }),
+                ("open-notice", { shown("runtime-open-slow") || shown("runtime-cached-offline") || shown("runtime-cached-timeout") }),
+                ("loading", {
+                    shown("runtime-open-progress") || shown("listener-recovery-progress")
+                        || shown("held-retry-progress") || shown("runtime-skeleton")
+                }),
+                (nil, {
+                    webExists = webView.exists
+                    screen = self.classifyGateScreen(in: app).rawValue
+                    onboarding = webExists && webView.staticTexts.matching(Self.onboardingPredicate).firstMatch.exists
+                    return false
+                }),
+                ("web-error", { screen == "error" }),
+                ("consent", { screen == "consent" }),
+                ("instance-list", { screen == "instance-list" }),
+                ("signin-page", { screen == "sign-in" }),
+                ("onboarding-welcome", { onboarding }),
+                ("workbench", { screen == "workbench" }),
+                ("web-blank", { webExists && screen == "unknown" && !onboarding }),
+                ("no-webview", { !webExists }),
+            ]
+            var result = OtherView()
+            for (token, read) in reads {
+                guard Date() < end, !flag.raised else {
+                    if requireComplete { return OtherView(name: "unknown") }
+                    break
+                }
+                let value = read()
+                guard !flag.raised, let token, value else { continue }
+                if result.name == "none" {
+                    result.name = token
+                }
+                result.count += 1
+            }
+            if requireComplete && (flag.raised || result.count == 0 || !appCanBeQueried()) {
+                return OtherView(name: "unknown")
+            }
+            result.count = min(result.count, 9)
             return result
         }
     }

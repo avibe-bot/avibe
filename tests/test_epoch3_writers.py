@@ -10,7 +10,7 @@ import json
 import sqlite3
 
 import pytest
-from sqlalchemy import event as sa_event, select
+from sqlalchemy import create_engine, event as sa_event, select
 
 from storage import compatibility, migrations, skill_observability, vault_service
 from storage.db import create_sqlite_engine
@@ -18,6 +18,7 @@ from storage.models import agent_events, agent_sessions, messages, session_cache
 from storage.models import vault_audit, vault_audit_access_snapshots
 from storage.skill_catalogs import read_content
 from storage.vault_snapshots import HIGH_WATER_KEY
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401 -- installed service preparation
 from tests.test_session_cache_state import _record, _restore
 from tests.test_skill_catalogs import catalog
 from tests.test_skill_observability import NOW
@@ -25,10 +26,59 @@ from tests.test_transcript_store_contract import SESSION, _SQLite, _session, _st
 from tests.test_vault_audit_snapshots import _member, _secret_snapshot
 
 
+@pytest.mark.parametrize(('stored_epoch', 'compact', 'tool_projection'), [
+    (2, False, True),
+    (3, True, True),
+    (4, True, True),
+])
+def test_default_writer_gates_by_stored_epoch(stored_epoch, compact, tool_projection):
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+            conn.exec_driver_sql("INSERT INTO state_meta VALUES ('compatibility_epoch', ?)", (str(stored_epoch),))
+            assert compatibility.permits_compact_writes(conn) is compact
+            assert compatibility.permits_tool_trace_suppression(conn) is tool_projection
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('registry_shape', ['installed', 'table'], indirect=True)
+def test_gates_follow_served_post_cut_epochs_and_preserve_pre_cut_proofs(registry_shape, monkeypatch):
+    # Vary the marker on an isolated component, never restamp a paired home.
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+            for epoch, proofs, trace_proofs in (
+                (None, (), ()), (1, (), ()), (2, (), (2, 3)), (3, (3,), (3,)),
+            ):
+                if epoch is not None:
+                    conn.exec_driver_sql("INSERT OR REPLACE INTO state_meta VALUES ('compatibility_epoch', ?)", (str(epoch),))
+                for proof in (None, 1, 2, 3, 5):
+                    monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', proof)
+                    assert compatibility.permits_compact_writes(conn) is (proof in proofs)
+                    assert compatibility.permits_tool_trace_suppression(conn) is (proof in trace_proofs)
+
+            # A later Alembic stamp need not introduce an epoch. If a future
+            # build adds epoch 5 to its reader set, both 4 and 5 qualify; 6 does not.
+            monkeypatch.setattr(compatibility, '_KNOWN_READER_EPOCHS', compatibility._KNOWN_READER_EPOCHS | {5})
+            for ships in (False, True):
+                monkeypatch.setattr(compatibility.device_channel_release, 'SHIPS_V1', ships)
+                for epoch in (4, 5, 6):
+                    conn.exec_driver_sql("UPDATE state_meta SET value_json=?", (str(epoch),))
+                    for proof in (None, 1, 2, 3, 5):
+                        monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', proof)
+                        expected = ships and epoch in (4, 5)
+                        assert compatibility.permits_compact_writes(conn) is expected
+                        assert compatibility.permits_tool_trace_suppression(conn) is expected
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture
-def db(tmp_path, monkeypatch):
-    path = tmp_path / "writers.sqlite"
-    migrations.run_migrations(path)
+def db(tmp_path, monkeypatch, historical_parent_writer):
+    path = historical_parent_writer(tmp_path / "writers.sqlite")
     engine = create_sqlite_engine(path)
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     yield engine
@@ -36,7 +86,45 @@ def db(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-async def cache_backend(monkeypatch):
+def audit_store(tmp_path):
+    """An audit component, not an application registry or evidence of a shipped writer."""
+    engine = create_engine(migrations.sqlite_url(tmp_path / 'audit-component.sqlite'))
+    try:
+        with engine.begin() as conn:
+            for table in (state_meta, vault_audit, vault_audit_access_snapshots):
+                table.create(conn)
+            # reserve_write_lock can reserve the writer via a zero-row update.
+            conn.exec_driver_sql('CREATE TABLE agent_sessions (id TEXT PRIMARY KEY)')
+            conn.execute(state_meta.insert(), [
+                {'key': compatibility.COMPATIBILITY_EPOCH_KEY, 'value_json': '3', 'updated_at': NOW},
+                {'key': HIGH_WATER_KEY, 'value_json': '0', 'updated_at': NOW},
+            ])
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def captured_snapshot(fresh_paired_home):
+    """Capture real identity and policy only on a service-prepared installed registry."""
+    engine = create_sqlite_engine(fresh_paired_home / 'state' / 'vibe.sqlite')
+    try:
+        with engine.begin() as conn:
+            return _secret_snapshot(conn)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def compact_audit(audit_store, captured_snapshot, monkeypatch):
+    # Exercise intern/rollback/read behavior in the isolated component, not via
+    # an application opening a held 0106 registry. #5043 owns released writes.
+    monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', 3)
+    return audit_store, captured_snapshot
+
+
+@pytest.fixture
+async def cache_backend(monkeypatch, historical_parent_writer):
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     backend = _SQLite(adapter=False)
     await _started(backend)
@@ -46,20 +134,22 @@ async def cache_backend(monkeypatch):
 
 @pytest.mark.parametrize("proof,epoch,compact,projection", [
     (None, 3, False, False), (2, 3, False, False), (3, 2, False, True),
-    (3, 3, True, True), (3, 4, False, False),
+    (3, 3, True, True), (3, 4, True, True),
 ])
-def test_shared_gate_requires_both_proof_and_boundary(db, monkeypatch, proof, epoch, compact, projection):
+def test_shared_gate_requires_both_proof_and_boundary(db, audit_store, monkeypatch, proof, epoch, compact, projection):
     # Give the migration proof the opposite answer. It cannot authorize or
     # disable any of these writes, including when a later head is refused.
     monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", None if proof == 3 else 3)
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", proof)
+    with audit_store.begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == 'compatibility_epoch').values(value_json=str(epoch)))
+        # This unit varies the writer gate, not the contents of a captured policy.
+        vault_service.audit(conn, 'proxied', secret_name='KEY', access_snapshot={'resources': []})
+        body = json.loads(conn.execute(select(vault_audit.c.delivery)).scalar_one())
+        assert ('ref' in body['_resource_access_snapshot']) is compact
     with db.begin() as conn:
         conn.execute(state_meta.update().where(state_meta.c.key == "compatibility_epoch").values(value_json=str(epoch)))
         assert compatibility.permits_compact_writes(conn) is compact
-        snapshot = _secret_snapshot(conn)
-        vault_service.audit(conn, "proxied", secret_name="KEY", access_snapshot=snapshot)
-        body = json.loads(conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.event == "proxied")).scalar_one())
-        assert ("ref" in body["_resource_access_snapshot"]) is compact
         observation = catalog()
         skill_observability.record(conn, observation, enabled=lambda: True, now=NOW)
         body = json.loads(conn.execute(select(agent_events.c.content_json)).scalar_one())
@@ -170,9 +260,9 @@ async def test_cache_cleanup_also_works_for_bridge_sql(cache_backend, action):
         assert conn.execute(select(session_cache_state).where(session_cache_state.c.session_id == target)).first() is None
 
 
-def test_vault_deduplicates_only_snapshots_preserving_each_request(db, monkeypatch):
+def test_vault_deduplicates_only_snapshots_preserving_each_request(compact_audit, monkeypatch):
+    db, snapshot = compact_audit
     with db.begin() as conn:
-        snapshot = _secret_snapshot(conn)
         times = iter(["exact-one", "exact-two", "exact-three"])
         monkeypatch.setattr(vault_service, "_now", lambda: next(times))
         for name in ("proxied", "proxied", "delivered"):
@@ -188,9 +278,9 @@ def test_vault_deduplicates_only_snapshots_preserving_each_request(db, monkeypat
         assert len([row for row in vault_service.list_audit(conn, user_context=_member()) if row["ts"].startswith("exact-")]) == 3
 
 
-def test_vault_deleted_id_never_becomes_different_authority(db):
+def test_vault_deleted_id_never_becomes_different_authority(compact_audit):
+    db, snapshot = compact_audit
     with db.begin() as conn:
-        snapshot = _secret_snapshot(conn)
         vault_service.audit(conn, "proxied", secret_name="KEY", access_snapshot=snapshot)
         old = conn.execute(select(vault_audit.c.id).where(vault_audit.c.event == "proxied")).scalar_one()
         first = conn.execute(select(vault_audit_access_snapshots.c.id)).scalar_one()
@@ -203,9 +293,9 @@ def test_vault_deleted_id_never_becomes_different_authority(db):
 
 
 @pytest.mark.parametrize("damage", [None, "null", "true", "-1", '"3"', str(2**63-1), "broken"])
-def test_vault_allocator_fails_closed(db, damage):
+def test_vault_allocator_fails_closed(compact_audit, damage):
+    db, snapshot = compact_audit
     with db.begin() as conn:
-        snapshot = _secret_snapshot(conn)
         if damage is None:
             conn.execute(state_meta.delete().where(state_meta.c.key == HIGH_WATER_KEY))
         else:
@@ -218,9 +308,8 @@ def test_vault_allocator_fails_closed(db, damage):
         assert conn.execute(select(vault_audit).where(vault_audit.c.event == "proxied")).first() is None
 
 
-def test_vault_audit_failure_rolls_back_allocation(db):
-    with db.begin() as conn:
-        snapshot = _secret_snapshot(conn)
+def test_vault_audit_failure_rolls_back_allocation(compact_audit):
+    db, snapshot = compact_audit
     def fail(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("INSERT INTO vault_audit "):
             raise RuntimeError("audit failure")
@@ -310,7 +399,7 @@ def crash(conn, cursor, statement, parameters, context, executemany):
     if sys.argv[2] == 'before' and statement.startswith('UPDATE alembic_version SET') and '20261114_0089' in statement:
         os._exit(71)
 event.listen(Engine, 'after_cursor_execute', crash)
-migrations.run_migrations(Path(sys.argv[1]))
+migrations.run_migrations(Path(sys.argv[1]), revision='20261114_0089')
 os._exit(72)
 """, str(path), crash], check=False, capture_output=True, text=True)
     assert result.returncode == (71 if crash == "before" else 72), result.stderr
@@ -330,12 +419,11 @@ os._exit(72)
             command.downgrade(migrations.alembic_config(path), "20261112_0088")
 
 
-def test_concurrent_equal_vault_snapshots_converge(db):
+def test_concurrent_equal_vault_snapshots_converge(compact_audit):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
-    with db.begin() as conn:
-        snapshot = _secret_snapshot(conn)
+    db, snapshot = compact_audit
     barrier = Barrier(2)
     def append():
         barrier.wait(timeout=10)

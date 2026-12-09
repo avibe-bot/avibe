@@ -308,14 +308,14 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
         archive_session(conn, kept.session_id)
     # It is still the owner's: another member is refused before any write, even if the refusal is caught.
     editor = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
-    assert editor.has_role("editor") and not editor.is_instance_owner
+    assert editor.has_role("member") and not editor.is_instance_owner
     with create_sqlite_engine().begin() as conn:
         with pytest.raises(LookupError):
             archive_session(conn, gone.session_id, authorization_context=editor)
     assert _session(gone.session_id)["status"] == "active"
     with create_sqlite_engine().begin() as conn:
         archive_session(conn, gone.session_id)
-        assert gone.session_id in hidden_bot_session_ids(conn, owner=True)
+        assert gone.session_id in hidden_bot_session_ids(conn, can_read=True)
     assert _session(gone.session_id)["status"] == "archived"
     assert _session(kept.session_id)["status"] == "active"
 
@@ -601,7 +601,7 @@ def test_bot_operations_are_the_owners(service):
 # --- Bot Sessions -------------------------------------------------------------------------------------------------
 
 
-def test_bot_sessions_are_reserved_and_owner_only(service):
+def test_bot_sessions_are_reserved_but_members_can_chat(service):
     from storage.db import create_sqlite_engine
     from storage.workbench_sessions_service import (
         ReservedSessionError,
@@ -625,10 +625,11 @@ def test_bot_sessions_are_reserved_and_owner_only(service):
         assert bot.session_id not in listed | searched
         from storage import project_access_service
 
-        assert project_access_service.get_effective_session_role(conn, member, bot.session_id) is None
+        assert project_access_service.can_chat_session(conn, member, bot.session_id, bot_conversation=True)
+        assert not project_access_service.can_chat_session(conn, member, bot.session_id)
 
 
-def test_the_inbox_includes_bot_sessions_for_the_owner_only(service):
+def test_the_inbox_includes_visible_bot_sessions_for_readers(service):
     from core.bots import hidden_bot_session_ids
     from storage import messages_service
     from storage.db import create_sqlite_engine
@@ -650,8 +651,10 @@ def test_the_inbox_includes_bot_sessions_for_the_owner_only(service):
         assert [row["session_id"] for row in feed["sessions"]] == [shown.session_id]
         assert messages_service.unread_counts_by_session(conn, hidden_session_ids=owner_hidden) == {shown.session_id: 1}
         member_hidden = hidden_bot_session_ids(conn, member)
-        assert messages_service.list_inbox_sessions(conn, hidden_session_ids=member_hidden)["sessions"] == []
-        assert messages_service.total_unread(conn, hidden_session_ids=member_hidden) == 0
+        assert [row["session_id"] for row in messages_service.list_inbox_sessions(
+            conn, scope_ids=[], include_visible_bots=True, hidden_session_ids=member_hidden,
+        )["sessions"]] == [shown.session_id]
+        assert messages_service.total_unread(conn, hidden_session_ids=member_hidden) == 1
 
 
 def test_a_removed_bots_session_reaches_no_reader_as_a_realtime_inbox_row(service):
@@ -674,13 +677,12 @@ def test_a_removed_bots_session_reaches_no_reader_as_a_realtime_inbox_row(servic
     frame = json.dumps({"type": "inbox.session.updated", "data": row})
     ordinary = json.dumps({"type": "inbox.session.updated", "data": {**row, "session_id": "sesordinary1"}})
     member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
-    readers = (None, instance_owner_context())
+    readers = (None, instance_owner_context(), member)
 
     def delivered(context, payload=frame) -> bool:
         return _workbench_event_visible_to_context(context, "inbox.session.updated", payload)
 
     assert all(delivered(reader) for reader in readers)
-    assert not delivered(member)
 
     service.remove_bot(bot.handle)
     # A turn can still land in the kept Session; no reader is told about it.
@@ -757,13 +759,14 @@ def test_the_cli_session_list_hides_removed_bots_and_other_members_bots(service)
     assert not {shown.session_id, removed.session_id} & member_ids
 
 
-def test_bot_change_events_reach_only_the_owner():
+def test_bot_roster_change_events_reach_instance_readers():
     from vibe.authorization import AuthorizationContext, can_receive_workbench_event, instance_owner_context
 
     assert can_receive_workbench_event(instance_owner_context(), "bots.changed")
-    for role in ("member", "editor", "viewer"):
-        member = AuthorizationContext(instance_role=role, is_remote=True, subject="m1")
-        assert not can_receive_workbench_event(member, "bots.changed")
+    for role in ("member", "viewer"):
+        reader = AuthorizationContext(instance_role=role, is_remote=True, subject="m1")
+        assert can_receive_workbench_event(reader, "bots.changed")
+    assert not can_receive_workbench_event(AuthorizationContext(), "bots.changed")
 
 
 def test_vibey_and_the_default_agent_stay_workers(service):

@@ -20,6 +20,7 @@ import { Link } from 'react-router-dom';
 import clsx from 'clsx';
 
 import { useDock } from '../context/DockContext';
+import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useWindowManager } from '../context/WindowManagerContext';
 import { copyTextToClipboard } from '../lib/utils';
 import { isConfiguredAssistantId } from '../lib/agentBackends';
@@ -31,10 +32,10 @@ import { filterShowPages, type ShowPageFilter } from '../apps/appLibrary';
 import { SHARED_ACTION_ZONE } from '../apps/rowLayout';
 import { ShowPageAvatarTile } from '../apps/showPageAvatarTile';
 import { ShowPageSharingSettings } from './workbench/ShowPageSharingSettings';
-import { SearchField } from './settings/SettingsPrimitives';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Input } from './ui/input';
+import { SearchBox } from './ui/search-box';
 import { SegmentedRadio } from './ui/segmented';
 import { Switch } from './ui/switch';
 
@@ -57,6 +58,8 @@ interface RowProps {
   busy: boolean;
   copied: boolean;
   installed: boolean;
+  canPinToDock: boolean;
+  canConnectCloud: boolean;
   /** Receives the opening event so a ⌘/Ctrl-click can open a browser tab (§7.1m). */
   onOpen: (launch?: LaunchModifiers) => void;
   onToggleExpand: () => void;
@@ -75,6 +78,8 @@ function ShowPageRow({
   busy,
   copied,
   installed,
+  canPinToDock,
+  canConnectCloud,
   onOpen,
   onToggleExpand,
   onToggleInstall,
@@ -117,6 +122,7 @@ function ShowPageRow({
   const href = copyHref(page);
   const shown = displayLink(page);
   const tabHref = appTabHref({ appId: 'showpage', sessionId: page.session_id });
+  const canManage = canPinToDock && page.can_manage === true;
 
   return (
     <div className={clsx('border-b border-border last:border-b-0', expanded && 'border-y border-mint/30')}>
@@ -184,19 +190,20 @@ function ShowPageRow({
             the badge column above never shifts with the toggle label width. */}
         <div className={SHARED_ACTION_ZONE}>
           {/* Install toggle — adds the page to the Apps list (and docks it) or
-              removes it from both. A sibling of the open button now, so no
-              propagation guard is needed. */}
-          <Button
-            type="button"
-            variant={installed ? 'secondary' : 'accent'}
-            size="xs"
-            onClick={() => onToggleInstall(!installed)}
-          >
-            {installed ? <Minus /> : <Plus />}
-            <span className="hidden sm:inline">{installed ? t('library.apps.remove') : t('library.ai.add')}</span>
-          </Button>
+              removes it from both. Hidden when the caller cannot edit the Dock. */}
+          {canPinToDock && (
+            <Button
+              type="button"
+              variant={installed ? 'secondary' : 'accent'}
+              size="xs"
+              onClick={() => onToggleInstall(!installed)}
+            >
+              {installed ? <Minus /> : <Plus />}
+              <span className="hidden sm:inline">{installed ? t('library.apps.remove') : t('library.ai.add')}</span>
+            </Button>
+          )}
 
-          {/* Explicit expand affordance for the management panel. */}
+          {/* Explicit expand affordance for the management/details panel. */}
           <button
             type="button"
             aria-label={t('showPages.details')}
@@ -213,27 +220,31 @@ function ShowPageRow({
         <div className="bg-surface-2 px-5 pb-6 pt-2">
           <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
             <div className="flex flex-col gap-5">
-              {/* Name + app-icon editor side by side (§7.1j): the name field is
-                  intentionally narrow now, leaving room for the icon preview + upload. */}
-              <div className="flex flex-wrap items-start gap-x-6 gap-y-4">
-                <InlineTitleRename page={page} disabled={busy} onRename={onRename} />
-                <IconEditor page={page} disabled={busy} onUploadIcon={onUploadIcon} />
-              </div>
+              {canManage ? (
+                <>
+                  {/* Name + app-icon editor side by side (§7.1j): the name field is
+                      intentionally narrow now, leaving room for the icon preview + upload. */}
+                  <div className="flex flex-wrap items-start gap-x-6 gap-y-4">
+                    <InlineTitleRename page={page} disabled={busy} onRename={onRename} />
+                    <IconEditor page={page} disabled={busy} onUploadIcon={onUploadIcon} />
+                  </div>
 
-              <div className="flex max-w-[420px] items-center justify-between gap-3">
-                <div>
-                  <span className={LABEL}>{t('chat.showPage.availability')}</span>
-                  <p className="mt-1 text-[11px] text-muted">
-                    {t(page.offline ? 'chat.showPage.availabilityOffline' : 'chat.showPage.availabilityOnline')}
-                  </p>
-                </div>
-                <Switch
-                  checked={!page.offline}
-                  disabled={busy || (page.offline ? !page.can_publish_public : !page.can_manage)}
-                  onCheckedChange={(online) => onSetOffline(!online)}
-                  label={t('chat.showPage.availability')}
-                />
-              </div>
+                  <div className="flex max-w-[420px] items-center justify-between gap-3">
+                    <div>
+                      <span className={LABEL}>{t('chat.showPage.availability')}</span>
+                      <p className="mt-1 text-[11px] text-muted">
+                        {t(page.offline ? 'chat.showPage.availabilityOffline' : 'chat.showPage.availabilityOnline')}
+                      </p>
+                    </div>
+                    <Switch
+                      checked={!page.offline}
+                      disabled={busy || (page.offline ? !page.can_publish_public : !page.can_manage)}
+                      onCheckedChange={(online) => onSetOffline(!online)}
+                      label={t('chat.showPage.availability')}
+                    />
+                  </div>
+                </>
+              ) : null}
 
               {page.can_publish_public ? (
                 <div className="max-w-[420px] border-t border-border pt-4">
@@ -285,9 +296,11 @@ function ShowPageRow({
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                       <TriangleAlert size={13} className="text-gold-ink" />
                       <span className="text-muted">{t('showPages.cloudOff')}</span>
-                      <Link to="/settings/remote-access" className="font-semibold text-gold-ink hover:underline">
-                        {t('showPages.connectCloud')} →
-                      </Link>
+                      {canConnectCloud ? (
+                        <Link to="/settings/remote-access" className="font-semibold text-gold-ink hover:underline">
+                          {t('showPages.connectCloud')} →
+                        </Link>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -487,7 +500,10 @@ export function ShowPagesView({
   onOpenApp?: (sessionId: string, title?: string, launch?: LaunchModifiers) => void;
 }) {
   const { t } = useTranslation();
-  const { isPinned, pin, unpin } = useDock();
+  const { isPinned, pin, unpin, canEdit: dockCanEdit } = useDock();
+  const { capabilities } = useInstanceAuthorization();
+  const canPinToDock = dockCanEdit !== false;
+  const canConnectCloud = capabilities.is_instance_owner;
   const { windows, setParams, setTitle } = useWindowManager();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<ShowPageFilter>('all');
@@ -528,12 +544,12 @@ export function ShowPagesView({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
-        <div className="flex items-center gap-2">
-          <SearchField
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <SearchBox
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onValueChange={setSearch}
             placeholder={t('library.searchPages')}
-            className="w-full sm:w-[240px]"
+            className="min-w-0 flex-1 shrink sm:w-[240px] sm:flex-none"
           />
           <Button
             type="button"
@@ -541,7 +557,7 @@ export function ShowPagesView({
             size="sm"
             onClick={reload}
             title={t('common.refresh')}
-            className="px-2.5"
+            className="shrink-0 px-2.5"
           >
             <RefreshCw size={14} />
           </Button>
@@ -575,6 +591,8 @@ export function ShowPagesView({
               busy={busyId === page.session_id}
               copied={copiedId === page.session_id}
               installed={isPinned(page.session_id)}
+              canPinToDock={canPinToDock}
+              canConnectCloud={canConnectCloud}
               onOpen={(launch) => onOpenApp?.(page.session_id, page.title ?? undefined, launch)}
               onToggleExpand={() => setExpandedId((id) => (id === page.session_id ? null : page.session_id))}
               onToggleInstall={(next) => (next ? pin(page.session_id) : unpin(page.session_id))}

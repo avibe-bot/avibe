@@ -58,6 +58,29 @@ POSSIBLY_WRITTEN_DELIVERY_STATES = frozenset({"accepted", "steering", "reconcili
 UNWRITTEN_STEER_STATES = frozenset({"queued", "pending_steer"})
 FAILURE_RETRY_HISTORY_KIND = "backend_failure_retry"
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
+# This entry sits inside the private resource_user_context envelope. Only the
+# authenticated Web composer sets it; Harness and other callers cannot opt in.
+WEB_BOT_CONVERSATION = "web_bot_conversation"
+
+
+def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    payload = delivery_payload(dict(row)) if "metadata" not in row else row
+    authority = (payload.get("metadata") or {}).get("resource_user_context")
+    identity = authority.get(WEB_BOT_CONVERSATION) if isinstance(authority, dict) else None
+    if not isinstance(identity, dict):
+        return None
+    if payload.get("author") == "user" and payload.get("source") == "user":
+        return identity
+    # Only the failure-retry service can turn the authenticated Web envelope
+    # into a non-transcript Vibey resume and append this durable action binding.
+    if (
+        payload.get("author") == "harness" and payload.get("source") == "harness"
+        and isinstance((binding := failure_retry_binding(dict(row))), dict)
+        and binding.get("delivery_ids") == [row.get("id")]
+        and (payload.get("metadata") or {}).get(VIBEY_RESUME_METADATA_KEY) is True
+    ):
+        return identity
+    return None
 WEB_PUSH_USER_KEYS_METADATA = "_web_push_user_keys"
 WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA = "_web_push_authorization_contexts"
 VIBEY_RESUME_METADATA_KEY = "vibey_resume"

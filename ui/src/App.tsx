@@ -10,6 +10,7 @@ import {
   useNavigate,
 } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
+import { AttachmentDownloads } from './components/ui/attachment-downloads';
 import { ErrorBoundary } from './components/ui/error-boundary';
 import { PetWindow } from './pet/PetWindow';
 import { Workbench } from './components/Workbench';
@@ -58,6 +59,7 @@ import { StatusProvider } from './context/StatusProvider';
 import { ApiProvider, useApi, ApiError } from './context/ApiContext';
 import type { SessionInfo } from './context/ApiContext';
 import { InstanceAuthorizationProvider } from './context/InstanceAuthorizationProvider';
+import { useInstanceAuthorization } from './context/InstanceAuthorizationContext';
 import { BootSkeleton } from './components/BootSkeleton';
 import { BotsProvider } from './context/BotsProvider';
 import { BotHoldProvider } from './components/workbench/bots/BotHold';
@@ -124,6 +126,7 @@ const SettingsModelsPage = lazy(() =>
 );
 import { ModelHubCapabilityGate } from './components/settings/models/ModelHubCapabilityGate';
 import { MODEL_HUB_SETTINGS_PATH } from './components/settings/models/modelHubRoutes';
+import { SETTINGS_LANDING_PATH } from './lib/adminNavigation';
 import { settingsOverlayOriginFromState, SETUP_VISIT_SETTINGS_PATHS } from './lib/settingsOverlay';
 import { isSetupComplete } from './lib/setupState';
 import { isNativeShell, onNativePushOpened } from './lib/native';
@@ -956,6 +959,20 @@ const PwaRouteMemory = () => {
   return null;
 };
 
+const InstanceManageGate = ({ children }: { children: React.ReactNode }) => {
+  const { capabilities, provisional } = useInstanceAuthorization();
+  if (provisional) return null;
+  if (!capabilities.can_manage_instance) return <Navigate to={SETTINGS_LANDING_PATH} replace />;
+  return <>{children}</>;
+};
+
+const InstanceOwnerGate = ({ children }: { children: React.ReactNode }) => {
+  const { capabilities, provisional } = useInstanceAuthorization();
+  if (provisional) return null;
+  if (!capabilities.is_instance_owner) return <Navigate to={SETTINGS_LANDING_PATH} replace />;
+  return <>{children}</>;
+};
+
 const settingsRoute = () => (
   <Route path="/settings" element={<SettingsLayout />}>
     <Route index element={null} />
@@ -967,7 +984,10 @@ const settingsRoute = () => (
     <Route path="notifications" element={<SettingsNotificationsPage />} />
     <Route path="shortcuts" element={<SettingsShortcutsPage />} />
     <Route path="microphone" element={<SettingsMicrophonePage />} />
-    <Route path="computer-use" element={<SettingsComputerUsePage />} />
+    <Route
+      path="computer-use"
+      element={<InstanceManageGate><SettingsComputerUsePage /></InstanceManageGate>}
+    />
     <Route path="service" element={<SettingsServicePage />} />
     <Route path="platforms" element={<SettingsPlatformsPage />} />
     <Route path="platforms/groups" element={<ChannelList isPage />} />
@@ -998,14 +1018,24 @@ const settingsRoute = () => (
     <Route path="diagnostics" element={<SettingsDiagnosticsPage />} />
     <Route path="diagnostics/logs" element={<SettingsLogsPage />} />
     <Route path="access" element={<PermissionsPage />} />
-    <Route path="experimental" element={<SettingsExperimentalPage />} />
-    <Route path="experimental/source-filter" element={<SettingsSourceFilterPage />} />
-    <Route path="experimental/voicebox" element={<SettingsVoiceboxPage />} />
+    <Route
+      path="experimental"
+      element={<InstanceOwnerGate><SettingsExperimentalPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/source-filter"
+      element={<InstanceOwnerGate><SettingsSourceFilterPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/voicebox"
+      element={<InstanceOwnerGate><SettingsVoiceboxPage /></InstanceOwnerGate>}
+    />
   </Route>
 );
 
 const WorkbenchRouteSurface = () => {
   const navigate = useNavigate();
+  const { readerPrincipal } = useInstanceAuthorization();
   // Keep mounting/focusing Search inside the tap so mobile keyboards can open.
   // This must use the data-route navigate: descendant <Routes> drop flushSync.
   const openSearch = () => { void navigate('/search', { flushSync: true }); };
@@ -1013,7 +1043,9 @@ const WorkbenchRouteSurface = () => {
   // so while a page's code is still on its way this boundary keeps the current
   // screen up instead of a fallback; only the very first render, before any
   // page has drawn, shows the empty fallback.
-  return <Suspense fallback={null}><SettingsOverlayRouteSurface
+  // Inside AuthGuard's instance/authorization lifetime, but above both routed
+  // roots and the chat bootstrap: changing the visible chat is not signing out.
+  return <AttachmentDownloads key={readerPrincipal} chatOnly><Suspense fallback={null}><SettingsOverlayRouteSurface
     fallbackElement={<Navigate to="/" replace />}
   >
     <Route path="/setup" element={<Wizard />} />
@@ -1096,7 +1128,7 @@ const WorkbenchRouteSurface = () => {
     {LEGACY_SETTINGS_REDIRECTS.map(({ from, to }) => (
       <Route key={from} path={from} element={<LegacySettingsRedirectRoute to={to} />} />
     ))}
-  </SettingsOverlayRouteSurface></Suspense>;
+  </SettingsOverlayRouteSurface></Suspense></AttachmentDownloads>;
 };
 
 function RouterRoot() {

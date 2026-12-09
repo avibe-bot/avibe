@@ -228,7 +228,7 @@ it('degrades to each surface default when storage is corrupt or throws', () => {
 
 it.each([
   ['an approval', request('vrq_use', 'access'), 'vaults.requests.review', 'approve:vrq_use'],
-  ['a value to provide', request('vrq_new', 'provision'), 'vaults.request.provide', 'provide:vrq_new'],
+  ['a value to provide', request('vrq_new', 'provision'), 'vaults.requests.provideAction', 'provide:vrq_new'],
 ])('keeps %s open after its request leaves the list', (_label, pending, button, dialog) => {
   const { rerender } = render(section('vaults', [pending]));
   fireEvent.click(screen.getByRole('button', { name: button }));
@@ -286,4 +286,140 @@ it('keeps a focused hand-off unconsumed if loading its lazy dialog fails', async
   await waitFor(() => expect(mockShowToast).toHaveBeenCalledWith('errorBoundary.chunkLoadBody', 'error'));
   expect(onFocusRequestOpened).not.toHaveBeenCalled();
   preloadSpy.mockRestore();
+});
+
+it('renders pending device alarm and reminder rows alongside vault rows and invokes device.openRequest on iOS', async () => {
+  mockShowToast.mockReset();
+  const deviceRequests = [
+    {
+      id: 'dreq_alarm_1',
+      operation: 'alarm.create' as const,
+      kind: 'alarm' as const,
+      title: 'Avibe 闹钟测试',
+      fire_at: '2099-12-07T04:40:00Z',
+      time_zone: 'Asia/Shanghai',
+      device_id: 'dev_1',
+      device_name: 'iPhone 17 Pro',
+      state: 'waiting_for_device' as const,
+      created_at: '2026-12-07T04:28:00Z',
+      expires_at: '2099-12-07T04:40:00Z',
+      session: {
+        id: 'ses_main',
+        title: '奶酪包',
+        label: '奶酪包',
+        platform: 'avibe',
+        scope_kind: 'bot',
+        is_workbench: true,
+      },
+    },
+    {
+      id: 'dreq_rem_1',
+      operation: 'reminder.create' as const,
+      kind: 'reminder' as const,
+      title: 'Avibe 提醒测试',
+      fire_at: '2099-12-07T04:35:00Z',
+      time_zone: 'Asia/Shanghai',
+      device_id: 'dev_1',
+      device_name: 'iPhone 17 Pro',
+      state: 'waiting_for_user' as const,
+      created_at: '2026-12-07T04:27:00Z',
+      expires_at: '2099-12-07T04:35:00Z',
+      session: null,
+    },
+  ];
+
+  // Desktop / browser without deviceOpenRequest capability shows confirm-on-device hint, not Confirm button.
+  const desktopView = render(
+    <MemoryRouter>
+      <VaultPendingRequests
+        surface="vaults"
+        requests={[request('vrq_mix', 'access')]}
+        deviceRequests={deviceRequests}
+        onSettled={vi.fn()}
+      />
+    </MemoryRouter>,
+  );
+  expect(screen.getByText('Avibe 闹钟测试')).toBeTruthy();
+  expect(screen.getByText('Avibe 提醒测试')).toBeTruthy();
+  expect(screen.getByText('VRQ_MIX')).toBeTruthy();
+  expect(screen.getByText('3')).toBeTruthy();
+  expect(screen.getAllByText('vaults.requests.deviceConfirmOn')).toHaveLength(2);
+  expect(screen.queryByRole('button', { name: 'vaults.requests.deviceConfirm' })).toBeNull();
+  desktopView.unmount();
+
+  const otherPhoneRequest = {
+    id: 'dreq_other_1',
+    operation: 'alarm.create' as const,
+    kind: 'alarm' as const,
+    title: '另一台手机闹钟',
+    fire_at: '2099-12-07T05:00:00Z',
+    time_zone: 'Asia/Shanghai',
+    device_id: 'dev_other',
+    device_name: 'iPhone 15',
+    state: 'waiting_for_device' as const,
+    created_at: '2026-12-07T04:29:00Z',
+    expires_at: '2099-12-07T05:00:00Z',
+    session: null,
+  };
+
+  // iOS shell advertising deviceOpenRequest:1 renders View buttons only for requests targeting
+  // the current linked device_id, and retains the confirm-on-device hint for other iPhones.
+  const callMock = vi.fn().mockResolvedValue({ opened: true });
+  const prevNative = (window as unknown as { avibeNative?: unknown }).avibeNative;
+  (window as unknown as { avibeNative?: unknown }).avibeNative = {
+    contract: 1,
+    platform: 'ios',
+    shellVersion: '1.0',
+    capabilities: { deviceOpenRequest: 1 },
+    call: callMock,
+    on: () => () => {},
+  };
+  const onOpened = vi.fn();
+  try {
+    render(
+      <MemoryRouter>
+        <VaultPendingRequests
+          surface="vaults"
+          requests={[]}
+          deviceRequests={[...deviceRequests, otherPhoneRequest]}
+          currentDeviceId="dev_1"
+          onSettled={vi.fn()}
+          onDeviceRequestOpened={onOpened}
+        />
+      </MemoryRouter>,
+    );
+    const viewButtons = screen.getAllByRole('button', { name: 'vaults.requests.deviceConfirm' });
+    expect(viewButtons).toHaveLength(2);
+    expect(screen.getAllByText('vaults.requests.deviceConfirmOn')).toHaveLength(1);
+    fireEvent.click(viewButtons[0]);
+    await waitFor(() => expect(callMock).toHaveBeenCalledWith('device.openRequest', { requestId: 'dreq_alarm_1' }));
+    await waitFor(() => expect(onOpened).toHaveBeenCalledTimes(1));
+  } finally {
+    if (prevNative === undefined) delete (window as unknown as { avibeNative?: unknown }).avibeNative;
+    else (window as unknown as { avibeNative?: unknown }).avibeNative = prevNative;
+  }
+});
+
+it('marks temporary provision requests with the duration chip on Inbox and Vaults without changing ordinary rows', () => {
+  const tempReq: VaultRequest = {
+    ...request('vrq_temp', 'provision'),
+    secret_name: 'STAGING_TOKEN',
+    temporary: true,
+    temporary_minutes: 30,
+  };
+  const ordinaryReq: VaultRequest = {
+    ...request('vrq_plain', 'provision'),
+    secret_name: 'PLAIN_TOKEN',
+  };
+
+  const vaults = render(section('vaults', [tempReq, ordinaryReq]));
+  expect(screen.getAllByText('vaults.requests.provision')).toHaveLength(2);
+  expect(screen.getAllByText('vaults.requests.tempDuration')).toHaveLength(1);
+  expect(screen.queryByText('vaults.protected')).toBeNull();
+  vaults.unmount();
+
+  render(section('inbox', [tempReq, ordinaryReq]));
+  fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.expand' }));
+  expect(screen.getAllByText('vaults.requests.provision')).toHaveLength(2);
+  expect(screen.getAllByText('vaults.requests.tempDuration')).toHaveLength(1);
 });

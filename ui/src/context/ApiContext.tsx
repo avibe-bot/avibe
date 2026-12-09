@@ -220,6 +220,11 @@ export type VaultSecret = {
   use_count: number;
   created_at: string;
   updated_at: string;
+  /** True for a temporary secret created from `vibe vault request --temp`: always Standard tier,
+   *  immutable, and automatically deleted at `expires_at`. Absent on ordinary secrets. */
+  temporary?: boolean;
+  /** UTC ISO-8601 deletion deadline for a temporary secret, measured from save. Absent on ordinary secrets. */
+  expires_at?: string | null;
 };
 
 /** Who generated one field's current value. `session_title` is the title when it was generated;
@@ -282,6 +287,10 @@ export type VaultRequest = {
   /** On a proof-free summary row only (`card: null`): the key's tier, `protected` or null. Its
    *  `secret_name` may be null too when the whole name would not fit the summary. */
   protection?: 'protected' | null;
+  /** True for a temporary provision request (`--temp`); absent on ordinary requests. */
+  temporary?: boolean;
+  /** Requested lifetime in minutes (5–1440, default 15) from save; absent on ordinary requests. */
+  temporary_minutes?: number;
 };
 
 export type VaultRequestSession = {
@@ -291,6 +300,21 @@ export type VaultRequestSession = {
   platform: string | null;
   scope_kind: string | null;
   is_workbench: boolean;
+};
+
+export type PendingDeviceRequest = {
+  id: string;
+  operation: 'alarm.create' | 'reminder.create';
+  kind: 'alarm' | 'reminder';
+  title: string;
+  fire_at: string;
+  time_zone: string;
+  device_id: string;
+  device_name: string;
+  state: 'waiting_for_device' | 'waiting_for_user';
+  created_at: string;
+  expires_at: string;
+  session?: VaultRequestSession | null;
 };
 
 export type VaultGenerateRecipe =
@@ -1282,6 +1306,7 @@ export type ApiContextType = {
   ) => Promise<{ ok: boolean; request: VaultRequest | null; ambiguous?: boolean }>;
   getVaultProvisionRequestById: (requestId: string, opts?: { handleError?: boolean }) => Promise<{ ok: boolean; request: VaultRequest | null }>;
   getVaultRequests: (params?: { status?: string; type?: string; limit?: number; session?: string }, opts?: { handleError?: boolean }) => Promise<{ ok: boolean; requests: VaultRequest[] }>;
+  getPendingDeviceRequests: (opts?: { handleError?: boolean }) => Promise<{ requests: PendingDeviceRequest[] }>;
   /** One request in full, uncached (protected Bitcoin contract rev0.4 §4.3): a list may carry a
    *  proof-free summary, and every approval decision is made from this read instead. */
   getVaultRequest: (requestId: string, opts?: { signal?: AbortSignal }) => Promise<{ ok?: boolean; request?: VaultRequest; code?: string; message?: string }>;
@@ -1772,6 +1797,7 @@ export type WorkbenchEventHandlers = {
     grant_status?: string;
     secret_name?: string;
   }) => void;
+  onDeviceRequestsUpdated?: (data: Record<string, unknown>) => void;
   onRemoteAccessQuality?: (data: TunnelQualitySnapshot) => void;
   onAny?: (event: WorkbenchEventEnvelope) => void;
   onError?: (err: Event) => void;
@@ -4299,6 +4325,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         handlers.onVaultsUpdated?.(envelope.data);
       });
     });
+    source.addEventListener('device_requests.updated', (e: MessageEvent) => {
+      const envelope = parseWorkbenchEnvelope<Record<string, unknown>>(e.data);
+      if (!envelope) return;
+      clearReadCacheMatching((path) => path === '/api/devices/requests/pending');
+      dispatchToWorkbenchHandlers((handlers) => {
+        handlers.onAny?.(envelope);
+        handlers.onDeviceRequestsUpdated?.(envelope.data);
+      });
+    });
     source.addEventListener('remote_access.quality.changed', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<TunnelQualitySnapshot>(e.data);
       if (!envelope) return;
@@ -5802,7 +5837,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     listBots: async (params) => {
       const payload = params?.cache === false
-        ? await getJson('/api/bots', { handleError: false })
+        ? await botRequest('/api/bots', { method: 'GET' })
         : await getCachedJson('/api/bots', 1500, { handleError: false });
       if (!payload || payload.ok === false || !Array.isArray(payload.bots)) {
         const parsed = payload ? selectApiErrorFields(payload, 'Request failed: /api/bots') : null;
@@ -6032,6 +6067,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const qs = search.toString();
       return getCachedJson(qs ? `/api/vault/requests?${qs}` : '/api/vault/requests', 1500, opts);
     },
+    getPendingDeviceRequests: (opts) => getCachedJson('/api/devices/requests/pending', 1500, opts),
     denyVaultRequest: (requestId) => postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/deny`, {}),
     approveVaultDeleteRequest: (requestId) => postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/approve-delete`, {}),
     fulfillVaultAccessRequest: (requestId, payload) =>

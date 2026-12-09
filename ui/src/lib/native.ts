@@ -10,6 +10,7 @@ export type NativeCapability =
   | 'device'
   | 'deviceHealthApproval'
   | 'deviceLink'
+  | 'deviceOpenRequest'
   | 'health'
   | 'haptics'
   | 'instancePresentation'
@@ -415,6 +416,17 @@ export async function nativeDeviceLinkChallenge(): Promise<unknown> {
   return native.call<unknown>('device.linkChallenge', {});
 }
 
+/** Device channel v1: asks the iOS shell to open the native confirmation sheet for a pending request. */
+export async function nativeDeviceOpenRequest(requestId: string): Promise<{ opened: boolean } | null> {
+  try {
+    const res = await callNative<{ opened?: unknown }>('deviceOpenRequest', 'device.openRequest', { requestId });
+    if (!res) return null;
+    return { opened: res.opened === true };
+  } catch {
+    return null;
+  }
+}
+
 /** Device channel v1: hands the instance-issued code back to the iOS shell for the matching attempt. */
 export async function nativeDeviceLinkRedeem(params: {
   attempt: string;
@@ -700,6 +712,18 @@ export async function nativeVoiceCaptureStop(take: string): Promise<void> {
     await callNative('voiceCapture', 'voice.captureStop', { take });
   } catch {
     // The App ends the take on its own when the page goes.
+  }
+}
+
+/** Keeps the phone's screen awake while a locked voice take runs (`voiceCapture` 2); a no-op
+ *  outside the iOS App or on builds before `voiceCapture` 2. */
+export async function nativeVoiceCaptureKeepAwake(enabled: boolean): Promise<boolean> {
+  if (!hasNativeCapability('voiceCapture', 2)) return false;
+  try {
+    await callNative('voiceCapture', 'voice.captureKeepAwake', { enabled });
+    return true;
+  } catch {
+    return false;
   }
 }
 

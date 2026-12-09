@@ -1581,6 +1581,9 @@ final class AppModel: ObservableObject {
                         postWriteFence: { [weak self] in self?.systemSchedulePostWriteFence(pending) ?? .staleContext }
                     ).jsonObject
                 }
+                if systemScheduleConfirmation?.id == pending.id {
+                    presented?()
+                }
                 let receipt = await withCheckedContinuation {
                     (continuation: CheckedContinuation<SystemScheduleReceipt, Never>) in
                     pending.retryContinuations.append(
@@ -1644,7 +1647,8 @@ final class AppModel: ObservableObject {
                 instanceName: context.link == nil
                     ? selectedInstanceName() ?? request.instanceID
                     : instanceName(id: request.instanceID) ?? request.instanceID,
-                isSubmitting: false
+                isSubmitting: false,
+                canDefer: context.link != nil
             )
             presented?()
             let delay = max(0, request.expiresAt.timeIntervalSince(now))
@@ -1768,8 +1772,15 @@ final class AppModel: ObservableObject {
         if let request = SystemScheduleClaim.request(from: claim) {
             receipt = await requestSystemSchedule(
                 request, admission: .authorized(context),
-                presented: { Task { await reporter.presented(claim) } }
+                presented: {
+                    reporter.didPresent(claim)
+                    Task { await reporter.presented(claim) }
+                }
             )
+            if (receipt?["error"] as? [String: Any])?["code"] as? String == "deferred" {
+                reporter.deferLease(claim)
+                return
+            }
         } else if let cancel = SystemScheduleClaim.cancel(from: claim) {
             receipt = await cancelSystemSchedule(cancel, admission: .authorized(context), deadline: claim.deadlineAt)
         } else {
@@ -1892,7 +1903,8 @@ final class AppModel: ObservableObject {
             request: pending.request,
             instanceName: systemScheduleConfirmation?.instanceName
                 ?? pending.request.instanceID,
-            isSubmitting: true
+            isSubmitting: true,
+            canDefer: pending.context.link != nil
         )
         Task { @MainActor [weak self, weak pending] in
             guard let self, let pending else { return }
@@ -1930,6 +1942,30 @@ final class AppModel: ObservableObject {
                 state: .userDenied,
                 code: "user_denied",
                 message: "The user did not approve this system schedule."
+            )
+        )
+    }
+
+    var currentSystemScheduleDate: Date {
+        systemScheduleNow()
+    }
+
+    func deferSystemSchedule(id: UUID) {
+        guard let pending = pendingSystemSchedule,
+              pending.id == id,
+              !pending.isSubmitting,
+              pending.context.link != nil
+        else {
+            return
+        }
+        finishSystemSchedule(
+            pending,
+            receipt: systemScheduleCoordinator.finishWithoutEffect(
+                pending.request,
+                context: pending.context,
+                state: .staleContext,
+                code: "deferred",
+                message: "The user deferred this system schedule confirmation."
             )
         )
     }
@@ -4481,6 +4517,23 @@ final class AppModel: ObservableObject {
                     Task { await self.deviceRequests.linked(instanceID: context.instanceID) }
                 }
                 return outcome
+            },
+            openRequest: { [weak self] requestID in
+                guard let self, isCurrent() else { return false }
+                if self.systemScheduleConfirmation?.request.requestID == requestID,
+                   self.systemScheduleConfirmation?.request.instanceID == context.instanceID
+                {
+                    return true
+                }
+                return await self.deviceRequests.claimExact(
+                    requestID: requestID,
+                    instanceID: context.instanceID,
+                    allowedOperations: [.alarmCreate, .reminderCreate],
+                    target: (context.accountID, context.origin),
+                    stillWanted: isCurrent,
+                    awaitPresentation: true,
+                    throttled: true
+                )
             }
         )
     }

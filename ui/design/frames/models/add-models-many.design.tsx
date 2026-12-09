@@ -72,7 +72,7 @@ const designFrames = frames([
     ...desktop,
     click: [provider('Gemini CLI'), 'text="gemini-3.5-flash-tiered"', 'text="gemini-3-pro"', provider('Claude API'), 'text="claude-fable-5-1"', provider('Claude API')],
   },
-  { name: 'search', title: '添加模型 · 搜索时只留有结果的供应商', ...desktop, click: [{ fill: '.model-hub-catalog-search input', text: 'opus 4' }], wait: 400 },
+  { name: 'search', title: '添加模型 · 搜索时只留有结果的供应商', ...desktop, click: [{ fill: '.model-hub-catalog-body input[type="text"]', text: 'opus 4' }], wait: 400 },
   { name: 'large-provider', title: '添加模型 · 145 个模型的供应商再分一层', ...desktop, click: [provider('mega-relay')] },
   {
     name: 'large-provider-open',

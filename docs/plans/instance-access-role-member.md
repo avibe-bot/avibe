@@ -1,5 +1,16 @@
 # Instance access role `member` (owner minus member management)
 
+## Current contract: retire instance `editor` (2026-12-08)
+
+- **Instance roles:** `viewer < member < owner`. In Avibe, the shared instance-role reader maps the legacy `editor` value to `member` after the source's existing validation. It is used by OIDC/refresh and by local Session payloads (including persisted push and deferred authorization snapshots), and device login-role snapshots. Unknown roles still fail closed. Cookies and tokens do not need to be reissued solely for the rename; existing signatures, expiry, revocation, pairing and authorization-revision checks still apply. A deferred snapshot is still checked against live authorization before work runs; the alias does not broaden eligibility for the historical, Member-only deferred binding repair.
+- **Capabilities:** every former instance Editor floor is now Member, including HTTP, SSE and CLI. A former Editor keeps chat, Agent/Skill/Vault use, Harness, files/terminal, Show management and cloud ASR, and receives ordinary Member management and instance-wide runtime access. Viewer gains nothing. Owner-only access administration, Project/Resource ACL writes, ownership/pairing and Model Hub reset-card use stay Owner-only.
+- **Project role:** the separate binding contract stays `editor | viewer`, with the existing Project ranking. An `editor` binding does not let an instance Viewer chat. Member's existing Project ACL bypass is unchanged. Organization roles are also unchanged.
+- **Rollout:** Avibe compatibility first (no schema change). Then cloud writers stop emitting `editor` and migrate every existing instance Editor entry to Member. The instance Permissions wire projection still round-trips legacy entries during the transition; picker and label cleanup follows separately. Already deployed instances with Member support accept the new claim. Check for any supported pre-Member builds (before #1598) before the cloud promotion; those builds do not recognize `member`.
+
+## Original Member introduction (historical)
+
+The remainder records the earlier rollout. Where it lists four instance roles or an instance Editor threshold, the current contract above supersedes it.
+
 > **Superseded Member operation scope (2026-09-17):**
 > [Instance Member operations](member-instance-operations.md) is authoritative for
 > Member resource use and runtime visibility on both instance kinds. Member is a

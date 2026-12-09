@@ -70,8 +70,9 @@ STEPS_TEXT = (
 )
 ROUND_LINE = re.compile(
     r"\[rounds\] round=[0-9]{1,2} arm=(probes_off|probes_on) row_online_after=([0-9]{1,3}|none) "
-    r"(landed=signin second=(workbench|signin|other) " + STEPS_TEXT +
-    r"|landed=(workbench|other|none) second=none )"
+    r"(landed=signin other_view=none other_view_count=0 second=(workbench|signin|other) " + STEPS_TEXT +
+    r"|landed=(workbench|none) other_view=none other_view_count=(0|none) second=none "
+    r"|landed=other other_view=(" + "|".join(rounds.OTHER_VIEWS) + r") other_view_count=[0-9] second=none )"
     r"path_first_load=(direct|webkit|unknown) "
     r"mode_seen=(automatic|webkit|unknown) "
     r"late_route=(true|false|unknown) ms=([0-9]{1,9}|none) "
@@ -87,7 +88,7 @@ SHAPE_LINE = re.compile(
 )
 SUMMARY_LINE = re.compile(
     r"\[rounds\] arm=(probes_off|probes_on) n=[0-9]{1,2} signin=[0-9]{1,2} workbench=[0-9]{1,2} other=[0-9]{1,2} "
-    r"late_route=[0-9]{1,2} networking_crash=[0-9]{1,2} no_result=[0-9]{1,2} "
+    r"late_route=[0-9]{1,2} networking_crash=[0-9]{1,2} legacy_crash=[0-9]{1,2} no_result=[0-9]{1,2} "
     r"second_workbench=[0-9]{1,2} second_signin=[0-9]{1,2} second_other=[0-9]{1,2} "
     r"first_load_direct=[0-9]{1,2} first_load_webkit=[0-9]{1,2} "
     r"awaiting_cookie_false=[0-9]{1,2} awaiting_cookie_true=[0-9]{1,2} awaiting_absent=[0-9]{1,2}"
@@ -139,8 +140,36 @@ COOKIES_SUMMARY = re.compile(
     r"probe_tap_cookie_true=[0-9]{1,2} probe_before_first_load_cookie_true=[0-9]{1,2} networking_restart=[0-9]{1,2} "
     r"met=(true|false)"
 )
+# The legacy-name kind classifies an embedded Networking name without exposing any part of it.
+KINDS = r"(avibe-app|webkit-networking|webkit-networking-legacy-name|webkit-webcontent|webkit-gpu|xctest-runner|simulator-system|other)"
+CRASHES_LINE = re.compile(
+    r"\[rounds\] crashes round=[0-9]{1,2} arm=(probes_off|probes_on) "
+    rf"crash_kinds=(none|unknown|{KINDS}(;{KINDS}){{0,7}})"
+)
+CRASH_KINDS_SUMMARY = re.compile(
+    r"\[rounds\] crash_kinds arm=(probes_off|probes_on) avibe-app=[0-9]{1,2} webkit-networking=[0-9]{1,2} "
+    r"webkit-networking-legacy-name=[0-9]{1,2} webkit-webcontent=[0-9]{1,2} webkit-gpu=[0-9]{1,2} "
+    r"xctest-runner=[0-9]{1,2} simulator-system=[0-9]{1,2} other=[0-9]{1,2} unknown=[0-9]{1,2}"
+)
+LOG_MARKERS = (
+    "awaiting-user", "sign-in-guard", "direct-open", "direct-late-route", "open-preparing-route", "open-connecting",
+    "open-authenticating", "open-loading-page", "open-showing-cached", "open-showing-cached-live",
+    "open-cached-unreachable", "open-cached-offline", "open-awaiting-user", "open-document-loaded", "open-failed",
+)
+NORESULT_LINE = re.compile(
+    r"\[rounds\] noresult round=[0-9]{1,2} " + ARM + r" (?:"
+    r"noresult_view=none noresult_view_count=none noresult_app_log=none noresult_app_log_lines=none|"
+    r"(?:noresult_view=unknown noresult_view_count=0|noresult_view=(?:" + "|".join(rounds.OTHER_VIEWS[:-1]) +
+    r") noresult_view_count=[1-9]) (?:noresult_app_log=unknown noresult_app_log_lines=unknown|noresult_app_log="
+    + ";".join(f"{token}:[0-9]" for token in LOG_MARKERS) + r" noresult_app_log_lines=[0-9]{1,2}))"
+)
+NORESULT_SUMMARY = re.compile(
+    r"\[rounds\] noresult " + ARM + r" by_stage="
+    + ";".join(f"{stage}:[0-9]{{1,2}}" for stage in ("none", "config", "sign-in", "open-instance", "other"))
+    + r" by_view=" + ";".join(f"{view}:[0-9]{{1,2}}" for view in (*rounds.OTHER_VIEWS[:-1], "unknown"))
+)
 LINE_PATTERNS = (ROUND_LINE, AWAITING_LINE, CONTROLS_LINE, AWAITING_LOG_LINE, SHAPE_LINE, SUMMARY_LINE, COOKIES_LINE,
-                 COOKIES_SUMMARY, OTHER_LINES)
+                 COOKIES_SUMMARY, CRASHES_LINE, CRASH_KINDS_SUMMARY, NORESULT_LINE, NORESULT_SUMMARY, OTHER_LINES)
 
 
 def _public(line: str) -> str:
@@ -445,10 +474,19 @@ NO_CONTROLS = " ".join(["none"] * 14)
 
 def with_controls(line: str) -> str:
     """The record with the page's controls after the second open's start (the 12th field): a
-    sign-in round's values, `none` for any other."""
+    sign-in round's values, `none` for any other; and the landing's view and count before the stage
+    (the fourth field from the end): `none none` without a line, `none 0` otherwise."""
     fields = line.split(" ")
     landed = fields[3] if len(fields) > 3 else ""
-    return " ".join([*fields[:12], CONTROLS_OK if landed == "signin" else NO_CONTROLS, *fields[12:]])
+    return " ".join([*fields[:12], CONTROLS_OK if landed == "signin" else NO_CONTROLS, *fields[12:-4],
+                     *("none none" if landed == "none" else "none 0").split(), *fields[-4:]])
+
+
+def with_noresult(line: str) -> str:
+    """Give older fixtures the new fields without hiding malformed inputs to the existing schema."""
+    fields = line.split(" ")
+    view_fields = "unknown 0" if len(fields) > 3 and (fields[3] == "none" or fields[-1] == "0") else "none none"
+    return " ".join([*fields[:-4], view_fields, *fields[-4:]])
 
 
 def test_records_are_matched_whole():
@@ -519,13 +557,13 @@ def test_records_are_matched_whole():
     # controls); and each position poisoned.
     signin = f"5 1 probes_off signin other {STEPS_OK}"
     hostile += [
-        f"5 1 probes_on workbench none {NO_STEPS} {CONTROLS_OK} true 0 none {WINDOW} 1",
-        f"5 1 probes_on workbench none {NO_STEPS} {NO_CONTROLS.replace('none', 'true', 1)} true 0 none {WINDOW} 1",
-        f"{signin} {CONTROLS_OK.replace('true', 'none', 1)} true 0 none {WINDOW} 1",
-        f"{signin} {' '.join([*CONTROLS_OK.split()[:5], 'none', *CONTROLS_OK.split()[6:]])} true 0 none {WINDOW} 1",
-        f"{signin} {CONTROLS_OK.replace(' 12 ', ' 100 ')} true 0 none {WINDOW} 1",
-        f"{signin} {CONTROLS_OK.replace(' 12 ', ' -1 ')} true 0 none {WINDOW} 1",
-        f"{signin} true 0 none {WINDOW} 1",
+        f"5 1 probes_on workbench none {NO_STEPS} {CONTROLS_OK} true 0 none 0 none {WINDOW} 1",
+        f"5 1 probes_on workbench none {NO_STEPS} {NO_CONTROLS.replace('none', 'true', 1)} true 0 none 0 none {WINDOW} 1",
+        f"{signin} {CONTROLS_OK.replace('true', 'none', 1)} true 0 none 0 none {WINDOW} 1",
+        f"{signin} {' '.join([*CONTROLS_OK.split()[:5], 'none', *CONTROLS_OK.split()[6:]])} true 0 none 0 none {WINDOW} 1",
+        f"{signin} {CONTROLS_OK.replace(' 12 ', ' 100 ')} true 0 none 0 none {WINDOW} 1",
+        f"{signin} {CONTROLS_OK.replace(' 12 ', ' -1 ')} true 0 none 0 none {WINDOW} 1",
+        f"{signin} true 0 none 0 none {WINDOW} 1",
     ]
     controls = CONTROLS_OK.split()
     for index, name in enumerate(rounds.CONTROLS):
@@ -534,14 +572,14 @@ def test_records_are_matched_whole():
         for value in (*poison, "true" if name in rounds.COUNTS else "1", *(("none",) if index < 13 else ())):
             bad_controls = [*controls]
             bad_controls[index] = value
-            hostile.append(f"{signin} {' '.join(bad_controls)} true 0 none {WINDOW} 1")
+            hostile.append(f"{signin} {' '.join(bad_controls)} true 0 none 0 none {WINDOW} 1")
     good = [with_controls(line) for line in good]
     # On sign-in, the values the round read in time and `none` for the rest: none at all, the last
     # nine, or only the last one.
-    late = [f"{signin} {NO_CONTROLS} true 0 none {WINDOW} 1",
-            f"{signin} {' '.join([*controls[:5], *['none'] * 9])} true 0 none {WINDOW} 1",
-            f"{signin} {' '.join([*controls[:13], 'none'])} true 0 none {WINDOW} 1"]
-    records, bad = rounds.parse_records("\n".join([*good, *late, *hostile, ""]))
+    late = [f"{signin} {NO_CONTROLS} true 0 none 0 none {WINDOW} 1",
+            f"{signin} {' '.join([*controls[:5], *['none'] * 9])} true 0 none 0 none {WINDOW} 1",
+            f"{signin} {' '.join([*controls[:13], 'none'])} true 0 none 0 none {WINDOW} 1"]
+    records, bad = rounds.parse_records("\n".join(map(with_noresult, [*good, *late, *hostile])))
     six = tuple(NO_STEPS.split()[:6])
     assert [(r.seq, r.k, r.arm, r.landed, r.second, tuple(r.steps.values()), r.second_from, r.ok)
             for r in records] == [
@@ -660,10 +698,10 @@ def test_the_why_of_a_missing_awaiting_line_prints_no_text(tmp_path, capsys):
     # Three App lines carry the words; the other subsystem's does not count, nor does an unstamped
     # line (on neither side of the cut).
     assert _why("\n".join(poison), began)[:4] == (3, 3, 0, True)
-    record = rounds.parse_records(
-        f"1 1 probes_off signin other false none false false false none {began} {CONTROLS_OK} true 0 none "
+    record = rounds.parse_records(with_noresult(
+        f"1 1 probes_off signin other false none false false false none {began} {CONTROLS_OK} true 0 none 0 none "
         f"{began - 40} {began + 100} 1"
-    )[0]
+    ))[0]
     assert len(record) == 1
     rounds.report(record, 0, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", tmp_path, tmp_path, began - 100, began + 200,
                   run=lambda command: "\n".join(poison))
@@ -679,8 +717,8 @@ def test_the_why_of_a_missing_awaiting_line_prints_no_text(tmp_path, capsys):
         public = _public(line)
         for token in (*POISON_TOKENS, "WebKit", "apple", "Runtime", "awaiting the user"):
             assert token not in public, (token, line)
-    assert ("[rounds] arm=probes_off n=1 signin=1 workbench=0 other=0 late_route=0 networking_crash=0 no_result=0 "
-            "second_workbench=0 second_signin=0 second_other=1 first_load_direct=0 first_load_webkit=0 "
+    assert ("[rounds] arm=probes_off n=1 signin=1 workbench=0 other=0 late_route=0 networking_crash=0 legacy_crash=0 "
+            "no_result=0 second_workbench=0 second_signin=0 second_other=1 first_load_direct=0 first_load_webkit=0 "
             "awaiting_cookie_false=0 awaiting_cookie_true=0 awaiting_absent=1") in lines
 
 
@@ -700,6 +738,10 @@ def _write(path: Path, text: str, mtime: int) -> None:
     os.utime(path, (mtime, mtime))
 
 
+def _report_list(path: Path, *entries: Path) -> None:
+    path.write_bytes(b"".join(os.fsencode(entry) + b"\0" for entry in entries))
+
+
 def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
     crash_dir = tmp_path / "DiagnosticReports"
     names_dir = tmp_path / "names"
@@ -714,18 +756,20 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, int]:
     _write(crash_dir / modern, "Path: /Users/runner/secret avibe_session=abc", start + 30)
     _write(crash_dir / legacy, "x", start + 40)
     _write(crash_dir / stray, "x", start + 1000)
-    (names_dir / "before-1.txt").write_text(f"{crash_dir / old}\n", encoding="utf-8")
-    (names_dir / "after-1.txt").write_text(f"{crash_dir / old}\n{crash_dir / modern}\n{crash_dir / legacy}\n", encoding="utf-8")
-    (names_dir / "before-2.txt").write_text((names_dir / "after-1.txt").read_text(encoding="utf-8"), encoding="utf-8")
-    (names_dir / "after-2.txt").write_text((names_dir / "after-1.txt").read_text(encoding="utf-8"), encoding="utf-8")
+    _report_list(names_dir / "before-1.txt", crash_dir / old)
+    _report_list(names_dir / "after-1.txt", crash_dir / old, crash_dir / modern, crash_dir / legacy)
+    _report_list(names_dir / "before-2.txt", crash_dir / old, crash_dir / modern, crash_dir / legacy)
+    _report_list(names_dir / "after-2.txt", crash_dir / old, crash_dir / modern, crash_dir / legacy)
     (names_dir / "records.txt").write_text(
-        "\n".join([
-            f"1 1 probes_off signin workbench true cancel true true true workbench {start + 30} {CONTROLS_OK} true 0 none "
+        "\n".join(map(with_noresult, [
+            f"1 1 probes_off signin workbench true cancel true true true workbench {start + 30} {CONTROLS_OK} true 0 none 0 none "
             f"{start} {start + 150} 1",
-            f"2 1 probes_on workbench none {NO_STEPS} {NO_CONTROLS} true 12 none {start + 160} {start + 300} 1",
-            f"3 2 probes_off none none {NO_STEPS} {NO_CONTROLS} none none sign-in {start + 310} {start + 400} 0",
+            f"2 1 probes_on workbench none {NO_STEPS} {NO_CONTROLS} true 12 none 0 none {start + 160} {start + 300} 1",
+            f"3 2 probes_off none none {NO_STEPS} {NO_CONTROLS} none none none none sign-in {start + 310} {start + 400} 0",
             "4 2 probes_on https://leak owner@example.com",
-        ]) + "\n",
+            # A first open that landed on `other`: the closed name of what the App showed and how many.
+            f"5 3 probes_off other none {NO_STEPS} {NO_CONTROLS} true 3 open-timeout 2 none {start + 410} {start + 500} 1",
+        ])) + "\n",
         encoding="utf-8",
     )
     # Round 1's marks and cookie file samples (newest mtime and count; poisoned lines are not read);
@@ -822,7 +866,7 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
             assert token not in public, (token, line)
         assert "Networking" not in line and ".ips" not in line and ".crash" not in line
     assert lines[0] == (
-        f"[rounds] round=1 arm=probes_off row_online_after=0 landed=signin second=workbench cancel_found=true back_via=cancel "
+        f"[rounds] round=1 arm=probes_off row_online_after=0 landed=signin other_view=none other_view_count=0 second=workbench cancel_found=true back_via=cancel "
         f"back_at_list=true row_found=true row_tapped=true second_class=workbench "
         f"path_first_load=direct mode_seen=automatic "
         f"late_route=true ms=3512 networking_crash_new=1 legacy_new=1 "
@@ -853,6 +897,7 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
         "destroy_session=1 did_close=1 failed_connection=0 cookie_file_mtime_offsets=none;11;11 "
         "webkit_cookie_file_counts=0;2;2 webkit_cookie_files=1 other_cookie_files=2"
     )
+    assert lines[6] == "[rounds] crashes round=1 arm=probes_off crash_kinds=webkit-networking"
     assert ("[rounds] cookies round=1 arm=probes_on probe_signin=none probe_tap=none probe_first_load=none "
             "sign_in_guard=false:true:7 networking_pids=unknown "
             "networking_restart=unknown destroy_session=unknown did_close=unknown failed_connection=unknown "
@@ -868,11 +913,18 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
     assert ("[rounds] awaiting round=2 arm=probes_off awaiting_line=unknown store_current=none "
             "b_has_avibe_session=none b_has_sb_auth=none route_writes=none late_route=none") in lines
     # The steps are printed only after a first open that landed on sign-in.
-    assert lines[6].startswith("[rounds] round=1 arm=probes_on row_online_after=12 landed=workbench second=none path_first_load=webkit "
+    assert lines[7] == ("[rounds] noresult round=1 arm=probes_off noresult_view=none noresult_view_count=none "
+                        "noresult_app_log=none noresult_app_log_lines=none")
+    assert lines[8].startswith("[rounds] round=1 arm=probes_on row_online_after=12 landed=workbench other_view=none other_view_count=0 second=none "
+                               "path_first_load=webkit "
                                "mode_seen=webkit late_route=false ms=none "
                                "networking_crash_new=0 legacy_new=0 crash_offsets=none")
     assert "[rounds] shape round=2 arm=probes_off unified log unavailable" in lines
-    assert any(line.startswith("[rounds] round=2 arm=probes_off row_online_after=none landed=none second=none path_first_load=unknown "
+    # A first open that landed on `other` prints the closed name of what the App showed, and how many.
+    assert any(line.startswith("[rounds] round=3 arm=probes_off row_online_after=3 landed=other other_view=open-timeout "
+                               "other_view_count=2 second=none ") for line in lines)
+    assert any(line.startswith("[rounds] round=2 arm=probes_off row_online_after=none landed=none other_view=none other_view_count=none second=none "
+                               "path_first_load=unknown "
                                "mode_seen=unknown late_route=unknown ms=none networking_crash_new=unknown")
                and "test=failed stage=sign-in" in line for line in lines)
     assert sum("cancel_found=" in line for line in lines) == 1
@@ -881,17 +933,17 @@ def test_the_report_prints_closed_lines_only(tmp_path, capsys):
     assert "[rounds] shape job keyword_lines=7 template_matches=2" in lines
     summaries = [line for line in lines if SUMMARY_LINE.fullmatch(line)]
     assert summaries == [
-        "[rounds] arm=probes_off n=1 signin=1 workbench=0 other=0 late_route=1 networking_crash=1 no_result=1 "
+        "[rounds] arm=probes_off n=2 signin=1 workbench=0 other=1 late_route=1 networking_crash=1 legacy_crash=0 no_result=1 "
         "second_workbench=1 second_signin=0 second_other=0 first_load_direct=1 first_load_webkit=0 "
         "awaiting_cookie_false=1 awaiting_cookie_true=0 awaiting_absent=0",
-        "[rounds] arm=probes_on n=1 signin=0 workbench=1 other=0 late_route=0 networking_crash=0 no_result=0 "
+        "[rounds] arm=probes_on n=1 signin=0 workbench=1 other=0 late_route=0 networking_crash=0 legacy_crash=0 no_result=0 "
         "second_workbench=0 second_signin=0 second_other=0 first_load_direct=0 first_load_webkit=1 "
         "awaiting_cookie_false=0 awaiting_cookie_true=0 awaiting_absent=0",
     ]
     # The guard's milliseconds, verdicts and repeats per arm, and the target: at most one sign-in
     # landing in eight rounds (one in one is not).
     assert [line for line in lines if COOKIES_SUMMARY.fullmatch(line)] == [
-        "[rounds] cookies arm=probes_off n=1 signin=1 workbench=0 guard_ms_median=41 guard_ms_worst=41 "
+        "[rounds] cookies arm=probes_off n=2 signin=1 workbench=0 guard_ms_median=41 guard_ms_worst=41 "
         "guard_verified=1 guard_failed=0 guard_repeated=0 guard_none=0 probe_signin_cookie_true=1 "
         "probe_tap_cookie_true=1 probe_before_first_load_cookie_true=0 networking_restart=1 met=false",
         "[rounds] cookies arm=probes_on n=1 signin=0 workbench=1 guard_ms_median=7 guard_ms_worst=7 "
@@ -921,6 +973,7 @@ def test_a_wedged_unified_log_is_asked_once(tmp_path, capsys):
         "[rounds] shape round=1 arm=probes_off unified log unavailable",
         "[rounds] shape round=1 arm=probes_on unified log unavailable",
         "[rounds] shape round=2 arm=probes_off unified log unavailable",
+        "[rounds] shape round=3 arm=probes_off unified log unavailable",
         "[rounds] shape job unified log unavailable",
     ]
     assert "avibe_session" not in "\n".join(_public(line) for line in lines)
@@ -971,7 +1024,10 @@ def test_the_rounds_step_records_what_the_report_reads(tmp_path):
     # workbench; 1/on prints steps with a poisoned value (the line does not count); 2/off lands on
     # sign-in with no way back and read only part of its controls in time; 2/on prints another
     # round's line; 3/off lands on the workbench; 3/on prints a poisoned control (the line does not
-    # count); 4/off fails at sign-in (no line), the second failure in a row, so 4/on never runs. Each
+    # count); 4/off emits a landing but fails in teardown, the second failure in a row, so 4/on never runs.
+    # 2/on prints a valid no-result view; 1/on and 3/on print poisoned observations. An
+    # observation on 3/off is ignored because the test passed, and 4/off has none; a failure
+    # after its landing line cannot supply a fresh view. Each
     # echoes a credential-like line that must never reach a record. Round 1/off prints its marks,
     # 2/off poisoned marks, 3/off another round's marks.
     reach = ("banner=false banner_button=true cancel_any=true cancel_in_web=false instance_options=false "
@@ -981,14 +1037,14 @@ def test_the_rounds_step_records_what_the_report_reads(tmp_path):
 cat > /dev/null
 echo "Type 'owner@example.com' into TextField"
 case "$TEST_RUNNER_ROUND_INDEX $TEST_RUNNER_ROUND_ARM" in
-  "1 probes_off") echo "2026-12-05 08:00:00.000 [rounds] round=1 arm=probes_off first=signin second=workbench fresh=true row_online_after=0 cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s) $REACH"; echo "[rounds] marks round=1 arm=probes_off list_at=1800000010 tap_at=1800000011 landed_at=1800000040";;
-  "1 probes_on") echo "[rounds] round=1 arm=probes_on first=signin second=other fresh=true row_online_after=2 cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s) $REACH";;
-  "2 probes_off") echo "[rounds] round=2 arm=probes_off first=signin second=other fresh=true row_online_after=11 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) ${REACH/app_list=false web_login=true/app_list=none web_login=none}"; echo "[rounds] marks round=2 arm=probes_off list_at=/Users/runner tap_at=1800000011 landed_at=1800000040";;
-  "2 probes_on") echo "[rounds] round=9 arm=probes_on first=workbench second=none fresh=true row_online_after=0";;
-  "3 probes_off") echo "[rounds] round=3 arm=probes_off first=workbench second=none fresh=true row_online_after=0"; echo "[rounds] marks round=4 arm=probes_off list_at=1800000010 tap_at=1800000011 landed_at=1800000040";;
-  "3 probes_on") echo "[rounds] round=3 arm=probes_on first=signin second=other fresh=true row_online_after=0 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) ${REACH/web_login=true/web_login=owner@example.com}";;
-  "4 probes_off") echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - Stage 2 (sign-in): password sign-in rejected by avibe.bot (rate_limited)"; exit 65;;
-  *) echo "[rounds] round=4 arm=probes_on first=workbench second=none fresh=true row_online_after=0";;
+  "1 probes_off") echo "2026-12-05 08:00:00.000 [rounds] round=1 arm=probes_off first=signin second=workbench fresh=true row_online_after=0 other_view=none other_view_count=0 cancel_found=true back_via=cancel back_at_list=true row_found=true row_tapped=true second_class=workbench second_from=$(date +%s) $REACH"; echo "[rounds] marks round=1 arm=probes_off list_at=1800000010 tap_at=1800000011 landed_at=1800000040";;
+  "1 probes_on") echo "[rounds] round=1 arm=probes_on first=signin second=other fresh=true row_online_after=2 other_view=none other_view_count=0 cancel_found=false back_via=menu back_at_list=true row_found=true row_tapped=false second_class=owner@example.com second_from=$(date +%s) $REACH"; echo "[rounds] noresult round=1 arm=probes_on noresult_view=owner@example.com noresult_view_count=1";;
+  "2 probes_off") echo "[rounds] round=2 arm=probes_off first=signin second=other fresh=true row_online_after=11 other_view=none other_view_count=0 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) ${REACH/app_list=false web_login=true/app_list=none web_login=none}"; echo "[rounds] marks round=2 arm=probes_off list_at=/Users/runner tap_at=1800000011 landed_at=1800000040";;
+  "2 probes_on") echo "[rounds] round=9 arm=probes_on first=workbench second=none fresh=true row_online_after=0 other_view=none other_view_count=0"; echo "[rounds] noresult round=2 arm=probes_on noresult_view=instance-list noresult_view_count=2";;
+  "3 probes_off") echo "[rounds] round=3 arm=probes_off first=other second=none fresh=true row_online_after=0 other_view=loading other_view_count=3"; echo "[rounds] noresult round=3 arm=probes_off noresult_view=loading noresult_view_count=3"; echo "[rounds] marks round=4 arm=probes_off list_at=1800000010 tap_at=1800000011 landed_at=1800000040";;
+  "3 probes_on") echo "[rounds] round=3 arm=probes_on first=signin second=other fresh=true row_online_after=0 other_view=none other_view_count=0 cancel_found=false back_via=none back_at_list=false row_found=false row_tapped=false second_class=none second_from=$(date +%s) ${REACH/web_login=true/web_login=owner@example.com}"; echo "[rounds] noresult round=3 arm=probes_on noresult_view=loading noresult_view_count=10"; echo "[rounds] noresult round=3 arm=probes_on noresult_view=loading noresult_view_count=2 owner@example.com";;
+  "4 probes_off") echo "[rounds] round=4 arm=probes_off first=workbench second=none fresh=true row_online_after=7 other_view=none other_view_count=0"; echo "[rounds] noresult round=4 arm=probes_off noresult_view=workbench noresult_view_count=1"; echo "error: -[AvibeRealGateUITests.FirstOpenRoundUITests testOneRound] : failed - App termination failed"; exit 65;;
+  *) echo "[rounds] round=4 arm=probes_on first=workbench second=none fresh=true row_online_after=0 other_view=none other_view_count=0";;
 esac
 ''')
     run = _step("Run the rounds")["run"].replace("/usr/bin/xcodebuild", "xcodebuild").replace("sleep 5", ":")
@@ -1009,7 +1065,15 @@ esac
     records, bad = rounds.parse_records(text)
     assert bad == 0
     assert [r.second_from is None for r in records] == [False, True, False, True, True, True, True]
-    assert [r.row_online_after for r in records] == ["0", "none", "11", "none", "0", "none", "none"]
+    assert [r.row_online_after for r in records] == ["0", "none", "11", "none", "0", "none", "7"]
+    # The landing's closed view and count: `none 0` for a first open that was not `other`, the round's
+    # own for `other` (here the one stub round that landed there), `none none` for no line.
+    assert [(r.other_view, r.other_view_count) for r in records] == [
+        ("none", "0"), ("none", "none"), ("none", "0"), ("none", "none"), ("loading", "3"), ("none", "none"),
+        ("none", "0")]
+    assert [(r.noresult_view, r.noresult_view_count) for r in records] == [
+        ("none", "none"), ("unknown", "0"), ("none", "none"), ("instance-list", "2"), ("none", "none"),
+        ("unknown", "0"), ("unknown", "0")]
     reached = tuple(value.split("=", 1)[1] for value in reach.split())
     assert [tuple(r.controls.values()) for r in records] == [
         reached, tuple(["none"] * 14), (*reached[:12], "none", "none"), *[tuple(["none"] * 14)] * 4]
@@ -1021,10 +1085,10 @@ esac
         (3, 2, "probes_off", "signin", "other", "false none false false false none", "true", "none", True),
         # A line naming another round is not this round's.
         (4, 2, "probes_on", "none", "none", SIX_NONE, "none", "none", False),
-        (5, 3, "probes_off", "workbench", "none", SIX_NONE, "true", "none", True),
+        (5, 3, "probes_off", "other", "none", SIX_NONE, "true", "none", True),
         # A poisoned control: the line is not read at all.
         (6, 3, "probes_on", "none", "none", SIX_NONE, "none", "none", False),
-        (7, 4, "probes_off", "none", "none", SIX_NONE, "none", "sign-in", False),
+        (7, 4, "probes_off", "workbench", "none", SIX_NONE, "true", "other", False),
     ]
     for seq in range(1, 8):
         assert (temp / f"first-open-rounds/before-{seq}.txt").is_file()
@@ -1040,15 +1104,65 @@ esac
     assert not (temp / "raw-round.log").exists() and not (temp / "FirstOpenRound.xcresult").exists()
 
 
+def test_wedged_round_is_bounded_and_its_failure_is_recorded(tmp_path, capsys):
+    temp, home, bin_dir = (tmp_path / name for name in ("runner-temp", "home", "bin"))
+    crash_dir = home / "Library/Logs/DiagnosticReports"
+    for directory in (temp, crash_dir, bin_dir):
+        directory.mkdir(parents=True)
+    (temp / "first-open-rounds-plan.txt").write_text("1 probes_off\n1 probes_on\n", encoding="utf-8")
+    _executable(bin_dir / "xcrun", "exit 0\n")
+    # The first invocation reports a Stage 3 failure and wedges before the view is emitted. It
+    # leaves a crash basename with a newline before an otherwise modern-looking suffix. The second
+    # invocation must still run. All raw data remains off stdout/stderr.
+    _executable(bin_dir / "xcodebuild", r'''
+case "$TEST_RUNNER_ROUND_ARM" in
+  probes_off)
+    touch "$HOME/Library/Logs/DiagnosticReports/"$'owner@example.com\033[31m\nWebKit.Networking-2026-12-06-210002.ips'
+    mkdir "$RUNNER_TEMP/FirstOpenRound.xcresult"
+    echo "error: testOneRound : failed - Stage 3 (open-instance): owner@example.com"
+    sleep 20
+    ;;
+  probes_on)
+    echo "[rounds] round=1 arm=probes_on first=workbench second=none fresh=true row_online_after=0 other_view=none other_view_count=0"
+    ;;
+esac
+''')
+    run = (_step("Run the rounds")["run"].replace("/usr/bin/xcodebuild", "xcodebuild")
+           .replace("round_timeout=540", "round_timeout=2").replace("sleep 5", ":"))
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home), "RUNNER_TEMP": str(temp),
+           "SIMULATOR_ID": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+           "TEST_RUNNER_GATE_EMAIL": "owner@example.com", "TEST_RUNNER_GATE_PASSWORD": "pw"}
+    done = subprocess.run(["bash", "-c", run], env=env, capture_output=True, text=True, cwd=tmp_path, timeout=12)
+    assert done.returncode == 1 and not done.stderr
+    assert done.stdout == "::error::1 round(s) could not measure (see the report step).\n"
+    names = temp / "first-open-rounds"
+    records, bad = rounds.parse_records((names / "records.txt").read_text(encoding="utf-8"))
+    assert bad == 0
+    assert [(r.arm, r.ok, r.stage, r.noresult_view, r.noresult_view_count) for r in records] == [
+        ("probes_off", False, "open-instance", "unknown", "0"), ("probes_on", True, "none", "none", "none")]
+    assert not (temp / "raw-round.log").exists() and not (temp / "FirstOpenRound.xcresult").exists()
+    assert len((names / "after-1.txt").read_bytes().split(b"\0")) == 2  # exactly one name
+    assert (recreated := rounds.new_reports(names, 1, crash_dir, records[0].start)) is not None
+    assert recreated.kinds == ["webkit-networking-legacy-name"]
+    assert (recreated.modern, recreated.legacy, len(recreated.offsets)) == (0, 1, 1)
+    rounds.report(records, bad, env["SIMULATOR_ID"], crash_dir, names, records[0].start - 10, records[1].end + 20,
+                  run=lambda command: "")
+    public = capsys.readouterr().out
+    assert "[rounds] crashes round=1 arm=probes_off crash_kinds=webkit-networking-legacy-name\n" in public
+    assert "owner@example.com" not in public and "210002.ips" not in public and "\x1b" not in public
+
+
 def test_the_round_test_prints_the_line_the_step_reads():
     test = ROUND_TEST.read_text(encoding="utf-8")
     # The printed bytes, whatever the interpolated names.
     hole = r"\\\([^\n]*?\)"
-    assert len(re.findall(rf'"\[rounds\] round={hole} arm={hole} first={hole} second={hole} fresh={hole} row_online_after={hole}"',
+    assert len(re.findall(rf'"\[rounds\] round={hole} arm={hole} first={hole} second={hole} fresh={hole} row_online_after={hole} '
+                          rf'other_view={hole} other_view_count={hole}"',
                           test)) == 1
     assert len(re.findall(rf'" cancel_found={hole} back_via={hole} back_at_list={hole} row_found={hole} '
                           rf'row_tapped={hole} second_class={hole} second_from={hole}"', test)) == 1
-    assert test.count("print(") == 1
+    assert test.count("print(") == 2
+    assert re.search(rf'"\[rounds\] noresult round={hole} arm={hole} noresult_view={hole} noresult_view_count={hole}"', test)
     # The sign-in page's controls: one literal, the report's names in its order, each value a hole,
     # appended to the round line only when the first open landed on sign-in.
     reach = re.findall(r'^\s+"(banner=[^"\n]*)"$', test, re.M)
@@ -1074,16 +1188,420 @@ def test_the_round_test_prints_the_line_the_step_reads():
             in run)
     assert 'TEST_RUNNER_ROUND_INDEX="$k" TEST_RUNNER_ROUND_ARM="$arm"' in run
     assert ("fields='first=(workbench|signin|other) second=(workbench|signin|other|none) fresh=(true|false) "
-            "row_online_after=([0-9]{1,3})"
+            "row_online_after=([0-9]{1,3}) other_view=('\"$views\"'|none) other_view_count=([0-9])"
             "( cancel_found=(true|false) back_via=(cancel|menu|none) back_at_list=(true|false) row_found=(true|false) "
             "row_tapped=(true|false) second_class=(workbench|signin|instance-list|consent|error|unknown|none) "
             "second_from=([0-9]{9,11}) "
             + " ".join(f"{name}=([0-9]{{1,2}}|none)" if name in rounds.COUNTS else f"{name}=(true|false|none)"
                        for name in rounds.CONTROLS)
             + ")?$'") in run
-    assert 'controls="${BASH_REMATCH[*]:13:14}"' in run
-    assert 'echo "$seq $k $arm $landed $second $steps $controls $fresh $online_after $stage $start $end $ok"' in run
+    assert 'controls="${BASH_REMATCH[*]:15:14}"' in run
+    assert ('echo "$seq $k $arm $landed $second $steps $controls $fresh $online_after $other_view $other_view_count '
+            '$noresult_view $noresult_view_count $stage $start $end $ok"') in run
     assert "-only-testing:AvibeRealGateUITests/FirstOpenRoundUITests/testOneRound" in run
+
+
+def _other_view_source(test: str) -> str:
+    """The Swift function that reads the landing, found by its public tokens (the first one's read to
+    the next declaration or doc comment at the type's indent), not by any private name."""
+    lines = test.splitlines()
+    first = next(i for i, line in enumerate(lines) if re.match(r'\s+\("system-alert", \{', line))
+    start = next(i for i in range(first, -1, -1) if re.match(r"\s+(private |static |fileprivate )*func ", lines[i]))
+    end = next(i for i in range(first, len(lines)) if re.match(r"    (///|(private |static )*func )", lines[i]))
+    return "\n".join(lines[start:end])
+
+
+def test_a_landing_on_other_is_named_from_the_apps_own_identifiers_and_nothing_else():
+    test = ROUND_TEST.read_text(encoding="utf-8")
+    views = list(rounds.OTHER_VIEWS[:-1])
+    # One closed list, in one order: the round test's (the array literal that opens with the first
+    # token), the read's, the script's (`none` is the absence of a name) and the workflow's step.
+    listed = re.search(r'\[\s*("system-alert"[^\]]*)\]', test)
+    assert listed and re.findall(r'"([a-z-]+)"', listed.group(1)) == views
+    body = _other_view_source(test)
+    assert re.findall(r'^\s+\("([a-z-]+)", \{', body, re.M) == views
+    assert len(views) == len(set(views)) and "none" not in views
+    run = _step("Run the rounds")["run"]
+    assert "views='" + "|".join(views) + "'" in run
+    assert 'noresult_fields="noresult_view=($views|unknown) noresult_view_count=([0-9])$"' in run
+    # Only existence queries and state: nothing is tapped, typed, printed, attached or read as text.
+    for forbidden in (".tap()", ".label", ".value", "typeText", "print(", "screenshot", "attach", "XCTAttachment",
+                      "XCUIScreen", "debugDescription", "swipe"):
+        assert forbidden not in body, forbidden
+    # Every identifier it asks for is one the App itself sets, so a token cannot name a view the App
+    # does not have.
+    asked = set(re.findall(r'\w+\("([^"]+)"\)', body)) - set(views)
+    assert asked == {"health.allow", "listener-recovery-failure", "runtime-open-timeout-notice", "runtime-open-slow",
+                     "runtime-cached-offline", "runtime-cached-timeout", "runtime-open-progress",
+                     "listener-recovery-progress", "held-retry-progress", "runtime-skeleton"}
+    app = "\n".join(path.read_text(encoding="utf-8") for path in sorted(APP_SOURCES.glob("*.swift")))
+    for identifier in asked:
+        assert f'.accessibilityIdentifier("{identifier}")' in app, identifier
+    # Read only for a first open that landed on `other`, before the sign-in page's controls are read.
+    other = re.search(r"first == \.other \? \w+\(in: \w+\) : \w+\(\)", test)
+    signin = re.search(r"first == \.signin \? \w+\(in: \w+\) : nil", test)
+    assert other and signin and other.start() < signin.start()
+    # The no-result reader also uses that exact function, before terminating the App.
+    teardown = test[test.index("override func tearDown()") : test.index("/// Set by the expected-failure matcher")]
+    assert re.search(r"otherView\(in: \$0, requireComplete: true\)", teardown)
+    assert teardown.index("noresult_view=") < teardown.index(".terminate()")
+    assert "capturesScreenshots: Bool { false }" in test
+
+
+def test_the_landing_view_is_a_closed_name_that_agrees_with_its_count():
+    def record(landed: str, view: str, count: str, second: str = "none", steps: str = NO_STEPS,
+               controls: str = NO_CONTROLS, online: str = "0") -> str:
+        return (f"1 1 probes_on {landed} {second} {steps} {controls} true {online} {view} {count} none "
+                f"{WINDOW} 1")
+
+    good = [
+        record("other", "loading", "3"), record("other", "none", "0"), record("other", "no-webview", "1"),
+        record("other", "open-timeout", "9"), record("workbench", "none", "0"),
+        record("signin", "none", "0", "workbench", STEPS_OK.replace("1800000050", "1800000050"), CONTROLS_OK),
+        f"2 1 probes_on none none {NO_STEPS} {NO_CONTROLS} none none none none sign-in {WINDOW} 0",
+    ]
+    assert [r.other_view for r in rounds.parse_records("\n".join(map(with_noresult, good)))[0]] == [
+        "loading", "none", "no-webview", "open-timeout", "none", "none", "none"]
+    poison = ("owner@example.com", "https://x.avibe.bot", "Loading", "\uff4coading", "loading;rm", "-1", "", "workbench-x",
+              "sign-in", "instance_list", "TRUE", "true")
+    bad = []
+    for value in poison:
+        bad.append(record("other", value, "1"))
+        bad.append(record("other", "loading", value))
+    bad += [
+        # A name with no count, a count with no name, and a count outside 0..9.
+        record("other", "loading", "0"), record("other", "none", "1"), record("other", "loading", "10"),
+        record("other", "loading", "none"), record("other", "none", "none"),
+        # A view named for a first open that was not `other`, or a count other than 0 for it.
+        record("workbench", "loading", "1"), record("workbench", "none", "1"),
+        record("signin", "consent", "1", "workbench", STEPS_OK, CONTROLS_OK),
+        record("signin", "none", "none", "workbench", STEPS_OK, CONTROLS_OK),
+        # A line with no first open carries neither.
+        f"2 1 probes_on none none {NO_STEPS} {NO_CONTROLS} none none loading 1 sign-in {WINDOW} 0",
+        f"2 1 probes_on none none {NO_STEPS} {NO_CONTROLS} none none none 0 sign-in {WINDOW} 0",
+        # The v4 record (no view fields).
+        f"1 1 probes_on other none {NO_STEPS} {NO_CONTROLS} true 0 none {WINDOW} 1",
+    ]
+    records, unmatched = rounds.parse_records("\n".join(map(with_noresult, bad)))
+    assert records == [] and unmatched == len(bad)
+
+
+def test_noresult_record_requires_a_closed_view_and_a_consistent_count():
+    failed = f"5 3 probes_off none none {NO_STEPS} {NO_CONTROLS} none none none none"
+    landed = f"6 3 probes_on workbench none {NO_STEPS} {NO_CONTROLS} true 0 none 0"
+    good = [f"{failed} instance-list 9 open-instance {WINDOW} 0",
+            f"{failed} unknown 0 other {WINDOW} 0",
+            f"{landed} unknown 0 other {WINDOW} 0",  # failure after the landing line
+            f"{landed} none none none {WINDOW} 1"]
+    records, bad = rounds.parse_records("\n".join(good))
+    assert bad == 0
+    assert [(r.no_result, r.noresult_view, r.noresult_view_count) for r in records] == [
+        (True, "instance-list", "9"), (True, "unknown", "0"), (True, "unknown", "0"), (False, "none", "none")]
+    poison = ("owner@example.com", "https://x.avibe.bot", "instance-list;owner", "Loading", "\uff19", "10", "-1", "")
+    hostile = [f"{failed} {pair} open-instance {WINDOW} 0" for pair in
+               (*[f"{v} 1" for v in poison], *[f"loading {v}" for v in poison], "unknown 1", "loading 0", "none none")]
+    hostile.append(f"{landed} loading 1 none {WINDOW} 1")
+    hostile.append(f"{landed} loading 1 other {WINDOW} 0")
+    assert rounds.parse_records("\n".join(hostile)) == ([], len(hostile))
+
+
+def test_noresult_app_counts_only_complete_markers_and_clamps_entries():
+    start, end = 1_800_000_000, 1_800_000_100
+
+    def signpost(message: str, at: int = start, category: str = "ColdStart") -> str:
+        # Compact OSSignposter format, including the metadata before the event name.
+        return _app_line(at, message, f"bot.avibe.ios:{category}").replace(" Df ", " Sp ")
+
+    stage = "[spid excl, process, event] runtime open stage: "
+    guard = "Sign-in guard: verified=true repeated=false ms=48"
+    awaiting = ("Runtime open: awaiting the user: store_current=true b_has_avibe_session=false "
+                "b_has_sb_auth=true route_writes_during_open=1 late_route=false")
+    lines = [
+        "Timestamp               Ty Process[PID:TID]", "unified log continuation",
+        _app_line(start - 1, awaiting), _app_line(end + 1, awaiting),
+        _app_line(start, awaiting, "com.apple.WebKit:RuntimeOpen"),
+        _app_line(start, awaiting), _app_line(end, guard, "bot.avibe.ios:SignInGuard"),
+        _app_line(end, guard + " owner@example.com", "bot.avibe.ios:SignInGuard"),
+        _app_line(end, guard),  # valid shape, wrong category
+        _app_line(start, "Direct path: debug open route_before_first_load=1 webkit_mode=0", "bot.avibe.ios:DirectPath"),
+        _app_line(start, "Direct path: the first bind was confirmed after the first load, 780 ms after it started",
+                  "bot.avibe.ios:DirectPath"),
+        signpost(stage + "loadingPage", end), signpost(stage + "failed"),
+        signpost(stage + "loadingPage /Users/runner"), signpost(stage + "unknown"),
+        signpost(stage + "loadingPage", category="RuntimeOpen"), _app_line(start, stage + "loadingPage", "bot.avibe.ios:ColdStart"),
+        signpost("[spid 0x55, process, end] runtime open stage: loadingPage"),
+    ]
+    marked = {"awaiting-user": 1, "sign-in-guard": 1, "direct-open": 1, "direct-late-route": 1,
+              "open-loading-page": 1, "open-failed": 1}
+    marker_text, count = rounds.noresult_app_log("\n".join(lines), start, end)
+    assert marker_text == ";".join(f"{token}:{marked.get(token, 0)}" for token in LOG_MARKERS)
+    assert count == 13
+    more = [signpost(stage + "preparingRoute")] * 110
+    marker_text, count = rounds.noresult_app_log("\n".join([*lines, *more]), start, end)
+    assert "open-preparing-route:9;open-connecting:0" in marker_text and count == 99
+
+
+def test_replay_run_47803719181_probes_off_round_3(tmp_path, capsys):
+    # The public record has no landing or view observation. It retains stage=open-instance,
+    # one Networking pid (no restart), and the timestamps, but not the raw App log. Replay the
+    # known data without guessing what the missing App/runner evidence was.
+    start, end = 1_796_642_356, 1_796_642_549
+    row = f"5 3 probes_off none none {NO_STEPS} {NO_CONTROLS} none none none none unknown 0 open-instance {start} {end} 0"
+    records, bad = rounds.parse_records(row)
+    assert len(records) == 1 and bad == 0
+
+    def run(command):
+        if command[-1] == 'process == "com.apple.WebKit.Networking"':
+            return _networking(start + 5, 87654321, "avibe_session=abc")
+        if "--start" in command:
+            assert "--signpost" in command
+            raise subprocess.CalledProcessError(1, command, "owner@example.com")
+        return ""
+
+    rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", tmp_path, tmp_path, start - 100, end + 200, run)
+    lines = capsys.readouterr().out.splitlines()
+    assert all(any(p.fullmatch(line) for p in LINE_PATTERNS) for line in lines)
+    assert "test=failed stage=open-instance start=1796642356 end=1796642549" in lines[0]
+    assert ("[rounds] noresult round=3 arm=probes_off noresult_view=unknown noresult_view_count=0 "
+            "noresult_app_log=unknown noresult_app_log_lines=unknown") in lines
+    assert any(line.startswith("[rounds] cookies round=3 arm=probes_off ") and
+               "networking_pids=1 networking_restart=false" in line for line in lines)
+    summary = next(line for line in lines if line.startswith("[rounds] noresult arm=probes_off "))
+    assert "by_stage=none:0;config:0;sign-in:0;open-instance:1;other:0" in summary and summary.endswith(";unknown:1")
+    assert "87654321" not in "\n".join(lines) and "owner@example.com" not in "\n".join(lines)
+
+
+def test_failed_round_with_a_landing_line_still_reports_noresult(tmp_path, capsys):
+    start, end = 1_800_000_000, 1_800_000_100
+    row = (f"1 1 probes_off workbench none {NO_STEPS} {NO_CONTROLS} true 0 none 0 "
+           f"unknown 0 other {start} {end} 0")
+    records, bad = rounds.parse_records(row)
+    assert len(records) == 1 and bad == 0
+
+    def run(command):
+        if command[-1] == 'subsystem == "bot.avibe.ios"' and "--start" in command:
+            assert "--signpost" in command
+            return _app_line(start + 4, "Sign-in guard: verified=true repeated=false ms=7462", "bot.avibe.ios:SignInGuard")
+        return ""
+
+    rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", tmp_path, tmp_path, start - 100, end + 200, run)
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("[rounds] arm=probes_off n=0 signin=0 workbench=0 other=0 ") and "no_result=1 " in line
+               for line in lines)
+    log_counts = ";".join(f"{token}:{int(token == 'sign-in-guard')}" for token in LOG_MARKERS)
+    assert ("[rounds] noresult round=1 arm=probes_off noresult_view=unknown noresult_view_count=0 "
+            f"noresult_app_log={log_counts} noresult_app_log_lines=1") in lines
+    summary = next(line for line in lines if line.startswith("[rounds] noresult arm=probes_off "))
+    assert "by_stage=none:0;config:0;sign-in:0;open-instance:0;other:1" in summary
+    assert ";instance-list:0;" in summary and summary.endswith(";unknown:1")
+
+
+@pytest.mark.parametrize("name,kind", [
+    ("Avibe-2026-12-06-210000.ips", "avibe-app"),
+    ("Avibe_2026-12-06-210000_runner.crash", "avibe-app"),
+    ("Avibe.ips", "avibe-app"),
+    ("AvibeRealGateUITests-Runner-2026-12-06-210000.ips", "xctest-runner"),
+    ("xctest-2026-12-06-210000.ips", "xctest-runner"),
+    ("xctrunner-2026-12-06-210000.ips", "xctest-runner"),
+    ("testmanagerd-2026-12-06-210000.ips", "xctest-runner"),
+    ("com.apple.WebKit.Networking-2026-12-06-210000.ips", "webkit-networking"),
+    ("WebKit.Networking_2026-12-06-210000_runner.crash", "webkit-networking"),
+    ("com.apple.WebKit.WebContent-2026-12-06-210000.ips", "webkit-webcontent"),
+    ("com.apple.WebKit.WebContent.Development-2026-12-06-210000.ips", "webkit-webcontent"),
+    ("com.apple.WebKit.GPU-2026-12-06-210000.ips", "webkit-gpu"),
+    ("CoreSimulator-2026-12-06-210000.ips", "simulator-system"),
+    ("launchd_sim-2026-12-06-210000.ips", "simulator-system"),
+    ("SpringBoard-2026-12-06-210000.ips", "simulator-system"),
+    ("backboardd-2026-12-06-210000.ips", "simulator-system"),
+    ("com.apple.CoreSimulator.CoreSimulatorService-2026-12-06-210000.ips", "simulator-system"),
+    ("Safari-2026-12-06-210000.ips", "other"),
+    ("AvibeX-2026-12-06-210000.ips", "other"),
+    # Only Networking accepts an embedded match; hostile surrounding text never reaches output.
+    ("x-Avibe-2026.ips", "other"),
+    ("owner@example.com-WebKit.Networking.ips", "webkit-networking-legacy-name"),
+    ("ExcUserFault_com.apple.WebKit.Networking-2026-12-06-210002.ips", "webkit-networking-legacy-name"),
+    ("SpringBoard-WebKit.Networking.ips", "webkit-networking-legacy-name"),
+    ("\uff21vibe-2026.ips", "other"),
+    ("webkit.networking-2026.ips", "other"),
+    ("https://x.avibe.bot", "other"),
+    ("avibe-2026.ips", "other"),
+    (".DS_Store", None),
+    (".Avibe-2026.ips", None),
+    ("", None),
+])
+def test_a_report_name_is_classified_into_a_closed_kind(name, kind):
+    assert rounds.crash_kind(name) == kind
+    assert kind in (None, *rounds.CRASH_KINDS)
+
+
+def test_new_report_kinds_are_distinct_in_vocabulary_order_and_never_a_name(tmp_path, capsys):
+    crash_dir = tmp_path / "DiagnosticReports"
+    names = tmp_path / "names"
+    crash_dir.mkdir()
+    names.mkdir()
+    start = 1_800_000_000
+    old = ["Avibe-2026-12-05-070000.ips", "com.apple.WebKit.GPU-2026-12-05-070000.ips"]
+    new = [
+        # Written in the reverse of the vocabulary's order, twice over, plus hostile names.
+        "SpringBoard-2026-12-06-210001.ips", "SpringBoard-2026-12-06-210002.ips",
+        "AvibeRealGateUITests-Runner-2026-12-06-210003.ips", "com.apple.WebKit.WebContent-2026-12-06-210004.ips",
+        "com.apple.WebKit.Networking-2026-12-06-210005.ips", "Avibe-2026-12-06-210006.ips",
+        "owner@example.com-WebKit.Networking.crash", "owner@example.com avibe_session=abc Bearer eyJ.crash", ".hidden",
+    ]
+    for name in new:
+        _write(crash_dir / name, "x /Users/runner/secret avibe_session=abc", start + 30)
+    _report_list(names / "before-1.txt", *(crash_dir / n for n in old))
+    _report_list(names / "after-1.txt", *(crash_dir / n for n in [*old, *new]))
+    found = rounds.new_reports(names, 1, crash_dir, start)
+    assert found.kinds == ["avibe-app", "webkit-networking", "webkit-networking-legacy-name", "webkit-webcontent",
+                           "xctest-runner", "simulator-system", "other"]
+    assert (found.modern, found.legacy, found.offsets) == (1, 1, [30, 30])
+    records, bad = rounds.parse_records(
+        f"1 1 probes_off workbench none {NO_STEPS} {NO_CONTROLS} true 0 none 0 none none none {start} {start + 100} 1\n")
+    assert len(records) == 1 and bad == 0
+    rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", crash_dir, names, start - 100, start + 200,
+                  run=lambda command: "")
+    lines = capsys.readouterr().out.splitlines()
+    for line in lines:
+        assert any(p.fullmatch(line) for p in LINE_PATTERNS), line
+        public = _public(line)
+        # ("runner" is also a word of the closed `xctest-runner` kind.)
+        for token in (*(t for t in POISON_TOKENS if t != "runner"), "SpringBoard", "UITests", "hidden", "2026"):
+            assert token not in public, (token, line)
+    assert ("[rounds] crashes round=1 arm=probes_off crash_kinds=avibe-app;webkit-networking;webkit-networking-legacy-name;webkit-webcontent;"
+            "xctest-runner;simulator-system;other") in lines
+    # Per arm: how many rounds had each kind (a missing list is counted apart).
+    assert ("[rounds] crash_kinds arm=probes_off avibe-app=1 webkit-networking=1 webkit-networking-legacy-name=1 webkit-webcontent=1 webkit-gpu=0 "
+            "xctest-runner=1 simulator-system=1 other=1 unknown=0") in lines
+    assert ("[rounds] crash_kinds arm=probes_on avibe-app=0 webkit-networking=0 webkit-networking-legacy-name=0 webkit-webcontent=0 webkit-gpu=0 "
+            "xctest-runner=0 simulator-system=0 other=0 unknown=0") in lines
+
+
+def test_networking_kinds_distinguish_modern_prefix_and_embedded_name_without_changing_counts(tmp_path):
+    crash_dir = tmp_path / "DiagnosticReports"
+    names = tmp_path / "names"
+    crash_dir.mkdir()
+    names.mkdir()
+    start = 1_800_000_000
+    modern = "com.apple.WebKit.Networking-2026-12-06-210001.ips"
+    prefixed = "ExcUserFault_com.apple.WebKit.Networking-2026-12-06-210002.ips"
+    for name, at in ((modern, 10), (prefixed, 20)):
+        _write(crash_dir / name, "x", start + at)
+    _report_list(names / "before-1.txt")
+    _report_list(names / "after-1.txt", crash_dir / modern, crash_dir / prefixed)
+    found = rounds.new_reports(names, 1, crash_dir, start)
+    assert (found.modern, found.legacy, found.offsets) == (1, 1, [10, 20])
+    assert found.kinds == ["webkit-networking", "webkit-networking-legacy-name"]
+
+
+def test_the_rounds_step_lists_every_report_file_without_printing_names():
+    run = _step("Run the rounds")["run"]
+    assert run.count('find "$reports" -maxdepth 1 -type f -print0 > ') == 1
+    assert run.count('list_reports "$dir/') == 2
+    assert "-name '*WebKit.Networking*'" not in run
+    # The vocabulary is the script's one place; nothing of a name is ever printed.
+    assert len(rounds.CRASH_KINDS) == len(set(rounds.CRASH_KINDS)) == 8
+
+
+@pytest.mark.parametrize("how", ["missing", "unreadable", "readable"])
+def test_no_report_list_is_left_when_the_directory_cannot_be_read_so_the_kinds_are_unknown(tmp_path, how, capsys):
+    temp = tmp_path / "runner-temp"
+    home = tmp_path / "home"
+    bin_dir = tmp_path / "bin"
+    for d in (temp, home, bin_dir):
+        d.mkdir(parents=True)
+    reports = home / "Library/Logs/DiagnosticReports"
+    if how != "missing":
+        reports.mkdir(parents=True)
+        (reports / "Avibe-2026-12-06-210000.ips").write_text("x", encoding="utf-8")
+    if how == "unreadable":
+        reports.chmod(0)
+    try:
+        (temp / "first-open-rounds-plan.txt").write_text("1 probes_off\n", encoding="utf-8")
+        _executable(bin_dir / "xcrun", "exit 0\n")
+        _executable(bin_dir / "xcodebuild", "cat > /dev/null\n"
+                    'echo "[rounds] round=1 arm=probes_off first=workbench second=none fresh=true row_online_after=0 '
+                    'other_view=none other_view_count=0"\n')
+        run = _step("Run the rounds")["run"].replace("/usr/bin/xcodebuild", "xcodebuild").replace("sleep 5", ":")
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home), "RUNNER_TEMP": str(temp),
+               "SIMULATOR_ID": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+               "TEST_RUNNER_GATE_EMAIL": "owner@example.com", "TEST_RUNNER_GATE_PASSWORD": "pw"}
+        done = subprocess.run(["bash", "-c", run], env=env, capture_output=True, text=True, cwd=tmp_path)
+        assert done.returncode == 0, done.stdout + done.stderr
+        names = temp / "first-open-rounds"
+        listed = [(names / f"before-1.txt").is_file(), (names / f"after-1.txt").is_file()]
+        if how == "readable" or os.geteuid() == 0:
+            # (root reads a mode-0 directory: the step cannot tell it from a readable one)
+            assert listed == [True, True] or how == "unreadable"
+        else:
+            assert listed == [False, False]
+        records, bad = rounds.parse_records((names / "records.txt").read_text(encoding="utf-8"))
+        assert bad == 0 and len(records) == 1
+        crash_dir = tmp_path / "crash-dir-for-the-report"
+        crash_dir.mkdir()
+        rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", crash_dir, names, 1, 2, run=lambda c: "")
+    finally:
+        if how == "unreadable":
+            reports.chmod(0o755)
+    lines = capsys.readouterr().out.splitlines()
+    kinds = next(line for line in lines if line.startswith("[rounds] crashes "))
+    if listed == [True, True]:
+        # Both lists exist (the same files before and after): nothing new, so `none`.
+        assert kinds.endswith("crash_kinds=none")
+    else:
+        assert kinds.endswith("crash_kinds=unknown")
+        assert "networking_crash_new=unknown legacy_new=unknown crash_offsets=unknown" in "\n".join(lines)
+        assert "unknown=1" in next(line for line in lines if line.startswith("[rounds] crash_kinds arm=probes_off"))
+
+
+def test_the_arm_summary_counts_crashes_as_named(tmp_path, capsys):
+    """The 16-round run in which probes_on showed `networking_crash=1` with every round's
+    `networking_crash_new=0`: round 5 had one crash report with a name of another shape (`legacy_new=1`),
+    and round 4 landed on `other` without one. The summary's `networking_crash` is the rounds with a
+    modern-named report, as the round lines' own `networking_crash_new` says; the other-named one is
+    `legacy_crash`; a landing on `other` is no crash."""
+    crash_dir = tmp_path / "DiagnosticReports"
+    names = tmp_path / "names"
+    crash_dir.mkdir()
+    names.mkdir()
+    start = 1_800_000_000
+    rows = []
+    for k in range(1, 9):
+        begin = start + (k - 1) * 200
+        landed = "other" if k == 4 else "workbench"
+        view, count = ("none", "0")
+        rows.append(f"{k} {k} probes_on {landed} none {NO_STEPS} {NO_CONTROLS} true 0 {view} {count} none none none "
+                    f"{begin} {begin + 150} 1")
+        _report_list(names / f"before-{k}.txt")
+        legacy = "ExcUserFault_com.apple.WebKit.Networking-2026-12-06-210000.ips"
+        if k == 5:
+            _write(crash_dir / legacy, "x", begin + 123)
+            _report_list(names / f"after-{k}.txt", crash_dir / legacy)
+        else:
+            _report_list(names / f"after-{k}.txt")
+    records, bad = rounds.parse_records("\n".join(rows) + "\n")
+    assert bad == 0 and len(records) == 8
+    rounds.report(records, bad, "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", crash_dir, names, start - 100, start + 2000,
+                  run=lambda command: "")
+    lines = capsys.readouterr().out.splitlines()
+    for line in lines:
+        assert any(p.fullmatch(line) for p in LINE_PATTERNS), line
+    rounds_lines = [line for line in lines if re.match(r"\[rounds\] round=[0-9]+ ", line)]
+    assert len(rounds_lines) == 8
+    assert all("networking_crash_new=0" in line for line in rounds_lines)
+    assert [("legacy_new=1 crash_offsets=123" in line) for line in rounds_lines] == [k == 5 for k in range(1, 9)]
+    assert "[rounds] round=4 arm=probes_on row_online_after=0 landed=other other_view=none other_view_count=0 " in (
+        next(line for line in rounds_lines if line.startswith("[rounds] round=4 ")) + " ")
+    # Round 5 had an embedded Networking name; nothing else was new in any round.
+    assert [line for line in lines if line.startswith("[rounds] crashes ")] == [
+        f"[rounds] crashes round={k} arm=probes_on crash_kinds={'webkit-networking-legacy-name' if k == 5 else 'none'}"
+        for k in range(1, 9)]
+    assert ("[rounds] crash_kinds arm=probes_on avibe-app=0 webkit-networking=0 webkit-networking-legacy-name=1 "
+            "webkit-webcontent=0 webkit-gpu=0 xctest-runner=0 simulator-system=0 other=0 unknown=0") in lines
+    summary = next(line for line in lines if line.startswith("[rounds] arm=probes_on "))
+    assert ("n=8 signin=0 workbench=7 other=1 late_route=0 networking_crash=0 legacy_crash=1 no_result=0 ") in summary
+    off = next(line for line in lines if line.startswith("[rounds] arm=probes_off "))
+    assert "networking_crash=0 legacy_crash=0 " in off
 
 
 # --- The workflow -------------------------------------------------------------------------------
@@ -1119,8 +1637,9 @@ def test_secrets_reach_only_the_rounds_step_and_nothing_is_uploaded():
     step = _step("Run the rounds")
     assert set(step["env"]) == {"TEST_RUNNER_GATE_EMAIL", "TEST_RUNNER_GATE_PASSWORD", "TEST_RUNNER_GATE_INSTANCE_URL"}
     run = step["run"]
-    # No repository script, no printing of the test log, no `set -x`.
-    assert "ios/scripts/" not in run and "python" not in run and "set -x" not in run
+    # Only the trusted inline watchdog; no checkout script, raw log output, or shell tracing.
+    assert "ios/scripts/" not in run and "set -x" not in run
+    assert run.count("/usr/bin/python3") == 1 and "/usr/bin/python3 -I - \"$@\" <<'PY'" in run
     assert not re.search(r"\bcat\b|\btee\b", run)
     assert "test-without-building" in run and "build-for-testing" not in run
     assert 'rm -rf "$xcresult" "$raw_log"' in run and "trap cleanup EXIT INT TERM" in run

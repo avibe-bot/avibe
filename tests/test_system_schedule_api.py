@@ -181,7 +181,7 @@ def test_system_schedule_routes_reject_unknown_shapes_and_map_permanent_receipt_
     assert stale.get_json() == {"ok": False, "error": "stale_receipt"}
 
 
-def test_system_schedule_claim_accepts_optional_kinds_with_real_storage(monkeypatch, tmp_path):
+def test_system_schedule_claim_accepts_optional_kinds_with_real_storage(monkeypatch, tmp_path, historical_parent_writer):
     from tests.test_system_schedule_service import NOW, FIRE_AT
     from storage.importer import ensure_sqlite_state
     from storage.system_schedule_service import create_operation

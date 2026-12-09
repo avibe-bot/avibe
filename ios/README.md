@@ -294,7 +294,7 @@ The native bridge method surface is fixed:
 | `push: 1` | `push.subscribe({vapidPublicKey, forceResubscribe?: boolean})` | `{endpoint, keys: {p256dh, auth}}`; `forceResubscribe` requests a concrete replacement even when one matching active registration exists; the Web UI submits this subscription through the existing instance API |
 | `push: 1` | `push.unsubscribe()` | `{revoked: boolean, revoke: "confirmed" | "pending" | "not_needed"}`; native confirms the concrete registration revoke, reports no scoped target, or retains a pending revoke for recovery |
 | `voice: 1` | `voice.permission()` | `{state: "granted" | "denied" | "prompt"}` without prompting |
-| `voiceCapture: 1` | `voice.capturePrepare()`, `voice.captureStart({take})`, `voice.captureStop({take})` | The in-App hold's microphone, instance document only (`NativeHoldCapture.swift`). Prepare sets the audio session's category and starts nothing; start activates it and answers `{sampleRate: 16000, activateMs, engineMs}` once the input runs, or fails `permission`, `busy` or with the step; `take` is 1–64 letters, digits, `-` or `_`. Audio arrives as `avibe:native:voice.capture` events `{take, pcm}` (base64 Int16 little-endian mono, the first at once, then about 100 ms each), and the take's end as `{take, ended: true, reason?}` after its last audio. The App ends a take itself when it goes to the background, its page goes, or the system interrupts or changes the input |
+| `voiceCapture: 2` | `voice.capturePrepare()`, `voice.captureStart({take})`, `voice.captureStop({take})`, `voice.captureKeepAwake({enabled})` | The in-App hold's microphone, instance document only (`NativeHoldCapture.swift`). Prepare sets the audio session's category and starts nothing; start activates it and answers `{sampleRate: 16000, activateMs, engineMs}` once the input runs, or fails `permission`, `busy` or with the step; `take` is 1–64 letters, digits, `-` or `_`. Audio arrives as `avibe:native:voice.capture` events `{take, pcm}` (base64 Int16 little-endian mono, the first at once, then about 100 ms each), and the take's end as `{take, ended: true, reason?}` after its last audio. The App ends a take itself when it goes to the background, its page goes, or the system interrupts or changes the input. Version 2 adds `voice.captureKeepAwake({enabled})` (`null`; requires a single boolean `enabled` key, else `invalid_argument`): suppresses the screen idle timer (`UIApplication.shared.isIdleTimerDisabled`) only while an adopted take owned by the calling WebView is running (enabling without one, or disabling from another WebView while another page's take runs, is a no-op), and always releases it on every take end and on `appWillResignActive` |
 | `voiceHold: 3` | `voice.holdSurfaces({surfaces, holdMs?})`, `voice.holdAdopt({take})`, `voice.holdReject({take})` | The App recognises a hold itself, so the cue never waits for the page or the microphone. The page names up to eight surfaces `{id, x, y, width, height, start?, startAfterMs?, prepare?}` (the WebView's own points) where a hold may record now, and its hold threshold `holdMs` (100–500, default 200; any other is `invalid_argument`); an empty list ends it. Only a consent-marked document (as for `voice.captureStart`) names a surface: another gets `failed` `consent`. Only the instance's own WebView is watched: a popup gets `failed` `unwatched`, and the page goes on recognising its holds itself. One WebView's list at a time, and its calls count in the order the page made them: a list overtaken by a later call, or by its document going, gets `failed` `superseded`. A passive recogniser sees each touch (it cancels and delays nothing). On a surface, at touch-down the App prepares the input off the main thread (session and engine, nothing started) and starts it at the later of "prepared" and `startAfterMs` (0 to 500 ms; 50 when the page names none), and only if the touch, asked on the main thread once every touch event that reached the App has been handled, is still down and within the slop: **a lift before the input starts never opens the microphone**, and a stalled main thread starts nothing (a hold made then records from when it is free). `start: "recognition"` (or `avibe-diagnostics://voice/hold-quiet?on=1`) starts it with the cue instead; `prepare: "start"` prepares nothing before the start; when other audio plays or the route is Bluetooth nothing is prepared before the hold is recognised. A list with any other key or value is `invalid_argument`, so a page sends the new keys only from version 3. At the threshold (10 pt slop), once it has handled every touch event that reached it (a lift it had not yet heard of ends the press as a tap, with no cue; the touch itself is asked, since UIKit does not report the lift of a press the page took for itself), it fires the haptic and dispatches `avibe:native:voice.hold` `{phase: "recognised", take, surface}`. When the input cannot start for a take no page has taken, the page gets `{phase: "failed", take, surface, step}` instead of audio: the App is not following that press, and the page goes on recognising it itself. The take's audio waits in memory until the page calls `voice.holdAdopt` (answer `{sampleRate, timings}`; the same consent-marked document), then arrives as `voice.capture` events, what was recorded since touch-down first; the page ends it with `voice.captureStop`, and gets `{phase: "timings", take, timings}`. A press whose surface the page takes back is counted as a tap when its touch, asked, has lifted (the tap that focuses the composer: the page takes it back before the App learns of the lift). When the touch is already gone by then (on a phone, once the keyboard is up), it is counted with the most it can have lasted instead of its length (`lost`, and per threshold `c…`: it surely ended before the input could start). Only a press taken back under a finger still down is kept as `withdrawn`. The audio of a touch that ends as a tap or a scroll is dropped when the touch ends and never leaves the App's memory (a touch shorter than the threshold by its own timestamps is a tap, even if its end was handled late); so is a take the page rejects or does not adopt within 1 s of recognition (`end=unadopted` in its timings), or whose input has passed on 2 s of audio before the page adopted it (the input counts this itself, on the thread its audio arrives on, and stops there: the bound holds while the main thread is stalled), and one cut off by App Lock, the background, an Action Button take or a withdrawn surface. After recognition the finger's slides are the page's: it gives the cancel haptics and decides what a release does (the App is not told of moves on a surface whose page took the press for itself, so at the cue it also asks the touch where it is, and gives none to a finger past the slop). Each hold's timings (numbers only, with how long the touch took to reach the App and when the input was asked to start), and counts of the touches that were not holds by duration (25 ms steps), with how many had the microphone started (`open`) and how many would have with a `startAfterMs` of 50, 80, 100 and 120 ms (`w50`…), are kept for the next Action Button message's `capture_earlier`; the counts since installation also ride in each hold's `timings` event (`taps`, in the form every page reads; `tapsLost` for the taps of unknown length). `avibe-diagnostics://voice/hold-quiet?on=1` (TestFlight and development builds) only prepares the input at touch-down and starts it at recognition. Version 1 (TestFlight 50.1 only) could give a tap the cue when the lift reached the App late; the page names surfaces from version 2. Version 2 (51.1) started the input at touch-down with no look at the finger, so a tap opened the microphone for a moment |
 | `viewport: 1` | `viewport.setOuterScrollLocked({locked})` | `null`; applies to the calling managed WebView |
 | `direct: 1` | `direct.status()` | `{preferred: "tunnel" \| "direct", sequence, closure}`; read-only, takes no parameters, and describes the instance the calling WebView was made for. Offered only when the App has a direct transport; this shell has none, so the capability is absent and the call answers `unsupported` |
@@ -1668,7 +1668,7 @@ iOS XCTest runs live in two physically separated manual 4-shard workflows
 (`workflow_dispatch` only from `master` with an explicit 40-hex `source_sha`):
 
 - `.github/workflows/ios-gate.yml` (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`):
-  RC-only trusted candidate proof (currently 314 exact IDs: 8 `MAIN_PATH` + 306
+  RC-only trusted candidate proof (currently 321 exact IDs: 8 `MAIN_PATH` + 313
   `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`, pinned by
   `rc_set_sha256`, with 19 dormant methods (18 `shipsV1` ones now in the set) guarded by `ios/ci/dormant-feature-rc.tsv`
   for `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
@@ -1731,19 +1731,68 @@ holds and the newest one's modification time every 0.5 s, and at the end how
 many other cookie files `Library` holds (Foundation's own among them). When the first open lands on
 avibe.bot's sign-in, the round does what a person does, once: Cancel on the
 banner (or Switch Instance), then the same row again, and records each step.
+When the first open lands on neither screen (`landed=other`), the round names
+what the App shows with one closed token, `other_view` (the first true of a fixed
+list in a fixed order, from existence queries on the App's own identifiers and the
+gate's screen class: `system-alert`, `not-foreground`, `health-consent`,
+`listener-failure`, `open-timeout`, `open-notice`, `loading`, `web-error`,
+`consent`, `instance-list`, `signin-page`, `onboarding-welcome`, `workbench`,
+`web-blank`, `no-webview`, or `none` when nothing in it was true) and how many were
+true, `other_view_count` (0–9). If the test fails or does not produce a landing,
+`noresult_view` and `noresult_view_count` reuse those same queries before App
+termination, or say `unknown` and `0` if no complete observation is available
+(including a failure after the landing line). An outer nine-minute timeout
+stops a wedged test invocation so the workflow can record the round and clean up.
+`noresult_app_log` counts only fixed first-open notices and runtime stage
+signposts (0–9 each); `noresult_app_log_lines` counts stamped App-subsystem
+entries in the round window (0–99). Both are `unknown` if the log is
+unavailable. A successful landing has `none` for all four fields; per-arm
+summaries count no-result rounds by stage and by view. The timeout notice is
+observed as a view; it has no separate App log marker.
+The repository and runner logs are public. The rounds do not take screenshots
+or attachments, print label text or raw App log lines, or upload anything.
 Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
-alphabet: where each open landed and the second open's steps, the first load's
+alphabet: where each open landed, what the App showed after an `other`, and the second open's steps, the first load's
 path, the late-route and awaiting-the-user lines, the guard's line, the probes,
 WebKit Networking's process ids (a restart) and three line counts, WebKit's
 cookie files' modification time and count at the list, the tap and the landing,
 and the WebKit and other cookie file counts at the end, new
 WebKit Networking crash reports with integer time offsets, and summaries per arm
 (the guard's median and worst milliseconds, its repeats, and `met`: at most one
-sign-in landing in eight rounds); nothing is uploaded. The job also builds the
+sign-in landing in eight rounds; `networking_crash` is the rounds with a
+modern-named Networking crash report, as each round's `networking_crash_new`
+says, and `legacy_crash` the rounds with only a report of another name), and
+which process a round's new crash reports belong to: `crash_kinds` uses closed
+process prefixes (`avibe-app`, `webkit-networking`, `webkit-webcontent`,
+`webkit-gpu`, `xctest-runner`, `simulator-system`), plus
+`webkit-networking-legacy-name` for a name containing `WebKit.Networking` without
+the modern prefix, and `other` for the rest. Crash-list entries are NUL-delimited
+so even a filename with a line break stays one entry. Only closed kinds and
+counts leave the runner;
+no name, path, process ID or report content is printed. The job also builds the
 Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
 log text, and if any tracked file still carries the retired cookie experiment.
 Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes
 of builds.
+
+`.github/workflows/ios-send-probe.yml` uses the same dispatch and account guards.
+It checks the pinned iOS 27.2 simulator inventory and resets the existing iPhone 17e,
+iPhone 18 Pro Max, and iPad (A16) slots in that order; all three are required. The first
+is the smallest preinstalled phone (390 × 844 points). The App supports iOS 17.4, so
+physical iPhone SE (2nd/3rd generation, 375 × 667 points) is smaller. The App stays
+`UIDeviceFamily = [1]`, so the iPad attempt is in iPhone compatibility mode. The
+report includes the App window size in portrait points; it is SE-size layout evidence
+only if the iPad App window measures 375 × 667.
+It signs in and opens the demo instance, then navigates to the Main Bot's
+conversation rather than sending from Home. A pass requires that the software
+keyboard is up, a normal Send tap works, and an empty editor and that attempt's
+matching user-side bubble are observed after leaving and reopening the Main Bot route without
+restarting the App. The test never dismisses the
+keyboard to recover. A safe coordinate tap is diagnostic only and still fails.
+The public report contains one closed line per device and `all_reachable`; a
+blocked stage, absent simulator, or unsuccessful measurement makes the job red.
+No raw log or result bundle is published. The workflow does not test physical
+devices, hardware keyboards, or the App Store archive.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not

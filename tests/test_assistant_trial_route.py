@@ -37,7 +37,7 @@ def test_remote_trial_requires_backend_settings_write(tmp_path, monkeypatch, rol
     else:
         headers = {"Origin": host}
     response = client.post(BASE + "/trial", base_url=host, environ_base=remote_peer(), headers=headers, json=payload)
-    if role in {"owner", "member"}:
+    if role in {"owner", "member", "editor"}:
         assert response.status_code == 200
         result = response.get_json()
         assert result["can_converse"] and result["reply"] == "Trial reply" and result["trial_id"]

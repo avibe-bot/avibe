@@ -24,7 +24,7 @@ from modules.agents.catalog import (
     implicit_default_rank,
     is_builtin_backend,
 )
-from storage.agent_session_rows import reserve_write_lock
+from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.db import SqliteInvalidationProbe, create_sqlite_engine, get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
@@ -718,10 +718,21 @@ def ensure_session_agent_access(
     session: dict[str, Any],
     *,
     user_context: Any = None,
+    bot_conversation: bool = False,
 ) -> VibeAgent | None:
     """Revalidate the Agent selected by a persisted session before dispatch."""
 
     context = resolve_resource_access_context(user_context)
+    if (bot_conversation and session.get("agent_id")
+            and visible_bot_session_agent_id(connection, session.get("id")) == session["agent_id"]):
+        from storage import project_access_service
+
+        if not project_access_service.can_chat_session(connection, context, session["id"], bot_conversation=True):
+            raise VibeAgentAccessError("Bot conversation access is not permitted.")
+        # Only this validated permanent Session may use its fixed Agent under
+        # chat authority. Agent selection and catalogue ACLs are unchanged.
+        row = connection.execute(select(agents).where(agents.c.id == session["agent_id"])).mappings().one()
+        return VibeAgentStore._from_row(row)
     if session.get("agent_id") or session.get("agent_name"):
         return ensure_agent_selection_access(
             connection,

@@ -46,23 +46,25 @@ def epoch3_parent_proven() -> bool:
     return VERIFIED_COMPACT_WRITER_EPOCH == 3
 
 
+def _served_post_cut_epoch(epoch: int | None) -> bool:
+    return epoch in supported_reader_epochs() and epoch not in _PRE_DEVICE_READER_EPOCHS
+
+
 def permits_compact_writes(conn: Connection) -> bool:
-    """All three writers share the same released-reader proof and DB boundary."""
-    return (
-        VERIFIED_COMPACT_WRITER_EPOCH == COORDINATED_WRITER_EPOCH
-        and read_compatibility_epoch(conn.connection.driver_connection) == COORDINATED_WRITER_EPOCH
+    """Post-cut reader admission, or the separately proven epoch-3 writer."""
+    epoch = read_compatibility_epoch(conn.connection.driver_connection)
+    return _served_post_cut_epoch(epoch) or (
+        epoch == COORDINATED_WRITER_EPOCH and VERIFIED_COMPACT_WRITER_EPOCH == COORDINATED_WRITER_EPOCH
     )
 
 
 def permits_tool_trace_suppression(conn: Connection) -> bool:
-    """Writer gate, after verifying the exact committed response/call projection.
-
-    The build's released-reader proof and this transaction's database marker
-    must both authorize the representation. Never infer it from Session.backend.
-    """
+    """Writer gate, after verifying the exact committed response/call projection."""
+    epoch = read_compatibility_epoch(conn.connection.driver_connection)
+    if _served_post_cut_epoch(epoch):
+        return True
     if VERIFIED_COMPACT_WRITER_EPOCH not in (VIBEY_TOOL_PROJECTION_EPOCH, COORDINATED_WRITER_EPOCH):
         return False
-    epoch = read_compatibility_epoch(conn.connection.driver_connection)
     return epoch == VIBEY_TOOL_PROJECTION_EPOCH or (
         epoch == COORDINATED_WRITER_EPOCH and VERIFIED_COMPACT_WRITER_EPOCH == COORDINATED_WRITER_EPOCH
     )

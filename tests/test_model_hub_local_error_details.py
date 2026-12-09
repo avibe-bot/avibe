@@ -466,7 +466,7 @@ async def test_failure_snapshot_survives_durable_notice_replay(tmp_path, deferre
     assert output.metadata["replayed"] is True
 
 
-@pytest.mark.parametrize("role,visible", [("owner", True), ("member", True), ("editor", False), ("viewer", False)])
+@pytest.mark.parametrize("role,visible", [("owner", True), ("member", True), ("editor", True), ("viewer", False)])
 @pytest.mark.parametrize("promoted", [False, True])
 def test_local_details_authorized_in_history_and_live_events(
     isolated_state, tmp_path, monkeypatch, role, visible, promoted,
@@ -478,10 +478,13 @@ def test_local_details_authorized_in_history_and_live_events(
     from storage.db import create_sqlite_engine
     from tests.test_ui_session_stream import _make_session
     from vibe import ui_server
-    from vibe.authorization import AuthorizationContext
+    from vibe.authorization import context_from_session_payload
 
     scope_id, session_id = _make_session(tmp_path)
-    context = AuthorizationContext(instance_role=role, is_remote=True)
+    context = context_from_session_payload({
+        "vibe_instance_role": role,
+        "vibe_instance_access_source": "owner" if role == "owner" else "email",
+    })
     metadata = {"event": "backend_failure", "local_error_detail": "[Errno 28] No space left on device"}
     if promoted:
         with create_sqlite_engine().begin() as conn:

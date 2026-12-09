@@ -71,7 +71,7 @@ def test_session_run_page_seeks_all_ownership_arms(tmp_path: Path, sqlite_db_fac
 
 
 @pytest.mark.no_sqlite_template
-def test_session_run_indexes_upgrade_and_downgrade_preserve_rows(tmp_path: Path):
+def test_session_run_indexes_upgrade_and_downgrade_preserve_rows(tmp_path: Path, historical_parent_graph):
     """The optimization upgrades deployed databases and downgrades without data loss."""
     from tests.migration_helpers import downgrade_legacy_schema
 

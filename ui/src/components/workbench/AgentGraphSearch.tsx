@@ -7,8 +7,11 @@
 // (handled by the parent).
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, Search } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import clsx from 'clsx';
+
+import { SearchBox } from '../ui/search-box';
+import { isComposingKey } from '../../lib/imeComposition';
 
 import { nodeDisplayTitle, statusMeta } from '../../lib/agentGraph';
 import type { GraphSearchResult } from '../../lib/graphSearch';
@@ -80,6 +83,7 @@ export const AgentGraphSearch: React.FC<AgentGraphSearchProps> = ({
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isComposingKey(e)) return;
     if (e.key === 'Escape') {
       setOpen(false);
       return;
@@ -99,29 +103,25 @@ export const AgentGraphSearch: React.FC<AgentGraphSearchProps> = ({
 
   return (
     <div ref={containerRef} className="relative w-full sm:w-[300px]">
-      <div className="flex h-9 w-full items-center gap-2 rounded-md border border-field-edge px-3 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring bg-field">
-        <Search className="size-3.5 shrink-0 text-muted" />
-        <input
-          value={query}
-          onChange={(e) => {
-            onQueryChange(e.target.value);
-            setOpen(true);
-            setActiveIndex(0);
-          }}
-          onFocus={() => {
-            setOpen(true);
-            onFocus();
-          }}
-          onKeyDown={onKeyDown}
-          placeholder={t('agents.graph.search.placeholder')}
-          aria-label={t('agents.graph.search.placeholder')}
-          role="combobox"
-          aria-expanded={panelOpen}
-          aria-controls="agent-graph-search-list"
-          className="flex-1 bg-transparent text-[12px] text-foreground outline-none placeholder:text-muted"
-        />
-        {loading && <Loader2 className="size-3.5 shrink-0 animate-spin text-muted" />}
-      </div>
+      <SearchBox
+        value={query}
+        onValueChange={(next) => {
+          onQueryChange(next);
+          setOpen(true);
+          setActiveIndex(0);
+        }}
+        onFocus={() => {
+          setOpen(true);
+          onFocus();
+        }}
+        onKeyDown={onKeyDown}
+        placeholder={t('agents.graph.search.placeholder')}
+        aria-label={t('agents.graph.search.placeholder')}
+        role="combobox"
+        aria-expanded={panelOpen}
+        aria-controls="agent-graph-search-list"
+        trailing={loading ? <Loader2 className="size-3.5 animate-spin text-muted" /> : undefined}
+      />
 
       {panelOpen && (
         <div

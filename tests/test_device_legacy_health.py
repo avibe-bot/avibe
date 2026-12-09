@@ -19,7 +19,7 @@ from tests.test_device_health_cleanup import pair_health_install
 
 @pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
 @pytest.mark.parametrize('disposition', ['committed', 'code_only', 'full_disconnect', 'reserved_only','ties','bad-ticket','bad-extra','bad-sibling','marker','pairing-veto'])
-def test_index_exact_private_commit_not_a_reservation(tagged_device_seed, tmp_path, seal_home, disposition, monkeypatch):
+def test_index_exact_private_commit_not_a_reservation(tagged_device_seed, tmp_path, seal_home, disposition, monkeypatch, original_cut_graph):
     released = tagged_device_seed('index-reserved' if disposition == 'reserved_only' else 'index-committed')
     home = tmp_path / 'index-instance'
     shutil.copytree(released, home)
@@ -28,6 +28,8 @@ def test_index_exact_private_commit_not_a_reservation(tagged_device_seed, tmp_pa
     assert not private.samefile(released / 'state/mobile/mobile.sqlite3')
     inputs = json.loads((released.parent / 'index-inputs.json').read_text())
     viewer, device, mid = inputs['viewer'], inputs['device'], inputs['mobile_id']
+    # This is the original cut's evidence reader. The tagged writer has exited;
+    # seal only its copied rows, using the same graph and model on both sides.
     ensure_sqlite_state()
     pair_health_install(V2Config.load(), monkeypatch)
 

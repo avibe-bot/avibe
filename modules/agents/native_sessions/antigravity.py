@@ -53,9 +53,9 @@ def _parse_timestamp(value: Any) -> datetime | None:
 def _load_persisted_antigravity_config() -> Any:
     try:
         from config.v2_config import V2Config
+        from vibe.system_secrets import antigravity_probe_config
 
-        v2 = V2Config.load()
-        return getattr(v2.agents, "antigravity", None)
+        return antigravity_probe_config(V2Config.load())
     except (FileNotFoundError, OSError, ValueError) as exc:
         logger.debug("Persisted Antigravity config unavailable for native session listing: %s", exc)
         return None
@@ -74,19 +74,18 @@ class AntigravityNativeSessionProvider(NativeSessionProvider):
         self,
         working_path: str,
         *,
-        config: Any = None,
+        config: Any,
     ) -> tuple[tuple[str, ...], dict[str, str]]:
-        effective_config = config if config is not None else self._effective_config()
         raw_cli_path = (
-            getattr(effective_config, "cli_path", None)
-            or getattr(effective_config, "binary", None)
+            getattr(config, "cli_path", None)
+            or getattr(config, "binary", None)
             or "agy"
         )
         resolved_cli = resolve_antigravity_cli_path(raw_cli_path)
         # Passive listing never requests a managed turn's permission bypass.
         command = tuple(antigravity_acp_command(resolved_cli))
         env = build_antigravity_env(
-            effective_config,
+            config,
             cli_path=resolved_cli,
             working_dir=working_path or None,
         )
@@ -94,7 +93,7 @@ class AntigravityNativeSessionProvider(NativeSessionProvider):
 
     async def _list_raw_sessions(self, working_path: str) -> list[dict[str, Any]]:
         config = await asyncio.to_thread(self._effective_config)
-        if (
+        if config is None or (
             normalize_antigravity_auth_mode(config) == "gemini-api-key"
             and not (getattr(config, "api_key", None) or "").strip()
         ):

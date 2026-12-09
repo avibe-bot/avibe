@@ -1,6 +1,7 @@
 // A fixed program embedded in the signed Avibe binary. A generated entry is
 // sealed only after its local name, icon and nonsecret launch receipt exist.
 import AppKit
+import CryptoKit
 import Foundation
 
 struct Install: Decodable {
@@ -12,6 +13,8 @@ struct Install: Decodable {
     let failureTitle: String
     let failureBody: String
     let acknowledge: String
+    /// Avibe's startup refresh of an entry it recorded: never create one.
+    let refreshOnly: Bool?
 }
 
 enum Failure: Error {
@@ -68,6 +71,36 @@ func iconFile(_ png: Data) -> Data {
         + Data("ic09".utf8) + be(png.count + 8) + png
 }
 
+/// Sealing rewrites the copied program, so an entry records which launcher
+/// build it carries by that build's digest before sealing.
+func launcherDigest() throws -> String {
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    return SHA256.hash(data: try Data(contentsOf: executable)).map { String(format: "%02x", $0) }.joined()
+}
+
+/// An entry installed by an earlier Avibe keeps its own launcher program.
+/// Replace only that program, then reseal the entry the same way a new one is
+/// sealed; key, name, icon, receipt and bundle identity stay as they are.
+func refreshLauncher(_ destination: URL) throws {
+    let fm = FileManager.default
+    let digest = try launcherDigest()
+    let plist = destination.appendingPathComponent("Contents/Info.plist")
+    guard var info = NSDictionary(contentsOf: plist) as? [String: Any] else { throw Failure.invalidRequest }
+    if info["AvibeLauncherDigest"] as? String == digest { return }
+    let stage = destination.deletingLastPathComponent().appendingPathComponent(".show-\(UUID().uuidString).app")
+    defer { try? fm.removeItem(at: stage) }
+    try fm.copyItem(at: destination, to: stage)
+    let staged = stage.appendingPathComponent("Contents/MacOS/show-entry")
+    try fm.removeItem(at: staged)
+    try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL, to: staged)
+    info["AvibeLauncherDigest"] = digest
+    try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        .write(to: stage.appendingPathComponent("Contents/Info.plist"), options: .atomic)
+    try run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", stage.path])
+    try run("/usr/bin/codesign", ["--verify", "--strict", stage.path])
+    _ = try fm.replaceItemAt(destination, withItemAt: stage)
+}
+
 func install(_ request: Install) throws -> URL {
     guard validKey(request.key), !request.title.trimmingCharacters(in: .whitespaces).isEmpty,
           request.title.utf8.count <= 512,
@@ -86,8 +119,10 @@ func install(_ request: Install) throws -> URL {
               info?["CFBundleIdentifier"] as? String == "bot.avibe.show.\(request.key)"
         else { throw Failure.conflictingEntry }
         try run("/usr/bin/codesign", ["--verify", "--strict", destination.path])
+        try refreshLauncher(destination)
         return destination
     }
+    guard request.refreshOnly != true else { throw Failure.invalidRequest }
     try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
     let stage = destination.deletingLastPathComponent().appendingPathComponent(".show-\(UUID().uuidString).app")
     defer { try? fm.removeItem(at: stage) }
@@ -113,7 +148,8 @@ func install(_ request: Install) throws -> URL {
         "AvibeHostApplication": host.path,
         "AvibeOpenFailureTitle": request.failureTitle,
         "AvibeOpenFailureBody": request.failureBody,
-        "AvibeAcknowledge": request.acknowledge
+        "AvibeAcknowledge": request.acknowledge,
+        "AvibeLauncherDigest": try launcherDigest()
     ]
     try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         .write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
@@ -127,7 +163,16 @@ func install(_ request: Install) throws -> URL {
     return destination
 }
 
+/// Stays running while Avibe shows this entry's window, so the Dock and ⌘Tab
+/// show the Show as a running app. Avibe ends it when the last such window
+/// closes or the open fails; it ends itself when the Avibe process exits.
 final class Launcher: NSObject, NSApplicationDelegate {
+    private var link: URL?
+    private var host: URL?
+    private var hostProcess: NSRunningApplication?
+    private var watch: HostWatch?
+    private var handOff = HandOff()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let info = Bundle.main.infoDictionary ?? [:]
         guard let key = info["AvibeShowEntryKey"] as? String, validKey(key),
@@ -137,17 +182,54 @@ final class Launcher: NSObject, NSApplicationDelegate {
             fail()
             return
         }
+        self.link = link
+        host = URL(fileURLWithPath: path)
+        open(activating: true) { running, error in
+            if error != nil { return self.fail() }
+            // Without a host process to watch, a running launcher could outlive
+            // Avibe; keep the previous open-and-quit behavior.
+            guard let running, !running.isTerminated else { return NSApp.terminate(nil) }
+            self.hostProcess = running
+            self.watch = HostWatch(pid: running.processIdentifier) { NSApp.terminate(nil) }
+            self.handOff.attach(active: NSApp.isActive)
+        }
+    }
+
+    /// The exact creating Avibe application receives the key. Never resolve an
+    /// arbitrary scheme handler or a second installation with the same ID.
+    private func open(activating: Bool, completion: @escaping (NSRunningApplication?, Error?) -> Void) {
+        guard let link, let host else { return }
         let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
+        config.activates = activating
         config.allowsRunningApplicationSubstitution = false
-        // The exact creating Avibe application receives the key. Never resolve
-        // an arbitrary scheme handler or a second installation with the same ID.
-        NSWorkspace.shared.open([link], withApplicationAt: URL(fileURLWithPath: path),
-                                configuration: config) { _, error in
-            DispatchQueue.main.async {
-                if error != nil { self.fail() }
-                else { NSApp.terminate(nil) }
-            }
+        NSWorkspace.shared.open([link], withApplicationAt: host, configuration: config) { running, error in
+            DispatchQueue.main.async { completion(running, error) }
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        handOff.resigned()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if handOff.activated(at: ProcessInfo.processInfo.systemUptime) { focusWindow() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if handOff.reopened(at: ProcessInfo.processInfo.systemUptime) { focusWindow() }
+        return false
+    }
+
+    /// Re-sends the same key. Avibe brings the entry's existing window to the
+    /// front (it never opens a second one for it) and activates itself; the
+    /// launcher yields activation first so that request is honored.
+    private func focusWindow() {
+        guard let hostProcess, !hostProcess.isTerminated else { return NSApp.terminate(nil) }
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: hostProcess)
+        }
+        open(activating: false) { running, error in
+            if error != nil || running == nil { NSApp.terminate(nil) }
         }
     }
 

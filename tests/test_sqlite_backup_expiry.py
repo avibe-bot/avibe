@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from storage import backups
+from storage import backups, migrations
 from storage.importer import ensure_sqlite_state
 from storage.lock import MigrationFileLock, migration_lock_path_for
 from storage.migrations import run_migrations
+from tests.fixtures.post_cut_graph import NEXT, successor  # noqa: F401
 
 
 START = datetime(2026, 9, 28, 12, 0, tzinfo=timezone.utc)
@@ -501,7 +505,7 @@ def test_cancelled_expiry_does_not_delete(tmp_path):
 
 @pytest.mark.parametrize("same_target", [False, True], ids=['crosses-cut', 'same-target'])
 @pytest.mark.parametrize("fresh_service", [False, True])
-def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, tmp_path, fresh_service, same_target):
+def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, tmp_path, fresh_service, same_target, request):
     from types import SimpleNamespace
 
     import main as service_main
@@ -510,37 +514,38 @@ def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, 
     from vibe import runtime
 
     if same_target:
-        # Both preparation paths use the ordinary pre-cut graph. Keep the
-        # positive exact-target case independent of the service-only edge.
+        # Keep the same historical graph and model through both import and service readiness.
+        request.getfixturevalue('historical_parent_graph')
         from core import device_channel_release
         monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
 
     state_dir = tmp_path / "state"
     db_path = state_dir / "vibe.sqlite"
     state_dir.mkdir()
-    run_migrations(db_path, revision="20260627_0025")
-    ensure_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform="avibe")
-    record = json.loads(backups._lifecycle_path(db_path).read_text(encoding="utf-8"))
-    backup = state_dir / "backups" / record["backup_name"]
-    assert record["phase"] == "validated"
-    assert backups.expire_sqlite_migration_backups(db_path)["status"] == "unconfirmed"
+    from contextlib import nullcontext
+    from tests.fixtures.registry_positions import installed_head, parent_writer_context
     monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: db_path)
     monkeypatch.setattr(paths, "get_state_dir", lambda: state_dir)
-    if fresh_service:
-        # A CLI/UI process can complete the upgrade before the service boots.
-        # Its ready receipts let the next process skip ordinary repair, but the
-        # service must still validate the backup attempt itself before expiry.
-        with sqlite3.connect(db_path) as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
-                (
-                    "migrations.legacy_deferred_resource_contexts.v1",
-                    json.dumps({"state": "completed", "schema_version": 3, "instance_id": "synthetic-instance"}),
-                    START.isoformat(),
-                ),
-            )
-        reset_ensured_sqlite_state()
-        assert probe_current_sqlite_state(db_path)
+    with nullcontext() if same_target else parent_writer_context(monkeypatch, tmp_path):
+        run_migrations(db_path, revision="20260627_0025")
+        ensure_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform="avibe")
+        record = json.loads(backups._lifecycle_path(db_path).read_text(encoding="utf-8"))
+        backup = state_dir / "backups" / record["backup_name"]
+        assert record["phase"] == "validated"
+        assert backups.expire_sqlite_migration_backups(db_path)["status"] == "unconfirmed"
+        if fresh_service:
+            # The earlier process completed its own graph, not the service's next revision.
+            with sqlite3.connect(db_path) as connection:
+                connection.execute(
+                    "INSERT OR REPLACE INTO state_meta (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (
+                        "migrations.legacy_deferred_resource_contexts.v1",
+                        json.dumps({"state": "completed", "schema_version": 3, "instance_id": "synthetic-instance"}),
+                        START.isoformat(),
+                    ),
+                )
+            reset_ensured_sqlite_state()
+            assert probe_current_sqlite_state(db_path)
 
     # Startup needs exact-attempt validation, not diagnostic history counts.
     # The earlier CLI/import path above still produces its ordinary report.
@@ -556,7 +561,7 @@ def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, 
         receipt = _manifest(backup)['expiry_lifecycle']
         if not same_target:
             with sqlite3.connect(db_path) as connection:
-                assert connection.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+                assert connection.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
                 assert connection.execute('PRAGMA quick_check').fetchone() == ('ok',)
             assert receipt['attempt_id'] == record['attempt_id'] and receipt['to_revisions'] == ['20261201_0106']
             assert receipt['phase'] == 'validated' and 'ready_at' not in receipt
@@ -576,20 +581,31 @@ def test_real_migration_import_and_service_readiness_enable_expiry(monkeypatch, 
         assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
-@pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('device,sweep', [('waiting', None), ('unusable', None),
-                                          ('waiting', 'refused'), ('waiting', 'batch'), ('waiting', 'cancel')])
-def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_path, device, sweep):
-    from types import SimpleNamespace
-
-    import main as service
+@pytest.fixture
+def pre_parent(tmp_path, monkeypatch):
     from config import paths
-    from vibe import device_cutover_handoff as handoff, runtime
+    from vibe import device_cutover_handoff as handoff
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     db = paths.get_sqlite_state_path()
-    db.parent.mkdir(parents=True, exist_ok=True)
+    assert db.resolve().is_relative_to(tmp_path.resolve()) and not db.exists()
     run_migrations(db, revision='20260627_0025')
+    return db
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('shape', [None, 'table', 'column'], ids=['installed', 'table', 'column'])
+@pytest.mark.parametrize('device,sweep', [('ready', None), ('waiting', None), ('unusable', None),
+                                          ('waiting', 'refused'), ('waiting', 'batch'), ('waiting', 'cancel')])
+def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, pre_parent, successor, shape, device, sweep):
+    import main as service
+    from vibe import device_cutover_handoff as handoff, runtime
+
+    db = pre_parent
+    if shape:
+        successor(shape)
+    head = migrations._script_directory(migrations.alembic_config(db)).get_current_head()
     if sweep:
         older = _attempt(db, revision='20260627_0025', now=datetime.now(timezone.utc) - timedelta(days=1))
     if device == 'unusable':
@@ -608,14 +624,14 @@ def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_
         assert record['phase'] == 'migrated' and record['to_revisions'] == ['20261201_0106']
         assert 'ready_at' not in record and _manifest(copy)['expiry_lifecycle'] == record
         with sqlite3.connect(db) as conn:
-            assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(head,)]
         before = datetime.now(timezone.utc)
         runtime.mark_service_instance_started()
         after = datetime.now(timezone.utc)
         settled = _manifest(copy)['expiry_lifecycle']
         ready = datetime.fromisoformat(settled['ready_at'])
         assert before <= ready <= after and settled['attempt_id'] == record['attempt_id']
-        assert settled['phase'] == 'ready' and settled['service_final_revision'] == '20261201_0107'
+        assert settled['phase'] == 'ready' and settled['service_final_revision'] == head
         runtime.mark_service_instance_started()
         assert _manifest(copy)['expiry_lifecycle'] == settled
         deadline = ready + timedelta(hours=72)
@@ -651,6 +667,93 @@ def test_direct_service_backup_expires_from_ordinary_readiness(monkeypatch, tmp_
             runtime.release_service_instance_lock()
 
 
+def _retained_direct_copy(db):
+    record = json.loads(backups._lifecycle_path(db).read_text())
+    copy = db.parent / 'backups' / record['backup_name']
+    assert record['to_revisions'] == ['20261201_0106'] and record['phase'] == 'migrated'
+    assert 'ready_at' not in record and _manifest(copy)['expiry_lifecycle'] == record
+    return copy, record
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('lost', ['identity', 'unknown-stamp', 'multiple-stamps', 'epoch'])
+def test_successor_readiness_requires_same_database_and_known_graph(pre_parent, successor, lost):
+    import main as service
+    from vibe import runtime
+
+    db = pre_parent
+    successor('table')
+    try:
+        with service._shipping_preparation() as prepare:
+            assert prepare(SimpleNamespace(platform='avibe')).direct_backup_edge is not None
+        copy, record = _retained_direct_copy(db)
+        if lost == 'identity':
+            replacement = db.with_name('replacement.sqlite')
+            with closing(sqlite3.connect(db)) as src, closing(sqlite3.connect(replacement)) as dst:
+                src.backup(dst)
+            replacement.replace(db)
+        else:
+            with sqlite3.connect(db) as conn:
+                if lost == 'unknown-stamp':
+                    conn.execute("UPDATE alembic_version SET version_num='20991231_9999'")
+                elif lost == 'multiple-stamps':
+                    conn.execute("INSERT INTO alembic_version VALUES ('20261201_0107')")
+                else:
+                    conn.execute("UPDATE state_meta SET value_json='3' WHERE key='compatibility_epoch'")
+        runtime.mark_service_instance_started()
+        assert runtime.service_instance_started(os.getpid())
+        assert _retained_direct_copy(db) == (copy, record)
+    finally:
+        runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('first', ['failed-successor', 'non-service'])
+def test_next_start_does_not_adopt_another_attempt(pre_parent, successor, monkeypatch, first):
+    from alembic import op
+    import main as service
+    from vibe import runtime
+
+    db = pre_parent
+    installed_head = migrations._script_directory(migrations.alembic_config(db)).get_current_head()
+    successor('table')
+    if first == 'failed-successor':
+        create = op.create_table
+
+        def fail_successor(table, *args, **kwargs):
+            if table == 'opener_fixture':
+                raise RuntimeError('interrupted successor')
+            return create(table, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as fault, service._shipping_preparation() as prepare:
+                fault.setattr(op, 'create_table', fail_successor)
+                with pytest.raises(RuntimeError, match='interrupted successor'):
+                    prepare(SimpleNamespace(platform='avibe'))
+        finally:
+            runtime.release_service_instance_lock()
+        stopped_at = installed_head
+    else:
+        stopped_at = '20261201_0106'
+        assert run_migrations(db, revision=stopped_at).direct_backup_edge is None
+        with pytest.raises(migrations.ServiceUpdatePending):
+            ensure_sqlite_state(primary_platform='avibe')
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(stopped_at,)]
+    copy, record = _retained_direct_copy(db)
+    try:
+        with service._shipping_preparation() as prepare:
+            assert prepare(SimpleNamespace(platform='avibe')).direct_backup_edge is None
+        runtime.mark_service_instance_started()
+        with sqlite3.connect(db) as conn:
+            assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(NEXT,)]
+        assert _retained_direct_copy(db) == (copy, record)
+        assert not backups.expire_sqlite_migration_backups(db, now=datetime.now(timezone.utc) + timedelta(days=7))['removed']
+        assert copy.is_dir()
+    finally:
+        runtime.release_service_instance_lock()
+
+
 @pytest.mark.no_sqlite_template
 def test_direct_backup_is_not_adopted_after_start_dies_before_readiness(monkeypatch, tmp_path):
     import os
@@ -683,8 +786,9 @@ os._exit(73)
     record = json.loads(backups._lifecycle_path(db).read_text(encoding='utf-8'))
     copy = db.parent / 'backups' / record['backup_name']
     assert record['phase'] == 'migrated' and 'ready_at' not in record
+    from tests.fixtures.registry_positions import installed_head
     with sqlite3.connect(db) as conn:
-        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
     runtime.acquire_service_instance_lock()
     try:
         service.prepare_sqlite_state(SimpleNamespace(platform='avibe'))
@@ -735,6 +839,7 @@ def test_direct_start_does_not_recover_expiry_authority_after_proof_loss(tmp_pat
         runtime.release_service_instance_lock()
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_busy_readiness_retries_on_maintenance_without_renewing_clock(monkeypatch, tmp_path):
     from config import paths
     from core.controller import Controller
@@ -788,6 +893,7 @@ def test_busy_readiness_retries_on_maintenance_without_renewing_clock(monkeypatc
     assert not worker.is_alive()
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_service_cannot_adopt_another_process_validation(monkeypatch, tmp_path):
     from config import paths
     from storage.importer import reset_ensured_sqlite_state
@@ -812,6 +918,7 @@ def test_service_cannot_adopt_another_process_validation(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("phase", ["migrated", "validating", "validated"])
 @pytest.mark.parametrize("receipt", ["manifest", "sidecar"])
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_optional_receipt_failure_retains_backup_without_failing_startup(monkeypatch, tmp_path, phase, receipt):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -869,6 +976,7 @@ def test_initial_fence_failure_aborts_before_sql_changes(monkeypatch, tmp_path):
         assert backups._stamped_revisions(connection) == ("20260627_0025",)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_relocated_backup_directory_keeps_upgrades_working_without_age_expiry(tmp_path):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -889,6 +997,7 @@ def test_relocated_backup_directory_keeps_upgrades_working_without_age_expiry(tm
         assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
+@pytest.mark.usefixtures('historical_parent_graph')
 def test_import_failure_keeps_migrated_backup_unconfirmed(monkeypatch, tmp_path):
     from storage import importer
 

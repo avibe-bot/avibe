@@ -13,11 +13,16 @@ from storage.importer import ensure_sqlite_state
 from storage.mobile_store import MobileStore, mobile_store_path
 from storage.device_cutover_admission import CutoverUILease, _completed_handoff
 from tests.fixtures.cutover_admission import admitted, seal_main
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401 -- real installed preparation
 from vibe import runtime
 
 
 @pytest.fixture
-def service():
+def service(precut_registry, tmp_path, monkeypatch):
+    # These unit cases drive the original two seals; they do not run a newer
+    # application on the held parent. Keep the original cut and its model.
+    from tests.fixtures.registry_positions import install_parent_writer
+    install_parent_writer(monkeypatch, tmp_path, through_cut=True)
     ensure_sqlite_state()
     with ExitStack() as lifetime:
         lifetime.callback(runtime.release_service_instance_lock)
@@ -138,16 +143,20 @@ def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_sou
     assert sidecar.read_bytes() == b'foreign sidecar, not for recovery'
 
 
-def test_later_epoch_keeps_sealed_table_names_without_granting_a_reader(sealed_source):
+def test_later_epoch_keeps_sealed_table_names_without_granting_a_reader(fresh_paired_home):
     from storage import compatibility, migrations
     from storage.device_migration_target import cut_epoch, device_boundary
 
-    path = sealed_source.main
+    path = paths.get_sqlite_state_path()
+    assert path.is_relative_to(fresh_paired_home)
     graph = migrations._script_directory(migrations.alembic_config(path))
     first = cut_epoch(device_boundary(graph))
     with closing(sqlite3.connect(path)) as db:
         db.execute('BEGIN')
         assert compatibility.read_compatibility_epoch(db) == first
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(graph.get_current_head(),)]
+        tables = migrations._table_names(db)
+        assert all(cut.PREFIX + name in tables and name not in tables for name in cut.MAIN_TABLES)
         later = first + 1
         db.execute('UPDATE state_meta SET value_json=? WHERE key=?', (str(later), compatibility.COMPATIBILITY_EPOCH_KEY))
         assert migrations._compatible_schema_problem(db, script=graph) is None

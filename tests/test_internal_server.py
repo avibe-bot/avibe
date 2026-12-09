@@ -205,7 +205,7 @@ def _authorized_remote_message_metadata() -> dict:
         AuthorizationContext(
             subject="remote-user",
             email="remote-user@example.com",
-            instance_role="editor",
+            instance_role="member",
             instance_access_source="organization_group",
             organization_id="org-1",
             organization_member_id="member-remote-user",
@@ -788,19 +788,27 @@ async def _publish_event_round_trip():
                     "data": {"definition_type": "scheduled"},
                 },
             )
+            device_req_resp = await client.post(
+                "/internal/events",
+                json={
+                    "type": "device_requests.updated",
+                    "data": {},
+                },
+            )
             bad_resp = await client.post("/internal/events", json={"type": "unsupported", "data": {}})
         events = [
             await asyncio.wait_for(queue.get(), timeout=1.0),
             await asyncio.wait_for(queue.get(), timeout=1.0),
             await asyncio.wait_for(queue.get(), timeout=1.0),
+            await asyncio.wait_for(queue.get(), timeout=1.0),
         ]
-        return resp, queue_resp, definitions_resp, bad_resp, events
+        return resp, queue_resp, definitions_resp, device_req_resp, bad_resp, events
     finally:
         inbox_events.bus.unsubscribe(sub_id)
 
 
 def test_publish_event_endpoint_emits_allowlisted_bus_event():
-    resp, queue_resp, definitions_resp, bad_resp, events = asyncio.run(
+    resp, queue_resp, definitions_resp, device_req_resp, bad_resp, events = asyncio.run(
         _publish_event_round_trip()
     )
     assert resp.status_code == 200
@@ -809,6 +817,8 @@ def test_publish_event_endpoint_emits_allowlisted_bus_event():
     assert queue_resp.json() == {"ok": True}
     assert definitions_resp.status_code == 200
     assert definitions_resp.json() == {"ok": True}
+    assert device_req_resp.status_code == 200
+    assert device_req_resp.json() == {"ok": True}
     assert bad_resp.status_code == 400
     assert events == [
         (
@@ -817,6 +827,7 @@ def test_publish_event_endpoint_emits_allowlisted_bus_event():
         ),
         ("queue.updated", {"session_id": "ses_queue"}),
         ("definitions.updated", {"definition_type": "scheduled"}),
+        ("device_requests.updated", {}),
     ]
 
 

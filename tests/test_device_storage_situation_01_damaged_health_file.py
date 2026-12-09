@@ -5,14 +5,12 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
-import time
 
 import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_test_helpers import measure_device_boundary
 from vibe import device_cutover_processes, runtime
@@ -294,9 +292,7 @@ def test_damaged_or_unknown_health_file_before_cut_starts_service_unusable(
     assert private.resolve().is_relative_to(tmp_path.resolve())
 
     # Build a real unmoved released home (pre-cut revision 20261201_0106) with Health data.
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     released_device_data()
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]

@@ -90,7 +90,7 @@ describe('useAddModelAvailable', () => {
   });
 
   it('does not ask for a viewer the owner-only Model Hub would send home', () => {
-    const { result } = setup({ backend: 'codex', role: 'editor' });
+    const { result } = setup({ backend: 'codex', role: 'viewer' });
     expect(API.readModelHubAgentCatalogForModelPicker).not.toHaveBeenCalled();
     expect(result.current.exit).toBe(false);
   });
