@@ -60,24 +60,42 @@ try {
 const { context } = browser;
 let webkitBrowser = null;
 let webkitContext = null;
+let webkitInitPromise = null;
+let webkitQueue = Promise.resolve();
 
 async function contextFor(engine) {
   if (engine !== 'webkit') return context;
-  if (!webkitContext) {
-    webkitBrowser = await webkit.launch({ headless: true });
-    webkitContext = await webkitBrowser.newContext({ deviceScaleFactor: scale, serviceWorkers: 'block' });
-    await installBrowserIsolation(webkitContext);
-    const probe = await webkitContext.newPage();
-    await assertSafePage(probe);
-    await probe.close();
+  if (!webkitInitPromise) {
+    webkitInitPromise = (async () => {
+      webkitBrowser = await webkit.launch({ headless: true });
+      webkitContext = await webkitBrowser.newContext({ deviceScaleFactor: scale, serviceWorkers: 'block' });
+      await installBrowserIsolation(webkitContext);
+      const probe = await webkitContext.newPage();
+      await assertSafePage(probe);
+      await probe.close();
+      return webkitContext;
+    })();
   }
-  return webkitContext;
+  return webkitInitPromise;
+}
+
+function serializeWebKit(fn) {
+  const next = webkitQueue.then(fn, fn);
+  webkitQueue = next.then(() => undefined, () => undefined);
+  return next;
 }
 
 // Each frame gets a fresh page. One page navigated from frame to frame for the whole run
 // occasionally stopped evaluating a frame's modules after a hundred or so navigations: the
 // document loaded, every request finished, no error was logged, and the frame never rendered.
 async function shoot(frame, t) {
+  if (frame.engine === 'webkit') {
+    return serializeWebKit(() => shootOnce(frame, t));
+  }
+  return shootOnce(frame, t);
+}
+
+async function shootOnce(frame, t) {
   const errors = [];
   const targetContext = await contextFor(frame.engine);
   const page = await targetContext.newPage();
@@ -97,7 +115,8 @@ async function shoot(frame, t) {
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: frame.safeArea.top, bottom: frame.safeArea.bottom, left: 0, right: 0 } });
     }
     await page.goto(`${base}design.html?frame=${encodeURIComponent(frame.id)}&theme=${t}&lang=${lang}`);
-    const ready = await page.waitForSelector('body[data-design-ready]', { timeout: 15_000 }).then(() => true, () => false);
+    const readyTimeout = frame.engine === 'webkit' ? 30_000 : 15_000;
+    const ready = await page.waitForSelector('body[data-design-ready]', { timeout: readyTimeout }).then(() => true, () => false);
     if (!ready) {
       const stage = await Promise.race([
         page.evaluate(() => document.body.dataset.designStage ?? 'load').catch(() => 'navigation'),
