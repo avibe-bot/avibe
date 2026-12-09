@@ -1139,6 +1139,133 @@ def test_audit_cursor_bounds_scan_and_revalidates_concurrent_live_turn(state, mo
     assert not any(eid.startswith("tie-eligible-") for eid in remaining)
 
 
+def test_audit_retention_resists_post_analyze_stat1_skip_scan_skew(state) -> None:
+    """After ANALYZE on a realistic tool_result-heavy table (unique context_seq
+    per session, NULL context_seq on all audit rows), sqlite_stat1 must not flip
+    1,000-rowid deletes or plan() onto ix_agent_events_session_type_context_seq."""
+    import sqlite3
+    from sqlalchemy import event
+
+    engine = state
+    old_ts = _iso(datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc))
+    new_ts = _iso(_NOW - timedelta(days=1))
+
+    # Seed skewed production-like distribution: 20 sessions with 10,000
+    # tool_result rows (unique context_seq) and 1,100 model_attempt rows
+    # (NULL context_seq) so a 1,000-rowid batch is <10% of the table.
+    with engine.begin() as conn:
+        for s in range(20):
+            sid = f"ses-skew-{s}"
+            conn.execute(
+                agent_sessions.insert().values(
+                    id=sid,
+                    agent_backend="vibey",
+                    agent_variant="default",
+                    session_anchor=sid,
+                    native_session_id="",
+                    status="archived",
+                    metadata_json="{}",
+                    created_at=old_ts,
+                    updated_at=old_ts,
+                    last_active_at=old_ts,
+                )
+            )
+        rows = []
+        for s in range(20):
+            sid = f"ses-skew-{s}"
+            for seq in range(1, 501):
+                rows.append(
+                    {
+                        "id": f"tr-{s}-{seq}",
+                        "scope_id": None,
+                        "session_id": sid,
+                        "platform": "avibe",
+                        "event_type": "tool_result",
+                        "visibility": "context",
+                        "context_seq": seq,
+                        "content_text": None,
+                        "content_json": "{}",
+                        "metadata_json": "{}",
+                        "source": "agent",
+                        "created_at": old_ts,
+                        "updated_at": old_ts,
+                    }
+                )
+        for i in range(1100):
+            ts = old_ts if i < 1000 else new_ts
+            rows.append(
+                {
+                    "id": f"au-skew-{i}",
+                    "scope_id": None,
+                    "session_id": f"ses-skew-{i % 20}",
+                    "platform": "avibe",
+                    "event_type": "model_attempt",
+                    "visibility": "audit",
+                    "context_seq": None,
+                    "content_text": None,
+                    "content_json": "{}",
+                    "metadata_json": "{}",
+                    "source": "agent",
+                    "created_at": ts,
+                    "updated_at": ts,
+                }
+            )
+        conn.execute(agent_events.insert(), rows)
+        conn.exec_driver_sql("ANALYZE")
+
+    with engine.connect() as conn:
+        sample_rowids = [
+            int(row[0])
+            for row in conn.exec_driver_sql(
+                "SELECT rowid FROM agent_events WHERE visibility = 'audit' ORDER BY rowid LIMIT 1000"
+            )
+        ]
+    assert len(sample_rowids) == 1000
+
+    plan_queries: list[tuple[str, tuple]] = []
+    delete_queries: list[tuple[str, tuple]] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if "DELETE FROM agent_events" in statement and "newer_audit" in statement:
+            delete_queries.append((statement, parameters))
+        elif "newer_audit" in statement:
+            plan_queries.append((statement, parameters))
+
+    with engine.connect() as conn:
+        planned = agent_events_retention.plan(conn, retention_days=30, now=_NOW)
+    assert planned["eligible_audit_rows"] == 1000
+    with engine.begin() as conn:
+        removed = agent_events_retention._delete_audit_candidates(
+            conn, agent_events_retention.cutoff_iso(30, now=_NOW), sample_rowids
+        )
+    assert removed == 1000
+    assert len(plan_queries) == 1
+    assert len(delete_queries) == 1
+
+    raw = sqlite3.connect(engine.url.database)
+    try:
+        plan_details = [row[3] for row in raw.execute("EXPLAIN QUERY PLAN " + plan_queries[0][0], plan_queries[0][1])]
+        assert any(
+            "SEARCH agent_events USING INDEX ix_agent_events_created_visibility_type (created_at<?)" in line
+            for line in plan_details
+        ), plan_details
+        assert not any("ix_agent_events_session_type_context_seq" in line for line in plan_details), plan_details
+        assert not any("SCAN agent_events" in line for line in plan_details), plan_details
+        assert not any("TEMP B-TREE" in line for line in plan_details), plan_details
+
+        del_details = [row[3] for row in raw.execute("EXPLAIN QUERY PLAN " + delete_queries[0][0], delete_queries[0][1])]
+        assert any(
+            "SEARCH agent_events USING INTEGER PRIMARY KEY (rowid=?)" in line
+            for line in del_details
+        ), del_details
+        assert not any("ix_agent_events_session_type_context_seq" in line for line in del_details), del_details
+        assert not any("SCAN agent_events" in line for line in del_details), del_details
+        assert not any("TEMP B-TREE" in line for line in del_details), del_details
+    finally:
+        raw.close()
+
+
 def test_audit_retention_cancels_cooperatively_and_fails_closed_on_policy(state) -> None:
     """Audit batches respect cancel_event without writing a marker, and recovered/disabled
     policies fail closed."""

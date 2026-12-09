@@ -228,7 +228,7 @@ def eligible_filter(cutoff: str):
     )
 
 
-def eligible_audit_filter(cutoff: str):
+def eligible_audit_filter(cutoff: str, *, allow_created_at_index: bool = True):
     """The single audit eligibility predicate shared by plan and delete.
 
     Allowlists only ``visibility='audit'`` rows with ``event_type`` in
@@ -245,8 +245,11 @@ def eligible_audit_filter(cutoff: str):
       when ``session_cache_state`` is absent or stale.
 
     Relies on ``ix_agent_events_created_visibility_type (created_at,
-    visibility, event_type)`` when present without ``INDEXED BY``, so older
-    databases without that index fall back safely instead of raising.
+    visibility, event_type)`` when ``allow_created_at_index=True`` (without
+    ``INDEXED BY``, so older databases fall back safely). When deleting an
+    already-selected ``rowid IN (...)`` chunk, pass
+    ``allow_created_at_index=False`` so SQLite keeps ``INTEGER PRIMARY KEY``
+    seeks even after ``ANALYZE`` under skewed timestamp distributions.
     """
     newer = agent_events.alias("newer_audit")
     has_live_turn = exists(
@@ -280,12 +283,21 @@ def eligible_audit_filter(cutoff: str):
             > tuple_(agent_events.c.created_at, agent_events.c.id),
         )
     )
+    created_at_term = (
+        agent_events.c.created_at < cutoff
+        if allow_created_at_index
+        else literal_column("+agent_events.created_at") < cutoff
+    )
     return (
         (agent_events.c.visibility == "audit")
         & agent_events.c.event_type.in_(AUDIT_RETENTION_EVENT_TYPES)
-        & agent_events.c.context_seq.is_(None)
+        # Unary '+' disqualifies context_seq as an index-seek term so
+        # sqlite_stat1 skew (unique context_seq on tool_result vs NULL on all
+        # audit rows) cannot flip plan() or 1,000-rowid deletes onto a skip-scan
+        # of ix_agent_events_session_type_context_seq after ANALYZE.
+        & literal_column("+agent_events.context_seq").is_(None)
         & func.datetime(agent_events.c.created_at).is_not(None)
-        & (agent_events.c.created_at < cutoff)
+        & created_at_term
         & ~has_live_turn
         & ~has_waiting_turn
         & (
@@ -454,7 +466,7 @@ def _delete_audit_candidates(
     result = conn.execute(
         delete(agent_events).where(
             rowid_col.in_(tuple(candidate_rowids)),
-            eligible_audit_filter(cutoff),
+            eligible_audit_filter(cutoff, allow_created_at_index=False),
         )
     )
     return int(result.rowcount or 0)
