@@ -62,6 +62,7 @@ DEFAULT_TMPFS_DIR = "/dev/shm"
 MIN_TMPFS_FREE_BYTES = 2 * 1024**3
 DEFAULT_SPLIT_THRESHOLD_SECONDS = 90.0
 DEFAULT_SPLIT_TARGET_SECONDS = 50.0
+DEFAULT_SPLIT_SATURATED_RATIO = 0.42
 _SHARED_SQLITE_TEMPLATE_ENV_VARS = (
     "AVIBE_CI_SQLITE_STATE_TEMPLATE",
     "AVIBE_CI_SQLITE_SCHEMA_TEMPLATE",
@@ -209,8 +210,13 @@ def _planning_weights(planned: list[_PlannedFile]) -> tuple[dict[str, float], di
 
         timings = load_timings()
         planning = timings
-        if os.environ.get("CI_UNIT_SHARD_WEIGHTS") == "true":
-            planning = load_timings(DEFAULT_PLANNING_WEIGHTS_PATH) or timings
+        if (
+            os.environ.get("CI_UNIT_SHARD_WEIGHTS") == "true"
+            or os.environ.get("CI_PR_SHARD_WEIGHTS") == "true"
+        ):
+            planning_overrides = load_timings(DEFAULT_PLANNING_WEIGHTS_PATH)
+            if planning_overrides:
+                planning = {**timings, **planning_overrides}
         measured = dict(planning)
         paths = [Path(item.path) for item in planned if Path(item.path).is_file()]
         if paths:
@@ -258,18 +264,21 @@ def _expand_and_order_tasks(planned: list[_PlannedFile], lanes: int) -> list[_Pl
     """Split straggler mega-slow files into parallel sub-file batches and sort heaviest-first (LPT).
 
     Splitting adds per-batch module import and collection overhead, so it only
-    pays off when a single file's measured duration approaches or exceeds the
-    shard's ideal per-lane makespan (``total_weight / lanes``) -- e.g. on narrow
-    TIA PR runs or extreme straggler files. On already-saturated full shards,
-    keeping non-straggler files whole avoids multiplying import/setup CPU.
+    triggers when a file's measured duration exceeds both the base threshold and
+    ``per_lane_avg * DEFAULT_SPLIT_SATURATED_RATIO`` -- keeping balanced files
+    whole on saturated shards while splitting genuine mega-files (e.g. >165s on
+    a ~395s/lane full shard) into 2 batches and narrow TIA stragglers into up to
+    ``lanes`` batches so no single file creates a straggler tail.
     """
     weights, measured = _planning_weights(planned)
     threshold = _split_threshold_seconds() if lanes > 1 else 0.0
     target = _split_target_seconds()
     total_weight = sum(_item_weight(item, weights) for item in planned)
     per_lane_avg = total_weight / lanes if lanes > 0 else total_weight
-    effective_threshold = max(threshold, per_lane_avg * 0.85) if threshold > 0.0 else 0.0
-    effective_target = max(target, per_lane_avg)
+    effective_threshold = (
+        max(threshold, per_lane_avg * DEFAULT_SPLIT_SATURATED_RATIO) if threshold > 0.0 else 0.0
+    )
+    effective_target = max(target, per_lane_avg * 0.5)
     tasks: list[_PlannedFile] = []
     for item in planned:
         weight = _item_weight(item, weights)
