@@ -79,7 +79,7 @@ LINE = re.compile(
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
     rb"(?: agent_bubble=(true|false|unknown))?"
     rb"(?: nav_containers=([0-9]) inbox_items=([0-9]) workbench_links=([0-9]) new_in_bar=([0-9]) new_total=(unknown|[0-9])"
-    rb" lookup_path=(semantic_nav|geometry|row_geometry|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
+    rb" lookup_path=(name|semantic_nav|geometry|row_geometry|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
     rb" sheet_error_seen=(true|false) no_project_seen=(true|false)"
     rb" last_unmet=(no_project|invalid_window|no_geometry_match|ambiguous|not_hittable|anchor_missing|tap_not_returned|"
     rb"sheet_title|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
@@ -235,6 +235,8 @@ def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
     if window_w == "unknown" and any(frame != "unknown" for frame in frames):
         return False
     if unmet == "invalid_window" and (window_w != "unknown" or new_total != "unknown"):
+        return False
+    if lookup == "name" and (new_in_bar != "1" or new_total != "unknown" or window_w != "unknown" or web_w != "unknown"):
         return False
     if prior_landing and landing_by != {"workbench": "composer", "workbench_member": "tabbar"}.get(prior_landing, "unknown"):
         return False

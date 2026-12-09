@@ -55,7 +55,7 @@ LINE = re.compile(
     r" listener_failure=(?:true|false) open_timeout=(?:true|false) web_error=(?:true|false))?)?)?"
     r"(?: agent_bubble=(?:true|false|unknown))?"
     r"(?: nav_containers=[0-9] inbox_items=[0-9] workbench_links=[0-9] new_in_bar=[0-9] new_total=(?:unknown|[0-9])"
-    r" lookup_path=(?:semantic_nav|geometry|row_geometry|none) center_tapped=(?:true|false) sheet_title_seen=(?:true|false)"
+    r" lookup_path=(?:name|semantic_nav|geometry|row_geometry|none) center_tapped=(?:true|false) sheet_title_seen=(?:true|false)"
     r" sheet_error_seen=(?:true|false) no_project_seen=(?:true|false)"
     r" last_unmet=(?:no_project|invalid_window|no_geometry_match|ambiguous|not_hittable|anchor_missing|tap_not_returned|"
     r"sheet_title|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
@@ -1360,6 +1360,31 @@ def test_conversation_invalid_window_does_not_claim_to_have_sampled_candidates(t
     assert rc == 1 and lines[OPEN_CONVERSATION].encode() == row
     for claimed in (b"0", b"2"):
         bad = row.replace(b"new_total=unknown", b"new_total=" + claimed)
+        assert bad != row
+        rc, lines = _run_report(tmp_path, prefix + bad + b"\n")
+        assert rc == 1 and lines[OPEN_CONVERSATION].endswith("detail=missing_evidence")
+
+
+def test_conversation_name_lookup_reports_only_sampled_fields(tmp_path):
+    diagnostics = (
+        b" nav_containers=0 inbox_items=0 workbench_links=0 new_in_bar=1 new_total=unknown lookup_path=name"
+        b" center_tapped=true sheet_title_seen=false sheet_error_seen=false no_project_seen=false"
+        b" last_unmet=sheet_title plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer"
+        b" window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown"
+        b" new1_frame=unknown new2_frame=unknown"
+    )
+    row = CONVERSATION_ROW + diagnostics
+    prefix = b"".join(CANDIDATES[:OPEN_CONVERSATION])
+    rc, lines = _run_report(tmp_path, prefix + row + b"\n")
+    assert rc == 1 and lines[OPEN_CONVERSATION].encode() == row
+    for old, replacement in (
+        (b"name center_tapped=true", b"name center_tapped=false"),
+        (b"new_in_bar=1", b"new_in_bar=2"),
+        (b"new_total=unknown", b"new_total=1"),
+        (b"window_w=unknown window_h=unknown", b"window_w=440 window_h=956"),
+        (b"web_w=unknown web_h=unknown", b"web_w=440 web_h=956"),
+    ):
+        bad = row.replace(old, replacement)
         assert bad != row
         rc, lines = _run_report(tmp_path, prefix + bad + b"\n")
         assert rc == 1 and lines[OPEN_CONVERSATION].endswith("detail=missing_evidence")

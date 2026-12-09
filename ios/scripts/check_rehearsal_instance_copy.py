@@ -11,6 +11,11 @@ import re
 BEGIN = "// BEGIN REHEARSAL INSTANCE COPY"
 END = "// END REHEARSAL INSTANCE COPY"
 ROW = re.compile(r"\s*static let ([a-zA-Z][a-zA-Z0-9]*) = (\[.*\]) // i18n: ([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)")
+# Only the two controls renamed during the rollout may accept legacy labels.
+COMPATIBILITY_COPY = {
+    "newSessionCenter": ("appShell.newSession", ("New", "新建")),
+    "projectPickerNew": ("projects.newProject", ("New", "新建")),
+}
 
 
 def check(driver: Path, catalogs: Path) -> None:
@@ -23,7 +28,7 @@ def check(driver: Path, catalogs: Path) -> None:
     languages = [json.loads((catalogs / f"{tag}.json").read_text(encoding="utf-8")) for tag in ("en", "zh")]
     seen: set[str] = set()
     for line in lines[starts[0] + 1:ends[0]]:
-        if not line.strip():
+        if not line.strip() or line.lstrip().startswith("//"):
             continue
         match = ROW.fullmatch(line)
         if match is None or match[1] in seen:
@@ -40,12 +45,22 @@ def check(driver: Path, catalogs: Path) -> None:
             if not isinstance(value, str) or not value.strip() or any(ord(char) < 32 for char in value):
                 raise ValueError("Unsupported instance copy value")
             values.append(value)
-        # This exact spelling (rather than semantic JSON equality) excludes JSON-only escaping and
-        # Swift interpolation. Backslashes in catalog strings are emitted as literal backslashes.
-        if literal != json.dumps(values, ensure_ascii=False):
+        # For the two rollout labels, require the current catalog values and the legacy
+        # spellings; all other declarations remain exact. Canonical spelling excludes
+        # JSON-only escaping and Swift interpolation in both cases.
+        expected = values
+        if name in COMPATIBILITY_COPY:
+            expected_key, legacy = COMPATIBILITY_COPY[name]
+            labels = json.loads(literal)
+            if (key != expected_key or not isinstance(labels, list)
+                    or not all(isinstance(label, str) and label.strip() for label in labels)
+                    or len(set(labels)) != len(labels) or not set((*legacy, *values)) <= set(labels)):
+                raise ValueError("Instance copy lacks required rollout labels")
+            expected = labels
+        if literal != json.dumps(expected, ensure_ascii=False):
             raise ValueError("Instance copy differs from its catalogs")
-    if not seen:
-        raise ValueError("Empty instance copy block")
+    if not COMPATIBILITY_COPY.keys() <= seen:
+        raise ValueError("Missing instance copy declarations")
 
 
 def main() -> int:

@@ -26,12 +26,21 @@ struct RehearsalBilingualPredicatesFixture {
     }
 
     static func main() {
-        // 1. Center `+` ("New" / "新建") label + tight vertical/horizontal tab-bar geometry
-        for ok in ["New", "新建"] {
+        // 1. Center `+` labels (legacy "New"/"新建" + renamed "New chat"/"新建会话"), project-name
+        //    exclusion via the exact center allowlist, dedicated-name direct allowlist
+        //    ("New chat"/"新建会话" only, excluding legacy EN/ZH), and tight tab-bar geometry.
+        precondition(P.newSessionCenterDedicatedNames == ["New chat", "新建会话"])
+        for ok in ["New", "新建", "New chat", "新建会话"] {
             checkLabel(P.newSessionCenterLabel, label: ok, expected: true, context: "center-new")
         }
-        for bad in ["New project", "新项目", "New chat", "新建会话", "Close", "New "] {
+        for bad in ["New project", "新建项目", "新项目", "New session", "Close", "New ", "New chat "] {
             checkLabel(P.newSessionCenterLabel, label: bad, expected: false, context: "center-new-reject")
+        }
+        for ok in ["New chat", "新建会话"] {
+            checkLabel(P.newSessionCenterDedicatedLabel, label: ok, expected: true, context: "center-dedicated")
+        }
+        for bad in ["New", "新建", "New project", "新建项目", "新项目", "New session", "Close", "New chat "] {
+            checkLabel(P.newSessionCenterDedicatedLabel, label: bad, expected: false, context: "center-dedicated-reject")
         }
         // ProjectPicker `New` chip hovering 12pt above the bottom tab bar must be rejected.
         precondition(!P.isWithinTabVerticalBounds(candidateMidY: 720, inboxMinY: 732, inboxMaxY: 792))
@@ -488,6 +497,83 @@ struct RehearsalBilingualPredicatesFixture {
                 }
             )
             precondition(rAbortMidButtons == .aborted && hittableCalls == 1)
+        }
+
+        // 10i. Dedicated-name direct selector (`selectUniqueDedicatedNewChatButton`, Path 0 of
+        //      live `locateOpenConversationCenterNewButton`): scoped strictly to WebView buttons
+        //      matching `newSessionCenterDedicatedLabel` (`"New chat"` / `"新建会话"`).
+        struct StubWebElement: Equatable {
+            enum Role { case button, staticText }
+            let id: Int
+            let role: Role
+            let label: String
+            let hittable: Bool
+        }
+        func runDedicatedDirect(_ elements: [StubWebElement]) -> (result: P.NameDirectSelectionResult<StubWebElement>, hittableChecks: [Int]) {
+            var checks: [Int] = []
+            let result = P.selectUniqueDedicatedNewChatButton(
+                loadDedicatedButtons: {
+                    elements.filter {
+                        $0.role == .button && P.newSessionCenterDedicatedLabel.evaluate(with: ["label": $0.label])
+                    }
+                },
+                isButtonHittable: { btn in
+                    checks.append(btn.id)
+                    return btn.hittable
+                }
+            )
+            return (result, checks)
+        }
+        // Unique hittable EN "New chat" / ZH "新建会话" button succeeds (ignoring project-only buttons
+        // and same-text "新建会话" sheet staticText headings).
+        let enChatBtn = StubWebElement(id: 101, role: .button, label: "New chat", hittable: true)
+        let zhChatBtn = StubWebElement(id: 102, role: .button, label: "新建会话", hittable: true)
+        let enProjBtn = StubWebElement(id: 103, role: .button, label: "New project", hittable: true)
+        let zhProjBtn = StubWebElement(id: 104, role: .button, label: "新建项目", hittable: true)
+        let zhLegacyProjBtn = StubWebElement(id: 105, role: .button, label: "新项目", hittable: true)
+        let zhSheetHeading = StubWebElement(id: 106, role: .staticText, label: "新建会话", hittable: true)
+        let rDirectEn = runDedicatedDirect([enProjBtn, enChatBtn])
+        precondition(rDirectEn.result == .picked(enChatBtn) && rDirectEn.hittableChecks == [101])
+        let rDirectZh = runDedicatedDirect([zhProjBtn, zhLegacyProjBtn, zhSheetHeading, zhChatBtn])
+        precondition(rDirectZh.result == .picked(zhChatBtn) && rDirectZh.hittableChecks == [102])
+        // Sheet staticText alone ("新建会话") is NOT a button and must never match.
+        let rHeadingOnly = runDedicatedDirect([zhSheetHeading])
+        precondition(rHeadingOnly.result == .noUniqueHittableMatch && rHeadingOnly.hittableChecks.isEmpty)
+        // Legacy "New" / "新建" buttons must NEVER take the dedicated name-direct path.
+        let rLegacyEn = runDedicatedDirect([StubWebElement(id: 107, role: .button, label: "New", hittable: true)])
+        precondition(rLegacyEn.result == .noUniqueHittableMatch && rLegacyEn.hittableChecks.isEmpty)
+        let rLegacyZh = runDedicatedDirect([StubWebElement(id: 108, role: .button, label: "新建", hittable: true)])
+        precondition(rLegacyZh.result == .noUniqueHittableMatch && rLegacyZh.hittableChecks.isEmpty)
+        // Unique dedicated button that is NOT hittable must fail closed (falls through).
+        let rUnreadyEn = runDedicatedDirect([StubWebElement(id: 109, role: .button, label: "New chat", hittable: false)])
+        precondition(rUnreadyEn.result == .noUniqueHittableMatch && rUnreadyEn.hittableChecks == [109])
+        let rUnreadyZh = runDedicatedDirect([StubWebElement(id: 110, role: .button, label: "新建会话", hittable: false)])
+        precondition(rUnreadyZh.result == .noUniqueHittableMatch && rUnreadyZh.hittableChecks == [110])
+        // Multiple matching buttons (even when the second is NOT hittable!) must fail uniqueness
+        // without calling `isButtonHittable` on either.
+        let rDupBothHit = runDedicatedDirect([enChatBtn, StubWebElement(id: 111, role: .button, label: "New chat", hittable: true)])
+        precondition(rDupBothHit.result == .noUniqueHittableMatch && rDupBothHit.hittableChecks.isEmpty)
+        let rDupSecondNonHit = runDedicatedDirect([zhChatBtn, StubWebElement(id: 112, role: .button, label: "新建会话", hittable: false)])
+        precondition(rDupSecondNonHit.result == .noUniqueHittableMatch && rDupSecondNonHit.hittableChecks.isEmpty)
+        // Mid-query `shouldContinue` aborts before/after button load and hittable check.
+        do {
+            var keepGoing = true
+            var hittableCalls = 0
+            let rAbortLoad: P.NameDirectSelectionResult<StubWebElement> = P.selectUniqueDedicatedNewChatButton(
+                shouldContinue: { keepGoing },
+                loadDedicatedButtons: { keepGoing = false; return [enChatBtn] },
+                isButtonHittable: { _ in hittableCalls += 1; return true }
+            )
+            precondition(rAbortLoad == .aborted && hittableCalls == 0)
+        }
+        do {
+            var keepGoing = true
+            let rAbortHit: P.NameDirectSelectionResult<StubWebElement> = P.selectUniqueDedicatedNewChatButton(
+                shouldContinue: { keepGoing },
+                loadDedicatedButtons: { [enChatBtn] },
+                isButtonHittable: { _ in keepGoing = false; return true }
+            )
+            precondition(rAbortHit == .aborted)
         }
 
         // 11. Dimension/frame encoding boundaries (0..999, no leading zeros, overflow/negative clamping,

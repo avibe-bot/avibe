@@ -792,16 +792,17 @@ struct RehearsalStepContractFixture {
 
         // 2. Tap attempted but not returned (`center_tapped=true`, `plus_tap_returned=false`,
         //    `sheet_ready=unknown`, `last_unmet=tap_not_returned`) across active lookup paths
-        //    (`semantic_nav`, `row_geometry`) plus historical `geometry` enum coverage.
-        let nonNonePaths: [RehearsalOpenConversationLookupPath] = [.semanticNav, .rowGeometry, .geometry]
+        //    (`name`, `semantic_nav`, `row_geometry`) plus historical `geometry` enum coverage.
+        let nonNonePaths: [RehearsalOpenConversationLookupPath] = [.name, .semanticNav, .rowGeometry, .geometry]
         for path in nonNonePaths {
             let hasRowSnapshot = path == .rowGeometry
+            let hasTabAnchors = path == .semanticNav || path == .rowGeometry
             for backTapped in [false, true] {
                 for landingBy in RehearsalOpenConversationLandingBy.allCases {
                     let diag = RehearsalOpenConversationDiagnostic(
                         navContainers: path == .semanticNav ? 1 : 0,
-                        inboxItems: path == .geometry ? 0 : 1,
-                        workbenchLinks: path == .geometry ? 0 : 1,
+                        inboxItems: hasTabAnchors ? 1 : 0,
+                        workbenchLinks: hasTabAnchors ? 1 : 0,
                         newInBar: 1,
                         newTotal: path == .rowGeometry ? 1 : (path == .geometry && !backTapped ? 1 : nil),
                         lookupPath: path,
@@ -846,11 +847,12 @@ struct RehearsalStepContractFixture {
         }
 
         // 3. Post-tap sheet failures (`center_tapped=true`, `plus_tap_returned=true`) across
-        //    `semantic_nav`, `row_geometry`, and historical `geometry`, all 8 coexistence
+        //    `name`, `semantic_nav`, `row_geometry`, and historical `geometry`, all 8 coexistence
         //    combinations of `(sheet_title_seen, sheet_error_seen, no_project_seen)`, every
         //    post-tap `last_unmet`, and `sheet_ready` in `{false, unknown}` (never `true` on fail).
         for path in nonNonePaths {
             let hasRowSnapshot = path == .rowGeometry
+            let hasTabAnchors = path == .semanticNav || path == .rowGeometry
             for mask in 0..<8 {
                 let titleSeen = (mask & 1) != 0
                 let errorSeen = (mask & 2) != 0
@@ -868,8 +870,8 @@ struct RehearsalStepContractFixture {
                 for gate in gates {
                     let diag = RehearsalOpenConversationDiagnostic(
                         navContainers: path == .semanticNav ? 1 : 0,
-                        inboxItems: path == .geometry ? 0 : 1,
-                        workbenchLinks: path == .geometry ? 0 : 1,
+                        inboxItems: hasTabAnchors ? 1 : 0,
+                        workbenchLinks: hasTabAnchors ? 1 : 0,
                         newInBar: 1,
                         newTotal: hasRowSnapshot ? 2 : nil,
                         lookupPath: path,
@@ -936,11 +938,12 @@ struct RehearsalStepContractFixture {
             }
             // Post-tap unsampled sheet timeout (`sheet_ready=unknown`, `last_unmet=none`) + max counts (9)
             for count in countSamples {
+                let isNamePath = path == .name
                 let diag = RehearsalOpenConversationDiagnostic(
-                    navContainers: count,
-                    inboxItems: count,
-                    workbenchLinks: count,
-                    newInBar: max(1, count),
+                    navContainers: isNamePath ? 0 : count,
+                    inboxItems: isNamePath ? 0 : count,
+                    workbenchLinks: isNamePath ? 0 : count,
+                    newInBar: isNamePath ? 1 : max(1, count),
                     newTotal: hasRowSnapshot ? max(1, count) : nil,
                     lookupPath: path,
                     centerTapped: true,

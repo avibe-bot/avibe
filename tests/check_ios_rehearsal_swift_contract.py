@@ -79,7 +79,7 @@ def verify(executable: Path) -> tuple[int, int]:
             raise ValueError("Swift fixture failed")
     if seen_steps != set(reader["STEPS"]) or count <= 2**15 or set(continued_prefixes) != {b"tabbar", b"composer"}:
         raise ValueError("Swift fixtures did not cover the expected step, fingerprint and continuation matrix")
-    if conversation_paths != {"semantic_nav", "row_geometry", "geometry", "none"} or conversation_contexts != {True, False}:
+    if conversation_paths != {"name", "semantic_nav", "row_geometry", "geometry", "none"} or conversation_contexts != {True, False}:
         raise ValueError("Swift fixtures must cover live and reserved conversation lookup paths, with and without a prior issue")
     if not {"invalid_window", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing"} <= geometry_cases:
         raise ValueError("Swift fixtures must distinguish every geometry failure")
