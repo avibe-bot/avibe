@@ -16,7 +16,9 @@
 // a link to it does).
 import '../../design/shell/storage';
 
+import { useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
+import { useNavigate } from 'react-router-dom';
 
 import '../../src/i18n';
 import '../../src/index.css';
@@ -54,6 +56,17 @@ const initialGroups = activity ? activityGroups(history, records) : [];
 installDesignNetwork();
 
 const base = `/api/sessions/${LAB_SESSION_ID}`;
+const SECOND_SESSION_ID = 'sesscrolllab02';
+const secondBase = `/api/sessions/${SECOND_SESSION_ID}`;
+const secondHistory = conversation(Math.min(count, 120)).map((message, index) => ({
+  ...message,
+  id: `msg2_${String(index + 1).padStart(5, '0')}`,
+  session_id: SECOND_SESSION_ID,
+  text: images
+    ? message.text.replace(/\/api\/media\/lab-img-(\d+)/g, '/api/media/lab2-img-$1')
+    : message.text.replace(/!\[[^\]]*\]\([^)]*\)/g, '(chart)'),
+}));
+const secondTail = secondHistory.slice(-PAGE);
 const latest = history[history.length - 1];
 const fixtures = chatFixtures({
   session: { id: LAB_SESSION_ID, title: 'Scroll lab' },
@@ -88,6 +101,28 @@ const fixtures = chatFixtures({
 const responses = apiResponses(fixtures);
 const bootstrap = responses[`${base}/bootstrap`] as Record<string, unknown>;
 responses[`${base}/bootstrap`] = { ...bootstrap, next_before_id: history.length > PAGE ? tail[0].id : null };
+const secondFixtures = chatFixtures({
+  session: { id: SECOND_SESSION_ID, title: 'Scroll lab 2' },
+  messages: secondTail,
+  ui: { show_agent_activity: activity },
+  activity: activity ? activityGroups(secondHistory, records) : [],
+  api: Object.fromEntries(
+    secondHistory.filter((m) => m.text.includes('/api/media/')).map((m) => {
+      const token = /\/api\/media\/([\w-]+)/.exec(m.text)![1];
+      return [`/api/media/${token}`, `/lab-media/${token}.svg`];
+    }),
+  ),
+});
+const secondResponses = apiResponses(secondFixtures);
+const secondBootstrap = secondResponses[`${secondBase}/bootstrap`] as Record<string, unknown>;
+responses[`${secondBase}/bootstrap`] = { ...secondBootstrap, next_before_id: secondHistory.length > PAGE ? secondTail[0].id : null };
+responses[secondBase] = secondResponses[secondBase];
+responses[`${secondBase}/turn-state`] = idleTurn;
+responses[`${secondBase}/activity`] = secondResponses[`${secondBase}/activity`];
+responses[`/api/show-pages/${SECOND_SESSION_ID}/access`] = secondResponses[`/api/show-pages/${SECOND_SESSION_ID}/access`];
+for (const [k, v] of Object.entries(secondResponses)) {
+  if (k.startsWith('/api/media/')) responses[k] = v;
+}
 designNetwork.setResponses(responses);
 
 // The turn as the server has it: what `/turn-state` and the bootstrap report always agree with the turn
@@ -108,7 +143,9 @@ const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200
 const designFetch = window.fetch;
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.href);
-  if (url.pathname === `${base}/bootstrap` && boot > 0) await new Promise((resolve) => setTimeout(resolve, boot));
+  if ((url.pathname === `${base}/bootstrap` || url.pathname === `${secondBase}/bootstrap`) && boot > 0) {
+    await new Promise((resolve) => setTimeout(resolve, boot));
+  }
   if (url.pathname === `${base}/turn-state`) turnStateReads += 1;
   if (url.pathname === `${base}/messages` && (init?.method ?? 'GET').toUpperCase() === 'POST') {
     // A sent message: the server's row for it, or a refusal.
@@ -188,6 +225,8 @@ declare global {
       reconnect(): void;
       /** The turn that wrote `replyId` leaves a settled execution-process group above it. */
       settle(replyId: string): void;
+      /** Navigate inside the router (e.g. switch to another chat while Transcript stays mounted). */
+      navigate(to: string): void;
       history: WorkbenchMessage[];
     };
   }
@@ -203,8 +242,21 @@ const deliver = (row: WorkbenchMessage) => {
     source.dispatchEvent(new MessageEvent('message.new', { data: JSON.stringify({ type: 'message.new', data: row }) }));
   }
 };
+let navigateTo: ((to: string) => void) | null = null;
+export function NavigationBridge() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    navigateTo = (to: string) => navigate(to);
+    return () => { navigateTo = null; };
+  }, [navigate]);
+  return null;
+}
+
 window.__scrollLab = Object.assign(recorder, {
   history,
+  navigate(to: string) {
+    navigateTo?.(to);
+  },
   push(text?: string, author?: 'user' | 'agent') {
     const next = messageAt(history.length);
     const by = author === 'user'
@@ -269,10 +321,16 @@ window.__scrollLab = Object.assign(recorder, {
 // record=1: record from the first frame, to see how the chat opens.
 if (params.get('record') === '1') recorder.start();
 
+const routeSearch = new URLSearchParams();
+if (params.get('msg')) routeSearch.set('msg', params.get('msg')!);
+if (params.get('from')) routeSearch.set('from', params.get('from')!);
+const routeQuery = routeSearch.toString();
+
 const Phone = chatPhone;
 createRoot(document.getElementById('root')!).render(
   <div className="h-dvh">
-    <DesignShell fixtures={fixtures} route={`/chat/${LAB_SESSION_ID}${params.get('msg') ? `?msg=${params.get('msg')}` : ''}`}>
+    <DesignShell fixtures={fixtures} route={`/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}>
+      <NavigationBridge />
       <Phone />
     </DesignShell>
   </div>,
