@@ -440,8 +440,8 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert build.get("needs") == "changes"
     assert set(jobs["unit-tests"]["needs"]) == {
         "changes", "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
-        "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke",
-        "desktop-shell", "ruff",
+        "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "macos-native-checks",
+        "manifest-consistency", "python-smoke", "desktop-shell", "ruff",
         "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper", "rehearsal-contract",
     }
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
@@ -1382,7 +1382,7 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     smoke_steps = {step["name"]: step for step in smoke["steps"] if "name" in step}
     assert "if" not in smoke_steps["Run Windows installer smoke test"]
     assert jobs["windows-install-smoke"]["needs"] == [
-        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos",
+        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "macos-native-checks",
         "windows-agent", "windows-model-hub", "windows-control-ipc",
     ]
     assert jobs["windows-install-smoke"]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
@@ -1391,6 +1391,7 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
 def test_install_suites_run_independently_without_losing_checks() -> None:
     jobs = _jobs()
     shards = jobs["install-upgrade-shards"]
+    macos = jobs["macos-native-checks"]
     assert shards["strategy"]["fail-fast"] is False
     suites = shards["strategy"]["matrix"]["suite"]
     assert len(suites) == len(set(suites)) == 1
@@ -1398,8 +1399,9 @@ def test_install_suites_run_independently_without_losing_checks() -> None:
     assert not shards.get("continue-on-error")
     assert all(not step.get("continue-on-error") for step in shards["steps"])
     steps = {step["name"]: step for step in shards["steps"] if "name" in step}
-    safety = steps["Verify Python 3.15 acceptance harness isolation on macOS"]
-    assert safety["if"] == "runner.os == 'macOS'"
+    macos_steps = {step["name"]: step for step in macos["steps"] if "name" in step}
+    safety = macos_steps["Verify Python 3.15 acceptance harness isolation on macOS"]
+    assert safety["if"] == "matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'"
     assert "pytest -q tests/test_python315_install_regression.py" in safety["run"]
     assert not steps["Install package and test dependencies"].get("if")
     test_steps = [steps["Run install and upgrade regressions"]]
@@ -1416,11 +1418,16 @@ def test_install_suites_run_independently_without_losing_checks() -> None:
     ):
         assert test_file in test_steps[0]["run"]
     assert "docker info" in test_steps[0]["run"]
-    assert shards["strategy"]["matrix"]["runner"] == ["ubuntu-latest", "macos-15"]
+    assert shards["strategy"]["matrix"]["runner"] == ["ubuntu-latest"]
     acceptance = steps["Verify Python 3.15 locked install and public 3.2.5 upgrade"]
     assert not acceptance.get("if") and not acceptance.get("continue-on-error")
     assert "scripts/python315_install_regression.py" in acceptance["run"]
     assert any(step.get("with", {}).get("python-version") == "3.15" for step in shards["steps"])
+    macos_acceptance = macos_steps["Verify Python 3.15 locked install and public 3.2.5 upgrade"]
+    assert macos_acceptance["if"] == "matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'"
+    assert not macos_acceptance.get("continue-on-error")
+    assert "scripts/python315_install_regression.py" in macos_acceptance["run"]
+    assert any(step.get("with", {}).get("python-version") == "3.15" for step in macos["steps"])
     windows = jobs["windows-install-smoke-runners"]
     windows_acceptance = next(step for step in windows["steps"] if step.get("name") == acceptance["name"])
     matrix = windows["strategy"]["matrix"]
@@ -1437,7 +1444,7 @@ def test_install_suites_run_independently_without_losing_checks() -> None:
     assert not native.get("if") and not native.get("continue-on-error")
     assert "-m scripts.windows_launcher_upgrade_regression --wheel $wheel" in native["run"]
     assert "$LASTEXITCODE -ne 0" in native["run"]
-    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards"]
+    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards", "macos-native-checks"]
 
 
 def test_distribution_contracts_consume_same_run_artifacts_without_fencing_other_installers() -> None:
@@ -1479,12 +1486,12 @@ def test_distribution_contracts_consume_same_run_artifacts_without_fencing_other
     assert 'AVIBE_CORE_SDIST="$(ls dist/avibe_os-*.tar.gz)"' in contracts["run"]
     assert "pytest tests/test_distribution_artifacts.py -v -ra" in contracts["run"]
     assert not contracts.get("continue-on-error")
-    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards"]
+    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards", "macos-native-checks"]
     assert jobs["windows-install-smoke-runners"]["needs"] == ["changes", "build-linux-artifacts"]
     # Branch protection requires `windows-install-smoke`; the per-runner matrix
     # reports under other names, so the required name gates on all of them.
     assert jobs["windows-install-smoke"]["needs"] == [
-        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos",
+        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "macos-native-checks",
         "windows-agent", "windows-model-hub", "windows-control-ipc",
     ]
     assert jobs["windows-install-smoke"]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
@@ -1786,6 +1793,7 @@ WEB_FETCH_TESTS = (
 @pytest.mark.parametrize("workflow,job_name,python_key", [
     ("web-fetch-runtime.yml", "runtime", "${{ matrix.label }}"),
     ("lint.yml", "model-hub-lifecycle-native", "py3.12-${{ matrix.python_arch }}"),
+    ("lint.yml", "macos-native-checks", "py3.12-${{ matrix.target }}"),
 ])
 def test_native_dependency_downloads_are_cached_and_bounded(workflow, job_name, python_key) -> None:
     job = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"][job_name]
@@ -1818,13 +1826,28 @@ def test_web_fetch_runtime_verifies_every_python_in_its_own_interpreter(tmp_path
     """One ubuntu job covers all five Pythons; every version runs, and each failure names its version."""
     job = yaml.safe_load((ROOT / ".github/workflows/web-fetch-runtime.yml").read_text())["jobs"]["runtime"]
     calls = _jobs()
-    legs = [leg for name in ("web-fetch-runtime", "web-fetch-macos") for leg in json.loads(calls[name]["with"]["platforms"])]
+    legs = json.loads(calls["web-fetch-runtime"]["with"]["platforms"])
+    assert "web-fetch-macos" not in calls
     assert job["strategy"]["fail-fast"] is False
     assert [leg["os"] for leg in legs].count("ubuntu-latest") == 1
     assert {(leg["os"], version) for leg in legs for version in leg["python"].split()} == {
         *(("ubuntu-latest", version) for version in ("3.10", "3.11", "3.12", "3.13", "3.14")),
-        *((runner, "3.12") for runner in ("ubuntu-24.04-arm", "macos-15-intel", "macos-15", "windows-latest")),
+        *((runner, "3.12") for runner in ("ubuntu-24.04-arm", "windows-latest")),
     }
+    macos_job = calls["macos-native-checks"]
+    assert macos_job["strategy"]["fail-fast"] is False
+    assert macos_job["runs-on"] == '${{ fromJSON(\'{"macos-15":"macos-15","macos-15-intel":"macos-15-intel"}\')[matrix.target] }}'
+    macos_web_fetch = next(
+        s for s in macos_job["steps"]
+        if s.get("name") == "Verify native resources, pinned transports and disposable workers offline"
+    )
+    assert macos_web_fetch["if"] == "fromJSON(needs.changes.outputs.macos_native_checks)['web_fetch'] == 'run'"
+    assert "--require-hashes --only-binary=:all: --no-binary claude-agent-sdk --no-binary http-ece" in macos_web_fetch["run"]
+    assert pytest_commands(ROOT / ".github/workflows/lint.yml")["macos-native-checks"].count((
+        "tests/test_model_hub_fetch_policy.py", "tests/test_model_hub_fetch_transport.py",
+        "tests/test_model_hub_fetch_tls.py", "tests/test_model_hub_local_fetch.py",
+        "tests/test_desktop_runtime_bundle_builder.py", "-k", "not packaged_cli_survives",
+    )) == 1
     step, = [step for step in job["steps"] if "PYTHON_VERSIONS" in step.get("env", {})]
     assert step["env"]["PYTHON_VERSIONS"] == "${{ matrix.python }}"
     # The evidence gate reads what this job selects from the workflow text.
@@ -2772,6 +2795,7 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
     } <= editable_jobs
     assert {
         ("lint.yml", "install-upgrade-shards"),
+        ("lint.yml", "macos-native-checks"),
         ("lint.yml", "windows-model-hub"),
         ("lint.yml", "windows-control-ipc"),
     } <= wheel_test_jobs

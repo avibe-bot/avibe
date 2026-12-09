@@ -757,3 +757,13 @@ def test_unit_shard_rollup_rejects_missing_duplicate_non_canonical_and_empty_art
         plan=plan,
     )
     assert len(problems) == 1 and "duplicate ['0']" in problems[0] and "missing ['23']" in problems[0]
+
+
+def test_macos_native_checks_matrix_size_tracks_active_targets() -> None:
+    from scripts.ci_scenario_evidence import matrix_size, workflow_jobs
+
+    job = workflow_jobs(WORKFLOWS / LINT_WORKFLOW)["macos-native-checks"]
+    assert matrix_size(job, mode="MASTER_FULL") == 2
+    assert matrix_size(job, mode="PR", outputs={"macos_native_targets": json.dumps(["macos-15"])}) == 1
+    assert matrix_size(job, mode="PR", outputs={"macos_native_targets": json.dumps(["macos-15", "macos-15-intel"])}) == 2
+    assert matrix_size(job, mode="PR", outputs={"macos_native_targets": json.dumps([])}) == 0
