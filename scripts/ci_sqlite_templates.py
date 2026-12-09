@@ -15,6 +15,7 @@ migrations once per test file.
 from __future__ import annotations
 
 from contextlib import closing
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -78,11 +79,21 @@ def _isolate_builder_home(home: Path) -> None:
     )
 
 
+def _load_seed_empty_predecessor(registry_positions_file: Path):
+    spec = importlib.util.spec_from_file_location("_avibe_ci_registry_positions", registry_positions_file)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load spec for {registry_positions_file}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.seed_empty_predecessor
+
+
 def build_templates(out_dir: Path, *, repo_root: Path | None = None) -> dict[str, object]:
     """Build read-only state, schema, and (when available) precut SQLite templates."""
     root = (repo_root if repo_root is not None else Path.cwd()).resolve()
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
+    root_str = str(root)
+    # Prepend repo root ahead of site-packages even if already present later in sys.path.
+    sys.path[:] = [root_str, *(entry for entry in sys.path if entry != root_str)]
 
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -106,9 +117,12 @@ def build_templates(out_dir: Path, *, repo_root: Path | None = None) -> dict[str
         if not heads:
             raise RuntimeError("Alembic migration graph has no heads")
 
-        state_dest = out_dir / "state.sqlite"
-        schema_dest = out_dir / "schema.sqlite"
-        precut_dest = out_dir / "precut.sqlite"
+        # Keep natural filenames (`vibe.sqlite`, `empty.sqlite`) matching conftest.py's local templates.
+        state_dest = out_dir / "state" / "vibe.sqlite"
+        schema_dest = out_dir / "schema" / "empty.sqlite"
+        precut_dest = out_dir / "precut" / "vibe.sqlite"
+        for dest in (state_dest, schema_dest, precut_dest):
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -139,7 +153,7 @@ def build_templates(out_dir: Path, *, repo_root: Path | None = None) -> dict[str
             precut_path_str: str | None = None
             registry_positions_file = root / "tests" / "fixtures" / "registry_positions.py"
             if registry_positions_file.is_file():
-                from tests.fixtures.registry_positions import seed_empty_predecessor
+                seed_empty_predecessor = _load_seed_empty_predecessor(registry_positions_file)
 
                 precut_root = build_root / "precut-template"
                 precut_built = precut_root / "state" / "vibe.sqlite"

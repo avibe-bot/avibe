@@ -22,8 +22,25 @@ def tagged_device_seed(tmp_path_factory):
     root = tmp_path_factory.mktemp('release-device-seed')
     tree_dir: Path | None = None
 
-    def _release_tree() -> Path:
+    def _release_tree(base: Path, *, shared: bool) -> Path:
         nonlocal tree_dir
+        if shared:
+            entry = base / 'release'
+            ready = base / 'release.ready'
+            if not (ready.is_file() and entry.is_dir()):
+                with _shard_seed_lock(base / 'release.lock'):
+                    if not (ready.is_file() and entry.is_dir()):
+                        staging = Path(tempfile.mkdtemp(prefix='.tmp-release-', dir=base))
+                        try:
+                            source('v3.2.10', staging, 'tests/test_device_health_cleanup.py', 'tests/test_device_health_clear.py',
+                                   required_sha='d65d94d61e15d8dc06d8971f85c49be150318d04')
+                            shutil.rmtree(entry, ignore_errors=True)
+                            staging.rename(entry)
+                            ready.write_text('ok\n', encoding='utf-8')
+                        except BaseException:
+                            shutil.rmtree(staging, ignore_errors=True)
+                            raise
+            return entry
         if tree_dir is None:
             tree = root / 'release'
             tree.mkdir()
@@ -32,10 +49,10 @@ def tagged_device_seed(tmp_path_factory):
             tree_dir = tree
         return tree_dir
 
-    def _build_phase(home: Path, phase: str) -> Path:
+    def _build_phase(home: Path, phase: str, release_tree: Path) -> Path:
         home = home.resolve()
         home.mkdir(mode=0o700, exist_ok=True)
-        run_phone(_release_tree(), home, phase)  # tagged writer exits before copying
+        run_phone(release_tree, home, phase)  # tagged writer exits before copying
         instance = home / 'instance'
         with closing(sqlite3.connect((instance / 'state/vibe.sqlite').as_uri() + '?mode=ro', uri=True)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261130_0104',)]
@@ -48,8 +65,11 @@ def tagged_device_seed(tmp_path_factory):
                          'cancelled-callback', 'pair-expired-catalog', 'auth-personal-email', 'auth-personal-subject',
                          'auth-organization-email', 'auth-organization-subject')
         # Immutable pre-move v3.2.10 seeds (never paired DBs) can be shared across lanes in one shard.
+        # Keep the pinned sibling ``release`` tree beside every shared phase so consumers deriving
+        # ``seed(phase).parent.parent / 'release'`` (e.g. ``device_cleanup_home.py``) always find it.
         shared_root = _shared_seed_cache_root('tagged-v3.2.10-d65d94d61e15')
         if shared_root is not None:
+            release_tree = _release_tree(shared_root, shared=True)
             entry = shared_root / phase
             ready = shared_root / f'{phase}.ready'
             if not (ready.is_file() and (entry / 'instance').is_dir()):
@@ -57,7 +77,7 @@ def tagged_device_seed(tmp_path_factory):
                     if not (ready.is_file() and (entry / 'instance').is_dir()):
                         staging = Path(tempfile.mkdtemp(prefix=f'.tmp-{phase}-', dir=shared_root))
                         try:
-                            _build_phase(staging, phase)
+                            _build_phase(staging, phase, release_tree)
                             shutil.rmtree(entry, ignore_errors=True)
                             staging.rename(entry)
                             ready.write_text('ok\n', encoding='utf-8')
@@ -65,7 +85,7 @@ def tagged_device_seed(tmp_path_factory):
                             shutil.rmtree(staging, ignore_errors=True)
                             raise
             return entry / 'instance'
-        return _build_phase(root / phase, phase)
+        return _build_phase(root / phase, phase, _release_tree(root, shared=False))
 
     return seed
 

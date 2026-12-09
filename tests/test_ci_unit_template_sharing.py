@@ -405,3 +405,56 @@ def test_subfile_splitting_fails_shard_on_any_batch_failure_and_handles_sparse_b
     assert sparse_result.stdout.count("tests/test_sparse.py") >= 4
     assert "  tests/test_sparse.py\n" not in sparse_result.stdout
     assert sparse_result.stdout.count("  tests/test_all_integration.py\n") == 1
+
+
+def test_shared_tagged_device_seed_preserves_sibling_release_tree(tmp_path: Path, monkeypatch) -> None:
+    """Shared tagged_device_seed keeps the pinned sibling ``release`` tree for device_cleanup_home consumers."""
+    cache_dir = tmp_path / "released-seeds"
+    cache_dir.mkdir()
+    monkeypatch.setenv("AVIBE_CI_RELEASED_SEED_CACHE_DIR", str(cache_dir))
+
+    probe = tmp_path / "test_sibling_release_tree.py"
+    probe.write_text(
+        "def test_release_sibling(tagged_device_seed):\n"
+        "    empty = tagged_device_seed('empty-file')\n"
+        "    tree = empty.parent.parent / 'release'\n"
+        "    assert tree.is_dir()\n"
+        "    assert (tree / 'storage' / 'mobile_store.py').is_file()\n",
+        encoding="utf-8",
+    )
+    child_env = {
+        **{k: v for k, v in os.environ.items() if k != "AVIBE_CI_JUNIT_DIR"},
+        "AVIBE_CI_RELEASED_SEED_CACHE_DIR": str(cache_dir),
+        "PYTEST_ADDOPTS": "",
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(probe),
+            "-c",
+            str(ROOT / "pyproject.toml"),
+            "--rootdir",
+            str(ROOT),
+            "--confcutdir",
+            str(ROOT),
+            "-o",
+            "addopts=",
+            "-p",
+            "tests.conftest",
+            "-p",
+            "no:randomly",
+            "--basetemp",
+            str(tmp_path / "pytest-tmp"),
+            "-q",
+        ],
+        cwd=ROOT,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+

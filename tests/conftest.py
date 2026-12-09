@@ -469,9 +469,9 @@ def _seed_absent_sqlite_database(template: Path, target: Path) -> None:
     with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", delete=False) as tmp:
         staged = Path(tmp.name)
     try:
-        # Copy bytes only (never copy2): shared CI templates are 0o444 read-only,
-        # while staged is a fresh private 0o600 file owned by this test.
-        shutil.copyfile(template, staged)
+        shutil.copy2(template, staged)
+        # Shared CI templates are 0o444 read-only; restore private writable mode on this test's clone.
+        os.chmod(staged, 0o600)
         # Other openers don't take the fixture's lock. Even an atomic rename
         # can replace their live DB with a different inode under the same WAL.
         try:
