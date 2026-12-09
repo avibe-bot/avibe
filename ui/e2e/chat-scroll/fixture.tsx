@@ -47,6 +47,7 @@ const records = params.get('records') === '1';
 const activityDelay = Number(params.get('activityDelay') ?? 0);
 const recordsRepeat = Math.max(1, Number(params.get('recordsRepeat') ?? 1));
 const initialUnreadCount = Math.max(0, Number(params.get('unread') ?? 0));
+const aroundDelay = Math.max(0, Number(params.get('aroundDelay') ?? 0));
 const longReply = params.get('longReply') === '1';
 const shortReplies = params.get('short') === '1';
 const viewerMode = params.get('viewer') === '1';
@@ -228,6 +229,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const limit = Number(url.searchParams.get('limit') ?? PAGE);
   if (around) {
     aroundReads += 1;
+    if (aroundDelay > 0) await new Promise((resolve) => setTimeout(resolve, aroundDelay));
     const idx = history.findIndex((m) => m.id === around);
     if (idx < 0) return json({ messages: [], next_after_id: null, next_before_id: null });
     const half = Math.floor(limit / 2);

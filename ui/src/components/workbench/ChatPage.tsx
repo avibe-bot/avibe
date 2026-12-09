@@ -747,6 +747,11 @@ export const ChatPage: React.FC = () => {
   const [unreadJumpTarget, setUnreadJumpTarget] = useState<string | null>(null);
   const [unreadJumpLoading, setUnreadJumpLoading] = useState(false);
   const unreadJumpGenerationRef = useRef(0);
+  const cancelPendingUnreadJump = useCallback(() => {
+    unreadJumpGenerationRef.current += 1;
+    setUnreadJumpTarget(null);
+    setUnreadJumpLoading(false);
+  }, []);
   // The route whose failed bootstrap said the chat is gone or not readable.
   const [unavailableSessionId, setUnavailableSessionId] = useState<string | null>(null);
   // Ask Vibey (desktop shell) puts a selection into this composer. Unlike the
@@ -1915,9 +1920,10 @@ export const ChatPage: React.FC = () => {
     async (options?: ReloadLatestWindowOptions): Promise<boolean> => {
       if (!sessionId) return false;
       // Non-Find callers (Jump to latest, send, retry, deep-link) take ownership of the
-      // live tail: retire any pending Find around_id or restore work immediately.
+      // live tail: retire any pending Find or unread around_id work immediately.
       if (!options?.isCancelled) {
         cancelFindForSendRef.current?.();
+        cancelPendingUnreadJump();
       }
       const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
       try {
@@ -1944,7 +1950,7 @@ export const ChatPage: React.FC = () => {
         return false;
       }
     },
-    [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead],
+    [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead, cancelPendingUnreadJump],
   );
 
   const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
@@ -2817,9 +2823,10 @@ export const ChatPage: React.FC = () => {
       // feature; the backend enqueues it (202) instead of refusing.
       const ready = (attachments ?? []).filter((a) => a.status === 'ready');
       if (!sessionId || (!text.trim() && ready.length === 0)) return;
-      // Retire any pending Find navigation or close-time restore at the shared send
+      // Retire any pending Find or unread navigation at the shared send
       // boundary (covering composer submit, quick-reply clicks, and voice sends).
       cancelFindForSendRef.current?.();
+      cancelPendingUnreadJump();
       const refs = references ?? [];
       const content =
         ready.length > 0 || refs.length > 0
@@ -3095,6 +3102,7 @@ export const ChatPage: React.FC = () => {
       sessionId,
       api,
       cancelPendingDraftSave,
+      cancelPendingUnreadJump,
       appendMessage,
       addPendingSend,
       movePendingSend,
@@ -3559,8 +3567,9 @@ export const ChatPage: React.FC = () => {
       setSearchParams(next, { replace: true });
     };
 
-    // Deep-link jump takes ownership of the transcript: retire any pending Find navigation.
+    // Deep-link jump takes ownership of the transcript: retire any pending Find or unread navigation.
     cancelFindForSendRef.current?.();
+    cancelPendingUnreadJump();
 
     // A notification tap (?from=notification) always lands on the latest
     // message and stays pinned to the tail, even when newer rows arrived after
@@ -3667,7 +3676,7 @@ export const ChatPage: React.FC = () => {
     // window is dropped and ``?msg`` stays unhandled (Codex P2). The closure
     // still reads ``session`` for the ``!session`` / ``session.id !== sessionId``
     // readiness checks; it only needs to re-run when the id changes.
-  }, [api, deepLinkMessageId, loading, openedFromNotification, selectChatView, session?.id, sessionId, setSearchParams, startHighlight, isChatSnapshotPainted, reloadLatestMessages]);
+  }, [api, cancelPendingUnreadJump, deepLinkMessageId, loading, openedFromNotification, selectChatView, session?.id, sessionId, setSearchParams, startHighlight, isChatSnapshotPainted, reloadLatestMessages]);
 
   // Re-arm the jump guard once ``?msg=`` is gone. ``clearParam`` (above) nulls
   // the param after handling, so without this re-selecting the SAME search hit
@@ -4384,7 +4393,10 @@ export const ChatPage: React.FC = () => {
           onLoadOlder={loadOlderMessages}
           needsLatestReload={historicalWindow}
           onReloadLatest={reloadLatestMessages}
-          onJumpToLatest={chatFind.clearSavedReadingPosition}
+          onJumpToLatest={() => {
+            chatFind.clearSavedReadingPosition();
+            cancelPendingUnreadJump();
+          }}
           jumpTarget={jumpTarget}
           onJumpHandled={() => setJumpTarget(null)}
           unreadDividerMessageId={visitUnread?.sessionId === sessionId ? visitUnread.firstUnreadMessageId : null}
@@ -6521,9 +6533,6 @@ export const Transcript: React.FC<TranscriptProps> = ({
     setFollowingTail(true);
     anchorRef.current = null;
     setShowJump(false);
-    unreadChipDismissedRef.current = false;
-    unreadChipEvaluatedForRef.current = null;
-    setUnreadChipVisible(false);
   }, [setFollowingTail]);
 
   // The reader sent a message: it is the last row, so follow the tail to it,
