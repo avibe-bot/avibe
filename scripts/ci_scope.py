@@ -406,6 +406,116 @@ def validate_unit_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -
     return problems
 
 
+UI_FULL_SHARD_COUNT = 3
+
+
+def ui_test_shards(
+    portfolio: bool = False,
+    *,
+    mode: str | None = None,
+    ui_tia_mode: str = "full",
+) -> list[int]:
+    if ui_tia_mode not in ("full", "selected"):
+        raise ValueError(f"Unsupported UI TIA mode: {ui_tia_mode!r}")
+    if ui_tia_mode == "selected":
+        if mode is not None and mode != "PR":
+            raise ValueError(f"Selected UI TIA mode is only valid for PR, not {mode}")
+        if not portfolio:
+            raise ValueError("Selected UI TIA mode requires portfolio PR mode")
+        return [1]
+    if mode is not None and mode not in MODES:
+        raise ValueError(f"Unsupported matrix mode: {mode}")
+    return list(range(1, UI_FULL_SHARD_COUNT + 1))
+
+
+def validate_ui_test_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -> list[str]:
+    """Reject missing, duplicate, forged, or miscounted UI Vitest matrix outputs."""
+    from scripts.ci_ui_vitest_tia import (
+        MAX_UI_SELECTED_FILES,
+        is_safe_vitest_cli_filter,
+        is_ui_vitest_path,
+    )
+
+    problems: list[str] = []
+    if mode != "PR" and portfolio:
+        problems.append(f"portfolio UI test matrix is only valid for PR, not {mode}")
+
+    raw_mode = outputs.get("ui_test_mode", "")
+    raw_selected = outputs.get("ui_test_selected_files", "")
+    if raw_mode in ("full", "selected"):
+        ui_tia_mode = raw_mode
+    else:
+        problems.append(f"ui_test_mode is missing or invalid: {raw_mode!r}")
+        ui_tia_mode = "full"
+
+    if ui_tia_mode == "selected":
+        if mode != "PR" or not portfolio:
+            problems.append(f"ui_test_mode='selected' is only valid for portfolio PRs, not {mode}")
+            expected_shards = ui_test_shards(False, mode=mode)
+        else:
+            expected_shards = ui_test_shards(True, mode="PR", ui_tia_mode="selected")
+        try:
+            selected_files = json.loads(raw_selected)
+        except (TypeError, ValueError):
+            problems.append("ui_test_selected_files output is missing or invalid JSON for selected UI TIA mode")
+        else:
+            if (
+                not isinstance(selected_files, list)
+                or not selected_files
+                or any(not isinstance(item, str) for item in selected_files)
+            ):
+                problems.append(
+                    f"ui_test_selected_files must be a non-empty list of paths: {selected_files!r}"
+                )
+            else:
+                if len(selected_files) > MAX_UI_SELECTED_FILES:
+                    problems.append(
+                        f"ui_test_selected_files exceeds cap ({len(selected_files)} > {MAX_UI_SELECTED_FILES})"
+                    )
+                if len(set(selected_files)) != len(selected_files):
+                    problems.append("ui_test_selected_files contains duplicate path(s)")
+                invalid_paths = [
+                    item
+                    for item in selected_files
+                    if not (is_ui_vitest_path(item) and is_safe_vitest_cli_filter(item))
+                ]
+                if invalid_paths:
+                    problems.append(
+                        f"ui_test_selected_files contains invalid UI Vitest path(s): {invalid_paths[:5]!r}"
+                    )
+    else:
+        expected_shards = ui_test_shards(portfolio if mode == "PR" else False, mode=mode)
+        if raw_selected not in ("", None):
+            try:
+                parsed_selected = json.loads(raw_selected)
+            except (TypeError, ValueError):
+                problems.append("ui_test_selected_files is invalid JSON when ui_test_mode is full")
+            else:
+                if parsed_selected != []:
+                    problems.append("ui_test_selected_files must be empty when ui_test_mode is full")
+
+    try:
+        shards = json.loads(outputs.get("ui_test_shards", ""))
+    except (TypeError, ValueError):
+        problems.append("ui_test_shards output is missing or invalid JSON")
+    else:
+        if not isinstance(shards, list) or any(type(item) is not int for item in shards):
+            problems.append(f"ui_test_shards is invalid: {shards!r}")
+        else:
+            duplicates = sorted({item for item in shards if shards.count(item) > 1})
+            missing = sorted(set(expected_shards) - set(shards))
+            extra = sorted(set(shards) - set(expected_shards))
+            if duplicates:
+                problems.append(f"ui_test_shards contains duplicate shard(s): {duplicates}")
+            if missing:
+                problems.append(f"ui_test_shards is missing shard(s): {missing}")
+            if extra:
+                problems.append(f"ui_test_shards contains unexpected shard(s): {extra}")
+            if not (duplicates or missing or extra) and shards != expected_shards:
+                problems.append(f"ui_test_shards order mismatch: {shards!r}; expected {expected_shards!r}")
+    return problems
+
+
 def mode_for_event(event_name: str, ref: str) -> str:
     if event_name == "pull_request":
         return "PR"
@@ -456,6 +566,15 @@ def check_gate(gate: str, needs: dict, *, event_name: str, ref: str) -> list[str
         outputs = needs["changes"].get("outputs", {})
         problems.extend(
             validate_unit_matrix(
+                outputs,
+                mode=plan["mode"],
+                portfolio=outputs.get("portfolio") == "true",
+            )
+        )
+    if "ui-tests" in jobs and plan["jobs"]["ui-tests"] == "run":
+        outputs = needs["changes"].get("outputs", {})
+        problems.extend(
+            validate_ui_test_matrix(
                 outputs,
                 mode=plan["mode"],
                 portfolio=outputs.get("portfolio") == "true",
@@ -597,6 +716,16 @@ def main() -> int:
             if tia.mode == "selected"
             else ""
         )
+        from scripts.ci_ui_vitest_tia import select_ui_vitest_tests
+        ui_tia = select_ui_vitest_tests(
+            mode=mode,
+            portfolio=portfolio,
+            ui_tests_job_route=dispatch['ui-tests'],
+            scope=scope,
+            repo_root=Path.cwd(),
+        )
+        ui_shards = ui_test_shards(portfolio, mode=mode, ui_tia_mode=ui_tia.mode)
+        ui_selected_files = json.dumps(list(ui_tia.selected_files), separators=(",", ":"))
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
@@ -606,6 +735,11 @@ def main() -> int:
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
                 stream.write(f"unit_tia_mode={tia.mode}\nunit_tia_files={tia_files}\n")
+                stream.write(
+                    f"ui_test_mode={ui_tia.mode}\n"
+                    f"ui_test_shards={json.dumps(ui_shards)}\n"
+                    f"ui_test_selected_files={ui_selected_files}\n"
+                )
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
                 stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
@@ -618,6 +752,7 @@ def main() -> int:
             + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items())
             + f"\n- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
             + f"- `unit_tia`: **{tia.mode}** ({tia.reason})\n"
+            + f"- `ui_test_tia`: **{ui_tia.mode}** ({ui_tia.reason})\n"
         )
         if scope:
             summary += f"\n{scope.reason}\n"

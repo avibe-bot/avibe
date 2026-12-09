@@ -475,12 +475,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     shared = "\n".join(step["run"] for step in ui_check_steps).splitlines()
     assert "npm ci" in shared
     vitest = jobs["ui-tests"]
-    shards = vitest["strategy"]["matrix"]["shard"]
-    assert shards == list(range(1, len(shards) + 1)) and len(shards) == 3
+    assert vitest["strategy"]["matrix"]["shard"] == "${{ fromJSON(needs.changes.outputs.ui_test_shards) }}"
+    changes_outputs = jobs["changes"]["outputs"]
+    assert changes_outputs["ui_test_mode"] == "${{ steps.scope.outputs.ui_test_mode }}"
+    assert changes_outputs["ui_test_shards"] == "${{ steps.scope.outputs.ui_test_shards }}"
+    assert changes_outputs["ui_test_selected_files"] == "${{ steps.scope.outputs.ui_test_selected_files }}"
     assert not vitest["strategy"]["fail-fast"] and not vitest.get("continue-on-error")
     assert "ui-tests" in jobs["fast-gate"]["needs"]
     assert all(not step.get("if") and not step.get("continue-on-error") for step in vitest["steps"])
-    test_commands = [line for step in vitest["steps"] for line in step.get("run", "").splitlines()]
+    test_commands = [line.strip() for step in vitest["steps"] for line in step.get("run", "").splitlines()]
     check_commands = shared + test_commands
     build_commands = "\n".join(step["run"] for step in build_steps).splitlines()
     for command in (
