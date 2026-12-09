@@ -617,6 +617,7 @@ def _run_migrations_locked(
     binding = _migration_binding(target_db, cfg)
     if binding is not None:
         cfg.attributes['empty_move_binding'] = binding
+    _configure_fresh_empty_database(target_db, binding=binding)
     try:
         command.upgrade(cfg, decision.effective_revision)
         sealed = cfg.attributes.pop('empty_move_record', None)
@@ -763,8 +764,37 @@ def _migration_binding(path: Path, cfg: Config | None) -> RegistryBinding | None
     return binding
 
 
-def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sqlite3.Connection:
-    return binding.open_writer(sqlite3.connect) if binding is not None else sqlite3.connect(path)
+def _open_existing_for_write(
+    path: Path, binding: RegistryBinding | None, *, allow_create: bool = False
+) -> sqlite3.Connection:
+    if binding is not None:
+        return binding.open_writer(sqlite3.connect, allow_create=allow_create)
+    if allow_create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(path)
+
+
+def _configure_fresh_empty_database(
+    target_db: Path, *, binding: RegistryBinding | None
+) -> None:
+    """Default brand-new empty SQLite databases to ``auto_vacuum = INCREMENTAL``.
+
+    SQLite only accepts ``PRAGMA auto_vacuum = INCREMENTAL`` without a full
+    ``VACUUM`` before page 1 is written (``page_count == 0``), and persists the
+    header once ``PRAGMA journal_mode = WAL`` writes page 1. Pre-existing
+    non-empty databases are never touched here.
+    """
+    try:
+        size = target_db.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if size != 0:
+        return
+    with closing(_open_existing_for_write(target_db, binding, allow_create=True)) as conn:
+        page_count_row = conn.execute("PRAGMA page_count").fetchone()
+        if page_count_row is not None and int(page_count_row[0] or 0) == 0:
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            conn.execute("PRAGMA journal_mode = WAL")
 
 
 def preflight_database(
