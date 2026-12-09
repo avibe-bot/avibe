@@ -93,7 +93,7 @@
     "cmdk": "^1.1.1",
     "docx-preview": "^0.4.1",
     "dompurify": "3.5.1",
-    "framer-motion": "^14.14.0",
+    "framer-motion": "^15.0.1",
     "frimousse": "^0.4.0",
     "i18next": "^26.7.2",
     "i18next-browser-languagedetector": "^8.3.1",
