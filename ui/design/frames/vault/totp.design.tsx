@@ -1,45 +1,57 @@
-// Proposed design frames for Vault TOTP 2FA codes (Step 2 of the Vault import + TOTP roadmap).
-// Covers creation (Base32 / otpauth:// / QR + live preview), inventory chip & row menu,
-// Standard on-demand code view, Protected sandbox live view, and Agent `vibe vault totp` approval.
-import { Clock, KeyRound } from 'lucide-react';
-
+// Approved design frames for Vault TOTP 2FA codes (owner decision 2026-12-10).
+// Draws inventory rows and row menu directly through the shipped VaultsPage using inert proposal slots.
+import type { VaultSecret } from '@/context/ApiContext';
 import { VaultsPage } from '@/components/workbench/VaultsPage';
 
 import { frames } from '../../frame';
 import {
-  TotpApprovalDialogBody,
-  TotpCreateForm,
-  TotpDialogFrame,
-  TotpInventoryWithMenu,
+  TotpApprovalDialog,
+  TotpCreateDialog,
+  TotpFieldChip,
   TotpRevealProtectedSandbox,
-  TotpRevealStandardBody,
+  TotpRevealStandardDialog,
+  TotpRowMenuItem,
 } from '../../kit/vault-totp';
 import { consolePage, phoneShell } from '../workbench/fixtures';
-import { vaultApi, vaultFixtures } from './fixtures';
+import { secret, vaultApi, vaultFixtures } from './fixtures';
+
+const githubLogin = secret('GITHUB_LOGIN', {
+  description: '团队 GitHub 发布账号',
+  tags: ['dev'],
+  default_field: 'password',
+  fields: ['username', 'password', 'totp'],
+  use_count: 18,
+});
+
+const awsRootLogin = secret('AWS_ROOT_LOGIN', {
+  protection: 'protected',
+  description: '生产控制台主账号，每次访问需 Passkey 批准',
+  tags: ['prod'],
+  default_field: 'password',
+  fields: ['username', 'password', 'totp'],
+});
 
 const quietFixtures = vaultFixtures(vaultApi({ grants: [], requests: [] }));
+const totpListFixtures = vaultFixtures(vaultApi({ secrets: [githubLogin, awsRootLogin], grants: [], requests: [] }));
 const overPhone = (dialog: React.ReactNode) => phoneShell('/vaults', <><VaultsPage />{dialog}</>);
+
+const renderTotpChip = (item: VaultSecret, field: string) =>
+  field === 'totp' ? <TotpFieldChip secretName={item.name} field={field} /> : null;
+
+const renderTotpMenu = (item: VaultSecret) =>
+  item.protection === 'standard' && item.fields?.includes('totp') ? <TotpRowMenuItem /> : null;
 
 const designFrames = frames([
   {
     name: 'create',
-    title: 'TOTP · 创建多字段登录 + 2FA（粘贴 URI / 扫二维码 + 实时动态码预览）',
+    title: 'TOTP · 创建多字段登录 + 2FA（粘贴 URI / 扫二维码 + 可点击复制动态码预览）',
     width: 840,
-    height: 820,
+    height: 900,
     status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: quietFixtures,
-    render: () => (
-      <TotpDialogFrame
-        icon={KeyRound}
-        title="添加密钥"
-        subtitle="敏感值仅在本地加密保存，Agent 只能按名称或动态码受控调用。"
-        wide
-      >
-        <TotpCreateForm />
-      </TotpDialogFrame>
-    ),
+    render: () => <TotpCreateDialog />,
   },
   {
     name: 'create-phone',
@@ -50,27 +62,19 @@ const designFrames = frames([
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: quietFixtures,
-    render: overPhone(
-      <TotpDialogFrame
-        icon={KeyRound}
-        title="添加密钥"
-        subtitle="敏感值仅在本地加密保存，Agent 只能按名称或动态码受控调用。"
-        wide
-      >
-        <TotpCreateForm />
-      </TotpDialogFrame>,
-    ),
+    render: overPhone(<TotpCreateDialog />),
   },
   {
     name: 'list-menu',
-    title: 'TOTP · 保险库列表标识与行菜单（「查看 2FA 验证码」）',
-    width: 1120,
-    height: 360,
+    title: 'TOTP · 保险库列表标识（「totp ›」直达入口 + 行菜单「查看 2FA 验证码」）',
+    width: 1192,
+    height: 640,
     status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
-    fixtures: quietFixtures,
-    render: consolePage(<TotpInventoryWithMenu />),
+    fixtures: totpListFixtures,
+    click: ['li:has-text("GITHUB_LOGIN") >> role=button[name="{t:vaults.rowActions}"]'],
+    render: consolePage(<VaultsPage renderFieldChip={renderTotpChip} extraMenuItems={renderTotpMenu} />),
   },
   {
     name: 'reveal-standard',
@@ -81,15 +85,7 @@ const designFrames = frames([
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: quietFixtures,
-    render: () => (
-      <TotpDialogFrame
-        icon={Clock}
-        title="2FA 动态验证码"
-        subtitle="由本地 avault 实时计算，关闭弹窗后停止。"
-      >
-        <TotpRevealStandardBody />
-      </TotpDialogFrame>
-    ),
+    render: () => <TotpRevealStandardDialog />,
   },
   {
     name: 'reveal-standard-phone',
@@ -100,15 +96,7 @@ const designFrames = frames([
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: quietFixtures,
-    render: overPhone(
-      <TotpDialogFrame
-        icon={Clock}
-        title="2FA 动态验证码"
-        subtitle="由本地 avault 实时计算，关闭弹窗后停止。"
-      >
-        <TotpRevealStandardBody />
-      </TotpDialogFrame>,
-    ),
+    render: overPhone(<TotpRevealStandardDialog />),
   },
   {
     name: 'reveal-protected',
@@ -120,7 +108,7 @@ const designFrames = frames([
     route: '/vaults',
     fixtures: quietFixtures,
     render: () => (
-      <div className="flex min-h-[560px] items-center justify-center bg-background p-6">
+      <div className="flex min-h-full items-center justify-center bg-background p-6">
         <TotpRevealProtectedSandbox />
       </div>
     ),
@@ -134,16 +122,7 @@ const designFrames = frames([
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: quietFixtures,
-    render: () => (
-      <TotpDialogFrame
-        icon={Clock}
-        title="Agent 请求 2FA 验证码"
-        subtitle="仅签发当前 30 秒一次性动态码，不会暴露原始 2FA 密钥。"
-        wide
-      >
-        <TotpApprovalDialogBody protection="protected" />
-      </TotpDialogFrame>
-    ),
+    render: () => <TotpApprovalDialog protection="protected" />,
   },
   {
     name: 'approval-phone',
@@ -154,16 +133,7 @@ const designFrames = frames([
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: quietFixtures,
-    render: overPhone(
-      <TotpDialogFrame
-        icon={Clock}
-        title="Agent 请求 2FA 验证码"
-        subtitle="仅签发当前 30 秒一次性动态码，不会暴露原始 2FA 密钥。"
-        wide
-      >
-        <TotpApprovalDialogBody protection="protected" />
-      </TotpDialogFrame>,
-    ),
+    render: overPhone(<TotpApprovalDialog protection="protected" />),
   },
 ]);
 

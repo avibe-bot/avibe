@@ -1,6 +1,5 @@
-// Proposed design frames for Vault `.env` import as ONE multi-field secret (owner decision 2026-12-10).
-// Covers entry points (Vaults header & empty state), Step 1 paste/drop, Step 2 create new multi-field
-// secret & incremental update into existing Protected secret, and Step 3 completion with `--env-from`.
+// Approved design frames for Vault `.env` import as ONE multi-field secret (owner decision 2026-12-10).
+// Draws entry states directly through the shipped VaultsPage using inert proposal slots.
 import { VaultsPage } from '@/components/workbench/VaultsPage';
 
 import { frames } from '../../frame';
@@ -9,11 +8,20 @@ import {
   EnvImportDoneStep,
   EnvImportPasteStep,
   EnvImportReviewStep,
-  VaultsHeaderWithImport,
+  VaultEmptyWithImport,
+  VaultImportHeaderButton,
 } from '../../kit/vault-env-import';
 import { consolePage, phoneShell } from '../workbench/fixtures';
-import { vaultApi, vaultFixtures } from './fixtures';
+import { secret, vaultApi, vaultFixtures, vaultSecrets } from './fixtures';
 
+const importedEnvSecret = secret('MY_APP_ENV', {
+  description: '导入自 .env.local',
+  tags: ['my-app'],
+  default_field: 'database_url',
+  fields: ['database_url', 'openai_api_key', 'stripe_webhook_secret', 'next_public_api', 'redis_url'],
+});
+
+const entryFixtures = vaultFixtures(vaultApi({ secrets: [importedEnvSecret, ...vaultSecrets.slice(3, 4)], grants: [], requests: [] }));
 const quietFixtures = vaultFixtures(vaultApi({ grants: [], requests: [] }));
 const emptyFixtures = vaultFixtures(vaultApi({ secrets: [], grants: [], requests: [] }));
 const overPage = (dialog: React.ReactNode) => consolePage(<><VaultsPage />{dialog}</>);
@@ -24,23 +32,23 @@ const designFrames = frames([
     name: 'entry',
     title: '.env 导入 · 入口（顶栏「导入」按钮 + 导入后只占 1 行多字段密钥）',
     width: 1192,
-    height: 440,
+    height: 620,
     status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
-    fixtures: quietFixtures,
-    render: consolePage(<VaultsHeaderWithImport />),
+    fixtures: entryFixtures,
+    render: consolePage(<VaultsPage headerAction={<VaultImportHeaderButton />} />),
   },
   {
     name: 'entry-empty',
     title: '.env 导入 · 空保险库引导（添加密钥 / 导入 .env）',
     width: 1192,
-    height: 520,
+    height: 640,
     status: 'approved',
     themes: ['light', 'dark'],
     route: '/vaults',
     fixtures: emptyFixtures,
-    render: consolePage(<VaultsHeaderWithImport empty />),
+    render: consolePage(<VaultsPage headerAction={<VaultImportHeaderButton />} emptyState={<VaultEmptyWithImport />} />),
   },
   {
     name: 'paste',

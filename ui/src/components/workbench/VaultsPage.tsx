@@ -108,7 +108,11 @@ const SecretRow: React.FC<{
   onMenuOpenChange: (open: boolean) => void;
   /** The open menu's reveal context or sandbox client is not ready yet. */
   revealPreparing: boolean;
-}> = ({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange: setMenuOpen, revealPreparing }) => {
+  /** Optional field chip renderer for proposed field types (inert when absent). */
+  renderFieldChip?: (secret: VaultSecret, field: string, isDefault: boolean) => React.ReactNode;
+  /** Optional extra row-menu entries placed before Edit/Delete (inert when absent). */
+  extraMenuItems?: (secret: VaultSecret) => React.ReactNode;
+}> = ({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange: setMenuOpen, revealPreparing, renderFieldChip, extraMenuItems }) => {
   const { t } = useTranslation();
   const isKeypair = s.kind === 'keypair';
   const isWallet = isHdWallet(s);
@@ -128,7 +132,8 @@ const SecretRow: React.FC<{
   const entryIssue = canReveal ? vaultEntryIssue() : null;
   const revealInBrowser = entryIssue === 'desktop';
   const revealBlocked = !!entryIssue && !revealInBrowser;
-  const hasMenu = canManage || canReveal;
+  const extraMenu = extraMenuItems?.(s) ?? null;
+  const hasMenu = canManage || canReveal || Boolean(extraMenu);
   return (
     <li className="flex flex-wrap items-center gap-x-3.5 gap-y-2 rounded-xl border border-edge bg-surface px-4 py-3 md:flex-nowrap shadow-elevation-0">
       <div
@@ -185,9 +190,16 @@ const SecretRow: React.FC<{
         ) : isKeypair && s.signing_addresses ? <KeyAddressList addresses={s.signing_addresses} types={s.bitcoin_address_types} className="mt-1" /> : null}
         {!isKeypair && vaultHasNamedFieldShape(s) ? (
           <div className="flex flex-wrap gap-1">
-            {fields.map((field) => <Badge key={field} variant="outline" className="font-mono">
-              {field}{field === vaultDefaultField(s) ? ` · ${t('vaults.fields.default')}` : ''}
-            </Badge>)}
+            {fields.map((field) => {
+              const isDefault = field === vaultDefaultField(s);
+              const custom = renderFieldChip?.(s, field, isDefault);
+              if (custom) return <span key={field} className="inline-flex">{custom}</span>;
+              return (
+                <Badge key={field} variant="outline" className="font-mono">
+                  {field}{isDefault ? ` · ${t('vaults.fields.default')}` : ''}
+                </Badge>
+              );
+            })}
           </div>
         ) : null}
       </div>
@@ -239,6 +251,8 @@ const SecretRow: React.FC<{
                 {t('vaults.reveal.view')}
               </button>
             ) : null}
+            {extraMenu}
+            {extraMenu && (canReveal || canManage) ? <div className="my-1 h-px bg-border" /> : null}
             {canManage ? <>
             {canReveal ? <div className="my-1 h-px bg-border" /> : null}
             {canEdit ? (
@@ -486,7 +500,16 @@ const SORT_ORDERS = ['recent', 'name', 'added'] as const;
 const DEFAULT_SORT = 'recent';
 const timestamp = (value: string | null) => value ? Date.parse(value) || 0 : 0;
 
-export const VaultsPage: React.FC = () => {
+export const VaultsPage: React.FC<{
+  /** Optional control placed beside Add secret when the member may add secrets (inert when absent). */
+  headerAction?: React.ReactNode;
+  /** Optional empty-state body replacing the default empty box (inert when absent). */
+  emptyState?: React.ReactNode;
+  /** Optional field chip renderer for proposed field types (inert when absent). */
+  renderFieldChip?: (secret: VaultSecret, field: string, isDefault: boolean) => React.ReactNode;
+  /** Optional extra row-menu entries placed before Edit/Delete (inert when absent). */
+  extraMenuItems?: (secret: VaultSecret) => React.ReactNode;
+}> = ({ headerAction, emptyState, renderFieldChip, extraMenuItems } = {}) => {
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
@@ -1004,10 +1027,13 @@ export const VaultsPage: React.FC = () => {
               <RefreshCw className="size-4" />
             </Button>
             {canUseVaultSecrets ? (
-              <Button className="max-sm:flex-1" onClick={() => setAdding({ startProtected: false })}>
-                <Plus className="size-4" />
-                {t('vaults.add')}
-              </Button>
+              <>
+                {headerAction}
+                <Button className="max-sm:flex-1" onClick={() => setAdding({ startProtected: false })}>
+                  <Plus className="size-4" />
+                  {t('vaults.add')}
+                </Button>
+              </>
             ) : !capabilities.can_use_vault_secrets ? (
               <Badge variant="secondary" title={t('vaults.remoteReadOnlyHint')}>
                 <Lock className="size-3" />
@@ -1091,7 +1117,7 @@ export const VaultsPage: React.FC = () => {
           {t('vaults.loading')}
         </div>
       ) : secrets.length === 0 ? (
-        <div className="rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">{t('vaults.empty')}</div>
+        emptyState ?? <div className="rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">{t('vaults.empty')}</div>
       ) : visibleSecrets.length === 0 ? (
         <div className="flex flex-col items-center gap-2 rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">
           {t('vaults.filter.empty')}
@@ -1116,6 +1142,8 @@ export const VaultsPage: React.FC = () => {
               menuOpen={s.name === menuSecret}
               revealPreparing={s.name === menuRevealKey?.name && revealPreparing}
               onMenuOpenChange={(open) => setMenuSecret(open ? s.name : null)}
+              renderFieldChip={renderFieldChip}
+              extraMenuItems={extraMenuItems}
             />
           ))}
         </ul>
