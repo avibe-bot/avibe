@@ -14320,6 +14320,19 @@ def _read_session_bootstrap(session_id, authorization_context):
             return jsonify({"error": str(err)}), 404
         can_chat = _session_can_chat(conn, authorization_context, session_id)
         shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id))
+        if can_chat:
+            accessible_scope_ids = _accessible_project_scope_ids_for_context(conn, authorization_context)
+            hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
+            unread_summary = messages_service.session_unread_summary(
+                conn,
+                session_id,
+                platform="avibe",
+                scope_ids=accessible_scope_ids,
+                include_visible_bots=bool(authorization_context and authorization_context.can_read_instance),
+                hidden_session_ids=hidden_session_ids,
+            )
+        else:
+            unread_summary = {"unread_count": 0, "first_unread_message_id": None}
         messages_result = messages_service.list_session_messages(
             conn,
             session_id=session_id,
@@ -14377,6 +14390,8 @@ def _read_session_bootstrap(session_id, authorization_context):
         "next_before_id": messages_result.get("next_before_id"),
         "queued": queued,
         "draft": _session_draft_payload(draft) if can_access_draft else {"text": ""},
+        "unread_count": unread_summary["unread_count"],
+        "first_unread_message_id": unread_summary["first_unread_message_id"],
     }
 
 

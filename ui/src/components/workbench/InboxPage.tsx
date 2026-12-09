@@ -17,8 +17,6 @@ import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../c
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { useMinute } from '../../lib/useMinute';
-import { useLatestRef } from '../../lib/useLatestRef';
-import { readChatViewMode } from '../../lib/chatViewMemory';
 import { UnsavedChangesContext } from '../../context/unsavedChangesContext';
 import { Button } from '../ui/button';
 import { NotificationMenu } from './NotificationMenu';
@@ -225,26 +223,17 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
   const capturePosition = useInboxScrollRestoration(listRef, location.key, filter, visible);
 
-  const unreadRef = useLatestRef(unreadBySession);
   const unsavedChanges = useContext(UnsavedChangesContext);
   const openSession = useCallback((s: InboxSession) => {
     // Unsaved changes elsewhere ask first; a canceled open reads nothing.
     const authorization = unsavedChanges ? unsavedChanges.authorizeRouteAction() : { runNavigation: (go: () => void) => go() };
     if (!authorization) return;
     capturePosition();
-    // Opening a row reads it: it leaves the Unread list now, and the read is synced
-    // behind it (a failed write puts the count, and the row, back). Not a Session
-    // that reopens on its Show Page, whose replies are not shown when it opens
-    // (the Chat page's own rule). Counts are read from a ref: a card is drawn again
-    // only when what it shows changes, and a new ``onOpen`` on every count change
-    // would draw them all.
-    if (
-      capabilities.can_chat
-      && (unreadRef.current[s.session_id] ?? 0) > 0
-      && readChatViewMode(s.session_id) !== 'show-page'
-    ) void markRead(s.session_id);
+    // Do not mark read ahead of navigation: ChatPage captures the session's
+    // unread boundary from /bootstrap first (for the visit's unread divider and
+    // jump chip), then clears the server read state and badges once hydrated.
     authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(s.session_id)}`));
-  }, [capabilities.can_chat, capturePosition, markRead, navigate, unreadRef, unsavedChanges]);
+  }, [capturePosition, navigate, unsavedChanges]);
 
   const onMarkAllRead = async () => {
     const ids = Object.entries(unreadBySession)
