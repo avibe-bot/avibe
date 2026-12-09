@@ -79,7 +79,7 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     ];
     const content =
       '好，已经起了一个后台 @<agent:vibey>（[发版检查](#<sesw34zgzgcvp>)），并同步 #<seslongtitle1> 给 @<bot:product>。'
-      + '不存在的 #<sesunknown123>、#sesunknown456 和 @<agent:ghost> 保持原样，代码里的 `#<sesw34zgzgcvp>` 也不动。';
+      + '不存在的 #<sesunknown123>、#sesunknown456 和 @<agent:ghost> 保持原样，代码里的 `vibe run #<sesw34zgzgcvp>` 也不动。';
 
     const { container } = render(
       <I18nextProvider i18n={i18n}>
@@ -117,8 +117,8 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     expect(container.querySelector('[data-session-mention="sesunknown123"]')).toBeNull();
     expect(container.querySelector('[data-session-mention="sesunknown456"]')).toBeNull();
 
-    // Code span stays literal.
-    expect(container.querySelector('code')?.textContent).toBe('#<sesw34zgzgcvp>');
+    // Mixed inline code span stays literal.
+    expect(container.querySelector('code')?.textContent).toBe('vibe run #<sesw34zgzgcvp>');
 
     // Bot and Agent mentions render as clickable chips matching Session chips;
     // unresolved @<agent:ghost> stays literal.
@@ -142,6 +142,92 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     expect(agentLink?.className).toContain('focus-visible:ring-ring');
 
     expect(container.textContent).toContain('@<agent:ghost>');
+  });
+
+  it('renders whole-span backticked mentions as chips without code styling, keeps unknown ids like outside code, and leaves mixed spans and fenced blocks as code', () => {
+    const references: MentionReference[] = [
+      { kind: 'session', session_id: 'sesr9c7x737p6', title: '语音玻璃修复', openable: true },
+      { kind: 'bot', handle: 'product', display_name: '产品伙伴' },
+      { kind: 'agent', name: 'vibey' },
+    ];
+    const content = [
+      '已派发 `#<sesr9c7x737p6>` 给 `@<agent:vibey>`，抄送 `@<bot:product>`。',
+      '未知：`#<sesmissing99>`、`@<bot:missing>`、`@<agent:ghost>`。',
+      '混合命令：`vibe agent run --session-id #<sesr9c7x737p6>` 与路径 `/chat/#<sesr9c7x737p6>`。',
+      '',
+      '```bash',
+      '#<sesr9c7x737p6>',
+      '`#<sesr9c7x737p6>`',
+      '@<bot:product>',
+      '@<agent:vibey>',
+      '```',
+    ].join('\n');
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={mockBotsState}>
+            <Markdown content={content} references={references} agentMentions />
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const sessionLink = container.querySelector('a[data-session-mention="sesr9c7x737p6"]');
+    const botLink = container.querySelector('a[data-bot-mention="product"]');
+    const agentLink = container.querySelector('a[data-agent-mention="vibey"]');
+    expect(sessionLink?.getAttribute('href')).toBe('/chat/sesr9c7x737p6');
+    expect(sessionLink?.textContent).toBe('#语音玻璃修复');
+    expect(sessionLink?.closest('code')).toBeNull();
+    expect(botLink?.getAttribute('href')).toBe('/chat/ses_product');
+    expect(botLink?.textContent).toContain('@产品伙伴');
+    expect(botLink?.closest('code')).toBeNull();
+    expect(agentLink?.getAttribute('href')).toBe('/agents?tab=definitions&agent=vibey');
+    expect(agentLink?.textContent).toBe('@vibey');
+    expect(agentLink?.closest('code')).toBeNull();
+
+    // Only the three top-level whole-span chips rendered; nothing inside mixed spans or the fence.
+    expect(container.querySelectorAll('.vr-mention-chip')).toHaveLength(3);
+
+    // Unknown ids inside whole-span backticks drop code styling and render as plain text, matching outside code.
+    expect(container.textContent).toContain('#<sesmissing99>');
+    expect(container.textContent).toContain('@<bot:missing>');
+    expect(container.textContent).toContain('@<agent:ghost>');
+    const inlineCodes = Array.from(container.querySelectorAll('code'))
+      .filter((el) => !el.closest('pre'))
+      .map((el) => el.textContent);
+    expect(inlineCodes).toEqual([
+      'vibe agent run --session-id #<sesr9c7x737p6>',
+      '/chat/#<sesr9c7x737p6>',
+    ]);
+
+    const fencedCode = container.querySelector('pre code')?.textContent ?? '';
+    expect(fencedCode).toContain('#<sesr9c7x737p6>');
+    expect(fencedCode).toContain('`#<sesr9c7x737p6>`');
+    expect(fencedCode).toContain('@<bot:product>');
+    expect(fencedCode).toContain('@<agent:vibey>');
+
+    // Legacy composer messages also unwrap untyped `@<name>` whole-span backticks.
+    const legacy = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <Markdown
+            content="Ask `@<claude>` and `@<missing>` or run `vibe @<claude>`."
+            references={[{ kind: 'agent', name: 'claude', openable: true }]}
+          />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    const legacyLink = legacy.container.querySelector('a[data-agent-mention="claude"]');
+    expect(legacyLink?.getAttribute('href')).toBe('/agents?tab=definitions&agent=claude');
+    expect(legacyLink?.closest('code')).toBeNull();
+    const legacyUnknown = legacy.container.querySelector('span[data-agent-mention="missing"]');
+    expect(legacyUnknown?.textContent).toBe('@missing');
+    expect(legacyUnknown?.closest('code')).toBeNull();
+    expect(Array.from(legacy.container.querySelectorAll('code')).map((el) => el.textContent)).toEqual([
+      'vibe @<claude>',
+    ]);
+    legacy.unmount();
   });
 
   it('shows localized untitled label for an existing untitled session and updates live on title change', () => {

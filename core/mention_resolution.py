@@ -71,6 +71,10 @@ _SKIP_SEGMENT_RE = re.compile(
 # `[3.2.9 checklist](#<ses...>)`, `[Product](@<bot:product>)`, or `[vibey](@<agent:vibey>)`.
 # Ordinary destinations (URLs, `#heading` anchors, URL fragments) never match.
 _MARKER_LINK_DEST_RE = re.compile(r"^\((?P<trigger>[#@])<(?P<inner>[^>\n]+)>\)$")
+_SINGLE_BRACKETED_MENTION_RE = re.compile(r"^(?P<trigger>[#@])<(?P<inner>[^><\n]+)>$")
+_SINGLE_BARE_SESSION_RE = re.compile(
+    r"^#(?P<bare_session>ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))$"
+)
 
 _LIST_ITEM_LINE_RE = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])[ \t]")
 _LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]")
@@ -210,11 +214,66 @@ def _normalize_agent_lookup(name: str) -> str | None:
         return None
 
 
-def _iter_slices(text: str) -> Iterable[tuple[int, int, str, tuple[str, str] | None]]:
+def _parse_single_mention_code_span(
+    seg: str,
+    bt_len: int,
+    *,
+    include_bare_sessions: bool,
+) -> tuple[str, str] | None:
+    """If a single-line inline code span's entire CommonMark content is one
+    mention token (``#<id>``, ``@<bot:handle>``, ``@<agent:name>``, or bare
+    ``#ses...`` when *include_bare_sessions* is True), return ``(kind, value)``.
+    Mixed spans, multiline spans, and empty/invalid markers return None."""
+    raw_inner = seg[bt_len : len(seg) - bt_len]
+    if not raw_inner or "\n" in raw_inner or "\r" in raw_inner:
+        return None
+    if (
+        len(raw_inner) >= 2
+        and raw_inner[0] == " "
+        and raw_inner[-1] == " "
+        and raw_inner.strip(" ")
+    ):
+        content = raw_inner[1:-1]
+    else:
+        content = raw_inner
+    m = _SINGLE_BRACKETED_MENTION_RE.match(content)
+    if m is not None:
+        trigger = m.group("trigger")
+        inner = m.group("inner")
+        trimmed = inner.strip()
+        if not trimmed:
+            return None
+        if trigger == "#":
+            if any(ch.isspace() for ch in inner):
+                return None
+            return ("session", inner)
+        if trigger == "@" and inner.startswith("bot:"):
+            handle = inner[4:].strip()
+            return ("bot", handle) if handle and not any(ch.isspace() for ch in handle) else None
+        if trigger == "@" and inner.startswith("agent:"):
+            name = inner[6:].strip()
+            return ("agent", name) if name else None
+        return None
+    if include_bare_sessions:
+        bare = _SINGLE_BARE_SESSION_RE.match(content)
+        if bare is not None:
+            return ("session", bare.group("bare_session"))
+    return None
+
+
+def _iter_slices(
+    text: str,
+    *,
+    unwrap_mention_code_spans: bool = False,
+    include_bare_sessions: bool = False,
+) -> Iterable[tuple[int, int, str, tuple[str, str] | None]]:
     """Yield ``(start, end, kind, marker_target)`` partitioning *text*.
 
     ``kind`` is ``"prose"``, ``"marker_link"`` (a non-image Markdown link outside
-    code whose destination is an exact bracketed mention marker), or ``"skip"``.
+    code whose destination is an exact bracketed mention marker), ``"code_mention"``
+    (a single-line inline code span outside indented/fenced code whose entire
+    content is one mention token, when *unwrap_mention_code_spans* is True), or
+    ``"skip"``.
     """
 
     def _is_blank_physical_line(line_start: int) -> bool:
@@ -270,15 +329,32 @@ def _iter_slices(text: str) -> Iterable[tuple[int, int, str, tuple[str, str] | N
     for match in _SKIP_SEGMENT_RE.finditer(text):
         if match.start() > pos:
             yield from _split_indented_lines(pos, match.start())
+        at_line_start = match.start() == 0 or text[match.start() - 1] == "\n"
+        on_code_line = current_line_is_code and not at_line_start
         md_dest = match.group("md_dest")
         is_image = match.start() > 0 and text[match.start() - 1] == "!"
         marker_target = (
             _parse_marker_link_dest(md_dest)
-            if md_dest is not None and not is_image and not current_line_is_code
+            if md_dest is not None and not is_image and not on_code_line
             else None
         )
         if marker_target is not None:
             yield match.start(), match.end(), "marker_link", marker_target
+        elif (
+            unwrap_mention_code_spans
+            and match.group("code_span") is not None
+            and not on_code_line
+        ):
+            bt = match.group("bt") or ""
+            code_target = _parse_single_mention_code_span(
+                match.group(0),
+                len(bt),
+                include_bare_sessions=include_bare_sessions,
+            )
+            if code_target is not None:
+                yield match.start(), match.end(), "code_mention", code_target
+            else:
+                yield match.start(), match.end(), "skip", None
         else:
             yield match.start(), match.end(), "skip", None
         if match.group("line_fence") is not None:
@@ -289,7 +365,7 @@ def _iter_slices(text: str) -> Iterable[tuple[int, int, str, tuple[str, str] | N
             current_line_is_code = False
             if not fence_line.startswith((" ", "\t")):
                 last_non_blank_was_list = False
-        elif match.start() == 0 or text[match.start() - 1] == "\n":
+        elif at_line_start:
             in_indented_code = False
             after_blank = False
             last_non_blank_was_list = False
@@ -311,6 +387,7 @@ def extract_mention_candidates(
     text: str,
     *,
     include_bare_sessions: bool = False,
+    unwrap_mention_code_spans: bool = False,
 ) -> tuple[list[str], list[str], list[str]]:
     """Return deduplicated ``(session_ids, bot_handles, agent_names)`` referenced in prose."""
     if not _might_contain_mentions(text, include_bare_sessions=include_bare_sessions):
@@ -339,8 +416,12 @@ def extract_mention_candidates(
                 seen_agents.add(value)
                 agent_names.append(value)
 
-    for start, end, kind, marker_target in _iter_slices(text):
-        if kind == "marker_link" and marker_target is not None:
+    for start, end, kind, marker_target in _iter_slices(
+        text,
+        unwrap_mention_code_spans=unwrap_mention_code_spans,
+        include_bare_sessions=include_bare_sessions,
+    ):
+        if kind in {"marker_link", "code_mention"} and marker_target is not None:
             _add(marker_target[0], marker_target[1])
             continue
         if kind != "prose":
@@ -523,6 +604,7 @@ def render_mentions_as_text(
     include_bare_sessions: bool = True,
     link_session_url: Callable[[str], str | None] | None = None,
     escape_markdown: bool = False,
+    unwrap_mention_code_spans: bool = False,
 ) -> str:
     """Replace resolved mention markers in *text* with readable titles or links.
 
@@ -581,11 +663,15 @@ def render_mentions_as_text(
         return match.group(0)
 
     parts: list[str] = []
-    for start, end, kind, marker_target in _iter_slices(text):
+    for start, end, kind, marker_target in _iter_slices(
+        text,
+        unwrap_mention_code_spans=unwrap_mention_code_spans,
+        include_bare_sessions=include_bare_sessions,
+    ):
         segment = text[start:end]
         if kind == "prose":
             parts.append(pattern.sub(_replace, segment))
-        elif kind == "marker_link" and marker_target is not None:
+        elif kind in {"marker_link", "code_mention"} and marker_target is not None:
             formatted = _format_target(marker_target[0], marker_target[1])
             parts.append(formatted if formatted is not None else segment)
         else:
@@ -687,6 +773,7 @@ def render_plain_mentions_in_conn(
     text: str,
     *,
     include_bare_sessions: bool = True,
+    unwrap_mention_code_spans: bool = False,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     language: str | None = None,
     config: V2Config | None = None,
@@ -695,7 +782,9 @@ def render_plain_mentions_in_conn(
     if not text or not _might_contain_mentions(text, include_bare_sessions=include_bare_sessions):
         return text
     session_ids, bot_handles, agent_names = extract_mention_candidates(
-        text, include_bare_sessions=include_bare_sessions
+        text,
+        include_bare_sessions=include_bare_sessions,
+        unwrap_mention_code_spans=unwrap_mention_code_spans,
     )
     if not session_ids and not bot_handles and not agent_names:
         return text
@@ -713,6 +802,7 @@ def render_plain_mentions_in_conn(
         resolved,
         include_bare_sessions=include_bare_sessions,
         link_session_url=None,
+        unwrap_mention_code_spans=unwrap_mention_code_spans,
     )
 
 
@@ -737,7 +827,7 @@ def enrich_inbox_previews_in_conn(
         if not _might_contain_mentions(preview, include_bare_sessions=True):
             continue
         sids, handles, agents_list = extract_mention_candidates(
-            preview, include_bare_sessions=True
+            preview, include_bare_sessions=True, unwrap_mention_code_spans=True
         )
         if not sids and not handles and not agents_list:
             continue
@@ -763,6 +853,7 @@ def enrich_inbox_previews_in_conn(
             resolved,
             include_bare_sessions=True,
             link_session_url=None,
+            unwrap_mention_code_spans=True,
         )
 
 
@@ -805,7 +896,7 @@ def enrich_message_rows_in_conn(
             if not isinstance(text, str) or not text:
                 continue
             sids, handles, agents_list = extract_mention_candidates(
-                text, include_bare_sessions=True
+                text, include_bare_sessions=True, unwrap_mention_code_spans=True
             )
             if not sids and not handles and not agents_list:
                 continue

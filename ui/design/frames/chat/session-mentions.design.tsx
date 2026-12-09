@@ -61,7 +61,7 @@ const conversation = [
         '',
         '- 会话链接：#seslongtitle1',
         '- **重点跟进 #<sesw34zgzgcvp> 与 @<bot:product>（@<agent:vibey>）的回归结果**',
-        '- 旧编号 #<sesmissing99> 在当前工作区找不到所以保留原样，行内代码 `#<sesw34zgzgcvp>` 不改写',
+        '- 旧编号 #<sesmissing99> 在当前工作区找不到所以保留原样，反引号包裹的 `#<sesw34zgzgcvp>` 渲染为标签，混合命令 `vibe run #<sesw34zgzgcvp>` 保持代码',
       ].join('\n'),
       [
         '### Dispatch summary #<sesw34zgzgcvp>',
@@ -70,7 +70,7 @@ const conversation = [
         '',
         '- Session link: #seslongtitle1',
         '- **Priority sign-off for #<sesw34zgzgcvp> with @<bot:product> (@<agent:vibey>)**',
-        '- Stale id #<sesmissing99> stays verbatim, and inline code `#<sesw34zgzgcvp>` is untouched',
+        '- Stale id #<sesmissing99> stays verbatim, backticked `#<sesw34zgzgcvp>` renders as a chip, and mixed code `vibe run #<sesw34zgzgcvp>` stays code',
       ].join('\n'),
     ),
     8,

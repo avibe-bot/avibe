@@ -63,16 +63,19 @@ describe('linkifyMentions', () => {
     expect(edits).toEqual([]);
   });
 
-  it('skips markers inside code, and still measures the ones outside it', () => {
-    // The offsets after a skipped code span are the ones a naive per-segment
-    // counter gets wrong, so a marker on each side of one is the case worth
-    // measuring.
-    const input = 'Type `@<claude>` to reach @<claude>, or ```\n#<ses6jr7c5h2q6>\n``` first.';
+  it('skips markers inside mixed code spans and fenced blocks, while unwrapping whole-span mention tokens', () => {
+    // Mixed inline code spans and fenced blocks stay literal code; a whole-span
+    // inline code token (`@<claude>`) unwraps and reports exact edit coordinates.
+    const input = 'Run `vibe run @<claude>` or `@<claude>` to reach @<claude>, or ```\n#<ses6jr7c5h2q6>\n``` first.';
     const { text, edits } = linkifyMentions(input, REFERENCES);
 
     const replaced = verifyEdits(input, text, edits);
-    expect(replaced.map(([from]) => from)).toEqual(['@<claude>']);
-    expect(text).toContain('`@<claude>`');
+    expect(replaced.map(([from]) => from)).toEqual(['`@<claude>`', '@<claude>']);
+    expect(replaced.map(([, to]) => to)).toEqual([
+      '[@claude](avibe-mention:agent:claude)',
+      '[@claude](avibe-mention:agent:claude)',
+    ]);
+    expect(text).toContain('`vibe run @<claude>`');
     expect(text).toContain('#<ses6jr7c5h2q6>\n```');
   });
 
@@ -120,7 +123,7 @@ describe('linkifyMentions', () => {
   });
 
   it('in agentReply mode, links resolved bracketed and bare sessions, keeps unresolved plain text, and tracks exact edits', () => {
-    const input = '好，已经起了一个后台 Agent（#sesw34zgzgcvp），另看 #<ses6jr7c5h2q6>、@<bot:product>，忽略 #<sesmissing99>、#sesmissing88 和 `#sesw34zgzgcvp`。';
+    const input = '好，已经起了一个后台 Agent（#sesw34zgzgcvp），另看 #<ses6jr7c5h2q6>、@<bot:product>，忽略 #<sesmissing99>、#sesmissing88 和 `cmd #sesw34zgzgcvp`。';
     const { text, edits } = linkifyMentions(
       input,
       [
@@ -138,9 +141,70 @@ describe('linkifyMentions', () => {
       ['@<bot:product>', '[@产品伙伴](avibe-mention:bot:product)'],
       ['#<sesmissing99>', '#\\<sesmissing99>'],
     ]);
-    // Unresolved bare id and inline code remain completely untouched.
+    // Unresolved bare id and mixed inline code remain completely untouched.
     expect(text).toContain('#sesmissing88');
-    expect(text).toContain('`#sesw34zgzgcvp`');
+    expect(text).toContain('`cmd #sesw34zgzgcvp`');
+  });
+
+  it('unwraps whole-span backticked mentions identically to outside code while keeping mixed spans, fenced blocks, and indented code literal', () => {
+    const refs: MentionReference[] = [
+      { kind: 'session', session_id: 'sesr9c7x737p6', title: '语音玻璃修复', openable: true },
+      { kind: 'bot', handle: 'product', display_name: '产品伙伴' },
+      { kind: 'agent', name: 'vibey' },
+      { kind: 'agent', name: 'my helper' },
+    ];
+    const input =
+      'See `#<sesr9c7x737p6>`, `#sesr9c7x737p6`, `@<bot:product>`, `@<agent:vibey>`, `@<agent:my helper>`, '
+      + '` #<sesr9c7x737p6> `, ``#<sesr9c7x737p6>``, '
+      + 'unknown `#<sesmissing99>`, `@<bot:missing>`, `@<agent:ghost>`, '
+      + 'literal `#session`, `#sesmissing88`, `@<name>`, `#<User id: 1>`, `` `#<sesr9c7x737p6>` ``, '
+      + 'mixed `vibe agent run --session-id #<sesr9c7x737p6>`, `/chat/#<sesr9c7x737p6>`, `#<sesr9c7x737p6> @<bot:product>`.\n\n'
+      + '    `#<sesr9c7x737p6>`\n'
+      + '`#<sesr9c7x737p6>`\n\n'
+      + '```md\n#<sesr9c7x737p6>\n`#<sesr9c7x737p6>`\n@<bot:product>\n@<agent:vibey>\n```';
+    const { text, edits } = linkifyMentions(input, refs, { agentReply: true });
+
+    const replaced = verifyEdits(input, text, edits);
+    expect(replaced).toEqual([
+      ['`#<sesr9c7x737p6>`', '[#语音玻璃修复](avibe-mention:session:sesr9c7x737p6)'],
+      ['`#sesr9c7x737p6`', '[#语音玻璃修复](avibe-mention:session:sesr9c7x737p6)'],
+      ['`@<bot:product>`', '[@产品伙伴](avibe-mention:bot:product)'],
+      ['`@<agent:vibey>`', '[@vibey](avibe-mention:agent:vibey)'],
+      ['`@<agent:my helper>`', '[@my helper](avibe-mention:agent:my%20helper)'],
+      ['` #<sesr9c7x737p6> `', '[#语音玻璃修复](avibe-mention:session:sesr9c7x737p6)'],
+      ['``#<sesr9c7x737p6>``', '[#语音玻璃修复](avibe-mention:session:sesr9c7x737p6)'],
+      ['`#<sesmissing99>`', '#\\<sesmissing99>'],
+      ['`@<bot:missing>`', '@\\<bot:missing>'],
+      ['`@<agent:ghost>`', '@\\<agent:ghost>'],
+      ['`#<sesr9c7x737p6>`', '[#语音玻璃修复](avibe-mention:session:sesr9c7x737p6)'],
+    ]);
+    expect(text).toContain('`#session`');
+    expect(text).toContain('`#sesmissing88`');
+    expect(text).toContain('`@<name>`');
+    expect(text).toContain('`#<User id: 1>`');
+    expect(text).toContain('`` `#<sesr9c7x737p6>` ``');
+    expect(text).toContain('`vibe agent run --session-id #<sesr9c7x737p6>`');
+    expect(text).toContain('`/chat/#<sesr9c7x737p6>`');
+    expect(text).toContain('`#<sesr9c7x737p6> @<bot:product>`');
+    expect(text).toContain('    `#<sesr9c7x737p6>`\n[#语音玻璃修复]');
+    expect(text).toContain('```md\n#<sesr9c7x737p6>\n`#<sesr9c7x737p6>`\n@<bot:product>\n@<agent:vibey>\n```');
+  });
+
+  it('in legacy mode, unwraps whole-span backticked Session, Bot, Agent, and untyped @<name> tokens while keeping mixed spans literal', () => {
+    const input = 'Ping `@<bot:cso>`, `@<agent:reviewer>`, `@<claude>`, `#<ses6jr7c5h2q6>`, and `run @<claude>`.';
+    const { text, edits } = linkifyMentions(input, [
+      ...REFERENCES,
+      { kind: 'bot', handle: 'cso', display_name: '首席安全官' },
+    ]);
+
+    const replaced = verifyEdits(input, text, edits);
+    expect(replaced).toEqual([
+      ['`@<bot:cso>`', '[@首席安全官](avibe-mention:bot:cso)'],
+      ['`@<agent:reviewer>`', '[@reviewer](avibe-mention:agent:reviewer)'],
+      ['`@<claude>`', '[@claude](avibe-mention:agent:claude)'],
+      ['`#<ses6jr7c5h2q6>`', '[#Bridge](avibe-mention:session:ses6jr7c5h2q6)'],
+    ]);
+    expect(text).toContain('`run @<claude>`');
   });
 
   it('in agentReply mode, skips URL fragments, markdown links, real indented code blocks, and line-start unclosed fences', () => {
@@ -310,9 +374,9 @@ describe('referenceToMarker', () => {
 });
 
 describe('formatMentionsPlainText', () => {
-  it('replaces resolved Session, Bot, Agent, and marker-destination link mentions while preserving code and unresolved ids', () => {
+  it('replaces resolved Session, Bot, Agent, marker-destination link, and whole-span backticked mentions while preserving mixed code and unresolved ids', () => {
     const out = formatMentionsPlainText(
-      'Check [发版检查](#<sesw34zgzgcvp>), #sesuntitled01, @<bot:product>, @<agent:vibey>, @<vibey>, #<sesmissing99>, and `#<sesw34zgzgcvp>`.',
+      'Check [发版检查](#<sesw34zgzgcvp>), #sesuntitled01, @<bot:product>, @<agent:vibey>, @<vibey>, #<sesmissing99>, `#<sesw34zgzgcvp>`, `@<bot:product>`, `@<agent:vibey>`, and `vibe run #<sesw34zgzgcvp>`.',
       [
         { kind: 'session', session_id: 'sesw34zgzgcvp', title: '登录跳转修复', openable: true },
         { kind: 'session', session_id: 'sesuntitled01', title: null, openable: true },
@@ -321,6 +385,6 @@ describe('formatMentionsPlainText', () => {
       ],
       '未命名会话',
     );
-    expect(out).toBe('Check 登录跳转修复, 未命名会话, @产品伙伴, @vibey, @<vibey>, #<sesmissing99>, and `#<sesw34zgzgcvp>`.');
+    expect(out).toBe('Check 登录跳转修复, 未命名会话, @产品伙伴, @vibey, @<vibey>, #<sesmissing99>, 登录跳转修复, @产品伙伴, @vibey, and `vibe run #<sesw34zgzgcvp>`.');
   });
 });

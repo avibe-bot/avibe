@@ -162,6 +162,148 @@ def test_extract_mention_candidates_skips_code_and_urls_and_reads_bare_in_cjk():
     assert agents_bracket_only == ["vibey", "antigravity"]
 
 
+def test_extract_and_enrich_unwrap_whole_span_backticked_mentions_without_touching_mixed_or_im(
+    tmp_path, monkeypatch
+):
+    text_body = (
+        "Whole spans: `#<sesbt0000001>`, `#sesbtbare001`, `@<bot:product>`, `@<agent:vibey>`, "
+        "` #<sesbtpad001> `, ``#<sesbtdbl001>``.\n"
+        "Mixed/code stay skipped: `vibe agent run --session-id #<sesmixed0001>`, "
+        "`/chat/#<sespath00001>`, `#<sespair00001> @<bot:other>`, `#<User id: 1>`, "
+        "`` `#<sesnestedbt1>` ``, `echo\n#<sesml0000001>`.\n\n"
+        "    `#<sesindentbt1>`\n"
+        "`#<sesafterind1>`\n\n"
+        "```bash\n#<sesfencebt01>\n`#<sesfencebt02>`\n@<bot:fencebot>\n```"
+    )
+    sids, bots, agents_list = extract_mention_candidates(
+        text_body, include_bare_sessions=True, unwrap_mention_code_spans=True
+    )
+    assert sids == [
+        "sesbt0000001",
+        "sesbtbare001",
+        "sesbtpad001",
+        "sesbtdbl001",
+        "sesafterind1",
+    ]
+    assert bots == ["product"]
+    assert agents_list == ["vibey"]
+
+    db_path, engine = _setup_db(tmp_path, monkeypatch)
+    with engine.begin() as conn:
+        _seed_project_session(
+            conn,
+            project_name="Main",
+            folder=str(tmp_path / "main"),
+            session_id="sesmain00001",
+            title="Main Chat",
+        )
+        _seed_project_session(
+            conn,
+            project_name="Main",
+            folder=str(tmp_path / "main"),
+            session_id="sesr9c7x737p6",
+            title="语音玻璃修复",
+        )
+    BotService(VibeAgentStore(db_path)).create_bot(
+        display_name="产品伙伴",
+        handle="product",
+        authorization_context=_owner_context(),
+    )
+    VibeAgentStore(db_path).create(name="vibey", backend="vibey")
+
+    from core.mention_resolution import enrich_inbox_previews_in_conn, enrich_message_rows_in_conn
+    from vibe import ui_server
+
+    with engine.connect() as conn:
+        rows = [
+            {
+                "id": "m1",
+                "author": "agent",
+                "text": "请看 `#<sesr9c7x737p6>`、`@<bot:product>`、`@<agent:vibey>` 与 `vibe run #<sesmain00001>`。",
+                "content": {},
+            }
+        ]
+        enrich_message_rows_in_conn(conn, rows, authorization_context=_owner_context())
+        assert rows[0]["content"]["references"] == [
+            {
+                "kind": "session",
+                "session_id": "sesr9c7x737p6",
+                "title": "语音玻璃修复",
+                "openable": True,
+            },
+            {"kind": "bot", "handle": "product", "display_name": "产品伙伴"},
+            {"kind": "agent", "name": "vibey"},
+        ]
+
+        inbox_rows = [
+            {
+                "session_id": "sesmain00001",
+                "preview_text": "请看 `#<sesr9c7x737p6>` 和 `@<bot:product>`，命令 `vibe run #<sesr9c7x737p6>`。",
+            }
+        ]
+        enrich_inbox_previews_in_conn(conn, inbox_rows, authorization_context=_owner_context())
+        assert (
+            inbox_rows[0]["preview_text"]
+            == "请看 语音玻璃修复 和 @产品伙伴，命令 `vibe run #<sesr9c7x737p6>`。"
+        )
+
+    # Live SSE frames also enrich whole-span backticked mentions for transcript and Inbox.
+    with patch.object(ui_server, "_projects_engine", return_value=engine):
+        msg_payload = json.dumps(
+            {
+                "type": "message.new",
+                "data": {
+                    "id": "msg_bt_1",
+                    "session_id": "sesmain00001",
+                    "author": "agent",
+                    "text": "已查看 `#<sesr9c7x737p6>`。",
+                    "content": {},
+                    "metadata": {},
+                },
+            }
+        )
+        projected = json.loads(
+            ui_server._workbench_event_payload_for_context(
+                _owner_context(), "message.new", msg_payload
+            )
+            or "{}"
+        )
+        assert projected["data"]["content"]["references"] == [
+            {
+                "kind": "session",
+                "session_id": "sesr9c7x737p6",
+                "title": "语音玻璃修复",
+                "openable": True,
+            }
+        ]
+
+        inbox_payload = json.dumps(
+            {
+                "type": "inbox.session.updated",
+                "data": {
+                    "session_id": "sesmain00001",
+                    "preview_text": "已查看 `#<sesr9c7x737p6>`。",
+                },
+            }
+        )
+        projected_inbox = json.loads(
+            ui_server._workbench_event_payload_for_context(
+                _owner_context(), "inbox.session.updated", inbox_payload
+            )
+            or "{}"
+        )
+        assert projected_inbox["data"]["preview_text"] == "已查看 语音玻璃修复。"
+
+    # IM delivery remains untouched by default (backticked mentions stay raw code).
+    im_out = render_im_mentions(
+        "Check `#<sesr9c7x737p6>`.",
+        platform="slack",
+        config=SimpleNamespace(language="en", remote_access=None),
+        db_path=db_path,
+    )
+    assert im_out == "Check `#<sesr9c7x737p6>`."
+
+
 def test_resolve_mentions_uses_live_titles_enforces_access_and_uses_pk_index(tmp_path, monkeypatch):
     db_path, engine = _setup_db(tmp_path, monkeypatch)
     with engine.begin() as conn:
