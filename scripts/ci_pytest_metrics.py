@@ -484,9 +484,11 @@ class FileMetrics:
         *,
         repo_root: Path | None = None,
         manage_child_hook: bool = True,
+        split_batch: tuple[int, int] | None = None,
     ):
         self.test_file = test_file
         self.started_at = started_at
+        self._split_batch = split_batch
         self._repo_root = (repo_root if repo_root is not None else default_repo_root()).resolve()
         self._modules_enabled = os.environ.get(METRICS_MODULES_ENV) == "1"
         raw_metrics_file = os.environ.get(METRICS_FILE_ENV, "").strip()
@@ -647,6 +649,11 @@ class FileMetrics:
                 for duration, phase, nodeid in sorted(self.slowest, reverse=True)
             ],
         }
+        if self._split_batch is not None:
+            payload["split_batch"] = {
+                "index": self._split_batch[0],
+                "count": self._split_batch[1],
+            }
         modules_enabled = self._modules_enabled or (
             not self._in_context and os.environ.get(METRICS_MODULES_ENV) == "1"
         )
