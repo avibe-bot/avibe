@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -21,7 +23,7 @@ LAUNCHER = str(ROOT / "scripts/ci_migration_release_guard_lanes.py")
 
 
 def test_expand_lanes_splits_heavy_files_and_preserves_exact_node_coverage() -> None:
-    """Sub-file and multi-target expansion accounts for every node once with proper slot weights."""
+    """Sub-file and multi-target expansion accounts for every node once with proper slot weights and worker caps."""
     cutover = "tests/test_device_cutover_released.py"
     cutover_nodes = [
         *[f"{cutover}::test_released_callers_across_the_two_seals[r{i}]" for i in range(5)],
@@ -47,7 +49,12 @@ def test_expand_lanes_splits_heavy_files_and_preserves_exact_node_coverage() -> 
     lanes = [
         [guard_file],
         [cutover],
-        [compat_file, "tests/test_device_legacy_cut.py", "tests/test_github_read_retry.py"],
+        [
+            compat_file,
+            "tests/test_device_legacy_cut.py",
+            "tests/test_device_legacy_notice.py",
+            "tests/test_github_read_retry.py",
+        ],
         [
             upgrade_file,
             "tests/release_vault_measurement.py::test_a",
@@ -68,14 +75,16 @@ def test_expand_lanes_splits_heavy_files_and_preserves_exact_node_coverage() -> 
         split_enabled=True,
     )
 
-    # Lane 0 splits the populated sweep (weight=2, highest priority) from the fast tests (weight=1).
+    # Lane 0 splits the populated sweep (weight=2, highest priority, capped env) from the fast tests (priority=700).
     lane0 = [u for u in units if u.lane_index == 0]
     assert len(lane0) == 2
     assert lane0[0].pytest_args == (sweep_node,)
     assert lane0[0].slot_weight == 2
     assert lane0[0].priority == 1000
+    assert lane0[0].env_overrides == ((guard_lanes.MIGRATION_GUARD_WORKERS_ENV, "2"),)
     assert lane0[1].pytest_args == (guard_file, "-k", f"not {guard_lanes.MIGRATION_GUARD_SWEEP_TEST}")
     assert lane0[1].slot_weight == 1
+    assert lane0[1].priority == 700
 
     # Lane 1 expands all 12 cutover nodes into 5 solo heavy units + 2 balanced rest batches.
     lane1 = [u for u in units if u.lane_index == 1]
@@ -84,23 +93,47 @@ def test_expand_lanes_splits_heavy_files_and_preserves_exact_node_coverage() -> 
     assert len(lane1_nodes) == len(cutover_nodes)
     assert set(lane1_nodes) == set(cutover_nodes)
 
-    # Lane 2 splits compat_file (5 solo + 2 rest) plus 2 standalone files.
+    # Lane 2 splits compat_file into 3 batches + legacy_cut + 1 fast-tail batch (notice + github_read_retry).
     lane2 = [u for u in units if u.lane_index == 2]
-    assert len(lane2) == 9
-    compat_emitted = [arg for u in lane2 if any(a.startswith(f"{compat_file}::") for a in u.pytest_args) for arg in u.pytest_args]
+    assert len(lane2) == 5
+    compat_emitted = [
+        arg for u in lane2 if any(a.startswith(f"{compat_file}::") for a in u.pytest_args) for arg in u.pytest_args
+    ]
     assert len(compat_emitted) == len(compat_nodes)
     assert set(compat_emitted) == set(compat_nodes)
+    assert any(
+        u.pytest_args == ("tests/test_device_legacy_notice.py", "tests/test_github_read_retry.py")
+        for u in lane2
+    )
 
-    # Lane 3 batches upgrade_file into 3 units, groups same-file ::node targets, and keeps separate files independent.
+    # Lane 3 batches upgrade_file into 2 units and groups fast tail targets into 1 unit.
     lane3 = [u for u in units if u.lane_index == 3]
-    assert len(lane3) == 5
-    upgrade_emitted = [arg for u in lane3 if any(a.startswith(f"{upgrade_file}::") for a in u.pytest_args) for arg in u.pytest_args]
+    assert len(lane3) == 3
+    upgrade_emitted = [
+        arg for u in lane3 if any(a.startswith(f"{upgrade_file}::") for a in u.pytest_args) for arg in u.pytest_args
+    ]
     assert len(upgrade_emitted) == len(upgrade_nodes)
     assert set(upgrade_emitted) == set(upgrade_nodes)
     assert any(
-        u.pytest_args == ("tests/release_vault_measurement.py::test_a", "tests/release_vault_measurement.py::test_b")
+        u.pytest_args
+        == (
+            "tests/release_vault_measurement.py::test_a",
+            "tests/release_vault_measurement.py::test_b",
+            "tests/test_epoch3_low_space.py::test_x",
+        )
         for u in lane3
     )
+
+    # Tight pool limit clamps BOTH slot_weight and the migration sweep's AVIBE_MIGRATION_GUARD_WORKERS override.
+    capped = guard_lanes._expand_lanes_to_work_units(
+        [[guard_file]],
+        max_workers=1,
+        guard_slot_weight=4,
+        collected={guard_file: guard_nodes},
+        split_enabled=True,
+    )
+    assert capped[0].slot_weight == 1
+    assert capped[0].env_overrides == ((guard_lanes.MIGRATION_GUARD_WORKERS_ENV, "1"),)
 
     # Ambiguous sweep substring falls back safely to running the whole migration guard file as one unit.
     ambiguous = guard_lanes._expand_lanes_to_work_units(
@@ -113,17 +146,23 @@ def test_expand_lanes_splits_heavy_files_and_preserves_exact_node_coverage() -> 
     assert len(ambiguous) == 1
     assert ambiguous[0].pytest_args == (guard_file,)
     assert ambiguous[0].slot_weight == 2
+    assert ambiguous[0].env_overrides == ((guard_lanes.MIGRATION_GUARD_WORKERS_ENV, "2"),)
 
-    # Opting out of splitting preserves exact 1:1 lane mapping.
+    # Opting out of splitting preserves exact 1:1 lane mapping and still enforces worker cap.
     unsplit = guard_lanes._expand_lanes_to_work_units(
         lanes,
-        max_workers=4,
+        max_workers=1,
         guard_slot_weight=2,
         collected={cutover: cutover_nodes},
         split_enabled=False,
     )
     assert [u.label for u in unsplit] == ["lane 0", "lane 1", "lane 2", "lane 3"]
+    assert unsplit[0].slot_weight == 1
+    assert unsplit[0].env_overrides == ((guard_lanes.MIGRATION_GUARD_WORKERS_ENV, "1"),)
     assert unsplit[1].pytest_args == (cutover,)
+
+    # Real repo migration guard file passes fast AST sweep-split check.
+    assert guard_lanes._can_split_migration_guard_sweep(str(ROOT / guard_file))
 
 
 def test_dynamic_pool_shares_seed_cache_emits_unique_junit_and_cleans_up(tmp_path: Path) -> None:
@@ -237,6 +276,123 @@ def test_dynamic_pool_shares_seed_cache_emits_unique_junit_and_cleans_up(tmp_pat
     assert rec_no_cache["seed_cache"] == ""
 
 
+def test_migration_sweep_subprocess_receives_capped_worker_count(tmp_path: Path) -> None:
+    """--max-workers caps AVIBE_MIGRATION_GUARD_WORKERS inside the migration sweep subprocess itself."""
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    out_file = tmp_path / "seen_workers.txt"
+    guard_copy = tests_dir / "test_migration_release_guard.py"
+    guard_copy.write_text(
+        "import os, pathlib\n"
+        f"def {guard_lanes.MIGRATION_GUARD_SWEEP_TEST}():\n"
+        f"    pathlib.Path({str(out_file)!r}).write_text(os.environ.get('AVIBE_MIGRATION_GUARD_WORKERS', ''), encoding='utf-8')\n"
+        "def test_other():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    env = {
+        **{k: v for k, v in os.environ.items() if k not in ("AVIBE_CI_JUNIT_DIR", "AVIBE_MIGRATION_GUARD_NO_SPLIT")},
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+        "CI_UNIT_TEST_NO_TMPFS": "1",
+        "AVIBE_MIGRATION_GUARD_WORKERS": "4",
+    }
+    proc = subprocess.run(
+        [sys.executable, LAUNCHER, "--max-workers", "1", "--lane", "tests/test_migration_release_guard.py"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert out_file.read_text(encoding="utf-8") == "1"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cancellation check")
+def test_sigterm_during_preparation_stops_prep_children_and_cleans_tmpfs(tmp_path: Path) -> None:
+    """SIGTERM arriving while collection is running terminates the prep process group promptly."""
+    import psutil
+
+    fake_shm = tmp_path / "fake_shm"
+    fake_shm.mkdir()
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    pid_file = tmp_path / "collector.pid"
+    pid_tmp = tmp_path / "collector.pid.tmp"
+
+    # Create a synthetic file matching a splittable target whose import sleeps during --collect-only.
+    target = tests_dir / "test_device_cutover_released.py"
+    target.write_text(
+        "import os, pathlib, time\n"
+        f"tmp = pathlib.Path({str(pid_tmp)!r})\n"
+        "tmp.write_text(str(os.getpid()), encoding='utf-8')\n"
+        f"tmp.replace({str(pid_file)!r})\n"
+        "time.sleep(60)\n"
+        "def test_placeholder():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AVIBE_CI_JUNIT_DIR", "CI_UNIT_TEST_NO_TMPFS", "AVIBE_MIGRATION_GUARD_NO_SPLIT")
+        },
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+        "CI_UNIT_TEST_TMPFS_DIR": str(fake_shm),
+    }
+
+    proc = subprocess.Popen(
+        [sys.executable, LAUNCHER, "--lane", "tests/test_device_cutover_released.py"],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    collector_pid: int | None = None
+    born: float | None = None
+    try:
+        deadline = time.monotonic() + 15.0
+        while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        collector_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        born = psutil.Process(collector_pid).create_time()
+        started_cancel = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=15)
+        assert time.monotonic() - started_cancel < 10.0
+        assert proc.returncode == 128 + signal.SIGTERM, stdout + stderr
+        assert list(fake_shm.iterdir()) == []
+
+        gone_deadline = time.monotonic() + 5.0
+        while time.monotonic() < gone_deadline:
+            try:
+                live = psutil.Process(collector_pid)
+                if live.create_time() != born or live.status() == psutil.STATUS_ZOMBIE:
+                    break
+            except psutil.NoSuchProcess:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"collector pid {collector_pid} remained alive after SIGTERM")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if collector_pid is not None and born is not None:
+            try:
+                live = psutil.Process(collector_pid)
+                if live.create_time() == born and live.status() != psutil.STATUS_ZOMBIE:
+                    live.kill()
+            except psutil.NoSuchProcess:
+                pass
+
+
 def test_source_hardlink_is_read_only_and_pre_move_seed_guard_refuses_paired_db(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -255,8 +411,12 @@ def test_source_hardlink_is_read_only_and_pre_move_seed_guard_refuses_paired_db(
     assert dest_py.read_text(encoding="utf-8") == "VALUE = 1\n"
     if os.name == "posix":
         assert dest_py.samefile(cached_py)
-        with pytest.raises(PermissionError):
-            dest_py.write_text("MUTATED = 2\n", encoding="utf-8")
+        assert (dest_py.stat().st_mode & 0o222) == 0
+        assert (dest_py.parent.stat().st_mode & 0o200) != 0
+        # Root bypasses discretionary POSIX write bits, so only assert EACCES under an unprivileged identity.
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            with pytest.raises(PermissionError):
+                dest_py.write_text("MUTATED = 2\n", encoding="utf-8")
     # Creating sibling files (like __pycache__) inside dest leaves cached untouched.
     pycache = dest / "pkg" / "__pycache__"
     pycache.mkdir()

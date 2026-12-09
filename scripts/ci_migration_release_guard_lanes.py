@@ -12,8 +12,9 @@ Every work unit is fail-closed:
 - any skipped test (``N skipped`` or ``SKIPPED``) fails the job;
 - a work unit that reports no passing tests fails the job;
 - SIGTERM/SIGINT cancellation is recorded lock-free in the signal handler and
-  escalated across every still-pinned active process group before any leader
-  PID is reaped, preventing both signal-handler deadlock and PGID-reuse hazards;
+  escalated across every still-pinned active process group (including
+  preparation subprocesses) before any leader PID is reaped, preventing both
+  signal-handler deadlock and PGID-reuse hazards;
 - on Linux, each unit uses an isolated ``TMPDIR`` / ``--basetemp`` under
   ``/dev/shm`` when writable with at least 1 GiB free (unless disabled via
   ``CI_UNIT_TEST_NO_TMPFS=1``), shares ``AVIBE_CI_RELEASED_SEED_CACHE_DIR`` and
@@ -24,6 +25,7 @@ Every work unit is fail-closed:
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import dataclass, field
 import json
 import os
@@ -73,25 +75,35 @@ SPLITTABLE_NODE_FILES: dict[str, tuple[tuple[str, ...], int, int, int]] = {
         300,
     ),
     "tests/test_device_health_release_compat.py": (
-        ("test_released_phone_continues_on_the_same_pairing",),
-        2,
+        (),
+        3,
         450,
-        320,
+        450,
     ),
     "tests/test_device_sealed_health_upgrade.py": (
         (),
-        3,
+        2,
         400,
         400,
     ),
 }
 
+# Known fast tail targets that can share one pytest process per lane to avoid
+# unnecessary interpreter startup overhead while keeping tail duration small.
+FAST_BATCHABLE_FILES = frozenset({
+    "tests/test_device_legacy_notice.py",
+    "tests/test_github_read_retry.py",
+    "tests/release_vault_measurement.py",
+    "tests/test_epoch3_low_space.py",
+    "tests/test_device_guarded_restart.py",
+})
+
 # LPT scheduling priorities (higher starts first so short targets fill tail gaps).
 TARGET_PRIORITIES: dict[str, int] = {
     "tests/test_mobile_health_history.py": 380,
-    "tests/test_device_legacy_cut.py": 310,
+    "tests/test_device_legacy_cut.py": 340,
     "tests/test_device_legacy_attachment.py": 310,
-    "tests/test_device_sealed_health_adopt.py": 220,
+    "tests/test_device_sealed_health_adopt.py": 260,
     "tests/test_device_legacy_notice.py": 160,
     "tests/release_vault_measurement.py": 120,
     "tests/test_epoch3_low_space.py": 60,
@@ -109,6 +121,7 @@ class _WorkUnit:
     display_targets: tuple[str, ...]
     slot_weight: int = 1
     priority: int = 100
+    env_overrides: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -128,6 +141,23 @@ class _UnitResult:
     code: int
     duration: float
     output: str
+
+
+@dataclass
+class _PrepTask:
+    name: str
+    cmd: list[str]
+    env: dict[str, str]
+    timeout: float
+
+
+@dataclass
+class _PrepResult:
+    returncode: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    cancelled: bool = False
 
 
 def _select_tmpfs_base_dir() -> Path | None:
@@ -238,6 +268,134 @@ def _rmtree_best_effort(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _run_cancellable_prep_tasks(
+    tasks: list[_PrepTask],
+    cancelled_signal: list[int],
+) -> dict[str, _PrepResult]:
+    """Run preparation subprocesses concurrently with PGID-pinned cancellation and timeout cleanup."""
+    if not tasks:
+        return {}
+    if cancelled_signal:
+        return {t.name: _PrepResult(returncode=None, stdout="", stderr="", cancelled=True) for t in tasks}
+
+    @dataclass
+    class _ActivePrep:
+        task: _PrepTask
+        process: subprocess.Popen[bytes]
+        stdout_buf: list[bytes]
+        stderr_buf: list[bytes]
+        stdout_thread: threading.Thread
+        stderr_thread: threading.Thread
+        deadline: float
+
+    popen_base: dict[str, object] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "posix":
+        popen_base["start_new_session"] = True
+
+    def _drain(stream: object, target: list[bytes]) -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)  # type: ignore[union-attr]
+                if not chunk:
+                    break
+                target.append(chunk)
+        finally:
+            try:
+                stream.close()  # type: ignore[union-attr]
+            except OSError:
+                pass
+
+    running: list[_ActivePrep] = []
+    results: dict[str, _PrepResult] = {}
+    try:
+        for task in tasks:
+            if cancelled_signal:
+                results[task.name] = _PrepResult(returncode=None, stdout="", stderr="", cancelled=True)
+                continue
+            try:
+                proc = subprocess.Popen(task.cmd, env=task.env, **popen_base)
+            except OSError as exc:
+                results[task.name] = _PrepResult(returncode=None, stdout="", stderr=str(exc))
+                continue
+            out_buf: list[bytes] = []
+            err_buf: list[bytes] = []
+            out_t = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+            err_t = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+            out_t.start()
+            err_t.start()
+            running.append(
+                _ActivePrep(
+                    task=task,
+                    process=proc,
+                    stdout_buf=out_buf,
+                    stderr_buf=err_buf,
+                    stdout_thread=out_t,
+                    stderr_thread=err_t,
+                    deadline=time.monotonic() + task.timeout,
+                )
+            )
+
+        while running and not cancelled_signal:
+            still_running: list[_ActivePrep] = []
+            now = time.monotonic()
+            for item in running:
+                if cancelled_signal:
+                    still_running.append(item)
+                    continue
+                if not item.stdout_thread.is_alive() and not item.stderr_thread.is_alive():
+                    code = item.process.poll()
+                    if code is not None:
+                        results[item.task.name] = _PrepResult(
+                            returncode=code,
+                            stdout=b"".join(item.stdout_buf).decode("utf-8", errors="replace"),
+                            stderr=b"".join(item.stderr_buf).decode("utf-8", errors="replace"),
+                        )
+                        continue
+                if now >= item.deadline:
+                    _stop_and_reap(
+                        [item.process],
+                        [item.stdout_thread, item.stderr_thread],
+                        signal.SIGTERM,
+                    )
+                    results[item.task.name] = _PrepResult(
+                        returncode=None,
+                        stdout=b"".join(item.stdout_buf).decode("utf-8", errors="replace"),
+                        stderr=b"".join(item.stderr_buf).decode("utf-8", errors="replace"),
+                        timed_out=True,
+                    )
+                    continue
+                still_running.append(item)
+            running = still_running
+            if running and not cancelled_signal:
+                running[0].stdout_thread.join(timeout=0.05)
+
+        if running and cancelled_signal:
+            _stop_and_reap(
+                [item.process for item in running],
+                [t for item in running for t in (item.stdout_thread, item.stderr_thread)],
+                cancelled_signal[0],
+            )
+            for item in running:
+                results[item.task.name] = _PrepResult(
+                    returncode=None,
+                    stdout=b"".join(item.stdout_buf).decode("utf-8", errors="replace"),
+                    stderr=b"".join(item.stderr_buf).decode("utf-8", errors="replace"),
+                    cancelled=True,
+                )
+            running.clear()
+        return results
+    finally:
+        if running:
+            _stop_and_reap(
+                [item.process for item in running],
+                [t for item in running for t in (item.stdout_thread, item.stderr_thread)],
+                cancelled_signal[0] if cancelled_signal else signal.SIGTERM,
+            )
+
+
 def _prepare_released_seed_cache_dir(tmpfs_root: Path | None) -> tuple[dict[str, str], Path | None]:
     """Create a job-local directory for sharing immutable git archives and pre-move released seeds."""
     if os.environ.get(NO_RELEASED_SEED_CACHE_ENV) == "1":
@@ -259,17 +417,19 @@ def _prepare_released_seed_cache_dir(tmpfs_root: Path | None) -> tuple[dict[str,
         return {}, None
 
 
-def _prepare_shared_sqlite_templates(tmpfs_root: Path | None) -> tuple[dict[str, str], Path | None]:
-    """Pre-build read-only SQLite templates once for all worker processes in this job."""
+def _build_sqlite_template_prep_task(
+    tmpfs_root: Path | None,
+) -> tuple[_PrepTask | None, Path | None, Path | None, Path | None]:
+    """Return (prep_task, template_dir, owned_dir, builder_tmp) for shared SQLite template pre-build."""
     if os.environ.get(NO_SQLITE_TEMPLATE_ENV) == "1":
-        return {}, None
+        return None, None, None, None
     if os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1":
-        return {}, None
+        return None, None, None, None
     if any(os.environ.get(var, "").strip() for var in _SHARED_SQLITE_TEMPLATE_ENV_VARS):
-        return {}, None
+        return None, None, None, None
     # Only run inside a real Avibe checkout (synthetic temp-dir tests have no scripts/ci_sqlite_templates.py in cwd).
     if not Path("scripts/ci_sqlite_templates.py").is_file() or not SQLITE_TEMPLATE_BUILDER.is_file():
-        return {}, None
+        return None, None, None, None
 
     owned_dir: Path | None = None
     if tmpfs_root is not None:
@@ -277,13 +437,13 @@ def _prepare_shared_sqlite_templates(tmpfs_root: Path | None) -> tuple[dict[str,
         try:
             template_dir.mkdir(mode=0o700, exist_ok=True)
         except OSError:
-            return {}, None
+            return None, None, None, None
     else:
         try:
             template_dir = Path(tempfile.mkdtemp(prefix=f"avibe-ci-mg-sqlite-{os.getpid()}-"))
             owned_dir = template_dir
         except OSError:
-            return {}, None
+            return None, None, None, None
 
     builder_env = {
         k: v
@@ -295,48 +455,49 @@ def _prepare_shared_sqlite_templates(tmpfs_root: Path | None) -> tuple[dict[str,
             "PYTEST_ADDOPTS",
         }
     }
+    builder_tmp: Path | None = None
     if tmpfs_root is not None:
-        builder_tmp: Path | None = tmpfs_root / "sqlite-builder-tmp"
+        candidate_tmp = tmpfs_root / "sqlite-builder-tmp"
         try:
-            builder_tmp.mkdir(mode=0o700, exist_ok=True)
+            candidate_tmp.mkdir(mode=0o700, exist_ok=True)
+            builder_tmp = candidate_tmp
             builder_tmp_str = str(builder_tmp)
             builder_env["TMPDIR"] = builder_tmp_str
             builder_env["TEMP"] = builder_tmp_str
             builder_env["TMP"] = builder_tmp_str
         except OSError:
             builder_tmp = None
-    else:
-        builder_tmp = None
-    started = time.monotonic()
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(SQLITE_TEMPLATE_BUILDER), str(template_dir)],
-            env=builder_env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"Shared SQLite template pre-build failed ({exc}); workers will build locally.", flush=True)
+
+    task = _PrepTask(
+        name="sqlite-templates",
+        cmd=[sys.executable, str(SQLITE_TEMPLATE_BUILDER), str(template_dir)],
+        env=builder_env,
+        timeout=180.0,
+    )
+    return task, template_dir, owned_dir, builder_tmp
+
+
+def _parse_sqlite_template_result(
+    result: _PrepResult | None,
+    template_dir: Path | None,
+    owned_dir: Path | None,
+    elapsed: float,
+) -> tuple[dict[str, str], Path | None]:
+    if result is None or template_dir is None or result.cancelled:
         if owned_dir is not None:
             _rmtree_best_effort(owned_dir)
         return {}, None
-    finally:
-        if builder_tmp is not None:
-            _rmtree_best_effort(builder_tmp)
-
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
+    if result.timed_out or result.returncode != 0:
+        reason = "timed out" if result.timed_out else f"exited {result.returncode}"
+        detail = (result.stderr or result.stdout).strip()
         print(
-            f"Shared SQLite template pre-build exited {proc.returncode}; workers will build locally."
+            f"Shared SQLite template pre-build {reason}; workers will build locally."
             + (f" ({detail.splitlines()[-1]})" if detail else ""),
             flush=True,
         )
         if owned_dir is not None:
             _rmtree_best_effort(owned_dir)
         return {}, None
-
     try:
         manifest = json.loads((template_dir / "manifest.json").read_text(encoding="utf-8"))
         script_location = manifest.get("script_location")
@@ -371,10 +532,33 @@ def _prepare_shared_sqlite_templates(tmpfs_root: Path | None) -> tuple[dict[str,
             _rmtree_best_effort(owned_dir)
         return {}, None
     print(
-        f"Pre-built shared SQLite templates ({', '.join(built_names)}) in {time.monotonic() - started:.2f}s.",
+        f"Pre-built shared SQLite templates ({', '.join(built_names)}) in {elapsed:.2f}s.",
         flush=True,
     )
     return env_vars, owned_dir
+
+
+def _prepare_shared_sqlite_templates(
+    tmpfs_root: Path | None,
+    *,
+    cancelled_signal: list[int] | None = None,
+) -> tuple[dict[str, str], Path | None]:
+    """Pre-build read-only SQLite templates once for all worker processes in this job."""
+    task, template_dir, owned_dir, builder_tmp = _build_sqlite_template_prep_task(tmpfs_root)
+    if task is None:
+        return {}, None
+    started = time.monotonic()
+    try:
+        results = _run_cancellable_prep_tasks([task], cancelled_signal if cancelled_signal is not None else [])
+    finally:
+        if builder_tmp is not None:
+            _rmtree_best_effort(builder_tmp)
+    return _parse_sqlite_template_result(
+        results.get(task.name),
+        template_dir,
+        owned_dir,
+        time.monotonic() - started,
+    )
 
 
 def _resolve_pool_workers(cli_max_workers: int | None, lane_count: int) -> int:
@@ -403,48 +587,74 @@ def _target_priority(target: str) -> int:
     return TARGET_PRIORITIES.get(_normalize_target_file(target), 100)
 
 
-def _collect_splittable_node_ids(
+def _can_split_migration_guard_sweep(target: str) -> bool:
+    """Verify via fast AST inspection that MIGRATION_GUARD_SWEEP_TEST is a unique top-level test."""
+    path = Path(target)
+    if not path.is_file():
+        return False
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return False
+    top_level_tests: list[str] = []
+    all_test_names: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            top_level_tests.append(node.name)
+            all_test_names.append(node.name)
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                    all_test_names.append(item.name)
+    if MIGRATION_GUARD_SWEEP_TEST not in top_level_tests:
+        return False
+    if len(all_test_names) <= 1:
+        return False
+    other_matches = [name for name in all_test_names if MIGRATION_GUARD_SWEEP_TEST in name and name != MIGRATION_GUARD_SWEEP_TEST]
+    return not other_matches
+
+
+def _build_collect_prep_task(
     lanes: list[list[str]],
     *,
     env: dict[str, str],
-) -> dict[str, list[str]]:
-    """Collect exact pytest node IDs for splittable file targets in one --collect-only pass."""
+) -> tuple[_PrepTask | None, list[str]]:
+    """Build one --collect-only prep task for splittable device files (excluding slow migration-guard AST split)."""
     splittable_files = sorted(
         {
             target
             for lane in lanes
             for target in lane
             if "::" not in target
-            and (target == MIGRATION_GUARD_FILE or target in SPLITTABLE_NODE_FILES)
+            and target in SPLITTABLE_NODE_FILES
             and Path(target).is_file()
         }
     )
     if not splittable_files:
-        return {}
-
+        return None, []
     collect_env = {
         k: v
         for k, v in env.items()
         if k not in ("AVIBE_CI_JUNIT_DIR", "PYTEST_ADDOPTS")
     }
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "--collect-only", "-q", "--color=no", *splittable_files],
-            env=collect_env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}
+    task = _PrepTask(
+        name="collect-nodes",
+        cmd=[sys.executable, "-m", "pytest", "--collect-only", "-q", "--color=no", *splittable_files],
+        env=collect_env,
+        timeout=120.0,
+    )
+    return task, splittable_files
 
-    if proc.returncode != 0:
-        return {}
 
+def _parse_collect_result(
+    result: _PrepResult | None,
+    splittable_files: list[str],
+) -> dict[str, list[str]]:
+    if result is None or result.cancelled or result.timed_out or result.returncode != 0:
+        return {}
     collected: dict[str, list[str]] = {target: [] for target in splittable_files}
     prefixes = tuple((target, f"{target}::") for target in splittable_files)
-    for raw_line in proc.stdout.splitlines():
+    for raw_line in result.stdout.splitlines():
         line = raw_line.strip()
         if not line:
             continue
@@ -468,23 +678,30 @@ def _expand_file_target(
     *,
     collected: dict[str, list[str]],
     guard_slot_weight: int,
-) -> list[tuple[tuple[str, ...], tuple[str, ...], int, int]]:
-    """Expand one file target into (pytest_args, display_targets, slot_weight, priority) tuples."""
+    can_split_guard_sweep: bool,
+) -> list[tuple[tuple[str, ...], tuple[str, ...], int, int, tuple[tuple[str, str], ...]]]:
+    """Expand one file target into (pytest_args, display_targets, slot_weight, priority, env_overrides) tuples."""
     if target == MIGRATION_GUARD_FILE:
-        nodes = collected.get(target) or []
+        sweep_env = ((MIGRATION_GUARD_WORKERS_ENV, str(guard_slot_weight)),)
         sweep_node = f"{target}::{MIGRATION_GUARD_SWEEP_TEST}"
-        other_matches = [n for n in nodes if MIGRATION_GUARD_SWEEP_TEST in n and n != sweep_node]
-        if sweep_node in nodes and len(nodes) > 1 and not other_matches:
+        nodes = collected.get(target)
+        if nodes is not None:
+            other_matches = [n for n in nodes if MIGRATION_GUARD_SWEEP_TEST in n and n != sweep_node]
+            allow_split = sweep_node in nodes and len(nodes) > 1 and not other_matches
+        else:
+            allow_split = can_split_guard_sweep
+        if allow_split:
             return [
-                ((sweep_node,), (sweep_node,), guard_slot_weight, 1000),
+                ((sweep_node,), (sweep_node,), guard_slot_weight, 1000, sweep_env),
                 (
                     (target, "-k", f"not {MIGRATION_GUARD_SWEEP_TEST}"),
                     (f"{target} (non-sweep)",),
                     1,
-                    280,
+                    700,
+                    (),
                 ),
             ]
-        return [((target,), (target,), guard_slot_weight, 1000)]
+        return [((target,), (target,), guard_slot_weight, 1000, sweep_env)]
 
     spec = SPLITTABLE_NODE_FILES.get(target)
     if spec is not None:
@@ -499,16 +716,16 @@ def _expand_file_target(
                     solo_nodes.append(node)
                 else:
                     rest_nodes.append(node)
-            expanded: list[tuple[tuple[str, ...], tuple[str, ...], int, int]] = []
+            expanded: list[tuple[tuple[str, ...], tuple[str, ...], int, int, tuple[tuple[str, str], ...]]] = []
             for node in solo_nodes:
-                expanded.append(((node,), (node,), 1, solo_priority))
+                expanded.append(((node,), (node,), 1, solo_priority, ()))
             if rest_nodes:
                 for bucket in _chunk_round_robin(rest_nodes, rest_batches):
-                    expanded.append((tuple(bucket), tuple(bucket), 1, rest_priority))
+                    expanded.append((tuple(bucket), tuple(bucket), 1, rest_priority, ()))
             if expanded:
                 return expanded
 
-    return [((target,), (target,), 1, _target_priority(target))]
+    return [((target,), (target,), 1, _target_priority(target), ())]
 
 
 def _expand_lanes_to_work_units(
@@ -518,13 +735,17 @@ def _expand_lanes_to_work_units(
     guard_slot_weight: int,
     collected: dict[str, list[str]],
     split_enabled: bool,
+    can_split_guard_sweep: bool | None = None,
 ) -> list[_WorkUnit]:
+    capped_guard_weight = max(1, min(guard_slot_weight, max_workers))
     units: list[_WorkUnit] = []
     next_id = 0
     for lane_index, lane_targets in enumerate(lanes):
         if not split_enabled:
-            weight = guard_slot_weight if any(t == MIGRATION_GUARD_FILE for t in lane_targets) else 1
-            priority = 1000 if weight > 1 else max(_target_priority(t) for t in lane_targets)
+            has_guard = any(t == MIGRATION_GUARD_FILE for t in lane_targets)
+            weight = capped_guard_weight if has_guard else 1
+            priority = 1000 if has_guard else max(_target_priority(t) for t in lane_targets)
+            env_overrides = ((MIGRATION_GUARD_WORKERS_ENV, str(capped_guard_weight)),) if has_guard else ()
             units.append(
                 _WorkUnit(
                     unit_id=next_id,
@@ -532,20 +753,25 @@ def _expand_lanes_to_work_units(
                     label=f"lane {lane_index}",
                     pytest_args=tuple(lane_targets),
                     display_targets=tuple(lane_targets),
-                    slot_weight=min(weight, max_workers),
+                    slot_weight=weight,
                     priority=priority,
+                    env_overrides=env_overrides,
                 )
             )
             next_id += 1
             continue
 
-        lane_specs: list[tuple[tuple[str, ...], tuple[str, ...], int, int]] = []
-        # Group same-file ::node targets within a multi-target lane to avoid redundant pytest startup.
+        lane_specs: list[tuple[tuple[str, ...], tuple[str, ...], int, int, tuple[tuple[str, str], ...]]] = []
+        # Group known fast tail targets within a multi-target lane into one unit to avoid
+        # unnecessary pytest cold starts, while keeping heavy/independent files separate.
+        fast_tail_targets: list[str] = []
         grouped_node_targets: dict[str, list[str]] = {}
         ordered_entries: list[tuple[str, str]] = []
         for target in lane_targets:
-            if "::" in target:
-                file_key = _normalize_target_file(target)
+            file_key = _normalize_target_file(target)
+            if len(lane_targets) > 1 and file_key in FAST_BATCHABLE_FILES:
+                fast_tail_targets.append(target)
+            elif "::" in target:
                 if file_key not in grouped_node_targets:
                     grouped_node_targets[file_key] = []
                     ordered_entries.append(("nodes", file_key))
@@ -556,18 +782,28 @@ def _expand_lanes_to_work_units(
         for kind, key in ordered_entries:
             if kind == "nodes":
                 node_list = grouped_node_targets[key]
-                lane_specs.append((tuple(node_list), tuple(node_list), 1, _target_priority(key)))
+                lane_specs.append((tuple(node_list), tuple(node_list), 1, _target_priority(key), ()))
             else:
+                split_guard = (
+                    can_split_guard_sweep
+                    if can_split_guard_sweep is not None
+                    else (key == MIGRATION_GUARD_FILE and _can_split_migration_guard_sweep(key))
+                )
                 lane_specs.extend(
                     _expand_file_target(
                         key,
                         collected=collected,
-                        guard_slot_weight=min(guard_slot_weight, max_workers),
+                        guard_slot_weight=capped_guard_weight,
+                        can_split_guard_sweep=split_guard,
                     )
                 )
 
+        if fast_tail_targets:
+            priority = max(_target_priority(t) for t in fast_tail_targets)
+            lane_specs.append((tuple(fast_tail_targets), tuple(fast_tail_targets), 1, priority, ()))
+
         single_unit = len(lane_specs) == 1
-        for sub_idx, (pytest_args, display_targets, weight, priority) in enumerate(lane_specs):
+        for sub_idx, (pytest_args, display_targets, weight, priority, env_overrides) in enumerate(lane_specs):
             label = f"lane {lane_index}" if single_unit else f"lane {lane_index}.{sub_idx}"
             units.append(
                 _WorkUnit(
@@ -578,6 +814,7 @@ def _expand_lanes_to_work_units(
                     display_targets=display_targets,
                     slot_weight=max(1, min(weight, max_workers)),
                     priority=priority,
+                    env_overrides=env_overrides,
                 )
             )
             next_id += 1
@@ -722,6 +959,7 @@ def main(argv: list[str] | None = None) -> int:
     tmpfs_root: Path | None = None
     owned_seed_cache_dir: Path | None = None
     owned_template_dir: Path | None = None
+    builder_tmp: Path | None = None
     try:
         tmpfs_root = _create_tmpfs_root("avibe-ci-mg")
         if tmpfs_root is not None:
@@ -731,8 +969,6 @@ def main(argv: list[str] | None = None) -> int:
         if RELEASED_SEED_CACHE_ENV in seed_env:
             print(f"Sharing released seed cache at {seed_env[RELEASED_SEED_CACHE_ENV]}.", flush=True)
 
-        template_env, owned_template_dir = _prepare_shared_sqlite_templates(tmpfs_root)
-
         shared_env = dict(os.environ)
         if os.environ.get(NO_RELEASED_SEED_CACHE_ENV) == "1":
             shared_env.pop(RELEASED_SEED_CACHE_ENV, None)
@@ -740,11 +976,48 @@ def main(argv: list[str] | None = None) -> int:
             for var in _SHARED_SQLITE_TEMPLATE_ENV_VARS:
                 shared_env.pop(var, None)
         shared_env.update(seed_env)
-        shared_env.update(template_env)
+
         max_workers = _resolve_pool_workers(args.max_workers, len(lanes))
         guard_slot_weight = _resolve_guard_slot_weight(max_workers)
         split_enabled = os.environ.get(NO_SPLIT_ENV) != "1"
-        collected = _collect_splittable_node_ids(lanes, env=shared_env) if split_enabled else {}
+
+        # Run SQLite template pre-build and splittable-file node collection concurrently
+        # under cancellation-aware process-group management so SIGTERM stops them promptly.
+        prep_tasks: list[_PrepTask] = []
+        template_task, template_dir, owned_template_dir, builder_tmp = _build_sqlite_template_prep_task(tmpfs_root)
+        if template_task is not None:
+            prep_tasks.append(template_task)
+        collect_task: _PrepTask | None = None
+        splittable_files: list[str] = []
+        if split_enabled:
+            collect_task, splittable_files = _build_collect_prep_task(lanes, env=shared_env)
+            if collect_task is not None:
+                prep_tasks.append(collect_task)
+
+        prep_started = time.monotonic()
+        try:
+            prep_results = _run_cancellable_prep_tasks(prep_tasks, cancelled_signal)
+        finally:
+            if builder_tmp is not None:
+                _rmtree_best_effort(builder_tmp)
+                builder_tmp = None
+
+        if cancelled_signal:
+            print(f"Migration release guard cancelled by signal {cancelled_signal[0]}.", file=sys.stderr, flush=True)
+            return 128 + cancelled_signal[0]
+
+        template_env, owned_template_dir = _parse_sqlite_template_result(
+            prep_results.get(template_task.name) if template_task is not None else None,
+            template_dir,
+            owned_template_dir,
+            time.monotonic() - prep_started,
+        )
+        shared_env.update(template_env)
+        collected = _parse_collect_result(
+            prep_results.get(collect_task.name) if collect_task is not None else None,
+            splittable_files,
+        )
+
         work_units = _expand_lanes_to_work_units(
             lanes,
             max_workers=max_workers,
@@ -784,6 +1057,8 @@ def main(argv: list[str] | None = None) -> int:
             unit_cmd = [sys.executable, "-m", "pytest", *unit.pytest_args, "-ra", "--color=no"]
             spawn_kwargs = dict(popen_kwargs)
             unit_env = dict(shared_env)
+            for key, value in unit.env_overrides:
+                unit_env[key] = value
             unit_tmp: Path | None = None
             if tmpfs_root is not None:
                 candidate_tmp = tmpfs_root / f"unit-{unit.unit_id}"
@@ -904,6 +1179,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if any(r.process.returncode is None for r in active):
             _stop_and_reap([r.process for r in active], [r.thread for r in active], signal.SIGTERM)
+        if builder_tmp is not None:
+            _rmtree_best_effort(builder_tmp)
         if tmpfs_root is not None:
             _rmtree_best_effort(tmpfs_root)
         if owned_seed_cache_dir is not None:
