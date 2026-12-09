@@ -994,23 +994,26 @@ struct RehearsalBilingualPredicatesFixture {
             createFailed: .false, sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 1
         ) == .unknown)
 
-        // `RehearsalSendTraceScheduler`: short 2s start windows (`[5, 7]`, `[15, 17]`, `[30, 32]`),
-        // normal pacing, missed +5 window (7.1s), clock jump over +5 to 16s, missed +15 window
-        // (18s), clock jump over +5 & +15 to 30.5s, and missed +30 boundary (>32s -> all-unknown).
+        // `RehearsalSendTraceScheduler`: strict-poll in-wait checkpoints (`[5, 7]`, `[15, 17]`)
+        // require BOTH start and completion inside the bounded window; slow polls exceeding their
+        // window leave that slot `.unknown` without mislabeling later polls; missed windows stay
+        // `.unknown`; pending polls never record `.ready`; terminal `+30` window is `[30, 32]`.
         do {
             var sched = RehearsalSendTraceScheduler()
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: -1) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: .nan) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 4.9) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 5.0) == .t5)
-            sched.record(.t5, gate: .sheetOpen)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 6.5) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 10.0) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 15.0) == .t15)
-            sched.record(.t15, gate: .chatBack)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 16.5) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 20.0) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 30.0) == nil)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: -1) == nil)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: .nan) == nil)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 4.9) == nil)
+            let c5 = sched.beginStrictPollCheckpoint(startElapsed: 5.0)
+            precondition(c5 == .t5)
+            sched.finishPendingStrictPoll(c5, endElapsed: 5.4, firstUnmetGate: .sheetOpen)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 6.5) == nil)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 10.0) == nil)
+            let c15 = sched.beginStrictPollCheckpoint(startElapsed: 15.0)
+            precondition(c15 == .t15)
+            sched.finishPendingStrictPoll(c15, endElapsed: 15.6, firstUnmetGate: .chatBack)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 16.5) == nil)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 20.0) == nil)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 30.0) == nil)
             precondition(sched.canStartTimeoutBoundaryProbe(elapsed: 30.0))
             precondition(sched.canStartTimeoutBoundaryProbe(elapsed: 32.0))
             precondition(!sched.canStartTimeoutBoundaryProbe(elapsed: 29.9))
@@ -1020,26 +1023,50 @@ struct RehearsalBilingualPredicatesFixture {
         }
         do {
             var sched = RehearsalSendTraceScheduler()
-            // Sync AX jumped past +5 start window `[5, 7]` to 8.0s -> +5 permanently missed,
-            // then landed inside +15 window at 16.0s -> only +15 fires.
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 8.0) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 16.0) == .t15)
-            sched.record(.t15, gate: .marker)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 17.0) == nil)
+            // Strict poll starts inside +5 (`5.2s`) but exceeds `[5, 7]` (ends at `15.5s`):
+            // +5 MUST stay `.unknown` (not instantaneous evidence) and MUST NOT be relabeled as
+            // +15; a subsequent clean poll starting at `15.8s` and ending at `16.2s` captures +15.
+            let c5 = sched.beginStrictPollCheckpoint(startElapsed: 5.2)
+            precondition(c5 == .t5)
+            sched.finishPendingStrictPoll(c5, endElapsed: 15.5, firstUnmetGate: .sheetOpen)
+            precondition(sched.gate5 == .unknown && sched.gate15 == .unknown)
+            let c15 = sched.beginStrictPollCheckpoint(startElapsed: 15.8)
+            precondition(c15 == .t15)
+            sched.finishPendingStrictPoll(c15, endElapsed: 16.2, firstUnmetGate: .composerCleared)
+            precondition(sched.gate5 == .unknown && sched.gate15 == .composerCleared)
+        }
+        do {
+            var sched = RehearsalSendTraceScheduler()
+            // Unlocated composer records `.unknown`; pending poll never accepts `.ready` as pass.
+            let c5 = sched.beginStrictPollCheckpoint(startElapsed: 5.1)
+            sched.finishPendingStrictPoll(c5, endElapsed: 5.2, firstUnmetGate: .unknown)
+            let c15 = sched.beginStrictPollCheckpoint(startElapsed: 15.1)
+            sched.finishPendingStrictPoll(c15, endElapsed: 15.2, firstUnmetGate: .ready)
+            precondition(sched.gate5 == .unknown && sched.gate15 == .unknown)
+        }
+        do {
+            var sched = RehearsalSendTraceScheduler()
+            // Sync AX jumped past +5 window `[5, 7]` to `8.0s` -> +5 permanently missed,
+            // then landed inside +15 window (`16.0s`..`16.5s`) -> only +15 fires.
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 8.0) == nil)
+            let c15 = sched.beginStrictPollCheckpoint(startElapsed: 16.0)
+            precondition(c15 == .t15)
+            sched.finishPendingStrictPoll(c15, endElapsed: 16.5, firstUnmetGate: .marker)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 17.0) == nil)
             precondition(sched.gate5 == .unknown && sched.gate15 == .marker)
         }
         do {
             var sched = RehearsalSendTraceScheduler()
-            // Sync AX jumped past +5 window (into 18.0s > 17.0s) -> both +5 and +15 missed.
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 18.0) == nil)
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 25.0) == nil)
+            // Sync AX jumped past +5 and +15 windows (`18.0s > 17.0s`) -> both missed.
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 18.0) == nil)
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 25.0) == nil)
             precondition(sched.canStartTimeoutBoundaryProbe(elapsed: 30.5))
             precondition(sched.gate5 == .unknown && sched.gate15 == .unknown)
         }
         do {
             var sched = RehearsalSendTraceScheduler()
-            // Sync AX jumped past +5 and +15 directly to 35.0s (> 32s) -> all three missed.
-            precondition(sched.nextDueInWaitCheckpoint(elapsed: 35.0) == nil)
+            // Sync AX jumped past +5, +15, and +30 (`35.0s > 32.0s`) -> all three missed.
+            precondition(sched.beginStrictPollCheckpoint(startElapsed: 35.0) == nil)
             precondition(!sched.canStartTimeoutBoundaryProbe(elapsed: 35.0))
             precondition(sched.gate5 == .unknown && sched.gate15 == .unknown)
         }

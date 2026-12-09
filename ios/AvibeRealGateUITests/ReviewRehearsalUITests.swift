@@ -2011,10 +2011,12 @@ enum RehearsalRecordFormatter {
 // END REHEARSAL RECORD FORMATTER
 
 /// Pure-Foundation best-effort checkpoint scheduler for `send_message` (`+5`, `+15`, `+30`).
-/// Each nominal checkpoint has a short 2s monotonic start window (`[5, 7]`, `[15, 17]`, `[30, 32]`).
-/// Sync AX stalls that jump past a start window permanently mark that checkpoint missed (`unknown`)
-/// so a late probe never impersonates an earlier nominal time. Never restarts or extends the 30s
-/// wait deadline.
+/// Each nominal checkpoint has a short 2s monotonic window (`[5, 7]`, `[15, 17]`, `[30, 32]`).
+/// In-wait checkpoints (`+5`, `+15`) are derived strictly from clean pending polls of the original
+/// decisive `awaitCondition(30)` wait (zero extra AX reads and zero `XCTExpectFailure` while
+/// pass-eligible): a checkpoint is captured ONLY when the strict poll BOTH starts and finishes
+/// within that checkpoint's bounded window. Any slow poll that exceeds its window leaves that slot
+/// as `.unknown` without ever mislabeling a later poll as an earlier checkpoint.
 struct RehearsalSendTraceScheduler: Equatable {
     enum Checkpoint: Equatable {
         case t5
@@ -2028,29 +2030,54 @@ struct RehearsalSendTraceScheduler: Equatable {
     private(set) var gate5: RehearsalSendTraceGate = .unknown
     private(set) var gate15: RehearsalSendTraceGate = .unknown
 
-    mutating func nextDueInWaitCheckpoint(elapsed: TimeInterval) -> Checkpoint? {
-        guard elapsed.isFinite, elapsed >= 0 else { return nil }
-        if elapsed > 5 + Self.checkpointStartWindowSeconds {
+    /// Called at the start of a strict decisive poll inside `awaitCondition(30)`. Permanently
+    /// marks any skipped checkpoint window as missed (`unknown`) and returns `.t5` / `.t15` only
+    /// if `startElapsed` falls inside that checkpoint's bounded start window.
+    mutating func beginStrictPollCheckpoint(startElapsed: TimeInterval) -> Checkpoint? {
+        guard startElapsed.isFinite, startElapsed >= 0 else { return nil }
+        if startElapsed > 5 + Self.checkpointStartWindowSeconds {
             t5Done = true
         }
-        if elapsed > 15 + Self.checkpointStartWindowSeconds {
+        if startElapsed > 15 + Self.checkpointStartWindowSeconds {
             t15Done = true
         }
-        if elapsed >= 30 {
+        if startElapsed >= 30 {
             t5Done = true
             t15Done = true
             return nil
         }
-        if elapsed >= 15, elapsed <= 15 + Self.checkpointStartWindowSeconds, !t15Done {
+        if startElapsed >= 15, startElapsed <= 15 + Self.checkpointStartWindowSeconds, !t15Done {
             t5Done = true
             t15Done = true
             return .t15
         }
-        if elapsed >= 5, elapsed <= 5 + Self.checkpointStartWindowSeconds, !t5Done {
+        if startElapsed >= 5, startElapsed <= 5 + Self.checkpointStartWindowSeconds, !t5Done {
             t5Done = true
             return .t5
         }
         return nil
+    }
+
+    /// Called ONLY when a clean strict poll ends still pending (not passed, not `create_failed`,
+    /// no strict issue). Records `firstUnmetGate` ONLY if `endElapsed` is still within the same
+    /// checkpoint's bounded window; if the poll exceeded that window, leaves the slot `.unknown`
+    /// rather than claiming instantaneous evidence or relabeling the poll as another checkpoint.
+    mutating func finishPendingStrictPoll(
+        _ checkpoint: Checkpoint?,
+        endElapsed: TimeInterval,
+        firstUnmetGate: RehearsalSendTraceGate
+    ) {
+        guard let checkpoint, endElapsed.isFinite, firstUnmetGate != .ready else { return }
+        switch checkpoint {
+        case .t5:
+            if endElapsed >= 5, endElapsed <= 5 + Self.checkpointStartWindowSeconds {
+                gate5 = firstUnmetGate
+            }
+        case .t15:
+            if endElapsed >= 15, endElapsed <= 15 + Self.checkpointStartWindowSeconds {
+                gate15 = firstUnmetGate
+            }
+        }
     }
 
     /// Returns `true` only when the 30s timeout boundary is reached within its 2s start window
@@ -2059,13 +2086,6 @@ struct RehearsalSendTraceScheduler: Equatable {
     /// mislabeling an arbitrarily late probe as `+30`.
     func canStartTimeoutBoundaryProbe(elapsed: TimeInterval) -> Bool {
         elapsed.isFinite && elapsed >= 30 && elapsed <= 30 + Self.checkpointStartWindowSeconds
-    }
-
-    mutating func record(_ checkpoint: Checkpoint, gate: RehearsalSendTraceGate) {
-        switch checkpoint {
-        case .t5: gate5 = gate
-        case .t15: gate15 = gate
-        }
     }
 }
 
@@ -2829,51 +2849,54 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
             let sendReturnedAt = ProcessInfo.processInfo.systemUptime
-            let waitDeadline = sendReturnedAt + 30
             var trace = RehearsalSendTraceScheduler()
             var createFailed = false
-            var sent = false
-            while ProcessInfo.processInfo.systemUptime < waitDeadline && issueCount == baseline {
-                // Always run the original strict decisive poll FIRST; never turn still-polling
-                // product checks into a diagnostic sample or swallow decisive-poll XCTest issues.
+            // Keep the original strict `awaitCondition(30)` wait with zero `XCTExpectFailure` and
+            // zero extra AX reads while pass-eligible. In-wait `+5`/`+15` trace slots are derived
+            // purely from the first unmet branch of a clean pending strict poll whose start and end
+            // both lie within that checkpoint's bounded 2s monotonic window.
+            let sent = awaitCondition(30, abort: { issueCount != baseline }) {
+                guard issueCount == baseline else { return false }
+                let checkpoint = trace.beginStrictPollCheckpoint(
+                    startElapsed: ProcessInfo.processInfo.systemUptime - sendReturnedAt
+                )
+                func recordPending(_ gate: RehearsalSendTraceGate) -> Bool {
+                    guard issueCount == baseline else { return false }
+                    trace.finishPendingStrictPoll(
+                        checkpoint,
+                        endElapsed: ProcessInfo.processInfo.systemUptime - sendReturnedAt,
+                        firstUnmetGate: gate
+                    )
+                    return false
+                }
                 if text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists {
-                    guard issueCount == baseline else { break }
+                    guard issueCount == baseline else { return false }
                     createFailed = true
-                    break
+                    return true
                 }
-                if issueCount == baseline,
-                   !isNewSessionSheetVisible(in: web, shouldContinue: { issueCount == baseline }),
-                   issueCount == baseline,
-                   web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists,
-                   issueCount == baseline,
-                   let emptied = chatComposer(in: web, shouldContinue: { issueCount == baseline }),
-                   issueCount == baseline,
-                   isEmpty(emptied),
-                   issueCount == baseline,
-                   // The Agent may have already replied before the next accessibility poll.
-                   markerCount(marker, in: web) >= 1,
-                   issueCount == baseline
-                {
-                    sent = true
-                    break
+                guard issueCount == baseline else { return false }
+                if isNewSessionSheetVisible(in: web, shouldContinue: { issueCount == baseline }) {
+                    return recordPending(.sheetOpen)
                 }
-                guard issueCount == baseline else { break }
-                // Best-effort independent read-only checkpoint at +5/+15 (skipped cleanly if sync
-                // AX jumped past a window; never extends `waitDeadline` or performs any UI action).
-                let now = ProcessInfo.processInfo.systemUptime
-                if let checkpoint = trace.nextDueInWaitCheckpoint(elapsed: now - sendReturnedAt) {
-                    let remaining = waitDeadline - now
-                    if remaining > 0 {
-                        let sample = probeSendMessageSnapshot(
-                            in: web,
-                            marker: marker,
-                            budgetSeconds: min(2, remaining)
-                        )
-                        trace.record(checkpoint, gate: sample.traceGate)
-                    }
+                guard issueCount == baseline else { return false }
+                if !web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists {
+                    return recordPending(.chatBack)
                 }
-                guard issueCount == baseline, ProcessInfo.processInfo.systemUptime < waitDeadline else { break }
-                Thread.sleep(forTimeInterval: 0.4)
+                guard issueCount == baseline else { return false }
+                guard let emptied = chatComposer(in: web, shouldContinue: { issueCount == baseline }) else {
+                    // Unlocated composer is always `.unknown`, never `.composerCleared`.
+                    return recordPending(.unknown)
+                }
+                guard issueCount == baseline else { return false }
+                if !isEmpty(emptied) {
+                    return recordPending(.composerCleared)
+                }
+                guard issueCount == baseline else { return false }
+                // The Agent may have already replied before the next accessibility poll.
+                if markerCount(marker, in: web) >= 1 && issueCount == baseline {
+                    return true
+                }
+                return recordPending(.marker)
             }
             guard issueCount == baseline else { return (.failed, .testIssue) }
             if sent && !createFailed {
@@ -2888,10 +2911,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 )
                 return (.failed, .noBubble)
             }
-            // Normal 30s timeout: only run the `+30` boundary probe if we exited within its short
-            // 2s start window (`[30, 32]`). If a slow synchronous decisive AX poll returned well
-            // after 30s, emit an all-unknown timeout snapshot (`30:unknown`) instead of mislabeling
-            // an arbitrarily late read as `+30` (never turns the failure into a pass).
+            // Normal 30s timeout (failure is now irrevocably chosen): only run the isolated `+30`
+            // boundary probe if we exited within its short 2s start window (`[30, 32]`). If a slow
+            // synchronous decisive AX poll returned well after 30s, emit an all-unknown timeout
+            // snapshot (`30:unknown`) instead of mislabeling an arbitrarily late read as `+30`.
             let timeoutElapsed = ProcessInfo.processInfo.systemUptime - sendReturnedAt
             if trace.canStartTimeoutBoundaryProbe(elapsed: timeoutElapsed) {
                 let finalSample = probeSendMessageSnapshot(in: web, marker: marker, budgetSeconds: 4)
@@ -3792,9 +3815,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     /// Runs a failure-only read-only AX observation in a narrow non-strict `XCTExpectFailure`
-    /// scope so diagnostic query issues never overwrite an already established `wrong_landing`.
+    /// scope so diagnostic query issues never overwrite an already established failure.
     /// Diagnostic re-reads and failure fingerprints do not contribute to `ax_issues`.
-    private func runDiagnosticObservation<T>(fallback: T, _ body: (IssueFlag) -> T) -> (value: T, hadIssue: Bool) {
+    private func runDiagnosticObservation<T>(
+        reason: String = "rehearsal post-failure read-only observation is diagnostic only",
+        fallback: T,
+        _ body: (IssueFlag) -> T
+    ) -> (value: T, hadIssue: Bool) {
         let flag = IssueFlag()
         let options = XCTExpectedFailure.Options()
         options.isStrict = false
@@ -3805,10 +3832,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let continuing = continueAfterFailure
         continueAfterFailure = true
         defer { continueAfterFailure = continuing }
-        let result = XCTExpectFailure(
-            "open_instance post-failure landing/account observation is diagnostic only",
-            options: options
-        ) {
+        let result = XCTExpectFailure(reason, options: options) {
             let previousScope = activeObservationScope
             activeObservationScope = .diagnostic(flag)
             defer { activeObservationScope = previousScope }
@@ -5169,21 +5193,23 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         }
     }
 
-    /// Independent read-only diagnostic snapshot for `send_message` (+5/+15 best-effort checkpoints
-    /// and the +30 timeout boundary). Runs each field in its own isolated `runDiagnosticObservation`
-    /// with a shared monotonic budget checked before and after every synchronous AX query (cannot
-    /// preempt an in-flight AX call, only stops starting later calls). Never alters `issueCount`,
-    /// never reads or prints raw text, and always reports an unlocated composer as `.unknown` (never `.false`).
+    /// Failure-only read-only diagnostic snapshot for `send_message` at the `+30` timeout boundary
+    /// (invoked ONLY after the strict 30s wait has irrevocably timed out). Runs each field in its
+    /// own isolated `runDiagnosticObservation` with a shared monotonic budget checked before and
+    /// after every synchronous AX query (cannot preempt an in-flight AX call, only stops starting
+    /// later calls). Never alters `issueCount`, never reads or prints raw text, and always reports
+    /// an unlocated composer as `.unknown` (never `.false`).
     private func probeSendMessageSnapshot(
         in web: XCUIElement,
         marker: String,
         budgetSeconds: TimeInterval
     ) -> SendMessageProbeSnapshot {
         let deadline = ProcessInfo.processInfo.systemUptime + budgetSeconds
+        let reason = "send_message post-timeout read-only observation is diagnostic only"
 
         func probeTriState(_ body: (@escaping () -> Bool) -> RehearsalTriState) -> RehearsalTriState {
             guard ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
-            let read = runDiagnosticObservation(fallback: RehearsalTriState.unknown) { flag in
+            let read = runDiagnosticObservation(reason: reason, fallback: RehearsalTriState.unknown) { flag in
                 let active: () -> Bool = {
                     !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
                 }
@@ -5212,7 +5238,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         let markerRead: Int?
         if ProcessInfo.processInfo.systemUptime < deadline {
-            let read = runDiagnosticObservation(fallback: Optional<Int>.none) { flag in
+            let read = runDiagnosticObservation(reason: reason, fallback: Optional<Int>.none) { flag in
                 let active: () -> Bool = {
                     !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
                 }
