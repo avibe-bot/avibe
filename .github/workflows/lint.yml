@@ -119,9 +119,6 @@ jobs:
           else
             python3 scripts/ci_scope.py
           fi
-      - name: Verify Swift rehearsal records against the Python reader
-        if: steps.scope.outputs.rehearsal_contract == 'run'
-        run: python3 -I tests/check_ios_rehearsal_swift_contract.py
       - name: Verify desktop shared i18n catalog contract
         run: python3 scripts/ci_desktop_i18n_contract.py
       - name: Verify desktop sources do not reference mobile-only UI
@@ -254,8 +251,20 @@ jobs:
       - name: Collect Python tests without running the unit suite
         run: bash scripts/ci_loopback_only.sh .venv/bin/python -m pytest --collect-only -q -m 'not integration' --ignore=tests/e2e tests
 
+  rehearsal-contract:
+    needs: changes
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['rehearsal-contract'] == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Swift rehearsal records against the Python reader
+        run: python3 -I tests/check_ios_rehearsal_swift_contract.py
+
   fast-gate:
-    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts]
+    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
@@ -309,7 +318,7 @@ jobs:
   master-full-backstop:
     runs-on: ubuntu-latest
     if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [changes, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, model-hub-hosted-wire, model-hub-lifecycle-native, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, desktop-shell, install-upgrade-shards, web-fetch-runtime, web-fetch-macos, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
+    needs: [changes, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, rehearsal-contract, model-hub-hosted-wire, model-hub-lifecycle-native, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, desktop-shell, install-upgrade-shards, web-fetch-runtime, web-fetch-macos, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Certify this exact SHA only after every full-scope job succeeded
@@ -1040,7 +1049,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
-    needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, manifest-consistency, python-smoke, desktop-shell, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper]
+    needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, manifest-consistency, python-smoke, desktop-shell, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, rehearsal-contract]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

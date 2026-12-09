@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FAST = {
     "ruff", "show-router-integration", "build-linux-artifacts",
     "migration-release-guard", "npm-wrapper", "ui-checks", "manifest-consistency",
-    "python-smoke",
+    "python-smoke", "rehearsal-contract",
 }
 PR_TESTS = {"unit-test-shards", "ui-tests", "scenario-evidence", "model-hub-hosted-wire"}
 HEAVY = {
@@ -46,7 +46,7 @@ GATES = {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests", "ui-browser-checks",
         "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke", "desktop-shell",
         "ruff", "show-router-integration", "build-linux-artifacts",
-        "migration-release-guard", "npm-wrapper",
+        "migration-release-guard", "npm-wrapper", "rehearsal-contract",
     },
     "install-upgrade-regression": {"install-upgrade-shards"},
     "windows-install-smoke": {
@@ -357,28 +357,85 @@ def workflow():
     "ios/scripts/review_rehearsal.py",
     "tests/check_ios_rehearsal_swift_contract.py",
     "tests/fixtures/ios_rehearsal_step_contract.swift",
+    "tests/fixtures/ios_rehearsal_bilingual_predicates.swift",
+    "tests/test_ios_rehearsal_instance_copy.py",
+    "tests/test_ios_review_rehearsal.py",
+    ".github/workflows/ios-review-rehearsal.yml",
     ".github/workflows/lint.yml",
     "scripts/ci_scope.py",
+    "scripts/ci_fast_pr.py",
 ])
 def test_rehearsal_contract_is_required_for_each_input_in_a_verified_diff(path):
+    from scripts.ci_fast_pr import selected
+
     changed = scope("docs/guide.md", path)._replace(
         verified_checkout="9" * 40, verified_paths=("docs/guide.md", path),
     )
     assert rehearsal_contract_route(changed) == "run"
+    assert "rehearsal-contract" in selected(changed)[1]
 
 
-def test_rehearsal_contract_is_inside_the_required_change_job():
+def test_rehearsal_contract_runs_in_dedicated_parallel_job_and_gates_pr_and_master():
+    from scripts.ci_fast_pr import LINUX, selected, verify
+
     assert rehearsal_contract_route(None) == "run"
     assert rehearsal_contract_route(scope("docs/guide.md")) == "run"
     assert rehearsal_contract_route(scope("docs/guide.md")._replace(
         verified_checkout="9" * 40, verified_paths=("docs/guide.md",),
     )) == "skip"
+    # Domain-isolated PR diffs outside REHEARSAL_CONTRACT_FILES skip rehearsal-contract.
+    assert "rehearsal-contract" not in selected(scope("ui/src/App.tsx"))[1]
+    assert "rehearsal-contract" not in selected(scope("core/handlers/model_hub/gateway.py"))[1]
+
     jobs = workflow()["jobs"]
-    step, = (step for step in jobs["changes"]["steps"] if "check_ios_rehearsal_swift_contract.py" in step.get("run", ""))
-    assert step["if"] == "steps.scope.outputs.rehearsal_contract == 'run'"
+    # `changes` must stay fast and never compile Swift inline.
+    assert not any(
+        "check_ios_rehearsal_swift_contract.py" in step.get("run", "")
+        for step in jobs["changes"]["steps"]
+    )
+    job = jobs["rehearsal-contract"]
+    assert job["needs"] == "changes"
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['rehearsal-contract'] == 'run'"
+    assert not job.get("continue-on-error")
+    step, = (step for step in job["steps"] if "check_ios_rehearsal_swift_contract.py" in step.get("run", ""))
+    assert step["run"] == "python3 -I tests/check_ios_rehearsal_swift_contract.py"
+    assert not step.get("if")
     assert not step.get("continue-on-error")
-    for gate in ("fast-gate", "master-full-backstop"):
-        assert "changes" in jobs[gate]["needs"]
+
+    # Every required PR and master aggregator gate depends on rehearsal-contract.
+    for gate in ("fast-gate", "unit-tests", "master-full-backstop"):
+        assert "rehearsal-contract" in jobs[gate]["needs"]
+
+    # Failing, cancelling, or unexpectedly skipping rehearsal-contract fails fast-gate.
+    dispatch = dict.fromkeys(LINUX, "run")
+    fast_needs = {name: {"result": "success"} for name in LINUX}
+    fast_needs["changes"] = {
+        "result": "success",
+        "outputs": {
+            "portfolio": "true",
+            "dispatch_jobs": json.dumps(dispatch),
+            "unit_shards": json.dumps(unit_shards(True)),
+            "unit_total": json.dumps([len(unit_shards(True))]),
+            "unit_python": json.dumps(unit_python_versions("PR")),
+            "ui_test_mode": "full",
+            "ui_test_shards": json.dumps(ui_test_shards(True, mode="PR")),
+            "ui_test_selected_files": "[]",
+        },
+    }
+    verify("fast-gate", fast_needs)
+    for bad_status in ("failure", "cancelled", "skipped", ""):
+        with pytest.raises(ValueError, match="rehearsal-contract"):
+            verify("fast-gate", {**fast_needs, "rehearsal-contract": {"result": bad_status}})
+
+    # Same fail-closed guarantee for unit-tests and master-full-backstop.
+    for gate in ("unit-tests", "master-full-backstop"):
+        _, gate_needs = fixture("MASTER_FULL", gate)
+        assert check_gate(gate, gate_needs, event_name="push", ref="refs/heads/master") == []
+        for bad_status in ("failure", "cancelled", "skipped"):
+            bad_needs = copy.deepcopy(gate_needs)
+            bad_needs["rehearsal-contract"]["result"] = bad_status
+            assert any("rehearsal-contract" in p for p in check_gate(gate, bad_needs, event_name="push", ref="refs/heads/master"))
 
 
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():

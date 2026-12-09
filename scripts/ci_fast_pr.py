@@ -13,11 +13,17 @@ from scripts.ci_docs_only import (
     narrative_path,
     well_formed,
 )
-from scripts.ci_scope import KNOWN_ROOTS, is_direct_desktop_shell_path, matches_desktop_contract
+from scripts.ci_scope import (
+    KNOWN_ROOTS,
+    REHEARSAL_CONTRACT_FILES,
+    is_direct_desktop_shell_path,
+    matches_desktop_contract,
+)
 from scripts.ci_targeted_paths import matched_proofs
 
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
-                   'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts'))
+                   'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts',
+                   'rehearsal-contract'))
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
@@ -442,6 +448,8 @@ def linux_jobs_for_scope(scope: Scope, paths: tuple[str, ...], extra_jobs: set[s
         selected_linux.add('npm-wrapper')
     if (extra_jobs & ARTIFACT_CONSUMING_EXTRAS) or any(_needs_build_linux_artifacts(p) for p in paths):
         selected_linux.add('build-linux-artifacts')
+    if any(p in REHEARSAL_CONTRACT_FILES for p in paths):
+        selected_linux.add('rehearsal-contract')
 
     # Fail closed: a non-docs PR must never run zero producers across LINUX | EXTRA.
     if not (selected_linux | extra_jobs):
