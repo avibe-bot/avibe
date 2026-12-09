@@ -71,6 +71,9 @@ Non-goals:
 - 2026-12-09: the first fork build is `model-hub-engine-v8.1.12-2`.
 - 2026-12-09: the fork syncs upstream continuously; release branches receive
   upstream tags through PRs, never rebases.
+- 2026-12-10: the AGY content profile is on by default, not a user-facing
+  opt-in; default-off would leave users on the Hub identity and exposed to
+  account risk. An internal kill-switch marker remains for rollback/debugging.
 - 2026-12-09: patches 1-7 stay in `avibe/patches/model-hub-cpa-*` and are
   applied by the engine build manifest; the fork carries patches 8 and 9 plus
   the content profile. The engine source is the fork commit plus that patch
@@ -83,7 +86,7 @@ oauth:
   providers:
     antigravity:
       client-profile: cli        # patch 9; required by content-profile
-      content-profile: agy       # new; default off
+      content-profile: agy       # default on; see Avibe enablement
       agy-builtin-tools: omit    # omit (default) | client
       agy-mcp-server-name: tools # default tools
       agy-tool-catalog: compact  # compact (default) | off | full
@@ -98,10 +101,11 @@ Validation:
 - Changing `agy-builtin-tools` changes the request shape; it requires a new
   conversation. Document this.
 
-Avibe enablement: Avibe renders the engine config, so it writes this block only
-when the owner marker `<state-dir>/enable-antigravity-content-profile` exists.
-The profile stays off otherwise. A running engine reads the marker on its next
-config render/restart. A UI/API toggle follows after the Vibey end-to-end test;
+Avibe enablement: Avibe renders this block for every Antigravity source by
+default. Leaving the profile off keeps the Hub client identity, which is the
+shape this profile exists to avoid, so it is not a user-facing choice. The
+marker `<state-dir>/disable-antigravity-content-profile` is an emergency kill
+switch only; a running engine reads it on its next config render/restart.
 `agy-user-information` remains reserved and is not rendered.
 
 ## 4. Request transformation
