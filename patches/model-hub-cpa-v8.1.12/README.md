@@ -89,6 +89,15 @@ the [v8.0.63 patch set](../model-hub-cpa-v8.0.63/README.md).
    `model-hub-engine-v8.1.12-1`; enable with `client-profile: cli` after the
    next engine rebuild.
 
+## Fork build for the Content Profile
+
+`model-hub-engine-v8.1.12-2` builds from the `avibe-bot/CLIProxyAPI` release
+branch commit that carries patches 8 and 9 plus the opt-in Content Profile.
+Patches 1-7 above apply to that commit unchanged and remain listed in the
+candidate's `build.patches`; patches 8 and 9 are part of the source and are not
+applied again. The content profile stays default-off and is enabled with
+`content-profile: agy` together with `client-profile: cli`.
+
 The primary retry-header checks on the patched source are
 `TestClaudeExecutor_ErrorCarriesRetryHeaders`,
 `TestClaudeExecutorFastHTTPDecodeErrorKeepsRetryHeaders`,

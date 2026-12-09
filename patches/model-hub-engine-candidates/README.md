@@ -25,6 +25,11 @@ patches under `patches/model-hub-cpa-*/`. Produce it with
 `scripts/build_model_hub_engine.py --candidate`, then commit the generated
 file unchanged. Qualification rebuilds the source and requires the same bytes.
 
+`source` may be `router-for-me/CLIProxyAPI` or the `avibe-bot/CLIProxyAPI`
+fork. For a fork build, `build.patches` lists only patches that are not
+already in the source commit: the Content Profile release branch carries
+patches 8 and 9, so a candidate from that branch lists patches 1-7.
+
 `candidate.json`:
 
 ```json
