@@ -42,10 +42,10 @@ from scripts.ci_unit_test_shards import (
 )
 
 MAX_SELECTED_FILES = 80
-# 360s cumulative file weight across 4 parallel prefork lanes is ~90s wall time
-# on 1 runner (well under 2 minutes, with headroom for refreshed post-Wave-1+2
-# weights such as the 34-file iOS contract suite at ~261s cumulative).
-MAX_SELECTED_WEIGHT_SECONDS = 360.0
+# 520s cumulative file weight across 4 parallel prefork lanes is ~130s wall time
+# on 1 runner (still ~3x faster than an 8-shard full run, with ~116s headroom
+# above the refreshed post-Wave-4 36-file iOS contract suite at ~404s cumulative).
+MAX_SELECTED_WEIGHT_SECONDS = 520.0
 DEFAULT_UNMEASURED_SCALE = 0.02
 
 RUNTIME_MAP_SCHEMA_VERSION = 1

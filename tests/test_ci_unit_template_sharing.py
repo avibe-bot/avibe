@@ -432,6 +432,31 @@ def test_subfile_splitting_skips_non_stragglers_on_saturated_shards_and_unsplitt
     assert len(saturated_tasks) == 12
     assert all(task.batch_count == 1 for task in saturated_tasks)
 
+    # A genuine mega-straggler on an otherwise saturated shard (240s alongside 10x120s ->
+    # per_lane_avg = 360s, threshold = 151.2s) splits into 2 batches while the 120s files stay whole.
+    mega_rel = "tests/test_mega_straggler.py"
+    (tmp_path / mega_rel).write_text("def test_ok(): pass\n", encoding="utf-8")
+    mixed_timings = {f"tests/test_balanced_{idx:02d}.py": 120.0 for idx in range(10)}
+    mixed_timings[mega_rel] = 240.0
+    (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
+        json.dumps({"durations_seconds": mixed_timings}),
+        encoding="utf-8",
+    )
+    mixed_planned = [
+        lanes_mod._PlannedFile(path=mega_rel, budget=1920, baseline="240"),
+        *[
+            lanes_mod._PlannedFile(path=f"tests/test_balanced_{idx:02d}.py", budget=960, baseline="120")
+            for idx in range(10)
+        ],
+    ]
+    mixed_tasks = lanes_mod._expand_and_order_tasks(mixed_planned, lanes=4)
+    mega_batches = [t for t in mixed_tasks if t.path == mega_rel]
+    balanced_batches = [t for t in mixed_tasks if t.path != mega_rel]
+    assert len(mega_batches) == 2
+    assert sorted((t.batch_index, t.batch_count) for t in mega_batches) == [(0, 2), (1, 2)]
+    assert len(balanced_batches) == 10
+    assert all(t.batch_count == 1 for t in balanced_batches)
+
     # Unsplittable whole-repo scan file never splits even as the sole file on a 4-lane shard.
     cat_rel = "tests/scenarios/test_catalog_citations.py"
     (tmp_path / cat_rel).write_text("def test_ok(): pass\n", encoding="utf-8")
