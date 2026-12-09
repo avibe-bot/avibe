@@ -56,10 +56,10 @@ AST_DRIFT_GUARD_VERSION = 1
 MAX_UNMEASURED_TESTS = 20
 _HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
-# Product Python package roots eligible for sound AST dependency-signature
-# drift verification when modified in place on `master` between
-# `artifact.source_commit..base_sha`. (`config/` holds global feature flags and
-# runtime defaults and is therefore always fail-closed.)
+# Product Python package roots eligible for exact normalized-AST drift
+# verification (comment/formatting-only edits) when modified in place on
+# `master` between `artifact.source_commit..base_sha`. (`config/` holds global
+# feature flags and runtime defaults and is therefore always fail-closed.)
 AST_DRIFT_VERIFIABLE_PRODUCT_ROOTS = (
     "core/",
     "modules/",
@@ -276,7 +276,6 @@ class _RuntimeMapContext:
     drifted_non_test_py: frozenset[str]
     reachability_drifted_non_test: frozenset[str]
     reachability_drifted_tests: frozenset[str]
-    ast_verified_bounded_tests: frozenset[str]
     unmeasured_tests: frozenset[str]
 
 
@@ -352,199 +351,6 @@ def is_ast_drift_verifiable_product_module(
     return True
 
 
-_SIG_REPO_PATH_RE = re.compile(
-    r"(?:^|(?<![A-Za-z0-9_@.-]))(?:\./)?"
-    r"(?:core|modules|vibe|storage|config|tests|ios|scripts|ui|desktop|skills|patches|packaging|assets|\.github)"
-    r"/[A-Za-z0-9_./-]+"
-)
-_SIG_FSTRING_MOD_OR_PATH_RE = re.compile(
-    r"(?:\b(?:core|modules|vibe|storage|config|tests|ios|scripts)\."
-    r"|(?:^|[^A-Za-z0-9_])(?:core|modules|vibe|storage|config|tests|ios|scripts|ui|desktop|skills|patches|packaging|assets|\.github)/"
-    r"|\.py)"
-)
-_SIG_REGISTRATION_DECORATOR_RE = re.compile(
-    r"(?:register|entry_?point|plugin|hook|command|route|api_route|get|post|put|patch|delete|"
-    r"websocket|on_event|middleware|tool|handler|adapter|provider|subscriber|listener|task|fixture|callback)",
-    re.I,
-)
-_SIG_PURE_DECORATORS = frozenset({
-    "staticmethod",
-    "classmethod",
-    "property",
-    "cached_property",
-    "dataclass",
-    "lru_cache",
-    "cache",
-    "overload",
-    "override",
-    "final",
-    "abstractmethod",
-    "contextmanager",
-    "asynccontextmanager",
-    "wraps",
-    "total_ordering",
-    "singledispatch",
-    "singledispatchmethod",
-})
-_SIG_DYN_CALL_NAMES = frozenset({
-    "__import__",
-    "import_module",
-    "load_python_file",
-    "exec",
-    "eval",
-    "compile",
-    "spec_from_file_location",
-    "module_from_spec",
-    "exec_module",
-    "load_module",
-    "find_spec",
-    "resolve_name",
-    "entry_points",
-    "run_module",
-    "run_path",
-    "ScriptDirectory",
-    "iter_modules",
-    "walk_packages",
-    "get_data",
-    "find_loader",
-    "get_loader",
-    "create_subprocess_exec",
-    "create_subprocess_shell",
-    "glob",
-    "rglob",
-    "iglob",
-    "iterdir",
-    "scandir",
-    "listdir",
-})
-_SIG_DYN_PREFIXES = (
-    "importlib.",
-    "pkgutil.",
-    "runpy.",
-    "subprocess.",
-    "os.system",
-    "os.popen",
-    "os.walk",
-    "os.listdir",
-    "os.scandir",
-    "os.exec",
-    "os.spawn",
-    "builtins.__import__",
-    "builtins.exec",
-    "builtins.eval",
-    "builtins.compile",
-    "ScriptDirectory.",
-    "alembic.script.ScriptDirectory",
-    "alembic.command.",
-    "sys.modules.",
-    "sys.path.",
-    "sys.meta_path.",
-    "sys.path_hooks.",
-)
-_SIG_DYN_EXACT_REFS = frozenset({
-    "importlib",
-    "pkgutil",
-    "runpy",
-    "subprocess",
-    "ScriptDirectory",
-    "alembic.script.ScriptDirectory",
-})
-_SIG_REFLECTIVE_ARG_MODULES = frozenset({
-    "importlib",
-    "pkgutil",
-    "runpy",
-    "subprocess",
-    "builtins",
-    "sys",
-    "os",
-    "pathlib",
-    "alembic",
-})
-_SIG_PATH_CALL_NAMES = frozenset({
-    "open",
-    "Path",
-    "PurePath",
-    "PurePosixPath",
-    "PureWindowsPath",
-    "PosixPath",
-    "WindowsPath",
-    "joinpath",
-    "with_name",
-})
-_SIG_PATH_EXACT_CALLEES = frozenset({
-    "builtins.open",
-    "io.open",
-    "pathlib.Path",
-    "pathlib.PurePath",
-    "pathlib.PurePosixPath",
-    "pathlib.PureWindowsPath",
-    "pathlib.PosixPath",
-    "pathlib.WindowsPath",
-    "os.path.join",
-})
-_SIG_SYS_ATTRS = frozenset({
-    "sys.executable",
-    "sys.modules",
-    "sys.path",
-    "sys.meta_path",
-    "sys.path_hooks",
-})
-_SIG_SENSITIVE_STRINGS = frozenset({
-    "__import__",
-    "import_module",
-    "spec_from_file_location",
-    "run_module",
-    "run_path",
-    "sys.modules",
-    "PYTHONPATH",
-    "PYTHONNOUSERSITE",
-    "-I",
-    "-S",
-    "-E",
-})
-_SIG_REPO_ROOT_NAMES = frozenset({
-    "core",
-    "modules",
-    "vibe",
-    "storage",
-    "config",
-    "tests",
-    "ios",
-    "scripts",
-    "ui",
-    "desktop",
-    "skills",
-    "patches",
-    "packaging",
-    "assets",
-    ".github",
-    "alembic",
-    "versions",
-})
-
-
-def _ast_dotted_name(expr: ast.AST) -> str | None:
-    parts: list[str] = []
-    cur: ast.AST = expr
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if isinstance(cur, ast.Name):
-        parts.append(cur.id)
-        parts.reverse()
-        return ".".join(parts)
-    return None
-
-
-def _ast_contains_str_literal(expr: ast.AST) -> bool:
-    for node in ast.walk(expr):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
-            return True
-        if isinstance(node, ast.JoinedStr):
-            return True
-    return False
-
-
 def has_identical_normalized_ast(
     old_source: bytes,
     new_source: bytes,
@@ -560,323 +366,6 @@ def has_identical_normalized_ast(
     old_tree = ast.parse(old_source, filename=rel_path)
     new_tree = ast.parse(new_source, filename=rel_path)
     return ast.dump(old_tree, include_attributes=False) == ast.dump(new_tree, include_attributes=False)
-
-
-def extract_python_dependency_signature(
-    source: bytes,
-    *,
-    rel_path: str = "<string>",
-) -> tuple[tuple[object, ...], ...]:
-    """Extract a canonical, deterministic module-dependency & dynamic-loading AST signature.
-
-    Captures:
-    1. Every `ast.Import` and `ast.ImportFrom` anywhere in the AST, tagged with
-       its enclosing structural scope (functions, classes, `if`/`try`/`with`/
-       `for`/`while`/`match` conditions), preserving exact module, level, names,
-       and aliases.
-    2. Every dynamic import, module loader, subprocess, `exec`/`eval`/`compile`,
-       `sys.executable`/`sys.modules`/`sys.path`/`sys.meta_path` reference or
-       mutation, `load_python_file`, `ScriptDirectory`, filesystem-discovery
-       call, and `open`/`Path` call or `/` expression with string literals
-       (tracking both import aliases and local variable aliases).
-    3. Every top-level `__all__`, entry-point / registration decorator, and
-       string literal or f-string referencing dotted repo module names, repo
-       relative paths, `.py` filenames, or loader/telemetry tokens.
-
-    Raises `SyntaxError` / `ValueError` on unparseable Python so callers fail closed.
-    """
-    tree = ast.parse(source, filename=rel_path)
-
-    docstrings: set[int] = set()
-    aliases: dict[str, set[str]] = {}
-    simple_assigns: list[tuple[str, str]] = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                docstrings.add(id(node.body[0].value))
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname:
-                    aliases.setdefault(alias.asname, set()).add(alias.name)
-                else:
-                    head = alias.name.split(".", 1)[0]
-                    aliases.setdefault(head, set()).add(head)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            for alias in node.names:
-                if alias.name != "*":
-                    local = alias.asname or alias.name
-                    aliases.setdefault(local, set()).add(f"{node.module}.{alias.name}")
-        elif isinstance(node, ast.Assign):
-            rhs = _ast_dotted_name(node.value)
-            if rhs:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        simple_assigns.append((target.id, rhs))
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            rhs = _ast_dotted_name(node.value)
-            if rhs and isinstance(node.target, ast.Name):
-                simple_assigns.append((node.target.id, rhs))
-
-    def _expand_dotted(dotted: str | None) -> tuple[str, ...]:
-        if not dotted:
-            return ()
-        out = {dotted}
-        parts = dotted.split(".")
-        head, tail = parts[0], parts[1:]
-        for target in aliases.get(head, ()):
-            out.add(".".join([target, *tail]) if tail else target)
-        return tuple(sorted(out))
-
-    def _is_dynamic_target(name: str) -> bool:
-        leaf = name.rsplit(".", 1)[-1]
-        return (
-            leaf in _SIG_DYN_CALL_NAMES
-            or name in _SIG_DYN_EXACT_REFS
-            or name in _SIG_SYS_ATTRS
-            or name in _SIG_PATH_EXACT_CALLEES
-            or name.startswith(_SIG_DYN_PREFIXES)
-        )
-
-    # Propagate local variable aliases to dynamic loaders / sys attrs (bounded passes).
-    for _ in range(3):
-        added = False
-        for lhs, rhs in simple_assigns:
-            for exp in _expand_dotted(rhs):
-                if _is_dynamic_target(exp) and exp not in aliases.get(lhs, ()):
-                    aliases.setdefault(lhs, set()).add(exp)
-                    added = True
-        if not added:
-            break
-
-    records: set[tuple[object, ...]] = set()
-
-    def _visit(node: ast.AST, scope: tuple[tuple[str, ...], ...]) -> None:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                records.add(("import", scope, alias.name, alias.asname or ""))
-            return
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                records.add(
-                    ("import_from", scope, node.level, node.module or "", alias.name, alias.asname or "")
-                )
-            return
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            for dec in node.decorator_list:
-                dec_expr = dec.func if isinstance(dec, ast.Call) else dec
-                dec_dotted = _ast_dotted_name(dec_expr) or ""
-                dec_leaf = dec_dotted.rsplit(".", 1)[-1] if dec_dotted else ""
-                if (
-                    (scope == () and dec_leaf not in _SIG_PURE_DECORATORS)
-                    or bool(_SIG_REGISTRATION_DECORATOR_RE.search(dec_dotted))
-                ):
-                    records.add(("decorator", scope, node.name, ast.dump(dec, include_attributes=False)))
-                _visit(dec, scope)
-
-            if isinstance(node, ast.ClassDef):
-                for base in node.bases:
-                    _visit(base, scope)
-                for kw in node.keywords:
-                    _visit(kw, scope)
-                for tp in getattr(node, "type_params", ()):
-                    _visit(tp, scope)
-                sub_scope = (*scope, ("class", node.name))
-            else:
-                _visit(node.args, scope)
-                if node.returns is not None:
-                    _visit(node.returns, scope)
-                for tp in getattr(node, "type_params", ()):
-                    _visit(tp, scope)
-                kind = "async_def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-                sub_scope = (*scope, (kind, node.name))
-
-            for stmt in node.body:
-                _visit(stmt, sub_scope)
-            return
-
-        if isinstance(node, ast.If):
-            _visit(node.test, scope)
-            test_dump = ast.dump(node.test, include_attributes=False)
-            for stmt in node.body:
-                _visit(stmt, (*scope, ("if", test_dump)))
-            for stmt in node.orelse:
-                _visit(stmt, (*scope, ("else", test_dump)))
-            return
-
-        if isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):
-            for stmt in node.body:
-                _visit(stmt, (*scope, ("try",)))
-            for handler in node.handlers:
-                handler_type = ast.dump(handler.type, include_attributes=False) if handler.type else ""
-                if handler.type is not None:
-                    _visit(handler.type, scope)
-                for stmt in handler.body:
-                    _visit(stmt, (*scope, ("except", handler_type)))
-            for stmt in node.orelse:
-                _visit(stmt, (*scope, ("try_else",)))
-            for stmt in node.finalbody:
-                _visit(stmt, (*scope, ("finally",)))
-            return
-
-        if isinstance(node, (ast.With, ast.AsyncWith)):
-            for item in node.items:
-                _visit(item, scope)
-            for stmt in node.body:
-                _visit(stmt, (*scope, ("with",)))
-            return
-
-        if isinstance(node, (ast.For, ast.AsyncFor)):
-            _visit(node.target, scope)
-            _visit(node.iter, scope)
-            for stmt in node.body:
-                _visit(stmt, (*scope, ("for",)))
-            for stmt in node.orelse:
-                _visit(stmt, (*scope, ("for_else",)))
-            return
-
-        if isinstance(node, ast.While):
-            _visit(node.test, scope)
-            for stmt in node.body:
-                _visit(stmt, (*scope, ("while",)))
-            for stmt in node.orelse:
-                _visit(stmt, (*scope, ("while_else",)))
-            return
-
-        if hasattr(ast, "Match") and isinstance(node, ast.Match):
-            _visit(node.subject, scope)
-            for case in node.cases:
-                _visit(case.pattern, scope)
-                if case.guard is not None:
-                    _visit(case.guard, scope)
-                pat_dump = ast.dump(case.pattern, include_attributes=False)
-                guard_dump = ast.dump(case.guard, include_attributes=False) if case.guard is not None else ""
-                for stmt in case.body:
-                    _visit(stmt, (*scope, ("match_case", pat_dump, guard_dump)))
-            return
-
-        if scope == ():
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
-            ):
-                records.add(("dunder_all", ast.dump(node, include_attributes=False)))
-            elif (
-                isinstance(node, (ast.AnnAssign, ast.AugAssign))
-                and isinstance(node.target, ast.Name)
-                and node.target.id == "__all__"
-            ):
-                records.add(("dunder_all", ast.dump(node, include_attributes=False)))
-
-        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Delete)):
-            targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else [node.target]
-            for target in targets:
-                base = target.value if isinstance(target, ast.Subscript) else target
-                if any(exp in _SIG_SYS_ATTRS for exp in _expand_dotted(_ast_dotted_name(base))):
-                    records.add(("sys_mut", scope, ast.dump(node, include_attributes=False)))
-
-        if isinstance(node, ast.Call):
-            raw_dotted = _ast_dotted_name(node.func)
-            expanded = _expand_dotted(raw_dotted)
-            leaf = raw_dotted.rsplit(".", 1)[-1] if raw_dotted else ""
-            if scope == () and raw_dotted and raw_dotted.startswith("__all__."):
-                records.add(("dunder_all", ast.dump(node, include_attributes=False)))
-
-            is_dyn = (
-                leaf in _SIG_DYN_CALL_NAMES
-                or any(
-                    exp in _SIG_DYN_EXACT_REFS or exp.startswith(_SIG_DYN_PREFIXES)
-                    for exp in expanded
-                )
-            )
-            if not is_dyn:
-                all_args = (*node.args, *(kw.value for kw in node.keywords))
-                for idx, arg in enumerate(all_args):
-                    arg_expanded = _expand_dotted(_ast_dotted_name(arg))
-                    if any(exp in _SIG_SYS_ATTRS or exp in _SIG_DYN_EXACT_REFS for exp in arg_expanded):
-                        is_dyn = True
-                        break
-                    if (
-                        idx == 0
-                        and leaf in {"getattr", "setattr", "delattr", "vars"}
-                        and any(exp in _SIG_REFLECTIVE_ARG_MODULES for exp in arg_expanded)
-                    ):
-                        is_dyn = True
-                        break
-
-            if is_dyn:
-                records.add(("dyn_call", scope, ast.dump(node, include_attributes=False)))
-            elif leaf in _SIG_PATH_CALL_NAMES or any(exp in _SIG_PATH_EXACT_CALLEES for exp in expanded):
-                check_exprs: list[ast.AST] = []
-                if leaf == "open":
-                    if isinstance(node.func, ast.Attribute) and not any(
-                        exp in {"builtins.open", "io.open"} for exp in expanded
-                    ):
-                        check_exprs.append(node.func.value)
-                    else:
-                        if node.args:
-                            check_exprs.append(node.args[0])
-                        for kw in node.keywords:
-                            if kw.arg == "file":
-                                check_exprs.append(kw.value)
-                else:
-                    check_exprs.extend(node.args)
-                if any(_ast_contains_str_literal(expr) for expr in check_exprs):
-                    records.add(("path_call", scope, ast.dump(node, include_attributes=False)))
-
-        elif isinstance(node, ast.Attribute):
-            for exp in _expand_dotted(_ast_dotted_name(node)):
-                if (
-                    exp in _SIG_SYS_ATTRS
-                    or exp in _SIG_DYN_EXACT_REFS
-                    or exp.startswith(_SIG_DYN_PREFIXES)
-                ):
-                    records.add(("dyn_attr", scope, exp))
-
-        elif isinstance(node, ast.Name):
-            for exp in _expand_dotted(node.id):
-                if exp in _SIG_SYS_ATTRS or exp in {"ScriptDirectory", "alembic.script.ScriptDirectory"}:
-                    records.add(("dyn_name", scope, exp))
-
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
-                rv = node.right.value
-                if ".py" in rv or "/" in rv or rv in _SIG_REPO_ROOT_NAMES:
-                    records.add(("path_div", scope, ast.dump(node, include_attributes=False)))
-            elif isinstance(node.right, ast.JoinedStr):
-                records.add(("path_div", scope, ast.dump(node, include_attributes=False)))
-
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
-            txt = node.value
-            if txt in _SIG_SENSITIVE_STRINGS:
-                records.add(("sens_str", scope, txt))
-            if "." in txt:
-                for match in _REPO_DOTTED_MOD_RE.findall(txt):
-                    records.add(("dotted_mod", scope, match))
-                if ".py" in txt:
-                    for match in _PY_TOKEN_RE.findall(txt):
-                        records.add(("py_tok", scope, match))
-            if "/" in txt:
-                for match in _SIG_REPO_PATH_RE.findall(txt):
-                    records.add(("repo_path", scope, match))
-
-        elif isinstance(node, ast.JoinedStr):
-            joined = "".join(
-                val.value if isinstance(val, ast.Constant) and isinstance(val.value, str) else "{}"
-                for val in node.values
-            )
-            if _SIG_FSTRING_MOD_OR_PATH_RE.search(joined):
-                records.add(("fstr_ref", scope, ast.dump(node, include_attributes=False)))
-
-        for child in ast.iter_child_nodes(node):
-            _visit(child, scope)
-
-    _visit(tree, ())
-    return tuple(sorted(records))
 
 
 def validate_runtime_map_payload(payload: object) -> tuple[dict | None, str]:
@@ -997,7 +486,6 @@ def _prepare_runtime_context(
     runtime_map: dict | None,
     runtime_map_path: Path | None,
     drifted_files: tuple[str, ...] | list[str] | set[str] | None,
-    ast_verified_drifted_files: tuple[str, ...] | list[str] | set[str] | None,
     ast_exact_drifted_files: tuple[str, ...] | list[str] | set[str] | None,
     pr_changed_paths: frozenset[str],
     expected_base_sha: str | None,
@@ -1046,16 +534,6 @@ def _prepare_runtime_context(
     effective_drifted = tuple(sorted(set(cleaned_drifted)))
     drifted_set = frozenset(effective_drifted)
 
-    raw_ast_verified: object
-    if ast_verified_drifted_files is not None:
-        raw_ast_verified = list(ast_verified_drifted_files)
-    elif drifted_files is None and isinstance(fetch_ctx, dict) and "ast_verified_drifted_files" in fetch_ctx:
-        raw_ast_verified = fetch_ctx["ast_verified_drifted_files"]
-        if not isinstance(raw_ast_verified, list):
-            return None, "runtime map fetch_context.ast_verified_drifted_files must be a list"
-    else:
-        raw_ast_verified = []
-
     raw_ast_exact: object
     if ast_exact_drifted_files is not None:
         raw_ast_exact = list(ast_exact_drifted_files)
@@ -1069,9 +547,8 @@ def _prepare_runtime_context(
     if (
         require_verified_fetch
         and drifted_files is None
-        and ast_verified_drifted_files is None
         and ast_exact_drifted_files is None
-        and (raw_ast_verified or raw_ast_exact)
+        and raw_ast_exact
     ):
         guard_ver = fetch_ctx.get("ast_drift_guard_version") if isinstance(fetch_ctx, dict) else None
         if isinstance(guard_ver, bool) or guard_ver != AST_DRIFT_GUARD_VERSION:
@@ -1080,20 +557,6 @@ def _prepare_runtime_context(
     prefork_set: frozenset[str] = validated["prefork_baseline_modules"]
     unbounded_set: frozenset[str] = validated["unbounded_modules"] | prefork_set
     module_to_tests: dict[str, tuple[int, ...]] = validated["module_to_tests"]
-
-    ast_verified_clean: set[str] = set()
-    for entry in raw_ast_verified:
-        if not isinstance(entry, str) or not well_formed(entry):
-            return None, f"invalid ast_verified_drifted_files path {entry!r}"
-        if entry not in drifted_set:
-            return None, f"ast_verified_drifted_files entry not in drifted_files ({entry})"
-        if not is_ast_drift_verifiable_product_module(entry, prefork_baseline=prefork_set):
-            return None, f"non-exempt path in ast_verified_drifted_files ({entry})"
-        if entry in unbounded_set or entry not in module_to_tests:
-            return None, f"unbounded/unobserved path in ast_verified_drifted_files ({entry})"
-        if entry not in pr_changed_paths:
-            ast_verified_clean.add(entry)
-    ast_verified_set = frozenset(ast_verified_clean)
 
     ast_exact_clean: set[str] = set()
     for entry in raw_ast_exact:
@@ -1107,9 +570,8 @@ def _prepare_runtime_context(
             ast_exact_clean.add(entry)
     ast_exact_set = frozenset(ast_exact_clean)
 
-    exempt_global_set = ast_verified_set | ast_exact_set
     for path in effective_drifted:
-        if is_runtime_map_global_invalidator(path, unbounded_set) and path not in exempt_global_set:
+        if is_runtime_map_global_invalidator(path, unbounded_set) and path not in ast_exact_set:
             return None, f"global invalidator drifted on master ({path})"
 
     measured_files: tuple[str, ...] = validated["measured_test_files"]
@@ -1150,19 +612,6 @@ def _prepare_runtime_context(
         reachability_drifted_non_test = frozenset()
         reachability_drifted_tests = frozenset()
 
-    # For bounded global invalidators exempted via AST dependency-signature
-    # equality (`ast_verified_set`), conservatively union their complete recorded
-    # runtime test sets so even runtime-only consumers (computed dynamic imports
-    # or shared-state observers) are always covered.
-    ast_verified_bounded_tests: set[str] = set()
-    for path in ast_verified_set:
-        if path in ast_exact_set:
-            continue
-        for idx in module_to_tests[path]:
-            test_path = measured_files[idx]
-            if test_path in discovered_set:
-                ast_verified_bounded_tests.add(test_path)
-
     return (
         _RuntimeMapContext(
             source_commit=validated["source_commit"],
@@ -1175,7 +624,6 @@ def _prepare_runtime_context(
             drifted_non_test_py=drifted_non_test_py,
             reachability_drifted_non_test=reachability_drifted_non_test,
             reachability_drifted_tests=reachability_drifted_tests,
-            ast_verified_bounded_tests=frozenset(ast_verified_bounded_tests),
             unmeasured_tests=frozenset(unmeasured_tests),
         ),
         None,
@@ -2304,7 +1752,6 @@ def select_unit_tests(
     runtime_map: dict | None = None,
     runtime_map_path: Path | None = None,
     drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
-    ast_verified_drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
     ast_exact_drifted_files: tuple[str, ...] | list[str] | set[str] | None = None,
     expected_base_sha: str | None = None,
     require_verified_fetch: bool = False,
@@ -2451,7 +1898,6 @@ def select_unit_tests(
                 runtime_map=runtime_map,
                 runtime_map_path=runtime_map_path,
                 drifted_files=drifted_files,
-                ast_verified_drifted_files=ast_verified_drifted_files,
                 ast_exact_drifted_files=ast_exact_drifted_files,
                 pr_changed_paths=frozenset(paths),
                 expected_base_sha=expected_base_sha,
@@ -2498,10 +1944,6 @@ def select_unit_tests(
                 ephemeral_product_loaders = frozenset(
                     f for f in ephemeral_loader_files if not f.startswith("tests/")
                 )
-                # Always union complete recorded runtime test sets of AST-verified
-                # bounded global invalidators before per-module fallback branches
-                # so drifted/unobserved/fallback `continue` paths never skip them.
-                selected.update(runtime_ctx.ast_verified_bounded_tests)
 
                 for prod in changed_product_py:
                     if prod in runtime_ctx.unbounded_set:
@@ -2581,7 +2023,6 @@ def select_unit_tests(
                     #    (sys.modules mutation, spec_from_file_location/runpy, custom-env/isolated subprocesses)
                     # 5. Runtime test sets of drifted bounded non-test modules, their transitive
                     #    consumers, and incomplete-telemetry product dependents + consumer tests
-                    # (AST-verified bounded global invalidator tests are already unioned above.)
                     selected.update(runtime_tests)
                     selected.update(f for f in reverse.get(prod, ()) if f in discovered_set)
                     selected.update(static_closure_prod & runtime_ctx.unmeasured_tests)

@@ -1233,7 +1233,6 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
         "commit_distance": 2,
         "drifted_files": ["core.py", "docs/guide.md", "tests/test_leaf.py"],
         "ast_drift_guard_version": 1,
-        "ast_verified_drifted_files": [],
         "ast_exact_drifted_files": [],
         "artifact_id": 2001,
         "run_id": 9001,
@@ -1318,7 +1317,6 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     assert ok_ast is True, msg_ast
     written_c3 = json.loads(out_path.read_text(encoding="utf-8"))
     assert written_c3["fetch_context"]["ast_exact_drifted_files"] == ["core/shared_unbounded.py"]
-    assert written_c3["fetch_context"]["ast_verified_drifted_files"] == []
 
     # 6b. Executable AST drift in an unbounded product module fails closed.
     write(repo, "core/shared_unbounded.py", "Y = 2\n")
@@ -1333,7 +1331,7 @@ def test_fetch_python_tia_runtime_map_verifies_ancestry_drift_and_fails_closed(
     assert ok_inv is False
     assert "global invalidator drifted" in msg_inv
     assert "core/shared_unbounded.py" in msg_inv
-    assert "executable AST changed" in msg_inv
+    assert "normalized AST changed" in msg_inv
     assert not out_path.exists()
 
 
