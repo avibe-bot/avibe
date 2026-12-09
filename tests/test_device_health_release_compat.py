@@ -7,6 +7,8 @@ channel-read and listener-replacement checks below still run this checkout.
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
+import hashlib
 import io
 import json
 import os
@@ -17,6 +19,11 @@ import sys
 import tempfile
 import time
 from zipfile import ZipFile
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 import pytest
 
@@ -34,6 +41,40 @@ def _source_cache_dir() -> Path:
         _SOURCE_CACHE_ROOT = tempfile.TemporaryDirectory(prefix='avibe-release-source-cache-')
         atexit.register(_SOURCE_CACHE_ROOT.cleanup)
     return Path(_SOURCE_CACHE_ROOT.name)
+
+
+@contextmanager
+def _shard_seed_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _shared_seed_cache_root(namespace: str) -> Path | None:
+    if fcntl is None:
+        return None
+    raw = os.environ.get("AVIBE_CI_RELEASED_SEED_CACHE_DIR", "").strip()
+    if not raw:
+        return None
+    base = Path(raw)
+    if not base.is_dir():
+        return None
+    target = (base / namespace).resolve()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return target
 
 
 def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
@@ -62,18 +103,45 @@ def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
     cache_key = (commit_sha, archive_paths)
     cached = _SOURCE_ARCHIVE_CACHE.get(cache_key)
     if cached is None or not cached.is_dir():
-        raw = subprocess.run(
-            [git, 'archive', '--format=zip', commit_sha, *archive_paths],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        staging = Path(tempfile.mkdtemp(dir=_source_cache_dir()))
-        # Preserve ZipFile extraction semantics so archived symlinks remain regular text files inside dest.
-        with ZipFile(io.BytesIO(raw)) as bundle:
-            bundle.extractall(staging)
-        _SOURCE_ARCHIVE_CACHE[cache_key] = staging
-        cached = staging
+        shared_root = _shared_seed_cache_root('git-archives')
+        if shared_root is not None:
+            digest = hashlib.sha256(json.dumps([commit_sha, list(archive_paths)]).encode()).hexdigest()[:24]
+            shared_entry = shared_root / digest
+            ready_marker = shared_root / f'{digest}.ready'
+            if not (ready_marker.is_file() and shared_entry.is_dir()):
+                with _shard_seed_lock(shared_root / f'{digest}.lock'):
+                    if not (ready_marker.is_file() and shared_entry.is_dir()):
+                        staging = Path(tempfile.mkdtemp(prefix=f'.tmp-{digest}-', dir=shared_root))
+                        try:
+                            raw = subprocess.run(
+                                [git, 'archive', '--format=zip', commit_sha, *archive_paths],
+                                cwd=ROOT,
+                                capture_output=True,
+                                check=True,
+                            ).stdout
+                            with ZipFile(io.BytesIO(raw)) as bundle:
+                                bundle.extractall(staging)
+                            shutil.rmtree(shared_entry, ignore_errors=True)
+                            staging.rename(shared_entry)
+                            ready_marker.write_text('ok\n', encoding='utf-8')
+                        except BaseException:
+                            shutil.rmtree(staging, ignore_errors=True)
+                            raise
+            _SOURCE_ARCHIVE_CACHE[cache_key] = shared_entry
+            cached = shared_entry
+        else:
+            raw = subprocess.run(
+                [git, 'archive', '--format=zip', commit_sha, *archive_paths],
+                cwd=ROOT,
+                capture_output=True,
+                check=True,
+            ).stdout
+            staging = Path(tempfile.mkdtemp(dir=_source_cache_dir()))
+            # Preserve ZipFile extraction semantics so archived symlinks remain regular text files inside dest.
+            with ZipFile(io.BytesIO(raw)) as bundle:
+                bundle.extractall(staging)
+            _SOURCE_ARCHIVE_CACHE[cache_key] = staging
+            cached = staging
     shutil.copytree(cached, dest, dirs_exist_ok=True)
     return dest
 

@@ -1,38 +1,135 @@
 """Compatibility: released schedule writes, signed first link, private publication and dedup."""
+import atexit
+from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
+from pathlib import Path
 import secrets
+import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_legacy_attach as attach, device_request_store as queue
-from storage.db import get_cached_sqlite_engine
-from storage.migrations import run_migrations
+from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+from storage.migrations import alembic_dir, run_migrations
 from tests.fixtures.registry_positions import PARENT
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_channel_registry import OWNER, issue, redeem, write
-from tests.test_device_health_release_compat import RELEASES, ROOT, source
+from tests.test_device_health_release_compat import (
+    RELEASES,
+    ROOT,
+    _shard_seed_lock,
+    _shared_seed_cache_root,
+    source,
+)
+
+_RELEASED_HOME_CACHE_ROOT: tempfile.TemporaryDirectory[str] | None = None
+_RELEASED_HOME_CACHE: dict[tuple, Path] = {}
+_REPO_ALEMBIC_DIR = (ROOT / 'storage' / 'alembic').resolve()
 
 
-def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items.py', *args, prepare_candidate=True):
-    tree = tmp_path/'tree'
+def _released_home_cache_dir() -> Path:
+    global _RELEASED_HOME_CACHE_ROOT
+    if _RELEASED_HOME_CACHE_ROOT is None or not Path(_RELEASED_HOME_CACHE_ROOT.name).is_dir():
+        _RELEASED_HOME_CACHE_ROOT = tempfile.TemporaryDirectory(prefix='avibe-released-home-cache-')
+        atexit.register(_RELEASED_HOME_CACHE_ROOT.cleanup)
+    return Path(_RELEASED_HOME_CACHE_ROOT.name)
+
+
+def _checkpoint_released_seed(home: Path) -> None:
+    dispose_cached_sqlite_engines()
+    for rel in ('instance/state/vibe.sqlite', 'instance/state/mobile/mobile.sqlite3'):
+        db_path = home / rel
+        if not db_path.is_file():
+            continue
+        if any(db_path.with_name(db_path.name + sfx).exists() for sfx in ('-wal', '-shm', '-journal')):
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+
+def _build_released_home_seed(root: Path, release: str, probe: str, args: tuple[str, ...], prepare_candidate: bool) -> Path:
+    root = root.resolve()
+    tree = root / 'tree'
     tree.mkdir()
     source(release, tree)
-    home = tmp_path/'phone'
+    home = (root / 'phone').resolve()
     home.mkdir(mode=0o700)
-    env = dict(PATH=os.environ['PATH'], TMPDIR=os.environ.get('TMPDIR', str(home)), HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home/'instance'),
-               **{f'XDG_{k}_HOME':str(home/k.lower()) for k in ('CACHE','CONFIG','STATE','DATA')})
-    subprocess.run([sys.executable, '-IB', str(ROOT/'tests/fixtures'/probe), str(tree),str(home),*args],
-                   env=env, cwd=home, check=True,timeout=90)
-    monkeypatch.setenv('AVIBE_HOME',env['AVIBE_HOME'])
+    env = dict(
+        PATH=os.environ['PATH'],
+        TMPDIR=os.environ.get('TMPDIR', str(home)),
+        HOME=str(home),
+        USERPROFILE=str(home),
+        AVIBE_HOME=str(home / 'instance'),
+        **{f'XDG_{k}_HOME': str(home / k.lower()) for k in ('CACHE', 'CONFIG', 'STATE', 'DATA')},
+    )
+    subprocess.run(
+        [sys.executable, '-IB', str(ROOT / 'tests/fixtures' / probe), str(tree), str(home), *args],
+        env=env,
+        cwd=home,
+        check=True,
+        timeout=90,
+    )
     if prepare_candidate:
         # These storage-unit callers stage the two seals explicitly. Bring the
         # real tagged registry only to the cut's parent; do not open it as the app.
         run_migrations(home / 'instance' / 'state' / 'vibe.sqlite', revision=PARENT)
+    _checkpoint_released_seed(home)
+    shutil.rmtree(tree, ignore_errors=True)
+    return home
+
+
+def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items.py', *args, prepare_candidate=True):
+    """Copy a fresh, isolated pre-move released home into ``tmp_path / 'phone'``.
+
+    Caches only immutable released, pre-move seeds (never a paired database).
+    Each caller gets its own distinct files and inodes inside ``tmp_path``.
+    """
+    resolved_alembic = alembic_dir().resolve() if prepare_candidate else None
+    is_default_alembic = resolved_alembic is None or resolved_alembic == _REPO_ALEMBIC_DIR
+    cache_key = (release, probe, tuple(args), bool(prepare_candidate), str(resolved_alembic or ''))
+    cached = _RELEASED_HOME_CACHE.get(cache_key)
+    if cached is None or not cached.is_dir():
+        shared_root = _shared_seed_cache_root('released-home') if is_default_alembic else None
+        if shared_root is not None:
+            digest = hashlib.sha256(
+                json.dumps([release, probe, list(args), bool(prepare_candidate)]).encode()
+            ).hexdigest()[:24]
+            entry = shared_root / digest
+            ready = shared_root / f'{digest}.ready'
+            if not (ready.is_file() and entry.is_dir()):
+                with _shard_seed_lock(shared_root / f'{digest}.lock'):
+                    if not (ready.is_file() and entry.is_dir()):
+                        staging = Path(tempfile.mkdtemp(prefix=f'.tmp-{digest}-', dir=shared_root))
+                        try:
+                            built_home = _build_released_home_seed(staging, release, probe, tuple(args), prepare_candidate)
+                            shutil.rmtree(entry, ignore_errors=True)
+                            built_home.rename(entry)
+                            ready.write_text('ok\n', encoding='utf-8')
+                        finally:
+                            shutil.rmtree(staging, ignore_errors=True)
+            _RELEASED_HOME_CACHE[cache_key] = entry
+            cached = entry
+        else:
+            staging = Path(tempfile.mkdtemp(dir=_released_home_cache_dir()))
+            try:
+                built_home = _build_released_home_seed(staging, release, probe, tuple(args), prepare_candidate)
+            except BaseException:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+            _RELEASED_HOME_CACHE[cache_key] = built_home
+            cached = built_home
+
+    home = tmp_path / 'phone'
+    shutil.copytree(cached, home)
+    home.chmod(0o700)
+    monkeypatch.setenv('AVIBE_HOME', str(home / 'instance'))
     return home
 
 

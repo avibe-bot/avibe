@@ -835,8 +835,7 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
     role = 'ui' if layout.endswith('-ui') else 'service'
     visible = handoff.processes.Generation(fake_pid(), '1234.5', role)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {visible})
-    if role == 'service':
-        monkeypatch.setattr(handoff, '_BUDGET', 3.0)
+    monkeypatch.setattr(handoff, '_BUDGET', 3.0)
     try:
         with measure_device_boundary(label=f'empty_move[{layout}]') as timing:
             with main._shipping_preparation() as prepare:
