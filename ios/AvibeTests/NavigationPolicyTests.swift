@@ -2196,6 +2196,84 @@ final class NavigationPolicyTests: XCTestCase {
     }
 
     @MainActor
+    func testWebViewTintColorFollowsPageColorScheme() throws {
+        func sRGBHex(_ color: UIColor) -> String? {
+            var red: CGFloat = 0
+            var green: CGFloat = 0
+            var blue: CGFloat = 0
+            var alpha: CGFloat = 0
+            guard color.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else {
+                return nil
+            }
+            XCTAssertEqual(alpha, 1, accuracy: 0.001)
+            return String(
+                format: "#%02X%02X%02X",
+                Int((red * 255).rounded()),
+                Int((green * 255).rounded()),
+                Int((blue * 255).rounded())
+            )
+        }
+
+        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+        let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
+        let assetAccent = try XCTUnwrap(UIColor(named: "AccentColor"))
+        let expectedLightHex = try XCTUnwrap(sRGBHex(assetAccent.resolvedColor(with: lightTraits)))
+        let expectedDarkHex = try XCTUnwrap(sRGBHex(assetAccent.resolvedColor(with: darkTraits)))
+        XCTAssertEqual(expectedLightHex, "#10B981")
+        XCTAssertEqual(expectedDarkHex, "#5BFFA0")
+
+        // Light page scheme resolves AccentColor under a light trait collection,
+        // and stays light even when evaluated under dark system traits.
+        let lightTint = try XCTUnwrap(WebViewController.resolvedWebViewTintColor(for: .light))
+        XCTAssertEqual(sRGBHex(lightTint), expectedLightHex)
+        XCTAssertEqual(sRGBHex(lightTint.resolvedColor(with: darkTraits)), expectedLightHex)
+
+        // Dark page scheme resolves AccentColor under a dark trait collection,
+        // and stays dark even when evaluated under light system traits.
+        let darkTint = try XCTUnwrap(WebViewController.resolvedWebViewTintColor(for: .dark))
+        XCTAssertEqual(sRGBHex(darkTint), expectedDarkHex)
+        XCTAssertEqual(sRGBHex(darkTint.resolvedColor(with: lightTraits)), expectedDarkHex)
+
+        // Unknown/nil page scheme clears the override so UIKit inherits the system default.
+        XCTAssertNil(WebViewController.resolvedWebViewTintColor(for: nil))
+
+        // Applying successive scheme transitions re-resolves the view's tintColor
+        // without leaving stale values or overriding userInterfaceStyle.
+        let parent = UIView()
+        let inheritedTint = UIColor(
+            red: 0x33 / 255.0,
+            green: 0x4D / 255.0,
+            blue: 0x66 / 255.0,
+            alpha: 1
+        )
+        parent.tintColor = inheritedTint
+        let child = UIView()
+        parent.addSubview(child)
+
+        WebViewController.applyWebViewTintColor(for: nil, to: child)
+        XCTAssertEqual(sRGBHex(child.tintColor), "#334D66")
+        XCTAssertEqual(child.overrideUserInterfaceStyle, .unspecified)
+
+        WebViewController.applyWebViewTintColor(for: .light, to: child)
+        XCTAssertEqual(sRGBHex(child.tintColor), expectedLightHex)
+        XCTAssertEqual(sRGBHex(child.tintColor.resolvedColor(with: darkTraits)), expectedLightHex)
+        XCTAssertEqual(child.overrideUserInterfaceStyle, .unspecified)
+
+        WebViewController.applyWebViewTintColor(for: .dark, to: child)
+        XCTAssertEqual(sRGBHex(child.tintColor), expectedDarkHex)
+        XCTAssertEqual(sRGBHex(child.tintColor.resolvedColor(with: lightTraits)), expectedDarkHex)
+        XCTAssertEqual(child.overrideUserInterfaceStyle, .unspecified)
+
+        WebViewController.applyWebViewTintColor(for: .light, to: child)
+        XCTAssertEqual(sRGBHex(child.tintColor), expectedLightHex)
+        XCTAssertEqual(child.overrideUserInterfaceStyle, .unspecified)
+
+        WebViewController.applyWebViewTintColor(for: nil, to: child)
+        XCTAssertEqual(sRGBHex(child.tintColor), "#334D66")
+        XCTAssertEqual(child.overrideUserInterfaceStyle, .unspecified)
+    }
+
+    @MainActor
     func testBrowserRouteLetsThePrimaryWebViewReachTheWindowTopAndBottom() async throws {
         let server = try LocalHTTPServer { request in
             switch (request.method, request.path) {
