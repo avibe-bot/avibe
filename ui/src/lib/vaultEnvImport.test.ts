@@ -45,6 +45,14 @@ describe('parseEnvContent', () => {
       ['f_123key', 'val'],
     ]);
   });
+  it('preserves trailing spaces on the first line of multiline quoted values', () => {
+    const result = parseEnvContent('DOUBLE="first  \nsecond"\nSINGLE=\'one  \ntwo\'');
+    expect(result.entries.map((e) => [e.fieldName, e.value])).toEqual([
+      ['double', 'first  \nsecond'],
+      ['single', 'one  \ntwo'],
+    ]);
+  });
+
   it('reports unterminated quotes and ignored lines without crashing', () => {
     const result = parseEnvContent('not-a-key-value-line\nGOOD=value\nBROKEN="unclosed\nNEXT=1');
     expect(result.ignoredLines).toBe(1);

@@ -804,12 +804,14 @@ export function VaultEnvImportDialog({
   onOpenChange,
   existingSecrets,
   canUpdateExisting = true,
+  startProtected = false,
   onImported,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   existingSecrets: VaultSecret[];
   canUpdateExisting?: boolean;
+  startProtected?: boolean;
   onImported: (secretName: string) => void;
 }) {
   const { t } = useTranslation();
@@ -833,7 +835,8 @@ export function VaultEnvImportDialog({
   const [mode, setMode] = useState<EnvImportMode>('create');
   const [secretName, setSecretName] = useState('APP_ENV');
   const [nameEdited, setNameEdited] = useState(false);
-  const [protection, setProtection] = useState<EnvImportTier>('standard');
+  const [protectionOverride, setProtectionOverride] = useState<EnvImportTier | null>(null);
+  const protection: EnvImportTier = protectionOverride ?? (startProtected ? 'protected' : 'standard');
   const [tags, setTags] = useState<string[]>([]);
   const [targetSecretName, setTargetSecretName] = useState('');
   const [conflictPolicy, setConflictPolicy] = useState<EnvImportConflictPolicy>('keep');
@@ -870,7 +873,7 @@ export function VaultEnvImportDialog({
     setMode('create');
     setSecretName('APP_ENV');
     setNameEdited(false);
-    setProtection('standard');
+    setProtectionOverride(null);
     setTags([]);
     setTargetSecretName('');
     setConflictPolicy('keep');
@@ -1292,7 +1295,7 @@ export function VaultEnvImportDialog({
         setNameEdited(true);
         setSecretName(next);
       }}
-      onProtectionChange={setProtection}
+      onProtectionChange={setProtectionOverride}
       onTagsChange={setTags}
       onTargetSecretChange={handleTargetSecretChange}
       onConflictPolicyChange={handleConflictPolicyChange}

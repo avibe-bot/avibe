@@ -122,9 +122,10 @@ export function parseEnvContent(text: string): EnvParseResult {
       i += 1;
       continue;
     }
-    const withoutExport = trimmed.startsWith('export ') && trimmed.slice(7).includes('=')
-      ? trimmed.slice(7).trimStart()
-      : trimmed;
+    const leadingTrimmed = line.trimStart();
+    const withoutExport = leadingTrimmed.startsWith('export ') && leadingTrimmed.slice(7).includes('=')
+      ? leadingTrimmed.slice(7).trimStart()
+      : leadingTrimmed;
     const eqIndex = withoutExport.indexOf('=');
     if (eqIndex <= 0) {
       ignoredLines += 1;

@@ -243,6 +243,26 @@ describe('VaultEnvImportDialog', () => {
     expect(submit.disabled).toBe(true);
   });
 
+  it('initializes Protected tier when startProtected is set for browser handoff', async () => {
+    vi.stubGlobal('isSecureContext', true);
+    protectedVaultMock.status = 'locked';
+    render(
+      <VaultEnvImportDialog
+        open
+        startProtected
+        onOpenChange={() => {}}
+        existingSecrets={[]}
+        onImported={() => {}}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), {
+      target: { value: 'API_KEY=demo_value_12345678901234\n' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /1/ }));
+    await waitFor(() => expect(protectedVaultMock.refresh).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('protected-unlock-gate')).toBeTruthy();
+  });
+
   it('shows AvaultAuthorizationNotice inline when avault requires Keychain authorization', async () => {
     apiMock.createVaultSecret.mockResolvedValueOnce({
       ok: false,

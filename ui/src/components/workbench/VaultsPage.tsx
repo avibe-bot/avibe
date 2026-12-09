@@ -532,7 +532,7 @@ export const VaultsPage: React.FC<{
   const [error, setError] = useState<string | null>(null);
   // The Add dialog while open: a new secret, or one resumed from the desktop app's handoff.
   const [adding, setAdding] = useState<{ name?: string; startProtected: boolean; desktopHandoff?: boolean } | null>(null);
-  const [importing, setImporting] = useState(false);
+  const [importing, setImporting] = useState<{ startProtected?: boolean; desktopHandoff?: boolean } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[]>([]);
@@ -631,7 +631,7 @@ export const VaultsPage: React.FC<{
   useEffect(() => {
     if (!canUseVaultSecrets || (step?.kind !== 'add' && step?.kind !== 'import')) return;
     if (step.kind === 'add') setAdding({ name: step.name, startProtected: true, desktopHandoff: true });
-    else setImporting(true);
+    else setImporting({ startProtected: true, desktopHandoff: true });
     clearStep();
   }, [canUseVaultSecrets, step, clearStep]);
 
@@ -1030,7 +1030,7 @@ export const VaultsPage: React.FC<{
             </Button>
             {canUseVaultSecrets ? (
               <>
-                <Button variant="secondary" className="max-sm:flex-1" onClick={() => setImporting(true)}>
+                <Button variant="secondary" className="max-sm:flex-1" onClick={() => setImporting({})}>
                   <Upload className="size-4" />
                   {t('vaults.envImport.button')}
                 </Button>
@@ -1136,7 +1136,7 @@ export const VaultsPage: React.FC<{
                 <Plus className="size-4" />
                 {t('vaults.add')}
               </Button>
-              <Button type="button" variant="secondary" onClick={() => setImporting(true)}>
+              <Button type="button" variant="secondary" onClick={() => setImporting({})}>
                 <FileUp className="size-4" />
                 {t('vaults.envImport.emptyImportCta')}
               </Button>
@@ -1195,11 +1195,15 @@ export const VaultsPage: React.FC<{
       )}
       {canManageVaultSecrets ? <VaultSettingsDialog open={showSettings} onOpenChange={setShowSettings} /> : null}
       {canUseVaultSecrets ? <VaultEnvImportDialog
-        open={importing}
-        onOpenChange={setImporting}
+        open={importing != null}
+        startProtected={importing?.startProtected}
+        onOpenChange={(o) => {
+          if (!o) setImporting(null);
+        }}
         existingSecrets={secrets}
         canUpdateExisting={canManageVaultSecrets}
         onImported={(name) => {
+          if (importing?.desktopHandoff) setDesktopHandoffDone(true);
           showToast(t('vaults.saved', { name }), 'success');
           refresh();
         }}
