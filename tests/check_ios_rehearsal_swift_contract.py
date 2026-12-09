@@ -20,9 +20,9 @@ SIGNIN_PREFIX = (
     b"[rehearsal] step=signin_password result=passed ms=0 detail=ok\n"
     b"[rehearsal] step=list_instance result=passed ms=0 detail=ok\n"
 )
-# Conservative bound: prior 418-byte budget, +6 for an unread New count,
-# plus four dimension fields (unknown is widest) and four 15-byte frame values.
-CONVERSATION_LINE_BUDGET = 601
+# Conservative grammar bound including both window counts and unread lookup counts.
+# Even before excluding impossible combinations, the global physical bound suffices.
+CONVERSATION_LINE_BUDGET = 672
 
 
 def verify(executable: Path) -> tuple[int, int]:
@@ -79,10 +79,10 @@ def verify(executable: Path) -> tuple[int, int]:
             raise ValueError("Swift fixture failed")
     if seen_steps != set(reader["STEPS"]) or count <= 2**15 or set(continued_prefixes) != {b"tabbar", b"composer"}:
         raise ValueError("Swift fixtures did not cover the expected step, fingerprint and continuation matrix")
-    if conversation_paths != {"name", "semantic_nav", "row_geometry", "geometry", "none"} or conversation_contexts != {True, False}:
+    if conversation_paths != {"name", "semantic_nav", "row_geometry", "coordinate", "none"} or conversation_contexts != {True, False}:
         raise ValueError("Swift fixtures must cover live and reserved conversation lookup paths, with and without a prior issue")
-    if not {"invalid_window", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing"} <= geometry_cases:
-        raise ValueError("Swift fixtures must distinguish every geometry failure")
+    if not {"invalid_window", "web_frame_invalid", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "sheet_not_opened"} <= geometry_cases:
+        raise ValueError("Swift fixtures must distinguish reference, selection, and coordinate sheet failures")
     print(f"Conversation diagnostics: longest fixture {longest_conversation} bytes (budget {CONVERSATION_LINE_BUDGET})")
     if longest != reader["STEP_LINE_LIMIT"]:
         raise ValueError(f"The longest Swift record ({longest} bytes) must exercise the exact physical line limit")

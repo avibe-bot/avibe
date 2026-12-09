@@ -47,14 +47,16 @@ ISSUE_CALLSITES = (
     "page_classify", "loading", "awaiting", "consent_recheck", "wrapper", "row_tap", "composer_query", "nav_query", "other",
 )
 READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
+CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
+CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
 CONVERSATION_DIMENSIONS = ("window_w", "window_h", "web_w", "web_h")
 CONVERSATION_FRAMES = ("inbox_frame", "workbench_frame", "new1_frame", "new2_frame")
 CONVERSATION_FIELDS = (
-    "nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total", "lookup_path",
-    "center_tapped", "sheet_title_seen", "sheet_error_seen", "no_project_seen", "last_unmet",
-    "plus_tap_returned", "sheet_ready", "back_tapped_first", "landing_by",
-    *CONVERSATION_DIMENSIONS, *CONVERSATION_FRAMES,
+    *CONVERSATION_COUNTS, "lookup_path", "center_tapped", "sheet_title_seen", "sheet_error_seen", "no_project_seen",
+    "last_unmet", "plus_tap_returned", "sheet_ready", "back_tapped_first", "landing_by",
+    *CONVERSATION_WINDOW_COUNTS, *CONVERSATION_DIMENSIONS, *CONVERSATION_FRAMES,
 )
+CONVERSATION_COUNT = rb"(unknown|[0-9])"
 BOUNDED_GEOMETRY_INTEGER = rb"(?:0|[1-9][0-9]{0,2})"
 GEOMETRY_DIMENSION = rb"(unknown|" + BOUNDED_GEOMETRY_INTEGER + rb")"
 GEOMETRY_FRAME = rb"(unknown|" + rb",".join((BOUNDED_GEOMETRY_INTEGER,) * 4) + rb")"
@@ -78,13 +80,14 @@ LINE = re.compile(
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
     rb"(?: agent_bubble=(true|false|unknown))?"
-    rb"(?: nav_containers=([0-9]) inbox_items=([0-9]) workbench_links=([0-9]) new_in_bar=([0-9]) new_total=(unknown|[0-9])"
-    rb" lookup_path=(name|semantic_nav|geometry|row_geometry|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
+    rb"(?:" + rb"".join(b" " + key.encode("ascii") + b"=" + CONVERSATION_COUNT for key in CONVERSATION_COUNTS)
+    + rb" lookup_path=(name|semantic_nav|row_geometry|coordinate|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
     rb" sheet_error_seen=(true|false) no_project_seen=(true|false)"
-    rb" last_unmet=(no_project|invalid_window|no_geometry_match|ambiguous|not_hittable|anchor_missing|tap_not_returned|"
-    rb"sheet_title|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
+    rb" last_unmet=(no_project|invalid_window|web_frame_invalid|no_geometry_match|ambiguous|not_hittable|anchor_missing|tap_not_returned|"
+    rb"sheet_title|sheet_not_opened|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
     rb" plus_tap_returned=(true|false|unknown) sheet_ready=(true|false|unknown)"
     rb" back_tapped_first=(true|false) landing_by=(tabbar|composer|unknown)"
+    + rb"".join(b" " + key.encode("ascii") + b"=" + CONVERSATION_COUNT for key in CONVERSATION_WINDOW_COUNTS)
     + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_DIMENSION for key in CONVERSATION_DIMENSIONS)
     + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_FRAME for key in CONVERSATION_FRAMES)
     + rb")?"
@@ -224,19 +227,31 @@ def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
     return kinds == [kind for kind in allowed if kind in kinds]
 
 
-CONVERSATION_BEFORE_TAP = {"no_project", "invalid_window", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "none"}
+CONVERSATION_BEFORE_TAP = {
+    "no_project", "invalid_window", "web_frame_invalid", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "none",
+}
 
 
 def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
-    (_, _, _, new_in_bar, new_total, lookup, tapped, title, error, no_project, unmet, returned, ready, _, landing_by,
-     window_w, window_h, web_w, web_h, *frames) = fields
-    if (window_w == "unknown") != (window_h == "unknown") or (web_w == "unknown") != (web_h == "unknown"):
+    (nav, inbox, workbench, new_in_bar, new_total, lookup, tapped, title, error, no_project, unmet, returned, ready, _, landing_by,
+     windows, valid_windows, window_w, window_h, web_w, web_h, *frames) = fields
+    has_window = window_w != "unknown"
+    has_web = web_w != "unknown"
+    if has_window != (window_h != "unknown") or has_web != (web_h != "unknown"):
         return False
-    if window_w == "unknown" and any(frame != "unknown" for frame in frames):
+    if (windows == "unknown") != (valid_windows == "unknown"):
         return False
-    if unmet == "invalid_window" and (window_w != "unknown" or new_total != "unknown"):
+    if windows != "unknown" and int(valid_windows) > int(windows):
         return False
-    if lookup == "name" and (new_in_bar != "1" or new_total != "unknown" or window_w != "unknown" or web_w != "unknown"):
+    if not (has_window or has_web) and any(frame != "unknown" for frame in frames):
+        return False
+    if unmet in {"invalid_window", "web_frame_invalid"} and has_web:
+        return False
+    if unmet == "invalid_window" and has_window:
+        return False
+    if lookup == "name" and (
+        new_in_bar != "1" or (nav, inbox, workbench, new_total, windows, valid_windows) != ("unknown",) * 6 or has_window or has_web
+    ):
         return False
     if prior_landing and landing_by != {"workbench": "composer", "workbench_member": "tabbar"}.get(prior_landing, "unknown"):
         return False
@@ -244,7 +259,9 @@ def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
         return False
     if tapped == "false":
         return (lookup, returned, ready, title, error) == ("none", "unknown", "unknown", "false", "false") and unmet in CONVERSATION_BEFORE_TAP
-    if lookup == "none" or new_in_bar == "0":
+    if lookup == "none" or (lookup != "coordinate" and new_in_bar in {"0", "unknown"}):
+        return False
+    if lookup == "coordinate" and landing_by not in {"composer", "tabbar"}:
         return False
     if returned == "false":
         return (ready, unmet, title, error) == ("unknown", "tap_not_returned", "false", "false")
@@ -254,12 +271,14 @@ def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
         return (unmet, title, error) == ("none", "false", "false")
     if ready != "false":
         return False
+    if unmet == "sheet_not_opened":
+        return lookup == "coordinate" and title == "false" and error == "false"
     if no_project == "true":
         return True
     if error == "true":
         return unmet == "sheet_error"
     if title == "false":
-        return unmet == "sheet_title"
+        return lookup != "coordinate" and unmet == "sheet_title"
     return unmet in {"composer_not_ready", "send_not_disabled", "send_elsewhere"}
 
 

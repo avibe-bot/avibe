@@ -185,8 +185,10 @@ struct RehearsalStepContractFixture {
         sheetReady: .unknown,
         backTappedFirst: false,
         landingBy: .composer,
-        windowW: .pt(440),
-        windowH: .pt(956),
+        windowCount: nil,
+        windowValidCount: nil,
+        windowW: .unknown,
+        windowH: .unknown,
         webW: .pt(440),
         webH: .pt(956),
         inboxFrame: .rect(x: 11, y: 94, w: 70, h: 56),
@@ -196,12 +198,12 @@ struct RehearsalStepContractFixture {
     )
 
     private static let defaultContinuedOpenConversationDiag = RehearsalOpenConversationDiagnostic(
-        navContainers: 1,
-        inboxItems: 1,
-        workbenchLinks: 1,
+        navContainers: nil,
+        inboxItems: nil,
+        workbenchLinks: nil,
         newInBar: 1,
         newTotal: nil,
-        lookupPath: .semanticNav,
+        lookupPath: .name,
         centerTapped: true,
         sheetTitleSeen: true,
         sheetErrorSeen: false,
@@ -724,47 +726,76 @@ struct RehearsalStepContractFixture {
 
         // 1. Pre-tap failures (`center_tapped=false`, `lookup_path=none`, `plus_tap_returned=unknown`,
         //    `sheet_ready=unknown`, `sheet_title_seen=false`, `sheet_error_seen=false`) across all
-        //    count bounds (0, 1, 9), `back_tapped_first`, `landing_by`, geometry bounds, and every
-        //    pre-tap `last_unmet` (`no_project`, `invalid_window`, `anchor_missing`,
-        //    `no_geometry_match`, `ambiguous`, `not_hittable`, `none`).
-        let preTapGates: [(RehearsalOpenConversationUnmetGate, Bool, Int, Int)] = [
-            (.noProject, true, 0, 0),
-            (.invalidWindow, false, 0, 0),
-            (.anchorMissing, false, 0, 0),
-            (.noGeometryMatch, false, 1, 0),
-            (.ambiguous, false, 1, 2),
-            (.ambiguous, false, maxCount, maxCount),
-            (.notHittable, false, 1, 0),
-            (.none, false, 0, 0),
+        //    count bounds (`unknown`, 0, 1, 9), `window_count`/`window_valid_count`, WebView-first
+        //    vs unique-window fallback references, `back_tapped_first`, `landing_by`, geometry
+        //    bounds, and every pre-tap `last_unmet` (`no_project`, `invalid_window`,
+        //    `web_frame_invalid`, `anchor_missing`, `no_geometry_match`, `ambiguous`,
+        //    `not_hittable`, `none`), including modern dedicated-name fail-closed rows.
+        struct PreTapCase {
+            let gate: RehearsalOpenConversationUnmetGate
+            let noProject: Bool
+            let nav: Int?
+            let inbox: Int?
+            let workbench: Int?
+            let newInBar: Int?
+            let newTotal: Int?
+            let hasReference: Bool
+            let windowCountOnFallback: Int?
+            let windowValidOnFallback: Int?
+        }
+        let preTapCases: [PreTapCase] = [
+            PreTapCase(gate: .noProject, noProject: true, nav: nil, inbox: 0, workbench: nil, newInBar: nil, newTotal: nil, hasReference: false, windowCountOnFallback: nil, windowValidOnFallback: nil),
+            PreTapCase(gate: .invalidWindow, noProject: false, nav: 0, inbox: 1, workbench: 1, newInBar: nil, newTotal: 2, hasReference: false, windowCountOnFallback: 0, windowValidOnFallback: 0),
+            PreTapCase(gate: .invalidWindow, noProject: false, nav: 0, inbox: 1, workbench: 1, newInBar: nil, newTotal: 2, hasReference: false, windowCountOnFallback: 2, windowValidOnFallback: 2),
+            PreTapCase(gate: .webFrameInvalid, noProject: false, nav: nil, inbox: nil, workbench: nil, newInBar: nil, newTotal: nil, hasReference: false, windowCountOnFallback: nil, windowValidOnFallback: nil),
+            PreTapCase(gate: .anchorMissing, noProject: false, nav: 0, inbox: 0, workbench: 1, newInBar: nil, newTotal: 1, hasReference: true, windowCountOnFallback: 1, windowValidOnFallback: 1),
+            PreTapCase(gate: .noGeometryMatch, noProject: false, nav: 0, inbox: 1, workbench: 1, newInBar: 0, newTotal: 1, hasReference: true, windowCountOnFallback: 1, windowValidOnFallback: 1),
+            PreTapCase(gate: .ambiguous, noProject: false, nav: 0, inbox: 1, workbench: 1, newInBar: 2, newTotal: 2, hasReference: true, windowCountOnFallback: 1, windowValidOnFallback: 1),
+            PreTapCase(gate: .ambiguous, noProject: false, nav: nil, inbox: nil, workbench: nil, newInBar: maxCount, newTotal: nil, hasReference: false, windowCountOnFallback: nil, windowValidOnFallback: nil),
+            PreTapCase(gate: .notHittable, noProject: false, nav: 0, inbox: 1, workbench: 1, newInBar: 0, newTotal: 0, hasReference: true, windowCountOnFallback: 1, windowValidOnFallback: 1),
+            PreTapCase(gate: .notHittable, noProject: false, nav: nil, inbox: nil, workbench: nil, newInBar: 0, newTotal: nil, hasReference: false, windowCountOnFallback: nil, windowValidOnFallback: nil),
+            PreTapCase(gate: .none, noProject: false, nav: nil, inbox: nil, workbench: nil, newInBar: nil, newTotal: nil, hasReference: false, windowCountOnFallback: nil, windowValidOnFallback: nil),
         ]
-        for (gate, noProject, inboxCount, newInBar) in preTapGates {
-            let hasValidWindow = gate != .invalidWindow && gate != .noProject && gate != .none
+        for entry in preTapCases {
             for backTapped in [false, true] {
+                // When `hasReference`, `backTapped == false` models WebView-first reference
+                // (`window_* = unknown`, `web_w/h` set), while `backTapped == true` models the
+                // unique-valid-window fallback (`web_w/h = unknown`, `window_*` set).
+                let useWindowFallback = entry.hasReference && backTapped
+                let useWebReference = entry.hasReference && !backTapped
+                let winCount: Int? = entry.gate == .invalidWindow
+                    ? (backTapped ? maxCount : entry.windowCountOnFallback)
+                    : (useWindowFallback ? entry.windowCountOnFallback : nil)
+                let winValidCount: Int? = entry.gate == .invalidWindow
+                    ? (backTapped ? maxCount : entry.windowValidOnFallback)
+                    : (useWindowFallback ? entry.windowValidOnFallback : nil)
                 for landingBy in RehearsalOpenConversationLandingBy.allCases {
                     let diag = RehearsalOpenConversationDiagnostic(
-                        navContainers: gate == .anchorMissing || gate == .invalidWindow ? 0 : maxCount,
-                        inboxItems: inboxCount,
-                        workbenchLinks: gate == .anchorMissing || gate == .invalidWindow ? 0 : maxCount,
-                        newInBar: newInBar,
-                        newTotal: hasValidWindow ? (backTapped ? maxCount : newInBar) : nil,
+                        navContainers: entry.nav,
+                        inboxItems: entry.inbox,
+                        workbenchLinks: entry.workbench,
+                        newInBar: entry.newInBar,
+                        newTotal: entry.newTotal,
                         lookupPath: .none,
                         centerTapped: false,
                         sheetTitleSeen: false,
                         sheetErrorSeen: false,
-                        noProjectSeen: noProject,
-                        lastUnmet: gate,
+                        noProjectSeen: entry.noProject,
+                        lastUnmet: entry.gate,
                         plusTapReturned: .unknown,
                         sheetReady: .unknown,
                         backTappedFirst: backTapped,
                         landingBy: landingBy,
-                        windowW: hasValidWindow ? .pt(backTapped ? maxMetric : 440) : .unknown,
-                        windowH: hasValidWindow ? .pt(backTapped ? maxMetric : 956) : .unknown,
-                        webW: gate == .invalidWindow ? (backTapped ? .pt(440) : .unknown) : (hasValidWindow ? .pt(backTapped ? 0 : 440) : .unknown),
-                        webH: gate == .invalidWindow ? (backTapped ? .pt(956) : .unknown) : (hasValidWindow ? .pt(backTapped ? 0 : 956) : .unknown),
-                        inboxFrame: hasValidWindow ? (backTapped ? maxRect : minRect) : .unknown,
-                        workbenchFrame: hasValidWindow ? (backTapped ? maxRect : .rect(x: 31, y: 94, w: 70, h: 56)) : .unknown,
-                        new1Frame: hasValidWindow ? (backTapped ? maxRect : .rect(x: 50, y: 65, w: 64, h: 32)) : .unknown,
-                        new2Frame: hasValidWindow ? (backTapped ? maxRect : .unknown) : .unknown
+                        windowCount: winCount,
+                        windowValidCount: winValidCount,
+                        windowW: useWindowFallback ? .pt(maxMetric) : .unknown,
+                        windowH: useWindowFallback ? .pt(maxMetric) : .unknown,
+                        webW: useWebReference ? .pt(440) : .unknown,
+                        webH: useWebReference ? .pt(956) : .unknown,
+                        inboxFrame: entry.hasReference ? (backTapped ? maxRect : minRect) : .unknown,
+                        workbenchFrame: entry.hasReference ? (backTapped ? maxRect : .rect(x: 31, y: 94, w: 70, h: 56)) : .unknown,
+                        new1Frame: entry.hasReference ? (backTapped ? maxRect : .rect(x: 50, y: 65, w: 64, h: 32)) : .unknown,
+                        new2Frame: entry.hasReference ? (backTapped ? maxRect : .unknown) : .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
                         step: .openConversation,
@@ -792,19 +823,27 @@ struct RehearsalStepContractFixture {
 
         // 2. Tap attempted but not returned (`center_tapped=true`, `plus_tap_returned=false`,
         //    `sheet_ready=unknown`, `last_unmet=tap_not_returned`) across active lookup paths
-        //    (`name`, `semantic_nav`, `row_geometry`) plus historical `geometry` enum coverage.
-        let nonNonePaths: [RehearsalOpenConversationLookupPath] = [.name, .semanticNav, .rowGeometry, .geometry]
+        //    (`name`, `row_geometry`, `coordinate`) plus historical `semantic_nav` coverage.
+        let nonNonePaths: [RehearsalOpenConversationLookupPath] = [.name, .semanticNav, .rowGeometry, .coordinate]
         for path in nonNonePaths {
-            let hasRowSnapshot = path == .rowGeometry
-            let hasTabAnchors = path == .semanticNav || path == .rowGeometry
             for backTapped in [false, true] {
+                let isRow = path == .rowGeometry
+                let isCoord = path == .coordinate
+                let coordHasPrior = isCoord && !backTapped
+                let rowUseWindowFallback = isRow && backTapped
+                let hasFrames = isRow || coordHasPrior
+                let navCount: Int? = path == .semanticNav ? 1 : (isRow || coordHasPrior ? 0 : nil)
+                let anchorCount: Int? = (path == .semanticNav || isRow || coordHasPrior) ? 1 : nil
+                let newInBar: Int? = isCoord ? (coordHasPrior ? 0 : nil) : 1
+                let newTotal: Int? = isRow ? 1 : (coordHasPrior ? 0 : nil)
                 for landingBy in RehearsalOpenConversationLandingBy.allCases {
+                    if path == .coordinate && landingBy == .unknown { continue }
                     let diag = RehearsalOpenConversationDiagnostic(
-                        navContainers: path == .semanticNav ? 1 : 0,
-                        inboxItems: hasTabAnchors ? 1 : 0,
-                        workbenchLinks: hasTabAnchors ? 1 : 0,
-                        newInBar: 1,
-                        newTotal: path == .rowGeometry ? 1 : (path == .geometry && !backTapped ? 1 : nil),
+                        navContainers: navCount,
+                        inboxItems: anchorCount,
+                        workbenchLinks: anchorCount,
+                        newInBar: newInBar,
+                        newTotal: newTotal,
                         lookupPath: path,
                         centerTapped: true,
                         sheetTitleSeen: false,
@@ -815,13 +854,15 @@ struct RehearsalStepContractFixture {
                         sheetReady: .unknown,
                         backTappedFirst: backTapped,
                         landingBy: landingBy,
-                        windowW: hasRowSnapshot ? .pt(440) : .unknown,
-                        windowH: hasRowSnapshot ? .pt(956) : .unknown,
-                        webW: hasRowSnapshot ? .pt(440) : .unknown,
-                        webH: hasRowSnapshot ? .pt(956) : .unknown,
-                        inboxFrame: hasRowSnapshot ? .rect(x: 11, y: 94, w: 70, h: 56) : .unknown,
-                        workbenchFrame: hasRowSnapshot ? .rect(x: 31, y: 94, w: 70, h: 56) : .unknown,
-                        new1Frame: hasRowSnapshot ? .rect(x: 50, y: 94, w: 48, h: 48) : .unknown,
+                        windowCount: rowUseWindowFallback ? 1 : nil,
+                        windowValidCount: rowUseWindowFallback ? 1 : nil,
+                        windowW: rowUseWindowFallback ? .pt(440) : .unknown,
+                        windowH: rowUseWindowFallback ? .pt(956) : .unknown,
+                        webW: (isRow && !rowUseWindowFallback) || coordHasPrior ? .pt(440) : .unknown,
+                        webH: (isRow && !rowUseWindowFallback) || coordHasPrior ? .pt(956) : .unknown,
+                        inboxFrame: hasFrames ? .rect(x: 11, y: 94, w: 70, h: 56) : .unknown,
+                        workbenchFrame: hasFrames ? .rect(x: 31, y: 94, w: 70, h: 56) : .unknown,
+                        new1Frame: isRow ? .rect(x: 50, y: 94, w: 48, h: 48) : .unknown,
                         new2Frame: .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
@@ -847,12 +888,13 @@ struct RehearsalStepContractFixture {
         }
 
         // 3. Post-tap sheet failures (`center_tapped=true`, `plus_tap_returned=true`) across
-        //    `name`, `semantic_nav`, `row_geometry`, and historical `geometry`, all 8 coexistence
-        //    combinations of `(sheet_title_seen, sheet_error_seen, no_project_seen)`, every
-        //    post-tap `last_unmet`, and `sheet_ready` in `{false, unknown}` (never `true` on fail).
+        //    `name`, `semantic_nav` (historical), `row_geometry`, and `coordinate`, all 8
+        //    coexistence combinations of `(sheet_title_seen, sheet_error_seen, no_project_seen)`,
+        //    every post-tap `last_unmet` (including `sheet_not_opened` on `coordinate` when no
+        //    title/error/no_project appeared), and `sheet_ready` in `{false, unknown}`.
         for path in nonNonePaths {
-            let hasRowSnapshot = path == .rowGeometry
-            let hasTabAnchors = path == .semanticNav || path == .rowGeometry
+            let isRow = path == .rowGeometry
+            let isCoord = path == .coordinate
             for mask in 0..<8 {
                 let titleSeen = (mask & 1) != 0
                 let errorSeen = (mask & 2) != 0
@@ -863,17 +905,17 @@ struct RehearsalStepContractFixture {
                 } else if errorSeen {
                     gates = [.sheetError]
                 } else if !titleSeen {
-                    gates = [.sheetTitle]
+                    gates = isCoord ? [.sheetNotOpened] : [.sheetTitle]
                 } else {
                     gates = [.composerNotReady, .sendNotDisabled, .sendElsewhere]
                 }
                 for gate in gates {
-                    let diag = RehearsalOpenConversationDiagnostic(
-                        navContainers: path == .semanticNav ? 1 : 0,
-                        inboxItems: hasTabAnchors ? 1 : 0,
-                        workbenchLinks: hasTabAnchors ? 1 : 0,
-                        newInBar: 1,
-                        newTotal: hasRowSnapshot ? 2 : nil,
+                    let baseDiag = RehearsalOpenConversationDiagnostic(
+                        navContainers: path == .semanticNav ? 1 : (isRow || isCoord ? 0 : nil),
+                        inboxItems: (path == .semanticNav || isRow || isCoord) ? 1 : nil,
+                        workbenchLinks: (path == .semanticNav || isRow || isCoord) ? 1 : nil,
+                        newInBar: isCoord ? 0 : 1,
+                        newTotal: isRow ? 2 : (isCoord ? 0 : nil),
                         lookupPath: path,
                         centerTapped: true,
                         sheetTitleSeen: titleSeen,
@@ -884,47 +926,53 @@ struct RehearsalStepContractFixture {
                         sheetReady: .false,
                         backTappedFirst: false,
                         landingBy: .composer,
-                        windowW: hasRowSnapshot ? .pt(440) : .unknown,
-                        windowH: hasRowSnapshot ? .pt(956) : .unknown,
-                        webW: hasRowSnapshot ? .pt(440) : .unknown,
-                        webH: hasRowSnapshot ? .pt(956) : .unknown,
-                        inboxFrame: hasRowSnapshot ? .rect(x: 11, y: 94, w: 70, h: 56) : .unknown,
-                        workbenchFrame: hasRowSnapshot ? .rect(x: 31, y: 94, w: 70, h: 56) : .unknown,
-                        new1Frame: hasRowSnapshot ? .rect(x: 50, y: 65, w: 64, h: 32) : .unknown,
-                        new2Frame: hasRowSnapshot ? .rect(x: 50, y: 94, w: 48, h: 48) : .unknown
+                        windowCount: nil,
+                        windowValidCount: nil,
+                        windowW: .unknown,
+                        windowH: .unknown,
+                        webW: (isRow || isCoord) ? .pt(440) : .unknown,
+                        webH: (isRow || isCoord) ? .pt(956) : .unknown,
+                        inboxFrame: (isRow || isCoord) ? .rect(x: 11, y: 94, w: 70, h: 56) : .unknown,
+                        workbenchFrame: (isRow || isCoord) ? .rect(x: 31, y: 94, w: 70, h: 56) : .unknown,
+                        new1Frame: isRow ? .rect(x: 50, y: 65, w: 64, h: 32) : .unknown,
+                        new2Frame: isRow ? .rect(x: 50, y: 94, w: 48, h: 48) : .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
                         step: .openConversation,
                         result: .failed,
                         ms: 16_800,
                         detail: .newConversationUnavailable,
-                        openConversationDiagnostic: diag,
+                        openConversationDiagnostic: baseDiag,
                         issuesBefore: nil
                     ))
+                    // Continued row (`issues_before=1`): for `row_geometry` exercises unique-window
+                    // fallback max-width bounds; for `coordinate` exercises all-unknown prior sample.
                     let continuedDiag = RehearsalOpenConversationDiagnostic(
-                        navContainers: diag.navContainers,
-                        inboxItems: diag.inboxItems,
-                        workbenchLinks: diag.workbenchLinks,
-                        newInBar: diag.newInBar,
-                        newTotal: hasRowSnapshot ? maxCount : nil,
-                        lookupPath: diag.lookupPath,
-                        centerTapped: diag.centerTapped,
-                        sheetTitleSeen: diag.sheetTitleSeen,
-                        sheetErrorSeen: diag.sheetErrorSeen,
-                        noProjectSeen: diag.noProjectSeen,
-                        lastUnmet: diag.lastUnmet,
-                        plusTapReturned: diag.plusTapReturned,
-                        sheetReady: diag.sheetReady,
+                        navContainers: isCoord ? nil : baseDiag.navContainers,
+                        inboxItems: isCoord ? nil : baseDiag.inboxItems,
+                        workbenchLinks: isCoord ? nil : baseDiag.workbenchLinks,
+                        newInBar: isCoord ? nil : baseDiag.newInBar,
+                        newTotal: isRow ? maxCount : nil,
+                        lookupPath: baseDiag.lookupPath,
+                        centerTapped: baseDiag.centerTapped,
+                        sheetTitleSeen: baseDiag.sheetTitleSeen,
+                        sheetErrorSeen: baseDiag.sheetErrorSeen,
+                        noProjectSeen: baseDiag.noProjectSeen,
+                        lastUnmet: baseDiag.lastUnmet,
+                        plusTapReturned: baseDiag.plusTapReturned,
+                        sheetReady: baseDiag.sheetReady,
                         backTappedFirst: true,
                         landingBy: .tabbar,
-                        windowW: hasRowSnapshot ? .pt(maxMetric) : .unknown,
-                        windowH: hasRowSnapshot ? .pt(maxMetric) : .unknown,
+                        windowCount: isRow ? 1 : nil,
+                        windowValidCount: isRow ? 1 : nil,
+                        windowW: isRow ? .pt(maxMetric) : .unknown,
+                        windowH: isRow ? .pt(maxMetric) : .unknown,
                         webW: .unknown,
                         webH: .unknown,
-                        inboxFrame: hasRowSnapshot ? maxRect : .unknown,
-                        workbenchFrame: hasRowSnapshot ? maxRect : .unknown,
-                        new1Frame: hasRowSnapshot ? maxRect : .unknown,
-                        new2Frame: hasRowSnapshot ? maxRect : .unknown
+                        inboxFrame: isRow ? maxRect : .unknown,
+                        workbenchFrame: isRow ? maxRect : .unknown,
+                        new1Frame: isRow ? maxRect : .unknown,
+                        new2Frame: isRow ? maxRect : .unknown
                     )
                     print(RehearsalRecordFormatter.formatRecord(
                         step: .openConversation,
@@ -936,15 +984,16 @@ struct RehearsalStepContractFixture {
                     ))
                 }
             }
-            // Post-tap unsampled sheet timeout (`sheet_ready=unknown`, `last_unmet=none`) + max counts (9)
+            // Post-tap unsampled sheet timeout (`sheet_ready=unknown`, `last_unmet=none`) + bounds
             for count in countSamples {
                 let isNamePath = path == .name
+                let useWinFallback = isRow && count == maxCount
                 let diag = RehearsalOpenConversationDiagnostic(
-                    navContainers: isNamePath ? 0 : count,
-                    inboxItems: isNamePath ? 0 : count,
-                    workbenchLinks: isNamePath ? 0 : count,
-                    newInBar: isNamePath ? 1 : max(1, count),
-                    newTotal: hasRowSnapshot ? max(1, count) : nil,
+                    navContainers: isNamePath ? nil : (isCoord && count == 0 ? nil : count),
+                    inboxItems: isNamePath ? nil : (isCoord && count == 0 ? nil : count),
+                    workbenchLinks: isNamePath ? nil : (isCoord && count == 0 ? nil : count),
+                    newInBar: isNamePath ? 1 : (isCoord ? (count == 0 ? nil : 0) : max(1, count)),
+                    newTotal: isRow ? max(1, count) : (isCoord && count > 0 ? count : nil),
                     lookupPath: path,
                     centerTapped: true,
                     sheetTitleSeen: false,
@@ -955,14 +1004,16 @@ struct RehearsalStepContractFixture {
                     sheetReady: .unknown,
                     backTappedFirst: count == maxCount,
                     landingBy: .tabbar,
-                    windowW: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
-                    windowH: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
-                    webW: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
-                    webH: hasRowSnapshot ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
-                    inboxFrame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown,
-                    workbenchFrame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown,
-                    new1Frame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown,
-                    new2Frame: hasRowSnapshot ? (count == 0 ? minRect : maxRect) : .unknown
+                    windowCount: useWinFallback ? 1 : nil,
+                    windowValidCount: useWinFallback ? 1 : nil,
+                    windowW: useWinFallback ? .pt(maxMetric) : .unknown,
+                    windowH: useWinFallback ? .pt(maxMetric) : .unknown,
+                    webW: isRow && !useWinFallback ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
+                    webH: isRow && !useWinFallback ? .pt(count == 0 ? 0 : maxMetric) : .unknown,
+                    inboxFrame: isRow ? (count == 0 ? minRect : maxRect) : .unknown,
+                    workbenchFrame: isRow ? (count == 0 ? minRect : maxRect) : .unknown,
+                    new1Frame: isRow ? (count == 0 ? minRect : maxRect) : .unknown,
+                    new2Frame: isRow ? (count == 0 ? minRect : maxRect) : .unknown
                 )
                 print(RehearsalRecordFormatter.formatRecord(
                     step: .openConversation,
