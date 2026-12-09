@@ -3,9 +3,9 @@ import clsx from 'clsx';
 
 import { voiceLevelHeight, type VoiceLevelSource } from '@/lib/voiceLevel';
 
-/** What the meter shows: the take as it is heard, a take a release would cancel, or a take
- *  being finished (the microphone closed). */
-export type VoiceMeterMode = 'live' | 'armed' | 'settling';
+/** What the meter shows: the take as it is heard, a take a release would cancel, a take being
+ *  finished (the microphone closed), or frozen flat (finger over a target, or cut off). */
+export type VoiceMeterMode = 'live' | 'armed' | 'settling' | 'still';
 
 /** Bars in the meter; the newest loudness is the rightmost, older ones move left. */
 export const VOICE_METER_BARS = 24;
@@ -43,6 +43,7 @@ const BAR_TONE: Record<VoiceMeterMode, string> = {
   live: 'bg-mint',
   armed: 'bg-destructive',
   settling: 'bg-mint/55',
+  still: 'bg-mint',
 };
 
 /**
@@ -51,22 +52,47 @@ const BAR_TONE: Record<VoiceMeterMode, string> = {
  * frame). Quiet, it breathes faintly; a take a release would cancel goes flat and red; a take
  * being finished sweeps. With reduced motion it is one static volume bar.
  */
-export function VoiceMeter({ level, mode }: { level?: VoiceLevelSource | null; mode: VoiceMeterMode }) {
+export function VoiceMeter({
+  level,
+  mode,
+  fill = false,
+  className,
+}: {
+  level?: VoiceLevelSource | null;
+  mode: VoiceMeterMode;
+  /** Spread the 24 bars across the full available width (as inside the held composer bar). */
+  fill?: boolean;
+  className?: string;
+}) {
   const reduced = useSyncExternalStore(subscribeReducedMotion, prefersReducedMotion, () => false);
   const still = level?.still;
-  if (still && (reduced || level?.reducedMotion)) return <StaticBar height={() => still.at(-1) ?? 0} mode={mode} />;
-  if (still) return <StillBars heights={still} mode={mode} />;
-  if (reduced) return <StaticBar height={() => voiceLevelHeight(level?.read() ?? 0)} mode={mode} />;
-  return <LiveBars level={level} mode={mode} />;
+  if (still && (reduced || level?.reducedMotion)) return <StaticBar height={() => still.at(-1) ?? 0} mode={mode} className={className} />;
+  if (still) return <StillBars heights={mode === 'still' ? still.map(() => ARMED_HEIGHT) : still} mode={mode} fill={fill} className={className} />;
+  if (reduced) return <StaticBar height={() => voiceLevelHeight(level?.read() ?? 0)} mode={mode} className={className} />;
+  return <LiveBars level={level} mode={mode} fill={fill} className={className} />;
 }
 
-function StillBars({ heights, mode }: { heights: readonly number[]; mode: VoiceMeterMode }) {
+function StillBars({
+  heights,
+  mode,
+  fill,
+  className,
+}: {
+  heights: readonly number[];
+  mode: VoiceMeterMode;
+  fill: boolean;
+  className?: string;
+}) {
   return (
-    <div className="flex h-6 items-center gap-0.75" aria-hidden="true" data-voice-meter={mode}>
+    <div
+      className={clsx('flex h-6 items-center', fill ? 'w-full justify-between gap-[3px]' : 'gap-0.75', className)}
+      aria-hidden="true"
+      data-voice-meter={mode}
+    >
       {heights.map((height, index) => (
         <span
           key={index}
-          className={clsx('h-full w-0.75 rounded-full', BAR_TONE[mode])}
+          className={clsx('h-full rounded-full', fill ? 'min-w-[2px] max-w-[5px] flex-1' : 'w-0.75', BAR_TONE[mode])}
           style={{ transform: `scaleY(${Math.max(ARMED_HEIGHT, Math.min(1, height))})` }}
         />
       ))}
@@ -74,7 +100,17 @@ function StillBars({ heights, mode }: { heights: readonly number[]; mode: VoiceM
   );
 }
 
-function LiveBars({ level, mode }: { level?: VoiceLevelSource | null; mode: VoiceMeterMode }) {
+function LiveBars({
+  level,
+  mode,
+  fill,
+  className,
+}: {
+  level?: VoiceLevelSource | null;
+  mode: VoiceMeterMode;
+  fill: boolean;
+  className?: string;
+}) {
   const box = useRef<HTMLDivElement | null>(null);
   const modeRef = useRef(mode);
   const levelRef = useRef(level);
@@ -114,7 +150,7 @@ function LiveBars({ level, mode }: { level?: VoiceLevelSource | null; mode: Voic
       const ease = 1 - Math.exp(-dt / EASE_MS);
       for (let index = 0; index < count; index += 1) {
         let target: number;
-        if (current === 'armed') {
+        if (current === 'armed' || current === 'still') {
           target = ARMED_HEIGHT;
         } else if (current === 'settling') {
           const at = ((now % SWEEP_MS) / SWEEP_MS) * 1.4 - 0.2;
@@ -139,11 +175,20 @@ function LiveBars({ level, mode }: { level?: VoiceLevelSource | null; mode: Voic
   }, []);
 
   return (
-    <div ref={box} className="flex h-6 items-center gap-0.75" aria-hidden="true" data-voice-meter={mode}>
+    <div
+      ref={box}
+      className={clsx('flex h-6 items-center', fill ? 'w-full justify-between gap-[3px]' : 'gap-0.75', className)}
+      aria-hidden="true"
+      data-voice-meter={mode}
+    >
       {Array.from({ length: VOICE_METER_BARS }, (_, index) => (
         <span
           key={index}
-          className={clsx('h-full w-0.75 rounded-full transition-colors duration-200 will-change-transform', BAR_TONE[mode])}
+          className={clsx(
+            'h-full rounded-full transition-colors duration-200 will-change-transform',
+            fill ? 'min-w-[2px] max-w-[5px] flex-1' : 'w-0.75',
+            BAR_TONE[mode],
+          )}
           style={{ transform: `scaleY(${BREATH_LOW})` }}
         />
       ))}
@@ -153,7 +198,7 @@ function LiveBars({ level, mode }: { level?: VoiceLevelSource | null; mode: Voic
 
 /** One volume bar, its fill the loudness (0–1 from `height`), repainted every
  *  `STATIC_REFRESH_MS` with no transition. Armed it is empty and red; finishing it is full and dim. */
-function StaticBar({ height, mode }: { height: () => number; mode: VoiceMeterMode }) {
+function StaticBar({ height, mode, className }: { height: () => number; mode: VoiceMeterMode; className?: string }) {
   const fill = useRef<HTMLSpanElement | null>(null);
   const read = useRef(height);
   useEffect(() => {
@@ -172,7 +217,7 @@ function StaticBar({ height, mode }: { height: () => number; mode: VoiceMeterMod
     return () => clearInterval(timer);
   }, [mode]);
   return (
-    <div className="flex h-6 items-center" aria-hidden="true" data-voice-meter={mode}>
+    <div className={clsx('flex h-6 items-center', className)} aria-hidden="true" data-voice-meter={mode}>
       <span
         className={clsx(
           'relative h-1.5 w-36 overflow-hidden rounded-full',

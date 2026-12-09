@@ -32,7 +32,8 @@ from _github_actions_wait import (  # noqa: E402
     fetch_workflow_runs as _fetch_workflow_runs,
     normalize_selected_runs as _normalize_selected_runs,
     render_actions_result as _render_actions_result,
-    select_matching_runs as _select_latest_runs_by_workflow,
+    resolve_workflow_ids,
+    select_matching_runs,
 )
 
 
@@ -71,7 +72,9 @@ def main() -> int:
     parser.add_argument("--repo", required=True, help="GitHub repo in owner/name form")
     parser.add_argument("--branch", help="Branch name to match, e.g. main")
     parser.add_argument("--sha", required=True, help="Exact head commit SHA to match")
-    parser.add_argument("--workflow", action="append", required=True, help="Workflow name to wait for; repeatable")
+    parser.add_argument(
+        "--workflow", action="append", required=True, help="Exact workflow name or id:<workflow-id>; repeatable",
+    )
     parser.add_argument("--interval", type=float, default=45.0, help="Polling interval in seconds")
     parser.add_argument(
         "--timeout",
@@ -139,8 +142,11 @@ def main() -> int:
         first_poll = poll_attempt == 0
         poll_attempt += 1
 
-        def _fetch_runs() -> tuple[list[dict[str, Any]], int]:
-            return _fetch_workflow_runs(
+        def _fetch_runs() -> tuple[dict[str, list[dict[str, Any]]], int]:
+            workflow_ids, identity_requests = resolve_workflow_ids(
+                args.repo, token, workflows=args.workflow, cache=cache,
+            )
+            runs, run_requests = _fetch_workflow_runs(
                 args.repo,
                 token,
                 branch=args.branch,
@@ -148,6 +154,9 @@ def main() -> int:
                 max_pages=args.max_pages,
                 cache=cache,
             )
+            return select_matching_runs(
+                runs, workflows=args.workflow, workflow_ids=workflow_ids, branch=args.branch, head_sha=args.sha,
+            ), identity_requests + run_requests
 
         request_result = (
             retry_initial_request(
@@ -167,13 +176,12 @@ def main() -> int:
                 "Retryable GitHub request failure during polling; continuing in this watch",
                 file=sys.stderr,
             )
-            runs = []
             request_count = 0
         else:
             if request_result.value is None:
                 print("GitHub request completed without a result", file=sys.stderr)
                 return 1
-            runs, request_count = request_result.value
+            selected, request_count = request_result.value
 
         if token is None and request_count > 0:
             bootstrap_requests = request_count if first_successful_fetch else 0
@@ -201,13 +209,7 @@ def main() -> int:
                 effective_interval = target_interval
             first_successful_fetch = False
 
-        if runs:
-            selected = _select_latest_runs_by_workflow(
-                runs,
-                workflows=args.workflow,
-                branch=args.branch,
-                head_sha=args.sha,
-            )
+        if request_result.error is None:
             output, has_failed_workflow = _render_actions_result(
                 repo=args.repo,
                 branch=args.branch,

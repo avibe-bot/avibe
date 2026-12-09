@@ -43,10 +43,23 @@ const permissions: PermissionsResponse = {
 };
 
 const fixtures = settingsFixtures({ '/api/permissions': permissions });
+const editableFixtures = settingsFixtures({
+  '/api/permissions': {
+    ...permissions,
+    projection: {
+      ...permissions.projection,
+      capabilities: ['instance.permissions.mutate'],
+    },
+  },
+});
+
+const editFirst = 'role=button[name="{t:permissions.actions.editAccess}"] >> nth=0';
 
 const designFrames = frames([
   { name: 'default', title: '设置 · 访问 · 已授权的人', width: 1440, height: 900, status: 'shipped', route, fixtures, render: page },
   { name: 'phone', title: '设置 · 访问 · 手机', width: 390, height: 844, status: 'shipped', route, fixtures, render: page },
+  { name: 'edit-picker', title: '设置 · 访问 · 角色选择器', width: 1440, height: 900, status: 'shipped', route, fixtures: editableFixtures, render: page, click: [editFirst] },
+  { name: 'edit-picker-phone', title: '设置 · 访问 · 角色选择器 · 手机', width: 390, height: 844, status: 'shipped', route, fixtures: editableFixtures, render: page, click: [editFirst] },
 ]);
 
 export default designFrames;

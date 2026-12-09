@@ -16,7 +16,7 @@ one script is everything that workflow prints about the rounds:
 * ``report --records FILE --names DIR`` reads the records the rounds step wrote (``<seq> <k>
   <arm> <landed> <second> <cancel_found> <back_via> <back_at_list> <row_found> <row_tapped>
   <second_class> <second_from> <controls...> <fresh> <row_online_after> <other_view> <other_view_count>
-  <stage> <start> <end> <ok>`` per line
+  <noresult_view> <noresult_view_count> <stage> <start> <end> <ok>`` per line
   (``second_from``: the integer epoch second the second open began, never printed; ``controls``: the
   fourteen ``CONTROLS`` values, booleans and counts 0..99, or ``none`` for a value the round did
   not read in time), every field matched whole; any
@@ -44,15 +44,18 @@ one script is everything that workflow prints about the rounds:
     time as integer seconds after the round's start, and the round's window as integer epoch seconds
     (``networking_crash_new`` counts the modern names and ``legacy_new`` any other name; the arm
     summary's ``networking_crash`` is the rounds with a modern one, ``legacy_crash`` the rounds with
-    only another name; the lists hold every report of the directory, so the Networking counts read the names that
-    contain ``WebKit.Networking`` anywhere, as before, while ``crash_kinds`` reads the start of a name only: a
-    Networking report with another word in front is ``other`` there but still counted in ``networking_crash_new``,
-    ``legacy_new`` and ``crash_offsets``);
+    only another Networking name); the counts and offsets still read names containing
+    ``WebKit.Networking`` anywhere;
+  - one ``noresult`` line per round: the same view queries as ``other_view`` for a failed test
+    or missing landing, and counts of fixed App-log markers (0..9) and of App-subsystem entries
+    (0..99) in the round window. ``unknown`` means no view observation or no log, respectively;
+    all four fields are ``none`` for a successful landing. A separate per-arm line counts these
+    rounds by failure stage and by view;
   - one ``crashes`` line per round: ``crash_kinds``, the distinct kinds of the reports new after the
-    round, from the START of each file name only (``CRASH_KINDS``: ``avibe-app``, ``webkit-networking``,
-    ``webkit-webcontent``, ``webkit-gpu``, ``xctest-runner``, ``simulator-system``, ``other``; in that
-    order, ``none``, or ``unknown`` when a list is missing); no name, path, process id or report
-    content is read or printed, and the arm's ``crash_kinds`` line counts the rounds with each kind;
+    round, in ``CRASH_KINDS`` order (``none``, or ``unknown`` when a list is missing). Most kinds
+    match the prefix alone; a non-modern-prefixed name containing ``WebKit.Networking`` is
+    ``webkit-networking-legacy-name``. No name, path, process id or report content is printed,
+    and the arm's ``crash_kinds`` line counts the rounds with each kind;
   - one ``controls`` line per round whose first open landed on sign-in: which controls a person
     could reach on that page, read by the round before the second open's first tap (``CONTROLS``:
     the banner, a button carrying the banner's identifier, Cancel anywhere and in the web view,
@@ -142,6 +145,7 @@ LANDED = ("workbench", "signin", "other", "none")
 OTHER_VIEWS = ("system-alert", "not-foreground", "health-consent", "listener-failure", "open-timeout",
                "open-notice", "loading", "web-error", "consent", "instance-list", "signin-page",
                "onboarding-welcome", "workbench", "web-blank", "no-webview", "none")
+NORESULT_VIEWS = (*OTHER_VIEWS[:-1], "unknown")
 SECOND = ("workbench", "signin", "other")
 # Each step of the second open, in the order the round line prints them; `none` in a record means
 # there was no second open.
@@ -177,6 +181,7 @@ RECORD = re.compile(
               for name in CONTROLS) +
     r"(?P<fresh>true|false|none) (?P<row_online_after>[0-9]{1,3}|none) "
     r"(?P<other_view>" + "|".join(OTHER_VIEWS) + r") (?P<other_view_count>[0-9]|none) "
+    r"(?P<noresult_view>" + "|".join((*NORESULT_VIEWS, "none")) + r") (?P<noresult_view_count>[0-9]|none) "
     r"(?P<stage>none|config|sign-in|open-instance|other) "
     r"(?P<start>[0-9]{9,11}) (?P<end>[0-9]{9,11}) (?P<ok>[01])"
 )
@@ -203,13 +208,19 @@ class Record:
     def __init__(self, seq: int, k: int, arm: str, landed: str, second: str, steps: dict[str, str], fresh: str,
                  stage: str, start: int, end: int, ok: bool, second_from: int | None = None,
                  row_online_after: str = "none", controls: dict[str, str] | None = None,
-                 other_view: str = "none", other_view_count: str = "none") -> None:
+                 other_view: str = "none", other_view_count: str = "none",
+                 noresult_view: str = "none", noresult_view_count: str = "none") -> None:
         self.seq, self.k, self.arm, self.landed, self.second = seq, k, arm, landed, second
         self.controls = controls or {name: "none" for name in CONTROLS}
         self.steps, self.fresh, self.stage, self.second_from = steps, fresh, stage, second_from
         self.row_online_after = row_online_after
         self.other_view, self.other_view_count = other_view, other_view_count
+        self.noresult_view, self.noresult_view_count = noresult_view, noresult_view_count
         self.start, self.end, self.ok = start, end, ok
+
+    @property
+    def no_result(self) -> bool:
+        return not self.ok or self.landed == "none"
 
 
 def _steps_consistent(landed: str, steps: dict[str, str]) -> bool:
@@ -242,6 +253,16 @@ def _other_view_consistent(landed: str, view: str, count: str) -> bool:
     return count != "none" and (view == "none") == (count == "0")
 
 
+def _noresult_view_consistent(ok: bool, landed: str, view: str, count: str) -> bool:
+    if landed != "none":
+        # Swift skips the no-result view read after emitting a landing. If XCTest later fails,
+        # the earlier landing is not a fresh observation of the failed round.
+        return (view, count) == (("none", "none") if ok else ("unknown", "0"))
+    if view == "unknown":
+        return count == "0"
+    return view != "none" and count not in ("0", "none")
+
+
 def parse_records(text: str) -> tuple[list[Record], int]:
     """The records that match whole, and how many lines did not."""
     records: list[Record] = []
@@ -262,6 +283,8 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             # The row's offline time is there exactly when the round printed its line.
             or (match["row_online_after"] == "none") != (match["landed"] == "none")
             or not _other_view_consistent(match["landed"], match["other_view"], match["other_view_count"])
+            or not _noresult_view_consistent(match["ok"] == "1", match["landed"], match["noresult_view"],
+                                             match["noresult_view_count"])
             # The second open's start is there exactly when there was one, inside the round.
             or (match["second_from"] == "none") != (match["landed"] != "signin")
             or (match["second_from"] != "none"
@@ -275,7 +298,7 @@ def parse_records(text: str) -> tuple[list[Record], int]:
             int(match["start"]), int(match["end"]), match["ok"] == "1",
             None if match["second_from"] == "none" else int(match["second_from"]),
             match["row_online_after"], {name: match[name] for name in CONTROLS},
-            match["other_view"], match["other_view_count"],
+            match["other_view"], match["other_view_count"], match["noresult_view"], match["noresult_view_count"],
         ))
     return records[:MAX_RECORDS], min(bad, 999)
 
@@ -429,6 +452,49 @@ def _awaiting_log(text: str, first_open: str, cut: str | None, matched: bool) ->
                        miss_signature)
 
 
+# This is a counts-only allowlist. Use the existing whole-message templates for Logger notices
+# and the exact phase names from AppModel.RuntimeOpenPhase for its ColdStart OSSignposter event.
+# The timeout notice is a view, not a separate App log marker.
+NORESULT_NOTICES = (
+    ("awaiting-user", "RuntimeOpen", host_evidence.TEMPLATES["runtime awaiting_user"]),
+    ("sign-in-guard", "SignInGuard", host_evidence.TEMPLATES["sign_in guard"]),
+    ("direct-open", "DirectPath", host_evidence.TEMPLATES["direct debug_open"]),
+    ("direct-late-route", "DirectPath", host_evidence.TEMPLATES["direct late_route"]),
+)
+OPEN_PHASE_MARKERS = {
+    "preparingRoute": "open-preparing-route", "connecting": "open-connecting",
+    "authenticating": "open-authenticating", "loadingPage": "open-loading-page",
+    "showingCached": "open-showing-cached", "showingCachedLive": "open-showing-cached-live",
+    "cachedUnreachable": "open-cached-unreachable", "cachedOffline": "open-cached-offline",
+    "awaitingUser": "open-awaiting-user", "documentLoaded": "open-document-loaded", "failed": "open-failed",
+}
+OPEN_STAGE = re.compile(r"\[[^\]\r\n]+, event\] runtime open stage: ([A-Za-z]+)")
+
+
+def noresult_app_log(text: str, start: int, end: int) -> tuple[str, int]:
+    """Fixed marker counts and total stamped App entries, inclusive of the recorded end second."""
+    counts = dict.fromkeys([*(token for token, _, _ in NORESULT_NOTICES), *OPEN_PHASE_MARKERS.values()], 0)
+    lo, hi = _local(start), _local(end)
+    lines = 0
+    for raw in text.splitlines():
+        entry = host_evidence.LINE.fullmatch(raw)
+        if not entry or entry["subsystem"] != host_evidence.APP_SUBSYSTEM or not lo <= raw[:19] <= hi:
+            continue
+        lines += 1
+        message = entry["message"].rstrip()
+        if entry["type"] == "Sp" and entry["category"] == "ColdStart":
+            stage = OPEN_STAGE.fullmatch(message)
+            token = OPEN_PHASE_MARKERS.get(stage[1]) if stage else None
+            if token is not None:
+                counts[token] += 1
+        elif entry["type"] != "Sp":
+            for token, category, template in NORESULT_NOTICES:
+                if entry["category"] == category and template.fullmatch(message):
+                    counts[token] += 1
+                    break
+    return ";".join(f"{token}:{min(n, 9)}" for token, n in counts.items()), min(lines, 99)
+
+
 def crash_reports(directory: Path, since: float, until: float) -> list[int]:
     """Modification times (integer epoch seconds) of the WebKit Networking crash reports written in
     [since, until]: modern names and any other name alike; no name is returned."""
@@ -445,37 +511,37 @@ def crash_reports(directory: Path, since: float, until: float) -> list[int]:
 
 
 def _names(path: Path) -> set[str]:
-    """Base names from a `find -print` list; a line that is not a plain name under the directory is
-    kept by its last component only, and empty lines are dropped."""
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return set()
-    return {line.rsplit("/", 1)[-1] for line in text.splitlines() if line.strip()}
+    """Read one exact basename per NUL-delimited `find -print0` entry, even with line breaks."""
+    data = path.read_bytes()
+    if data and not data.endswith(b"\0"):
+        raise ValueError("incomplete report list")
+    return {os.fsdecode(entry.rsplit(b"/", 1)[-1]) for entry in data.split(b"\0") if entry}
 
 
-# Which process a new report in the host's DiagnosticReports belongs to, by the START of its file name
-# only (never printed; nothing else of the name, no path, pid or content is read). The first rule that
-# matches wins, so the UI test runner (`AvibeRealGate...`) is not taken for the App (`Avibe`). A name
-# that matches none is `other`; hidden files are not reports and are ignored.
+# Classify a basename without printing any of it. Networking matches its modern prefix first,
+# then the legacy embedded name; the remaining processes are identified by prefix alone.
 NETWORKING_REPORT = "WebKit.Networking"
+NETWORKING_PREFIX = re.compile(r"(?:com\.apple\.)?WebKit\.Networking")
 CRASH_KIND_RULES = (
     ("xctest-runner", re.compile(r"(xctest|xctrunner|testmanagerd|AvibeRealGate)")),
     ("avibe-app", re.compile(r"Avibe(?![A-Za-z0-9])")),
-    ("webkit-networking", re.compile(r"(com\.apple\.)?WebKit\.Networking")),
     ("webkit-webcontent", re.compile(r"(com\.apple\.)?WebKit\.WebContent")),
     ("webkit-gpu", re.compile(r"(com\.apple\.)?WebKit\.GPU")),
     ("simulator-system", re.compile(r"(com\.apple\.)?(CoreSimulator|launchd_sim|SpringBoard|backboardd|assertiond|Simulator)")),
 )
 # The closed vocabulary, in the order a round prints it.
-CRASH_KINDS = ("avibe-app", "webkit-networking", "webkit-webcontent", "webkit-gpu", "xctest-runner",
-               "simulator-system", "other")
+CRASH_KINDS = ("avibe-app", "webkit-networking", "webkit-networking-legacy-name", "webkit-webcontent", "webkit-gpu",
+               "xctest-runner", "simulator-system", "other")
 
 
 def crash_kind(name: str) -> str | None:
-    """The closed kind of a report name (a prefix match), `None` for a name that is not a report."""
+    """The closed kind of a report name, `None` for a name that is not a report."""
     if not name or name.startswith("."):
         return None
+    if NETWORKING_PREFIX.match(name):
+        return "webkit-networking"
+    if NETWORKING_REPORT in name:
+        return "webkit-networking-legacy-name"
     for kind, rule in CRASH_KIND_RULES:
         if rule.match(name):
             return kind
@@ -494,12 +560,12 @@ def new_reports(names_dir: Path, seq: int, crash_dir: Path, start: int) -> NewRe
     whole) and others counted apart, each one's modification time as integer seconds after `start`
     (sorted); and the distinct kinds of all of them (`CRASH_KINDS`, in that order). `None` when a list
     is missing."""
-    before_path, after_path = names_dir / f"before-{seq}.txt", names_dir / f"after-{seq}.txt"
-    if not before_path.is_file() or not after_path.is_file():
+    try:
+        new = _names(names_dir / f"after-{seq}.txt") - _names(names_dir / f"before-{seq}.txt")
+    except (OSError, ValueError):
         return None
-    new = _names(after_path) - _names(before_path)
-    # As before this change, a Networking report is any name that contains the words anywhere (a
-    # prefixed `ExcUserFault_...` one too); only `crash_kinds` reads the start of a name.
+    # A Networking report is still any name that contains the words anywhere (a prefixed
+    # `ExcUserFault_...` one too); the legacy-name kind does not change these counters.
     networking = {name for name in new if NETWORKING_REPORT in name}
     modern = sum(1 for name in networking if host_evidence.CRASH_NAME.fullmatch(name))
     offsets: list[int] = []
@@ -521,13 +587,15 @@ def _run(command: list[str]) -> str:
     return subprocess.run(command, capture_output=True, text=True, timeout=90, check=True).stdout
 
 
-def round_log(simulator: str, start: int, end: int, run: Callable[[list[str]], str] = _run) -> str:
+def round_log(simulator: str, start: int, end: int, run: Callable[[list[str]], str] = _run,
+              *, signposts: bool = False) -> str:
     """The App subsystem's unified log between the round's start and end (2 s either side)."""
     if not re.fullmatch(r"[0-9A-Fa-f-]{36}", simulator):
         raise ValueError
     return run([
         "xcrun", "simctl", "spawn", simulator, "log", "show", "--style", "compact",
         "--start", _local(start - 2), "--end", _local(end + 2),
+        *(["--signpost"] if signposts else []),
         "--predicate", f'subsystem == "{host_evidence.APP_SUBSYSTEM}"',
     ])
 
@@ -660,6 +728,8 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
                     **{f"crash_kind_{kind}": 0 for kind in CRASH_KINDS}, "second_workbench": 0, "second_signin": 0, "second_other": 0,
                     "first_load_direct": 0, "first_load_webkit": 0, "awaiting_cookie_false": 0,
                     "awaiting_cookie_true": 0, "awaiting_absent": 0} for arm in ARMS}
+    noresult_by_stage = {arm: dict.fromkeys(STAGES, 0) for arm in ARMS}
+    noresult_by_view = {arm: dict.fromkeys(NORESULT_VIEWS, 0) for arm in ARMS}
     cookie_totals = {arm: {"guard_ms": [], "guard_verified": 0, "guard_failed": 0, "guard_repeated": 0,
                            "guard_none": 0, "networking_restart": 0,
                            **{f"probe_{point}_cookie_true": 0 for point in POINTS}}
@@ -670,9 +740,17 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
     for record in records:
         windows.append((record.start, record.end + CRASH_GRACE_SECONDS))
         findings: LogFindings | None = None
+        log_markers = log_lines = "unknown" if record.no_result else "none"
         if not log_wedged:
             try:
-                findings = analyze_log(round_log(simulator, record.start, record.end, run), record.second_from)
+                text = round_log(simulator, record.start, record.end, run, signposts=record.no_result)
+                if record.no_result:
+                    log_markers, line_count = noresult_app_log(text, record.start, record.end)
+                    log_lines = str(line_count)
+                    # Keep the existing diagnostics' log input unchanged by signpost collection.
+                    text = "\n".join(raw for raw in text.splitlines()
+                                     if not ((entry := host_evidence.LINE.match(raw)) and entry["type"] == "Sp"))
+                findings = analyze_log(text, record.second_from)
             except subprocess.TimeoutExpired:
                 log_wedged = True
             except Exception:  # noqa: BLE001 - never print an exception text
@@ -767,6 +845,9 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             f"webkit_cookie_files={webkit} other_cookie_files={other}")
         out(f"crashes round={record.k} arm={record.arm} crash_kinds="
             + ("unknown" if crashes is None else ";".join(crashes.kinds) or "none"))
+        out(f"noresult round={record.k} arm={record.arm} noresult_view={record.noresult_view} "
+            f"noresult_view_count={record.noresult_view_count} noresult_app_log={log_markers} "
+            f"noresult_app_log_lines={log_lines}")
         cookie_total = cookie_totals[record.arm]
         if cookies is not None:
             for point in POINTS:
@@ -782,18 +863,21 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
         if networking is not None and networking.restart:
             cookie_total["networking_restart"] += 1
         total = totals[record.arm]
-        if record.landed == "none":
+        if record.no_result:
             total["no_result"] += 1
+            noresult_by_stage[record.arm][record.stage] += 1
+            noresult_by_view[record.arm][record.noresult_view] += 1
         else:
             total["n"] += 1
             total[record.landed] += 1
         total["late_route"] += 1 if late else 0
-        if record.landed == "signin" and record.second in SECOND:
-            total[f"second_{record.second}"] += 1
-        if record.landed == "signin" and awaiting_state == "absent":
-            total["awaiting_absent"] += 1
-        elif record.landed == "signin" and awaiting_state == "present":
-            total[f"awaiting_cookie_{findings.awaiting['b_has_avibe_session']}"] += 1
+        if not record.no_result and record.landed == "signin":
+            if record.second in SECOND:
+                total[f"second_{record.second}"] += 1
+            if awaiting_state == "absent":
+                total["awaiting_absent"] += 1
+            elif awaiting_state == "present":
+                total[f"awaiting_cookie_{findings.awaiting['b_has_avibe_session']}"] += 1
         if path in ("direct", "webkit"):
             total[f"first_load_{path}"] += 1
         # A round counts as a crash round by the name's own meaning: a modern-named report is
@@ -824,6 +908,9 @@ def report(records: list[Record], bad: int, simulator: str, crash_dir: Path, nam
             f"awaiting_cookie_true={t['awaiting_cookie_true']} awaiting_absent={t['awaiting_absent']}")
         out(f"crash_kinds arm={arm} " + " ".join(f"{kind}={t[f'crash_kind_{kind}']}" for kind in CRASH_KINDS)
             + f" unknown={t['crash_kinds_unknown']}")
+        by_stage = ";".join(f"{stage}:{n}" for stage, n in noresult_by_stage[arm].items())
+        by_view = ";".join(f"{view}:{n}" for view, n in noresult_by_view[arm].items())
+        out(f"noresult arm={arm} by_stage={by_stage} by_view={by_view}")
         c = cookie_totals[arm]
         worst = str(max(c["guard_ms"])) if c["guard_ms"] else "none"
         # The target: at most one sign-in landing in eight measured rounds.

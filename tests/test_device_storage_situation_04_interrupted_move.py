@@ -26,10 +26,9 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage import device_cutover as cut, migrations
 from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
-from storage.importer import repair_sqlite_state
 from storage.lock import migration_lock_path_for
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_handoff_entry import prior_install
@@ -70,9 +69,7 @@ def _init_precut_home(tmp_path: Path, monkeypatch, released_device_data, *, with
     cfg = V2Config.default()
     cfg.save()
     reg = _assert_home_isolated(tmp_path)
-    with monkeypatch.context() as released:
-        released.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     if with_health:
         released_device_data()
     private = reg.parent / 'mobile' / 'mobile.sqlite3'
@@ -81,18 +78,8 @@ def _init_precut_home(tmp_path: Path, monkeypatch, released_device_data, *, with
 
 
 def _advance_main_to_uninspected(cfg: V2Config, reg: Path) -> dict:
-    import main
-
-    runtime.acquire_service_instance_lock()
-    try:
-        main.prepare_sqlite_state(cfg)
-    finally:
-        runtime.release_service_instance_lock()
-    with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
-        record = cut._phase(db)
-    assert record['phase'] == 'uninspected'
-    return record
+    from tests.fixtures.registry_positions import prepare_uninspected_main
+    return prepare_uninspected_main(cfg, reg)
 
 
 def _interrupt_verify_at(stage_point: str, reg: Path) -> dict:
@@ -305,7 +292,7 @@ def _install_successor_graph(tmp_path: Path, monkeypatch) -> Path:
     (graph / 'versions' / '20991231_9999_later_main_table.py').write_text(
         "from alembic import op\n"
         "revision = '20991231_9999'\n"
-        "down_revision = '20261201_0107'\n"
+        f"down_revision = {installed_head()!r}\n"
         "branch_labels = None\n"
         "depends_on = None\n"
         "MIGRATION_COMPATIBILITY = 'additive'\n"
@@ -632,17 +619,24 @@ def test_new_connection_on_half_moved_or_malformed_home_works(
             with closing(sqlite3.connect(reg)) as db, db:
                 db.execute('UPDATE state_meta SET value_json=? WHERE key=?', ('{broken', cut.PHASE_KEY))
 
-    engine = get_cached_sqlite_engine(reg, read_only=read_only)
-    try:
-        with engine.connect() as conn:
-            assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
-        engine.dispose()
-        with engine.connect() as conn:
-            assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
-    finally:
-        dispose_cached_sqlite_engines(reg)
+    # The optional namespace is not itself grounds to deny general queries. A missing
+    # ordinary successor table/column, however, refuses before either query is issued.
+    from contextlib import nullcontext
+    from tests.fixtures.registry_positions import ordinary_parent_open
+    def admission():
+        return ordinary_parent_open(reg) if state_kind == 's24-precut-partial-sealed-table' else nullcontext()
+    with admission():
+        engine = get_cached_sqlite_engine(reg, read_only=read_only)
+        try:
+            with engine.connect() as conn:
+                assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+            engine.dispose()
+            with engine.connect() as conn:
+                assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+        finally:
+            dispose_cached_sqlite_engines(reg)
 
-    with closing(SQLiteSessionsService(reg)) as sessions:
+    with admission(), closing(SQLiteSessionsService(reg)) as sessions:
         assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
 
 

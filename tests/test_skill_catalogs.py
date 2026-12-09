@@ -27,9 +27,9 @@ from vibe.authorization import AuthorizationContext
 
 
 @pytest.fixture(autouse=True)
-def released_inline_writer(monkeypatch):
-    # This module proves the reader-first contract; writer activation has its
-    # own suite, including duplicate receipts and lifecycle cleanup.
+def released_inline_writer(monkeypatch, historical_parent_writer):
+    # The imported engine opens the DB. Pair the real epoch-3 parent with its
+    # historical opener graph; proof 2 then selects the inline writer.
     monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 2)
 
 
@@ -43,6 +43,8 @@ def catalog(*, entries=True, session_id=None):
 
 def compact(conn, event):
     """A future writer fixture, not a production deduplication seam."""
+    raw = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == event['id'])).scalar_one()
+    assert json.loads(raw) == event['content'], 'expected the historical writer to leave this receipt inline'
     body = deepcopy(event["content"])
     entries_json = json.dumps(body.pop("entries"), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(entries_json.encode("utf-8")).hexdigest()

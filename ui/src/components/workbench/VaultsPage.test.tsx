@@ -17,7 +17,7 @@ import { stubBlankPopup, stubReleaseFetch } from '../../lib/__fixtures__/vaultSa
 
 import { InstanceAuthorizationContext, type InstanceAuthorizationValue } from '../../context/InstanceAuthorizationContext';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
-import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { VaultsPage } from './VaultsPage';
 
 type WorkbenchEventHandlers = {
@@ -56,8 +56,8 @@ const remoteOwner = {
 const editor: InstanceAuthorizationValue = {
   remote: true,
   instanceKind: 'organization',
-  instanceRole: 'editor',
-  capabilities: capabilitiesFor('editor'),
+  instanceRole: 'member',
+  capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
 };
 
 const member: InstanceAuthorizationValue = {
@@ -927,5 +927,112 @@ describe('VaultsPage protected reveal', () => {
     for (const order of api.createVaultRevealContext.mock.invocationCallOrder) {
       expect(order).toBeLessThan(open.mock.invocationCallOrder[0]);
     }
+  });
+});
+
+describe('VaultsPage temporary secrets', () => {
+  const tempSecret = (name: string, expiresAt: string): VaultSecret => ({
+    name,
+    tags: [],
+    kind: 'static',
+    protection: 'standard',
+    signer_kind: null,
+    source: 'user',
+    description: 'one-off deploy token',
+    policy: {},
+    last_used_at: null,
+    use_count: 0,
+    created_at: '2026-12-07T00:00:00Z',
+    updated_at: '2026-12-07T00:00:00Z',
+    temporary: true,
+    expires_at: expiresAt,
+  });
+
+  const ordinarySecret = (name: string): VaultSecret => ({
+    name,
+    tags: [],
+    kind: 'static',
+    protection: 'standard',
+    signer_kind: null,
+    source: 'user',
+    description: 'permanent key',
+    policy: {},
+    last_used_at: null,
+    use_count: 0,
+    created_at: '2026-12-06T00:00:00Z',
+    updated_at: '2026-12-06T00:00:00Z',
+  });
+
+  it('shows Temporary badge, live countdown, delete-only row menu, and disappears silently at expiry with a deadline refetch', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const start = Date.parse('2026-12-07T18:00:00Z');
+    vi.setSystemTime(start);
+    const expiresAt = new Date(start + 3_000).toISOString();
+    try {
+      api.listVaultSecrets.mockImplementation(async () => ({
+        secrets: Date.now() >= Date.parse(expiresAt)
+          ? [ordinarySecret('OPENAI_API_KEY')]
+          : [tempSecret('STAGING_TOKEN', expiresAt), ordinarySecret('OPENAI_API_KEY')],
+      }));
+
+      renderPage(remoteOwner);
+      await act(async () => { await Promise.resolve(); });
+      const row = screen.getByText('STAGING_TOKEN').closest('li')!;
+      expect(within(row).getByText('Temporary')).toBeTruthy();
+      expect(within(row).getByText('00:03')).toBeTruthy();
+      expect(within(row).queryByText('Standard')).toBeNull();
+      expect(within(row).queryByText('Protected')).toBeNull();
+
+      // Row menu offers ONLY Delete now (no Edit secret, no View secret).
+      fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+      expect(screen.getByRole('menuitem', { name: 'Delete now' })).toBeTruthy();
+      expect(screen.queryByRole('menuitem', { name: 'Edit secret' })).toBeNull();
+      expect(screen.queryByRole('menuitem', { name: 'View secret' })).toBeNull();
+      fireEvent.keyDown(document, { key: 'Escape' });
+
+      // Countdown ticks down every second.
+      await act(async () => { vi.advanceTimersByTime(1_000); });
+      expect(within(row).getByText('00:02')).toBeTruthy();
+
+      const callsBeforeExpiry = api.listVaultSecrets.mock.calls.length;
+      // Crossing expiry removes the row silently (no toast) and refetches at the deadline.
+      await act(async () => { vi.advanceTimersByTime(2_200); });
+      expect(screen.queryByText('STAGING_TOKEN')).toBeNull();
+      expect(screen.getByText('OPENAI_API_KEY')).toBeTruthy();
+      expect(showToast).not.toHaveBeenCalled();
+      expect(api.listVaultSecrets.mock.calls.length).toBeGreaterThan(callsBeforeExpiry);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refetches on focus/reactivation while SSE is connected so background-expired temporary secrets disappear', async () => {
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    let expiredOnServer = false;
+    api.listVaultSecrets.mockImplementation(async () => ({
+      secrets: expiredOnServer ? [ordinarySecret('OPENAI_API_KEY')] : [tempSecret('STAGING_TOKEN', expiresAt), ordinarySecret('OPENAI_API_KEY')],
+    }));
+
+    renderPage(remoteOwner);
+    expect(await screen.findByText('STAGING_TOKEN')).toBeTruthy();
+    act(() => {
+      eventHandlers.forEach((h) => h.onEventBridgeStatus?.({ connected: true }));
+    });
+    const callsBeforeFocus = api.listVaultSecrets.mock.calls.length;
+
+    expiredOnServer = true;
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus');
+    try {
+      hasFocusSpy.mockReturnValue(false);
+      fireEvent(window, new Event('blur'));
+      hasFocusSpy.mockReturnValue(true);
+      fireEvent(window, new Event('focus'));
+    } finally {
+      hasFocusSpy.mockRestore();
+    }
+
+    await waitFor(() => expect(api.listVaultSecrets.mock.calls.length).toBeGreaterThan(callsBeforeFocus));
+    await waitFor(() => expect(screen.queryByText('STAGING_TOKEN')).toBeNull());
+    expect(showToast).not.toHaveBeenCalled();
   });
 });

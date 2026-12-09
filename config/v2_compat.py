@@ -144,6 +144,7 @@ def to_app_config(
     *,
     resolve_agent_paths: bool = True,
 ) -> AppCompatConfig:
+    """Project a config without opening credentials; runtime callers resolve their inputs first."""
     claude = ClaudeCompatConfig(
         enabled=v2.agents.claude.enabled,
         permission_mode="bypassPermissions",

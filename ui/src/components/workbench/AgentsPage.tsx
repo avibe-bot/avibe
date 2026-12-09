@@ -271,7 +271,7 @@ export const AgentsPage: React.FC = () => {
   const api = useApi();
   const { showToast } = useToast();
   const {
-    enabled: botsEnabled,
+    canManage: canManageBots,
     bots: liveBots,
     listed: botsListed,
     limit: botLimit,
@@ -1313,7 +1313,10 @@ export const AgentsPage: React.FC = () => {
   // Bots and Agents are two concepts (docs/plans/bots.md D1): a Bot's Agent is
   // never listed as an Agent. The live Bot list decides once it has answered, so a
   // Bot added or removed since the Agent rows were read moves its Agent at once.
-  const botAgents = useMemo(() => liveBotAgentNames({ bots: liveBots, listed: botsListed }), [liveBots, botsListed]);
+  const botAgents = useMemo(
+    () => liveBotAgentNames({ bots: liveBots, listed: botsListed, canManage: canManageBots }),
+    [liveBots, botsListed, canManageBots],
+  );
   const listedAgents = useMemo(
     () => agents.filter((agent) => (botAgents ? !botAgents.has(agent.name) : !agent.bot)),
     [agents, botAgents],
@@ -1517,9 +1520,9 @@ export const AgentsPage: React.FC = () => {
         onSearchChange={setSearch}
         backendFilter={backendFilter}
         onBackendFilterChange={setBackendFilter}
-        bots={botsEnabled ? filteredBots : null}
+        bots={canManageBots ? filteredBots : null}
         botCount={liveBots.length}
-        botLimit={botsEnabled ? botLimit : null}
+        botLimit={canManageBots ? botLimit : null}
         mainBot={mainBot}
         agentCount={listedAgents.length}
         onAddBot={() => openBotProfile({ kind: 'create' })}
@@ -1734,7 +1737,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // that cannot turn, no default for a Bot or a disabled Agent, no Bot for the default.
   const canToggle = canEdit && !alwaysEnabled && !isBot;
   const canSetDefault = canEdit && !isBot && !isDefault && agent.enabled;
-  const canSetBot = canEdit && bots.enabled && !isDefault && eligibleForBot(agent);
+  const canSetBot = canEdit && bots.canManage && !isDefault && eligibleForBot(agent);
   // Every place for a custom Bot is taken: "Set as Bot" stays, disabled, with the reason (D12).
   const botLimit = canSetBot && bots.atLimit ? bots.limit : null;
   const botLimitNoteId = useId();
@@ -2178,7 +2181,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                 <MessageSquare className="size-3" />
                 {t('bots.agents.openConversation')}
               </Button>
-              {canEdit && (
+              {canEdit && bots.canManage && (
                 <Button type="button" variant="outline" size="xs" onClick={() => bots.openProfile({ kind: 'edit', handle: bot.handle })}>
                   <Pencil className="size-3" />
                   {t('bots.agents.editProfile')}
@@ -2512,7 +2515,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         )
       )}
 
-      {bot && <RemoveBotDialog bot={bot} open={removingBot} onOpenChange={setRemovingBot} />}
+      {bot && bots.canManage && <RemoveBotDialog bot={bot} open={removingBot} onOpenChange={setRemovingBot} />}
 
       {/* Derived, not latched: losing `canRun` mid-dialog unmounts it in the same
           render, so a revoked capability cannot leave an open launcher behind. */}

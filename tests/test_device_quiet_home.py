@@ -20,7 +20,7 @@ from core import device_channel_release
 from tests.fixtures.device_handoff_entry import earlier_page, owned_page
 from tests.fixtures.device_serving_origin import serving_paired_origin, serving_prepared_origin
 from tests.fixtures.device_test_helpers import measure_device_boundary
-from tests.test_instance_address import LOCAL, address  # noqa: F401
+from tests.test_instance_address import LOCAL, predecessor_address  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api, cli, cli_device_channel, device_cutover_handoff as handoff, internal_client, runtime, ui_server
 from vibe import ui_device_channel_routes as routes
@@ -60,7 +60,7 @@ def quiet_home(tmp_path, monkeypatch, tagged_device_seed, request, phase: str = 
     monkeypatch.delenv('AVIBE_SESSION_ID', raising=False)
     if phase == 'empty-file':
         V2Config.default().save()
-    request.getfixturevalue('address')
+    request.getfixturevalue('predecessor_address')
     cfg = V2Config.load()
     cfg.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
     cfg.save()
@@ -150,7 +150,10 @@ def test_consumers_distinguish_quiet_waiting_generic_waiting_unusable_and_no_res
 ):
     from core.handlers import devices
 
-    quiet_home(tmp_path, monkeypatch, tagged_device_seed, request)
+    _, cfg = quiet_home(tmp_path, monkeypatch, tagged_device_seed, request)
+    # These consumers use the installed service's registry and its independently reported device state.
+    from tests.fixtures.registry_positions import prepare_uninspected_main
+    prepare_uninspected_main(cfg, paths.get_sqlite_state_path())
     monkeypatch.setattr(api, 'get_version_info', lambda: {'current': '3.2.11'})  # no release lookup
     monkeypatch.setattr(cli_device_channel, '_service', lambda: devices)
     local = ui_server.app.test_client()

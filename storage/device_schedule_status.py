@@ -61,7 +61,7 @@ def all_eligible_off(conn, operation, now):
             if enabled != 0 and decision.disposition != WEB_PUSH_DISPOSITION_REVOKED:
                 return False
             continue
-        if not decision.context.has_role("editor"):
+        if not decision.context.has_role("member"):
             continue
         try:
             get_active_session(conn, operation["session_id"], authorization_context=decision.context)

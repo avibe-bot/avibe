@@ -71,13 +71,21 @@ cli.main()
                                        "OR key LIKE '%compatibility_epoch%' ORDER BY key").fetchall())
                 before = snapshot()
                 assert before[0] == [('20261201_0106',)]
+                from tests.fixtures.registry_positions import parent_missing_application_schema
+                pending = parent_missing_application_schema(reg)
                 for args, kind in [(['data', 'query', '--sql', 'SELECT 1 AS ok'], 'data_query'),
                                    (['session', 'list'], 'agent_sessions'), (['status'], 'service_status')]:
                     run = subprocess.run([sys.executable, '-IB', '-c', new_cli, str(root), *args], cwd=home,
                                          env=env, capture_output=True, text=True, timeout=20)
-                    assert run.returncode == 0, (run.stdout, run.stderr)
-                    result = json.loads(run.stdout)
-                    assert result['ok'] and result['kind'] == kind
+                    if pending and kind in ('data_query', 'agent_sessions'):
+                        assert (run.returncode, run.stdout) == (1, ''), (kind, run.stderr)
+                        error = json.loads(run.stderr)
+                        assert (error['ok'], error['kind'], error['code'], error['execution']) == (
+                            False, 'error', 'service_update_pending', 'not_executed')
+                    else:
+                        assert run.returncode == 0, (run.stdout, run.stderr)
+                        result = json.loads(run.stdout)
+                        assert result['ok'] and result['kind'] == kind
                     assert snapshot() == before
             out, _ = old.communicate('lookup\n', timeout=15)
             assert old.returncode == 0 and 'cold lookup answered' in out

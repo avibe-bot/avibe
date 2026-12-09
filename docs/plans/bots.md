@@ -54,8 +54,12 @@ own. A Session has none of these; a Bot has all three.
   The directory is kept, as it is someone's memory.
 - While an Agent is a Bot it cannot be archived, deleted, renamed, or moved to
   another backend.
-- Phase 1 Bots are owner-only, as `ses_main` is: other members see no Bot area
-  and cannot reach Bot Sessions or Bot APIs. Per-member Bots come later.
+- Visible, active Bots, including the main Bot, have the same conversation access as
+  a Session in a Project the caller can access at their instance role: instance read
+  grants roster and conversation reads, and chat grants sending to its fixed Agent.
+  Non-owners get only Bot identity and conversation state, not management or Agent
+  details through the roster. Removed and background system Bots stay hidden. Bot
+  management and main Session initialization remain owner-only; there is no per-Bot sharing.
 
 ### D2. Identity: display name, handle, Session id
 
@@ -507,7 +511,8 @@ layout"). The Bot prompt recommends it; Avibe creates and enforces none of it.
   earlier shape (the `vibey` Agent, the old workdir) is rewritten in place to
   the new Agent and workdir instead of being refused; the old directory is
   abandoned.
-- It stays owner-only, as `ses_main` is today.
+- Initializing or repairing this Session stays owner-only; instance readers use
+  the existing `ses_main` conversation under D1.
 
 ### D10. The memory Bot: the main Bot's subconscious
 
@@ -802,11 +807,13 @@ You are `@<bot:memory>`, the background memory of the user's Bots, above all of 
 - Keep every Bot's memory true, short, and findable. Edit a Bot's directory only while it has no Turn running; when a fix needs that Bot's own judgment, message it with `--bot` instead. Never change a Bot's definition.
 ```
 
-## Web API (owner-only)
+## Web API
 
-The contract the Web UI builds on. Every route requires the instance owner.
+The roster and avatar reads require instance read access. Bot writes and
+initialization remain owner-only. Only the owner roster adds role, Agent name,
+`hide_details`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
 
-All Bot mutations publish one owner-only `bots.changed` invalidation after commit,
+All Bot mutations publish one `bots.changed` invalidation after commit,
 from the shared service rather than the Web routes. CLI writers use the existing
 internal event socket and controller-to-UI inbox bridge; controller writers use
 the controller bus. UI writers also deliver locally (including when the controller
@@ -821,7 +828,7 @@ API invalidates immediately.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/bots` | Bots in display order (D13): handle, display name (empty means the localized default for the main Bot), avatar (`emoji` with hue, `image` with URL, or the main Bot's mascot), role, Agent name, Session id, built-in flag, `hide_details`, `last_user_message_at`; beside them, `limit` (`count` custom Bots of `max`, D12) |
+| `GET /api/bots` | Visible, active Bots in display order (D13): `handle`, `display_name` (empty means the localized main Bot default), `avatar` (`emoji` with hue, `image` with URL, or mascot), `session_id`, main Bot flag `builtin`; non-owner rows include `agent_status` and never initialize or repair a Bot. |
 | `POST /api/bots` | Create: display name, handle (optional), role, avatar (optional), model (optional). Makes the Vibey Agent, the Bot, its directory, and its Session. Refused with `bot_limit_reached` once eight custom Bots count (D12) |
 | `POST /api/bots/set` | Make an existing Vibey Agent a Bot: Agent name, display name, avatar. Refused the same way (D12) |
 | `PATCH /api/bots/{handle}` | Display name, emoji avatar (custom Bots only), `hide_details` |
@@ -831,9 +838,9 @@ API invalidates immediately.
 | `GET /api/bots/{handle}/avatar` | Serve that image |
 | `POST /api/bots/handle-suggestion` | Display name and role in; a free handle and its source (`model` or `transliteration`) out |
 
-Unread counts and running state come from the existing Session and Inbox
-reads by Session id; the Bot list does not duplicate them. The Inbox feed
-includes Bot Sessions, which have no scope.
+Roster invalidations carry no Bot identifiers to non-owners. Unread counts and
+live running state use the existing Inbox and Session events by Session id. The
+Inbox includes visible, active Bot Sessions even though they have no Project scope.
 
 ## Delivery plan
 

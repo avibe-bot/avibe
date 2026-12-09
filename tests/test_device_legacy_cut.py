@@ -11,7 +11,8 @@ import pytest
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_legacy_attach as attach, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
-from storage.importer import ensure_sqlite_state
+from storage.migrations import run_migrations
+from tests.fixtures.registry_positions import PARENT
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_channel_registry import OWNER, issue, redeem, write
 from tests.test_device_health_release_compat import RELEASES, ROOT, source
@@ -29,7 +30,9 @@ def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items
                    env=env, cwd=home, check=True,timeout=90)
     monkeypatch.setenv('AVIBE_HOME',env['AVIBE_HOME'])
     if prepare_candidate:
-        ensure_sqlite_state()
+        # These storage-unit callers stage the two seals explicitly. Bring the
+        # real tagged registry only to the cut's parent; do not open it as the app.
+        run_migrations(home / 'instance' / 'state' / 'vibe.sqlite', revision=PARENT)
     return home
 
 
@@ -66,7 +69,7 @@ def test_schedule_staging_borrows_the_verified_baseline(tmp_path, monkeypatch, s
 
 @pytest.mark.parametrize('seal_home',['full','slice'],indirect=True)
 @pytest.mark.parametrize('scenario',['mixed','wrong-alias','empty'])
-def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monkeypatch,seal_home,scenario):
+def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monkeypatch,seal_home,scenario,original_cut_graph):
     from storage import device_legacy_cut as cut, device_legacy_notice as notice
     args = ['--'+scenario] if scenario!='wrong-alias' else []
     released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*args)

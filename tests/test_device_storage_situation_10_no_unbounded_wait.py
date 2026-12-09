@@ -17,7 +17,7 @@ from config.v2_config import V2Config
 from core import device_channel_release
 from storage import device_cutover as cut, device_empty_move as empty, migrations
 from storage.db import create_sqlite_engine
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from storage.lock import MigrationLockTimeout, migration_lock_path_for, probe_lock_holder
 from storage.mobile_store import MobileStore
 from storage.registry_binding import RegistryBinding
@@ -57,9 +57,7 @@ def _seed_predecessor(tmp_path: Path, monkeypatch) -> tuple[Path, V2Config]:
     cfg = V2Config.default()
     reg = paths.get_sqlite_state_path()
     assert reg.resolve().is_relative_to(tmp_path.resolve())
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     cfg.save()
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
@@ -111,12 +109,13 @@ def test_s23_empty_move_migration_lock_wait_is_bounded(tmp_path, monkeypatch, va
     """Paragraph e / S23: empty move and empty-move recovery never wait unboundedly on migration.lock."""
     import main
 
+    from contextlib import nullcontext
+    from tests.fixtures.registry_positions import ordinary_parent_open, parent_writer_context
     reg, _ = _seed_predecessor(tmp_path, monkeypatch)
     before_record = None
-    if variant == 'resume-empty-main':
-        before_record = _seed_interrupted_empty_move(reg, phase='main', monkeypatch=monkeypatch)
-    elif variant == 'resume-empty-sealed':
-        before_record = _seed_interrupted_empty_move(reg, phase='sealed', monkeypatch=monkeypatch)
+    if variant != 'fresh-empty-move':
+        with parent_writer_context(monkeypatch, tmp_path, through_cut=True):
+            before_record = _seed_interrupted_empty_move(reg, phase=variant.removeprefix('resume-empty-'), monkeypatch=monkeypatch)
     else:
         assert not (reg.parent / 'mobile/mobile.sqlite3').exists()
 
@@ -184,8 +183,9 @@ def test_s23_empty_move_migration_lock_wait_is_bounded(tmp_path, monkeypatch, va
                     assert cut._phase(db) == before_record
                     if variant == 'resume-empty-sealed':
                         assert (reg.parent / 'mobile/mobile.sqlite3' / before_record['cut']).is_file()
-            with closing(SQLiteSessionsService(reg)) as sessions:
-                assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
+            with ordinary_parent_open(reg) if before_record is None else nullcontext():
+                with closing(SQLiteSessionsService(reg)) as sessions:
+                    assert sessions.classify_reserved_agent_session('missing') == RESERVATION_ABSENT
 
             # Release the external lock holder and verify the real service start entry completes.
             assert lock.poll() is None

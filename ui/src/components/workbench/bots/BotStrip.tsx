@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Loader2, MessageCircle, Mic, Pencil, Plus, UserMinus } from 'lucide-react';
+import { Loader2, MessageCircle, Mic, Pencil, Plus, Send, UserMinus, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useApi } from '../../../context/ApiContext';
@@ -88,7 +88,8 @@ export const BotStrip: React.FC<{
   placement?: 'sidebar' | 'page';
 }> = ({ unreadBySession, placement = 'sidebar' }) => {
   const { t } = useTranslation();
-  const { enabled, bots, atLimit, statusBySession, displayName, openProfile } = useBots();
+  const { enabled, canManage, bots, atLimit, statusBySession, displayName, openProfile } = useBots();
+  const visible = enabled && (canManage || bots.length > 0);
   const navigate = useNavigate();
   const location = useLocation();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
@@ -146,7 +147,7 @@ export const BotStrip: React.FC<{
     };
     section.addEventListener('touchmove', onTouchMove, { passive: false });
     return () => section.removeEventListener('touchmove', onTouchMove);
-  }, [enabled]);
+  }, [visible]);
   useSlideOnReorder(scrollerRef, bots.map((bot) => bot.handle).join(' '));
   // Scrolling takes the hover card away at once, and no card opens again until
   // the pointer itself moves onto an avatar: a scroll slides avatars under a
@@ -185,10 +186,11 @@ export const BotStrip: React.FC<{
     const observer = new ResizeObserver(measure);
     observer.observe(row);
     return () => observer.disconnect();
-  }, [enabled]);
+  }, [visible]);
 
-  // Inline while every avatar and "Add" fit; pinned "Add" once they do not.
-  const slots = bots.length + (atLimit ? 0 : 1);
+  // Inline while every avatar and "Add" (owner-only) fit; pinned "Add" once they do not.
+  const showAdd = canManage && !atLimit;
+  const slots = bots.length + (showAdd ? 1 : 0);
   const inline = rowWidth === null || slots * SLOT_WIDTH + (slots - 1) * SLOT_GAP + STRIP_PADDING <= rowWidth;
 
   const updateFade = useCallback(() => {
@@ -200,7 +202,7 @@ export const BotStrip: React.FC<{
     updateFade();
   }, [updateFade, bots.length, inline, rowWidth]);
 
-  if (!enabled) return null;
+  if (!visible) return null;
 
   const slotProps = (bot: Bot, index: number) => ({
     bot,
@@ -215,7 +217,7 @@ export const BotStrip: React.FC<{
     showNumber: desktopShortcuts && showNumbers && index < 9 && !desktopPetOwnsBotShortcut(index, pet.state),
   });
 
-  const addSlot = atLimit ? null : (
+  const addSlot = !showAdd ? null : (
     <div className="flex w-[50px] shrink-0 flex-col items-center gap-1">
       <button
         type="button"
@@ -270,7 +272,7 @@ export const BotStrip: React.FC<{
         </div>
         {!inline && addSlot && <div className="shrink-0 pt-1.5">{addSlot}</div>}
       </div>
-      {removing && (
+      {canManage && removing && (
         <RemoveBotDialog
           bot={removing}
           open
@@ -295,9 +297,13 @@ const holdFaceClass = (held: HeldBot) => {
       return held.pointer === 'touch' && held.progress > 0 ? 'scale-95' : undefined;
     case 'listening':
     case 'recording':
-      return 'shadow-glow-md-mint ring-2 ring-mint';
+      return held.over && held.over !== 'home' ? 'opacity-70 ring-2 ring-border-strong' : 'shadow-glow-md-mint ring-2 ring-mint';
     case 'armed':
-      return 'opacity-70 ring-2 ring-destructive/70';
+      return held.over === 'away' ? 'opacity-70 ring-2 ring-destructive/70' : 'opacity-70 ring-2 ring-border-strong';
+    case 'locked':
+      return 'voice-avatar-breathe shadow-glow-md-mint ring-2 ring-mint';
+    case 'interrupted':
+      return 'ring-2 ring-gold';
     case 'settling':
       return 'ring-2 ring-mint';
     default:
@@ -306,7 +312,7 @@ const holdFaceClass = (held: HeldBot) => {
 };
 
 /** What sits on the held avatar: a mouse's press ring while it fills, then the microphone, red when
- *  a release would cancel, and the spinner while the take is sent. */
+ *  a mouse moved away to cancel, Send once locked or interrupted, and the spinner while settling. */
 function HoldMark({ held }: { held: HeldBot }) {
   if (held.phase === 'pressing') {
     if (held.pointer !== 'mouse' || held.progress <= 0) return null;
@@ -323,20 +329,29 @@ function HoldMark({ held }: { held: HeldBot }) {
       </span>
     );
   }
+  if (held.phase === 'locked' || held.phase === 'interrupted') {
+    return (
+      <span className="absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full bg-mint text-primary-foreground" aria-hidden="true">
+        <Send className="size-2.5" />
+      </span>
+    );
+  }
   if (!holdIsLive(held.phase)) return null;
+  if (held.over && held.over !== 'home' && held.over !== 'away') return null;
+  const awayMouse = held.phase === 'armed' && held.over === 'away';
   return (
     <>
-      {held.phase !== 'armed' && (
+      {!awayMouse && (
         <span className="pointer-events-none absolute inset-0.5 animate-ping rounded-full border-2 border-mint/50 motion-reduce:animate-none" aria-hidden="true" />
       )}
       <span
         className={clsx(
           'absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full text-primary-foreground',
-          held.phase === 'armed' ? 'bg-destructive' : 'bg-mint',
+          awayMouse ? 'bg-destructive text-destructive-foreground' : 'bg-mint',
         )}
         aria-hidden="true"
       >
-        <Mic className="size-2.5" />
+        {awayMouse ? <X className="size-2.5" /> : <Mic className="size-2.5" />}
       </span>
     </>
   );
@@ -375,7 +390,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
-  const { openProfile } = useBots();
+  const { canManage, openProfile } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const path = botSessionPath(bot);
   const selected = location.pathname === path;
@@ -455,16 +470,17 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
     authorization.runNavigation(() => navigate(path));
   };
 
+  const showMenu = canManage && menuOpen;
   const label = unread > 0 ? t('bots.slotLabelUnread', { name, count: unread }) : name;
-  const showCard = hoverOpen && !menuOpen && !held;
+  const showCard = hoverOpen && !showMenu && !held;
   // Hold to talk (BotHold): the press is the hold's until it is a tap, a scroll, or a right-click.
   const hold = bind?.(bot);
   const voice = heldHere !== null && heldHere.phase !== 'pressing' && heldHere.phase !== 'interrupted';
   // A card or menu open over the strip holds the order, also once the pointer is on it (D13).
-  useBotOrderHold(showCard || menuOpen);
+  useBotOrderHold(showCard || showMenu);
   return (
     <Popover
-      open={showCard || menuOpen}
+      open={showCard || showMenu}
       onOpenChange={(next) => {
         if (!next) {
           setHoverOpen(false);
@@ -483,6 +499,8 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
           <button
             type="button"
             data-bot-hold-anchor={bot.handle}
+            tabIndex={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? -1 : undefined}
+            aria-hidden={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? true : undefined}
             onPointerMove={hold?.onPointerMove}
             onPointerUp={hold?.onPointerUp}
             onPointerCancel={hold?.onPointerCancel}
@@ -503,7 +521,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
             onContextMenu={(event) => {
               // A long press the hold has (a phone's menu gesture) is not the menu.
               hold?.onContextMenu(event);
-              if (event.defaultPrevented) return;
+              if (event.defaultPrevented || !canManage) return;
               event.preventDefault();
               clearTimers();
               setHoverOpen(false);
@@ -549,7 +567,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
           </span>
         </div>
       </PopoverAnchor>
-      {menuOpen ? (
+      {showMenu ? (
         <PopoverContent
           side="bottom"
           align="start"

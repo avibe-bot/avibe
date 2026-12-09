@@ -519,6 +519,30 @@ describe('a disabled composer has no live-turn controls', () => {
     expect(markup).not.toContain(en.chat.compose.placeholderArchived);
   });
 
+  it('withdraws Stop while keeping the busy placeholder and Send/Queue when onStop is omitted', () => {
+    const botMarkup = render(
+      <Composer
+        onSend={() => undefined}
+        busy
+        busySendsNow
+        placeholder={en.chat.compose.placeholder}
+      />,
+    );
+    expect(botMarkup).not.toContain(`aria-label="${en.chat.compose.stop}"`);
+    expect(botMarkup).toContain(`aria-label="${en.chat.compose.send}"`);
+    expect(botMarkup).toContain(en.chat.compose.placeholderBusy);
+
+    const queueMarkup = render(
+      <Composer
+        onSend={() => undefined}
+        busy
+        placeholder={en.chat.compose.placeholder}
+      />,
+    );
+    expect(queueMarkup).not.toContain(`aria-label="${en.chat.compose.stop}"`);
+    expect(queueMarkup).toContain(`aria-label="${en.chat.compose.queueSend}"`);
+  });
+
   it('withdraws Stop when the same turn is showing in a read-only chat', () => {
     const markup = composer({ busy: true, disabled: true });
     expect(markup).not.toContain(`aria-label="${en.chat.compose.stop}"`);

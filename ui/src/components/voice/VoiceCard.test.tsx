@@ -6,13 +6,14 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
 import { VoiceCard } from './VoiceCard';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
   lng: 'en',
   fallbackLng: 'en',
-  resources: { en: { translation: en } },
+  resources: { en: { translation: en }, zh: { translation: zh } },
   interpolation: { escapeValue: false },
 });
 
@@ -76,4 +77,56 @@ describe('VoiceCard recording without Web Audio', () => {
     expect(screen.queryByText(en.voice.noSoundNow)).toBeNull();
     expect(animated()).toBeGreaterThan(0);
   });
+});
+
+describe('VoiceCard header with a 60-character title at 390 px', () => {
+  const LONG_TITLE = 'Issue #4696: config.json schema migration and fallback tests';
+
+  it.each([
+    { lng: 'zh', phase: 'locked' as const, seconds: 6, avatar: undefined, statusText: '锁定中' },
+    { lng: 'zh', phase: 'locked' as const, seconds: 280, avatar: undefined, statusText: '锁定中' },
+    { lng: 'zh', phase: 'recording' as const, seconds: 6, avatar: undefined, statusText: '0:06' },
+    { lng: 'zh', phase: 'locked' as const, seconds: 6, avatar: { kind: 'mascot' as const }, statusText: '锁定中' },
+    { lng: 'zh', phase: 'interrupted' as const, seconds: 6, avatar: undefined, statusText: zh.voice.cutOff },
+    { lng: 'en', phase: 'locked' as const, seconds: 6, avatar: undefined, statusText: 'Locked' },
+    { lng: 'en', phase: 'locked' as const, seconds: 280, avatar: { kind: 'mascot' as const }, statusText: 'Locked' },
+    { lng: 'en', phase: 'recording' as const, seconds: 6, avatar: undefined, statusText: '0:06' },
+  ])(
+    'keeps $lng $phase ($seconds s) chip non-wrapping and lets the 60-char title truncate',
+    async ({ lng, phase, seconds, avatar, statusText }) => {
+      await i18n.changeLanguage(lng);
+      try {
+        const titleText = lng === 'zh' ? `发到「${LONG_TITLE}」` : `To “${LONG_TITLE}”`;
+        const { container } = render(
+          <I18nextProvider i18n={i18n}>
+            <div style={{ width: 390 }}>
+              <VoiceCard
+                to={avatar ? { name: LONG_TITLE, avatar, title: titleText } : { name: LONG_TITLE, title: titleText }}
+                phase={phase}
+                text="Hello"
+                seconds={seconds}
+              />
+            </div>
+          </I18nextProvider>,
+        );
+        const header = container.querySelector('.flex.items-center.gap-2.text-xs') as HTMLElement;
+        const icon = header.firstElementChild as HTMLElement;
+        const title = screen.getByText(titleText);
+        const status = header.lastElementChild as HTMLElement;
+
+        expect(icon.className).toContain('shrink-0');
+        expect(title.className).toContain('min-w-0');
+        expect(title.className).toContain('flex-1');
+        expect(title.className).toContain('truncate');
+        expect(status.textContent).toContain(statusText);
+        expect(status.className).toContain('shrink-0');
+        expect(status.className).toContain('whitespace-nowrap');
+        if (phase === 'locked') {
+          expect(status.querySelector('.voice-rec-dot')?.className).toContain('shrink-0');
+        }
+      } finally {
+        await i18n.changeLanguage('en');
+      }
+    },
+  );
 });

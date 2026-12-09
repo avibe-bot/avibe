@@ -541,7 +541,8 @@ def test_session_claims_reject_partial_organization_context() -> None:
         )
 
 
-def test_exchange_oauth_code_returns_claims_safe_for_the_local_session(monkeypatch) -> None:
+@pytest.mark.parametrize(("issued_role", "effective_role"), [("viewer", "viewer"), ("editor", "member")])
+def test_exchange_oauth_code_returns_claims_safe_for_the_local_session(monkeypatch, issued_role, effective_role) -> None:
     config = _config()
 
     class ResponseStub:
@@ -569,7 +570,7 @@ def test_exchange_oauth_code_returns_claims_safe_for_the_local_session(monkeypat
             "sub": "user-1",
             "email_verified": True,
             "vibe_instance_id": "inst_123",
-            "vibe_instance_role": "viewer",
+            "vibe_instance_role": issued_role,
             "vibe_instance_access_source": "organization_group",
             "vibe_organization_id": "org-1",
             "vibe_organization_member_id": "member-1",
@@ -587,9 +588,10 @@ def test_exchange_oauth_code_returns_claims_safe_for_the_local_session(monkeypat
     )
     payload = remote_access.parse_session_cookie(config, cookie)
 
+    assert result["claims"]["vibe_instance_role"] == issued_role
     assert result["session_claims"] == {
         "vibe_instance_id": "inst_123",
-        "vibe_instance_role": "viewer",
+        "vibe_instance_role": effective_role,
         "vibe_instance_access_source": "organization_group",
         "vibe_organization_id": "org-1",
         "vibe_organization_member_id": "member-1",
@@ -598,6 +600,7 @@ def test_exchange_oauth_code_returns_claims_safe_for_the_local_session(monkeypat
     }
     assert payload is not None
     assert payload["vibe_organization_id"] == "org-1"
+    assert payload["vibe_instance_role"] == effective_role
 
 
 def test_parse_session_cookie_rejects_tampered_signature() -> None:
@@ -663,9 +666,12 @@ def test_parse_session_cookie_accepts_legacy_inline_organization_claims() -> Non
         },
     )
 
+    identity = remote_access.parse_session_identity(config, cookie)
+    assert identity is not None and identity["vibe_instance_role"] == "editor"
     payload = remote_access.parse_session_cookie(config, cookie)
-    assert payload is not None
+    assert payload is not None and payload["vibe_instance_role"] == "member"
     assert payload["vibe_group_ids"] == ["grp_legacy"]
+    assert remote_access.parse_session_cookie(config, cookie + "x") is None
 
 
 _DAY = 24 * 60 * 60

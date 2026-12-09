@@ -84,7 +84,7 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
 function BotSwitchList({ current, onDone }: { current: string; onDone: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { bots, atLimit, openProfile } = useBots();
+  const { bots, canManage, atLimit, openProfile } = useBots();
   // The rows' previews follow the Inbox feed while the sheet is open.
   useWorkbenchInbox();
   // No Bot moves under the finger picking one.
@@ -93,7 +93,7 @@ function BotSwitchList({ current, onDone }: { current: string; onDone: () => voi
     <>
       <div className="flex items-center justify-between gap-3 px-1 pr-8">
         <DialogTitle className="text-lg font-bold">{t('bots.sectionLabel')}</DialogTitle>
-        {!atLimit && (
+        {canManage && !atLimit && (
           <Button
             type="button"
             variant="outline"

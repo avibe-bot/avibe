@@ -14,12 +14,22 @@ import { createLintTree, lintMessages, readConfig, writeSource } from './lintTes
 // run the real engine. Without batching, the large-domain fixture cannot spawn.
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal();
-  return { ...actual, spawnSync(command, args, options) {
+  const guardCommandLength = (command, args = []) => {
     if ([command, ...args].join(' ').length > 32767) {
       throw new Error('CreateProcess command line exceeds 32767 characters');
     }
-    return actual.spawnSync(command, args, options);
-  } };
+  };
+  return {
+    ...actual,
+    spawn(command, args, options) {
+      guardCommandLength(command, args);
+      return actual.spawn(command, args, options);
+    },
+    spawnSync(command, args, options) {
+      guardCommandLength(command, args);
+      return actual.spawnSync(command, args, options);
+    },
+  };
 });
 
 // The ledger records findings, not coverage. These are behavioral probes of
@@ -30,7 +40,7 @@ afterEach(() => fs.rmSync(tree, { recursive: true, force: true }));
 const setConfig = (config) => fs.writeFileSync(path.join(tree, '.oxlintrc.json'), JSON.stringify(config));
 
 describe('the declared domain and the real Oxlint discovery agree', () => {
-  it('includes root/deep TS/TSX and symlinked files, but not linked directories or dependency/build roots', () => {
+  it('includes root/deep TS/TSX and symlinked files, but not linked directories or dependency/build roots', async () => {
     for (const file of ['root.ts', 'Root.tsx', 'deep/nested/module.ts', 'src/keep/real.ts', 'src/nested/node_modules/pkg/index.ts', 'dist/assets/bundle.ts']) {
       writeSource(tree, file, 'export const x = 1;');
     }
@@ -39,43 +49,49 @@ describe('the declared domain and the real Oxlint discovery agree', () => {
     fs.symlinkSync(path.join(tree, 'src/keep'), path.join(tree, 'src/linkedDir'), 'dir');
     fs.symlinkSync(tree, path.join(tree, 'src/loop'), 'dir');
     expect(intendedFiles(tree)).toEqual(['Root.tsx', 'deep/nested/module.ts', 'linked.ts', 'root.ts', 'src/keep/real.ts']);
-    const measured = measureLint(tree);
+    const measured = await measureLint(tree);
     expect(measured.measurement.coverage).toEqual({ empty: false, missing: [], unwalked: [] });
     expect(measured.results.map((result) => path.relative(tree, result.filePath)).sort()).toEqual(intendedFiles(tree));
     expect(DEPENDENCY_ROOTS).toEqual(['node_modules', 'dist']);
     expect(intendedFiles(tree, { excluded: [] })).toContain('src/nested/node_modules/pkg/index.ts');
   });
 
-  it('does not let ignore files or nested configs remove a new source from enforcement', () => {
+  it('does not let ignore files or nested configs remove a new source from enforcement', async () => {
     writeSource(tree, 'deep/nested/new.ts', 'export const f = (value: any) => value;');
     writeSource(tree, '.gitignore', 'deep/\n');
     writeSource(tree, '.eslintignore', 'deep/\n');
     writeSource(tree, 'deep/.oxlintrc.json', '{"ignorePatterns":["**/*"],"rules":{"typescript/no-explicit-any":"off"}}');
-    const measured = measureLint(tree);
+    const measured = await measureLint(tree);
     expect(measured.measurement.coverage.missing).toEqual([]);
     expect(measured.results[0].messages).toEqual(expect.arrayContaining([
       expect.objectContaining({ ruleId: '@typescript-eslint/no-explicit-any', severity: 2 }),
     ]));
   });
 
-  it('measures the complete large domain within the Windows command-line limit', () => {
+  it('measures the complete large domain within the Windows command-line limit', async () => {
     const names = Array.from({ length: 200 }, (_, i) => `src/${'long-path-'.repeat(16)}/file${String(i).padStart(3, '0')}.ts`);
-    for (const file of names) writeSource(tree, file, 'export const x = 1;');
+    // Weight later batches heavier than earlier batches so concurrent LPT
+    // scheduling runs out of index order while still reassembling deterministic output.
+    for (const [index, file] of names.entries()) {
+      const pad = index >= 150 ? `\n${'// padding\n'.repeat(200)}` : '';
+      writeSource(tree, file, `export const x = ${index};${pad}`);
+    }
     const offending = 'export const f = (v: any) => v;';
     for (const file of [names[0], names.at(-1)]) {
       writeSource(tree, file, `// oxlint-disable-next-line typescript/no-explicit-any\n${offending}\nexport const g = (v: any) => v;`);
     }
     expect(names.join(' ').length).toBeGreaterThan(32767);
-    const { results, measurement } = measureLint(tree);
+    const { results, measurement } = await measureLint(tree);
     expect(measurement.coverage).toEqual({ empty: false, missing: [], unwalked: [] });
     expect(measurement.fatals).toEqual([]);
     expect(results).toHaveLength(names.length);
+    expect(results.map((result) => path.relative(tree, result.filePath).split(path.sep).join('/'))).toEqual(names);
     expect(results.flatMap((result) => result.messages).filter((message) => message.severity === 2)).toHaveLength(2);
     expect(results.flatMap((result) => result.suppressedMessages)).toHaveLength(2);
   }, 15000);
 
-  it('fails closed on an empty domain', () => {
-    expect(measureLint(tree).measurement.coverage.empty).toBe(true);
+  it('fails closed on an empty domain', async () => {
+    expect((await measureLint(tree)).measurement.coverage.empty).toBe(true);
   });
 });
 
@@ -84,7 +100,7 @@ describe('the complete policy is independently pinned', () => {
     const config = readConfig();
     expect(policyDifferences(config)).toEqual([]);
     expect(config).not.toBe(EXPECTED_CONFIG);
-    expect(OXLINT_VERSION).toBe('1.95.0');
+    expect(OXLINT_VERSION).toBe('1.96.0');
     expect(config.globals).toEqual(Object.fromEntries(Object.entries(EXPECTED_BROWSER_GLOBALS)
       .map(([key, writable]) => [key, writable ? 'writable' : 'readonly'])));
   });
@@ -109,13 +125,13 @@ describe('the complete policy is independently pinned', () => {
     ['global addition', (c) => { c.globals.injected = 'readonly'; }],
     ['global removal', (c) => { delete c.globals.structuredClone; }],
     ['global writability', (c) => { c.globals.window = 'writable'; }],
-  ])('rejects %s before executing or baselining any rule', (_name, mutate) => {
+  ])('rejects %s before executing or baselining any rule', async (_name, mutate) => {
     const config = readConfig();
     mutate(config);
     expect(policyDifferences(config).length).toBeGreaterThan(0);
     setConfig(config);
     writeSource(tree, 'src/clean.ts', 'export const x = 1;');
-    const measured = measureLint(tree);
+    const measured = await measureLint(tree);
     expect(measured.measurement.policyGroups).toHaveLength(1);
     expect(measured.results).toEqual([]);
   });
@@ -127,11 +143,11 @@ describe('the complete policy is independently pinned', () => {
     expect(EXPECTED_CONFIG.globals.structuredClone).toBe('readonly');
   });
 
-  it('rejects a missing config and a second hidden suppression ledger', () => {
+  it('rejects a missing config and a second hidden suppression ledger', async () => {
     expect(policyDifferences(null)).toEqual(['no Oxlint configuration was loaded']);
     writeSource(tree, 'root.ts', 'export const x = 1;');
     writeSource(tree, 'oxlint-suppressions.json', '{}');
-    expect(measureLint(tree).measurement.policyGroups[0].differences).toContain('an untracked Oxlint suppression ledger exists');
+    expect((await measureLint(tree)).measurement.policyGroups[0].differences).toContain('an untracked Oxlint suppression ledger exists');
   });
 });
 
@@ -168,7 +184,7 @@ describe('only parsed suppression comments can hide a diagnostic', () => {
     expect(inline('// global default is inherited\n// exported separately for callers\nexport const text = `/* eslint no-var: off */`;')).toEqual([]);
   });
 
-  it.each(['eslint', 'oxlint'])('measures %s suppressed errors independently of visible errors', (prefix) => {
+  it.each(['eslint', 'oxlint'])('measures %s suppressed errors independently of visible errors', async (prefix) => {
     const cases = [
       ['next-line', `// ${prefix}-disable-next-line typescript/no-explicit-any\nexport const f = (v: any) => v;`],
       ['same-line', `export const f = (v: any) => v; // ${prefix}-disable-line typescript/no-explicit-any`],
@@ -180,7 +196,7 @@ describe('only parsed suppression comments can hide a diagnostic', () => {
     }
     // One real discovery/lint/shadow cycle covers all forms. Repeating that
     // cycle per file needlessly multiplies CLI startup under the 5s deadline.
-    const { results, measurement } = measureLint(tree);
+    const { results, measurement } = await measureLint(tree);
     expect(measurement).toMatchObject({
       fatals: [], inlineViolations: [], policyGroups: [],
       coverage: { empty: false, missing: [], unwalked: [] },
@@ -196,8 +212,8 @@ describe('only parsed suppression comments can hide a diagnostic', () => {
     }
   });
 
-  it('preserves UTF-8 offsets and accounts for suppressed JS-plugin warnings', () => {
-    const result = lintMessages(`const label = '中文';
+  it('preserves UTF-8 offsets and accounts for suppressed JS-plugin warnings', async () => {
+    const result = await lintMessages(`const label = '中文';
 import { useEffect } from 'react';
 export function C({ value }) {
   useEffect(() => { console.log(value, label); },
@@ -210,25 +226,25 @@ export function C({ value }) {
     ]);
   });
 
-  it('measures file-wide disables rather than treating a silent file as clean', () => {
-    const result = lintMessages('/* oxlint-disable */\nexport const f = (v: any) => v;');
+  it('measures file-wide disables rather than treating a silent file as clean', async () => {
+    const result = await lintMessages('/* oxlint-disable */\nexport const f = (v: any) => v;');
     expect(result.messages.filter((message) => message.ruleId)).toEqual([]);
     expect(result.suppressedMessages.map((message) => message.ruleId)).toContain('@typescript-eslint/no-explicit-any');
   });
 });
 
 describe('fatal failures cannot be recorded as debt', () => {
-  it('rejects an unparseable file instead of silently dropping it', () => {
+  it('rejects an unparseable file instead of silently dropping it', async () => {
     writeSource(tree, 'broken.ts', '// 😀\r\n\r\nexport const = ;');
-    expect(measureLint(tree).measurement.fatals).toEqual([
+    expect((await measureLint(tree)).measurement.fatals).toEqual([
       expect.objectContaining({ filePath: 'broken.ts', line: 3 }),
     ]);
   });
 
-  it('surfaces a JS-plugin exception rather than returning an empty successful result', () => {
+  it('surfaces a JS-plugin exception rather than returning an empty successful result', async () => {
     writeSource(tree, 'src/Probe.tsx', 'export const Probe = () => <button>Save</button>;');
     writeSource(tree, 'scripts/localizedUserText.mjs', 'export default { create() { throw new Error("test plugin failure"); } };');
-    const { measurement } = measureLint(tree);
+    const { measurement } = await measureLint(tree);
     expect(measurement.fatals).toEqual([
       expect.objectContaining({ message: expect.stringContaining('test plugin failure') }),
     ]);

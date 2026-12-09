@@ -12,23 +12,23 @@ const matchesRoute = (pathname: string, route: string): boolean =>
 export const SETTINGS_LANDING_PATH = '/settings/general';
 
 /**
- * Destinations that require Instance Owner management capability.
+ * Destinations that require instance management capability (`can_manage_instance`).
  * Messages settings are deliberately absent: the page has its own field-level
  * control-plane handling.
  */
 export const OWNER_ONLY_ROUTES = [
   '/apps/models',
+  '/settings/computer-use',
   '/settings/service',
   '/settings/platforms',
-  // 「设备」 itself is every signed-in person's page (a member sees their own devices); how this
-  // Avibe is reached, and the full activity list, are the owner's.
-  '/settings/remote-access/activity',
+  // 「设备」 and its activity list are every signed-in person's own-device pages;
+  // how this Avibe is reached stays instance-managed.
   '/settings/remote-access/connection',
   '/settings/backends',
   '/settings/models',
   '/settings/dependencies',
   '/settings/diagnostics',
-  // Experiments run the Owner's local scripts (Source filter).
+  // Experiments are strictly Owner-only (see INSTANCE_OWNER_ONLY_ROUTES too).
   '/settings/experimental',
   '/admin/dashboard',
   '/admin/remote-access',
@@ -44,5 +44,17 @@ export const OWNER_ONLY_ROUTES = [
   '/admin/settings/logs',
 ] as const;
 
+/**
+ * Destinations that require the Instance Owner (`is_instance_owner`), not
+ * merely instance management (`can_manage_instance`). Every item under
+ * Settings › Experimental is Owner-only on the server.
+ */
+export const INSTANCE_OWNER_ONLY_ROUTES = [
+  '/settings/experimental',
+] as const;
+
 export const isOwnerOnlyPath = (pathname: string): boolean =>
   OWNER_ONLY_ROUTES.some((route) => matchesRoute(pathname, route));
+
+export const isInstanceOwnerOnlyPath = (pathname: string): boolean =>
+  INSTANCE_OWNER_ONLY_ROUTES.some((route) => matchesRoute(pathname, route));

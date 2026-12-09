@@ -9,6 +9,7 @@ import pytest
 from config.v2_config import V2Config
 from core import device_channel_release
 from storage import migration_space
+from tests.fixtures.registry_positions import installed_head
 from tests.fixtures.device_test_helpers import measure_device_boundary, start_until_ready
 from tests.test_device_move_storage import copies, parent_home
 from vibe import device_cutover_processes, runtime
@@ -47,7 +48,7 @@ def test_large_parent_without_room_for_a_copy_starts_without_a_new_backup(tmp_pa
         )
         assert runtime.service_instance_started(os.getpid())
         with closing(sqlite3.connect(registry)) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('20261201_0107',)
+            assert db.execute('SELECT version_num FROM alembic_version').fetchone() == (installed_head(),)
             assert db.execute('SELECT name FROM sqlite_schema WHERE type=\'table\' AND name IN (?,?) ORDER BY name',
                               ('device_sealed_system_schedule_attempts', 'device_sealed_system_schedule_operations')).fetchall() == [
                 ('device_sealed_system_schedule_attempts',), ('device_sealed_system_schedule_operations',)]

@@ -298,7 +298,7 @@ def test_cli_parser_and_output_cannot_print_internal_payload(monkeypatch, capsys
     output = capsys.readouterr()
     assert "ciphertext" not in output.out and "Authorization" not in output.out
     assert json.loads(output.out)["request_body_path"] == "/private/body"
-    with invocation_authority(AuthorizationContext(instance_role="editor", is_remote=True)):
+    with invocation_authority(AuthorizationContext(instance_role="member", is_remote=True)):
         assert cli.cmd_debug_request_preview(args) == 1
 
 

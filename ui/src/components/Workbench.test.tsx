@@ -106,7 +106,7 @@ const main = bot('main', 'Vibey', true);
 const pm = bot('pm', 'PM');
 
 const botsState = (overrides: Partial<BotsState> = {}): BotsState => ({
-  enabled: true, bots: [main, pm], loaded: true, listed: true, mainBot: main, limit: null, atLimit: false,
+  enabled: true, canManage: true, bots: [main, pm], loaded: true, listed: true, mainBot: main, limit: null, atLimit: false,
   statusBySession: {},
   botForSession: () => undefined, botForAgent: () => undefined, botForHandle: () => undefined,
   displayName: (each) => each.display_name,
@@ -114,7 +114,7 @@ const botsState = (overrides: Partial<BotsState> = {}): BotsState => ({
   openProfile: () => undefined, profileRequest: null, closeProfile: () => undefined,
   ...overrides,
 });
-const memberBots = (): BotsState => botsState({ enabled: false, bots: [], mainBot: null });
+const memberBots = (): BotsState => botsState({ enabled: true, canManage: false, bots: [main, pm], mainBot: main });
 
 const inbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [] } as unknown as InboxState;
 const project = (id: string, name: string, lastActive: string) => ({
@@ -337,6 +337,7 @@ describe('a member without Bots (ui/design: home/home/d-member-desktop)', () => 
     await waitFor(() => expect(where()).toBe('/chat/ses_new'));
     expect(newSession.send).toHaveBeenCalledWith('Fix the build', [], undefined);
     expect(api.getBackendConnection).not.toHaveBeenCalled();
+    expect(api.getMainSession).not.toHaveBeenCalled();
     expect(posts.calls).toEqual([]);
   });
 });

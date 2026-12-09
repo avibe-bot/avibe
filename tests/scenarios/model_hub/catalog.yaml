@@ -783,6 +783,7 @@ scenarios:
     layer: unit
     test:
       - tests/test_model_hub_streamed_transport.py::test_transport_replay_scope
+      - tests/test_model_hub_streamed_transport.py::test_stream_read_error_uses_private_replay_scope
       - tests/test_model_hub_streamed_transport.py::test_replacement_streams_live_and_cannot_replay_again
       - tests/test_model_hub_streamed_transport.py::test_replacement_refusal_settles_source_without_another_send
       - tests/test_model_hub_streamed_transport.py::test_stop_before_replacement_admission
@@ -861,6 +862,12 @@ scenarios:
     kind: recovery
     layer: unit
     test: tests/test_model_hub_retry_lifecycle.py::test_native_failure_never_enters_http_recovery_streak
+  - id: MH-RETRY-NATIVE-003
+    name: Claude native Source recovery reflects the actual outcome of the eligible retry
+    status: covered
+    kind: recovery
+    layer: scenario
+    test: tests/scenarios/model_hub/test_model_hub_live_resolution_scenarios.py::test_mh_retry_native_003_claude_turn_settles_only_observed_recovery
   - id: MH-RETRY-PERSISTENCE-001
     name: Verified recovery survives failed persistence and fresh reads of the retired cooldown
     status: covered

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
-import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
+import { USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { HarnessPage } from './HarnessPage';
 
 // PERMISSIONS-016 — `runs.updated` is admitted at the Editor tier that owns
@@ -68,8 +68,8 @@ const renderAsEditor = (api: FakeApi) => {
         value={{
           remote: true,
           instanceKind: 'organization',
-          instanceRole: 'editor',
-          capabilities: capabilitiesFor('editor'),
+          instanceRole: 'member',
+          capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
         }}
       >
         <MemoryRouter initialEntries={['/harness']}>

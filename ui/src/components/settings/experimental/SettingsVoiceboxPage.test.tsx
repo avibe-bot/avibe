@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InstanceAuthorizationContext, type InstanceAuthorizationValue } from '@/context/InstanceAuthorizationContext';
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { SettingsExperimentalPage } from './SettingsExperimentalPages';
@@ -38,13 +39,17 @@ async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng 
   const i18n = createInstance();
   await i18n.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } }, interpolation: { escapeValue: false } });
   const auth: InstanceAuthorizationValue = {
-    remote: true, instanceKind: 'organization', instanceRole: role, capabilities: DENIED_INSTANCE_CAPABILITIES,
+    remote: true,
+    instanceKind: 'organization',
+    instanceRole: role,
+    capabilities: role ? capabilitiesFor(role) : DENIED_INSTANCE_CAPABILITIES,
   };
   return render(
     <I18nextProvider i18n={i18n}>
       <InstanceAuthorizationContext.Provider value={auth}>
         <MemoryRouter initialEntries={[path]}>
           <Routes>
+            <Route path="/settings/general" element={<div data-testid="general-settings">General</div>} />
             <Route path="/settings/experimental" element={<SettingsExperimentalPage />} />
             <Route path="/settings/experimental/voicebox" element={<SettingsVoiceboxPage />} />
           </Routes>
@@ -83,7 +88,7 @@ describe('voice hardware settings', () => {
     expect(screen.queryByText('Voice hardware')).toBeNull();
     cleanup();
     await renderPage('member');
-    await screen.findByText('Information cocoon');  // Redirected back to the list.
+    await screen.findByTestId('general-settings');  // Redirected out of Owner-only Experimental.
     expect(calls()).not.toContain(`GET ${BASE}`);
     cleanup();
     await renderPage('owner', 'en', '/settings/experimental');

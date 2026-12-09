@@ -50,7 +50,7 @@ dependencies = [
     "claude-agent-sdk>=0.2.158,<0.2.160; sys_platform == 'win32'",
     "anyio>=4.16.0",
     "APScheduler>=3.10.4",
-    "slack-sdk>=3.49.0",
+    "slack-sdk>=3.26.0",
     "discord.py>=2.4.0",
     "aiohttp>=3.8.0",
     # aiohttp's URL type; the Feishu client builds an already-encoded URL with it.
@@ -62,7 +62,7 @@ dependencies = [
     # citation labels need non-transitional UTS #46; the standard library's
     # "idna" codec is IDNA 2003 and folds a different domain out of some hosts
     "idna>=3.21",
-    "markdown_to_mrkdwn>=0.4.0",
+    "markdown_to_mrkdwn>=0.2.0",
     "typing_extensions>=4.12.2",
     "PyYAML>=6.0",
     "tomli>=2.0.1; python_version < '3.11'",
@@ -119,7 +119,7 @@ Documentation = "https://docs.avibe.bot"
 Issues = "https://github.com/avibe-bot/avibe/issues"
 
 [project.scripts]
-vibe = "vibe.cli:main"
+vibe = "vibe._fast_cli:main"
 
 [tool.hatch.version]
 source = "vcs"

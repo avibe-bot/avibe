@@ -3,7 +3,7 @@
 // are the shipped `ComposerHold` views, laid exactly over the shipped composer the way the
 // composer lays them over itself, in the state `hold` describes (as `useHoldToTalk` reports it).
 // The operating system's pointer, keyboard, and edit menu are stand-ins, not product UI.
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { MousePointer2, TextCursor } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
@@ -14,6 +14,7 @@ import {
   type ComposerHoldView,
   type HoldPointer,
 } from '@/components/voice/ComposerHold';
+import { measureVoiceArc, viewportArcRoot, type VoiceArcGeo } from '@/components/voice/voiceArc';
 import { PendingVoiceItem, type PendingVoiceItemProps } from '@/components/voice/PendingVoiceTakes';
 import type { VoiceTarget } from '@/components/voice/VoiceCard';
 import { Composer } from '@/components/workbench/Composer';
@@ -33,14 +34,14 @@ function useTarget(to: HeldTarget): VoiceTarget {
 
 /** The composer's box, measured by an invisible shipped Composer placed where the chat page puts
  *  its own (Compose's padding), so what a frame draws in it lies exactly over the shipped one. */
-function ComposerSlot({ children }: { children?: ReactNode }) {
+function ComposerSlot({ children, boxRef }: { children?: ReactNode; boxRef?: React.RefObject<HTMLDivElement | null> }) {
   return (
     <div className="relative shrink-0 px-4 pt-3 pb-4 md:px-8">
       <div className="grid">
         <div className="invisible col-start-1 row-start-1" aria-hidden="true">
           <Composer layout="stacked" onSend={() => {}} />
         </div>
-        <div className="relative col-start-1 row-start-1 mx-auto w-full max-w-(--chat-column-w)">{children}</div>
+        <div ref={boxRef} className="relative col-start-1 row-start-1 mx-auto w-full max-w-(--chat-column-w)">{children}</div>
       </div>
     </div>
   );
@@ -63,33 +64,62 @@ export function HeldComposer({
   point?: { x: number; y: number };
 }) {
   const target = useTarget(to);
+  const slotRef = useRef<HTMLDivElement | null>(null);
+  const [measuredGeo, setMeasuredGeo] = useState<VoiceArcGeo | null>(null);
+  useLayoutEffect(() => {
+    const node = slotRef.current;
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    setMeasuredGeo(measureVoiceArc(rect, viewportArcRoot(), {
+      wide: pointer === 'mouse',
+      anchorX: rect.left + point.x,
+    }));
+  }, [pointer, point.x]);
   const view: ComposerHoldView = {
     phase: 'idle',
+    over: 'home',
+    settleFor: null,
     interruptReason: null,
     text: '',
     stash: '',
     seconds: 0,
     progress: 0,
     outcome: null,
+    canUndoCancel: false,
     canRetry: true,
     sendInterrupted: noop,
+    sendLocked: noop,
+    cancelLocked: noop,
+    editLocked: noop,
+    undoCancel: noop,
     retry: noop,
     discard: noop,
     dismiss: noop,
     cancelSettling: noop,
     ...hold,
+    geo: hold.geo ?? measuredGeo,
     level: hold.level ?? meterFor(hold.phase ?? 'idle'),
   };
   const { phase } = view;
-  // Held, the box stays above the card's halo, as the composer raises its own.
-  const raised = phase === 'listening' || phase === 'recording' || phase === 'armed' || phase === 'settling';
+  // Held, locked, interrupted, or settling: the box stays above the shield and halo, as Composer raises its own.
+  const raised = phase === 'listening' || phase === 'recording' || phase === 'armed' || phase === 'locked' || phase === 'interrupted' || phase === 'settling';
   const mouseOn = pointer === 'mouse' && (phase === 'pressing' || phase === 'listening' || phase === 'recording' || phase === 'armed');
   return (
     <div className="pointer-events-none absolute inset-0 z-50 flex flex-col justify-end">
-      <ComposerSlot>
+      <ComposerSlot boxRef={slotRef}>
         <ComposerHoldCard hold={view} pointer={pointer} to={target} attachments={attachments} onEditFirst={noop} />
         <div className={clsx('absolute inset-0', raised && 'z-50')}>
-          <ComposerHoldSurface phase={phase} pointer={pointer} progress={view.progress} point={point} />
+          <ComposerHoldSurface
+            phase={phase}
+            pointer={pointer}
+            progress={view.progress}
+            point={point}
+            over={view.over}
+            seconds={view.seconds}
+            level={view.level}
+            canSend={Boolean(view.text.trim())}
+            onSendLocked={noop}
+          />
           {/* The mouse is on the box while it holds, and outside it once cancel is armed. */}
           {mouseOn && <SystemPointer at={phase === 'armed' ? { x: point.x, y: -36 } : point} />}
         </div>
@@ -101,7 +131,7 @@ export function HeldComposer({
 function SystemPointer({ at }: { at: { x: number; y: number } }) {
   return (
     <MousePointer2
-      className="absolute size-5 fill-foreground stroke-background"
+      className="absolute z-20 size-5 fill-foreground stroke-background"
       style={{ left: at.x, top: at.y }}
       aria-hidden="true"
     />

@@ -20,8 +20,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from storage.lock import migration_lock_path_for
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_test_helpers import (
@@ -148,9 +147,7 @@ def test_bounded_waits_for_prior_process_and_locks(
     reg = paths.get_sqlite_state_path()
     assert reg.resolve().is_relative_to(tmp_path.resolve())
 
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     released_device_data()
 
     with closing(sqlite3.connect(reg.as_uri() + '?mode=ro', uri=True)) as db:

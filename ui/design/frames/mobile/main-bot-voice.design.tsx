@@ -18,8 +18,8 @@ import { speakingMeter } from '../../shell/meter';
 import { BotCenterTabBar, MainBotVoiceLayer, PhoneConversation, PhoneScreen } from '../../shell/PhoneScreen';
 import { afterVoiceTranscript, agentsApi, mainRunningFixtures, spoken, team, teamFixtures } from '../../shell/teamFixtures';
 
-const screen = (phase: BotCenterPhase, hold?: Partial<HoldView>, inboxBadge = 6) => (
-  <PhoneScreen tabBar={<BotCenterTabBar inboxBadge={inboxBadge} phase={phase} />} overlay={hold && <MainBotVoiceLayer hold={hold} />}>
+const screen = (phase: BotCenterPhase, hold?: Partial<HoldView>, inboxBadge = 6, hiddenBar = false) => (
+  <PhoneScreen tabBar={<BotCenterTabBar inboxBadge={inboxBadge} phase={phase} hidden={hiddenBar} />} overlay={hold && <MainBotVoiceLayer hold={hold} />}>
     <ProjectsPage />
   </PhoneScreen>
 );
@@ -57,12 +57,15 @@ const designFrames = frames([
   frame('d-recording-reduced', '4c · 系统开了「减少动态效果」：只有一条静态音量条', () => screen('recording', { ...recording, level: stillVoiceLevel(speakingMeter, { reducedMotion: true }) })),
   frame('d-recording-recorder', '4d · 这台设备的实时音频卡住了：改用系统录音，没有实时文字和音量，波形静止；松手后整段识别', () => screen('recording', { phase: 'listening', seconds: 5, liveUnavailable: true, captureState: 'recorder' })),
   frame('d-recording-no-sound', '4e · 系统录音也收不到声音：卡片说「麦克风没有声音」，录音不会自己结束', () => screen('recording', { phase: 'listening', seconds: 4, liveUnavailable: true, captureState: 'no_sound' })),
-  frame('e-armed', '5 · 手指滑进取消区：波形压平变红，松开取消', () => screen('armed', { ...recording, phase: 'armed', seconds: 7 })),
-  frame('f-long', '5b · 说得很长：不限时长，转写在卡片里滚动，停在最新一行', () => screen('recording', { phase: 'recording', text: spoken.long, stash: '顺便提醒产品经理更新一下对外的发布说明', seconds: 95 })),
-  frame('g-settling', '6 · 松开：最终文字整理中（最长 20 秒），一道浅薄荷色的波从左扫到右；行末灰色的叉立即停下、不发送', () => screen('settling', { phase: 'settling', text: spoken.final, seconds: 8 })),
-  frame('h-sent', '7 · 已发给歪比：留在原页面，歪比开始工作', () => screen('idle', { outcome: 'sent', text: spoken.final }, 5), sentFixtures),
-  frame('i-conversation', '8 · 点「查看」或点歪比：消息在对话里，标着「语音」，歪比在回', () => <PhoneConversation />, conversationFixtures, [390, 844], '/chat/ses_main'),
+  frame('e-armed', '5 · 滑到取消（正上方）：取消按钮亮红，文字加删除线，波形压平变红，松开取消', () => screen('away', { ...recording, phase: 'armed', over: 'cancel', seconds: 7 })),
+  frame('f-locked', '6 · 已锁定（头像入口）：左上方变为带脉动环的发送按钮，取消与编辑可点按，头像也可点击发送', () => screen('locked', { ...recording, phase: 'locked', seconds: 8 })),
+  frame('f-long', '5b · 说得很长：转写在卡片里滚动，停在最新一行', () => screen('recording', { phase: 'recording', text: spoken.long, stash: '顺便提醒产品经理更新一下对外的发布说明', seconds: 95 })),
+  frame('g-edit', '7 · 从头像编辑：底部卡片原地变为可编辑输入框，带取消与发送', () => screen('idle', { phase: 'editing', editText: spoken.final, text: spoken.final }, 6, true)),
+  frame('g-settling', '6c · 松开：最终文字整理中（最长 20 秒），一道浅薄荷色的波从左扫到右；行末灰色的叉立即停下、不发送', () => screen('settling', { phase: 'settling', text: spoken.final, seconds: 8 })),
+  frame('h-sent', '8 · 已发给歪比：留在原页面，歪比开始工作', () => screen('idle', { outcome: 'sent', text: spoken.final }, 5), sentFixtures),
+  frame('i-conversation', '9 · 点「查看」或点歪比：消息在对话里，标着「语音」，歪比在回', () => <PhoneConversation />, conversationFixtures, [390, 844], '/chat/ses_main'),
   frame('j-cancelled', '× · 在取消区松开（或整理中点叉，录音不到 3 秒或没听到说话）：没有发送', () => screen('idle', { outcome: 'cancelled' })),
+  frame('j-cancelled-undo', '× · 锁定时点取消：立即取消，约 5 秒内显示「已取消 · 撤销」可将录音带回锁定态', () => screen('idle', { outcome: 'cancelled', canUndoCancel: true })),
   frame('j-cancelled-kept', '× · 整理中点了叉，录音里有说话、超过 3 秒：没有发送，录音留在这台设备上，可以在和歪比的对话里重试', () => screen('idle', { outcome: 'kept' })),
   frame('k-too-short', '× · 太短或没听到说话', () => screen('idle', { outcome: 'too-short' })),
   frame('k-no-sound', '× · 麦克风一点声音都没收到（不是没说话）', () => screen('idle', { outcome: 'no-sound' })),

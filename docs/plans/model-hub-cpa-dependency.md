@@ -69,9 +69,11 @@ The packaged target is `model-hub-engine-v8.1.12-1`: CLIProxyAPI `v8.1.12` at
 `1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd`, built with Go 1.26.10 for
 macOS, Linux and Windows on x64 and arm64. The packaged manifest is an exact
 copy of the [candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-1/model-hub-engine-manifest.json).
-The [seven-patch series](../../patches/model-hub-cpa-v8.1.12/README.md)
-reuses five patches, ports the OAuth callback forwarder, and incorporates
-error comparability into the Claude retry-header patch.
+The [nine-patch series](../../patches/model-hub-cpa-v8.1.12/README.md)
+reuses five patches, ports the OAuth callback forwarder, incorporates
+error comparability into the Claude retry-header patch, encodes Gemini
+Antigravity tool `parameters` as protojson Schema, and adds an opt-in
+Antigravity CLI client profile (`client-profile: cli`) to match AGY.
 Reverting the pin and its frozen contract restores the previous engine target
 in subsequent Avibe builds; it does not alter already published releases.
 

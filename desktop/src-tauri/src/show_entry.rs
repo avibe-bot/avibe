@@ -282,6 +282,7 @@ fn release(app: &AppHandle, key: &str) {
 
 /// Decided again where the signal is sent: a re-sent key or a newly followed
 /// window between the decision and the main thread keeps the launcher.
+#[cfg(target_os = "macos")]
 fn still_unwanted(app: &AppHandle, key: &str) -> bool {
     app.try_state::<Entries>()
         .is_some_and(|entries| entries.state.lock().expect("entries").unwanted(key))

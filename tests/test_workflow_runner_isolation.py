@@ -32,6 +32,24 @@ def repository_workflows():
     }
 
 
+def test_r2_secrets_are_confined_to_the_two_release_mirror_jobs():
+    expected = {("release-mirror.yml", "mirror"), ("model-hub-engine-manifest.yml", "upload")}
+    references = re.compile(r"\bsecrets\s*(?:\.\s*|\[\s*')R2_", re.IGNORECASE)
+    consumers = set()
+    deployments = set()
+    for name, workflow in repository_workflows().items():
+        jobs = workflow.pop("jobs")
+        assert not references.search(json.dumps(workflow)), f"{name}: R2 credentials outside a job"
+        for job_id, job in jobs.items():
+            if references.search(json.dumps(job)):
+                consumers.add((name, job_id))
+            environment = job.get("environment")
+            if (environment.get("name") if isinstance(environment, dict) else environment) == "release-mirror":
+                deployments.add((name, job_id))
+    assert consumers == expected
+    assert deployments == expected
+
+
 def runner_errors(workflows):
     errors = []
     visited = set()
@@ -173,3 +191,22 @@ def test_runner_guard_accepts_hosted_reusable_inputs_and_dispatch_only_signer():
         SIGNER[0]: {"on": "workflow_dispatch", "jobs": {SIGNER[1]: {"runs-on": "self-hosted"}}},
     }
     assert runner_errors(workflows) == []
+
+
+def test_only_testflight_can_use_ios_release_credentials():
+    workflows = repository_workflows()
+    testflight = workflows["ios-testflight.yml"]["jobs"]
+    assert "environment" not in testflight["source"]
+    assert testflight["testflight"]["needs"] == "source"
+    references = re.compile(r"\bsecrets\s*(?:\.\s*|\[\s*')IOS_", re.IGNORECASE)
+    for name, workflow in workflows.items():
+        jobs = workflow.pop("jobs")
+        assert not references.search(json.dumps(workflow)), f"{name}: iOS credentials outside a job"
+        for job_id, job in jobs.items():
+            location = (name, job_id)
+            approved_job = location == ("ios-testflight.yml", "testflight")
+            assert bool(references.search(json.dumps(job))) == approved_job, location
+            environment = job.get("environment")
+            if isinstance(environment, dict):
+                environment = environment.get("name")
+            assert (environment == "ios-release") == approved_job, location

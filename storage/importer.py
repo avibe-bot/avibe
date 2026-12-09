@@ -119,18 +119,16 @@ def reset_ensured_sqlite_state() -> None:
 
 @lru_cache(maxsize=1)
 def _installed_schema_revision() -> str | None:
-    from alembic.script import ScriptDirectory
-    from storage.migrations import alembic_config
+    from storage.migrations import _script_directory, alembic_config
 
-    return ScriptDirectory.from_config(alembic_config()).get_current_head()
+    return _script_directory(alembic_config()).get_current_head()
 
 
 @lru_cache(maxsize=1)
 def _installed_schema_epoch() -> int:
-    from alembic.script import ScriptDirectory
-    from storage.migrations import alembic_config, declared_compatibility_epoch
+    from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
 
-    script = ScriptDirectory.from_config(alembic_config())
+    script = _script_directory(alembic_config())
     return declared_compatibility_epoch(script, set(script.get_heads()))
 
 
@@ -230,7 +228,16 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
             # Import repair already completed in this process on this inode.
             # A fresh home need not have a terminal deferred-context receipt.
             # Its memo substitutes only for import receipts, never cut admission.
-            return previously_ensured or _valid_import_receipts(rows[0][1:5])
+            if previously_ensured:
+                return True
+            receipts = rows[0][1:5]
+            if _valid_import_receipts(receipts):
+                return True
+            if receipts[2] is None and _valid_import_receipts(receipts, allow_missing_deferred=True):
+                from storage.resource_access_service import unpaired_deferred_import_is_noop
+
+                return unpaired_deferred_import_is_noop(conn, target_db, allow_missing_config=True)
+            return False
     except sqlite3.OperationalError as exc:
         from storage.db import _is_sqlite_busy
 

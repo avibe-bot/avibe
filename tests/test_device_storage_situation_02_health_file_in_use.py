@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -23,8 +22,7 @@ import pytest
 
 from config import paths
 from config.v2_config import V2Config
-from core import device_channel_release
-from storage.importer import repair_sqlite_state
+from tests.fixtures.registry_positions import seed_empty_predecessor
 from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 from tests.fixtures.device_moved_home import copy_released_empty_file
 from tests.fixtures.device_test_helpers import (
@@ -222,9 +220,7 @@ def _build_home(stage: str, tmp_path: Path, monkeypatch, released_device_data, t
 
     cfg = V2Config.default()
     cfg.save()
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     if stage == 'empty-file':
         copy_released_empty_file(tagged_device_seed, private, tmp_path)
         expected_rows = []
@@ -352,9 +348,7 @@ def test_closed_wal_with_leftover_shm_moves_without_contention(tmp_path, monkeyp
 
     cfg = V2Config.default()
     cfg.save()
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        repair_sqlite_state(primary_platform=cfg.platform, include_counts=False)
+    seed_empty_predecessor(reg, test_root=tmp_path)
     released_device_data()
     shm = private.with_name(private.name + '-shm')
     with closing(sqlite3.connect(private)) as db:

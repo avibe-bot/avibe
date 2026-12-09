@@ -19,6 +19,28 @@ if __name__ == "__main__":
 from scripts.ci_desktop_bootstrap_paths import desktop_bootstrap_route
 from scripts.ci_docs_only import Scope, classify, narrative_path, well_formed
 
+REHEARSAL_CONTRACT_FILES = frozenset({
+    "ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift",
+    "ios/scripts/review_rehearsal.py",
+    "tests/check_ios_rehearsal_swift_contract.py",
+    "tests/fixtures/ios_rehearsal_step_contract.swift",
+    "tests/fixtures/ios_rehearsal_bilingual_predicates.swift",
+    "tests/test_ios_rehearsal_instance_copy.py",
+    "tests/test_ios_review_rehearsal.py",
+    ".github/workflows/ios-review-rehearsal.yml",
+    ".github/workflows/lint.yml",
+    "scripts/ci_scope.py",
+})
+
+
+def rehearsal_contract_route(scope: Scope | None) -> str:
+    # Use the complete, verified range (not GitHub's bounded path-filter list).
+    # A master backstop or unverified range must still check the contract.
+    if scope is None or not scope.verified_checkout:
+        return "run"
+    return "run" if not REHEARSAL_CONTRACT_FILES.isdisjoint(scope.verified_paths) else "skip"
+
+
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
     "ruff", "show-router-integration",
@@ -257,17 +279,30 @@ def validate_plan(plan: object) -> dict:
     return plan
 
 
-# Two-lane Linux unit shards per Python version:
-# - MASTER_FULL runs both 3.12 and 3.15 at 16 shards each (32 runners, 32 lanes/Python).
-# - PR runs the single release-default Python 3.12 at 16 shards (16 runners, 32 lanes).
-# 16 shards is the smallest post-device shard count that keeps slowest hosted
-# execution under 600s with practical slow-host margin across held-out and LOO
-# replays of both Python 3.12 and 3.15 while reducing total runner-seconds.
-MASTER_UNIT_SHARD_COUNT = 16
-PR_UNIT_SHARD_COUNT = 16
+# Four-lane prefork Linux unit shards per Python version:
+# - MASTER_FULL runs both 3.12 and 3.15 at 8 shards each (16 runners, 32 lanes/Python).
+# - PR runs the single release-default Python 3.12 at 8 shards (8 runners, 32 lanes).
+# Four prefork workers per 4-vCPU runner with dynamic LPT scheduling eliminate
+# per-file cold import overhead and cut hosted runner slot demand in half (8 vs 16
+# on PRs, 16 vs 32 on master) while keeping slowest shards well under the deadline.
+MASTER_UNIT_SHARD_COUNT = 8
+PR_UNIT_SHARD_COUNT = 8
 
 
-def unit_shards(portfolio: bool = False, *, mode: str | None = None) -> list[int]:
+def unit_shards(
+    portfolio: bool = False,
+    *,
+    mode: str | None = None,
+    tia_mode: str = "full",
+) -> list[int]:
+    if tia_mode not in ("full", "selected"):
+        raise ValueError(f"Unsupported TIA mode: {tia_mode!r}")
+    if tia_mode == "selected":
+        if mode is not None and mode != "PR":
+            raise ValueError(f"Selected TIA mode is only valid for PR, not {mode}")
+        if not portfolio:
+            raise ValueError("Selected TIA mode requires portfolio PR mode")
+        return [0]
     if mode is not None:
         if mode not in MODES:
             raise ValueError(f"Unsupported matrix mode: {mode}")
@@ -286,10 +321,54 @@ def unit_python_versions(mode: str) -> list[str]:
 
 def validate_unit_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -> list[str]:
     """Reject missing, duplicate, or miscounted unit shard/Python matrix outputs."""
+    from scripts.ci_python_tia import MAX_SELECTED_FILES, is_unit_test_path
+
     problems: list[str] = []
     if mode != "PR" and portfolio:
         problems.append(f"portfolio unit matrix is only valid for PR, not {mode}")
-    expected_shards = unit_shards(portfolio if mode == "PR" else False, mode=mode)
+
+    raw_tia_mode = outputs.get("unit_tia_mode", "")
+    raw_tia_files = outputs.get("unit_tia_files", "")
+    if raw_tia_mode == "":
+        tia_mode = "full"
+    elif raw_tia_mode in ("full", "selected"):
+        tia_mode = raw_tia_mode
+    else:
+        problems.append(f"unit_tia_mode is invalid: {raw_tia_mode!r}")
+        tia_mode = "full"
+
+    if tia_mode == "selected":
+        if mode != "PR" or not portfolio:
+            problems.append(f"unit_tia_mode='selected' is only valid for portfolio PRs, not {mode}")
+            expected_shards = unit_shards(False, mode=mode)
+        else:
+            expected_shards = unit_shards(True, mode="PR", tia_mode="selected")
+        try:
+            selected_files = json.loads(raw_tia_files)
+        except (TypeError, ValueError):
+            problems.append("unit_tia_files output is missing or invalid JSON for selected TIA mode")
+        else:
+            if (
+                not isinstance(selected_files, list)
+                or not selected_files
+                or any(not isinstance(item, str) for item in selected_files)
+            ):
+                problems.append(f"unit_tia_files must be a non-empty list of paths: {selected_files!r}")
+            else:
+                if len(selected_files) > MAX_SELECTED_FILES:
+                    problems.append(
+                        f"unit_tia_files exceeds cap ({len(selected_files)} > {MAX_SELECTED_FILES})"
+                    )
+                if len(set(selected_files)) != len(selected_files):
+                    problems.append("unit_tia_files contains duplicate path(s)")
+                invalid_paths = [item for item in selected_files if not is_unit_test_path(item)]
+                if invalid_paths:
+                    problems.append(f"unit_tia_files contains invalid unit test path(s): {invalid_paths[:5]!r}")
+    else:
+        expected_shards = unit_shards(portfolio if mode == "PR" else False, mode=mode)
+        if raw_tia_files not in ("", None):
+            problems.append("unit_tia_files must be empty when unit_tia_mode is full")
+
     expected_python = unit_python_versions(mode)
     try:
         shards = json.loads(outputs.get("unit_shards", ""))
@@ -324,6 +403,116 @@ def validate_unit_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -
     else:
         if pythons != expected_python:
             problems.append(f"unit_python is {pythons!r}; expected {expected_python!r}")
+    return problems
+
+
+UI_FULL_SHARD_COUNT = 3
+
+
+def ui_test_shards(
+    portfolio: bool = False,
+    *,
+    mode: str | None = None,
+    ui_tia_mode: str = "full",
+) -> list[int]:
+    if ui_tia_mode not in ("full", "selected"):
+        raise ValueError(f"Unsupported UI TIA mode: {ui_tia_mode!r}")
+    if ui_tia_mode == "selected":
+        if mode is not None and mode != "PR":
+            raise ValueError(f"Selected UI TIA mode is only valid for PR, not {mode}")
+        if not portfolio:
+            raise ValueError("Selected UI TIA mode requires portfolio PR mode")
+        return [1]
+    if mode is not None and mode not in MODES:
+        raise ValueError(f"Unsupported matrix mode: {mode}")
+    return list(range(1, UI_FULL_SHARD_COUNT + 1))
+
+
+def validate_ui_test_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -> list[str]:
+    """Reject missing, duplicate, forged, or miscounted UI Vitest matrix outputs."""
+    from scripts.ci_ui_vitest_tia import (
+        MAX_UI_SELECTED_FILES,
+        is_safe_vitest_cli_filter,
+        is_ui_vitest_path,
+    )
+
+    problems: list[str] = []
+    if mode != "PR" and portfolio:
+        problems.append(f"portfolio UI test matrix is only valid for PR, not {mode}")
+
+    raw_mode = outputs.get("ui_test_mode", "")
+    raw_selected = outputs.get("ui_test_selected_files", "")
+    if raw_mode in ("full", "selected"):
+        ui_tia_mode = raw_mode
+    else:
+        problems.append(f"ui_test_mode is missing or invalid: {raw_mode!r}")
+        ui_tia_mode = "full"
+
+    if ui_tia_mode == "selected":
+        if mode != "PR" or not portfolio:
+            problems.append(f"ui_test_mode='selected' is only valid for portfolio PRs, not {mode}")
+            expected_shards = ui_test_shards(False, mode=mode)
+        else:
+            expected_shards = ui_test_shards(True, mode="PR", ui_tia_mode="selected")
+        try:
+            selected_files = json.loads(raw_selected)
+        except (TypeError, ValueError):
+            problems.append("ui_test_selected_files output is missing or invalid JSON for selected UI TIA mode")
+        else:
+            if (
+                not isinstance(selected_files, list)
+                or not selected_files
+                or any(not isinstance(item, str) for item in selected_files)
+            ):
+                problems.append(
+                    f"ui_test_selected_files must be a non-empty list of paths: {selected_files!r}"
+                )
+            else:
+                if len(selected_files) > MAX_UI_SELECTED_FILES:
+                    problems.append(
+                        f"ui_test_selected_files exceeds cap ({len(selected_files)} > {MAX_UI_SELECTED_FILES})"
+                    )
+                if len(set(selected_files)) != len(selected_files):
+                    problems.append("ui_test_selected_files contains duplicate path(s)")
+                invalid_paths = [
+                    item
+                    for item in selected_files
+                    if not (is_ui_vitest_path(item) and is_safe_vitest_cli_filter(item))
+                ]
+                if invalid_paths:
+                    problems.append(
+                        f"ui_test_selected_files contains invalid UI Vitest path(s): {invalid_paths[:5]!r}"
+                    )
+    else:
+        expected_shards = ui_test_shards(portfolio if mode == "PR" else False, mode=mode)
+        if raw_selected not in ("", None):
+            try:
+                parsed_selected = json.loads(raw_selected)
+            except (TypeError, ValueError):
+                problems.append("ui_test_selected_files is invalid JSON when ui_test_mode is full")
+            else:
+                if parsed_selected != []:
+                    problems.append("ui_test_selected_files must be empty when ui_test_mode is full")
+
+    try:
+        shards = json.loads(outputs.get("ui_test_shards", ""))
+    except (TypeError, ValueError):
+        problems.append("ui_test_shards output is missing or invalid JSON")
+    else:
+        if not isinstance(shards, list) or any(type(item) is not int for item in shards):
+            problems.append(f"ui_test_shards is invalid: {shards!r}")
+        else:
+            duplicates = sorted({item for item in shards if shards.count(item) > 1})
+            missing = sorted(set(expected_shards) - set(shards))
+            extra = sorted(set(shards) - set(expected_shards))
+            if duplicates:
+                problems.append(f"ui_test_shards contains duplicate shard(s): {duplicates}")
+            if missing:
+                problems.append(f"ui_test_shards is missing shard(s): {missing}")
+            if extra:
+                problems.append(f"ui_test_shards contains unexpected shard(s): {extra}")
+            if not (duplicates or missing or extra) and shards != expected_shards:
+                problems.append(f"ui_test_shards order mismatch: {shards!r}; expected {expected_shards!r}")
     return problems
 
 
@@ -382,6 +571,15 @@ def check_gate(gate: str, needs: dict, *, event_name: str, ref: str) -> list[str
                 portfolio=outputs.get("portfolio") == "true",
             )
         )
+    if "ui-tests" in jobs and plan["jobs"]["ui-tests"] == "run":
+        outputs = needs["changes"].get("outputs", {})
+        problems.extend(
+            validate_ui_test_matrix(
+                outputs,
+                mode=plan["mode"],
+                portfolio=outputs.get("portfolio") == "true",
+            )
+        )
     return problems
 
 
@@ -431,14 +629,44 @@ def validate_rc_candidate_context(
     )
 
 
+def check_desktop_mobile_boundary(repo_root: Path) -> list[str]:
+    """Ensure executable desktop/ sources never reference mobile-only ui/src/mobile."""
+    desktop_dir = repo_root / "desktop"
+    if not desktop_dir.is_dir():
+        return []
+    problems: list[str] = []
+    for path in sorted(desktop_dir.rglob("*")):
+        if (
+            not path.is_file()
+            or path.suffix in {".md", ".png", ".icns", ".ico", ".patch", ".lock"}
+            or "node_modules" in path.parts
+            or "target" in path.parts
+        ):
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("//", "#", "*", "/*")):
+                continue
+            if "ui/src/mobile" in line:
+                problems.append(f"{rel}:{lineno} references ui/src/mobile")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument('--portfolio-gate', choices=['fast-gate', 'sensitive-proof'])
     commands.add_argument("--gate", choices=[*GATES, "master-full-backstop"])
+    commands.add_argument("--check-desktop-mobile-boundary", action="store_true")
     args = parser.parse_args()
     event_name, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
     try:
+        if args.check_desktop_mobile_boundary:
+            problems = check_desktop_mobile_boundary(Path.cwd())
+            for problem in problems:
+                print(f"::error::{problem}")
+            return int(bool(problems))
         if args.portfolio_gate:
             from scripts.ci_fast_pr import verify
             verify(args.portfolio_gate, json.loads(os.environ['NEEDS_JSON']))
@@ -470,13 +698,48 @@ def main() -> int:
         desktop_bootstrap = desktop_bootstrap_route(
             mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )
-        shards = unit_shards(portfolio, mode=mode)
+        if portfolio and not plan['docs_only'] and desktop_bootstrap == 'run':
+            dispatch = {**dispatch, 'ui-checks': 'run'}
+        from scripts.ci_fast_pr import browser_smoke_routes
+        main_flow_smoke, u1_update_check = browser_smoke_routes(mode, scope, plan['docs_only'])
+        from scripts.ci_python_tia import select_unit_tests
+        tia = select_unit_tests(
+            mode=mode,
+            portfolio=portfolio,
+            unit_job_route=dispatch['unit-test-shards'],
+            scope=scope,
+            repo_root=Path.cwd(),
+        )
+        shards = unit_shards(portfolio, mode=mode, tia_mode=tia.mode)
+        tia_files = (
+            json.dumps(list(tia.selected_files), separators=(",", ":"))
+            if tia.mode == "selected"
+            else ""
+        )
+        from scripts.ci_ui_vitest_tia import select_ui_vitest_tests
+        ui_tia = select_ui_vitest_tests(
+            mode=mode,
+            portfolio=portfolio,
+            ui_tests_job_route=dispatch['ui-tests'],
+            scope=scope,
+            repo_root=Path.cwd(),
+        )
+        ui_shards = ui_test_shards(portfolio, mode=mode, ui_tia_mode=ui_tia.mode)
+        ui_selected_files = json.dumps(list(ui_tia.selected_files), separators=(",", ":"))
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
+                stream.write(f"rehearsal_contract={rehearsal_contract_route(scope)}\n")
+                stream.write(f"main_flow_smoke={main_flow_smoke}\nu1_update_check={u1_update_check}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
+                stream.write(f"unit_tia_mode={tia.mode}\nunit_tia_files={tia_files}\n")
+                stream.write(
+                    f"ui_test_mode={ui_tia.mode}\n"
+                    f"ui_test_shards={json.dumps(ui_shards)}\n"
+                    f"ui_test_selected_files={ui_selected_files}\n"
+                )
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
                 stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
@@ -488,6 +751,8 @@ def main() -> int:
             f"## CI scope: {mode} ({scope_label})\n\n"
             + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items())
             + f"\n- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
+            + f"- `unit_tia`: **{tia.mode}** ({tia.reason})\n"
+            + f"- `ui_test_tia`: **{ui_tia.mode}** ({ui_tia.reason})\n"
         )
         if scope:
             summary += f"\n{scope.reason}\n"

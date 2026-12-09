@@ -2,44 +2,42 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { useApi } from './ApiContext';
+import { ApiError, useApi } from './ApiContext';
 import { BotsContext, type BotProfileRequest, type BotRuntimeStatus, type BotsState } from './BotsContext';
 import { UNKNOWN_BOT_ROSTER, useBotRoster } from './BotRosterContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
 import { botDisplayName, botLimitReached, keepBotOrder, type Bot, type BotLimit } from '../lib/bots';
 import { setVoiceVocabulary } from '../lib/voiceVocabulary';
 
-/** Owns the Owner's Bot list (`GET /api/bots`) and each Bot Session's running state.
+/** Owns the readable Bot roster (`GET /api/bots`) and each Bot Session's running state
+ *  for everyone who can read the instance, plus owner-only management state (limit,
+ *  profile dialog, hide-details toggle, write refresh) kept strictly behind `canManage`.
  *
  *  The list is in the server's order (docs/plans/bots.md D13): the main Bot first,
- *  then by when the user last wrote to each, so a message to a Bot, from any device,
- *  moves it up through the same `bots.changed`. A list under the user's hand holds
- *  its order (`holdOrder`) and moves once released.
+ *  then by recent use, updated through `bots.changed`. A list under the user's hand
+ *  holds its order (`holdOrder`) and moves once released.
  *
- *  The list is refetched on `bots.changed` and on every stream (re)connect, since
- *  the broker replays nothing. That event is also how this page's own writes
- *  arrive: `afterWrite` reads the list itself only while the stream is not live,
- *  so a write is never read twice. Unread counts are not here: they come from the
- *  Inbox's per-session map by Session id, as the plan's Web API says. Running state
- *  is read once per Bot Session and then kept by `session.status` frames. */
-export const BotsProvider = ({ children }: { children: ReactNode }) => {
+ *  Non-owners receive a smaller roster payload (handle, display_name, avatar,
+ *  session_id, builtin — no limit, role, agent_name, or hide_details) and never
+ *  call owner-only management routes. */
+function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   const api = useApi();
-  const { t } = useTranslation();
-  const { capabilities } = useInstanceAuthorization();
-  const enabled = capabilities.is_instance_owner === true;
-  const [ownerBots, setBots] = useState<Bot[]>([]);
+  const [rawBots, setBots] = useState<Bot[]>([]);
   const [ownerLimit, setLimit] = useState<BotLimit | null>(null);
   const [loaded, setLoaded] = useState(false);
   // A list the server returned, as opposed to a first read that merely ended.
   const [listed, setListed] = useState(false);
-  const [ownerStatuses, setStatusBySession] = useState<Record<string, BotRuntimeStatus>>({});
-  const [profileRequest, setProfileRequest] = useState<BotProfileRequest | null>(null);
+  // A non-owner read explicitly refused (403 on an older server before non-owner Bots):
+  // degrade cleanly to no-Bots so the phone tab bar keeps `+` and Inbox badges still sync.
+  const [denied, setDenied] = useState(false);
+  const [statuses, setStatusBySession] = useState<Record<string, BotRuntimeStatus>>({});
   // The order a held list keeps (handles), while any hold is open.
   const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
   const holdsRef = useRef(0);
   // The list's own order, as the last read returned it.
   const orderRef = useRef<string[]>([]);
   const readRef = useRef(0);
+  const pendingStatusReconcileRef = useRef(false);
   const sessionIdsRef = useRef<Set<string>>(new Set());
   const streamLiveRef = useRef(false);
 
@@ -62,49 +60,83 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     [api],
   );
 
-  const refresh = useCallback(async () => {
-    if (!enabled) return;
+  const refresh = useCallback(async (options?: { refreshStatuses?: boolean }) => {
+    if (!canRead) return;
+    if (options?.refreshStatuses) pendingStatusReconcileRef.current = true;
     const read = ++readRef.current;
     try {
       const { bots: next, limit } = await api.listBots({ cache: false });
       if (read !== readRef.current) return;
+      const refreshStatuses = pendingStatusReconcileRef.current;
+      pendingStatusReconcileRef.current = false;
       setBots(next);
       orderRef.current = next.map((bot) => bot.handle);
-      setLimit(limit);
+      setLimit(canManage ? limit : null);
+      setDenied(false);
       setListed(true);
       const known = sessionIdsRef.current;
-      const fresh = next.map((bot) => bot.session_id).filter((id) => !known.has(id));
+      const seeded: Record<string, BotRuntimeStatus> = {};
+      const needsFetch: string[] = [];
+      for (const bot of next) {
+        const isFresh = !known.has(bot.session_id);
+        if (bot.agent_status) {
+          if (isFresh || refreshStatuses) seeded[bot.session_id] = bot.agent_status;
+        } else if (isFresh || refreshStatuses) {
+          needsFetch.push(bot.session_id);
+        }
+      }
+      if (Object.keys(seeded).length > 0) {
+        setStatusBySession((prev) => {
+          let changed = false;
+          const merged = { ...prev };
+          for (const [id, status] of Object.entries(seeded)) {
+            if (merged[id] !== status) {
+              merged[id] = status;
+              changed = true;
+            }
+          }
+          return changed ? merged : prev;
+        });
+      }
       sessionIdsRef.current = new Set(next.map((bot) => bot.session_id));
-      if (fresh.length > 0) void readStatuses(fresh);
-    } catch {
-      // Keep the last list: a failed refetch is not "no Bots".
+      if (needsFetch.length > 0) void readStatuses(needsFetch);
+    } catch (err) {
+      if (!canManage && err instanceof ApiError && err.status === 403) {
+        pendingStatusReconcileRef.current = false;
+        setBots([]);
+        orderRef.current = [];
+        sessionIdsRef.current = new Set();
+        setListed(false);
+        setDenied(true);
+      }
+      // Keep the last list on transient errors: a failed refetch is not "no Bots".
     } finally {
       if (read === readRef.current) setLoaded(true);
     }
-  }, [api, enabled, readStatuses]);
-
-  const afterWrite = useCallback(async () => {
-    if (!streamLiveRef.current) await refresh();
-  }, [refresh]);
+  }, [api, canRead, canManage, readStatuses]);
 
   useEffect(() => {
-    if (!enabled) {
-      // A reader who is not the Owner gets nothing (the value below withholds
-      // it), and a read still in flight for an earlier Owner session is dropped.
+    if (!canRead) {
+      // A reader who cannot read the instance gets nothing (the value below withholds
+      // it), and a read still in flight for an earlier session is dropped.
       readRef.current += 1;
+      pendingStatusReconcileRef.current = false;
       sessionIdsRef.current = new Set();
       return;
     }
-    // The first read does not wait for the stream: a stream that never connects
-    // must not leave the Owner without Bots.
-    queueMicrotask(() => void refresh());
+    // Reset any prior server refusal when authorization changes, then read.
+    queueMicrotask(() => {
+      setDenied(false);
+      void refresh();
+    });
     const disconnect = api.connectWorkbenchEvents({
       onConnectionState: (state) => {
         streamLiveRef.current = state === 'connected';
       },
       onConnected: () => {
-        // Nothing replays the gap: re-read the list and every Bot's status.
-        void refresh().then(() => readStatuses([...sessionIdsRef.current]));
+        // Nothing replays the gap: re-read the list, and fetch statuses only for rows
+        // whose roster payload omitted `agent_status` (the Owner's shape).
+        void refresh({ refreshStatuses: true });
       },
       onBotsChanged: () => {
         void refresh();
@@ -122,7 +154,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       streamLiveRef.current = false;
       disconnect();
     };
-  }, [api, enabled, refresh, readStatuses]);
+  }, [api, canRead, refresh, readStatuses]);
 
   const holdOrder = useCallback(() => {
     // The first hold keeps the order shown now, which is the list's own: none was held.
@@ -137,11 +169,48 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     };
   }, []);
 
+  return {
+    rawBots,
+    setBots,
+    ownerLimit,
+    loaded,
+    listed,
+    denied,
+    statuses,
+    heldOrder,
+    streamLiveRef,
+    refresh,
+    holdOrder,
+  };
+}
+
+function useBotManagement({
+  canManage,
+  rawBots,
+  setBots,
+  streamLiveRef,
+  refresh,
+}: {
+  canManage: boolean;
+  rawBots: Bot[];
+  setBots: React.Dispatch<React.SetStateAction<Bot[]>>;
+  streamLiveRef: React.RefObject<boolean>;
+  refresh: () => Promise<unknown>;
+}) {
+  const api = useApi();
+  const [profileRequest, setProfileRequest] = useState<BotProfileRequest | null>(null);
+
+  const afterWrite = useCallback(async () => {
+    if (!canManage) return;
+    if (!streamLiveRef.current) await refresh();
+  }, [canManage, streamLiveRef, refresh]);
+
   const setHideDetails = useCallback(
     async (handle: string, hideDetails: boolean) => {
+      if (!canManage) return false;
       const flip = (value: boolean) => (bots: Bot[]) =>
         bots.map((bot) => (bot.handle === handle ? { ...bot, hide_details: value } : bot));
-      if (!ownerBots.some((bot) => bot.handle === handle)) return false;
+      if (!rawBots.some((bot) => bot.handle === handle)) return false;
       setBots(flip(hideDetails));
       try {
         await api.updateBot(handle, { hide_details: hideDetails });
@@ -153,58 +222,119 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
         void afterWrite();
       }
     },
-    [api, ownerBots, afterWrite],
+    [api, canManage, rawBots, setBots, afterWrite],
   );
 
+  const openProfile = useCallback(
+    (request: BotProfileRequest) => {
+      if (canManage) setProfileRequest(request);
+    },
+    [canManage],
+  );
+
+  const closeProfile = useCallback(() => setProfileRequest(null), []);
+
+  return {
+    afterWrite,
+    setHideDetails,
+    openProfile,
+    profileRequest: canManage ? profileRequest : null,
+    closeProfile,
+  };
+}
+
+export const BotsProvider = ({ children }: { children: ReactNode }) => {
+  const { t } = useTranslation();
+  const { capabilities } = useInstanceAuthorization();
+  const canManage = capabilities.is_instance_owner === true;
+  const canRead = capabilities.can_read_instance === true || canManage;
+  const canChat = capabilities.can_chat === true || canManage;
+  const roster = useReadableBotRoster(canRead, canManage);
+  const management = useBotManagement({
+    canManage,
+    rawBots: roster.rawBots,
+    setBots: roster.setBots,
+    streamLiveRef: roster.streamLiveRef,
+    refresh: roster.refresh,
+  });
+
   const mainDefault = t('bots.mainDefaultName');
+  // The Owner sees Bots from first paint; a non-owner waits for GET /api/bots to confirm
+  // the backend serves non-owner Bots (so a 403 on an older server degrades cleanly).
+  const enabled = canManage || (canRead && roster.listed && !roster.denied);
   const value = useMemo<BotsState>(() => {
-    const bots = !enabled ? [] : heldOrder ? keepBotOrder(ownerBots, heldOrder) : ownerBots;
-    const statusBySession = enabled ? ownerStatuses : {};
-    const limit = enabled ? ownerLimit : null;
+    const bots = !enabled ? [] : roster.heldOrder ? keepBotOrder(roster.rawBots, roster.heldOrder) : roster.rawBots;
+    const statusBySession = enabled ? roster.statuses : {};
+    const limit = canManage ? roster.ownerLimit : null;
     const bySession = new Map(bots.map((bot) => [bot.session_id, bot]));
-    const byAgent = new Map(bots.map((bot) => [bot.agent_name, bot]));
+    const byAgent = new Map(
+      canManage
+        ? bots.filter((bot) => Boolean(bot.agent_name)).map((bot) => [bot.agent_name, bot] as const)
+        : [],
+    );
     const byHandle = new Map(bots.map((bot) => [bot.handle, bot]));
     return {
       enabled,
+      canManage,
       bots,
-      loaded: enabled && loaded,
-      listed: enabled && listed,
+      loaded: canRead && roster.loaded,
+      listed: enabled && roster.listed,
       mainBot: bots.find((bot) => bot.builtin) ?? null,
       limit,
-      atLimit: botLimitReached(limit),
+      atLimit: canManage ? botLimitReached(limit) : false,
       statusBySession,
       botForSession: (sessionId) => (sessionId ? bySession.get(sessionId) : undefined),
       botForAgent: (agentName) => (agentName ? byAgent.get(agentName) : undefined),
       botForHandle: (handle) => (handle ? byHandle.get(handle) : undefined),
       displayName: (bot) => botDisplayName(bot, mainDefault),
-      afterWrite,
-      holdOrder,
-      setHideDetails,
-      openProfile: (request) => {
-        if (enabled) setProfileRequest(request);
-      },
-      profileRequest: enabled ? profileRequest : null,
-      closeProfile: () => setProfileRequest(null),
+      afterWrite: management.afterWrite,
+      holdOrder: roster.holdOrder,
+      setHideDetails: management.setHideDetails,
+      openProfile: management.openProfile,
+      profileRequest: management.profileRequest,
+      closeProfile: management.closeProfile,
     };
-  }, [enabled, ownerBots, heldOrder, ownerLimit, loaded, listed, ownerStatuses, mainDefault, afterWrite, holdOrder, setHideDetails, profileRequest]);
+  }, [
+    enabled,
+    canRead,
+    canManage,
+    roster.rawBots,
+    roster.heldOrder,
+    roster.ownerLimit,
+    roster.loaded,
+    roster.listed,
+    roster.statuses,
+    roster.holdOrder,
+    mainDefault,
+    management.afterWrite,
+    management.setHideDetails,
+    management.openProfile,
+    management.profileRequest,
+    management.closeProfile,
+  ]);
 
   // The Inbox above the router splits its counts by this list (BotRosterContext).
-  // A reader who is not the Owner has none to wait for; the Owner's is known once
-  // the server has returned it, since a failed read is not "no Bots".
+  // A reader who cannot read the instance, or whose non-owner roster request was
+  // refused (403 on an older server), has no Bots to wait for; otherwise the roster
+  // is known once the server has returned it, since a transient read error is not "no Bots".
   const { publish } = useBotRoster();
-  const rosterKnown = !enabled || listed;
+  const rosterKnown = !canRead || roster.listed || (!canManage && roster.denied);
   useEffect(() => {
     publish({ known: rosterKnown, sessionIds: new Set(value.bots.map((bot) => bot.session_id)) });
   }, [publish, rosterKnown, value.bots]);
   // Signing out unmounts this provider; the next reader's list is not known yet.
   useEffect(() => () => publish(UNKNOWN_BOT_ROSTER), [publish]);
 
-  // Every dictation hears the Bots by the names the reader sees, the main Bot's first; a rename
-  // lands here with the list, so the next dictation uses it.
+  // Dictation hears the Bots by the names the reader sees, the main Bot's first,
+  // only for readers who can chat; a rename lands here with the list.
   useEffect(() => {
+    if (!canChat) {
+      setVoiceVocabulary([]);
+      return;
+    }
     const names = [...value.bots].sort((a, b) => Number(b.builtin) - Number(a.builtin)).map(value.displayName);
     setVoiceVocabulary(names);
-  }, [value]);
+  }, [canChat, value]);
   useEffect(() => () => setVoiceVocabulary([]), []);
 
   return <BotsContext.Provider value={value}>{children}</BotsContext.Provider>;

@@ -69,4 +69,15 @@ describe('settings section memory', () => {
     expect(settingsResumePath(true, storageHolding('/settings/service')))
       .toBe('/settings/service');
   });
+
+  it('falls back to General when a Member remembers Owner-only Experimental or a Viewer remembers Computer Use', () => {
+    expect(settingsResumePath(true, storageHolding('/settings/experimental'), false))
+      .toBe(SETTINGS_LANDING_PATH);
+    expect(settingsResumePath(true, storageHolding('/settings/experimental'), true))
+      .toBe('/settings/experimental');
+    expect(settingsResumePath(false, storageHolding('/settings/computer-use'), false))
+      .toBe(SETTINGS_LANDING_PATH);
+    expect(settingsResumePath(true, storageHolding('/settings/computer-use'), false))
+      .toBe('/settings/computer-use');
+  });
 });

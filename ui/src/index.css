@@ -51,17 +51,16 @@
   --mobile-nav-center-rise: 11px;
   /* The home-indicator inset alone, for padding a bottom edge clear of it. */
   --safe-area-bottom: env(safe-area-inset-bottom);
-  /* How far the hold-to-talk card's halo reaches past its edge (`.voice-card-halo`): a phone's
-     screen is small, so its halo is half a desktop's. */
-  --voice-card-halo: 28px;
-  /* The same halo, smaller, around everything else a hold lays over the page (`.voice-overlay-halo`):
-     the cancel target and its hint, a mouse's hint, the note about attachments. */
-  --voice-overlay-halo: 18px;
+  /* How far the hold-to-talk card's halo reaches past its edge (`.voice-card-halo`): tight
+     separation from the page behind it without washing out neighbouring controls. */
+  --voice-card-halo: 14px;
+  /* Tight separation around compact voice overlays (`.voice-overlay-halo`). */
+  --voice-overlay-halo: 10px;
 }
 @media (min-width: 768px) {
   :root {
-    --voice-card-halo: 56px;
-    --voice-overlay-halo: 24px;
+    --voice-card-halo: 20px;
+    --voice-overlay-halo: 12px;
   }
 }
 
@@ -463,6 +462,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --shadow-glow-lg-violet: 0 0 32px -8px color-mix(in srgb, var(--violet) 44%, transparent);
 
   --shadow-glow-xl-mint: 0 0 48px -12px color-mix(in srgb, var(--mint) 44%, transparent);
+  --shadow-glow-xl-gold: 0 0 48px -12px color-mix(in srgb, var(--gold) 44%, transparent);
 
   /* The onboarding active/hover card halo: the design draws an OFFSET drop shadow,
      not a centred one, so this role is excused from the scale's centring rule and
@@ -1070,14 +1070,24 @@ body {
   margin: 0;
 }
 
-/* Page-family glow utilities. Apply on the scrolling main container. */
-.page-glow-console {
+/* Page-family glow utilities. On desktop (md+), applied on the document-scrolling
+   <main> with fixed attachment; on phones (< md), AppShell paints the glow on its
+   non-scrolling viewport shell instead of the overflow-y-auto <main> and drops
+   fixed attachment, so iOS WebKit never repaints a stretched copy into <main>'s
+   scrolled-contents layer clipped to the padded content bounds. */
+@utility page-glow-console {
   background: var(--gradient-console);
   background-attachment: fixed;
+  @media (width < 48rem) {
+    background-attachment: scroll;
+  }
 }
-.page-glow-settings {
+@utility page-glow-settings {
   background: var(--gradient-settings);
   background-attachment: fixed;
+  @media (width < 48rem) {
+    background-attachment: scroll;
+  }
 }
 .page-glow-wizard-welcome {
   background: var(--gradient-wizard-welcome);
@@ -1098,6 +1108,15 @@ body {
 .page-glow-wizard-summary {
   background: var(--gradient-wizard-summary);
   background-attachment: fixed;
+}
+@media (width < 48rem) {
+  .page-glow-wizard-welcome,
+  .page-glow-wizard-backends,
+  .page-glow-wizard-platforms,
+  .page-glow-wizard-slack,
+  .page-glow-wizard-summary {
+    background-attachment: scroll;
+  }
 }
 
 body {
@@ -1858,13 +1877,14 @@ pre,
    2026-11-05): no overlay text ever sits bare on the page's own text. Each sits under what it
    belongs to (a negative z-index in that element's stacking context), so the element stays sharp. */
 .voice-card-halo,
-.voice-overlay-halo {
+.voice-overlay-halo,
+.voice-target-halo {
   position: absolute;
   z-index: -1;
   pointer-events: none;
-  background: color-mix(in srgb, var(--background) 72%, transparent);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  background: color-mix(in srgb, var(--background) 44%, transparent);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
 }
 .voice-card-halo {
   /* Opaque at the card's edge, falling off fast, gone at the halo's own edge; on both axes. */
@@ -1876,17 +1896,29 @@ pre,
   mask-image: var(--voice-card-halo-x), var(--voice-card-halo-y);
   mask-composite: intersect;
 }
-/* The small halo is an ellipse, not a box: a small element's box halo shows straight edges and
-   corners, and cuts a line or a word of the page off crisply where it ends. The ellipse takes the
-   shape of what it wraps (insets in percent of it), wide enough that the element's corners sit in
-   its opaque core, and fades to nothing over the outer half of its reach, so page text it
-   overlaps dims progressively. */
+/* Compact radial separation around voice overlays: tight enough never to wash out a neighbour. */
 .voice-overlay-halo {
-  --voice-overlay-halo-fade: #000 52%, rgb(0 0 0 / 0.82) 62%, rgb(0 0 0 / 0.5) 74%, rgb(0 0 0 / 0.2) 87%, transparent 100%;
+  --voice-overlay-halo-fade: #000 58%, rgb(0 0 0 / 0.45) 78%, transparent 100%;
   --voice-overlay-halo-mask: radial-gradient(closest-side, var(--voice-overlay-halo-fade));
-  inset: calc(-68% - var(--voice-overlay-halo) / 3);
+  inset: calc(var(--voice-overlay-halo) * -1);
   -webkit-mask-image: var(--voice-overlay-halo-mask);
   mask-image: var(--voice-overlay-halo-mask);
+}
+/* Tight circular separation around each 68px arc target disc; fades smoothly to transparent
+   inside the 10px halo (closest-side so 100% meets the circle edge with no hard rim). */
+.voice-target-halo {
+  --voice-target-halo-mask: radial-gradient(
+    closest-side,
+    #000 74%,
+    rgb(0 0 0 / 0.8) 81%,
+    rgb(0 0 0 / 0.44) 88%,
+    rgb(0 0 0 / 0.14) 94%,
+    transparent 100%
+  );
+  inset: -10px;
+  border-radius: 9999px;
+  -webkit-mask-image: var(--voice-target-halo-mask);
+  mask-image: var(--voice-target-halo-mask);
 }
 /* The cancel target (a 56px ×, 8px gap, a 16px hint line) has one halo made of two ellipses
    joined: one around the ×, set a little above it and wide, so the page's header beside and above
@@ -1896,6 +1928,69 @@ pre,
   --voice-overlay-halo-mask: radial-gradient(100px 64px at 50% 64px, var(--voice-overlay-halo-fade)),
     radial-gradient(50% 22px at 50% calc(100% - 24px), var(--voice-overlay-halo-fade));
   inset: -44px -72px -16px;
+}
+
+/* Locked hold-to-talk edge glow, pulsing recording sign, and snap-in tap targets. */
+@keyframes voice-edge-pulse {
+  50% { opacity: 0.45; }
+}
+@keyframes voice-rec-blink {
+  50% { opacity: 0.25; }
+}
+@keyframes voice-target-snap {
+  from { transform: scale(0.6); opacity: 0; }
+  60% { transform: scale(1.12); }
+}
+@keyframes voice-ring-ping {
+  0% { transform: scale(0.92); opacity: 0.9; }
+  75%, 100% { transform: scale(1.35); opacity: 0; }
+}
+@keyframes voice-box-breathe {
+  50% { box-shadow: var(--shadow-glow-sm-mint); }
+}
+@keyframes voice-avatar-breathe {
+  50% { box-shadow: 0 0 0 3px var(--mint), var(--shadow-glow-md-mint); }
+}
+.voice-edge-live {
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--mint) 55%, transparent),
+    inset var(--shadow-glow-xl-mint);
+  animation: voice-edge-pulse 2.4s ease-in-out infinite;
+}
+.voice-edge-warn {
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--gold) 60%, transparent),
+    inset var(--shadow-glow-xl-gold);
+  animation: voice-edge-pulse 2.4s ease-in-out infinite;
+}
+.voice-edge-cut {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--gold) 55%, transparent);
+}
+.voice-rec-dot {
+  animation: voice-rec-blink 1.1s ease-in-out infinite;
+}
+.voice-target-snap {
+  animation: voice-target-snap 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.voice-ring-ping {
+  animation: voice-ring-ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+.voice-box-breathe {
+  animation: voice-box-breathe 2.2s ease-in-out infinite;
+}
+.voice-avatar-breathe {
+  animation: voice-avatar-breathe 2.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-edge-live,
+  .voice-edge-warn,
+  .voice-rec-dot,
+  .voice-target-snap,
+  .voice-ring-ping,
+  .voice-box-breathe,
+  .voice-avatar-breathe {
+    animation: none !important;
+  }
 }
 .bot-strip-scroller {
   margin: -14px 0 0 -12px;
@@ -1909,6 +2004,19 @@ pre,
 }
 .bot-strip-scroller.bot-strip-fade {
   mask-image: linear-gradient(to right, transparent, #000 12px, #000 calc(100% - 28px), transparent);
+}
+/* Mobile capability pill strip: soft edge fade while tabs overflow horizontally. */
+.capability-tabs-fade-right {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.capability-tabs-fade-left {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px);
+  mask-image: linear-gradient(to right, transparent, #000 28px);
+}
+.capability-tabs-fade-both {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
 }
 
 /* Loading without a spinner (ui/design: system/skeleton/*). A list that knows

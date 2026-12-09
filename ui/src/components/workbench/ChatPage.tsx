@@ -429,17 +429,18 @@ export const ChatPage: React.FC = () => {
   // A Bot's permanent conversation (docs/plans/bots.md D5): the header shows the
   // Bot, and the Session cannot be archived or renamed. The id namespace says so
   // before the Bot list has answered; the list supplies the face.
-  const { bots, listed: botsListed, displayName: botDisplayName, botForSession } = useBots();
+  const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession } = useBots();
   const botConversation = isBotSessionId(sessionId);
   const [sessionCanChat, setSessionCanChat] = useState(false);
   const canChat = capabilities.can_chat && sessionCanChat;
-  const canManageShowPageAsInstance = capabilities.can_use_show_pages;
+  const canUseShowPages = capabilities.can_use_show_pages;
+  const canCreateShowPage = canUseShowPages && canChat;
   const [showPageAccessResult, setShowPageAccessResult] = useState<{
     sessionId: string;
     probe: ShowPageAccessProbe;
   } | null>(null);
   const showPageAccessProbeGenerationRef = useRef(0);
-  const currentShowPageAccessProbe = canManageShowPageAsInstance
+  const currentShowPageAccessProbe = canUseShowPages
     && showPageAccessResult?.sessionId === sessionId
     ? showPageAccessResult?.probe ?? null
     : null;
@@ -447,11 +448,11 @@ export const ChatPage: React.FC = () => {
     ? currentShowPageAccessProbe.access
     : null;
   const showPageRestoreAccess = showPageRestoreAccessDecision(
-    canManageShowPageAsInstance,
+    canCreateShowPage,
     currentShowPageAccessProbe,
   );
   const { canOpen: canOpenShowPage, canManage: canManageShowPage } = showPageHeaderAccess(
-    canManageShowPageAsInstance,
+    canCreateShowPage,
     showPageAccess,
   );
   // This session's own unread state, plus the mark-read write. Neither needs the
@@ -600,12 +601,12 @@ export const ChatPage: React.FC = () => {
     }
   }, [api]);
   useEffect(() => {
-    if (!sessionId || !canManageShowPageAsInstance) return undefined;
+    if (!sessionId || !canUseShowPages) return undefined;
     void probeShowPageAccess(sessionId);
     return () => {
       showPageAccessProbeGenerationRef.current += 1;
     };
-  }, [canManageShowPageAsInstance, probeShowPageAccess, sessionId]);
+  }, [canUseShowPages, probeShowPageAccess, sessionId]);
   // The mounted Show Page frame, so parent-level chords can also be bound inside
   // its document (see the ⌘⇧D effect). Stable callback + ref, never state: a ref
   // callback that set state would re-create itself on every commit and re-attach
@@ -700,7 +701,9 @@ export const ChatPage: React.FC = () => {
 
   // Pending vault requests for this session. Provision requests are attached to
   // the Agent reply that announced them; access/sign retain the approval flow.
-  const { requests: vaultRequests, refresh: refreshVaultRequests } = usePendingVaultRequests(sessionId ?? '');
+  const { requests: vaultRequests, refresh: refreshVaultRequests } = usePendingVaultRequests(
+    capabilities.can_use_vault_secrets ? (sessionId ?? '') : '',
+  );
   // All pending approval (access/sign) requests for this session govern the
   // float's mount and dialog lifetime. Provision requests never enter it.
   const pendingApprovals = useMemo(
@@ -1280,7 +1283,7 @@ export const ChatPage: React.FC = () => {
     const inboxRow = inboxSessions?.find((row) => row.session_id === id) ?? null;
     const bot = isBotSessionId(id) ? botForSession(id) : undefined;
     const session = listedSession(projectsTree, id, inboxRow?.project_id ?? null)
-      ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name ?? null) : null);
+      ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null) : null);
     if (!session) return null;
     return { session, latest: inboxRow ? latestFromInboxRow(inboxRow) : null };
   }, [inboxSessions, projectsTree, botForSession]);
@@ -1744,7 +1747,7 @@ export const ChatPage: React.FC = () => {
   }, [settlePendingSend, reconcile]);
 
   const refreshQueue = useCallback(async (isCurrentRequest?: () => boolean) => {
-    if (!sessionId) return null;
+    if (!sessionId || !capabilities.can_chat) return null;
     const claimQueueSnapshot = beginQueueSnapshotRead(sessionId);
     const queueRead = queueReadGenerationRef.current;
     try {
@@ -1760,7 +1763,7 @@ export const ChatPage: React.FC = () => {
       /* leave the last-known queue; the next queue.updated refetches */
       return null;
     }
-  }, [api, beginQueueSnapshotRead, sessionId, showQueuedSends]);
+  }, [api, beginQueueSnapshotRead, capabilities.can_chat, sessionId, showQueuedSends]);
 
   // Prepend an older page, keeping the retained window bounded. Paging up only
   // fires while scrolled to the top (not pinned), so the newest overflow goes:
@@ -3070,7 +3073,7 @@ export const ChatPage: React.FC = () => {
       const q = query.trim().toLowerCase();
       // The live Bot list decides which Agents are Bots: this page's Agent rows are
       // a bootstrap snapshot, and a Bot removed since then is an Agent again.
-      const botAgents = liveBotAgentNames({ bots, listed: botsListed });
+      const botAgents = liveBotAgentNames({ bots, listed: botsListed, canManage: canManageBots });
       const botResults: MentionSearchResult[] = bots
         .filter((bot) => !q || botDisplayName(bot).toLowerCase().includes(q) || bot.handle.includes(q))
         .map((bot) => ({ kind: 'bot', handle: bot.handle, display_name: botDisplayName(bot), avatar: bot.avatar }));
@@ -3083,7 +3086,7 @@ export const ChatPage: React.FC = () => {
         .map((a) => ({ kind: 'agent', name: a.name, agent_id: a.id, backend: a.backend, description: a.description }));
       return [...botResults, ...agentResults];
     },
-    [agents, bots, botsListed, botDisplayName],
+    [agents, bots, botsListed, canManageBots, botDisplayName],
   );
 
   // # reference source: recent active sessions machine-wide (excluding the current
@@ -3111,6 +3114,18 @@ export const ChatPage: React.FC = () => {
   const performShowPageAction = useCallback(
     async (sid: string, target: 'inline' | 'prepare'): Promise<boolean> => {
       if (!canOpenShowPage || readOnly) return false;
+      // Read-only readers (Viewers, or callers without session-level edit
+      // access) cannot call `/ensure`, which requires both instance and
+      // project edit authority. When `/access` confirmed an existing page they
+      // may view, open the authenticated `/show/<sid>/` surface directly.
+      if (!canCreateShowPage) {
+        if (target === 'inline') {
+          setShowPageUrl(showPageEmbeddedPath(showPagePrivatePath(sid)));
+          setShowPageMode(true);
+          writeChatViewMode(sid, 'show-page');
+        }
+        return true;
+      }
       const request = ++showPageRequestRef.current;
       setShowPageBusy(true);
       try {
@@ -3158,7 +3173,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canOpenShowPage, readOnly, api, sendMessage, t],
+    [canCreateShowPage, canOpenShowPage, readOnly, api, sendMessage, t],
   );
 
   const openShowPage = useCallback(
@@ -3899,6 +3914,12 @@ export const ChatPage: React.FC = () => {
   });
   const agentDisplayName = session ? sessionAgentDisplayName(session, agents, t('common.removedAssistant')) : '';
   const conversationBot = botConversation ? botForSession(sessionId) : undefined;
+  const isBotTarget = Boolean(
+    conversationBot
+    || (botConversation
+      && !session?.project_id
+      && (session?.metadata?.kind === 'bot' || session?.metadata?.kind === 'main')),
+  );
   // A Bot's conversation reads like talking to a person while its "Hide details"
   // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
   // before the Bot list has answered. Anything else shows what it always has.
@@ -3958,9 +3979,10 @@ export const ChatPage: React.FC = () => {
     session
     && conversationBot
     && writable
+    && canManageBots
     && isBotResetSupported(session, agents, unsupportedResetSessionIds),
   );
-  const resetDialogOpen = Boolean(session && conversationBot && writable && resetDialogSessionId === session.id);
+  const resetDialogOpen = Boolean(session && conversationBot && writable && canManageBots && resetDialogSessionId === session.id);
   const activeResetError = resetError && session && resetError.sessionId === session.id ? resetError.message : null;
 
   const openResetDialog = useCallback(() => {
@@ -4148,6 +4170,7 @@ export const ChatPage: React.FC = () => {
           showPageAccess={showPageAccess}
           canOpenShowPage={canOpenShowPage}
           canManageShowPage={canManageShowPage}
+          canReadShowPageDetail={canCreateShowPage}
           canManageInstance={capabilities.can_manage_instance}
           canPinToDock={capabilities.can_chat}
           sessionActions={sessionActions}
@@ -4347,7 +4370,7 @@ export const ChatPage: React.FC = () => {
           onSend={(text, attachments, references, metadata) =>
             sendMessage(text, attachments, metadata, references, { fromComposer: true })
           }
-          onStop={stopMessage}
+          onStop={isBotTarget && !canManageBots ? undefined : stopMessage}
           busy={working}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
@@ -4360,8 +4383,9 @@ export const ChatPage: React.FC = () => {
             ? { name: conversationBotName, avatar: conversationBot?.avatar ?? null }
             : { name: session.title || t('chat.untitled'), title: t('voice.composer.toSession', { title: session.title || t('chat.untitled') }) }}
           // Hidden with the rest of the chat surface in Show Page mode, which is
-          // also where the header used to withdraw the picker.
-          actions={!writable ? null : chatSnapshotView?.partial && !session.agent_name ? (
+          // also where the header used to withdraw the picker. A Bot's route is
+          // owner-only (PATCH /api/sessions/<bot_id> returns 403 otherwise).
+          actions={!writable || (isBotTarget && !canManageBots) ? null : chatSnapshotView?.partial && !session.agent_name ? (
             // Opened from a list that does not say which Agent the chat runs on:
             // the picker's place holds a block until the bootstrap names it.
             <Skeleton data-route-picker-skeleton className="h-6 w-36 rounded-full" />
@@ -4990,7 +5014,7 @@ interface ComposeProps {
   actions: React.ReactNode;
   readVoiceContext: ComposerProps['readVoiceContext'];
   onSend: (text: string, attachments?: ComposerAttachment[], references?: MentionReference[], metadata?: Record<string, unknown>) => void;
-  onStop: () => void;
+  onStop?: () => void;
   busy: boolean;
   sessionId: string;
   initialDraft: string | null;
@@ -5223,6 +5247,7 @@ interface ChatHeaderBarProps {
   showPageAccess?: ShowPageAccess | null;
   canOpenShowPage?: boolean;
   canManageShowPage?: boolean;
+  canReadShowPageDetail?: boolean;
   canManageInstance?: boolean;
   canPinToDock?: boolean;
   // Shared session actions, rendered behind a ⋯ beside the title on desktop and
@@ -5240,16 +5265,22 @@ interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onResetConversation, titleFieldRef }) => {
+export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onResetConversation, titleFieldRef }) => {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
   // place of the editable title, with its profile and "Hide details" in the ⋯ menu.
   // Its id says it is a Bot's before the Bot list answers; until then the title stays static.
-  const { botForSession, openProfile: openBotProfile, setHideDetails } = useBots();
+  const { botForSession, canManage: canManageBots, openProfile: openBotProfile, setHideDetails } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
+  const isBotTarget = Boolean(
+    conversationBot
+    || (botConversation
+      && !session.project_id
+      && (session.metadata?.kind === 'bot' || session.metadata?.kind === 'main')),
+  );
   const windowChrome = useDesktopWindowChrome();
   const readOnly = !writable;
   const sessionReadOnly = readOnlyReason !== null;
@@ -5262,7 +5293,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
   // ``!readOnly`` twice over: useSessionActions already yields an empty list for a
   // read-only session, and the withdrawal is re-stated here so this header cannot
   // grow a ⋯ full of guaranteed-409 rows if a future caller passes actions anyway.
-  const botActions: SessionActionDescriptor[] = conversationBot && writable
+  const botActions: SessionActionDescriptor[] = conversationBot && writable && canManageBots
     ? [
         {
           id: 'profile',
@@ -5374,9 +5405,9 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
             row has no backend at all (``agent_backend`` is empty by design), so the
             agent name — which would fall back to the default agent's, naming a route
             this session will never run — is omitted there rather than invented. */}
-        {!showPageMode && readOnly && (
+        {!showPageMode && readOnly && (!isBotTarget || readOnlyReason !== null) && (
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
-            {readOnlyReason !== 'system' && (
+            {readOnlyReason !== 'system' && !isBotTarget && (
               <span className="truncate text-[12px] font-medium text-muted">
                 {sessionAgentLabel || (defaultAgent ? agentDisplayLabel(defaultAgent, t('common.removedAssistant')) : t('newSession.defaultAgent'))}
               </span>
@@ -5433,6 +5464,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
                 sessionId={session.id}
                 showRoute={showPagePrivatePath(session.id)}
                 initialAccess={showPageAccess}
+                canReadDetail={canReadShowPageDetail}
                 canManageInstance={canManageInstance}
                 canPinToDock={canPinToDock}
                 onPayloadChange={onShowPageVisibilityChange}
