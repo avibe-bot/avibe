@@ -67,6 +67,7 @@ from storage.skill_catalogs import CatalogReferenceError
 
 BATCH_ROWS = 500
 SCAN_ROWS = 2000
+ROWID_WINDOW = 5000
 
 DEFAULT_INACTIVE_BACKGROUND_DAYS = 30
 MIN_INACTIVE_BACKGROUND_DAYS = 7
@@ -99,6 +100,53 @@ _AUTO_VACUUM_MODES: dict[int, str] = {0: "NONE", 1: "FULL", 2: "INCREMENTAL"}
 _OPEN_TURN_QUERIES: tuple[tuple[str, str], ...] = (
     ("uq_session_turns_live_session", "state IN ('starting', 'active')"),
     ("uq_session_turns_waiting_successor", "state = 'waiting'"),
+)
+
+# Shared query templates pinned by EXPLAIN QUERY PLAN tests so production scans
+# and scale regression tests never drift.
+_PASS_A_PRE_COMPACTION_SQL = (
+    "SELECT id, context_seq, content_json FROM messages "
+    "WHERE session_id = :sid "
+    "AND context_seq IS NOT NULL AND context_seq < :before_seq AND context_seq > :last_seq "
+    "AND content_json LIKE '%\"thinking\"%' AND content_json LIKE '%\"signature\"%' "
+    "ORDER BY context_seq ASC LIMIT :limit"
+)
+_PASS_A_STRIP_ALL_SQL = (
+    "SELECT id, created_at, content_json FROM messages "
+    "WHERE session_id = :sid "
+    "AND (created_at, id) > (:last_created, :last_id) "
+    "AND content_json LIKE '%\"thinking\"%' AND content_json LIKE '%\"signature\"%' "
+    "ORDER BY created_at ASC, id ASC LIMIT :limit"
+)
+_PASS_B1_CACHE_ROWID_SQL = (
+    "SELECT id, session_id, content_json FROM messages NOT INDEXED "
+    "WHERE rowid > :lo AND rowid <= :hi "
+    "AND author = 'agent' AND context_seq IS NOT NULL "
+    "AND content_json LIKE '%\"cache\"%' "
+    "AND (content_json LIKE '%\"prefix\"%' "
+    "     OR content_json LIKE '%\"route_hashes\"%' "
+    "     OR content_json LIKE '%\"tool_hashes\"%') "
+    "ORDER BY rowid ASC"
+)
+_PASS_B2_SKILL_CATALOG_SQL = (
+    "SELECT id, created_at, content_json FROM agent_events "
+    "WHERE visibility = 'trace' "
+    "AND event_type IN ('skill.catalog_result', 'skill.load_result') "
+    "AND event_type = 'skill.catalog_result' "
+    "AND (created_at, id) > (:last_created, :last_id) "
+    "AND content_json LIKE '%\"entries\"%' "
+    "ORDER BY created_at ASC, id ASC LIMIT :limit"
+)
+_PASS_B3_VAULT_ROWID_SQL = (
+    "SELECT id, delivery FROM vault_audit NOT INDEXED "
+    "WHERE rowid > :lo AND rowid <= :hi "
+    "AND event = 'proxied' AND delivery IS NOT NULL "
+    "AND delivery LIKE '%\"_resource_access_snapshot\"%' "
+    "AND CASE WHEN json_valid(delivery) "
+    "         THEN json_type(delivery, '$._resource_access_snapshot') = 'object' "
+    "              AND json_type(delivery, '$._resource_access_snapshot.ref') IS NULL "
+    "         ELSE 0 END "
+    "ORDER BY rowid ASC"
 )
 
 
@@ -495,6 +543,66 @@ def _latest_clean_compaction_floor(
         bound = seq - 1
 
 
+def _extract_raw_fork_source_id(metadata_json: Any) -> Optional[str]:
+    if not isinstance(metadata_json, str) or "fork_source_session_id" not in metadata_json:
+        return None
+    try:
+        parsed = json.loads(metadata_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    source = str(parsed.get("fork_source_session_id") or "").strip()
+    return source or None
+
+
+def _protect_live_fork_ancestors(
+    conn: Connection,
+    *,
+    live_fork_children: list[tuple[str, str]],
+    compaction_floors: dict[str, Optional[int]],
+    has_compaction_index: bool,
+    has_events_table: bool,
+    target_ancestors: Optional[set[str]] = None,
+) -> dict[str, int]:
+    """Compute per-ancestor upper caps protecting live forked descendants.
+
+    Fails closed: if ``_ancestry`` raises ``TranscriptError`` (malformed or
+    cyclic fork metadata), the directly referenced ``fork_source_session_id``
+    is capped at ``0`` so none of its rows are stripped.
+    """
+    from storage.agent_transcript import TranscriptError, _ancestry
+
+    ancestor_caps: dict[str, int] = {}
+    for child_id, meta_raw in live_fork_children:
+        raw_source_id = _extract_raw_fork_source_id(meta_raw)
+        try:
+            chain = _ancestry(conn, child_id)
+        except (TranscriptError, ValueError, TypeError):
+            if raw_source_id and (target_ancestors is None or raw_source_id in target_ancestors):
+                ancestor_caps[raw_source_id] = 0
+            continue
+        ancestors = chain[1:]
+        if target_ancestors is not None:
+            ancestors = [(aid, bound) for aid, bound in ancestors if aid in target_ancestors]
+            if not ancestors:
+                continue
+        if child_id in compaction_floors:
+            child_floor = compaction_floors[child_id] or 0
+        else:
+            child_floor = (
+                _latest_clean_compaction_floor(conn, child_id, has_compaction_index=has_compaction_index)
+                if has_events_table
+                else None
+            ) or 0
+            compaction_floors[child_id] = child_floor or None
+        for ancestor_id, bound in ancestors:
+            if bound is None or child_floor <= bound:
+                prev = ancestor_caps.get(ancestor_id)
+                ancestor_caps[ancestor_id] = child_floor if prev is None else min(prev, child_floor)
+    return ancestor_caps
+
+
 def _compute_thinking_session_rules(
     conn: Connection,
     *,
@@ -524,7 +632,7 @@ def _compute_thinking_session_rules(
     whole_eligible: set[str] = set()
     compaction_floors: dict[str, Optional[int]] = {}
     open_turn_sessions: set[str] = set()
-    live_fork_children: list[str] = []
+    live_fork_children: list[tuple[str, str]] = []
 
     for row in session_rows:
         sid = str(row["id"])
@@ -551,27 +659,21 @@ def _compute_thinking_session_rules(
             else None
         )
         compaction_floors[sid] = floor
-        meta_raw = row["metadata_json"] or ""
+        meta_raw = str(row["metadata_json"] or "")
         if "fork_source_session_id" in meta_raw:
-            live_fork_children.append(sid)
+            live_fork_children.append((sid, meta_raw))
 
-    # Protect any ancestor rows still replayed by a live forked descendant.
-    # If descendant D inherits ancestor A up to ``bound`` and D's own clean
-    # compaction floor (0 if none) is <= bound, A must keep context_seq >= floor_D.
-    ancestor_caps: dict[str, int] = {}
-    if live_fork_children:
-        from storage.agent_transcript import TranscriptError, _ancestry
-
-        for child_id in live_fork_children:
-            child_floor = compaction_floors.get(child_id) or 0
-            try:
-                chain = _ancestry(conn, child_id)
-            except (TranscriptError, ValueError, TypeError):
-                continue
-            for ancestor_id, bound in chain[1:]:
-                if bound is None or child_floor <= bound:
-                    prev = ancestor_caps.get(ancestor_id)
-                    ancestor_caps[ancestor_id] = child_floor if prev is None else min(prev, child_floor)
+    ancestor_caps = (
+        _protect_live_fork_ancestors(
+            conn,
+            live_fork_children=live_fork_children,
+            compaction_floors=compaction_floors,
+            has_compaction_index=has_compaction_index,
+            has_events_table=has_events_table,
+        )
+        if live_fork_children
+        else {}
+    )
 
     rules: list[_SessionThinkingRule] = []
     for row in session_rows:
@@ -653,9 +755,15 @@ def _strip_thinking_signatures_from_json(content_json: str) -> Optional[tuple[st
 
 
 def _compact_backfill_status(conn: Connection, tables: set[str], indexes: set[str]) -> dict[str, Any]:
-    """Check whether stored epoch and schema admit Epoch-3/4 compact backfill."""
+    """Check whether the shared writer gate and schema admit compact backfill.
+
+    Delegates directly to ``compatibility.permits_compact_writes(conn)`` so
+    Pass B shares one writer authority with ``session_cache``,
+    ``skill_catalogs``, and ``vault_service``.
+    """
     try:
         epoch = compatibility.read_compatibility_epoch(conn.connection.driver_connection)
+        permitted = compatibility.permits_compact_writes(conn)
     except compatibility.CompatibilityEpochError as exc:
         return {
             "epoch": None,
@@ -665,9 +773,11 @@ def _compact_backfill_status(conn: Connection, tables: set[str], indexes: set[st
             "vault_snapshot_ready": False,
             "vault_snapshot_skip_reason": "compact_backfill_unavailable",
         }
-    supported = compatibility.supported_reader_epochs()
-    if epoch is None or epoch < 3 or epoch not in supported:
-        reason = f"unsupported_or_pre_epoch_3 (epoch={epoch})"
+    if not permitted:
+        reason = (
+            f"compact_writes_not_permitted (epoch={epoch}, "
+            f"verified_writer_epoch={compatibility.VERIFIED_COMPACT_WRITER_EPOCH})"
+        )
         return {
             "epoch": epoch,
             "eligible": False,
@@ -746,7 +856,7 @@ def _strip_cache_baselines_from_json(content_json: str) -> Optional[tuple[dict[s
 
 
 def _prepare_skill_catalog_compaction(content_json: str) -> Optional[tuple[str, str, str, int]]:
-    """Return ``(digest, entries_json, new_content_json, saved_bytes)`` for inline catalogs."""
+    """Return ``(digest, entries_json, new_content_json, saved_bytes)`` when shrinking."""
     try:
         content = json.loads(content_json)
     except (ValueError, TypeError):
@@ -758,12 +868,19 @@ def _prepare_skill_catalog_compaction(content_json: str) -> Optional[tuple[str, 
         or not isinstance(content["entries"], list)
     ):
         return None
-    entries_json = json.dumps(content["entries"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(entries_json.encode("utf-8")).hexdigest()
-    body = {key: value for key, value in content.items() if key != "entries"}
-    body["entries_ref"] = digest
-    new_json = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    saved = max(_utf8_len(content_json) - _utf8_len(new_json), 0)
+    try:
+        entries_json = json.dumps(
+            content["entries"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        digest = hashlib.sha256(entries_json.encode("utf-8")).hexdigest()
+        body = {key: value for key, value in content.items() if key != "entries"}
+        body["entries_ref"] = digest
+        new_json = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    saved = _utf8_len(content_json) - _utf8_len(new_json)
+    if saved <= 0:
+        return None
     return digest, entries_json, new_json, saved
 
 
@@ -895,85 +1012,44 @@ def plan_slim(
     }
 
 
+def _rowid_bounds(conn: Connection, table_name: str) -> tuple[int, int]:
+    """O(1) B-tree boundary seeks for ``rowid`` window pagination."""
+    assert table_name in {"messages", "vault_audit"}
+    min_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MIN(rowid), 0) FROM {table_name}").scalar() or 0)
+    max_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MAX(rowid), 0) FROM {table_name}").scalar() or 0)
+    return min_rid, max_rid
+
+
 def _iter_thinking_candidates_readonly(conn: Connection, rule: _SessionThinkingRule):
     """Yield ``(id, content_json)`` for one session via indexed keyset pagination."""
-    if rule.strip_all:
-        last_created = ""
-        last_id = ""
-        while True:
-            rows = conn.execute(
-                text(
-                    "SELECT id, created_at, content_json FROM messages "
-                    "WHERE session_id = :sid "
-                    "AND (created_at > :last_created OR (created_at = :last_created AND id > :last_id)) "
-                    "AND content_json LIKE '%\"thinking\"%' AND content_json LIKE '%\"signature\"%' "
-                    "ORDER BY created_at ASC, id ASC LIMIT :limit"
-                ),
-                {
-                    "sid": rule.session_id,
-                    "last_created": last_created,
-                    "last_id": last_id,
-                    "limit": SCAN_ROWS,
-                },
-            ).all()
-            if not rows:
-                break
-            for row_id, _created, content_json in rows:
-                yield str(row_id), str(content_json)
-            last_id, last_created = str(rows[-1][0]), str(rows[-1][1])
-            if len(rows) < SCAN_ROWS:
-                break
-    else:
-        assert rule.strip_before_seq is not None
-        last_seq = -1
-        while True:
-            rows = conn.execute(
-                text(
-                    "SELECT id, context_seq, content_json FROM messages "
-                    "WHERE session_id = :sid "
-                    "AND context_seq IS NOT NULL AND context_seq < :before_seq AND context_seq > :last_seq "
-                    "AND content_json LIKE '%\"thinking\"%' AND content_json LIKE '%\"signature\"%' "
-                    "ORDER BY context_seq ASC LIMIT :limit"
-                ),
-                {
-                    "sid": rule.session_id,
-                    "before_seq": rule.strip_before_seq,
-                    "last_seq": last_seq,
-                    "limit": SCAN_ROWS,
-                },
-            ).all()
-            if not rows:
-                break
-            for row_id, _seq, content_json in rows:
-                yield str(row_id), str(content_json)
-            last_seq = int(rows[-1][1])
-            if len(rows) < SCAN_ROWS:
-                break
+    last_created = ""
+    last_id = ""
+    last_seq = -1
+    while True:
+        chunk, last_created, last_id, last_seq, done = _fetch_thinking_chunk(
+            conn,
+            rule,
+            last_created=last_created,
+            last_id=last_id,
+            last_seq=last_seq,
+        )
+        yield from chunk
+        if done:
+            break
 
 
 def _iter_cache_baseline_candidates(conn: Connection):
-    """Yield ``(id, session_id, content_json)`` via primary-key keyset scan."""
-    last_id = ""
-    while True:
-        rows = conn.execute(
-            text(
-                "SELECT id, session_id, content_json FROM messages "
-                "WHERE id > :last_id "
-                "AND content_json LIKE '%\"cache\"%' "
-                "AND (content_json LIKE '%\"prefix\"%' "
-                "     OR content_json LIKE '%\"route_hashes\"%' "
-                "     OR content_json LIKE '%\"tool_hashes\"%') "
-                "ORDER BY id ASC LIMIT :limit"
-            ),
-            {"last_id": last_id, "limit": SCAN_ROWS},
-        ).all()
-        if not rows:
-            break
+    """Yield ``(id, session_id, content_json)`` in bounded ``rowid`` windows."""
+    min_rid, max_rid = _rowid_bounds(conn, "messages")
+    if max_rid <= 0:
+        return
+    lo = max(min_rid - 1, 0)
+    while lo < max_rid:
+        hi = min(lo + ROWID_WINDOW, max_rid)
+        rows = conn.execute(text(_PASS_B1_CACHE_ROWID_SQL), {"lo": lo, "hi": hi}).all()
         for row_id, session_id, content_json in rows:
             yield str(row_id), (str(session_id) if session_id is not None else None), str(content_json)
-        last_id = str(rows[-1][0])
-        if len(rows) < SCAN_ROWS:
-            break
+        lo = hi
 
 
 def _iter_skill_catalog_candidates(conn: Connection):
@@ -982,15 +1058,7 @@ def _iter_skill_catalog_candidates(conn: Connection):
     last_id = ""
     while True:
         rows = conn.execute(
-            text(
-                "SELECT id, created_at, content_json FROM agent_events "
-                "WHERE visibility = 'trace' "
-                "AND event_type IN ('skill.catalog_result', 'skill.load_result') "
-                "AND event_type = 'skill.catalog_result' "
-                "AND (created_at > :last_created OR (created_at = :last_created AND id > :last_id)) "
-                "AND content_json LIKE '%\"entries\"%' "
-                "ORDER BY created_at ASC, id ASC LIMIT :limit"
-            ),
+            text(_PASS_B2_SKILL_CATALOG_SQL),
             {"last_created": last_created, "last_id": last_id, "limit": SCAN_ROWS},
         ).all()
         if not rows:
@@ -1003,25 +1071,17 @@ def _iter_skill_catalog_candidates(conn: Connection):
 
 
 def _iter_vault_audit_candidates(conn: Connection):
-    """Yield ``(id, delivery)`` for ``proxied`` audit rows via primary-key scan."""
-    last_id = ""
-    while True:
-        rows = conn.execute(
-            text(
-                "SELECT id, delivery FROM vault_audit "
-                "WHERE id > :last_id AND event = 'proxied' AND delivery IS NOT NULL "
-                "AND delivery LIKE '%\"_resource_access_snapshot\"%' "
-                "ORDER BY id ASC LIMIT :limit"
-            ),
-            {"last_id": last_id, "limit": SCAN_ROWS},
-        ).all()
-        if not rows:
-            break
+    """Yield ``(id, delivery)`` for inline ``proxied`` audit rows in bounded ``rowid`` windows."""
+    min_rid, max_rid = _rowid_bounds(conn, "vault_audit")
+    if max_rid <= 0:
+        return
+    lo = max(min_rid - 1, 0)
+    while lo < max_rid:
+        hi = min(lo + ROWID_WINDOW, max_rid)
+        rows = conn.execute(text(_PASS_B3_VAULT_ROWID_SQL), {"lo": lo, "hi": hi}).all()
         for row_id, delivery_raw in rows:
             yield str(row_id), str(delivery_raw)
-        last_id = str(rows[-1][0])
-        if len(rows) < SCAN_ROWS:
-            break
+        lo = hi
 
 
 # --- Write execution helpers --------------------------------------------------
@@ -1059,20 +1119,22 @@ def _flush_thinking_batch(
     tables: set[str],
     indexes: set[str],
 ) -> tuple[int, int]:
-    """Re-read by PK and strip non-redacted thinking signatures in one short write tx."""
+    """Re-verify eligibility under the write lock and strip thinking signatures."""
     if not batch:
         return 0, 0
     ids = [item[0] for item in batch]
     rules_by_id = {item[0]: (item[1], item[2], item[3]) for item in batch}
     batch_sids = {item[1] for item in batch}
     whole_sids = {item[1] for item in batch if item[2]}
+    compacted_sids = {item[1] for item in batch if not item[2]}
+    has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
+    has_events_table = "agent_events" in tables
     modified = 0
     saved_bytes = 0
     ownership = True
     with engine.begin() as conn:
         reserve_write_lock(conn)
-        # Re-check open turns and session state strictly for batch sessions via
-        # the partial unique indexes (never scans session_turns history).
+        # 1. Re-check open turns strictly for batch sessions via partial indexes.
         open_sessions = _open_turn_session_ids(
             conn, tables, session_ids=batch_sids, indexes=indexes
         )
@@ -1103,6 +1165,62 @@ def _flush_thinking_batch(
                 )
                 if is_archived or is_stale_bg:
                     still_whole_eligible.add(sid_val)
+
+        # 2. Re-check live fork descendants (including forks created mid-run).
+        live_fork_rows = conn.execute(
+            select(
+                agent_sessions.c.id,
+                agent_sessions.c.visibility,
+                agent_sessions.c.agent_status,
+                agent_sessions.c.last_active_at,
+                agent_sessions.c.updated_at,
+                agent_sessions.c.metadata_json,
+            ).where(
+                agent_sessions.c.status != "archived",
+                agent_sessions.c.metadata_json.like("%fork_source_session_id%"),
+            )
+        ).mappings().all()
+        live_fork_children: list[tuple[str, str]] = []
+        if live_fork_rows:
+            fork_child_ids = {str(r["id"]) for r in live_fork_rows}
+            fork_open = _open_turn_session_ids(conn, tables, session_ids=fork_child_ids, indexes=indexes)
+            for frow in live_fork_rows:
+                fid = str(frow["id"])
+                f_open = fid in fork_open or str(frow["agent_status"] or "") == "running"
+                f_act = _parse_iso(frow["last_active_at"]) or _parse_iso(frow["updated_at"])
+                f_stale_bg = (
+                    str(frow["visibility"] or "") == "background"
+                    and not f_open
+                    and f_act is not None
+                    and f_act < cutoff
+                )
+                if not f_stale_bg:
+                    live_fork_children.append((fid, str(frow["metadata_json"] or "")))
+        tx_ancestor_caps = (
+            _protect_live_fork_ancestors(
+                conn,
+                live_fork_children=live_fork_children,
+                compaction_floors={},
+                has_compaction_index=has_compaction_index,
+                has_events_table=has_events_table,
+                target_ancestors=batch_sids,
+            )
+            if live_fork_children
+            else {}
+        )
+
+        # 3. Re-verify clean compaction floor for compacted sessions in this batch.
+        tx_compaction_floors: dict[str, Optional[int]] = {}
+        for sid_val in compacted_sids:
+            if sid_val in running_sessions:
+                tx_compaction_floors[sid_val] = None
+                continue
+            tx_compaction_floors[sid_val] = (
+                _latest_clean_compaction_floor(conn, sid_val, has_compaction_index=has_compaction_index)
+                if has_events_table
+                else None
+            )
+
         rows = conn.execute(
             select(messages.c.id, messages.c.session_id, messages.c.context_seq, messages.c.content_json).where(
                 messages.c.id.in_(ids)
@@ -1112,11 +1230,21 @@ def _flush_thinking_batch(
             expected_sid, strip_all, strip_before = rules_by_id[str(row_id)]
             if str(sid or "") != expected_sid or expected_sid in running_sessions:
                 continue
+            cap = tx_ancestor_caps.get(expected_sid)
             if strip_all:
                 if expected_sid not in still_whole_eligible:
                     continue
+                if cap is not None:
+                    if ctx_seq is None or int(ctx_seq) >= cap:
+                        continue
             else:
-                if ctx_seq is None or strip_before is None or int(ctx_seq) >= strip_before:
+                fresh_floor = tx_compaction_floors.get(expected_sid)
+                if fresh_floor is None or strip_before is None:
+                    continue
+                effective_floor = min(strip_before, fresh_floor)
+                if cap is not None:
+                    effective_floor = min(effective_floor, cap)
+                if ctx_seq is None or int(ctx_seq) >= effective_floor:
                     continue
             stripped = _strip_thinking_signatures_from_json(str(content_json))
             if stripped is None:
@@ -1146,13 +1274,7 @@ def _fetch_thinking_chunk(
     """Fetch one bounded chunk of thinking-signature candidates for ``rule``."""
     if rule.strip_all:
         rows = conn.execute(
-            text(
-                "SELECT id, created_at, content_json FROM messages "
-                "WHERE session_id = :sid "
-                "AND (created_at > :last_created OR (created_at = :last_created AND id > :last_id)) "
-                "AND content_json LIKE '%\"thinking\"%' AND content_json LIKE '%\"signature\"%' "
-                "ORDER BY created_at ASC, id ASC LIMIT :limit"
-            ),
+            text(_PASS_A_STRIP_ALL_SQL),
             {
                 "sid": rule.session_id,
                 "last_created": last_created,
@@ -1168,13 +1290,7 @@ def _fetch_thinking_chunk(
 
     assert rule.strip_before_seq is not None
     rows = conn.execute(
-        text(
-            "SELECT id, context_seq, content_json FROM messages "
-            "WHERE session_id = :sid "
-            "AND context_seq IS NOT NULL AND context_seq < :before_seq AND context_seq > :last_seq "
-            "AND content_json LIKE '%\"thinking\"%' AND content_json LIKE '%\"signature\"%' "
-            "ORDER BY context_seq ASC LIMIT :limit"
-        ),
+        text(_PASS_A_PRE_COMPACTION_SQL),
         {
             "sid": rule.session_id,
             "before_seq": rule.strip_before_seq,
@@ -1254,21 +1370,22 @@ def _flush_cache_baseline_batch(
     ownership = True
     with engine.begin() as conn:
         reserve_write_lock(conn)
-        rows = conn.execute(
-            select(messages.c.id, messages.c.session_id, messages.c.content_json).where(messages.c.id.in_(ids))
-        ).all()
-        for row_id, session_id, content_json in rows:
-            stripped = _strip_cache_baselines_from_json(str(content_json))
-            if stripped is None:
-                continue
-            cache_record, new_json, delta = stripped
-            if session_id:
-                session_cache._upsert(conn, str(session_id), cache_record)
-            conn.execute(
-                messages.update().where(messages.c.id == row_id).values(content_json=new_json)
-            )
-            modified += 1
-            saved_bytes += delta
+        if compatibility.permits_compact_writes(conn):
+            rows = conn.execute(
+                select(messages.c.id, messages.c.session_id, messages.c.content_json).where(messages.c.id.in_(ids))
+            ).all()
+            for row_id, session_id, content_json in rows:
+                stripped = _strip_cache_baselines_from_json(str(content_json))
+                if stripped is None:
+                    continue
+                cache_record, new_json, delta = stripped
+                if session_id:
+                    session_cache._upsert(conn, str(session_id), cache_record)
+                conn.execute(
+                    messages.update().where(messages.c.id == row_id).values(content_json=new_json)
+                )
+                modified += 1
+                saved_bytes += delta
         if not renew_lease(conn, state.token):
             ownership = False
     state.batches += 1
@@ -1280,26 +1397,18 @@ def _flush_cache_baseline_batch(
 def _run_pass_b1_cache_baselines(engine: Engine, state: _RunState) -> dict[str, int]:
     modified_rows = 0
     saved_bytes = 0
-    last_id = ""
+    with engine.connect() as read_conn:
+        min_rid, max_rid = _rowid_bounds(read_conn, "messages")
+    if max_rid <= 0:
+        return {"modified_rows": 0, "saved_bytes": 0}
+    lo = max(min_rid - 1, 0)
     pending: list[str] = []
-    while not state.stop_requested():
+    while lo < max_rid and not state.stop_requested():
+        hi = min(lo + ROWID_WINDOW, max_rid)
         with engine.connect() as read_conn:
-            rows = read_conn.execute(
-                text(
-                    "SELECT id, content_json FROM messages "
-                    "WHERE id > :last_id "
-                    "AND content_json LIKE '%\"cache\"%' "
-                    "AND (content_json LIKE '%\"prefix\"%' "
-                    "     OR content_json LIKE '%\"route_hashes\"%' "
-                    "     OR content_json LIKE '%\"tool_hashes\"%') "
-                    "ORDER BY id ASC LIMIT :limit"
-                ),
-                {"last_id": last_id, "limit": SCAN_ROWS},
-            ).all()
-        if not rows:
-            break
-        last_id = str(rows[-1][0])
-        for row_id, content_json in rows:
+            rows = read_conn.execute(text(_PASS_B1_CACHE_ROWID_SQL), {"lo": lo, "hi": hi}).all()
+        lo = hi
+        for row_id, _sid, content_json in rows:
             if state.stop_requested():
                 break
             if _strip_cache_baselines_from_json(str(content_json)) is None:
@@ -1312,8 +1421,6 @@ def _run_pass_b1_cache_baselines(engine: Engine, state: _RunState) -> dict[str, 
                 pending = []
                 if state.stop_requested():
                     break
-        if len(rows) < SCAN_ROWS:
-            break
     if pending and not state.stop_requested():
         m, s = _flush_cache_baseline_batch(engine, pending, state)
         modified_rows += m
@@ -1333,38 +1440,39 @@ def _flush_skill_catalog_batch(
     ownership = True
     with engine.begin() as conn:
         reserve_write_lock(conn)
-        rows = conn.execute(
-            select(
-                agent_events.c.id,
-                agent_events.c.event_type,
-                agent_events.c.visibility,
-                agent_events.c.content_json,
-            ).where(agent_events.c.id.in_(ids))
-        ).all()
-        for row_id, event_type, visibility, content_json in rows:
-            if event_type != "skill.catalog_result" or visibility != "trace":
-                continue
-            prepared = _prepare_skill_catalog_compaction(str(content_json))
-            if prepared is None:
-                continue
-            digest, entries_json, new_json, delta = prepared
-            conn.execute(
-                sqlite_insert(skill_catalogs)
-                .values(digest=digest, entries_json=entries_json)
-                .on_conflict_do_nothing(index_elements=["digest"])
-            )
-            stored = conn.execute(
-                select(skill_catalogs.c.entries_json).where(skill_catalogs.c.digest == digest)
-            ).scalar_one()
-            if stored != entries_json:
-                raise CatalogReferenceError("Skill catalog snapshot content conflict")
-            conn.execute(
-                agent_events.update()
-                .where(agent_events.c.id == row_id)
-                .values(content_json=new_json)
-            )
-            modified += 1
-            saved_bytes += delta
+        if compatibility.permits_compact_writes(conn):
+            rows = conn.execute(
+                select(
+                    agent_events.c.id,
+                    agent_events.c.event_type,
+                    agent_events.c.visibility,
+                    agent_events.c.content_json,
+                ).where(agent_events.c.id.in_(ids))
+            ).all()
+            for row_id, event_type, visibility, content_json in rows:
+                if event_type != "skill.catalog_result" or visibility != "trace":
+                    continue
+                prepared = _prepare_skill_catalog_compaction(str(content_json))
+                if prepared is None:
+                    continue
+                digest, entries_json, new_json, delta = prepared
+                conn.execute(
+                    sqlite_insert(skill_catalogs)
+                    .values(digest=digest, entries_json=entries_json)
+                    .on_conflict_do_nothing(index_elements=["digest"])
+                )
+                stored = conn.execute(
+                    select(skill_catalogs.c.entries_json).where(skill_catalogs.c.digest == digest)
+                ).scalar_one()
+                if stored != entries_json:
+                    raise CatalogReferenceError("Skill catalog snapshot content conflict")
+                conn.execute(
+                    agent_events.update()
+                    .where(agent_events.c.id == row_id)
+                    .values(content_json=new_json)
+                )
+                modified += 1
+                saved_bytes += delta
         if not renew_lease(conn, state.token):
             ownership = False
     state.batches += 1
@@ -1382,15 +1490,7 @@ def _run_pass_b2_skill_catalogs(engine: Engine, state: _RunState) -> dict[str, i
     while not state.stop_requested():
         with engine.connect() as read_conn:
             rows = read_conn.execute(
-                text(
-                    "SELECT id, created_at, content_json FROM agent_events "
-                    "WHERE visibility = 'trace' "
-                    "AND event_type IN ('skill.catalog_result', 'skill.load_result') "
-                    "AND event_type = 'skill.catalog_result' "
-                    "AND (created_at > :last_created OR (created_at = :last_created AND id > :last_id)) "
-                    "AND content_json LIKE '%\"entries\"%' "
-                    "ORDER BY created_at ASC, id ASC LIMIT :limit"
-                ),
+                text(_PASS_B2_SKILL_CATALOG_SQL),
                 {"last_created": last_created, "last_id": last_id, "limit": SCAN_ROWS},
             ).all()
         if not rows:
@@ -1430,29 +1530,30 @@ def _flush_vault_audit_batch(
     ownership = True
     with engine.begin() as conn:
         reserve_write_lock(conn)
-        rows = conn.execute(
-            select(vault_audit.c.id, vault_audit.c.event, vault_audit.c.delivery).where(
-                vault_audit.c.id.in_(ids)
-            )
-        ).all()
-        for row_id, event_name, delivery_raw in rows:
-            if event_name != "proxied" or not delivery_raw:
-                continue
-            extracted = _extract_inline_vault_snapshot(str(delivery_raw))
-            if extracted is None:
-                continue
-            delivery_dict, snapshot_dict, _ = extracted
-            ref_id = vault_snapshots.intern(conn, snapshot_dict)
-            updated_delivery = dict(delivery_dict)
-            updated_delivery[_AUDIT_ACCESS_SNAPSHOT_KEY] = {"ref": ref_id}
-            new_delivery = _dump_compact_json(updated_delivery)
-            conn.execute(
-                vault_audit.update()
-                .where(vault_audit.c.id == row_id)
-                .values(delivery=new_delivery)
-            )
-            modified += 1
-            saved_bytes += max(_utf8_len(str(delivery_raw)) - _utf8_len(new_delivery), 0)
+        if compatibility.permits_compact_writes(conn):
+            rows = conn.execute(
+                select(vault_audit.c.id, vault_audit.c.event, vault_audit.c.delivery).where(
+                    vault_audit.c.id.in_(ids)
+                )
+            ).all()
+            for row_id, event_name, delivery_raw in rows:
+                if event_name != "proxied" or not delivery_raw:
+                    continue
+                extracted = _extract_inline_vault_snapshot(str(delivery_raw))
+                if extracted is None:
+                    continue
+                delivery_dict, snapshot_dict, _ = extracted
+                ref_id = vault_snapshots.intern(conn, snapshot_dict)
+                updated_delivery = dict(delivery_dict)
+                updated_delivery[_AUDIT_ACCESS_SNAPSHOT_KEY] = {"ref": ref_id}
+                new_delivery = _dump_compact_json(updated_delivery)
+                conn.execute(
+                    vault_audit.update()
+                    .where(vault_audit.c.id == row_id)
+                    .values(delivery=new_delivery)
+                )
+                modified += 1
+                saved_bytes += max(_utf8_len(str(delivery_raw)) - _utf8_len(new_delivery), 0)
         if not renew_lease(conn, state.token):
             ownership = False
     state.batches += 1
@@ -1464,22 +1565,17 @@ def _flush_vault_audit_batch(
 def _run_pass_b3_vault_audit(engine: Engine, state: _RunState) -> dict[str, int]:
     modified_rows = 0
     saved_bytes = 0
-    last_id = ""
+    with engine.connect() as read_conn:
+        min_rid, max_rid = _rowid_bounds(read_conn, "vault_audit")
+    if max_rid <= 0:
+        return {"modified_rows": 0, "saved_bytes": 0}
+    lo = max(min_rid - 1, 0)
     pending: list[str] = []
-    while not state.stop_requested():
+    while lo < max_rid and not state.stop_requested():
+        hi = min(lo + ROWID_WINDOW, max_rid)
         with engine.connect() as read_conn:
-            rows = read_conn.execute(
-                text(
-                    "SELECT id, delivery FROM vault_audit "
-                    "WHERE id > :last_id AND event = 'proxied' AND delivery IS NOT NULL "
-                    "AND delivery LIKE '%\"_resource_access_snapshot\"%' "
-                    "ORDER BY id ASC LIMIT :limit"
-                ),
-                {"last_id": last_id, "limit": SCAN_ROWS},
-            ).all()
-        if not rows:
-            break
-        last_id = str(rows[-1][0])
+            rows = read_conn.execute(text(_PASS_B3_VAULT_ROWID_SQL), {"lo": lo, "hi": hi}).all()
+        lo = hi
         for row_id, delivery_raw in rows:
             if state.stop_requested():
                 break
@@ -1493,8 +1589,6 @@ def _run_pass_b3_vault_audit(engine: Engine, state: _RunState) -> dict[str, int]
                 pending = []
                 if state.stop_requested():
                     break
-        if len(rows) < SCAN_ROWS:
-            break
     if pending and not state.stop_requested():
         m, s = _flush_vault_audit_batch(engine, pending, state)
         modified_rows += m

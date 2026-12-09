@@ -449,6 +449,12 @@ def test_pass_a_strips_dead_thinking_signatures_and_preserves_live_and_redacted(
 def test_pass_b_backfills_cache_skills_and_vault_audit_cleanly(slim_db) -> None:
     engine, _ = slim_db
     with engine.begin() as conn:
+        # Hold DB at epoch 3 (the currently proven compact-writer boundary on master).
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == compatibility.COMPATIBILITY_EPOCH_KEY)
+            .values(value_json="3")
+        )
         _insert_session(conn, "ses_cache", status="active", visibility="foreground", last_active_at=_NOW)
         older_cache = _cache_record(started_at=1000.0, context_seq=1)
         newer_cache = _cache_record(started_at=2000.0, context_seq=2)
@@ -861,23 +867,20 @@ def test_cli_data_slim_plan_run_validation_and_compact_lock_refusal(slim_db, mon
     assert cli._CLI_COMMAND_FLOORS[("data", "slim")] == cli._CLI_COMMAND_FLOORS[("data", "retention")]
 
 
-def test_pass_b_runs_on_epoch_4_and_skips_vault_when_high_water_missing(slim_db, monkeypatch) -> None:
-    from core import device_channel_release
-
+def test_pass_b_honors_permits_compact_writes_gate_and_skips_missing_vault_high_water(slim_db, monkeypatch) -> None:
     engine, _ = slim_db
-    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     with engine.begin() as conn:
         conn.execute(
             state_meta.update()
             .where(state_meta.c.key == compatibility.COMPATIBILITY_EPOCH_KEY)
-            .values(value_json="4")
+            .values(value_json="3")
         )
         conn.execute(state_meta.delete().where(state_meta.c.key == vault_snapshots.HIGH_WATER_KEY))
-        _insert_session(conn, "ses_ep4", status="active", visibility="foreground", last_active_at=_NOW)
+        _insert_session(conn, "ses_gate", status="active", visibility="foreground", last_active_at=_NOW)
         _insert_message(
             conn,
-            "m_ep4",
-            "ses_ep4",
+            "m_gate",
+            "ses_gate",
             context_seq=1,
             content_json=_response_content_json(
                 thinking_sig=None,
@@ -900,9 +903,33 @@ def test_pass_b_runs_on_epoch_4_and_skips_vault_when_high_water_missing(slim_db,
             )
         )
 
+    # 1. Unproven writer (VERIFIED_COMPACT_WRITER_EPOCH=None) must refuse Pass B even on epoch 3!
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", None)
+    blocked_plan = sqlite_slimming.plan_slim(engine, now=_NOW)
+    assert blocked_plan["compact_backfill_eligible"] is False
+    assert blocked_plan["categories"]["cache_baselines"]["eligible_rows"] == 0
+
+    blocked_run = sqlite_slimming.run_slim(engine, compact=False, now=_NOW)
+    assert blocked_run["compact_backfill_eligible"] is False
+    assert blocked_run["categories"]["cache_baselines"]["modified_rows"] == 0
+
+    # 2. In-transaction re-check: if permits_compact_writes flips False before flush, 0 rows mutate.
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
+    original_permits = compatibility.permits_compact_writes
+    with engine.begin() as conn:
+        token = sqlite_slimming.try_acquire_lease(conn, now=_NOW)
+    assert token is not None
+    state = sqlite_slimming._RunState(batch_rows=10, max_batches=None, token=token, cancel_event=None)
+    monkeypatch.setattr(compatibility, "permits_compact_writes", lambda _conn: False)
+    m, s = sqlite_slimming._flush_cache_baseline_batch(engine, ["m_gate"], state)
+    assert (m, s) == (0, 0)
+    with engine.begin() as conn:
+        sqlite_slimming.release_lease(conn, token)
+    monkeypatch.setattr(compatibility, "permits_compact_writes", original_permits)
+
+    # 3. With valid writer proof on epoch 3, cache backfill runs while missing high-water skips vault cleanly.
     plan = sqlite_slimming.plan_slim(engine, now=_NOW)
     assert plan["compact_backfill_eligible"] is True
-    assert plan["compatibility_epoch"] == 4
     assert plan["categories"]["cache_baselines"]["eligible_rows"] == 1
     assert plan["categories"]["vault_audit_snapshots"]["skipped_reason"] == "vault_snapshot_high_water_uninitialized"
 
@@ -911,6 +938,113 @@ def test_pass_b_runs_on_epoch_4_and_skips_vault_when_high_water_missing(slim_db,
     assert res["categories"]["cache_baselines"]["modified_rows"] == 1
     assert res["categories"]["vault_audit_snapshots"]["modified_rows"] == 0
     assert res["categories"]["vault_audit_snapshots"]["skipped_reason"] == "vault_snapshot_high_water_uninitialized"
+
+
+def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ancestry(slim_db) -> None:
+    engine, _ = slim_db
+    stale_at = _NOW - timedelta(days=45)
+    recent_at = _NOW - timedelta(days=2)
+
+    with engine.begin() as conn:
+        # 1. Fail-closed ancestry: child has invalid fork_source_context_seq -> parent MUST be protected!
+        _insert_session(conn, "ses_bad_parent", status="archived", visibility="foreground", last_active_at=stale_at)
+        _insert_message(
+            conn,
+            "m_bad_parent",
+            "ses_bad_parent",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="SIG_BAD_PARENT_" + "a" * 300),
+        )
+        _insert_session(
+            conn,
+            "ses_bad_child",
+            status="active",
+            visibility="foreground",
+            last_active_at=recent_at,
+            metadata={"fork_source_session_id": "ses_bad_parent", "fork_source_context_seq": "corrupt"},
+        )
+
+        # 2. Target archived session for mid-run fork TOCTOU test.
+        _insert_session(conn, "ses_mid_fork", status="archived", visibility="foreground", last_active_at=stale_at)
+        _insert_message(
+            conn,
+            "m_mid_fork",
+            "ses_mid_fork",
+            context_seq=2,
+            content_json=_response_content_json(thinking_sig="SIG_MID_FORK_" + "b" * 300),
+        )
+
+        # 3. Target compacted session for mid-run compaction invalidation TOCTOU test.
+        _insert_session(conn, "ses_mid_cmp", status="active", visibility="foreground", last_active_at=recent_at)
+        _insert_message(
+            conn,
+            "m_mid_cmp",
+            "ses_mid_cmp",
+            context_seq=2,
+            content_json=_response_content_json(thinking_sig="SIG_MID_CMP_" + "c" * 300),
+        )
+        _insert_compaction(conn, "ev_mid_cmp", "ses_mid_cmp", context_seq=6, first_kept_seq=5)
+
+    # Verify fail-closed ancestry excluded ses_bad_parent right from planning.
+    plan = sqlite_slimming.plan_slim(engine, inactive_background_days=30, now=_NOW)
+    assert plan["categories"]["thinking_signatures"]["eligible_rows"] == 2
+
+    # Simulate TOCTOU: after planning, BEFORE _flush_thinking_batch acquires the write lock:
+    # - A new live fork child is created pointing to ses_mid_fork.
+    # - ev_mid_cmp becomes invalid (empty non-reset summary).
+    with engine.begin() as conn:
+        _insert_session(
+            conn,
+            "ses_new_child",
+            status="active",
+            visibility="foreground",
+            last_active_at=recent_at,
+            metadata={"fork_source_session_id": "ses_mid_fork", "fork_source_context_seq": 4},
+        )
+        bad_cmp = json.loads(
+            conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev_mid_cmp")).scalar_one()
+        )
+        bad_cmp["summary"] = ""
+        conn.execute(
+            agent_events.update()
+            .where(agent_events.c.id == "ev_mid_cmp")
+            .values(content_json=json.dumps(bad_cmp))
+        )
+        token = sqlite_slimming.try_acquire_lease(conn, now=_NOW)
+        tables = sqlite_slimming._existing_tables(conn)
+        indexes = sqlite_slimming._existing_indexes(conn)
+
+    assert token is not None
+    state = sqlite_slimming._RunState(batch_rows=10, max_batches=None, token=token, cancel_event=None)
+    m, s = sqlite_slimming._flush_thinking_batch(
+        engine,
+        [
+            ("m_mid_fork", "ses_mid_fork", True, None),
+            ("m_mid_cmp", "ses_mid_cmp", False, 5),
+        ],
+        state,
+        cutoff=_NOW - timedelta(days=30),
+        tables=tables,
+        indexes=indexes,
+    )
+    with engine.begin() as conn:
+        sqlite_slimming.release_lease(conn, token)
+    assert (m, s) == (0, 0)
+
+    # All 3 rows must still retain their thinking signatures.
+    with engine.connect() as conn:
+        for mid in ("m_bad_parent", "m_mid_fork", "m_mid_cmp"):
+            raw = conn.execute(select(messages.c.content_json).where(messages.c.id == mid)).scalar_one()
+            parsed = message_from_dict(json.loads(raw)["model"]["message"])
+            tbs = [b for b in parsed.content if isinstance(b, ThinkingBlock)]
+            assert tbs[0].signature is not None, mid
+
+
+def test_pass_b2_skips_non_shrinking_empty_catalogs_and_rejects_nan() -> None:
+    # Empty entries list would grow if replaced with a 64-char sha256 entries_ref.
+    assert sqlite_slimming._prepare_skill_catalog_compaction(json.dumps({"entries": []})) is None
+    # Non-JSON NaN values must be rejected cleanly via allow_nan=False.
+    assert sqlite_slimming._prepare_skill_catalog_compaction('{"entries": [{"score": NaN, "pad": "' + "x" * 200 + '"}]}') is None
 
 
 def test_offline_compact_defers_on_low_disk_without_dropping_orphan_indexes(slim_db) -> None:
@@ -935,20 +1069,94 @@ def test_offline_compact_defers_on_low_disk_without_dropping_orphan_indexes(slim
         assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 0
 
 
-def test_incremental_vacuum_steps_full_page_budget_and_open_turn_plan_uses_partial_indexes(slim_db) -> None:
+def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db) -> None:
     engine, _ = slim_db
-    # 1. Pin EXPLAIN QUERY PLAN for the in-transaction open-turn check so it
-    # never scans session_turns history while holding SQLite's write lock.
+    # 1. Pin EXPLAIN QUERY PLAN for every production slimming scan (14 GB scale safety).
     with engine.connect() as conn:
         for index_name, predicate in sqlite_slimming._OPEN_TURN_QUERIES:
-            plan = [
+            batch_plan = [
                 str(row[3])
                 for row in conn.exec_driver_sql(
                     f"EXPLAIN QUERY PLAN SELECT session_id FROM session_turns "
                     f"INDEXED BY {index_name} WHERE {predicate} AND session_id IN ('s1', 's2')"
                 ).fetchall()
             ]
-            assert any("SEARCH session_turns USING" in step and index_name in step for step in plan), plan
+            assert any("SEARCH session_turns USING" in step and index_name in step for step in batch_plan), batch_plan
+            assert not any("TEMP B-TREE" in step for step in batch_plan), batch_plan
+
+            all_plan = [
+                str(row[3])
+                for row in conn.exec_driver_sql(
+                    f"EXPLAIN QUERY PLAN SELECT session_id FROM session_turns "
+                    f"INDEXED BY {index_name} WHERE {predicate}"
+                ).fetchall()
+            ]
+            assert any(index_name in step for step in all_plan), all_plan
+
+        pass_a_pre = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_A_PRE_COMPACTION_SQL),
+                {"sid": "s1", "before_seq": 100, "last_seq": 0, "limit": 2000},
+            ).fetchall()
+        ]
+        assert any("uq_messages_session_context_seq" in step for step in pass_a_pre), pass_a_pre
+        assert not any("TEMP B-TREE" in step for step in pass_a_pre), pass_a_pre
+
+        pass_a_all = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_A_STRIP_ALL_SQL),
+                {"sid": "s1", "last_created": "", "last_id": "", "limit": 2000},
+            ).fetchall()
+        ]
+        assert any("ix_messages_session_created_id" in step and "(created_at,id)>(?,?)" in step for step in pass_a_all), pass_a_all
+        assert not any("TEMP B-TREE" in step for step in pass_a_all), pass_a_all
+
+        pass_b1 = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_B1_CACHE_ROWID_SQL),
+                {"lo": 0, "hi": 5000},
+            ).fetchall()
+        ]
+        assert any("INTEGER PRIMARY KEY (rowid>? AND rowid<?)" in step for step in pass_b1), pass_b1
+        assert not any("TEMP B-TREE" in step for step in pass_b1), pass_b1
+
+        pass_b2 = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_B2_SKILL_CATALOG_SQL),
+                {"last_created": "", "last_id": "", "limit": 2000},
+            ).fetchall()
+        ]
+        assert any("ix_agent_events_skill_created_id" in step and "(created_at,id)>(?,?)" in step for step in pass_b2), pass_b2
+        assert not any("TEMP B-TREE" in step for step in pass_b2), pass_b2
+
+        pass_b3 = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._PASS_B3_VAULT_ROWID_SQL),
+                {"lo": 0, "hi": 5000},
+            ).fetchall()
+        ]
+        assert any("INTEGER PRIMARY KEY (rowid>? AND rowid<?)" in step for step in pass_b3), pass_b3
+        assert not any("TEMP B-TREE" in step for step in pass_b3), pass_b3
+
+    # Verify Pass B3 SQL skips already-ref'd vault_audit rows directly in SQL.
+    with engine.begin() as conn:
+        conn.execute(
+            vault_audit.insert().values(
+                id="vau_already_ref",
+                ts=_iso(_NOW),
+                event="proxied",
+                secret_name="K",
+                requester="{}",
+                delivery=json.dumps({"host": "h", "_resource_access_snapshot": {"ref": 1}}),
+            )
+        )
+    with engine.connect() as conn:
+        assert list(sqlite_slimming._iter_vault_audit_candidates(conn)) == []
 
     # 2. Switch DB to INCREMENTAL, allocate >100 free pages, and verify a single
     # run_incremental_vacuum(max_pages=50) reclaims all 50 pages (not just 1).
