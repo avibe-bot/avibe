@@ -355,6 +355,9 @@ export const SettingsPlatformsPage: React.FC = () => {
           const runnable = platformHasRunnableConfig(config, id);
           const enabled = enabledPlatforms.includes(id);
           const pausedState =
+            // ui/design: settings/platforms/credential-needs-approval,
+            // settings/platforms/credential-needs-approval-member,
+            // settings/platforms/credential-needs-reentry
             enabled &&
             credentialHealth &&
             credentialHealth.state !== 'ok' &&
