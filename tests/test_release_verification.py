@@ -228,7 +228,12 @@ def test_workflow_owned_checkout_supplies_the_executed_contract(tmp_path, monkey
     assert checkout["with"]["sparse-checkout-cone-mode"] is False
     files = checkout["with"]["sparse-checkout"].splitlines()
     assert "tests/test_distribution_artifacts.py" in files
-    verification = _step(job, "Verify built distribution contracts")
+    verification_name = (
+        "Verify built distribution contracts and release regressions"
+        if workflow_name == "release_ai.yml"
+        else "Verify built distribution contracts"
+    )
+    verification = _step(job, verification_name)
     assert "release-automation/tests/test_distribution_artifacts.py" in verification["run"]
     assert "AVIBE_CORE_WHEEL=" in verification["run"] and "AVIBE_CORE_SDIST=" in verification["run"]
     assert "working-directory" not in verification
@@ -408,7 +413,9 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
                        if s.get("uses", "").startswith("actions/checkout@"))
             dependencies = _step(job, "Install build and test dependencies")
             uv = _step(job, "Install pinned uv")
-            assert "pip install -e . build pytest" in dependencies["run"]
+            assert re.search(r"\b(?:uv )?pip install (?:\S+ )*-e \. build pytest\b", dependencies["run"])
+            if "uv pip install" in dependencies["run"]:
+                assert steps.index(uv) < steps.index(dependencies)
             assert uv["run"] == _step(_job("publish.yml", "build"), "Install pinned uv")["run"]
             assert steps.index(checkout) < steps.index(gate)
             assert steps.index(dependencies) < steps.index(gate)
@@ -1227,16 +1234,21 @@ def test_every_rc_runs_the_stable_release_regressions_on_its_package():
     # A stable must never be the first build to run these: Stage 1 of every RC runs
     # the same three files against its real package build, before anything publishes.
     def pytest_files(run):
-        block = run[run.index("pytest"):run.index("-v", run.index("pytest"))]
-        return [part.strip(" \\\n") for part in block.split() if part.startswith("tests/")]
+        files = []
+        for match in re.finditer(r"(?m)^\s*pytest\b(.*?)\s-v\b", run, re.S):
+            files.extend(part.strip(" \\\n") for part in match.group(1).split() if part.startswith("tests/"))
+        return files
 
     stable = _step(_job("publish.yml", "build"), "Run release install and upgrade regressions")["run"]
     rc_job = _job("release_ai.yml", "build-assets")
-    rc = _step(rc_job, "Run release install and upgrade regressions")["run"]
+    rc_step_name = "Verify built distribution contracts and release regressions"
+    rc_step = _step(rc_job, rc_step_name)
+    rc = rc_step["run"]
     assert pytest_files(rc) == pytest_files(stable) == [
         "tests/test_upgrade_flow.py", "tests/test_install_script.py", "tests/e2e/test_install_command.py",
     ]
-    assert 'VIBE_INSTALL_TEST_WHEEL="$(ls dist/avibe_os-*.whl)"' in rc
+    assert 'AVIBE_CORE_WHEEL="$(ls dist/avibe_os-*.whl)"' in rc
+    assert 'VIBE_INSTALL_TEST_WHEEL="$AVIBE_CORE_WHEEL"' in rc
     assert rc.index('> "$RUNNER_TEMP/dist-before.sha256"') < rc.index("pytest") < rc.index(
         'cmp "$RUNNER_TEMP/dist-before.sha256" "$RUNNER_TEMP/dist-after.sha256"'
     )
@@ -1251,12 +1263,12 @@ def test_every_rc_runs_the_stable_release_regressions_on_its_package():
     assert "scripts/release_dist_manifest.py" in checkout
     assert all(path in checkout for path in pytest_files(rc))
     # Not skippable and not advisory: it must run and pass for build-assets to succeed.
-    for step in (_step(rc_job, "Run release install and upgrade regressions"),
+    for step in (rc_step,
                  _step(_job("publish.yml", "build"), "Run release install and upgrade regressions")):
         assert "if" not in step and not step.get("continue-on-error", False)
         assert step["run"].lstrip().startswith("set -euo pipefail\n") and "docker info" in step["run"]
     names = [step.get("name") for step in rc_job["steps"]]
-    position = names.index("Run release install and upgrade regressions")
+    position = names.index(rc_step_name)
     assert names.index("Build Python distributions") < position < names.index("Upload release artifacts")
     # The RC's release job publishes only after this job succeeded.
     assert "build-assets" in _job("release_ai.yml", "release")["needs"]

@@ -414,12 +414,12 @@ jobs:
           echo "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS=$PACKAGE_VERSION" >> "$GITHUB_ENV"
           echo "AVIBE_BUILD_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
 
-      - name: Install build and test dependencies
-        run: pip install -e . build pytest
-
       - name: Install pinned uv
         run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - name: Install build and test dependencies
+        run: uv pip install --system --compile-bytecode -e . build pytest
 
       - name: Verify the published predecessor before building Python distributions
         uses: ./release-automation/.github/actions/sqlite-predecessor-contract
@@ -451,16 +451,10 @@ jobs:
                   )
           PY
 
-      - name: Verify built distribution contracts
-        run: |
-          AVIBE_CORE_WHEEL="$(ls dist/avibe_os-*.whl)" \
-          AVIBE_CORE_SDIST="$(ls dist/avibe_os-*.tar.gz)" \
-            python release-automation/scripts/verify_release_distributions.py \
-              release-automation/tests/test_distribution_artifacts.py
-
-      - name: Run release install and upgrade regressions
-        # The same step a stable runs in publish.yml, on this RC's real package
-        # build, so a stable is never the first build that runs it.
+      - name: Verify built distribution contracts and release regressions
+        # Runs the built distribution contract check and the same three stable
+        # install/upgrade regression files against this RC's real package build
+        # concurrently across isolated temp directories, then proves dist/ is unchanged.
         run: |
           set -euo pipefail
           docker info
@@ -471,15 +465,84 @@ jobs:
             tests/e2e/test_install_command.py; do
             cp "release-automation/$test_file" "$test_file"
           done
-          export VIBE_INSTALL_TEST_WHEEL="$(ls dist/avibe_os-*.whl)"
-          pytest \
-            tests/test_upgrade_flow.py \
-            tests/test_install_script.py \
-            tests/e2e/test_install_command.py \
-            -v
+          lanes="$(mktemp -d "$RUNNER_TEMP/release-verify-lanes.XXXXXXXX")"
+          pid_dist= pid_unit= pid_docker=
+          cleanup_verify_lanes() {
+            for pid in ${pid_dist:+"$pid_dist"} ${pid_unit:+"$pid_unit"} ${pid_docker:+"$pid_docker"}; do
+              kill "$pid" 2>/dev/null || true
+            done
+            git checkout -- \
+              tests/test_upgrade_flow.py \
+              tests/test_install_script.py \
+              tests/e2e/test_install_command.py
+            rm -rf -- "$lanes"
+          }
+          trap cleanup_verify_lanes EXIT
+          AVIBE_CORE_WHEEL="$(ls dist/avibe_os-*.whl)"
+          AVIBE_CORE_SDIST="$(ls dist/avibe_os-*.tar.gz)"
+          VIBE_INSTALL_TEST_WHEEL="$AVIBE_CORE_WHEEL"
+          export AVIBE_CORE_WHEEL AVIBE_CORE_SDIST VIBE_INSTALL_TEST_WHEEL
+          mkdir -p \
+            "$lanes/dist/tmp" \
+            "$lanes/unit/tmp" \
+            "$lanes/docker/tmp"
+
+          (
+            export TMPDIR="$lanes/dist/tmp" TMP="$lanes/dist/tmp" TEMP="$lanes/dist/tmp"
+            python release-automation/scripts/verify_release_distributions.py \
+              release-automation/tests/test_distribution_artifacts.py
+          ) >"$lanes/dist.log" 2>&1 &
+          pid_dist=$!
+
+          (
+            export TMPDIR="$lanes/unit/tmp" TMP="$lanes/unit/tmp" TEMP="$lanes/unit/tmp"
+            pytest \
+              tests/test_upgrade_flow.py \
+              tests/test_install_script.py \
+              -v \
+              --basetemp "$lanes/unit/pytest" \
+              -o "cache_dir=$lanes/unit/cache"
+          ) >"$lanes/unit.log" 2>&1 &
+          pid_unit=$!
+
+          (
+            export TMPDIR="$lanes/docker/tmp" TMP="$lanes/docker/tmp" TEMP="$lanes/docker/tmp"
+            pytest \
+              tests/e2e/test_install_command.py \
+              -v \
+              --basetemp "$lanes/docker/pytest" \
+              -o "cache_dir=$lanes/docker/cache"
+          ) >"$lanes/docker.log" 2>&1 &
+          pid_docker=$!
+
+          rc_dist=0
+          wait "$pid_dist" || rc_dist=$?
+          pid_dist=
+          rc_unit=0
+          wait "$pid_unit" || rc_unit=$?
+          pid_unit=
+          rc_docker=0
+          wait "$pid_docker" || rc_docker=$?
+          pid_docker=
+
+          echo "=== Verify built distribution contracts (exit $rc_dist) ==="
+          cat "$lanes/dist.log"
+          echo "::group::Release upgrade and install-script regressions (exit $rc_unit)"
+          cat "$lanes/unit.log"
+          echo "::endgroup::"
+          echo "::group::Release Docker install smoke (exit $rc_docker)"
+          cat "$lanes/docker.log"
+          echo "::endgroup::"
+
+          if (( rc_dist != 0 || rc_unit != 0 || rc_docker != 0 )); then
+            echo "::error::Release verification failed (dist=$rc_dist unit=$rc_unit docker=$rc_docker)" >&2
+            exit 1
+          fi
+
           python release-automation/scripts/release_dist_manifest.py dist > "$RUNNER_TEMP/dist-after.sha256"
           cmp "$RUNNER_TEMP/dist-before.sha256" "$RUNNER_TEMP/dist-after.sha256"
-          git checkout -- tests/test_upgrade_flow.py tests/test_install_script.py tests/e2e/test_install_command.py
+          cleanup_verify_lanes
+          trap - EXIT
 
       - name: Add Show Runtime release assets
         shell: bash
