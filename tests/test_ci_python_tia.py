@@ -1265,6 +1265,64 @@ def test_runtime_map_propagates_subprocess_and_main_script_launchers(tmp_path: P
         assert "subprocess/script caller" in plan.reason
 
 
+def test_runtime_map_propagates_dynamic_imports_and_nested_subprocess_launchers(
+    tmp_path: Path,
+) -> None:
+    """Dynamic imports in workers and nested launcher -> launcher -> worker chains reach a fixed point."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "core/nested/__init__.py", "")
+    _write(repo, "core/nested/dyn_leaf.py", "ANSWER = 99\n")
+    _write(
+        repo,
+        "core/nested/worker.py",
+        "import importlib\n"
+        "if __name__ == '__main__':\n"
+        "    print(importlib.import_module('core.nested.dyn_leaf').ANSWER)\n",
+    )
+    _write(
+        repo,
+        "core/nested/mid_launcher.py",
+        "import subprocess, sys\n"
+        "def run_worker():\n"
+        "    return subprocess.run([sys.executable, '-m', 'core.nested.worker'])\n"
+        "if __name__ == '__main__':\n"
+        "    run_worker()\n",
+    )
+    _write(
+        repo,
+        "core/nested/outer_launcher.py",
+        "import subprocess, sys\n"
+        "def run_outer():\n"
+        "    return subprocess.run([sys.executable, '-m', 'core.nested.mid_launcher'])\n",
+    )
+    _write(repo, "tests/test_dyn_leaf.py", "from core.nested.dyn_leaf import ANSWER\ndef test_a():\n    assert ANSWER == 99\n")
+    _write(repo, "tests/test_mid_launcher.py", "from core.nested.mid_launcher import run_worker\ndef test_m():\n    assert callable(run_worker)\n")
+    _write(repo, "tests/test_outer_launcher.py", "from core.nested.outer_launcher import run_outer\ndef test_o():\n    assert callable(run_outer)\n")
+    discovered = sorted(p.relative_to(repo).as_posix() for p in discover_unit_test_files(repo / "tests"))
+
+    _write_runtime_map(
+        repo,
+        measured=discovered,
+        module_to_tests={
+            "core/nested/dyn_leaf.py": ["tests/test_dyn_leaf.py"],
+            "core/nested/mid_launcher.py": ["tests/test_mid_launcher.py"],
+            "core/nested/outer_launcher.py": ["tests/test_outer_launcher.py"],
+        },
+    )
+
+    plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/nested/dyn_leaf.py"),
+        repo_root=repo,
+    )
+    assert plan.mode == "selected", plan.reason
+    assert "tests/test_dyn_leaf.py" in plan.selected_files
+    assert "tests/test_mid_launcher.py" in plan.selected_files
+    assert "tests/test_outer_launcher.py" in plan.selected_files
+
+
 def test_real_repo_runtime_map_integrity_and_hybrid_selection() -> None:
     """Checked-in runtime map validates cleanly and unlocks bounded product files while failing closed on hubs."""
     rt_path = ROOT / DEFAULT_RUNTIME_MAP_PATH

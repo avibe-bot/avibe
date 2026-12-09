@@ -213,6 +213,15 @@ _LAUNCHER_CAPABILITY_TOKENS = (
     "sys.executable",
     "with_name",
 )
+# Dynamic-import capability markers in non-test files whose string literals can
+# load repo modules at runtime inside subprocess workers without AST Import nodes.
+_DYNAMIC_IMPORT_TOKENS = (
+    "import_module",
+    "__import__",
+    "run_module",
+    "run_path",
+    "spec_from_file_location",
+)
 
 _DIGEST_RE = re.compile(rf"^[0-9a-f]{{{DIGEST_HEX_LEN}}}$")
 _IOS_REF_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])ios/")
@@ -427,25 +436,55 @@ def _is_type_checking_if(node: ast.If) -> bool:
     return False
 
 
-def _iter_runtime_import_nodes(stmts: list[ast.stmt], *, skip_getattr: bool):
-    """Yield `Import`/`ImportFrom` nodes reachable at runtime (excluding `if TYPE_CHECKING:`)."""
+def _iter_runtime_statements(stmts: list[ast.stmt], *, skip_getattr: bool):
+    """Yield AST statements reachable at runtime (excluding `if TYPE_CHECKING:`)."""
     for stmt in stmts:
         if isinstance(stmt, ast.If) and _is_type_checking_if(stmt):
-            yield from _iter_runtime_import_nodes(stmt.orelse, skip_getattr=skip_getattr)
+            yield from _iter_runtime_statements(stmt.orelse, skip_getattr=skip_getattr)
             continue
         if skip_getattr and isinstance(stmt, ast.FunctionDef) and stmt.name == "__getattr__":
             continue
-        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            yield stmt
-            continue
+        yield stmt
         for field_name in ("body", "orelse", "finalbody"):
             sub = getattr(stmt, field_name, None)
             if isinstance(sub, list):
-                yield from _iter_runtime_import_nodes(sub, skip_getattr=skip_getattr)
+                yield from _iter_runtime_statements(sub, skip_getattr=skip_getattr)
         for handler in getattr(stmt, "handlers", ()):
-            yield from _iter_runtime_import_nodes(handler.body, skip_getattr=skip_getattr)
+            yield from _iter_runtime_statements(handler.body, skip_getattr=skip_getattr)
         for case in getattr(stmt, "cases", ()):
-            yield from _iter_runtime_import_nodes(case.body, skip_getattr=skip_getattr)
+            yield from _iter_runtime_statements(case.body, skip_getattr=skip_getattr)
+
+
+def _iter_runtime_import_nodes(stmts: list[ast.stmt], *, skip_getattr: bool):
+    """Yield `Import`/`ImportFrom` nodes reachable at runtime (excluding `if TYPE_CHECKING:`)."""
+    for stmt in _iter_runtime_statements(stmts, skip_getattr=skip_getattr):
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            yield stmt
+
+
+def _iter_runtime_string_constants(
+    stmts: list[ast.stmt],
+    *,
+    skip_getattr: bool,
+    doc_ids: set[int],
+):
+    """Yield non-docstring runtime string literals (excluding `if TYPE_CHECKING:` blocks)."""
+    for stmt in _iter_runtime_statements(stmts, skip_getattr=skip_getattr):
+        # Skip nested block bodies because `_iter_runtime_statements` visits them separately.
+        if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            roots: list[ast.AST] = []
+            for field in ("test", "iter", "items", "decorator_list", "bases", "keywords"):
+                val = getattr(stmt, field, None)
+                if isinstance(val, list):
+                    roots.extend(val)
+                elif isinstance(val, ast.AST):
+                    roots.append(val)
+        else:
+            roots = [stmt]
+        for root in roots:
+            for node in ast.walk(root):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+                    yield node.value
 
 
 def _is_sys_modules_expr(node: ast.AST) -> bool:
@@ -549,9 +588,11 @@ def _build_dependency_graphs(
         if is_test_file and _removes_from_sys_modules(tree):
             sys_modules_mutators.add(rel)
         can_launch = False
+        has_dynamic_import = False
         if not is_test_file and not is_script_file:
             text_full = source.decode("utf-8", errors="ignore")
             can_launch = any(tok in text_full for tok in _LAUNCHER_CAPABILITY_TOKENS)
+            has_dynamic_import = any(tok in text_full for tok in _DYNAMIC_IMPORT_TOKENS)
 
         doc_ids: set[int] = set()
         all_deps: set[str] = set()
@@ -697,6 +738,37 @@ def _build_dependency_graphs(
                                 rt_targets.add((base_target, "full" if any_attr else "eager"))
                             else:
                                 rt_targets.add((base_target, "full"))
+                if has_dynamic_import:
+                    rel_dir = PurePosixPath(rel).parent.as_posix()
+                    for text in _iter_runtime_string_constants(
+                        tree.body, skip_getattr=(mode == "eager"), doc_ids=doc_ids
+                    ):
+                        if "." in text:
+                            for dotted in _REPO_DOTTED_MOD_RE.findall(text):
+                                parts = dotted.split(".")
+                                for length in range(1, len(parts)):
+                                    anc = module_to_file.get(".".join(parts[:length]))
+                                    if anc is not None:
+                                        anc_mode = "eager" if PurePosixPath(anc).name == "__init__.py" else "full"
+                                        rt_targets.add((anc, anc_mode))
+                                target = module_to_file.get(dotted)
+                                if target is not None:
+                                    rt_targets.add((target, "full"))
+                        if ".py" in text:
+                            if text in all_targets:
+                                rt_targets.add((text, "full"))
+                            else:
+                                for candidate in _REPO_PY_PATH_RE.findall(text):
+                                    if candidate in all_targets:
+                                        rt_targets.add((candidate, "full"))
+                            for token in _PY_TOKEN_RE.findall(text):
+                                if rel_dir and rel_dir != ".":
+                                    sibling = posixpath.normpath(f"{rel_dir}/{token}")
+                                    if sibling in all_targets:
+                                        rt_targets.add((sibling, "full"))
+                                base = PurePosixPath(token).name
+                                if base in basename_to_non_test_files and len(basename_to_non_test_files[base]) == 1:
+                                    rt_targets.add((basename_to_non_test_files[base][0], "full"))
                 rt_targets.discard((rel, mode))
                 src_node = (rel, mode)
                 for tgt_node in rt_targets:
@@ -1230,43 +1302,58 @@ def select_unit_tests(
                     selected.update(active_rt)
                     selected.update(_direct_and_test_helper_dependents(prod, reverse, discovered_set))
 
-                    # Subprocess-execution soundness: traverse the full transitive
-                    # runtime-import closure to locate any leaf `__main__` entrypoint
-                    # or launcher-targeted script importing `prod` (at any depth), then
-                    # propagate every subprocess launcher referencing `prod` or those
-                    # entrypoints (failing closed if any launcher is unbounded).
-                    rt_callers = _transitive_runtime_import_callers(prod, graphs.reverse_rt_imports)
-                    exec_targets = {prod}
-                    for caller in sorted(rt_callers):
-                        if caller in _TOP_LEVEL_APP_ENTRYPOINTS:
-                            continue
-                        is_exec_target = (
-                            caller in graphs.main_entrypoints
-                            or caller in graphs.explicit_exec_targets
+                    # Fixed-point subprocess-execution soundness: starting from `prod`,
+                    # repeatedly walk transitive runtime imports (including literal
+                    # dynamic imports in workers) to locate `__main__` entrypoints and
+                    # explicit `-m`/inline-import subprocess targets, propagate every
+                    # launcher's coverage (failing closed if unbounded), and enqueue
+                    # each launcher so nested `outer -> launcher -> worker -> leaf`
+                    # chains are traversed to a fixed point.
+                    subproc_queue: deque[str] = deque([prod])
+                    processed_subproc_seeds: set[str] = {prod}
+                    propagated_launchers: set[str] = set()
+                    while subproc_queue:
+                        cur_seed = subproc_queue.popleft()
+                        rt_callers = _transitive_runtime_import_callers(
+                            cur_seed, graphs.reverse_rt_imports
                         )
-                        if is_exec_target:
-                            exec_targets.add(caller)
-                            has_launcher = bool(graphs.reverse_exec_refs.get(caller))
-                            if (
-                                caller != prod
-                                and caller in graphs.main_entrypoints
-                                and not caller.startswith("scripts/")
-                                and (has_launcher or caller not in runtime_map.unbounded_modules)
-                            ):
-                                selected.update(
-                                    _direct_and_test_helper_dependents(caller, reverse, discovered_set)
-                                )
-
-                    for target in sorted(exec_targets):
-                        for launcher in sorted(graphs.reverse_exec_refs.get(target, ())):
-                            if launcher == prod:
+                        exec_targets = {cur_seed}
+                        for caller in sorted(rt_callers):
+                            if caller in _TOP_LEVEL_APP_ENTRYPOINTS:
                                 continue
-                            fail_plan = _propagate_module(
-                                launcher,
-                                reason_prefix=f"subprocess/script caller of {target}",
+                            is_exec_target = (
+                                caller in graphs.main_entrypoints
+                                or caller in graphs.explicit_exec_targets
                             )
-                            if fail_plan is not None:
-                                return fail_plan
+                            if is_exec_target:
+                                exec_targets.add(caller)
+                                has_launcher = bool(graphs.reverse_exec_refs.get(caller))
+                                if (
+                                    caller != prod
+                                    and caller in graphs.main_entrypoints
+                                    and not caller.startswith("scripts/")
+                                    and (has_launcher or caller not in runtime_map.unbounded_modules)
+                                ):
+                                    selected.update(
+                                        _direct_and_test_helper_dependents(
+                                            caller, reverse, discovered_set
+                                        )
+                                    )
+
+                        for target in sorted(exec_targets):
+                            for launcher in sorted(graphs.reverse_exec_refs.get(target, ())):
+                                if launcher == prod or launcher in propagated_launchers:
+                                    continue
+                                propagated_launchers.add(launcher)
+                                fail_plan = _propagate_module(
+                                    launcher,
+                                    reason_prefix=f"subprocess/script caller of {target}",
+                                )
+                                if fail_plan is not None:
+                                    return fail_plan
+                                if launcher not in processed_subproc_seeds:
+                                    processed_subproc_seeds.add(launcher)
+                                    subproc_queue.append(launcher)
 
                     # Snapshot-drift and sys.modules-mutation soundness: include any
                     # added/modified/invalidated unit test OR any test that mutates/
