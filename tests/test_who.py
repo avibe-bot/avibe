@@ -892,3 +892,45 @@ def test_roster_snapshot_batches_sql_in_constant_queries_across_sessions(db):
                 ("SCAN " in step and not step.startswith("SCAN (subquery-")) or "TEMP B-TREE" in step
                 for step in plan
             ), (sql, plan)
+
+
+def test_batched_dispatch_and_live_state_bound_duplicate_queued_runs_in_sql(db):
+    """A large queued-run backlog to one recipient must stay O(1) rows in SQL."""
+    session(db, "sender")
+    session(db, "target")
+    db.execute(
+        agent_runs.insert(),
+        [
+            dict(
+                id=f"dup-{i:03d}",
+                session_id="target",
+                run_type="agent_run",
+                status="queued",
+                source_kind="agent",
+                source_actor="sender",
+                created_at=AT,
+                updated_at=AT,
+                metadata_json="{}",
+            )
+            for i in range(120)
+        ],
+    )
+    captured: list[tuple[str, object]] = []
+
+    def record(c, cu, s, p, *_):
+        if "FROM agent_runs" in s:
+            captured.append((s, p))
+
+    event.listen(db, "before_cursor_execute", record)
+    try:
+        roster = Roster(db, "sender", NOW)
+        detail = roster.detail("sender")
+        target_detail = roster.detail("target")
+    finally:
+        event.remove(db, "before_cursor_execute", record)
+
+    assert detail["waits_detail"]["sessions"] == ["target"]
+    assert target_detail["state"] == "queued"
+    assert captured, "Expected agent_runs queries to run"
+    rows_fetched = [len(db.exec_driver_sql(s, p).all()) for s, p in captured]
+    assert all(count <= 1 for count in rows_fetched), list(zip(rows_fetched, captured))

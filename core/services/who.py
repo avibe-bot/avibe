@@ -263,12 +263,31 @@ class Roster:
                 batch.live_states.setdefault(row["session_id"], ("running", row["at"]))
         rem = [sid for sid in wanted if sid not in batch.live_states]
         if rem:
+            if len(rem) > 1:
+                probe = (
+                    f"(SELECT id FROM agent_runs WHERE session_id=? AND status IN ({_LIVE_STATUSES_SQL}) LIMIT 1)"
+                )
+                active_rem = set()
+                for chunk in _chunks(rem, _SCALAR_SUBQUERY_BATCH_SIZE):
+                    for row in self.query(
+                        f"SELECT session_id FROM agent_runs WHERE id IN ({','.join(probe for _ in chunk)})",
+                        *chunk,
+                    ):
+                        active_rem.add(row["session_id"])
+                rem = [sid for sid in rem if sid in active_rem]
             first_by_sid_status: dict[tuple[str, str], str] = {}
-            for chunk in _chunks(rem, _IN_BATCH_SIZE):
+            sub = f"(SELECT id FROM agent_runs WHERE session_id=? AND status=? AND {_TURN_RUN} LIMIT 1)"
+            for chunk in _chunks(rem, max(1, _SCALAR_SUBQUERY_BATCH_SIZE // len(_LIVE_STATUSES))):
+                subqueries = []
+                params = []
+                for sid in chunk:
+                    for status in _LIVE_STATUSES:
+                        subqueries.append(sub)
+                        params.extend((sid, status))
                 for row in self.query(
                     "SELECT session_id, status, coalesce(started_at,created_at) at FROM agent_runs "
-                    f"WHERE session_id IN ({_placeholders(len(chunk))}) AND status IN ({_LIVE_STATUSES_SQL}) AND {_TURN_RUN}",
-                    *chunk,
+                    f"WHERE id IN ({','.join(subqueries)})",
+                    *params,
                 ):
                     first_by_sid_status.setdefault((row["session_id"], row["status"]), row["at"])
             for sid in rem:
@@ -600,13 +619,30 @@ class Roster:
                 ids_by_sid[row["sender_session_id"]][row["recipient_session_id"]] = None
         rem = [sid for sid in wanted if len(ids_by_sid[sid]) <= COUNT_WINDOW]
         if rem:
+            if len(rem) > 1:
+                probe = (
+                    "(SELECT id FROM agent_runs WHERE source_kind='agent' AND source_actor=? "
+                    f"AND status IN ({_LIVE_STATUSES_SQL}) AND run_type='agent_run' LIMIT 1)"
+                )
+                active_senders = set()
+                for chunk in _chunks(rem, _SCALAR_SUBQUERY_BATCH_SIZE):
+                    for row in self.query(
+                        f"SELECT source_actor FROM agent_runs WHERE id IN ({','.join(probe for _ in chunk)})",
+                        *chunk,
+                    ):
+                        active_senders.add(row["source_actor"])
+                rem = [sid for sid in rem if sid in active_senders]
             by_sid_status: dict[tuple[str, str], list[str]] = defaultdict(list)
-            for chunk in _chunks(rem, _IN_BATCH_SIZE):
-                for row in self.query(
-                    f"SELECT r.source_actor, r.status, r.session_id FROM agent_runs r WHERE {_DISPATCH_WAIT} "
-                    f"AND r.source_actor IN ({_placeholders(len(chunk))}) AND r.status IN ({_LIVE_STATUSES_SQL})",
-                    *chunk,
-                ):
+            arm_runs = (
+                f"SELECT * FROM (SELECT DISTINCT r.source_actor, r.status, r.session_id FROM agent_runs r "
+                f"WHERE {_DISPATCH_WAIT} AND r.source_actor=? AND r.status=? LIMIT ?)"
+            )
+            run_pairs = [(sid, status) for sid in rem for status in _LIVE_STATUSES]
+            for chunk in _chunks(run_pairs, _UNION_BATCH_SIZE):
+                params = []
+                for sid, status in chunk:
+                    params.extend((sid, status, COUNT_WINDOW + 1))
+                for row in self.query(" UNION ALL ".join(arm_runs for _ in chunk), *params):
                     by_sid_status[(row["source_actor"], row["status"])].append(row["session_id"])
             for sid in rem:
                 bucket = ids_by_sid[sid]
@@ -823,21 +859,14 @@ class Roster:
             )
         )
         if len(ids) <= COUNT_WINDOW:
-            by_status: dict[str, list[str]] = defaultdict(list)
-            for r in self.query(
-                f"SELECT r.status, r.session_id FROM agent_runs r WHERE {_DISPATCH_WAIT} "
-                f"AND r.source_actor=? AND r.status IN ({_LIVE_STATUSES_SQL}) AND r.session_id=?",
+            row = self.query(
+                f"SELECT r.session_id FROM agent_runs r WHERE {_DISPATCH_WAIT} "
+                f"AND r.source_actor=? AND r.status IN ({_LIVE_STATUSES_SQL}) AND r.session_id=? LIMIT 1",
                 sid,
                 target,
-            ):
-                by_status[r["status"]].append(r["session_id"])
-            for status in _LIVE_STATUSES:
-                if len(ids) > COUNT_WINDOW:
-                    break
-                for child_sid in by_status.get(status, ()):
-                    ids[child_sid] = None
-                    if len(ids) > COUNT_WINDOW:
-                        break
+            ).first()
+            if row:
+                ids[row["session_id"]] = None
         return [c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW
 
     def detail(self, sid, *, _batch: _DetailBatch | None = None):
