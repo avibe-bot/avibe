@@ -30,6 +30,7 @@ import { VaultFilterTag, VaultRowTags, VaultTagDropdown } from './VaultListTags'
 import {
   useApi,
   type VaultAuditEvent,
+  type VaultCapabilities,
   type VaultGrant,
   type VaultRequest,
   type VaultRevealContextResult,
@@ -104,6 +105,8 @@ const SecretRow: React.FC<{
   onReveal: (secret: VaultSecret) => void;
   /** Opens the Standard-tier live 2FA code viewer for a TOTP field. */
   onViewTotp: (secret: VaultSecret, field: string) => void;
+  totpStandardSupported: boolean;
+  totpProtectedSupported: boolean;
   canManage: boolean;
   canUse: boolean;
   /** Opens a seed-phrase wallet's accounts. */
@@ -112,7 +115,7 @@ const SecretRow: React.FC<{
   onMenuOpenChange: (open: boolean) => void;
   /** The open menu's reveal context or sandbox client is not ready yet. */
   revealPreparing: boolean;
-}> = ({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onViewTotp, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange: setMenuOpen, revealPreparing }) => {
+}> = ({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onViewTotp, totpStandardSupported, totpProtectedSupported, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange: setMenuOpen, revealPreparing }) => {
   const { t } = useTranslation();
   const isKeypair = s.kind === 'keypair';
   const isWallet = isHdWallet(s);
@@ -129,7 +132,8 @@ const SecretRow: React.FC<{
   const canEdit = canManage && !isTemporary;
   const fields = vaultFieldNames(s);
   const totpFields = isKeypair || isTemporary ? [] : vaultTotpFields(s);
-  const canViewStandardTotp = canUse && !isProtected && totpFields.length > 0;
+  const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
+  const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
   // The sandbox reveal needs its authorization window; a desktop app that cannot host it sends it to the browser.
   const entryIssue = canReveal ? vaultEntryIssue() : null;
   const revealInBrowser = entryIssue === 'desktop';
@@ -193,7 +197,7 @@ const SecretRow: React.FC<{
           <div className="flex flex-wrap gap-1">
             {fields.map((field) => {
               const isDefault = field === vaultDefaultField(s);
-              if (isVaultTotpField(s, field) && !isTemporary) {
+              if (isVaultTotpField(s, field) && !isTemporary && totpSupported) {
                 if (!canUse) {
                   return (
                     <Badge key={field} variant="info" className="gap-1 font-mono">
@@ -206,8 +210,11 @@ const SecretRow: React.FC<{
                   if (isProtected) {
                     if (revealInBrowser) {
                       openVaultsInBrowser({ kind: 'reveal', secretName: s.name });
-                    } else if (!revealBlocked) {
-                      onReveal(s);
+                    } else {
+                      // Route through the row menu so revealContext + sandbox warm-up complete
+                      // before opening the Passkey window (required on iOS Home Screen PWA, and
+                      // surfaces VaultEntryNotice when reveal is blocked).
+                      setMenuOpen(true);
                     }
                   } else {
                     onViewTotp(s, field);
@@ -217,11 +224,9 @@ const SecretRow: React.FC<{
                   <button
                     key={field}
                     type="button"
-                    disabled={isProtected && revealBlocked}
-                    title={isProtected && revealBlocked ? t('vaults.totp.chipBlockedHint') : undefined}
                     onClick={handleTotpChip}
                     aria-label={t(isProtected ? 'vaults.totp.chipAriaProtected' : 'vaults.totp.chipAria', { name: s.name, field })}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Clock className="size-3" />
                     {field}
@@ -565,6 +570,7 @@ export const VaultsPage: React.FC = () => {
   const canReadVaultState = canUseVaultSecrets;
   const [searchParams, setSearchParams] = useSearchParams();
   const [secrets, setSecrets] = useState<VaultSecret[]>([]);
+  const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
   // The seed-phrase wallet whose accounts dialog is open, by name: it shows the listed secret, so an
   // account change the server answers with replaces the row and the dialog together.
   const [walletName, setWalletName] = useState<string | null>(null);
@@ -687,6 +693,7 @@ export const VaultsPage: React.FC = () => {
       const fetchedAt = Date.now();
       const liveSecrets = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
       setSecrets(liveSecrets);
+      setVaultCapabilities(res.capabilities ?? {});
       pruneHdWalletBlocks(liveSecrets.map((secret) => secret.name), requestedAt);
       setNow(fetchedAt);
     } catch (err: unknown) {
@@ -1208,6 +1215,8 @@ export const VaultsPage: React.FC = () => {
               onDelete={onDelete}
               onReveal={revealSecret}
               onViewTotp={(secret, field) => setTotpTarget({ secretName: secret.name, field })}
+              totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
+              totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
               canManage={canManageVaultSecrets}
               canUse={canUseVaultSecrets}
               onOpenWallet={(secret) => setWalletName(secret.name)}

@@ -111,10 +111,12 @@ export type VaultFieldsCommit = {
  * refetch and is cleared with it, including when sealing a Protected value clears the drafts.
  */
 export function VaultSecretFieldsEditor({
-  secret, disabled, onBusyChange, commitRef, onChange,
+  secret, disabled, totpSupported = false, onBusyChange, commitRef, onChange,
 }: {
   secret: VaultSecret;
   disabled: boolean;
+  /** Whether TOTP 2FA fields are supported for this secret's protection tier on this instance. */
+  totpSupported?: boolean;
   onBusyChange: (busy: boolean) => void;
   /** Filled with this editor's commit, for the dialog's Save. */
   commitRef: { current: VaultFieldsCommit | null };
@@ -410,12 +412,14 @@ export function VaultSecretFieldsEditor({
         values.push({ field, record, ...(await sealFor(record, value, clearAll)) });
       }
       const fieldTypesPayload: Record<string, VaultFieldType> = {};
-      for (const [field, nextType] of typeChanges) {
-        const targetField = field === capturedDefault ? finalDefault : field;
-        fieldTypesPayload[targetField] = nextType;
-      }
-      if (adding && adding.fieldType === 'totp') {
-        fieldTypesPayload[adding.field] = 'totp';
+      if (totpSupported) {
+        for (const [field, nextType] of typeChanges) {
+          const targetField = field === capturedDefault ? finalDefault : field;
+          fieldTypesPayload[targetField] = nextType;
+        }
+        if (adding && adding.fieldType === 'totp') {
+          fieldTypesPayload[adding.field] = 'totp';
+        }
       }
       try {
         return await api.updateVaultSecretFields(truth.name, {
@@ -517,10 +521,10 @@ export function VaultSecretFieldsEditor({
       return false;
     }
   };
-  const hasTypeChanges = [...fieldTypeOverrides.keys()].some((field) => !removed.includes(field));
+  const hasTypeChanges = totpSupported && [...fieldTypeOverrides.keys()].some((field) => !removed.includes(field));
   // Any field converted from regular -> TOTP MUST provide a valid non-empty TOTP seed draft so we
   // never mark an unverified regular password as TOTP. Existing TOTP fields only validate non-empty drafts.
-  const totpDraftsOk =
+  const totpDraftsOk = !totpSupported || (
     fields.every((field) => {
       if (removed.includes(field)) return true;
       if (effectiveFieldType(field) !== 'totp') return true;
@@ -530,7 +534,8 @@ export function VaultSecretFieldsEditor({
       }
       return totpDraftValid(draftVal);
     }) &&
-    (newField === null || newFieldType !== 'totp' || (Boolean(newValue.trim()) && totpDraftValid(newValue)));
+    (newField === null || newFieldType !== 'totp' || (Boolean(newValue.trim()) && totpDraftValid(newValue)))
+  );
   const renaming = defaultLabel !== defaultField;
   const hasValues = [...drafts].some(([field, value]) => Boolean(value) && !removed.includes(field));
   const dirty = hasValues || renaming || removed.length > 0 || hasTypeChanges || (newField !== null && (Boolean(newValue) || Boolean(newField)));
@@ -569,7 +574,7 @@ export function VaultSecretFieldsEditor({
       >
         {fields.filter((field) => !removed.includes(field)).map((field) => {
           const isDefault = field === defaultField;
-          const isTotp = effectiveFieldType(field) === 'totp';
+          const isTotp = totpSupported && effectiveFieldType(field) === 'totp';
           const draft = drafts.get(field) ?? '';
           const renamingRow = isDefault && renaming;
           return (
@@ -578,7 +583,7 @@ export function VaultSecretFieldsEditor({
               field={field}
               isDefault={isDefault}
               isTotp={isTotp}
-              onToggleTotp={() => toggleSavedFieldType(field)}
+              onToggleTotp={totpSupported ? () => toggleSavedFieldType(field) : undefined}
               name={isDefault ? {
                 editable: true,
                 value: defaultLabel,
@@ -686,18 +691,18 @@ export function VaultSecretFieldsEditor({
           <VaultFieldRow
             field={newField || t('vaults.fields.newName')}
             isDefault={false}
-            isTotp={newFieldType === 'totp'}
-            onToggleTotp={() => {
+            isTotp={totpSupported && newFieldType === 'totp'}
+            onToggleTotp={totpSupported ? () => {
               setNewFieldType((prev) => (prev === 'totp' ? 'secret' : 'totp'));
               setNewGenerated(false);
-            }}
+            } : undefined}
             name={{
               editable: true,
               value: newField,
               label: t('vaults.fields.newName'),
               onChange: (next) => {
                 setNewField(next);
-                if (next === 'totp' && !newValue) setNewFieldType('totp');
+                if (totpSupported && next === 'totp' && !newValue) setNewFieldType('totp');
               },
               onFocus: () => setFocusedName('new'),
               onBlur: () => setFocusedName(null),
@@ -706,16 +711,16 @@ export function VaultSecretFieldsEditor({
             value={{
               value: newValue,
               label: t('vaults.fields.newValue'),
-              placeholder: newFieldType === 'totp' ? t('vaults.totp.inputPlaceholder') : t('vaults.dialog.valuePlaceholder'),
+              placeholder: totpSupported && newFieldType === 'totp' ? t('vaults.totp.inputPlaceholder') : t('vaults.dialog.valuePlaceholder'),
               onChange: (next) => {
                 setNewValue(next);
                 setNewGenerated(false);
               },
-              forceReveal: newFieldType !== 'totp' && generatorOpen === NEW_FIELD,
-              generated: newFieldType !== 'totp' && Boolean(newValue) && newGenerated,
+              forceReveal: !(totpSupported && newFieldType === 'totp') && generatorOpen === NEW_FIELD,
+              generated: !(totpSupported && newFieldType === 'totp') && Boolean(newValue) && newGenerated,
             }}
             action={
-              newFieldType === 'totp' ? (
+              totpSupported && newFieldType === 'totp' ? (
                 <VaultTotpQrButton
                   disabled={fieldMutationLocked}
                   onDecoded={(decoded) => {
@@ -728,14 +733,14 @@ export function VaultSecretFieldsEditor({
               ) : undefined
             }
             note={
-              newFieldType === 'totp' ? (
+              totpSupported && newFieldType === 'totp' ? (
                 <TotpLivePreviewCard rawValue={newValue} />
               ) : newValue && newGenerated && generatorOpen !== NEW_FIELD ? (
                 <VaultGeneratedBadge />
               ) : undefined
             }
             wrapValue={
-              newFieldType === 'totp'
+              totpSupported && newFieldType === 'totp'
                 ? undefined
                 : (input) => (
                     <VaultGenerateControl

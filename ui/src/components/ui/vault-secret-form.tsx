@@ -27,6 +27,7 @@ import {
   useApi,
   type DependencyItem,
   type SigningAddresses,
+  type VaultCapabilities,
   type VaultRequestSpec,
   type VaultSecret,
   type VaultCreatePayload,
@@ -391,17 +392,21 @@ export const VaultSecretForm: React.FC<{
     };
   }, [api]);
 
+  const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
+
   // Suggestions for the Tags field: tags already used across the user's secrets, plus
   // every detected global skill offered as a `skill:<name>` option. Best-effort — a
-  // failure just means no dropdown, never a blocked form.
+  // failure just means no dropdown, never a blocked form. Also reads Vault capabilities
+  // so 2FA controls stay absent whenever the active tier lacks helper/sandbox support.
   useEffect(() => {
-    if (isTemporary) return undefined;
     let alive = true;
     void Promise.all([
       api.listVaultSecrets().catch(() => null),
-      api.listSkills({ scope: 'global' }).catch(() => null),
+      isTemporary ? Promise.resolve(null) : api.listSkills({ scope: 'global' }).catch(() => null),
     ]).then(([secretsRes, skillsRes]) => {
       if (!alive) return;
+      setVaultCapabilities(secretsRes?.capabilities ?? {});
+      if (isTemporary) return;
       const plain = new Set<string>();
       const skillNames = new Set<string>();
       for (const secret of secretsRes?.secrets ?? []) {
@@ -612,10 +617,13 @@ export const VaultSecretForm: React.FC<{
     };
   }, [signingKey, api]);
 
+  const totpAllowed = protection === 'protected'
+    ? Boolean(vaultCapabilities.totp_protected)
+    : Boolean(vaultCapabilities.totp_standard);
   const staticFieldsOverLimit = Boolean(fieldRows && fieldRows.length > vaultMaxFields(protection));
   const staticValueReady = fieldRows
     ? !staticFieldsOverLimit &&
-      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name) && isValidTotpDraft(field)) &&
+      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name) && (!totpAllowed || isValidTotpDraft(field))) &&
       new Set(fieldRows.map((field) => field.name)).size === fieldRows.length
     : staticSource === 'file' ? selectedFile != null && selectedFile.size > 0 : Boolean(value);
   const valueReady = isHd
@@ -1210,7 +1218,7 @@ export const VaultSecretForm: React.FC<{
         const pubkey = await api.getVaultPubkey();
         cryptoFields = { blind_box: await sealBlindBox(plaintext, pubkey, standardCreateBlindBoxContext(secretName)) };
       }
-      const totpFieldTypes = !isKeypair && fieldRows
+      const totpFieldTypes = !isKeypair && totpAllowed && fieldRows
         ? Object.fromEntries(fieldRows.filter((row) => row.fieldType === 'totp').map((row) => [row.name, 'totp' as const]))
         : {};
       const created = await api.createVaultSecret(
@@ -1439,7 +1447,7 @@ export const VaultSecretForm: React.FC<{
     const rows = fields.map((field) =>
       field === defaultField
         ? carriedValue(field)
-        : fieldDraft(field, '', field === 'totp' ? 'totp' : undefined),
+        : fieldDraft(field, '', totpAllowed && field === 'totp' ? 'totp' : undefined),
     );
     setFieldRows(rows);
     setDefaultFieldIndex(fields.indexOf(defaultField));
@@ -1463,7 +1471,7 @@ export const VaultSecretForm: React.FC<{
   const focusedNameIssue = fieldNameIssues[fieldRows?.findIndex((row) => row.id === focusedNameId) ?? -1];
   const showNameRule = focusedNameId !== null && focusedNameIssue !== 'nameInvalid' && focusedNameIssue !== 'nameTaken';
 
-  const hasTotpRow = Boolean(fieldRows?.some((row) => row.fieldType === 'totp'));
+  const hasTotpRow = totpAllowed && Boolean(fieldRows?.some((row) => row.fieldType === 'totp'));
   const staticFields = fieldRows ? (
     <div className="flex flex-col gap-2">
       <VaultFieldsHeader count={fieldRows.length} />
@@ -1471,7 +1479,7 @@ export const VaultSecretForm: React.FC<{
       <VaultFieldList onAdd={addFieldRow} addDisabled={submitting || fieldRows.length >= vaultMaxFields(protection)}>
         {fieldRows.map((row, index) => {
           const label = row.name || String(index + 1);
-          const isTotp = row.fieldType === 'totp';
+          const isTotp = totpAllowed && row.fieldType === 'totp';
           const nameIssue = fieldNameIssues[index];
           // A blank name or value only counts as an error once the user has been there.
           const issue = nameIssue === 'nameRequired'
@@ -1483,12 +1491,11 @@ export const VaultSecretForm: React.FC<{
               field={label}
               isDefault={index === defaultFieldIndex}
               isTotp={isTotp}
-              onToggleTotp={() =>
+              onToggleTotp={totpAllowed ? () =>
                 patchFieldRow(row.id, {
                   fieldType: isTotp ? 'secret' : 'totp',
                   generated: false,
-                })
-              }
+                }) : undefined}
               name={{
                 editable: true,
                 value: row.name,
@@ -1597,7 +1604,7 @@ export const VaultSecretForm: React.FC<{
           </Button>
           <InfoHint hover content={t('vaults.fields.multiHint')} label={t('vaults.dialog.moreInfo')} />
         </span>
-        <VaultFieldTemplateMenu disabled={submitting || staticSource === 'file'} onApply={applyFieldTemplate} />
+        <VaultFieldTemplateMenu disabled={submitting || staticSource === 'file'} showTotpTemplate={totpAllowed} onApply={applyFieldTemplate} />
       </div>
       {staticSource === 'file' ? <span className="text-[11px] text-muted">{t('vaults.fields.singleFile')}</span> : null}
     </div>
@@ -1833,6 +1840,7 @@ export const VaultSecretForm: React.FC<{
           {t('vaults.edit.lockedHint')}
         </p>
         {!isKeypair && <VaultSecretFieldsEditor key={editSecret.name} secret={editSecret} disabled={formBusy} onBusyChange={setFieldEditBusy}
+          totpSupported={editSecret.protection === 'protected' ? Boolean(vaultCapabilities.totp_protected) : Boolean(vaultCapabilities.totp_standard)}
           commitRef={fieldsCommitRef} onChange={setFieldsState} />}
 
         <label className="flex flex-col gap-1.5">

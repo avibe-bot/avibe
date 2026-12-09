@@ -3017,6 +3017,33 @@ def _hd_bitcoin_types_available() -> bool:
     return _cached_hd_bitcoin_capability(path, stat.st_mtime_ns, stat.st_size, stat.st_ino, int(time.monotonic() // 30))
 
 
+@lru_cache(maxsize=16)
+def _cached_avault_totp_capability(path: str, mtime_ns: int, size: int, inode: int, interval: int) -> bool:
+    # Cache only the public TOTP version capability, never keys or authorization state.
+    return _version_at_least(_probe_avault_version(path), AVAULT_TOTP_MIN_VERSION)
+
+
+def avault_supports_totp() -> bool:
+    """Whether the local credential helper binary on this machine supports TOTP 2FA codes."""
+    path = _resolve_avault_cli_path()
+    if not path:
+        return False
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return False
+    return _cached_avault_totp_capability(path, st.st_mtime_ns, st.st_size, st.st_ino, int(time.monotonic() // 30))
+
+
+def vault_totp_capabilities() -> dict[str, bool]:
+    """Public capability flags gating 2FA UI surfaces by tier on this instance."""
+    from vibe import vault_sandbox_release
+
+    standard = avault_supports_totp()
+    protected = standard and vault_sandbox_release.supports_totp_reveal()
+    return {"totp_standard": standard, "totp_protected": protected}
+
+
 def vault_public_capabilities(secret: dict) -> dict:
     """Decorate a PUBLIC projection after leaving storage; no custody probe per account."""
     from storage import vault_hd
@@ -3054,7 +3081,11 @@ def get_vault_secrets(
             )
     except vault_service.VaultServiceError as exc:
         raise VaultApiError(str(exc), code="invalid_request", status=409) from exc
-    return {"ok": True, "secrets": [vault_public_capabilities(secret) for secret in secrets]}
+    return {
+        "ok": True,
+        "secrets": [vault_public_capabilities(secret) for secret in secrets],
+        "capabilities": vault_totp_capabilities(),
+    }
 
 
 def get_vault_hd_reconciliation(name: str, *, user_context: Any = None) -> dict:

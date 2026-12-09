@@ -13432,6 +13432,12 @@ def cmd_vault_totp(args):
                 raise TaskCliError("--min-ttl must be between 0 and 60 seconds", code="invalid_min_ttl", help_command=help_command)
             min_ttl_secs = int(raw_min_ttl)
         reason = str(getattr(args, "reason", None) or "").strip() or None
+        if not api.avault_supports_totp():
+            raise TaskCliError(
+                "2FA codes aren't available on this machine yet because the local credential helper needs an update.",
+                code="totp_unsupported",
+                help_command=help_command,
+            )
         engine = _open_vault_engine()
         with engine.connect() as conn:
             row, entry = vault_service.resolve_totp_record_ref(conn, ref, delivery_mode="totp")

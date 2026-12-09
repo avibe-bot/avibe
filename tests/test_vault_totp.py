@@ -244,6 +244,7 @@ def test_cli_vault_totp_standard_and_protected_one_time_default(vault_engine, mo
             field_types={"totp": "totp"},
         )
 
+    monkeypatch.setattr(api, "avault_supports_totp", lambda: True)
     monkeypatch.setattr(
         api,
         "avault_totp",
@@ -605,6 +606,7 @@ def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires
     def fail_missing(**_kwargs):
         raise api.AvaultError("grant is missing or expired")
 
+    monkeypatch.setattr(api, "avault_supports_totp", lambda: True)
     monkeypatch.setattr(api, "avault_agent_totp", fail_missing)
     parser = cli.build_parser()
     args = parser.parse_args(["vault", "totp", "PROT_TOTP", "--no-approval-wait"])
@@ -673,3 +675,36 @@ def test_totp_grant_lookup_matches_requested_field_and_delivery_revalidates_fiel
         )
         with pytest.raises(vs.SecretConflictError, match="changed while preparing delivery"):
             vs.require_current_deliveries(conn, captured)
+
+
+def test_totp_capability_gate_and_cli_refusal(vault_engine, monkeypatch, capsys):
+    from vibe import vault_sandbox_release
+
+    # Current pinned 31abc4f6 sandbox build does not support Protected TOTP reveal.
+    assert vault_sandbox_release.supports_totp_reveal() is False
+
+    # When local helper lacks TOTP support, both capabilities are False and CLI refuses in one sentence.
+    monkeypatch.setattr(api, "avault_supports_totp", lambda: False)
+    res_off = api.get_vault_secrets()
+    assert res_off["capabilities"] == {"totp_standard": False, "totp_protected": False}
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["vault", "totp", "GITHUB_LOGIN"])
+    assert cli.cmd_vault_totp(args) == 1
+    err = json.loads(capsys.readouterr().err)
+    assert err["code"] == "totp_unsupported"
+    assert "local credential helper" in err["error"]
+    assert "avault" not in err["error"].lower()
+
+    # With helper >= 0.1.16 on current sandbox pin: Standard True, Protected stays False.
+    monkeypatch.setattr(api, "avault_supports_totp", lambda: True)
+    res_std = api.get_vault_secrets()
+    assert res_std["capabilities"] == {"totp_standard": True, "totp_protected": False}
+
+    # Only when BOTH helper >= 0.1.16 AND the pinned sandbox build is registered in TOTP_REVEAL_PIN_IDS
+    # does Protected TOTP enable.
+    current_pin = vault_sandbox_release.current_support()
+    assert current_pin is not None
+    monkeypatch.setattr(vault_sandbox_release, "TOTP_REVEAL_PIN_IDS", frozenset({current_pin.pin_id}))
+    res_both = api.get_vault_secrets()
+    assert res_both["capabilities"] == {"totp_standard": True, "totp_protected": True}

@@ -106,11 +106,14 @@ const totpApprovalRequest: VaultRequest = {
   expires_at: null,
 };
 
+const totpCapabilities = { totp_standard: true, totp_protected: true };
 const quietFixtures = vaultFixtures({
-  ...vaultApi({ grants: [], requests: [] }),
+  ...vaultApi({ grants: [], requests: [], capabilities: totpCapabilities }),
   '/api/vault/vmk': { ok: true, exists: true, wrap_meta: null },
 });
-const totpListFixtures = vaultFixtures(vaultApi({ secrets: [githubLogin, awsRootLogin], grants: [], requests: [] }));
+const totpListFixtures = vaultFixtures(
+  vaultApi({ secrets: [githubLogin, awsRootLogin], grants: [], requests: [], capabilities: totpCapabilities }),
+);
 const overPhone = (dialog: React.ReactNode) => phoneShell('/vaults', <><VaultsPage />{dialog}</>);
 
 const shippedCreateDialog = (

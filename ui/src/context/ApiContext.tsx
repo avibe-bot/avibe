@@ -680,6 +680,11 @@ export type VaultWebAuthnRegistrationPayload = {
   authz?: VaultWebAuthnAuthz;
 };
 
+export type VaultCapabilities = {
+  totp_standard?: boolean;
+  totp_protected?: boolean;
+};
+
 export type VaultCreatePayload = {
   name: string;
   default_field?: string;
@@ -1381,7 +1386,7 @@ export type ApiContextType = {
     payload: { name?: string; command?: string; trial_id?: string; enabled?: boolean },
   ) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
   removeCustomAssistant: (id: string) => Promise<{ ok: boolean }>;
-  listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[] }>;
+  listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }>;
   getVaultVmk: () => Promise<VaultVmkResult>;
   getVaultPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
   getVaultAgentPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
