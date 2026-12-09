@@ -8,6 +8,7 @@ import { DoctorPanel } from '@/components/steps/DoctorPanel';
 import { segmentedItemClass, segmentedTrackClass } from '@/components/ui/segmented-classes';
 import { LocalStoreDiagnostics } from './LocalStoreDiagnostics';
 import { SettingsPageShell } from './SettingsPageShell';
+import { StorageSlimmingCard } from './StorageSlimmingCard';
 
 export const DiagnosticsSectionTabs: React.FC = () => {
   const { t } = useTranslation();
@@ -48,6 +49,7 @@ export const SettingsDiagnosticsPage: React.FC = () => {
     >
       <DiagnosticsSectionTabs />
       <DoctorPanel isPage logsPath="/settings/diagnostics/logs" titleKey="settings.diagnosticsDoctorTitle" />
+      <StorageSlimmingCard />
       <LocalStoreDiagnostics />
     </SettingsPageShell>
   );

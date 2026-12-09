@@ -253,6 +253,7 @@ const NewSessionCenter: React.FC<{ center: CenterButton }> = ({ center }) => {
           variant="brand"
           onClick={center.onClick}
           aria-label={center.label}
+          data-testid="mobile-tab-bar-new-chat"
           className="size-12 -translate-y-1 rounded-full p-0"
         >
           <CenterIcon className="size-6" />
@@ -263,7 +264,7 @@ const NewSessionCenter: React.FC<{ center: CenterButton }> = ({ center }) => {
           variant="brand"
           className="size-12 -translate-y-1 rounded-full p-0"
         >
-          <Link to={center.to ?? '/'} aria-label={center.label}>
+          <Link to={center.to ?? '/'} aria-label={center.label} data-testid="mobile-tab-bar-new-chat">
             <CenterIcon className="size-6" />
           </Link>
         </Button>

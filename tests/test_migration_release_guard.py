@@ -14,6 +14,7 @@ properties through the CLI with the full history fetched.
 from __future__ import annotations
 
 import inspect
+import io
 import itertools
 import json
 import os
@@ -21,6 +22,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import textwrap
 from pathlib import Path
 
@@ -952,6 +954,30 @@ def test_a_prerelease_sorts_between_the_releases_it_falls_between():
     assert guard.release_version("gh-v3.0.9-rc2") == guard.release_version("gh-v3.0.9rc2")
 
 
+def _independent_versions_trees(tags: list[str]) -> dict[str, str | None]:
+    """Resolve ``{tag}^{}:storage/alembic/versions`` independently via one ``git cat-file --batch-check``."""
+    if not tags:
+        return {}
+    specs = [f"{tag}^{{}}:{guard.VERSIONS_PATH}" for tag in tags]
+    out = subprocess.check_output(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        input="".join(f"{spec}\n" for spec in specs),
+        text=True,
+        cwd=guard.REPO_ROOT,
+    )
+    lines = out.splitlines()
+    assert len(lines) == len(tags)
+    resolved: dict[str, str | None] = {}
+    for tag, line in zip(tags, lines):
+        if line.endswith((" missing", " ambiguous")):
+            resolved[tag] = None
+        else:
+            oid, kind = line.split(" ", 1)
+            assert kind == "tree", (tag, line)
+            resolved[tag] = oid
+    return resolved
+
+
 @requires_release_history
 def test_no_tag_the_publisher_can_build_falls_outside_the_guard():
     """The release universe is the publish path's, because that is the one that decides.
@@ -966,12 +992,18 @@ def test_no_tag_the_publisher_can_build_falls_outside_the_guard():
     test written from today's tags and drop the first release that used another form.
     """
     covered = set(guard.released_tags())
+    uncovered: list[str] = []
     for tag in guard._git("tag", "-l", "v*", "-l", "gh-v*").split():
         try:
             package_version_from_release_tag(tag)
         except ValueError:
             continue
-        assert tag in covered or guard.versions_tree(tag) is None, tag
+        if tag not in covered:
+            uncovered.append(tag)
+    uncovered_trees = _independent_versions_trees(uncovered)
+    assert all(oid is None for oid in uncovered_trees.values()), {
+        tag: oid for tag, oid in uncovered_trees.items() if oid is not None
+    }
 
 
 @pytest.mark.parametrize(
@@ -1594,21 +1626,31 @@ def test_the_upgrade_property_runs_over_a_database_that_carries_rows(monkeypatch
 @requires_release_history
 def test_graph_inventory_covers_every_released_versions_tree():
     """Historical metadata and plain-Alembic refusals do not use the support window."""
-    assert {guard.versions_tree(tag) for tag in guard.released_graphs()} == {
-        guard.versions_tree(tag) for tag in guard.released_tags()
-    }
+    graphs = guard.released_graphs()
+    all_tags = guard.released_tags()
+    trees = _independent_versions_trees(list(dict.fromkeys([*graphs, *all_tags])))
+    graph_oids = {trees[tag] for tag in graphs}
+    all_oids = {trees[tag] for tag in all_tags}
+    assert None not in all_oids
+    assert graph_oids == all_oids
 
 
 @requires_release_history
 def test_latest_released_sources_match_independent_git_show():
     tag = guard.latest_released_tag()
-    tree = f'{tag}:{guard.VERSIONS_PATH}'
-    names = subprocess.check_output(['git', 'ls-tree', '-z', '--name-only', tree], cwd=guard.REPO_ROOT)
-    expected = {
-        os.fsdecode(name): subprocess.check_output(['git', 'show', f'{tree}/{os.fsdecode(name)}'],
-                                                  cwd=guard.REPO_ROOT).decode('utf-8')
-        for name in names.split(b'\0') if name.endswith(b'.py')
-    }
+    archive = subprocess.check_output(["git", "archive", tag, guard.VERSIONS_PATH], cwd=guard.REPO_ROOT)
+    expected: dict[str, str] = {}
+    prefix = f"{guard.VERSIONS_PATH}/"
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile() or not member.name.startswith(prefix) or not member.name.endswith(".py"):
+                continue
+            rel = member.name[len(prefix) :]
+            if "/" in rel:
+                continue
+            extracted = tf.extractfile(member)
+            assert extracted is not None
+            expected[rel] = extracted.read().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     assert expected
     assert guard.released_sources(tag) == expected
 
@@ -1832,6 +1874,14 @@ def test_the_guard_still_detects_the_release_it_was_written_for():
     assert guard.new_slot_collisions(SPLICED_BASELINE)
 
 
+def _raw_git_tree_entry(mode: str, name: bytes, oid: str) -> bytes:
+    return f"{mode} ".encode("ascii") + name + b"\x00" + bytes.fromhex(oid)
+
+
+def _batch_object_record(oid: str, kind: str, payload: bytes) -> bytes:
+    return f"{oid} {kind} {len(payload)}\n".encode("ascii") + payload + b"\n"
+
+
 def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(monkeypatch, tmp_path):
     """Batched git object readers preserve missing/error semantics and cache isolation."""
     import subprocess
@@ -1840,6 +1890,10 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
     oid_b = "b" * 40
     root_oid = "d" * 40
     unreadable_storage_oid = "e" * 40
+    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(guard, "_GIT_TREE_ENTRIES_CACHE", {})
+    monkeypatch.setattr(guard, "_GIT_BLOB_BYTES_CACHE", {})
+    monkeypatch.setattr(guard, "_GIT_BLOB_TEXT_CACHE", {})
 
     def fake_run(cmd, **kwargs):
         if cmd[:2] == ["git", "cat-file"] and cmd[2].startswith("--batch-check="):
@@ -1857,9 +1911,12 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
                 stdout=f"{oid} tree\nv0.0.1^{{}}:storage/alembic/versions missing\nv0.0.2^{{}}:storage/alembic/versions ambiguous\n",
                 stderr="",
             )
-        if cmd[:3] == ["git", "ls-tree", "-z"] and cmd[3] == root_oid:
-            # Genuinely absent storage tree for pre-storage tags.
-            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        if cmd == ["git", "cat-file", "--batch"]:
+            # Genuinely absent storage tree for pre-storage tags (root tree has only README.md).
+            tree_payload = _raw_git_tree_entry("100644", b"README.md", oid_b)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=_batch_object_record(root_oid, "tree", tree_payload), stderr=b""
+            )
         raise AssertionError(f"unexpected command: {cmd}")
 
     monkeypatch.setattr(guard.subprocess, "run", fake_run)
@@ -1870,6 +1927,8 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
     }
 
     # Unreadable existing ancestor tree (present in parent tree, unreadable on disk) must raise MigrationGuardError.
+    monkeypatch.setattr(guard, "_GIT_TREE_ENTRIES_CACHE", {})
+
     def fake_unreadable_ancestor(cmd, **kwargs):
         if cmd[:2] == ["git", "cat-file"] and cmd[2].startswith("--batch-check="):
             inp = kwargs.get("input", "")
@@ -1878,17 +1937,28 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
             return subprocess.CompletedProcess(
                 cmd, 0, stdout="v0.0.1^{}:storage/alembic/versions missing\n", stderr=""
             )
-        if cmd == ["git", "ls-tree", "-z", root_oid, "--", "storage"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"040000 tree {unreadable_storage_oid}\tstorage\x00".encode("ascii"), stderr=b""
-            )
-        if cmd == ["git", "ls-tree", "-z", unreadable_storage_oid, "--", "alembic"]:
-            return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"fatal: unable to read tree")
+        if cmd == ["git", "cat-file", "--batch"]:
+            inp = kwargs.get("input", b"")
+            if inp == f"{root_oid}\n".encode("ascii"):
+                tree_payload = _raw_git_tree_entry("40000", b"storage", unreadable_storage_oid)
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=_batch_object_record(root_oid, "tree", tree_payload), stderr=b""
+                )
+            if inp == f"{unreadable_storage_oid}\n".encode("ascii"):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"{unreadable_storage_oid} missing\n".encode("ascii"), stderr=b""
+                )
         raise AssertionError(f"unexpected command: {cmd}")
 
     monkeypatch.setattr(guard.subprocess, "run", fake_unreadable_ancestor)
     with pytest.raises(guard.MigrationGuardError, match="could not be read"):
         guard._tree_ids_at(["v0.0.1"], guard.VERSIONS_PATH)
+
+    # Malformed or truncated raw tree payload must fail closed.
+    with pytest.raises(guard.MigrationGuardError, match="truncated git tree entry hash"):
+        guard._parse_git_tree_payload(root_oid, b"100644 file.py\x00short")
+    with pytest.raises(guard.MigrationGuardError, match="unsafe git tree entry name"):
+        guard._parse_git_tree_payload(root_oid, _raw_git_tree_entry("100644", b"../escape.py", oid_b))
 
     # Unexpected line count or corrupted output must fail closed rather than silently dropping tags.
     monkeypatch.setattr(
@@ -1908,15 +1978,13 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
         guard._tree_ids_at(["v0.0.0"], guard.VERSIONS_PATH)
 
     # Blob batch reader normalizes CRLF, caches by (REPO_ROOT, oid), and rejects truncated payloads.
-    monkeypatch.setattr(guard, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(guard, "_GIT_BLOB_TEXT_CACHE", {})
     payload = b'revision = "r1"\r\ndown_revision = None\r\n'
     calls = []
 
     def fake_blob_run(cmd, **kwargs):
         calls.append(cmd)
-        header = f"{oid_b} blob {len(payload)}\n".encode("ascii")
-        return subprocess.CompletedProcess(cmd, 0, stdout=header + payload + b"\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=_batch_object_record(oid_b, "blob", payload), stderr=b"")
 
     monkeypatch.setattr(guard.subprocess, "run", fake_blob_run)
     first = guard._read_git_blobs([oid_b])
@@ -1955,10 +2023,206 @@ def test_batched_git_history_reads_fail_closed_on_malformed_or_missing_objects(m
     with pytest.raises(SyntaxError):
         guard.declared_graph_fields("def broken(:\n")
 
-    # Worker env/argument validation fails closed on invalid values.
+    # Worker env/argument validation fails closed on invalid values and caps defaults cleanly.
     for invalid in ("0", "-2", "not-an-int"):
         monkeypatch.setenv(guard.MIGRATION_GUARD_WORKERS_ENV, invalid)
         with pytest.raises(guard.MigrationGuardError):
             guard._resolve_upgrade_workers(None)
     monkeypatch.setenv(guard.MIGRATION_GUARD_WORKERS_ENV, "2")
     assert guard._resolve_upgrade_workers(None) == 2
+    monkeypatch.delenv(guard.MIGRATION_GUARD_WORKERS_ENV, raising=False)
+    monkeypatch.setattr(guard.os, "cpu_count", lambda: 16)
+    assert guard._resolve_upgrade_workers(None) == guard.DEFAULT_MAX_UPGRADE_WORKERS
+    monkeypatch.setattr(guard.os, "cpu_count", lambda: 2)
+    assert guard._resolve_upgrade_workers(None) == 2
+
+
+def test_scratch_tempdir_tmpfs_selection_and_fallbacks(monkeypatch, tmp_path):
+    """Scratch tmpfs selection honors opt-out, space floor, exec flags, and existing /dev/shm TMPDIR."""
+    fake_shm = tmp_path / "shm"
+    fake_shm.mkdir()
+    monkeypatch.delenv(guard.MIGRATION_GUARD_NO_TMPFS_ENV, raising=False)
+    monkeypatch.delenv("CI_UNIT_TEST_NO_TMPFS", raising=False)
+    monkeypatch.setenv(guard.MIGRATION_GUARD_TMPFS_DIR_ENV, str(fake_shm))
+
+    usage = type("Usage", (), {"total": 2 * 1024**3, "used": 0, "free": guard.MIN_SCRATCH_TMPFS_FREE_BYTES})()
+    monkeypatch.setattr(guard.shutil, "disk_usage", lambda _path: usage)
+    if hasattr(guard.os, "statvfs"):
+        monkeypatch.setattr(guard.os, "statvfs", lambda _path: type("Stat", (), {"f_flag": 0})())
+    assert guard._select_scratch_temp_dir() == fake_shm.resolve()
+    with guard._scratch_tempdir("test-mrg-") as workspace:
+        ws_path = Path(workspace)
+        assert ws_path.is_dir()
+        assert ws_path.parent == fake_shm.resolve()
+    assert not ws_path.exists()
+
+    # Low free space (< 512 MiB) falls back to default temp directory.
+    low_usage = type("Usage", (), {"total": 1024**3, "used": 0, "free": guard.MIN_SCRATCH_TMPFS_FREE_BYTES - 1})()
+    monkeypatch.setattr(guard.shutil, "disk_usage", lambda _path: low_usage)
+    assert guard._select_scratch_temp_dir() is None
+
+    # Opt-out environment variable disables tmpfs selection.
+    monkeypatch.setattr(guard.shutil, "disk_usage", lambda _path: usage)
+    monkeypatch.setenv(guard.MIGRATION_GUARD_NO_TMPFS_ENV, "1")
+    assert guard._select_scratch_temp_dir() is None
+    monkeypatch.delenv(guard.MIGRATION_GUARD_NO_TMPFS_ENV)
+
+    # Absent directory falls back cleanly without raising.
+    monkeypatch.setenv(guard.MIGRATION_GUARD_TMPFS_DIR_ENV, str(tmp_path / "missing-shm"))
+    assert guard._select_scratch_temp_dir() is None
+
+    # Existing TMPDIR already inside /dev/shm is preserved rather than bypassed.
+    monkeypatch.delenv(guard.MIGRATION_GUARD_TMPFS_DIR_ENV)
+    monkeypatch.setattr(guard.sys, "platform", "linux")
+    monkeypatch.setattr(guard, "DEFAULT_SCRATCH_TMPFS_DIR", str(fake_shm))
+    lane_tmp = fake_shm / "lane-0"
+    lane_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(lane_tmp))
+    assert guard._select_scratch_temp_dir() is None
+
+    # TemporaryDirectory OSError under selected tmpfs falls back to default temp cleanly.
+    monkeypatch.setenv(guard.MIGRATION_GUARD_TMPFS_DIR_ENV, str(fake_shm))
+    real_tempdir = guard.tempfile.TemporaryDirectory
+
+    def failing_tmpfs_tempdir(*args, **kwargs):
+        if "dir" in kwargs:
+            raise OSError("ENOSPC")
+        return real_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(guard.tempfile, "TemporaryDirectory", failing_tmpfs_tempdir)
+    with guard._scratch_tempdir("fallback-") as workspace:
+        assert Path(workspace).is_dir()
+        assert Path(workspace).parent != fake_shm.resolve()
+
+
+def test_lpt_schedule_and_parallel_worker_parity_with_failure_detection(monkeypatch):
+    """LPT schedules newest/heaviest tags first while keeping failure/refusal verdicts deterministic."""
+    tags = ["v2.3.0", "v3.2.11", "gh-v3.2.12rc1", "gh-v3.2.12rc10"]
+    assert guard._schedule_upgrade_tags(tags) == ["gh-v3.2.12rc10", "gh-v3.2.12rc1", "v3.2.11", "v2.3.0"]
+
+    mapped_order: list[str] = []
+
+    def fake_evaluate(tag: str):
+        if tag == "v3.2.11":
+            return tag, ["upgrade left the database not ready: 1 table(s) missing: scopes"], {"shared.col": "from-v3.2.11"}
+        if tag == "gh-v3.2.12rc10":
+            return tag, [], {"shared.col": "from-rc10", "rc10.col": "unique"}
+        return tag, [], {f"{tag}.col": "pk"}
+
+    class FakePool:
+        def __init__(self, *, max_workers, mp_context):
+            self.max_workers = max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def map(self, fn, iterable):
+            items = list(iterable)
+            mapped_order.extend(items)
+            return [fn(item) for item in items]
+
+    monkeypatch.setattr(guard, "upgrade_window", lambda: (tags, []))
+    monkeypatch.setattr(guard, "_evaluate_release_upgrade", fake_evaluate)
+    monkeypatch.setattr(guard, "ProcessPoolExecutor", FakePool)
+
+    seq_failures, seq_refused = guard.unrepairable_releases(workers=1)
+    par_failures, par_refused = guard.unrepairable_releases(workers=2)
+
+    assert mapped_order == list(reversed(tags))
+    assert par_failures == seq_failures == {
+        "v3.2.11": ["upgrade left the database not ready: 1 table(s) missing: scopes"]
+    }
+    # Because outcomes are reassembled in original `tags` order, later tags override `shared.col` identically.
+    assert par_refused == seq_refused
+    assert par_refused["shared.col"] == "from-rc10"
+
+
+@requires_release_history
+def test_extract_released_versions_matches_git_archive_and_falls_back_on_non_blob(tmp_path, monkeypatch):
+    """Fast git-blob extraction matches ``git archive`` byte-for-byte and falls back for non-blobs."""
+    tag = guard.latest_released_tag()
+    fast_dir = guard.extract_released_versions(tag, tmp_path / "fast")
+
+    archive = subprocess.check_output(["git", "archive", tag, guard.VERSIONS_PATH], cwd=guard.REPO_ROOT)
+    expected: dict[str, bytes] = {}
+    prefix = f"{guard.VERSIONS_PATH}/"
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.isfile() and member.name.startswith(prefix):
+                extracted = tf.extractfile(member)
+                assert extracted is not None
+                expected[member.name[len(prefix) :]] = extracted.read()
+
+    actual = {path.name: path.read_bytes() for path in fast_dir.iterdir() if path.is_file()}
+    assert actual == expected
+
+    # Non-blob entry forces the git-archive fallback cleanly.
+    fake_tree_oid = "f" * 40
+    monkeypatch.setattr(guard, "_tree_ids_at", lambda tags, path: {t: fake_tree_oid for t in tags})
+    monkeypatch.setattr(guard, "_read_git_trees", lambda oids: {fake_tree_oid: ((b"sub", "40000", "tree", "a" * 40),)})
+    fallback_dir = guard.extract_released_versions(tag, tmp_path / "fallback")
+    assert {path.name: path.read_bytes() for path in fallback_dir.iterdir() if path.is_file()} == expected
+
+
+def test_prepare_fixture_head_warm_worker_recovery_and_fallback(tmp_path, monkeypatch):
+    """Warm prepare-head worker handles sequential homes after prior home deletion, resets on failure, and respects run_probe mocks."""
+    guard._close_prepare_head_worker()
+    home_a = tmp_path / "home-a"
+    home_a2 = tmp_path / "home-a2"
+    home_b = tmp_path / "home-b"
+    db_a = home_a / "state" / "vibe.sqlite"
+    db_a2 = home_a2 / "state" / "vibe.sqlite"
+    db_b = home_b / "state" / "vibe.sqlite"
+    db_a.parent.mkdir(parents=True)
+    db_a2.parent.mkdir(parents=True)
+    db_b.parent.mkdir(parents=True)
+
+    guard.prepare_fixture_head(db_a)
+    assert guard.background_tables_ready(db_a)
+    for scratch_name in ("home", "data", "xdg-state", "cache", "xdg-runtime"):
+        assert not (guard._DEFAULT_REPO_ROOT / scratch_name).exists()
+    first_pid = guard._PREPARE_HEAD_WORKER.process.pid if guard._PREPARE_HEAD_WORKER is not None else None
+
+    # Removing the first home must not poison tempfile.tempdir on the next request in the same warm worker.
+    shutil.rmtree(home_a)
+    guard.prepare_fixture_head(db_a2)
+    assert guard.background_tables_ready(db_a2)
+    if first_pid is not None and guard._PREPARE_HEAD_WORKER is not None:
+        assert guard._PREPARE_HEAD_WORKER.process.pid == first_pid
+
+    # Corrupt a third home so the warm worker fails, resets cleanly, and does not poison the next call.
+    bad_home = tmp_path / "home-bad"
+    (bad_home / "state").mkdir(parents=True)
+    bad_db = bad_home / "state" / "vibe.sqlite"
+    bad_db.write_bytes(b"not a sqlite database")
+    with pytest.raises(RuntimeError, match="Isolated prepare-head probe failed"):
+        guard.prepare_fixture_head(bad_db)
+    assert guard._PREPARE_HEAD_WORKER is None
+
+    guard.prepare_fixture_head(db_b)
+    assert guard.background_tables_ready(db_b)
+    if first_pid is not None and guard._PREPARE_HEAD_WORKER is not None:
+        assert guard._PREPARE_HEAD_WORKER.process.pid != first_pid
+
+    # Monkeypatching run_probe bypasses the warm worker cleanly.
+    calls: list[Path] = []
+    monkeypatch.setattr(guard, "run_probe", lambda py, action, home, *, current: calls.append(home) or {})
+    guard.prepare_fixture_head(tmp_path / "home-c" / "state" / "vibe.sqlite")
+    assert calls == [tmp_path / "home-c"]
+    guard._close_prepare_head_worker()
+
+
+def test_varied_preserves_json_and_plain_string_semantics():
+    """Fast JSON-starter prefilter in ``varied()`` preserves exact behavior for JSON and plain strings."""
+    assert json.loads(guard.varied("{}", 3)) == {guard.JSON_VARIED_MEMBER: 3}
+    assert json.loads(guard.varied("  [1]", 2)) == [1, 2]
+    assert json.loads(guard.varied('"abc"', 1)) == "abc-1"
+    assert json.loads(guard.varied("42", 5)) == 47
+    assert json.loads(guard.varied("true", 1)) is False
+    assert guard.varied("plain-text", 4) == "plain-text-4"
+    assert guard.varied("1970-01-01T00:00:00+00:00", 2) == "1970-01-01T00:00:00+00:00-2"
+    assert guard.varied("", 1) == "-1"
+    assert guard.varied("   ", 1) == "   -1"

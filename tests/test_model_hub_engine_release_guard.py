@@ -746,3 +746,38 @@ def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_throug
     # It restores pinned bytes only: no signing key, no bucket credential, no protected environment.
     for forbidden in ("secrets.", "environment:", "model_hub_engine_channel.py sign", "model_hub_engine_channel.py publish", "s3api"):
         assert forbidden not in text
+
+
+def test_fork_source_manifest_is_accepted(tmp_path: Path) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["source"] = "avibe-bot/CLIProxyAPI"
+    payload["source_url"] = (
+        f"https://github.com/avibe-bot/CLIProxyAPI/tree/{payload['source_sha']}"
+    )
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    spec = guard.load_release_spec(manifest_path)
+
+    assert spec.asset_release_tag == "model-hub-engine-v7.2.149-1"
+
+
+def test_unknown_source_manifest_is_rejected(tmp_path: Path) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["source"] = "someone/else"
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(guard.ReleaseGuardError, match="source is invalid"):
+        guard.load_release_spec(manifest_path)
+
+
+@pytest.mark.parametrize("source", [["router-for-me/CLIProxyAPI"], {"name": "CLIProxyAPI"}, 7])
+def test_unhashable_or_non_string_source_is_rejected(tmp_path: Path, source) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["source"] = source
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(guard.ReleaseGuardError, match="source is invalid"):
+        guard.load_release_spec(manifest_path)

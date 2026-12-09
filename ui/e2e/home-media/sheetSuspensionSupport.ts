@@ -42,7 +42,7 @@ export const resolvedPath = (page: Page) => picker(page).locator('code');
 export const initialDirectory = '/fixture/中文项目';
 export async function openProjectPicker(page: Page) {
   await open(page);
-  await page.getByRole('button', { name: en.newSession.newProject, exact: true }).click();
+  await page.getByRole('button', { name: en.projects.newProject, exact: true }).click();
   await expect(resolvedPath(page)).toHaveText(initialDirectory);
   await expect(picker(page).getByRole('button', { name: en.directoryBrowser.select, exact: true })).toBeEnabled();
 }

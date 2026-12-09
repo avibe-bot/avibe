@@ -470,6 +470,8 @@ def _seed_absent_sqlite_database(template: Path, target: Path) -> None:
         staged = Path(tmp.name)
     try:
         shutil.copy2(template, staged)
+        # Shared CI templates are 0o444 read-only; restore private writable mode on this test's clone.
+        os.chmod(staged, 0o600)
         # Other openers don't take the fixture's lock. Even an atomic rename
         # can replace their live DB with a different inode under the same WAL.
         try:
@@ -478,6 +480,29 @@ def _seed_absent_sqlite_database(template: Path, target: Path) -> None:
             pass  # Normal ensure handles the winner; never remove its sidecars.
     finally:
         staged.unlink()
+
+
+def _resolve_shared_sqlite_template(
+    env_var: str,
+    *,
+    script_location: str | None,
+    heads: tuple[str, ...],
+) -> Path | None:
+    """Return a shard-provided read-only SQLite template iff its migration graph matches exactly."""
+    raw_path = os.environ.get(env_var, "").strip()
+    expected_loc = os.environ.get("AVIBE_CI_SQLITE_TEMPLATE_SCRIPT_LOCATION", "").strip()
+    expected_heads_raw = os.environ.get("AVIBE_CI_SQLITE_TEMPLATE_HEADS", "").strip()
+    if not raw_path or not expected_loc or not expected_heads_raw or not script_location:
+        return None
+    if os.path.realpath(script_location) != os.path.realpath(expected_loc):
+        return None
+    expected_heads = tuple(head for head in expected_heads_raw.split(",") if head)
+    if heads != expected_heads:
+        return None
+    candidate = Path(raw_path)
+    if not candidate.is_file() or _has_sqlite_sidecars(candidate):
+        return None
+    return candidate
 
 
 def _unwrap_template_seeder(func: object) -> object:
@@ -526,8 +551,16 @@ def _sqlite_state_template_factory(tmp_path_factory):
             # Fault graphs and table/column successors can run in one pytest
             # process. A clone belongs to the graph that built it, not its caller.
             cfg = migrations.alembic_config()
-            key = (pre_cut, cfg.get_main_option('script_location'),
-                   tuple(migrations._script_directory(cfg).get_heads()))
+            script_location = cfg.get_main_option('script_location')
+            heads = tuple(migrations._script_directory(cfg).get_heads())
+            shared = _resolve_shared_sqlite_template(
+                "AVIBE_CI_SQLITE_PRECUT_TEMPLATE" if pre_cut else "AVIBE_CI_SQLITE_STATE_TEMPLATE",
+                script_location=script_location,
+                heads=heads,
+            )
+            if shared is not None:
+                return shared
+            key = (pre_cut, script_location, heads)
             if key in template_paths:
                 return template_paths[key]
 
@@ -655,19 +688,33 @@ def sqlite_db_factory(tmp_path, _sqlite_state_template_factory, request):
 @pytest.fixture(scope="session")
 def _sqlite_schema_template_factory(tmp_path_factory):
     """Lazily build raw schema only, without running the JSON/data importer."""
-    template_path: Path | None = None
+    template_paths: dict[tuple, Path] = {}
+    build_lock = threading.Lock()
 
     def get_template() -> Path:
-        nonlocal template_path
-        if template_path is None:
-            from storage.migrations import run_migrations
+        from storage import migrations
+
+        with build_lock:
+            cfg = migrations.alembic_config()
+            script_location = cfg.get_main_option("script_location")
+            heads = tuple(migrations._script_directory(cfg).get_heads())
+            shared = _resolve_shared_sqlite_template(
+                "AVIBE_CI_SQLITE_SCHEMA_TEMPLATE",
+                script_location=script_location,
+                heads=heads,
+            )
+            if shared is not None:
+                return shared
+            key = (script_location, heads)
+            if key in template_paths:
+                return template_paths[key]
 
             path = tmp_path_factory.mktemp("sqlite-schema-template") / "empty.sqlite"
-            run_migrations(path)
+            migrations.run_migrations(path)
             with closing(sqlite3.connect(path)) as connection:
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            template_path = path
-        return template_path
+            template_paths[key] = path
+            return path
 
     return get_template
 

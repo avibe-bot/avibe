@@ -1924,16 +1924,17 @@ def test_config_generation_is_private_and_never_logs_secrets(
         store.prepare_instance("install-1")
 
 
-def test_engine_server_identity_migration_keeps_legacy_credentials(tmp_path: Path) -> None:
+def test_engine_server_identity_migration_discards_legacy_credentials(tmp_path: Path) -> None:
     store = EngineStateStore(tmp_path / "state")
     directory, initial = store.prepare_instance("install-1")
     path = directory / "runtime-secrets.json"
     legacy = {"management_key": initial.management_key, "gateway_token": initial.gateway_token}
     path.write_text(json.dumps(legacy), encoding="utf-8")
     _, migrated = store.prepare_instance("install-1")
-    assert migrated.management_key == initial.management_key
-    assert migrated.gateway_token == initial.gateway_token
-    assert EngineStateStore(store.root).prepare_instance("install-1")[1] == migrated
+    assert migrated.management_key != initial.management_key
+    assert migrated.gateway_token != initial.gateway_token
+    assert json.loads(path.read_text()) == {"server_id": migrated.server_id}
+    assert EngineStateStore(store.root).prepare_instance("install-1")[1].server_id == migrated.server_id
     path.write_text(json.dumps({**legacy, "server_id": "invalid"}), encoding="utf-8")
     with pytest.raises(EngineStateError, match="invalid engine server identity"):
         store.prepare_instance("install-1")
@@ -5398,8 +5399,8 @@ def test_supervisor_starts_checks_health_and_stops_mock_engine(
     supervisor.stop()
     assert supervisor.status()["status"]["health"] == "down"
     second = supervisor.ensure_running()
-    assert second.gateway_token == first.gateway_token
-    assert second.management_key == first.management_key
+    assert second.gateway_token != first.gateway_token
+    assert second.management_key != first.management_key
     supervisor.stop()
 
 
@@ -5552,7 +5553,7 @@ def test_mh_runtime_005_first_cold_start_waits_for_readiness_within_bounded_budg
     started_at = time.monotonic()
     connection = supervisor.ensure_running()
     elapsed = time.monotonic() - started_at
-    runtime_secrets = store.prepare_instance("install-1", rotate=False)[1]
+    runtime_secrets = connection
     instance_dir = store.root / "instances" / "install-1"
     ready_log = next(
         record.getMessage()
@@ -5577,8 +5578,16 @@ def test_mh_runtime_005_first_cold_start_waits_for_readiness_within_bounded_budg
     supervisor.stop()
 
 
+def _capture_launch_secrets(store, monkeypatch):
+    # Failed launches have no connection to inspect after their config is scrubbed.
+    directory, secrets = store.prepare_instance("install-1")
+    monkeypatch.setattr(store, "prepare_instance", lambda _install_id: (directory, secrets))
+    return secrets
+
+
 def test_supervisor_process_exit_discards_all_child_output(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     child_payload = b"\n".join(
@@ -5599,10 +5608,10 @@ def test_supervisor_process_exit_discards_all_child_output(
         exit_before_ready=23,
     )
 
+    runtime_secrets = _capture_launch_secrets(store, monkeypatch)
     with pytest.raises(EngineUnavailableError, match="models.engine.health_failed") as exc_info:
         supervisor.ensure_running()
 
-    runtime_secrets = store.prepare_instance("install-1", rotate=False)[1]
     instance_dir = store.root / "instances" / "install-1"
     warning = next(
         record.getMessage()
@@ -5720,6 +5729,7 @@ def test_a_start_ready_late_in_its_budget_still_waits_the_full_bound_for_its_gra
 
 def test_mh_runtime_006_timeout_stops_engine_with_bounded_structured_diagnostics(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MH-RUNTIME-006: readiness timeout is terminal with bounded diagnostics."""
@@ -5745,11 +5755,11 @@ def test_mh_runtime_006_timeout_stops_engine_with_bounded_structured_diagnostics
         echo_runtime_secrets=True,
     )
 
+    runtime_secrets = _capture_launch_secrets(store, monkeypatch)
     started_at = time.monotonic()
     with pytest.raises(EngineUnavailableError, match="models.engine.health_failed") as exc_info:
         supervisor.ensure_running()
     elapsed = time.monotonic() - started_at
-    runtime_secrets = store.prepare_instance("install-1", rotate=False)[1]
     instance_dir = store.root / "instances" / "install-1"
     warning = next(
         record.getMessage()

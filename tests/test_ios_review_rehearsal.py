@@ -54,13 +54,18 @@ LINE = re.compile(
     r"(?: bar_kinds=[a-z,-]+ nav_kinds=[a-z,]+ composer_exists=(?:true|false) keyboard_up=(?:true|false)"
     r" listener_failure=(?:true|false) open_timeout=(?:true|false) web_error=(?:true|false))?)?)?"
     r"(?: agent_bubble=(?:true|false|unknown))?"
-    r"(?: nav_containers=[0-9] inbox_items=[0-9] workbench_links=[0-9] new_in_bar=[0-9] new_total=[0-9]"
-    r" lookup_path=(?:semantic_nav|geometry|none) center_tapped=(?:true|false) sheet_title_seen=(?:true|false)"
+    r"(?: nav_containers=[0-9] inbox_items=[0-9] workbench_links=[0-9] new_in_bar=[0-9] new_total=(?:unknown|[0-9])"
+    r" lookup_path=(?:name|semantic_nav|geometry|row_geometry|none) center_tapped=(?:true|false) sheet_title_seen=(?:true|false)"
     r" sheet_error_seen=(?:true|false) no_project_seen=(?:true|false)"
-    r" last_unmet=(?:no_project|inbox_missing|plus_not_found|plus_ambiguous|plus_not_hittable|tap_not_returned|"
+    r" last_unmet=(?:no_project|invalid_window|no_geometry_match|ambiguous|not_hittable|anchor_missing|tap_not_returned|"
     r"sheet_title|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
     r" plus_tap_returned=(?:true|false|unknown) sheet_ready=(?:true|false|unknown)"
-    r" back_tapped_first=(?:true|false) landing_by=(?:tabbar|composer|unknown))?(?: issues_before=[1-9][0-9]?)?"
+    r" back_tapped_first=(?:true|false) landing_by=(?:tabbar|composer|unknown)"
+    r" window_w=(?:unknown|[0-9]{1,3}) window_h=(?:unknown|[0-9]{1,3})"
+    r" web_w=(?:unknown|[0-9]{1,3}) web_h=(?:unknown|[0-9]{1,3})"
+    r" inbox_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}) workbench_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3})"
+    r" new1_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}) new2_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}))?"
+    r"(?: issues_before=[1-9][0-9]?)?"
 )
 SUMMARY = re.compile(
     r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|preflight_not_clean|test_error|lines_withheld|"
@@ -83,9 +88,11 @@ OPEN_INSTANCE = STEPS.index("open_instance")
 OPEN_CONVERSATION = STEPS.index("open_conversation")
 CONVERSATION_ROW = b"[rehearsal] step=open_conversation result=failed ms=999999 detail=new_conversation_unavailable"
 CONVERSATION_DIAGNOSTICS = (
-    b" nav_containers=0 inbox_items=0 workbench_links=0 new_in_bar=2 new_total=2 lookup_path=none"
+    b" nav_containers=0 inbox_items=1 workbench_links=1 new_in_bar=2 new_total=2 lookup_path=none"
     b" center_tapped=false sheet_title_seen=false sheet_error_seen=false no_project_seen=false"
-    b" last_unmet=plus_ambiguous plus_tap_returned=unknown sheet_ready=unknown back_tapped_first=false landing_by=composer"
+    b" last_unmet=ambiguous plus_tap_returned=unknown sheet_ready=unknown back_tapped_first=false landing_by=composer"
+    b" window_w=440 window_h=956 web_w=440 web_h=868 inbox_frame=10,89,79,48 workbench_frame=30,89,79,48"
+    b" new1_frame=48,89,48,48 new2_frame=52,89,48,48"
 )
 COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY", "GITHUB_PATH", "GITHUB_STATE")
 POISONS = (
@@ -1300,16 +1307,23 @@ def test_credential_publishes_closed_conversation_failure_and_keeps_run_red(cred
 
 @pytest.mark.parametrize(("old", "new"), [
     (b" nav_containers=0", b""), (b"nav_containers=0", b"nav_containers=10"),
-    (b"inbox_items=0", b"inbox_items=01"), (b"workbench_links=0", b"workbench_links=-1"),
+    (b"inbox_items=1", b"inbox_items=01"), (b"workbench_links=1", b"workbench_links=-1"),
     (b"new_in_bar=2", b"new_in_bar=100"), (b"new_total=2", b"new_total=private@example.invalid"),
     (b"lookup_path=none", b"lookup_path=band"), (b"center_tapped=false", b"center_tapped=true"),
     (b"sheet_title_seen=false", b"sheet_title_seen=New session"), (b"sheet_error_seen=false", b"sheet_error_seen=unknown"),
-    (b"no_project_seen=false", b"no_project_seen=0"), (b"last_unmet=plus_ambiguous", b"last_unmet=private"),
+    (b"no_project_seen=false", b"no_project_seen=0"), (b"last_unmet=ambiguous", b"last_unmet=private"),
     (b"plus_tap_returned=unknown", b"plus_tap_returned=true"), (b"sheet_ready=unknown", b"sheet_ready=false"),
     (b"back_tapped_first=false", b"back_tapped_first=unknown"), (b"landing_by=composer", b"landing_by=workbench"),
-    (b"landing_by=composer", b"landing_by=tabbar"), (b"lookup_path=none", b"lookup_path=geometry"),
-    (b"last_unmet=plus_ambiguous", b"last_unmet=sheet_title"), (b"sheet_title_seen=false", b"sheet_title_seen=true"),
-    (b"last_unmet=plus_ambiguous", b"last_unmet=no_project"),
+    (b"landing_by=composer", b"landing_by=tabbar"), (b"lookup_path=none", b"lookup_path=row_geometry"),
+    (b"last_unmet=ambiguous", b"last_unmet=sheet_title"), (b"sheet_title_seen=false", b"sheet_title_seen=true"),
+    (b"last_unmet=ambiguous", b"last_unmet=no_project"),
+    (b" window_w=440", b""), (b"window_h=956", b"window_h=1000"),
+    (b"window_w=440", b"window_w=unknown"), (b"web_h=868", b"web_h=unknown"),
+    (b"inbox_frame=10,89,79,48", b"inbox_frame=10,89,79"),
+    (b"new1_frame=48,89,48,48", b"new1_frame=048,89,48,48"),
+    (b"new2_frame=52,89,48,48", b"new2_frame=52,89,48,1000"),
+    (b"new2_frame=52,89,48,48", b"new2_frame=private@example.invalid"),
+    (b"last_unmet=ambiguous", b"last_unmet=invalid_window"),
     (b"result=failed", b"result=passed"), (b"detail=new_conversation_unavailable", b"detail=test_issue"),
     (b"step=open_conversation", b"step=send_message"), (CONVERSATION_DIAGNOSTICS, b""),
 ])
@@ -1321,16 +1335,72 @@ def test_conversation_diagnostics_are_atomic_scoped_and_closed(tmp_path, old, ne
     assert not any("nav_containers=" in line for line in lines)
 
 
+@pytest.mark.parametrize("password", ("window_w=440 window_h=956", "48,89,48,48"))
+def test_password_scan_covers_conversation_geometry(tmp_path, password):
+    row = CONVERSATION_ROW + CONVERSATION_DIAGNOSTICS + b"\n"
+    assert password.encode() in row
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES[:OPEN_CONVERSATION]) + row)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    scan = _scan_report(tmp_path, sys.executable, status="failed", password=password)
+    assert (scan.returncode, scan.stdout, scan.stderr) == (1, b"true\n", b"")
+    assert not (tmp_path / "public-report.log").exists()
+
+
+def test_conversation_invalid_window_does_not_claim_to_have_sampled_candidates(tmp_path):
+    diagnostics = (
+        b" nav_containers=0 inbox_items=0 workbench_links=0 new_in_bar=0 new_total=unknown lookup_path=none"
+        b" center_tapped=false sheet_title_seen=false sheet_error_seen=false no_project_seen=false"
+        b" last_unmet=invalid_window plus_tap_returned=unknown sheet_ready=unknown back_tapped_first=false landing_by=composer"
+        b" window_w=unknown window_h=unknown web_w=440 web_h=868 inbox_frame=unknown workbench_frame=unknown"
+        b" new1_frame=unknown new2_frame=unknown"
+    )
+    row = CONVERSATION_ROW + diagnostics
+    prefix = b"".join(CANDIDATES[:OPEN_CONVERSATION])
+    rc, lines = _run_report(tmp_path, prefix + row + b"\n")
+    assert rc == 1 and lines[OPEN_CONVERSATION].encode() == row
+    for claimed in (b"0", b"2"):
+        bad = row.replace(b"new_total=unknown", b"new_total=" + claimed)
+        assert bad != row
+        rc, lines = _run_report(tmp_path, prefix + bad + b"\n")
+        assert rc == 1 and lines[OPEN_CONVERSATION].endswith("detail=missing_evidence")
+
+
+def test_conversation_name_lookup_reports_only_sampled_fields(tmp_path):
+    diagnostics = (
+        b" nav_containers=0 inbox_items=0 workbench_links=0 new_in_bar=1 new_total=unknown lookup_path=name"
+        b" center_tapped=true sheet_title_seen=false sheet_error_seen=false no_project_seen=false"
+        b" last_unmet=sheet_title plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer"
+        b" window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown"
+        b" new1_frame=unknown new2_frame=unknown"
+    )
+    row = CONVERSATION_ROW + diagnostics
+    prefix = b"".join(CANDIDATES[:OPEN_CONVERSATION])
+    rc, lines = _run_report(tmp_path, prefix + row + b"\n")
+    assert rc == 1 and lines[OPEN_CONVERSATION].encode() == row
+    for old, replacement in (
+        (b"name center_tapped=true", b"name center_tapped=false"),
+        (b"new_in_bar=1", b"new_in_bar=2"),
+        (b"new_total=unknown", b"new_total=1"),
+        (b"window_w=unknown window_h=unknown", b"window_w=440 window_h=956"),
+        (b"web_w=unknown web_h=unknown", b"web_w=440 web_h=956"),
+    ):
+        bad = row.replace(old, replacement)
+        assert bad != row
+        rc, lines = _run_report(tmp_path, prefix + bad + b"\n")
+        assert rc == 1 and lines[OPEN_CONVERSATION].endswith("detail=missing_evidence")
+
+
 def test_conversation_diagnostics_capture_selection_and_sheet_failures(tmp_path):
     prefix = b"".join(CANDIDATES[:OPEN_CONVERSATION])
     # A missing/ambiguous control is distinct from a real tap followed by an unready sheet.
     for path, stage, center, returned, ready in (
-        (b"none", b"plus_not_hittable", b"false", b"unknown", b"unknown"),
-        (b"geometry", b"sheet_title", b"true", b"true", b"false"),
+        (b"none", b"not_hittable", b"false", b"unknown", b"unknown"),
+        (b"row_geometry", b"sheet_title", b"true", b"true", b"false"),
         (b"semantic_nav", b"composer_not_ready", b"true", b"true", b"false"),
     ):
         values = CONVERSATION_DIAGNOSTICS.replace(b"lookup_path=none", b"lookup_path=" + path)
-        values = values.replace(b"last_unmet=plus_ambiguous", b"last_unmet=" + stage)
+        values = values.replace(b"last_unmet=ambiguous", b"last_unmet=" + stage)
+        values = values.replace(b"new_in_bar=2", b"new_in_bar=" + (b"1" if center == b"true" else b"0"))
         values = values.replace(b"center_tapped=false", b"center_tapped=" + center)
         values = values.replace(b"plus_tap_returned=unknown", b"plus_tap_returned=" + returned)
         values = values.replace(b"sheet_ready=unknown", b"sheet_ready=" + ready)

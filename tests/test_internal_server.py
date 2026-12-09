@@ -489,7 +489,12 @@ def test_health_endpoint(monkeypatch):
     monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
     resp = asyncio.run(_health_round_trip())
     assert resp.status_code == 200
-    assert resp.json() == {"ok": True, "service": "vibe-remote-internal", "version": 1}
+    assert resp.json() == {
+        "ok": True,
+        "service": "vibe-remote-internal",
+        "version": 1,
+        "supported_offline_actions": ["storage_compact"],
+    }
 
 
 def test_health_endpoint_reports_the_controller_runtime_identity(monkeypatch):
@@ -503,6 +508,7 @@ def test_health_endpoint_reports_the_controller_runtime_identity(monkeypatch):
         "service": "vibe-remote-internal",
         "version": 1,
         "desktop_runtime_id": "a" * 64,
+        "supported_offline_actions": ["storage_compact"],
     }
 
 
@@ -925,13 +931,11 @@ def test_reconcile_platforms_endpoint_calls_controller(monkeypatch):
     controller = _build_controller_double()
     calls = []
 
-    async def reconcile_platforms(config):
-        calls.append(config)
+    async def reconcile_platforms():
+        calls.append("reload")
         return {"ok": True, "added": ["discord"]}
 
     controller.reconcile_platforms = reconcile_platforms
-    monkeypatch.setattr("config.v2_config.V2Config.load", lambda: "v2-config")
-    monkeypatch.setattr("config.v2_compat.to_app_config", lambda config: f"compat:{config}")
     app = internal_server.create_app(controller)
 
     async def _go():
@@ -943,18 +947,16 @@ def test_reconcile_platforms_endpoint_calls_controller(monkeypatch):
 
     assert resp.status_code == 200
     assert resp.json() == {"ok": True, "added": ["discord"]}
-    assert calls == ["compat:v2-config"]
+    assert calls == ["reload"]
 
 
 def test_reconcile_platforms_endpoint_reports_controller_failure(monkeypatch):
     controller = _build_controller_double()
 
-    async def reconcile_platforms(config):
+    async def reconcile_platforms():
         raise RuntimeError("IM thread for discord did not stop within timeout")
 
     controller.reconcile_platforms = reconcile_platforms
-    monkeypatch.setattr("config.v2_config.V2Config.load", lambda: "v2-config")
-    monkeypatch.setattr("config.v2_compat.to_app_config", lambda config: f"compat:{config}")
     app = internal_server.create_app(controller)
 
     async def _go():

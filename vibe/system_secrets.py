@@ -23,6 +23,7 @@ from config.v2_config import AntigravityConfig, V2Config, config_file_lock, conf
 from vibe.avault_agent import AvaultAgentAuthorizationRequiredError, AvaultAgentError
 
 logger = logging.getLogger(__name__)
+ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class Prepared:
 @dataclass
 class Resolution:
     values: dict[str, str] = field(default_factory=dict, repr=False)
+    generations: dict[str, str] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
     elapsed_ms: float = 0
 
@@ -67,7 +69,8 @@ def _unseal(items: list[dict]) -> list[dict]:
             # Leave resident grants intact; do not kill a mismatched agent.
             if manager.serves_current_binary():
                 return manager.client().system_unseal(items=items)
-        except AvaultAgentAuthorizationRequiredError:
+        except AvaultAgentAuthorizationRequiredError as exc:
+            api._raise_if_agent_authorization_required(exc)
             raise
         except (AvaultAgentError, OSError):
             pass  # The read-only operation may safely fall back to the same CLI store.
@@ -192,6 +195,9 @@ class SystemSecretStore:
                     published.append(path)
                 elif previous is not None:
                     deleted.append(previous)
+                if isinstance(target, AntigravityConfig):
+                    # Only a stale-checked migration can carry the old authority.
+                    target.api_key_inventory_binding = None
                 setattr(target, item.field, None if item.field == "api_key" else "")
                 setattr(target, item.field + "_ref", key if update else None)
                 setattr(target, item.field + "_generation", update.generation if update else None)
@@ -209,14 +215,23 @@ class SystemSecretStore:
     ) -> set[str]:
         prepared = self.prepare(updates)
         with config_file_lock(self.config_path):
-            config = V2Config.load(self.config_path)
+            config = V2Config.load(self.config_path, recover=expected_plaintext is None)
             for key, expected in (expected_plaintext or {}).items():
                 item = BY_KEY[key]
                 owner = item.owner(config)
                 if getattr(owner, item.field, None) != expected or getattr(owner, item.field + "_ref", None):
                     prepared.pop(key, None)
             if prepared:
+                gemini = "sys.agent.antigravity.default.api_key"
+                binding = None
+                if (expected_plaintext and gemini in expected_plaintext
+                        and updates.get(gemini) == expected_plaintext[gemini] and (replacement := prepared.get(gemini))):
+                    from modules.agents.antigravity.models import migrated_inventory_binding
+
+                    binding = migrated_inventory_binding(config.agents.antigravity, replacement.generation)
                 with self.publishing(config, config, prepared):
+                    if binding:
+                        config.agents.antigravity.api_key_inventory_binding = binding
                     config.save(self.config_path)
             return set(prepared)
 
@@ -244,7 +259,7 @@ class SystemSecretStore:
     def delete_and_commit(self, keys) -> None:
         self.put_and_commit({key: None for key in keys})
 
-    def _read(self, item: CredentialField, owner: Any, ref: str, generation: str) -> tuple[dict | None, str | None]:
+    def _read(self, item: CredentialField, owner: Any, ref: str, generation: str) -> tuple[tuple[str, dict] | None, str | None]:
         for attempt in range(3):
             if ref != item.key or not valid_generation(generation):
                 return None, "corrupt_envelope"
@@ -258,7 +273,7 @@ class SystemSecretStore:
                     or not isinstance(doc.get("envelope"), dict)
                 ):
                     return None, "corrupt_envelope"
-                return {"key": ref, "envelope": doc["envelope"]}, None
+                return (generation, doc["envelope"]), None
             except FileNotFoundError:
                 try:
                     live_owner = item.owner(V2Config.load(self.config_path))
@@ -271,6 +286,8 @@ class SystemSecretStore:
                 # Only a rotation of this credential in the same context may
                 # substitute a generation in a detached snapshot.
                 allowed = {item.field + suffix for suffix in ("", "_ref", "_generation", "_masked")}
+                if isinstance(live_owner, AntigravityConfig) and not live_owner.api_key_inventory_binding:
+                    allowed.add("api_key_inventory_binding")
                 if any(
                     value != getattr(live_owner, name, None)
                     for name, value in vars(owner).items()
@@ -285,7 +302,7 @@ class SystemSecretStore:
                     return None, "credential_changed"
         raise AssertionError("unreachable")
 
-    def resolve(self, config: V2Config, *, fields=FIELDS) -> Resolution:
+    def resolve(self, config: V2Config, *, fields=ACTIVE_FIELDS) -> Resolution:
         started = time.monotonic()
         result = Resolution()
         items = []
@@ -301,7 +318,9 @@ class SystemSecretStore:
             if error:
                 result.errors[item.key] = error
             if request:
-                items.append(request)
+                generation, envelope = request
+                result.generations[item.key] = generation
+                items.append({"key": item.key, "envelope": envelope})
         try:
             for opened in _unseal(items):
                 key = opened["key"]
@@ -319,22 +338,26 @@ class SystemSecretStore:
         return result
 
     def gc_unreferenced_envelopes(self, grace_seconds: float = 600) -> int:
+        managed = FIELDS if self.allow_remote_access_sealing else ACTIVE_FIELDS
         with config_file_lock(self.config_path):
-            # Never collect using a recovered config's defaults.
+            # A partially unreadable config can have its own recoverable refs.
+            # Validate under the writer lock without making recovery backups,
+            # then index the raw bytes (not normalized/defaulted sections).
+            V2Config.load(self.config_path, recover=False)
             live = json.loads(read_snapshot(self.config_path))
             if not isinstance(live, dict):
                 raise ValueError("invalid live config for garbage collection")
             retained = set()
-            for item in FIELDS:
+            for item in managed:
                 data = _section(live, item)
                 generation = data.get(item.field + "_generation")
-                if data.get(item.field + "_ref") == item.key and valid_generation(generation):
+                if valid_generation(generation):
                     retained.add(self.path(item.key, generation))
             count = 0
             cutoff = time.time() - grace_seconds
             # Do not collect another domain (e.g. a future Model Hub store)
             # using a reference index that only understands V2 config fields.
-            for item in FIELDS:
+            for item in managed:
                 for path in (self.root / item.group).glob(f"default.{item.field}.*.envelope.json"):
                     generation = path.name.removeprefix(f"default.{item.field}.").removesuffix(".envelope.json")
                     if valid_generation(generation) and path not in retained and path.stat().st_mtime < cutoff:
@@ -347,13 +370,10 @@ def resolve_config_secrets(config: V2Config) -> Resolution:
     return SystemSecretStore().resolve(config)
 
 
-ACTIVE_FIELDS = tuple(item for item in FIELDS if item.group != "remote.vibe_cloud")
-
-
-def runtime_config(config: V2Config, *, fields=ACTIVE_FIELDS) -> V2Config:
+def _resolved_runtime(config: V2Config, fields) -> tuple[V2Config, dict[str, str]]:
     selected = [item for item in fields if getattr(item.owner(config), item.field + "_ref", None)]
     if not selected:
-        return config
+        return config, {}
     resolved = SystemSecretStore().resolve(config, fields=selected)
     logger.info(
         "Resolved %d runtime credentials in %.1f ms; failures: %s",
@@ -366,9 +386,49 @@ def runtime_config(config: V2Config, *, fields=ACTIVE_FIELDS) -> V2Config:
     for item in selected:
         owner = item.owner(runtime)
         setattr(owner, item.field, resolved.values.get(item.key, ""))
-        setattr(owner, item.field + "_ref", None)
-        setattr(owner, item.field + "_generation", None)
-    return runtime
+        if item.group == "agent.antigravity" and item.key in resolved.values:
+            # Detached readers can follow a rotation. Attribute ACP observations
+            # to the generation actually opened, not the originally requested one.
+            owner.api_key_generation = resolved.generations[item.key]
+        else:
+            setattr(owner, item.field + "_ref", None)
+            setattr(owner, item.field + "_generation", None)
+    return runtime, resolved.errors
+
+
+def runtime_config(config: V2Config, *, fields=ACTIVE_FIELDS) -> V2Config:
+    return _resolved_runtime(config, fields)[0]
+
+
+def controller_config(config: V2Config):
+    """Build the runtime transport roster; never edit the configured roster on disk."""
+    from config.credential_fields import PlatformCredentialHealth
+    from config.platform_registry import get_platform_descriptor
+    from config.v2_compat import to_app_config
+
+    # Don't decrypt (or pause on) stored settings with no active transport
+    # consumer. Telegram's adapter currently long-polls; it does not use a
+    # webhook secret. Slack's socket adapter uses both tokens, not a signature.
+    enabled = set(getattr(getattr(config, "platforms", None), "enabled", ()))
+    fields = tuple(item for item in ACTIVE_FIELDS if not item.group.startswith("im.") or (
+        item.section in enabled
+        and item.field in get_platform_descriptor(item.section).runtime_reconcile_field_names()
+    ))
+    runtime, errors = _resolved_runtime(config, fields)
+    if not errors:
+        return to_app_config(runtime)
+    approval, reentry = set(), set()
+    for key, code in errors.items():
+        platform = BY_KEY[key].section
+        if platform in runtime.platforms.enabled:
+            (approval if code == "keychain_authorization_required" else reentry).add(platform)
+    paused = approval | reentry
+    runtime.platforms.enabled = [p for p in runtime.platforms.enabled if p not in paused]
+    runtime.platforms.validate()
+    runtime.platform = runtime.platforms.primary
+    app = to_app_config(runtime)
+    app.system_credentials = PlatformCredentialHealth(tuple(sorted(approval)), tuple(sorted(reentry)))
+    return app
 
 
 def antigravity_probe_config(config: V2Config) -> AntigravityConfig:
@@ -389,7 +449,76 @@ def consumer_value(config: V2Config, key: str) -> str:
     return getattr(owner, item.field, "") or ""
 
 
+def _automatic_sealing_allowed() -> bool:
+    # Phase 0: no unattended Keychain dependency until all signed guest cases pass.
+    return sys.platform != "darwin"
+
+
 def live_sealing_enabled() -> bool:
     from vibe import api
 
-    return sys.platform != "darwin" and api.avault_supports_system_secrets()
+    return _automatic_sealing_allowed() and api.avault_supports_system_secrets()
+
+
+def _migration_preflight() -> bool:
+    from vibe import api
+
+    if not api.avault_supports_system_secrets():
+        # Don't install a managed pin known to be too old. force is required
+        # when the old binary already satisfies ordinary User Vault readiness.
+        if not api._version_at_least(api.AVAULT_VERSION, api.AVAULT_SYSTEM_SECRETS_MIN_VERSION):
+            return False
+        api.ensure_avault_installed(force=True)
+        if not api.avault_supports_system_secrets():
+            return False
+    _verify("sys.internal.preflight.default.probe", secrets.token_bytes(32))
+    return True
+
+
+def maintain_config_credentials(cancel_event=None) -> bool:
+    """Service-owned worker pass. False means readiness needs another check."""
+    from vibe.runtime import service_credential_migration_ready
+
+    if not service_credential_migration_ready() or (cancel_event and cancel_event.is_set()):
+        return False
+    store = SystemSecretStore()
+    try:
+        if _automatic_sealing_allowed():
+            # Recovery normally secures a copy of the original config. A
+            # migrator must not make plaintext backups, even on a bad read.
+            config = V2Config.load(store.config_path, recover=False)
+            plaintext = {
+                item.key: value for item in ACTIVE_FIELDS
+                if (value := getattr(item.owner(config), item.field, None))
+                and not getattr(item.owner(config), item.field + "_ref", None)
+            }
+            if plaintext:
+                if not _migration_preflight():
+                    logger.info("plaintext_deferred reason=dependency_unavailable")
+                else:
+                    for key, value in plaintext.items():
+                        if (cancel_event and cancel_event.is_set()) or not service_credential_migration_ready():
+                            return False
+                        try:
+                            store.put_and_commit({key: value}, expected_plaintext={key: value})
+                        except Exception:
+                            logger.info("plaintext_deferred key=%s reason=field_not_committed", key)
+    except Exception:
+        logger.info("plaintext_deferred reason=preflight_unavailable")
+    if _automatic_sealing_allowed() and not (cancel_event and cancel_event.is_set()):
+        model_hub_root = paths.get_runtime_dir() / "model-hub" / "state"
+        if model_hub_root.is_dir() and service_credential_migration_ready():
+            from vibe.model_hub_runtime.state import EngineStateStore
+
+            try:
+                deferred = EngineStateStore(model_hub_root).migrate_plaintext_api_keys()
+                if deferred:
+                    logger.info("model_hub_plaintext_deferred count=%d", deferred)
+            except Exception:
+                logger.info("model_hub_plaintext_deferred reason=unavailable")
+    if store.root.is_dir() and not (cancel_event and cancel_event.is_set()):
+        try:
+            store.gc_unreferenced_envelopes(grace_seconds=600)
+        except Exception:
+            logger.info("System credential cleanup deferred")
+    return True

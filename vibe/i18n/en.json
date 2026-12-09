@@ -2041,5 +2041,18 @@
     "invalidMode": "Choose a valid Antigravity sign-in method.",
     "fieldString": "Enter text for {field}.",
     "apiKeyRequired": "Enter a Gemini API key before saving."
+  },
+  "storageSlim": {
+    "restartInProgress": "A restart is already in progress.",
+    "slimInProgress": "Online storage slimming is already running.",
+    "insufficientDiskSpace": "Not enough free disk space for offline compaction.",
+    "leaseBusy": "Another storage slimming job holds the database lease.",
+    "leaseLost": "Storage slimming lease was lost before completion.",
+    "unexpectedStatus": "Storage slimming ended with an unexpected status ({status}).",
+    "startFailed": "Failed to start online storage slimming: {detail}",
+    "onlineFailed": "Online storage slimming failed: {detail}",
+    "compactRestartFailed": "Offline compaction restart failed.",
+    "compactDeferred": "Offline compaction did not complete ({reason}).",
+    "compactFailed": "Offline compaction failed: {detail}"
   }
 }

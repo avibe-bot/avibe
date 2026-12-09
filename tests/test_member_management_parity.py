@@ -313,7 +313,17 @@ def test_complete_registered_api_management_inventory():
     # + 1 whole-device clear method (Editor; only an unusable device pool).
     # + 1 Viewer pending device schedule requests read (GET /api/devices/requests/pending; handler scopes strictly to caller's own linked devices).
     # + 4 configured assistant settings operations; all require backend-settings write authority.
-    assert len(endpoints) == 428
+    # + 1 read-only credential health summary (Member, like Settings diagnostics).
+    # + 4 Local database storage slimming diagnostics and control routes (Member, matching GET /api/doctor & POST /api/control).
+    assert len(endpoints) == 433
+    assert ("GET", "/api/storage/slim") in endpoints
+    assert http_authorization_policy("GET", "/api/storage/slim").minimum_role == "member"
+    for suffix in ("online", "cancel", "compact"):
+        route = f"/api/storage/slim/{suffix}"
+        assert ("POST", route) in endpoints
+        assert http_authorization_policy("POST", route).minimum_role == "member"
+    assert ("GET", "/api/health") in endpoints
+    assert http_authorization_policy("GET", "/api/health").minimum_role == "member"
     for method in ("GET", "POST", "PATCH", "DELETE"):
         collection = method in {"GET", "POST"}
         route = "/api/settings/assistants" if collection else "/api/settings/assistants/{backend}"

@@ -442,7 +442,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
         "changes", "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke",
         "desktop-shell", "ruff",
-        "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
+        "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper", "rehearsal-contract",
     }
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     # Captures are an explicit design-review command, not routine CI work.
@@ -1362,6 +1362,17 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     assert node["with"]["node-version"] == "26.13.1"
     install = next(step for step in ipc_steps if step.get("name") == "Install package and focused test dependency")
     assert "pytest-asyncio" in install["run"]
+    assert "uv pip install --system" in install["run"]
+    wmh_steps = jobs["windows-model-hub"]["steps"]
+    wmh_install = next(step for step in wmh_steps if step.get("name") == "Install package and test dependency")
+    assert "uv pip install --system --python $env:AVIBE_CI_PYTHON" in wmh_install["run"]
+    agent_cache = next(step for step in jobs["windows-agent"]["steps"] if step.get("uses", "").startswith("actions/cache@"))
+    for win_job_name, win_steps in (("windows-model-hub", wmh_steps), ("windows-control-ipc", ipc_steps)):
+        uv_env = next(step for step in win_steps if step.get("name") == "Point uv at the saved cache")
+        assert r"UV_CACHE_DIR=$HOME\.cache\uv" in uv_env["run"], win_job_name
+        uv_restore = next(step for step in win_steps if step.get("uses", "").startswith("actions/cache/restore@"))
+        assert uv_restore["with"]["path"] == agent_cache["with"]["path"], win_job_name
+        assert uv_restore["with"]["key"] == agent_cache["with"]["key"], win_job_name
     assert jobs["windows-agent"]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'"
 
     smoke = jobs["windows-install-smoke-runners"]

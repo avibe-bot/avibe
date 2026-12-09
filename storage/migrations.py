@@ -16,8 +16,9 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
-from alembic import command
+from alembic import command, util as alembic_util
 from alembic.config import Config
+from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
 from alembic.script.revision import RevisionError
 from alembic.util import CommandError
@@ -42,6 +43,9 @@ from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
+_ALEMBIC_COMMAND_UPGRADE = command.upgrade
+_ALEMBIC_COMMAND_STAMP = command.stamp
+_DEFAULT_ALEMBIC_MESSAGING_OPTS = getattr(Config(), "messaging_opts", None)
 
 logger = logging.getLogger(__name__)
 
@@ -441,15 +445,84 @@ def _installed_script_directory(
 def _script_directory(cfg: Config) -> ScriptDirectory:
     location = cfg.get_main_option("script_location")
     if (
-        not cfg.get_main_option("version_locations")
+        location
+        and not cfg.get_main_option("version_locations")
         and not cfg.get_main_option("recursive_version_locations")
         and not cfg.get_main_option("sourceless")
-        and location
+        and not cfg.get_main_option("file_template")
+        and not cfg.get_main_option("truncate_slug_length")
+        and not cfg.get_main_option("prepend_sys_path")
+        and cfg.get_main_option("output_encoding", "utf-8") == "utf-8"
+        and not cfg.get_main_option("timezone")
+        and not cfg.get_section("post_write_hooks")
+        and getattr(cfg, "messaging_opts", _DEFAULT_ALEMBIC_MESSAGING_OPTS) == _DEFAULT_ALEMBIC_MESSAGING_OPTS
+        and not getattr(cfg, "toml_file_name", None)
     ):
         versions_dir = Path(location) / "versions"
         if versions_dir.is_dir():
             return _installed_script_directory(location, _versions_fingerprint(versions_dir))
     return ScriptDirectory.from_config(cfg)
+
+
+def _run_alembic_upgrade(cfg: Config, revision: str) -> None:
+    """Run Alembic upgrade reusing ``_script_directory(cfg)`` when unpatched.
+
+    Matches ``alembic.command.upgrade(cfg, revision)`` line-for-line without
+    re-loading every revision module from disk on each upgrade call. Delegates
+    to ``command.upgrade`` whenever a test or caller monkeypatches
+    ``command.upgrade`` (or ``storage.migrations.command``).
+    """
+    if command.upgrade is not _ALEMBIC_COMMAND_UPGRADE:
+        command.upgrade(cfg, revision)
+        return
+
+    script = _script_directory(cfg)
+    if ":" in revision:
+        raise CommandError("Range revision not allowed")
+
+    def upgrade(rev, _context):
+        return script._upgrade_revs(revision, rev)
+
+    with EnvironmentContext(
+        cfg,
+        script,
+        fn=upgrade,
+        as_sql=False,
+        starting_rev=None,
+        destination_rev=revision,
+        tag=None,
+    ):
+        script.run_env()
+
+
+def _run_alembic_stamp(cfg: Config, revision: str) -> None:
+    """Run Alembic stamp reusing ``_script_directory(cfg)`` when unpatched.
+
+    Matches ``alembic.command.stamp(cfg, revision)`` line-for-line without
+    re-loading every revision module from disk. Delegates to ``command.stamp``
+    whenever a test or caller monkeypatches ``command.stamp``.
+    """
+    if command.stamp is not _ALEMBIC_COMMAND_STAMP:
+        command.stamp(cfg, revision)
+        return
+
+    script = _script_directory(cfg)
+    destination_revs = alembic_util.to_tuple(alembic_util.to_list(revision))
+
+    def do_stamp(rev, _context):
+        return script._stamp_revs(destination_revs, rev)
+
+    with EnvironmentContext(
+        cfg,
+        script,
+        fn=do_stamp,
+        as_sql=False,
+        starting_rev=None,
+        destination_rev=destination_revs,
+        tag=None,
+        purge=False,
+    ):
+        script.run_env()
 
 
 @lru_cache(maxsize=512)
@@ -617,8 +690,9 @@ def _run_migrations_locked(
     binding = _migration_binding(target_db, cfg)
     if binding is not None:
         cfg.attributes['empty_move_binding'] = binding
+    _configure_fresh_empty_database(target_db, binding=binding)
     try:
-        command.upgrade(cfg, decision.effective_revision)
+        _run_alembic_upgrade(cfg, decision.effective_revision)
         sealed = cfg.attributes.pop('empty_move_record', None)
         if sealed is not None:
             finish_empty(binding, sealed)
@@ -763,8 +837,37 @@ def _migration_binding(path: Path, cfg: Config | None) -> RegistryBinding | None
     return binding
 
 
-def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sqlite3.Connection:
-    return binding.open_writer(sqlite3.connect) if binding is not None else sqlite3.connect(path)
+def _open_existing_for_write(
+    path: Path, binding: RegistryBinding | None, *, allow_create: bool = False
+) -> sqlite3.Connection:
+    if binding is not None:
+        return binding.open_writer(sqlite3.connect, allow_create=allow_create)
+    if allow_create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(path)
+
+
+def _configure_fresh_empty_database(
+    target_db: Path, *, binding: RegistryBinding | None
+) -> None:
+    """Default brand-new empty SQLite databases to ``auto_vacuum = INCREMENTAL``.
+
+    SQLite only accepts ``PRAGMA auto_vacuum = INCREMENTAL`` without a full
+    ``VACUUM`` before page 1 is written (``page_count == 0``), and persists the
+    header once ``PRAGMA journal_mode = WAL`` writes page 1. Pre-existing
+    non-empty databases are never touched here.
+    """
+    try:
+        size = target_db.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if size != 0:
+        return
+    with closing(_open_existing_for_write(target_db, binding, allow_create=True)) as conn:
+        page_count_row = conn.execute("PRAGMA page_count").fetchone()
+        if page_count_row is not None and int(page_count_row[0] or 0) == 0:
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            conn.execute("PRAGMA journal_mode = WAL")
 
 
 def preflight_database(
@@ -1222,7 +1325,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
             _delete_historical_message_tool_calls(conn, tables)
             conn.commit()
             _run_remove_legacy_default_agent_migration(db_path)
-            command.stamp(cfg, LATEST_SCHEMA_REVISION)
+            _run_alembic_stamp(cfg, LATEST_SCHEMA_REVISION)
             _run_post_stamp_data_migrations(db_path)
             return
         if PRE_SHOW_SESSION_EVENTS_HEAD_TABLES.issubset(tables):
@@ -1234,11 +1337,11 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
                 missing = _missing_pre_show_session_events_head_schema_description(conn, tables)
                 raise RuntimeError(f"existing SQLite head schema is incomplete; missing: {missing}")
             _run_remove_legacy_default_agent_migration(db_path)
-            command.stamp(cfg, REMOVE_LEGACY_DEFAULT_AGENT_REVISION)
+            _run_alembic_stamp(cfg, REMOVE_LEGACY_DEFAULT_AGENT_REVISION)
             _run_post_stamp_data_migrations(db_path)
             return
 
-    command.stamp(cfg, INITIAL_REVISION)
+    _run_alembic_stamp(cfg, INITIAL_REVISION)
 
 
 def _run_remove_legacy_default_agent_migration(db_path: Path) -> None:

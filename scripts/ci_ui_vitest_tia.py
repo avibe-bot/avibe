@@ -5,20 +5,24 @@ eligible portfolio PRs (`FAST_PR_ENABLED=true`):
 - UI test-only PRs (`ui/src/**/*.test.{ts,tsx}`)
 - leaf UI source PRs (`ui/src/**/*.{ts,tsx}`) with bounded reverse static
   import, re-export, Vitest mock, and `readFileSync` dependency closures
+- design-frame / design-kit PRs (`ui/design/frames/**/*.design.tsx` and
+  `ui/design/kit/**/*.{ts,tsx}`) after statically verifying zero `ui/src/**`
+  (or non-guard Vitest) files import `ui/design/**`
 
 Non-negotiable fail-closed invariants:
 - `MASTER_FULL`, `MG_THIN`, and PRs without `FAST_PR_ENABLED=true` ALWAYS run
   the full 3-shard Vitest suite (`mode="full"`, `shards=[1, 2, 3]`,
   `selected_files=[]`).
-- Any change outside eligible `ui/src/**` (other than UI-independent narrative
-  docs or pure Python files verified disjoint from `UI_EXTERNAL_INPUT_*`), or
-  any change to UI build/test configs, shared/context/store/API/i18n/theme/
-  styles/test-setup/security/auth/Vault/sandbox/routing/bootstrap directories,
-  CSS/JSON/assets/ambient `.d.ts`, symlinks, or deleted non-test UI source
-  files ALWAYS fails closed to `mode="full"`.
+- Any change outside eligible `ui/src/**` or eligible `ui/design/frames/**/*.design.tsx`
+  / `ui/design/kit/**/*.{ts,tsx}` (other than UI-independent narrative docs or
+  pure Python files verified disjoint from `UI_EXTERNAL_INPUT_*`), or any
+  change to UI build/test configs, shared/context/store/API/i18n/theme/styles/
+  test-setup/security/auth/Vault/sandbox/routing/bootstrap directories,
+  CSS/JSON/assets/ambient `.d.ts`, symlinks, or deleted non-test `ui/src/**`
+  source files ALWAYS fails closed to `mode="full"`.
 - Any unparseable TS/JS file, computed dynamic `import(var)` / `require(var)` /
-  `vi.mock(var)`, or non-`node_modules` `import.meta.glob(...)` ALWAYS fails
-  closed to `mode="full"`.
+  `vi.mock(var)`, non-`node_modules` `import.meta.glob(...)`, or any `ui/src/**`
+  import of `ui/design/**` ALWAYS fails closed to `mode="full"`.
 - A deleted `ui/src/**/*.test.{ts,tsx}` file is eligible only if it has zero
   reverse importers/references in `ui/` and zero scenario-catalog citations;
   if 0 tests remain selected, it fails closed to `mode="full"`.
@@ -174,6 +178,14 @@ UI_SRC_TREE_GUARD_TESTS: tuple[str, ...] = (
     "src/lib/pwaNavigation.test.ts",
 )
 
+# Design-frame & design-kit guard Vitest file(s) that inspect `ui/design/frames/`
+# and `ui/design/kit/` (reachability, shipped-vs-approved kit boundaries). Always
+# included when any eligible design frame or design kit file changes. Guarded
+# against drift by `tests/test_ci_ui_vitest_tia.py`.
+UI_DESIGN_GUARD_TESTS: tuple[str, ...] = (
+    "scripts/designKitGuard.test.mjs",
+)
+
 # Subtree-scanning UI guard tests that walk a specific `ui/src/` directory via
 # `readdirSync`. Guarded against drift by `tests/test_ci_ui_vitest_tia.py`.
 UI_SUBTREE_GUARD_TESTS: dict[str, tuple[str, ...]] = {
@@ -236,6 +248,22 @@ def _is_protected_ui_src_path(repo_rel_path: str) -> bool:
     if "/__fixtures__/" in repo_rel_path:
         return True
     return SENSITIVE_UI_NAME_RE.search(repo_rel_path) is not None
+
+
+def is_eligible_ui_design_path(repo_rel_path: str) -> bool:
+    """Return True if path is an eligible design-frame or design-kit source under `ui/design/`."""
+    if not well_formed(repo_rel_path) or not repo_rel_path.startswith("ui/design/"):
+        return False
+    if repo_rel_path.endswith(".d.ts"):
+        return False
+    ui_rel = repo_rel_path.removeprefix("ui/")
+    if is_ui_vitest_path(ui_rel):
+        return False
+    if repo_rel_path.startswith("ui/design/frames/") and repo_rel_path.endswith(".design.tsx"):
+        return True
+    if repo_rel_path.startswith("ui/design/kit/") and repo_rel_path.endswith((".ts", ".tsx")):
+        return True
+    return False
 
 
 def discover_ui_vitest_files(ui_root: Path) -> list[str]:
@@ -687,12 +715,11 @@ def _extract_module_references(tokens: list[tuple[str, str]]) -> tuple[set[str],
     return specifiers, dynamic_reasons
 
 
-def _resolve_specifier(
+def _specifier_candidates(
     importer_ui_rel: str,
     specifier: str,
-    all_targets: set[str],
     aliases: list[tuple[str, list[str]]],
-) -> str | None:
+) -> list[str]:
     clean = specifier.split("?", 1)[0].split("#", 1)[0]
     candidates: list[str] = []
     if clean.startswith("."):
@@ -709,6 +736,36 @@ def _resolve_specifier(
                     if not cand.startswith(".."):
                         candidates.append(cand)
                 break
+        if clean == "design" or clean.startswith("design/"):
+            candidates.append(posixpath.normpath(clean))
+    return candidates
+
+
+def _specifier_targets_design(
+    importer_ui_rel: str,
+    specifier: str,
+    aliases: list[tuple[str, list[str]]],
+    *,
+    frames_or_kit_only: bool = False,
+) -> bool:
+    """Return True if a module specifier resolves into `ui/design/` (or frames/kit)."""
+    for cand in _specifier_candidates(importer_ui_rel, specifier, aliases):
+        if frames_or_kit_only:
+            if cand in ("design/frames", "design/kit") or cand.startswith(("design/frames/", "design/kit/")):
+                return True
+        else:
+            if cand == "design" or cand.startswith("design/"):
+                return True
+    return False
+
+
+def _resolve_specifier(
+    importer_ui_rel: str,
+    specifier: str,
+    all_targets: set[str],
+    aliases: list[tuple[str, list[str]]],
+) -> str | None:
+    candidates = _specifier_candidates(importer_ui_rel, specifier, aliases)
     for cand_base in candidates:
         if cand_base in all_targets:
             return cand_base
@@ -784,16 +841,20 @@ def build_ui_reverse_dependency_graph(
     *,
     discovered_tests: set[str] | None = None,
     extra_target_files: tuple[str, ...] = (),
+    verify_no_src_design_imports: bool = False,
 ) -> dict[str, set[str]]:
     """Build `{target_ui_rel: {dependent_ui_rel, ...}}` for `ui/`.
 
     Raises `UiGraphError` or `OSError` on unreadable/unparseable files, symlinks,
-    or computed dynamic imports/mocks so callers fail closed to the full suite.
+    computed dynamic imports/mocks, or (when `verify_no_src_design_imports=True`)
+    any `ui/src/**` or non-guard Vitest reference into `ui/design/**` so callers
+    fail closed to the full suite.
     """
     tests_set = discovered_tests if discovered_tests is not None else set(discover_ui_vitest_files(ui_root))
     aliases = load_tsconfig_aliases(ui_root)
     all_files, code_files = _collect_ui_graph_files(ui_root, tests_set)
     all_targets = all_files | set(extra_target_files)
+    design_guards = set(UI_DESIGN_GUARD_TESTS)
 
     reverse: dict[str, set[str]] = {}
     for rel in code_files:
@@ -806,8 +867,17 @@ def build_ui_reverse_dependency_graph(
         if dynamic_reasons:
             raise UiGraphError(f"{rel} contains {dynamic_reasons[0]}")
 
+        check_design_all = verify_no_src_design_imports and (
+            rel.startswith("src/") or (rel in tests_set and not rel.startswith("design/") and rel not in design_guards)
+        )
+        check_design_frames_kit = verify_no_src_design_imports and rel.startswith("design/")
+
         deps: set[str] = set()
         for spec in specifiers:
+            if check_design_all and _specifier_targets_design(rel, spec, aliases):
+                raise UiGraphError(f"{rel} imports ui/design/ via {spec!r}")
+            if check_design_frames_kit and _specifier_targets_design(rel, spec, aliases, frames_or_kit_only=True):
+                raise UiGraphError(f"{rel} imports ui/design/frames or kit via {spec!r}")
             target = _resolve_specifier(rel, spec, all_targets, aliases)
             if target is not None:
                 deps.add(target)
@@ -829,6 +899,13 @@ def build_ui_reverse_dependency_graph(
                             candidates.append(posixpath.normpath(f"{target_prefix}{rest}"))
                         break
                 for cand in candidates:
+                    if check_design_all and (cand == "design" or cand.startswith("design/")):
+                        raise UiGraphError(f"{rel} references ui/design/ file {tv!r}")
+                    if check_design_frames_kit and (
+                        cand in ("design/frames", "design/kit")
+                        or cand.startswith(("design/frames/", "design/kit/"))
+                    ):
+                        raise UiGraphError(f"{rel} references ui/design/frames or kit file {tv!r}")
                     if cand in all_targets:
                         deps.add(cand)
 
@@ -897,6 +974,7 @@ def select_ui_vitest_tests(
     changed_ui_tests: list[str] = []
     deleted_ui_tests: list[str] = []
     changed_ui_sources: list[str] = []
+    changed_ui_design: list[str] = []
 
     for path in paths:
         if not well_formed(path):
@@ -911,6 +989,11 @@ def select_ui_vitest_tests(
             return UiTiaPlan("full", f"shared/external path requires full UI suite: {path}")
 
         if not path.startswith("ui/src/"):
+            if is_eligible_ui_design_path(path):
+                if disk_path.exists() and not disk_path.is_file():
+                    return UiTiaPlan("full", f"non-file UI design path requires full suite: {path}")
+                changed_ui_design.append(path.removeprefix("ui/"))
+                continue
             return UiTiaPlan("full", f"non-src UI path requires full suite: {path}")
         if _is_protected_ui_src_path(path):
             return UiTiaPlan("full", f"shared/security/bootstrap UI path requires full suite: {path}")
@@ -930,7 +1013,7 @@ def select_ui_vitest_tests(
                 return UiTiaPlan("full", f"deleted/renamed non-test UI source file requires full suite: {path}")
             changed_ui_sources.append(ui_rel)
 
-    if not (changed_ui_tests or deleted_ui_tests or changed_ui_sources):
+    if not (changed_ui_tests or deleted_ui_tests or changed_ui_sources or changed_ui_design):
         return UiTiaPlan("full", "no TIA-eligible UI paths found")
 
     ui_root = repo_root / "ui"
@@ -945,10 +1028,21 @@ def select_ui_vitest_tests(
         reverse = build_ui_reverse_dependency_graph(
             ui_root,
             discovered_tests=discovered_set,
-            extra_target_files=tuple(deleted_ui_tests),
+            extra_target_files=(*deleted_ui_tests, *changed_ui_design),
+            verify_no_src_design_imports=bool(changed_ui_design),
         )
     except (OSError, UiGraphError, ValueError) as exc:
         return UiTiaPlan("full", f"UI dependency graph failed ({exc}); failing closed")
+
+    if changed_ui_design:
+        design_guards = set(UI_DESIGN_GUARD_TESTS)
+        for design_rel in changed_ui_design:
+            importers = reverse.get(design_rel, set()) - design_guards
+            if importers:
+                return UiTiaPlan(
+                    "full",
+                    f"design path {design_rel} has reverse importer(s) ({sorted(importers)[0]}); failing closed",
+                )
 
     if deleted_ui_tests:
         scenario_cited = _scenario_cited_ui_test_files(repo_root)
@@ -987,6 +1081,11 @@ def select_ui_vitest_tests(
                     if guard in discovered_set:
                         selected.add(guard)
 
+    if changed_ui_design:
+        for guard in UI_DESIGN_GUARD_TESTS:
+            if guard in discovered_set:
+                selected.add(guard)
+
     selected_list = sorted(f for f in selected if f in discovered_set)
     if not selected_list:
         return UiTiaPlan("full", "UI TIA selected 0 Vitest files; failing closed to full suite")
@@ -1007,6 +1106,8 @@ def select_ui_vitest_tests(
         categories.append("ui-tests")
     if changed_ui_sources:
         categories.append("leaf-ui-src")
+    if changed_ui_design:
+        categories.append("design-frames")
     category_label = "+".join(categories)
     return UiTiaPlan(
         mode="selected",

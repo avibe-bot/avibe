@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import atexit
 import functools
 import hashlib
 import itertools
@@ -82,16 +83,18 @@ import json
 import multiprocessing
 import os
 import re
+import selectors
 import shutil
 import sqlite3
 import string
 import subprocess
 import sys
 import tempfile
+import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -194,8 +197,68 @@ def version_key(tag: str) -> tuple[Version, str]:
 
 _GIT_OBJECT_ID = re.compile(r"^[0-9a-f]{40,64}$")
 _GIT_OBJECT_TYPES = frozenset({"tree", "blob", "commit", "tag"})
-# Content-addressed git blobs are immutable for a given repository root and object ID.
+# Content-addressed git objects are immutable for a given repository root and object ID.
+_GIT_BLOB_BYTES_CACHE: dict[tuple[Path, str], bytes] = {}
 _GIT_BLOB_TEXT_CACHE: dict[tuple[Path, str], str] = {}
+_GIT_TREE_ENTRIES_CACHE: dict[tuple[Path, str], tuple[tuple[bytes, str, str, str], ...]] = {}
+
+DEFAULT_SCRATCH_TMPFS_DIR = "/dev/shm"
+MIN_SCRATCH_TMPFS_FREE_BYTES = 512 * 1024 * 1024
+MIGRATION_GUARD_NO_TMPFS_ENV = "AVIBE_MIGRATION_GUARD_NO_TMPFS"
+MIGRATION_GUARD_TMPFS_DIR_ENV = "AVIBE_MIGRATION_GUARD_TMPFS_DIR"
+
+
+def _select_scratch_temp_dir() -> Path | None:
+    """Return a writable, executable tmpfs directory with >= 512 MiB free, or None for default TMPDIR."""
+    if (
+        os.environ.get(MIGRATION_GUARD_NO_TMPFS_ENV) == "1"
+        or os.environ.get("CI_UNIT_TEST_NO_TMPFS") == "1"
+    ):
+        return None
+    override = os.environ.get(MIGRATION_GUARD_TMPFS_DIR_ENV, "").strip()
+    if override:
+        candidate = Path(override)
+    else:
+        if not sys.platform.startswith("linux"):
+            return None
+        existing_tmp = os.environ.get("TMPDIR", "").strip()
+        if existing_tmp:
+            try:
+                existing_resolved = Path(existing_tmp).resolve()
+                shm_resolved = Path(DEFAULT_SCRATCH_TMPFS_DIR).resolve()
+                if existing_resolved == shm_resolved or existing_resolved.is_relative_to(shm_resolved):
+                    return None
+            except OSError:
+                pass
+        candidate = Path(DEFAULT_SCRATCH_TMPFS_DIR)
+    try:
+        resolved = candidate.resolve()
+        if not resolved.is_dir() or not os.access(resolved, os.W_OK | os.X_OK):
+            return None
+        st_noexec = getattr(os, "ST_NOEXEC", 0)
+        if st_noexec and hasattr(os, "statvfs"):
+            if os.statvfs(resolved).f_flag & st_noexec:
+                return None
+        if shutil.disk_usage(resolved).free < MIN_SCRATCH_TMPFS_FREE_BYTES:
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+@contextmanager
+def _scratch_tempdir(prefix: str = "avibe-mrg-"):
+    """Create a temporary workspace on tmpfs when safe and spacious, else fall back to default temp."""
+    base = _select_scratch_temp_dir()
+    if base is not None:
+        try:
+            temp_dir = tempfile.TemporaryDirectory(prefix=prefix, dir=str(base))
+        except OSError:
+            temp_dir = tempfile.TemporaryDirectory(prefix=prefix)
+    else:
+        temp_dir = tempfile.TemporaryDirectory(prefix=prefix)
+    with temp_dir as workspace:
+        yield workspace
 
 
 def tree_at(tag: str, path: str) -> str | None:
@@ -243,56 +306,152 @@ def _batch_check_specs(specs: Sequence[str]) -> list[tuple[str | None, str | Non
     return parsed
 
 
-def _verify_absent_path(tag: str, root_oid: str, path: str) -> str | None:
-    """Confirm ``path`` is genuinely absent in ``tag`` by reading each tree object along ``path``."""
+def _read_git_objects(
+    oids: Sequence[str], *, expected_kind: str | None = None
+) -> dict[str, tuple[str, bytes]]:
+    """Read raw git objects by OID in one ``git cat-file --batch`` call, failing closed on corruption."""
+    unique = list(dict.fromkeys(oids))
+    if not unique:
+        return {}
+    result = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input=("".join(f"{oid}\n" for oid in unique)).encode("ascii"),
+        capture_output=True,
+        check=False,
+        cwd=REPO_ROOT,
+    )
+    if result.returncode != 0:
+        raise MigrationGuardError(
+            f"git cat-file --batch failed: {result.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    buf = result.stdout
+    pos = 0
+    objects: dict[str, tuple[str, bytes]] = {}
+    for expected_oid in unique:
+        nl = buf.find(b"\n", pos)
+        if nl < 0:
+            raise MigrationGuardError(f"git cat-file --batch truncated before {expected_oid}")
+        header = buf[pos:nl].decode("utf-8", "replace")
+        parts = header.split(" ")
+        if (
+            len(parts) != 3
+            or parts[0] != expected_oid
+            or parts[1] not in _GIT_OBJECT_TYPES
+            or (expected_kind is not None and parts[1] != expected_kind)
+        ):
+            raise MigrationGuardError(
+                f"git cat-file --batch returned unexpected header for {expected_oid}: {header!r}"
+            )
+        try:
+            size = int(parts[2])
+        except ValueError as exc:
+            raise MigrationGuardError(
+                f"git cat-file --batch returned non-integer size for {expected_oid}: {header!r}"
+            ) from exc
+        if size < 0:
+            raise MigrationGuardError(
+                f"git cat-file --batch returned negative size for {expected_oid}: {header!r}"
+            )
+        start = nl + 1
+        end = start + size
+        if end + 1 > len(buf) or buf[end : end + 1] != b"\n":
+            raise MigrationGuardError(f"git cat-file --batch truncated payload for {expected_oid}")
+        objects[expected_oid] = (parts[1], buf[start:end])
+        pos = end + 1
+    if pos != len(buf):
+        raise MigrationGuardError("git cat-file --batch returned trailing bytes")
+    return objects
+
+
+def _parse_git_tree_payload(tree_oid: str, payload: bytes) -> tuple[tuple[bytes, str, str, str], ...]:
+    """Parse a raw git tree object into ``(raw_name, mode, obj_type, entry_oid)`` tuples."""
+    if len(tree_oid) not in (40, 64) or not _GIT_OBJECT_ID.match(tree_oid):
+        raise MigrationGuardError(f"unexpected git tree object id: {tree_oid!r}")
+    hash_len = len(tree_oid) // 2
+    entries: list[tuple[bytes, str, str, str]] = []
+    pos = 0
+    end = len(payload)
+    while pos < end:
+        sp = payload.find(b" ", pos)
+        if sp <= pos:
+            raise MigrationGuardError(f"malformed git tree entry mode in {tree_oid}")
+        mode_bytes = payload[pos:sp]
+        if not all(48 <= byte <= 55 for byte in mode_bytes):
+            raise MigrationGuardError(f"non-octal git tree mode in {tree_oid}: {mode_bytes!r}")
+        mode = mode_bytes.decode("ascii")
+        nul = payload.find(b"\x00", sp + 1)
+        if nul <= sp + 1:
+            raise MigrationGuardError(f"malformed git tree entry name in {tree_oid}")
+        raw_name = payload[sp + 1 : nul]
+        if b"/" in raw_name or raw_name in (b".", b".."):
+            raise MigrationGuardError(f"unsafe git tree entry name in {tree_oid}: {raw_name!r}")
+        oid_start = nul + 1
+        oid_end = oid_start + hash_len
+        if oid_end > end:
+            raise MigrationGuardError(f"truncated git tree entry hash in {tree_oid}")
+        entry_oid = payload[oid_start:oid_end].hex()
+        obj_type = "tree" if mode in ("40000", "040000") else "commit" if mode == "160000" else "blob"
+        entries.append((raw_name, mode, obj_type, entry_oid))
+        pos = oid_end
+    return tuple(entries)
+
+
+def _read_git_trees(oids: Sequence[str]) -> dict[str, tuple[tuple[bytes, str, str, str], ...]]:
+    """Read immutable git tree objects in one ``git cat-file --batch`` call."""
+    missing = list(dict.fromkeys(oid for oid in oids if (REPO_ROOT, oid) not in _GIT_TREE_ENTRIES_CACHE))
+    if missing:
+        raw_trees = _read_git_objects(missing, expected_kind="tree")
+        for oid in missing:
+            _kind, payload = raw_trees[oid]
+            _GIT_TREE_ENTRIES_CACHE[(REPO_ROOT, oid)] = _parse_git_tree_payload(oid, payload)
+    return {oid: _GIT_TREE_ENTRIES_CACHE[(REPO_ROOT, oid)] for oid in oids}
+
+
+def _verify_absent_paths(tag_roots: Sequence[tuple[str, str]], path: str) -> dict[str, str | None]:
+    """Confirm ``path`` is genuinely absent across ``tag_roots`` by batch-reading each tree level."""
     components = [part for part in path.split("/") if part]
     if not components:
-        return root_oid
-    current_tree = root_oid
-    traversed: list[str] = []
+        return dict(tag_roots)
+    resolved: dict[str, str | None] = {}
+    active: list[tuple[str, str]] = list(tag_roots)
+    leaf_candidates: list[tuple[str, str, str]] = []
     for index, component in enumerate(components):
-        traversed.append(component)
-        prefix = "/".join(traversed)
-        listing = subprocess.run(
-            ["git", "ls-tree", "-z", current_tree, "--", component],
-            capture_output=True,
-            check=False,
-            cwd=REPO_ROOT,
-        )
-        if listing.returncode != 0:
-            raise MigrationGuardError(
-                f"{tag}:{prefix} tree {current_tree} could not be read: "
-                f"{listing.stderr.decode('utf-8', 'replace').strip()}"
-            )
-        records = [record for record in listing.stdout.split(b"\x00") if record]
-        if not records:
-            return None
-        meta, sep, _raw_name = records[0].partition(b"\t")
-        if not sep:
-            raise MigrationGuardError(f"unexpected git ls-tree record for {tag}:{prefix}")
-        meta_parts = meta.decode("ascii").split(" ")
-        if len(meta_parts) != 3:
-            raise MigrationGuardError(f"unexpected git ls-tree metadata for {tag}:{prefix}")
-        _mode, obj_type, entry_oid = meta_parts
+        if not active:
+            break
+        component_bytes = component.encode("utf-8")
         is_last = index == len(components) - 1
-        if is_last:
-            # Actually read the leaf object's content rather than relying on stat-only `cat-file -e`.
-            read_cmd = (
-                ["git", "ls-tree", "-z", entry_oid]
-                if obj_type == "tree"
-                else ["git", "cat-file", obj_type, entry_oid]
-            )
-            leaf = subprocess.run(read_cmd, capture_output=True, check=False, cwd=REPO_ROOT)
-            if leaf.returncode != 0:
+        try:
+            trees = _read_git_trees([tree_oid for _, tree_oid in active])
+        except MigrationGuardError as exc:
+            prefix = "/".join(components[: index + 1])
+            raise MigrationGuardError(f"ancestor tree for {prefix} could not be read: {exc}") from exc
+        next_active: list[tuple[str, str]] = []
+        for tag, current_tree in active:
+            match = next((entry for entry in trees[current_tree] if entry[0] == component_bytes), None)
+            if match is None:
+                resolved[tag] = None
+                continue
+            _raw_name, _mode, obj_type, entry_oid = match
+            if is_last:
+                leaf_candidates.append((tag, obj_type, entry_oid))
+            elif obj_type != "tree":
+                resolved[tag] = None
+            else:
+                next_active.append((tag, entry_oid))
+        active = next_active
+    if leaf_candidates:
+        try:
+            leaves = _read_git_objects([oid for _, _, oid in leaf_candidates])
+        except MigrationGuardError as exc:
+            raise MigrationGuardError(f"{path} leaf git object could not be read: {exc}") from exc
+        for tag, obj_type, entry_oid in leaf_candidates:
+            actual_kind, _payload = leaves[entry_oid]
+            if actual_kind != obj_type:
                 raise MigrationGuardError(
-                    f"{tag}:{prefix} resolved to {entry_oid}, but the git object could not be read: "
-                    f"{leaf.stderr.decode('utf-8', 'replace').strip()}"
+                    f"{tag}:{path} resolved to {entry_oid} ({obj_type}), but git returned {actual_kind!r}"
                 )
-            return entry_oid
-        if obj_type != "tree":
-            return None
-        current_tree = entry_oid
-    return None
+            resolved[tag] = entry_oid
+    return resolved
 
 
 def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
@@ -312,10 +471,12 @@ def _tree_ids_at(tags: Sequence[str], path: str) -> dict[str, str | None]:
             negative_tags.append(tag)
     if negative_tags:
         root_results = _batch_check_specs([f"{tag}^{{tree}}" for tag in negative_tags])
+        tag_roots: list[tuple[str, str]] = []
         for tag, (root_oid, _kind, line) in zip(negative_tags, root_results):
             if root_oid is None:
                 raise MigrationGuardError(f"release tag {tag!r} root tree is unreadable: {line!r}")
-            resolved[tag] = _verify_absent_path(tag, root_oid, path)
+            tag_roots.append((tag, root_oid))
+        resolved.update(_verify_absent_paths(tag_roots, path))
     return resolved
 
 
@@ -414,10 +575,21 @@ def upgrade_window() -> tuple[list[str], list[str]]:
 def released_graphs() -> list[str]:
     """Historical representatives for plain-Alembic refusal checks, independent of the upgrade window."""
     releases = _released_version_trees()
-    uses_service: dict[str, bool] = {}
+    unique_graphs: dict[str, str] = {}
     for tag, graph in releases:
-        if graph not in uses_service:
-            uses_service[graph] = _released_entry(released_sources(tag)) == 'service preparation'
+        unique_graphs.setdefault(graph, tag)
+    trees = _read_git_trees(list(unique_graphs))
+    all_blob_oids = [
+        oid
+        for entries in trees.values()
+        for raw_name, _mode, obj_type, oid in entries
+        if raw_name.endswith(b".py") and obj_type == "blob"
+    ]
+    _read_git_blobs(all_blob_oids)
+    uses_service: dict[str, bool] = {}
+    for graph, tag in unique_graphs.items():
+        sources = _sources_from_tree_entries(trees[graph], tag)
+        uses_service[graph] = _released_entry(sources) == 'service preparation'
     service_tags = [tag for tag, graph in releases if uses_service[graph]]
     inputs = [_tree_ids_at(service_tags, path) for path in _SERVICE_INPUTS]
     first = {}
@@ -427,56 +599,49 @@ def released_graphs() -> list[str]:
     return list(first.values())
 
 
+def _read_git_blobs_bytes(oids: Sequence[str]) -> dict[str, bytes]:
+    """Read immutable raw git blob bytes in one ``git cat-file --batch`` call."""
+    missing = list(dict.fromkeys(oid for oid in oids if (REPO_ROOT, oid) not in _GIT_BLOB_BYTES_CACHE))
+    if missing:
+        raw_blobs = _read_git_objects(missing, expected_kind="blob")
+        for oid in missing:
+            _kind, raw = raw_blobs[oid]
+            _GIT_BLOB_BYTES_CACHE[(REPO_ROOT, oid)] = raw
+    return {oid: _GIT_BLOB_BYTES_CACHE[(REPO_ROOT, oid)] for oid in oids}
+
+
 def _read_git_blobs(oids: Sequence[str]) -> dict[str, str]:
     """Read immutable git blob objects in one ``git cat-file --batch`` call."""
     missing = list(dict.fromkeys(oid for oid in oids if (REPO_ROOT, oid) not in _GIT_BLOB_TEXT_CACHE))
     if missing:
-        result = subprocess.run(
-            ["git", "cat-file", "--batch"],
-            input=("".join(f"{oid}\n" for oid in missing)).encode("ascii"),
-            capture_output=True,
-            check=False,
-            cwd=REPO_ROOT,
-        )
-        if result.returncode != 0:
-            raise MigrationGuardError(
-                f"git cat-file --batch failed: {result.stderr.decode('utf-8', 'replace').strip()}"
-            )
-        buf = result.stdout
-        pos = 0
+        raw_blobs = _read_git_objects(missing, expected_kind="blob")
         for expected_oid in missing:
-            nl = buf.find(b"\n", pos)
-            if nl < 0:
-                raise MigrationGuardError(f"git cat-file --batch truncated before {expected_oid}")
-            header = buf[pos:nl].decode("utf-8", "replace")
-            parts = header.split(" ")
-            if len(parts) != 3 or parts[0] != expected_oid or parts[1] != "blob":
-                raise MigrationGuardError(
-                    f"git cat-file --batch returned unexpected header for {expected_oid}: {header!r}"
-                )
-            try:
-                size = int(parts[2])
-            except ValueError as exc:
-                raise MigrationGuardError(
-                    f"git cat-file --batch returned non-integer size for {expected_oid}: {header!r}"
-                ) from exc
-            if size < 0:
-                raise MigrationGuardError(
-                    f"git cat-file --batch returned negative size for {expected_oid}: {header!r}"
-                )
-            start = nl + 1
-            end = start + size
-            if end + 1 > len(buf) or buf[end : end + 1] != b"\n":
-                raise MigrationGuardError(f"git cat-file --batch truncated payload for {expected_oid}")
-            raw = buf[start:end]
-            pos = end + 1
+            _kind, raw = raw_blobs[expected_oid]
+            _GIT_BLOB_BYTES_CACHE[(REPO_ROOT, expected_oid)] = raw
             # Match subprocess.run(..., text=True) UTF-8 decoding and universal-newline normalization.
             _GIT_BLOB_TEXT_CACHE[(REPO_ROOT, expected_oid)] = (
                 raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
             )
-        if pos != len(buf):
-            raise MigrationGuardError("git cat-file --batch returned trailing bytes")
     return {oid: _GIT_BLOB_TEXT_CACHE[(REPO_ROOT, oid)] for oid in oids}
+
+
+def _sources_from_tree_entries(
+    entries: tuple[tuple[bytes, str, str, str], ...], tag: str
+) -> dict[str, str]:
+    py_entries: list[tuple[str, str, str]] = []
+    blob_oids: list[str] = []
+    for raw_name, _mode, obj_type, oid in entries:
+        if not raw_name.endswith(b".py"):
+            continue
+        name = os.fsdecode(raw_name)
+        py_entries.append((name, obj_type, oid))
+        if obj_type == "blob":
+            blob_oids.append(oid)
+    blobs = _read_git_blobs(blob_oids)
+    return {
+        name: blobs[oid] if obj_type == "blob" else _git("show", f"{tag}:{VERSIONS_PATH}/{name}")
+        for name, obj_type, oid in py_entries
+    }
 
 
 def released_sources(tag: str) -> dict[str, str]:
@@ -524,6 +689,19 @@ def working_tree_sources() -> dict[str, str]:
 def extract_released_versions(tag: str, destination: Path) -> Path:
     """Materialise ``tag``'s versions directory under ``destination`` for Alembic to walk."""
     destination.mkdir(parents=True, exist_ok=True)
+    tree_oid = _tree_ids_at([tag], VERSIONS_PATH).get(tag)
+    if tree_oid is not None:
+        entries = _read_git_trees([tree_oid])[tree_oid]
+        if all(obj_type == "blob" and mode in ("100644", "100755") for _, mode, obj_type, _ in entries):
+            blobs = _read_git_blobs_bytes([oid for _, _, _, oid in entries])
+            target_dir = destination / VERSIONS_PATH
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for raw_name, mode, _obj_type, oid in entries:
+                out_path = target_dir / os.fsdecode(raw_name)
+                out_path.write_bytes(blobs[oid])
+                if mode == "100755":
+                    out_path.chmod(0o755)
+            return target_dir
     archive = subprocess.run(
         ["git", "archive", tag, VERSIONS_PATH],
         capture_output=True,
@@ -1088,16 +1266,222 @@ def migration_compatibility_problems() -> list[str]:
     return problems
 
 
+_ORIGINAL_RUN_PROBE = run_probe
+_PREPARE_HEAD_TIMEOUT_SECONDS = 75.0
+_PREPARE_HEAD_WORKER_CODE = """\
+import json, os, sys, tempfile, traceback
+from pathlib import Path
+
+repo_root = sys.argv[1]
+sys.path.insert(0, repo_root)
+os.chdir(repo_root)
+
+proto_fd = os.dup(1)
+os.dup2(2, 1)
+proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+sys.stdout = sys.stderr
+
+from scripts import sqlite_predecessor_contract as spc
+from storage import importer
+
+base_env = dict(os.environ)
+
+for raw_line in sys.stdin:
+    raw_line = raw_line.strip()
+    if not raw_line:
+        continue
+    try:
+        req = json.loads(raw_line)
+        home = Path(req["home"])
+        os.environ.clear()
+        os.environ.update(base_env)
+        env = spc._probe_env(home)
+        os.environ.clear()
+        os.environ.update(env)
+        tempfile.tempdir = None
+        os.chdir(home)
+        if hasattr(importer, "reset_ensured_state"):
+            importer.reset_ensured_state()
+        spc._prepare_fixture_registry(home, home / "state" / "vibe.sqlite")
+    except Exception:  # noqa: BLE001
+        proto_out.write(json.dumps({"ok": False, "error": traceback.format_exc()[-6000:]}) + "\\n")
+        proto_out.flush()
+    else:
+        proto_out.write(json.dumps({"ok": True}) + "\\n")
+        proto_out.flush()
+    finally:
+        tempfile.tempdir = None
+        try:
+            os.chdir(repo_root)
+        except OSError:
+            pass
+"""
+
+
+def _working_versions_fingerprint() -> tuple[tuple[str, int, int, int, int, int], ...]:
+    versions_dir = _DEFAULT_REPO_ROOT / VERSIONS_PATH
+    entries: list[tuple[str, int, int, int, int, int]] = []
+    if versions_dir.is_dir():
+        for path in versions_dir.iterdir():
+            if path.suffix != ".py":
+                continue
+            st = path.stat()
+            entries.append((path.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino))
+    entries.sort()
+    return tuple(entries)
+
+
+class _PrepareHeadWorker:
+    """Reusable isolated ``python -IB`` child for current-checkout ``prepare-head`` probes."""
+
+    def __init__(self, key: tuple[int, tuple[tuple[str, int, int, int, int, int], ...]]) -> None:
+        self.key = key
+        base_env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT", "LANG") if name in os.environ}
+        self.process = subprocess.Popen(
+            [sys.executable, "-IB", "-c", _PREPARE_HEAD_WORKER_CODE, str(_DEFAULT_REPO_ROOT)],
+            cwd=_DEFAULT_REPO_ROOT,
+            env=base_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def prepare(self, home: Path, *, timeout: float = _PREPARE_HEAD_TIMEOUT_SECONDS) -> None:
+        proc = self.process
+        if proc.poll() is not None or proc.stdin is None or proc.stdout is None or proc.stderr is None:
+            raise RuntimeError("Isolated prepare-head worker is not running")
+        payload = (json.dumps({"home": str(home)}) + "\n").encode("utf-8")
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except OSError as exc:
+            raise RuntimeError(f"Isolated prepare-head probe failed: could not write request: {exc}") from exc
+
+        deadline = time.monotonic() + timeout
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        stdout_fd = proc.stdout.fileno()
+        stderr_fd = proc.stderr.fileno()
+        os.set_blocking(stdout_fd, False)
+        os.set_blocking(stderr_fd, False)
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(stdout_fd, selectors.EVENT_READ, "stdout")
+                selector.register(stderr_fd, selectors.EVENT_READ, "stderr")
+                while True:
+                    nl = stdout_buf.find(b"\n")
+                    if nl >= 0:
+                        line = bytes(stdout_buf[:nl]).decode("utf-8", "replace")
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError(
+                            f"Isolated prepare-head probe timed out after {timeout:.1f}s:\n"
+                            f"{bytes(stderr_buf[-6000:]).decode('utf-8', 'replace')}"
+                        )
+                    events = selector.select(timeout=remaining)
+                    if not events:
+                        continue
+                    for key, _mask in events:
+                        try:
+                            chunk = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if key.data == "stdout":
+                            if not chunk:
+                                raise RuntimeError(
+                                    "Isolated prepare-head probe exited unexpectedly:\n"
+                                    f"{bytes(stderr_buf[-6000:]).decode('utf-8', 'replace')}"
+                                )
+                            stdout_buf.extend(chunk)
+                        else:
+                            if not chunk:
+                                selector.unregister(key.fd)
+                            else:
+                                stderr_buf.extend(chunk)
+                                if len(stderr_buf) > 16384:
+                                    del stderr_buf[:-8192]
+        finally:
+            try:
+                os.set_blocking(stdout_fd, True)
+                os.set_blocking(stderr_fd, True)
+            except OSError:
+                pass
+
+        try:
+            reply = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Isolated prepare-head probe returned invalid response {line!r}") from exc
+        if not reply.get("ok"):
+            detail = reply.get("error") or bytes(stderr_buf[-6000:]).decode("utf-8", "replace")
+            raise RuntimeError(f"Isolated prepare-head probe failed:\n{detail}")
+
+    def close(self) -> None:
+        proc = self.process
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+
+_PREPARE_HEAD_WORKER: _PrepareHeadWorker | None = None
+
+
+def _close_prepare_head_worker() -> None:
+    global _PREPARE_HEAD_WORKER
+    worker = _PREPARE_HEAD_WORKER
+    _PREPARE_HEAD_WORKER = None
+    if worker is not None:
+        worker.close()
+
+
+atexit.register(_close_prepare_head_worker)
+
+
+def _can_use_warm_prepare_head() -> bool:
+    if run_probe is not _ORIGINAL_RUN_PROBE or REPO_ROOT != _DEFAULT_REPO_ROOT:
+        return False
+    if os.name != "posix":
+        return False
+    try:
+        return alembic_dir().resolve() == (_DEFAULT_REPO_ROOT / "storage" / "alembic").resolve()
+    except OSError:
+        return False
+
+
 def prepare_fixture_head(db_path: Path) -> None:
+    global _PREPARE_HEAD_WORKER
     home = db_path.parent.parent
     if db_path != home / "state" / "vibe.sqlite":
         raise ValueError("Expected the fixture service registry")
-    run_probe(Path(sys.executable), "prepare-head", home, current=True)
+    if not _can_use_warm_prepare_head():
+        run_probe(Path(sys.executable), "prepare-head", home, current=True)
+        return
+    key = (os.getpid(), _working_versions_fingerprint())
+    if _PREPARE_HEAD_WORKER is None or _PREPARE_HEAD_WORKER.key != key or _PREPARE_HEAD_WORKER.process.poll() is not None:
+        _close_prepare_head_worker()
+        _PREPARE_HEAD_WORKER = _PrepareHeadWorker(key)
+    try:
+        _PREPARE_HEAD_WORKER.prepare(home)
+    except BaseException:
+        _close_prepare_head_worker()
+        raise
 
 
 def fresh_install_tables() -> set[str]:
     """The tables a fresh install actually has, built the way production builds one."""
-    with tempfile.TemporaryDirectory() as workspace:
+    with _scratch_tempdir("avibe-mrg-fresh-") as workspace:
         db_path = Path(workspace) / "state" / "vibe.sqlite"
         prepare_fixture_head(db_path)
         return table_names(db_path) - {ALEMBIC_BOOKKEEPING_TABLE}
@@ -1226,28 +1610,66 @@ def representative_value(column: str, declared_type: str) -> object:
     return "x"
 
 
+_ASCII_LOWER_TRANS = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+_QUOTED_LITERAL_RE = re.compile(r"'([^']*)'")
+_WORD_TOKEN_RE = re.compile(r"\w+")
+_FULL_WORD_RE = re.compile(r"^\w+$")
+_CONSTRAINT_CHECK_RE = re.compile(r'\bconstraint\s+"?(\w+)"?\s+check\s*\(', re.IGNORECASE)
+_LENGTH_REQUIREMENT_RE = re.compile(r'\blength\s*\(\s*"?(\w+)"?\s*\)\s*=\s*(\d+)', re.IGNORECASE)
+_GLOB_REQUIREMENT_RE = re.compile(r"\b\"?(\w+)\"?\s+(not\s+)?glob\s*'((?:[^']|'')*)'", re.IGNORECASE)
+_INTEGER_TOKEN_RE = re.compile(r"(?<![\w.])-?[0-9]+(?![\w.])")
+_JSON_VALUE_STARTERS = frozenset('{["-0123456789tfnNI')
+# SQLite GLOB on single characters is deterministic across connections.
+_SQLITE_GLOB_CHAR_CACHE: dict[tuple[str, str], str] = {}
+_SQLITE_GLOB_CHAR_CACHE_MAX = 4096
+
+
+def _extract_balanced_check_body(ddl: str, start_index: int) -> str:
+    depth = 1
+    for offset in range(start_index, len(ddl)):
+        char = ddl[offset]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return ddl[start_index:offset]
+    return ""
+
+
+@functools.lru_cache(maxsize=1024)
+def _ddl_check_metadata(ddl: str) -> tuple[dict[str, str], tuple[str, ...], str, frozenset[str]]:
+    by_name: dict[str, str] = {}
+    ordered: list[str] = []
+    for match in _CONSTRAINT_CHECK_RE.finditer(ddl):
+        body = _extract_balanced_check_body(ddl, match.end())
+        key = identifier_key(match.group(1))
+        by_name.setdefault(key, body)
+        ordered.append(body)
+    text_constraints = "\n".join(ordered)
+    prefix_sources = frozenset(
+        identifier_key(other) for _, _, _, other in SUBSTRING_REQUIREMENT.findall(text_constraints)
+    )
+    return by_name, tuple(ordered), text_constraints, prefix_sources
+
+
 def check_expression(ddl: str, name: str) -> str:
     """Constraint ``name``'s expression as ``ddl`` declares it, or ``''`` if it has none."""
     # SQLite stores the DDL as it was written, so the keywords are whatever case the
     # migration that created the table happened to use.
+    by_name = _ddl_check_metadata(ddl)[0]
+    cached = by_name.get(identifier_key(name))
+    if cached is not None:
+        return cached
     marker = re.search(rf'CONSTRAINT\s+"?{re.escape(name)}"?\s+CHECK\s*\(', ddl, re.IGNORECASE)
     if marker is None:
         return ""
-    depth = 1
-    index = marker.end()
-    for offset in range(index, len(ddl)):
-        if ddl[offset] == "(":
-            depth += 1
-        elif ddl[offset] == ")":
-            depth -= 1
-            if depth == 0:
-                return ddl[index:offset]
-    return ""
+    return _extract_balanced_check_body(ddl, marker.end())
 
 
 def identifier_key(value: str) -> str:
     """SQLite folds ASCII identifier case, not Unicode or JSON member names."""
-    return value.translate(str.maketrans(string.ascii_uppercase, string.ascii_lowercase))
+    return value.translate(_ASCII_LOWER_TRANS)
 
 
 def bounded_integer(literal: str, lower: int, upper: int) -> int | None:
@@ -1257,6 +1679,39 @@ def bounded_integer(literal: str, lower: int, upper: int) -> int | None:
         return None
     value = int(digits) * (-1 if literal.startswith("-") else 1)
     return value if lower <= value <= upper else None
+
+
+@functools.lru_cache(maxsize=2048)
+def _parse_expression_tokens_and_bounds(expression: str) -> tuple[str, frozenset[str], tuple[int, ...]]:
+    folded = identifier_key(expression)
+    tokens = frozenset(_WORD_TOKEN_RE.findall(folded))
+    bounds = tuple(
+        sorted(
+            {
+                bound
+                for token in _INTEGER_TOKEN_RE.findall(expression)
+                if (bound := bounded_integer(token, SQLITE_INT_MIN, SQLITE_INT_MAX)) is not None
+            }
+        )
+    )
+    return folded, tokens, bounds
+
+
+def _column_mentioned(folded: str, tokens: frozenset[str], column: str) -> bool:
+    key = identifier_key(column)
+    if _FULL_WORD_RE.match(key):
+        return key in tokens
+    return re.search(rf"\b{re.escape(key)}\b", folded) is not None
+
+
+@functools.lru_cache(maxsize=2048)
+def _check_proposals_cached(expression: str, columns: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    literals = _QUOTED_LITERAL_RE.findall(expression)
+    if not literals:
+        return ()
+    folded, tokens, _bounds = _parse_expression_tokens_and_bounds(expression)
+    named = [column for column in columns if _column_mentioned(folded, tokens, column)]
+    return tuple((column, literal) for column in named for literal in literals)
 
 
 def check_proposals(expression: str, columns: Iterable[str]) -> list[tuple[str, str]]:
@@ -1271,10 +1726,12 @@ def check_proposals(expression: str, columns: Iterable[str]) -> list[tuple[str, 
     whether the resulting row is admissible, so a bad proposal costs an attempt rather
     than producing a row the schema would have refused.
     """
-    literals = re.findall(r"'([^']*)'", expression)
-    folded = identifier_key(expression)
-    named = [column for column in columns if re.search(rf"\b{re.escape(identifier_key(column))}\b", folded)]
-    return [(column, literal) for column in named for literal in literals]
+    return list(_check_proposals_cached(expression, tuple(columns)))
+
+
+@functools.lru_cache(maxsize=2048)
+def _json_requirement_matches(expression: str) -> tuple[tuple[str, str, str, str], ...]:
+    return tuple(JSON_REQUIREMENT.findall(expression))
 
 
 def json_proposals(
@@ -1287,9 +1744,12 @@ def json_proposals(
     one column are folded into a single document, because a constraint requiring two paths
     is not satisfied by a document carrying either one.
     """
+    matches = _json_requirement_matches(expression)
+    if not matches:
+        return []
     wanted = {identifier_key(column): column for column in columns}
     required: dict[str, list[tuple[str, str, object]]] = {}
-    for function, column, path, literal in JSON_REQUIREMENT.findall(expression):
+    for function, column, path, literal in matches:
         column = wanted.get(identifier_key(column))
         if column is None:
             continue
@@ -1316,6 +1776,46 @@ def json_proposals(
             parameters.extend([path, value])
         proposals.append((column, str(connection.execute(f"select {document}", parameters).fetchone()[0])))
     return proposals
+
+
+def _sqlite_glob_matching_chars(connection: sqlite3.Connection, pattern: str, alphabet: str) -> str:
+    key = (pattern, alphabet)
+    cached = _SQLITE_GLOB_CHAR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    matched = "".join(
+        char for char in alphabet if connection.execute("select ? glob ?", (char, pattern)).fetchone()[0]
+    )
+    if len(_SQLITE_GLOB_CHAR_CACHE) >= _SQLITE_GLOB_CHAR_CACHE_MAX:
+        _SQLITE_GLOB_CHAR_CACHE.clear()
+    _SQLITE_GLOB_CHAR_CACHE[key] = matched
+    return matched
+
+
+@functools.lru_cache(maxsize=1024)
+def _parse_shape_text_constraints(
+    shapes: str,
+) -> tuple[
+    tuple[tuple[str, int], ...],
+    tuple[tuple[str, bool, str], ...],
+    tuple[tuple[str, int, int, str], ...],
+]:
+    lengths = tuple(
+        (identifier_key(name), size)
+        for name, width in _LENGTH_REQUIREMENT_RE.findall(shapes)
+        if (size := bounded_integer(width, 0, SEED_TEXT_LIMIT)) is not None
+    )
+    globs = tuple(
+        (identifier_key(name), bool(negated), quoted.replace("''", "'"))
+        for name, negated, quoted in _GLOB_REQUIREMENT_RE.findall(shapes)
+    )
+    substrings = tuple(
+        (identifier_key(name), position, size, identifier_key(other))
+        for name, start, width, other in SUBSTRING_REQUIREMENT.findall(shapes)
+        if (position := bounded_integer(start, 1, SEED_TEXT_LIMIT)) is not None
+        and (size := bounded_integer(width, 0, SEED_TEXT_LIMIT)) is not None
+    )
+    return lengths, globs, substrings
 
 
 def glob_witness(
@@ -1353,10 +1853,7 @@ def glob_witness(
         machines.append(tokens)
     alphabet = "".join(dict.fromkeys(alphabet.replace("\x00", "")))
     members = {
-        token: frozenset(
-            char for char in alphabet
-            if connection.execute("select ? glob ?", (char, token)).fetchone()[0]
-        )
+        token: frozenset(_sqlite_glob_matching_chars(connection, token, alphabet))
         for token in sorted({token for tokens in machines for token in tokens if token != "*"})
     }
     # Equivalent characters have identical transitions in every pattern.
@@ -1434,64 +1931,58 @@ def shape_proposals(
     text = {name: value for name, value in values.items() if isinstance(value, str)}
     widths = {}
     shapes = text_constraints if text_constraints is not None else expression
-    for name, width in re.findall(r'\blength\s*\(\s*"?(\w+)"?\s*\)\s*=\s*(\d+)', shapes, re.IGNORECASE):
-        name = names.get(identifier_key(name), name)
-        size = bounded_integer(width, 0, SEED_TEXT_LIMIT)
-        if name in text and size is not None:
+    parsed_lengths, parsed_globs, parsed_substrings = _parse_shape_text_constraints(shapes)
+    for folded_name, size in parsed_lengths:
+        name = names.get(folded_name)
+        if name is not None and name in text:
             widths[name] = size
             text[name] = text[name][:size].ljust(size, "0")
-    globs = re.findall(
-        r"\b\"?(\w+)\"?\s+(not\s+)?glob\s*'((?:[^']|'')*)'",
-        shapes,
-        re.IGNORECASE,
-    )
     positive: dict[str, list[str]] = defaultdict(list)
-    alphabets = {name: string.printable for name in text}
-    for name, negated, quoted in globs:
-        name = names.get(identifier_key(name), name)
-        if name in text:
-            pattern = quoted.replace("''", "'")
-            alphabets[name] += pattern
-            if not negated:
-                positive[name].append(pattern)
-    alphabets = {name: "".join(dict.fromkeys(alphabet)) for name, alphabet in alphabets.items()}
-    # Restrict the alphabet before generating a witness so later CHECK order cannot
-    # erase a required width or introduce characters forbidden by another CHECK.
-    for name, negated, quoted in globs:
-        name = names.get(identifier_key(name), name)
-        if name not in text:
-            continue
-        pattern = quoted.replace("''", "'")
-        if negated and pattern.startswith("*[^") and pattern.endswith("]*"):
-            allowed = "".join(
-                char
-                for char in alphabets[name]
-                if not connection.execute("select ? glob ?", (char, pattern)).fetchone()[0]
-            )
-            alphabets[name] = allowed
-            if allowed:
-                text[name] = "".join(char if char in allowed else allowed[0] for char in text[name])
-    for name, patterns in positive.items():
-        if all(connection.execute("select ? glob ?", (text[name], pattern)).fetchone()[0] for pattern in patterns):
-            continue
-        witness = glob_witness(connection, tuple(patterns), width=widths.get(name), alphabet=alphabets[name])
-        if witness is not None:
-            text[name] = witness
-    for name, start, width, other in SUBSTRING_REQUIREMENT.findall(shapes):
-        name, other = names.get(identifier_key(name), name), names.get(identifier_key(other), other)
-        position = bounded_integer(start, 1, SEED_TEXT_LIMIT)
-        size = bounded_integer(width, 0, SEED_TEXT_LIMIT)
-        if name in text and isinstance(values.get(other), str) and position is not None and size is not None:
+    alphabets: dict[str, str] = {}
+    if parsed_globs:
+        alphabets = {name: string.printable for name in text}
+        for folded_name, negated, pattern in parsed_globs:
+            name = names.get(folded_name)
+            if name is not None and name in text:
+                alphabets[name] += pattern
+                if not negated:
+                    positive[name].append(pattern)
+        alphabets = {name: "".join(dict.fromkeys(alphabet)) for name, alphabet in alphabets.items()}
+        # Restrict the alphabet before generating a witness so later CHECK order cannot
+        # erase a required width or introduce characters forbidden by another CHECK.
+        for folded_name, negated, pattern in parsed_globs:
+            name = names.get(folded_name)
+            if name is None or name not in text:
+                continue
+            if negated and pattern.startswith("*[^") and pattern.endswith("]*"):
+                rejected = set(_sqlite_glob_matching_chars(connection, pattern, alphabets[name]))
+                allowed = "".join(char for char in alphabets[name] if char not in rejected)
+                alphabets[name] = allowed
+                if allowed:
+                    allowed_set = set(allowed)
+                    text[name] = "".join(char if char in allowed_set else allowed[0] for char in text[name])
+        for name, patterns in positive.items():
+            if all(connection.execute("select ? glob ?", (text[name], pattern)).fetchone()[0] for pattern in patterns):
+                continue
+            witness = glob_witness(connection, tuple(patterns), width=widths.get(name), alphabet=alphabets[name])
+            if witness is not None:
+                text[name] = witness
+    for folded_name, position, size, folded_other in parsed_substrings:
+        name = names.get(folded_name)
+        other = names.get(folded_other)
+        if name is not None and other is not None and name in text and isinstance(values.get(other), str):
             offset = position - 1
             source = text.get(other, str(values[other]))
             if len(source) == size:
                 text[name] = text[name][:offset].ljust(offset, "0") + source + text[name][offset + size :]
     proposals: list[tuple[str, object]] = [(name, value) for name, value in text.items() if value != values[name]]
-    bounds = {
-        bound
-        for token in re.findall(r"(?<![\w.])-?[0-9]+(?![\w.])", expression)
-        if (bound := bounded_integer(token, SQLITE_INT_MIN, SQLITE_INT_MAX)) is not None
-    }
+    folded_expr, expr_tokens, bounds = _parse_expression_tokens_and_bounds(expression)
+    numeric = [
+        name for name, declared in required
+        if "INT" in declared.upper() and _column_mentioned(folded_expr, expr_tokens, name)
+    ]
+    if not numeric or not bounds:
+        return proposals
     projection = ", ".join(
         f'cast(? as {declared}) as "{name}"' if declared else f'? as "{name}"'
         for name, declared in required
@@ -1501,16 +1992,12 @@ def shape_proposals(
         if declared:
             term = f"cast({term} as {declared})"
         projection += f', {term} as "{name}"'
-    numeric = [
-        name for name, declared in required
-        if "INT" in declared.upper() and re.search(rf"\b{re.escape(identifier_key(name))}\b", identifier_key(expression))
-    ]
     candidates = list(dict.fromkeys(
-        value for bound in sorted(bounds) for value in (bound, bound + 1, bound - 1)
+        value for bound in bounds for value in (bound, bound + 1, bound - 1)
         if SQLITE_INT_MIN <= value <= SQLITE_INT_MAX
     ))
     fallback = [(name, candidate) for candidate in candidates for name in numeric if candidate != values[name]]
-    if any(re.search(rf"\b{re.escape(identifier_key(name))}\b", identifier_key(expression)) for name in unavailable):
+    if any(_column_mentioned(folded_expr, expr_tokens, name) for name in unavailable):
         return [*proposals, *fallback]
     # Reserve half the budget for whole-row boundary assignments before a large
     # single-column search or Cartesian prefix can starve coordinated moves.
@@ -1714,10 +2201,16 @@ def varied(value: object, step: int) -> object:
         return value + float(step)
     if isinstance(value, bytes):
         return value + str(step).encode()
-    try:
-        document = json.loads(value) if isinstance(value, str) else None
-    except ValueError:
-        return f"{value}-{step}"
+    if isinstance(value, str):
+        stripped = value.lstrip()
+        if not stripped or stripped[0] not in _JSON_VALUE_STARTERS:
+            return f"{value}-{step}"
+        try:
+            document = json.loads(value)
+        except ValueError:
+            return f"{value}-{step}"
+    else:
+        document = None
     if isinstance(document, dict):
         return json.dumps({**document, JSON_VARIED_MEMBER: step})
     if isinstance(document, list):
@@ -1789,6 +2282,8 @@ def insert_seed_row(
     ddl: str,
     required: list[tuple[str, str]],
     values: dict[str, object],
+    *,
+    _table_xinfo: tuple[tuple[str, str, str | None, bool, bool], ...] | None = None,
 ) -> tuple[str, bool]:
     """Insert ``values`` into ``table``, repairing what the schema objects to.
 
@@ -1818,23 +2313,24 @@ def insert_seed_row(
     names = [column for column, _ in required]
     # Related columns may be constrained by a later CHECK. Derive their text shapes
     # together so declaration order does not decide whether a prefix can be offered.
-    constraints = [
-        check_expression(ddl, name)
-        for name in re.findall(r'\bconstraint\s+"?(\w+)"?\s+check\s*\(', ddl, re.IGNORECASE)
-    ]
-    text_constraints = "\n".join(constraints)
+    _by_name, constraints, text_constraints, prefix_sources = _ddl_check_metadata(ddl)
+    xinfo = _table_xinfo
+    if xinfo is None:
+        xinfo = tuple(
+            (str(info[1]), str(info[2]), info[4], bool(info[5]), bool(info[6]))
+            for info in connection.execute(f'pragma table_xinfo("{table}")')
+        )
     omitted = []
     unavailable = []
-    for info in connection.execute(f'pragma table_xinfo("{table}")'):
-        if str(info[1]) in values:
+    for col_name, col_type, col_default, is_pk, is_hidden in xinfo:
+        if col_name in values:
             continue
-        if info[6] or (info[5] and str(info[2]).upper() == "INTEGER" and info[4] is None):
+        if is_hidden or (is_pk and col_type.upper() == "INTEGER" and col_default is None):
             # Generated columns and implicit primary keys depend on the INSERT.
             # In particular, a missing double-quoted name may silently become text.
-            unavailable.append(str(info[1]))
+            unavailable.append(col_name)
         else:
-            omitted.append((str(info[1]), str(info[2]), info[4]))
-    prefix_sources = {identifier_key(other) for _, _, _, other in SUBSTRING_REQUIREMENT.findall(text_constraints)}
+            omitted.append((col_name, col_type, col_default))
     proposed: set[tuple[str, object]] = set()
     objection = ""
     for _ in range(SEED_ATTEMPTS):
@@ -1972,6 +2468,10 @@ def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozen
             if name != ALEMBIC_BOOKKEEPING_TABLE and name not in preserve
         ]
         for table, ddl in schema:
+            xinfo = tuple(
+                (str(row[1]), str(row[2]), row[4], bool(row[5]), bool(row[6]))
+                for row in connection.execute(f'pragma table_xinfo("{table}")')
+            )
             info = [
                 (str(row[1]), str(row[2]), bool(row[3] or row[5]))
                 for row in connection.execute(f'pragma table_info("{table}")')
@@ -1984,13 +2484,17 @@ def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozen
             # CHECKs make some columns mutually exclusive refuses the maximal row by
             # construction and still has to be seeded.
             base = {column: representative_value(column, declared) for column, declared in every}
-            objection, settled = insert_seed_row(connection, table, ddl, every, dict(base))
+            objection, settled = insert_seed_row(
+                connection, table, ddl, every, dict(base), _table_xinfo=xinfo
+            )
             offered = every
             if objection:
                 refused[f"{table}, every column at once"] = objection
                 offered = mandatory
                 base = {column: base[column] for column, _ in mandatory}
-                objection, settled = insert_seed_row(connection, table, ddl, mandatory, base)
+                objection, settled = insert_seed_row(
+                    connection, table, ddl, mandatory, base, _table_xinfo=xinfo
+                )
             unsettled = {} if settled else {table: objection}
             repeated: list[str] = []
             # One row per column, holding that column still and moving every other one. The
@@ -1999,7 +2503,7 @@ def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozen
             steps = 0
             for steps, column in enumerate(() if objection else base, start=1):
                 refusal, decided = insert_seed_row(
-                    connection, table, ddl, offered, moved_row(base, steps, held=column)
+                    connection, table, ddl, offered, moved_row(base, steps, held=column), _table_xinfo=xinfo
                 )
                 if not refusal:
                     repeated.append(column)
@@ -2012,7 +2516,7 @@ def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozen
             # against.
             if not objection and not repeated:
                 insert_seed_row(
-                    connection, table, ddl, offered, moved_row(base, 1, held=None)
+                    connection, table, ddl, offered, moved_row(base, 1, held=None), _table_xinfo=xinfo
                 )
             # The shape the maximal row cannot also be. Offered last and one step past the
             # rows above, so it cannot collide with them on a column they hold still.
@@ -2024,6 +2528,7 @@ def seed_representative_rows(db_path: Path, *, preserve: frozenset[str] = frozen
                     ddl,
                     mandatory,
                     moved_row(mandatory_only, steps + 1, held=None),
+                    _table_xinfo=xinfo,
                 )
                 if refusal:
                     refused[f"{table}, nothing but its mandatory columns"] = refusal
@@ -2099,8 +2604,24 @@ def _released_tree(tag: str, tree: Path, *, versions: Path | None = None, servic
     files = list(_SERVICE_INPUTS if service else _RELEASED_PACKAGES)
     if versions is not None:
         files.append(f':(exclude){VERSIONS_PATH}')
-    archive = subprocess.run(['git', 'archive', tag, *files], cwd=REPO_ROOT, capture_output=True, check=True).stdout
-    subprocess.run(['tar', '-x', '-C', str(tree)], input=archive, check=True)
+    archive_cmd = ['git', 'archive', tag, *files]
+    tar_cmd = ['tar', '-x', '-C', str(tree)]
+    with tempfile.TemporaryFile() as arch_err_file, tempfile.TemporaryFile() as tar_err_file:
+        with subprocess.Popen(archive_cmd, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=arch_err_file) as arch:
+            assert arch.stdout is not None
+            try:
+                with subprocess.Popen(tar_cmd, stdin=arch.stdout, stderr=tar_err_file) as untar:
+                    arch.stdout.close()
+                    untar.wait()
+            finally:
+                arch.stdout.close()
+                arch.wait()
+        if arch.returncode != 0:
+            arch_err_file.seek(0)
+            raise subprocess.CalledProcessError(arch.returncode, archive_cmd, stderr=arch_err_file.read())
+        if untar.returncode != 0:
+            tar_err_file.seek(0)
+            raise subprocess.CalledProcessError(untar.returncode, tar_cmd, stderr=tar_err_file.read())
     if versions is not None:
         shutil.copytree(versions, tree / VERSIONS_PATH)
 
@@ -2205,7 +2726,7 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
     Whatever the upgrade raises when it aborts propagates: a crash and a silently
     incomplete schema are the same failure of the same property.
     """
-    with tempfile.TemporaryDirectory() as workspace:
+    with _scratch_tempdir("avibe-mrg-upgrade-") as workspace:
         root = Path(workspace)
         db_path = root / "state" / "vibe.sqlite"
         db_path.parent.mkdir()
@@ -2308,13 +2829,14 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
 
 _ORIGINAL_SCHEMA_GAP_AFTER_UPGRADE = schema_gap_after_upgrade
 MIGRATION_GUARD_WORKERS_ENV = "AVIBE_MIGRATION_GUARD_WORKERS"
+DEFAULT_MAX_UPGRADE_WORKERS = 4
 
 
 def _resolve_upgrade_workers(workers: int | None) -> int:
     if workers is None:
         raw = os.environ.get(MIGRATION_GUARD_WORKERS_ENV, "").strip()
         if not raw:
-            return 1
+            return max(1, min(DEFAULT_MAX_UPGRADE_WORKERS, os.cpu_count() or 1))
         try:
             workers = int(raw)
         except ValueError as exc:
@@ -2324,6 +2846,17 @@ def _resolve_upgrade_workers(workers: int | None) -> int:
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise MigrationGuardError(f"workers must be a positive integer, got {workers!r}")
     return workers
+
+
+def _schedule_upgrade_tags(tags: Sequence[str]) -> list[str]:
+    """Order tags heaviest-first (LPT) for parallel pools.
+
+    ``tags`` arrives oldest-first from ``upgrade_window()``. Newer tags carry longer
+    migration chains, wider schemas to seed, and (post-cut) tagged service preparation,
+    so reversing them starts the slowest upgrades at t=0 and packs fast early releases
+    into the tail. Callers always reassemble outcomes in the original ``tags`` order.
+    """
+    return list(reversed(tags))
 
 
 def _evaluate_release_upgrade(tag: str) -> tuple[str, list[str], dict[str, str]]:
@@ -2365,11 +2898,14 @@ def unrepairable_releases(workers: int | None = None) -> tuple[dict[str, list[st
         and schema_gap_after_upgrade is _ORIGINAL_SCHEMA_GAP_AFTER_UPGRADE
         and REPO_ROOT == _DEFAULT_REPO_ROOT
     ):
+        scheduled = _schedule_upgrade_tags(tags)
         with ProcessPoolExecutor(
             max_workers=min(worker_count, len(tags)),
             mp_context=multiprocessing.get_context("spawn"),
         ) as pool:
-            outcomes = list(pool.map(_evaluate_release_upgrade, tags))
+            raw_outcomes = list(pool.map(_evaluate_release_upgrade, scheduled))
+        by_tag = {outcome[0]: outcome for outcome in raw_outcomes}
+        outcomes = [by_tag[tag] for tag in tags]
     else:
         outcomes = [_evaluate_release_upgrade(tag) for tag in tags]
 
@@ -2427,7 +2963,7 @@ def collect_problems(
     problems.extend(migration_compatibility_problems())
 
     if include_upgrade:
-        with tempfile.TemporaryDirectory() as workspace:
+        with _scratch_tempdir("avibe-mrg-openers-") as workspace:
             try:
                 run_probe(Path(sys.executable), 'post-cut-openers', Path(workspace), current=True)
             except RuntimeError as exc:
@@ -2454,7 +2990,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--workers",
         type=int,
         default=None,
-        help="number of isolated worker processes for per-release upgrade checks (default: 1 or AVIBE_MIGRATION_GUARD_WORKERS)",
+        help=(
+            "number of isolated worker processes for per-release upgrade checks "
+            "(default: AVIBE_MIGRATION_GUARD_WORKERS or min(4, cpu_count))"
+        ),
     )
     return parser
 

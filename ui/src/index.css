@@ -1180,6 +1180,15 @@ body {
   min-height: 100vh;
 }
 
+/* Text selection wash follows the page's active theme token (`--mint`) rather than
+   host OS dark/light appearance, so a dark-mode device showing a light page keeps
+   calm emerald instead of bright dark-mode mint. `color` is intentionally left unset
+   so code blocks, syntax spans, and form controls keep readable contrast;
+   `.vr-pdf-text ::selection` (later, higher specificity) keeps `color: transparent`. */
+::selection {
+  background-color: color-mix(in srgb, var(--mint) 24%, transparent);
+}
+
 /* iOS Safari keyboard fix: on mobile, lock the document so it can't scroll.
    Otherwise focusing an input makes Safari scroll the (slightly-taller-than-
    viewport) page to "reveal" it and overshoots, flinging the input off the top

@@ -439,13 +439,14 @@ test.describe('phone tab bar under the Apps drawer', () => {
       instance_role: 'member',
       capabilities: { ...MODEL_HUB_SESSION.capabilities, is_instance_owner: false, can_manage_instance: false },
     } }));
+    await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: [] } }));
     await page.setViewportSize(NARROW);
     await open(page, '/inbox');
 
     const nav = page.locator(MOBILE_NAV);
     await nav.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.getByRole('dialog', { name: 'Apps' }).locator('.motion-sheet')).toBeVisible();
-    await nav.getByRole('button', { name: 'New', exact: true }).click();
+    await nav.getByRole('button', { name: 'New chat', exact: true }).click();
     const sheet = page.getByRole('dialog', { name: 'New session' });
     await expect(sheet).toBeVisible();
     await sheet.evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished)));

@@ -566,12 +566,19 @@ class Controller:
         if primary_formatter is not None:
             self.claude_client.formatter = primary_formatter
 
-    async def reconcile_platforms(self, new_config) -> dict[str, Any]:
+    async def reconcile_platforms(self, new_config=None) -> dict[str, Any]:
         """Hot-apply IM platform enablement and runtime credential changes."""
         if self._reconcile_lock is None:
             self._reconcile_lock = asyncio.Lock()
 
         async with self._reconcile_lock:
+            if new_config is None:
+                from config.v2_config import V2Config
+                from vibe.system_secrets import controller_config
+
+                # Load inside the reconcile lock: a delayed authorization retry
+                # must not install an older snapshot over a concurrent live edit.
+                new_config = await asyncio.to_thread(lambda: controller_config(V2Config.load()))
             current_enabled = list(self.enabled_platforms)
             next_enabled = list(getattr(new_config, "enabled_platforms", lambda: [])())
             current_set = set(current_enabled)
@@ -2474,12 +2481,47 @@ class Controller:
         config = self._agent_events_retention_config()
         if config is None:
             return {"status": "disabled"}
-        return agent_events_retention.run_once(
+        retention_result = agent_events_retention.run_once(
             engine,
             retention_days=int(config["days"]),
             compact=False,
             cancel_event=cancel_event,
         )
+        if cancel_event is None or not cancel_event.is_set():
+            try:
+                from storage import sqlite_slimming
+                from storage.agent_events_retention import RetentionPolicy
+
+                slim_policy = RetentionPolicy(
+                    enabled=True,
+                    days=config["days"],
+                    recovered=False,
+                )
+                slim_result = sqlite_slimming.run_scheduled_online_slim(
+                    engine,
+                    policy=slim_policy,
+                    cancel_event=cancel_event,
+                    max_batches=sqlite_slimming.SCHEDULED_MAX_BATCHES,
+                )
+                if slim_result.get("status") == "ok" and (
+                    slim_result.get("modified_rows") or slim_result.get("incremental_reclaimed_pages")
+                ):
+                    logger.info(
+                        "SQLite online slimming ok: modified=%s saved_bytes=%s reclaimed_pages=%s truncated=%s",
+                        slim_result.get("modified_rows"),
+                        slim_result.get("saved_bytes"),
+                        slim_result.get("incremental_reclaimed_pages"),
+                        slim_result.get("truncated"),
+                    )
+            except Exception as exc:
+                original = getattr(exc, "orig", exc)
+                code = getattr(original, "sqlite_errorcode", None)
+                logger.warning(
+                    "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
+                    type(original).__name__,
+                    code if type(code) is int else None,
+                )
+        return retention_result
 
     def _run_sqlite_backup_expiry_pass(self, cancel_event=None, *, at_start: bool = False) -> dict:
         import os
@@ -2550,6 +2592,15 @@ class Controller:
             except Exception:
                 logger.warning("Configured ACP recovery deferred", exc_info=False)
         now = time.monotonic()
+        if now >= getattr(self, "_next_credential_check", 0):
+            from vibe.system_secrets import maintain_config_credentials
+
+            try:
+                completed = maintain_config_credentials(cancel_event)
+            except Exception:
+                logger.info("System credential maintenance deferred")
+                completed = False
+            self._next_credential_check = now + (600 if completed else 5)
         if now >= getattr(self, "_next_sqlite_backup_check", 0):
             at_start = not getattr(self, "_sqlite_backup_start_checked", False)
             result = self._run_sqlite_backup_expiry_pass(cancel_event, at_start=at_start)
@@ -2672,6 +2723,16 @@ class Controller:
                 if self._trace_retention_future is not None and self._trace_retention_future.done():
                     self._trace_retention_future = None
 
+    async def _recover_platform_credentials(self) -> None:
+        health = getattr(self.config, "system_credentials", None)
+        if health and health.approval:
+            from vibe.avault_authorization import authorization_required
+
+            # The authorization action may run in the CLI or Web process. The
+            # shared record is only a wake signal, not proof that a token opened.
+            if not await asyncio.to_thread(authorization_required):
+                await self.reconcile_platforms()
+
     async def periodic_cleanup(self):
         """Sweep idle backend runtime state without interrupting active work.
 
@@ -2682,6 +2743,10 @@ class Controller:
         try:
             while True:
                 await asyncio.sleep(_IDLE_SWEEP_INTERVAL_SECONDS)
+                try:
+                    await self._recover_platform_credentials()
+                except Exception:
+                    logger.warning("Platform credential recovery deferred")
                 claude_timeout, codex_timeout = self._get_idle_cleanup_timeouts()
 
                 try:

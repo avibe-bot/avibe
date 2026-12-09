@@ -285,11 +285,10 @@ def main():
 
         # Create and run controller
         from core.controller import Controller
-        from config.v2_compat import to_app_config
-        from vibe.system_secrets import runtime_config
+        from vibe.system_secrets import controller_config
 
         controller_started_at = time.monotonic()
-        controller = Controller(to_app_config(runtime_config(config)))
+        controller = Controller(controller_config(config))
         controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         controller._startup_started_at = process_started_at

@@ -5,10 +5,60 @@ import { LocalStoreDiagnosticsView } from '@/components/settings/LocalStoreDiagn
 import { SettingsDiagnosticsPage } from '@/components/settings/SettingsDiagnosticsPage';
 
 import { frames } from '../../frame';
+import { DESIGN_NOW } from '../../shell/clock';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const page = settingsPage('diagnostics', <SettingsDiagnosticsPage />);
 const route = '/settings/diagnostics';
+
+const storageSlimHealthy = {
+  ok: true,
+  state: 'healthy',
+  db_bytes: Math.round(8.1 * 1024 ** 3),
+  wal_bytes: 4 * 1024 ** 2,
+  freelist_bytes: 0,
+  auto_vacuum: 'INCREMENTAL',
+  reclaimable_bytes: 0,
+  estimated_after_bytes: Math.round(8.1 * 1024 ** 3),
+  active_percent: 100,
+  disk_free_bytes: Math.round(44.8 * 1024 ** 3),
+  disk_required_bytes: Math.round(16.2 * 1024 ** 3),
+  disk_sufficient: true,
+  disk_shortfall_bytes: 0,
+  running_agents_count: 0,
+  breakdown: [],
+  online_job: {
+    status: 'idle',
+    job_id: null,
+    stage: null,
+    batches_done: 0,
+    batches_total: 0,
+    percent: 0,
+    freed_bytes: 0,
+    started_at: null,
+    finished_at: null,
+    error: null,
+  },
+  compact_job: {
+    status: 'idle',
+    job_id: null,
+    stage: null,
+    before_bytes: null,
+    after_bytes: null,
+    freed_bytes: null,
+    auto_vacuum_after: null,
+    duration_seconds: null,
+    finished_at: null,
+    error: null,
+  },
+  auto_slim: {
+    enabled: true,
+    last_run_at: new Date(DESIGN_NOW - 4 * 60 * 60_000).toISOString(),
+    last_freed_bytes: 42 * 1024 ** 2,
+    last_status: 'ok',
+  },
+  scanned_at: new Date(DESIGN_NOW - 60_000).toISOString(),
+};
 
 const check = (status: 'pass' | 'warn' | 'fail', message: string, action?: string) => ({ status, message, action });
 
@@ -60,7 +110,7 @@ const designFrames = frames([
     height: 1240,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/doctor': withIssues }),
+    fixtures: settingsFixtures({ '/api/doctor': withIssues, '/api/storage/slim': storageSlimHealthy }),
     render: page,
   },
   {
@@ -70,7 +120,7 @@ const designFrames = frames([
     height: 1240,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/doctor': healthy }),
+    fixtures: settingsFixtures({ '/api/doctor': healthy, '/api/storage/slim': storageSlimHealthy }),
     render: page,
   },
   {
@@ -80,7 +130,7 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/doctor': withIssues }),
+    fixtures: settingsFixtures({ '/api/doctor': withIssues, '/api/storage/slim': storageSlimHealthy }),
     render: page,
   },
   {
@@ -90,7 +140,7 @@ const designFrames = frames([
     height: 260,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/doctor': healthy }),
+    fixtures: settingsFixtures({ '/api/doctor': healthy, '/api/storage/slim': storageSlimHealthy }),
     render: () => (
       <div className="p-6">
         <LocalStoreDiagnosticsView persistence="granted" bytes={48_300_000} />
@@ -104,7 +154,7 @@ const designFrames = frames([
     height: 260,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/doctor': healthy }),
+    fixtures: settingsFixtures({ '/api/doctor': healthy, '/api/storage/slim': storageSlimHealthy }),
     render: () => (
       <div className="p-6">
         <LocalStoreDiagnosticsView persistence="not-requested" bytes={3_200_000} />

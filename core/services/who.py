@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from heapq import nlargest
 import os
@@ -23,6 +24,20 @@ LINE_LIMIT = 160
 # A count past the inspection window is a lower bound, never a history scan.
 COUNT_WINDOW = 1000
 MEMORY_BYTES = 64 * 1024
+# Keep batched IN lists, scalar-subquery IN lists, and compound UNION ALL
+# batches well below SQLite's portable parameter (999) and compound (500) limits.
+_IN_BATCH_SIZE = 200
+_SCALAR_SUBQUERY_BATCH_SIZE = 96
+_UNION_BATCH_SIZE = 64
+
+
+def _chunks(items, size: int):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def _placeholders(count: int) -> str:
+    return ",".join("?" * count)
 
 
 def _instant(value: str | None) -> datetime | None:
@@ -44,7 +59,12 @@ def _seconds(now: datetime, at: str | None) -> int:
 
 
 def _single(text: str) -> str:
-    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    if text.isprintable():
+        return " ".join(text.split())
+    cleaned = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if not cleaned.isprintable():
+        cleaned = "".join(c if c.isprintable() else " " for c in cleaned)
+    return " ".join(cleaned.split())
 
 
 def _cut(text: str, size: int = 100) -> str:
@@ -145,12 +165,13 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
         raise WhoNotFound(f"No Session {session_id}.")
 
 
-_SESSION = """SELECT s.id, s.status, s.scope_id, substr(s.title,1,200) title, s.created_at,
+_SESSION_PREFIX = """SELECT s.id, s.status, s.scope_id, substr(s.title,1,200) title, s.created_at,
  s.last_active_at, w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
  FROM agent_sessions s LEFT JOIN session_who_lines w ON w.session_id=s.id
- LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'
- WHERE s.id=?"""
+ LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'"""
+_SESSION = f"{_SESSION_PREFIX} WHERE s.id=?"
 _LIVE_STATUSES = ("running", "processing", "queued", "pending")
+_LIVE_STATUSES_SQL = ",".join(f"'{s}'" for s in _LIVE_STATUSES)
 _TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_send','webhook','task_escalation')
 AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
  THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
@@ -169,6 +190,24 @@ _MSG_FIELDS = """id, coalesce(delivered_at,created_at) at, content_text, content
  CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
+_LATEST_INPUT_SPECS = (("user", "user"), ("harness", "annotation"))
+
+
+class _DetailBatch:
+    """Per-operation prefetched rows for a batch of Sessions; never retained across calls."""
+
+    def __init__(self) -> None:
+        self.live_states: dict[str, tuple[str, str] | None] = {}
+        self.latest_turns: dict[str, str | None] = {}
+        self.messages: dict[tuple[str, str, str, bool], object] = {}
+        self.parents: dict[str, str | None] = {}
+        self.arrivals: dict[str, object] = {}
+        self.assignments: dict[str, object] = {}
+        self.own_turns: dict[str, tuple[object, list[object]]] = {}
+        self.own_lines: dict[str, dict | None] = {}
+        self.watches: dict[str, list[tuple[str, str]]] = {}
+        self.tasks: dict[str, list[str]] = {}
+        self.children: dict[str, tuple[list[str], bool]] = {}
 
 
 class Roster:
@@ -190,6 +229,498 @@ class Roster:
     def query(self, sql, *args):
         return self.conn.exec_driver_sql(sql, args).mappings()
 
+    def _prefetch_sessions(self, sids) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in self._sessions and not self.hidden(sid)]
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            for row in self.query(f"{_SESSION_PREFIX} WHERE s.id IN ({_placeholders(len(chunk))})", *chunk):
+                self._sessions[row["id"]] = row
+            for sid in chunk:
+                self._sessions.setdefault(sid, None)
+
+    def _prefetch_active_at(self, activity: dict[str, str | None], sids) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in activity]
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            # Query by PK only and filter status in Python so SQLite never
+            # chooses a broad status index over sqlite_autoindex_agent_sessions_1.
+            for row in self.query(
+                f"SELECT id, status, coalesce(last_active_at,created_at) at FROM agent_sessions WHERE id IN ({_placeholders(len(chunk))})",
+                *chunk,
+            ):
+                activity[row["id"]] = row["at"] if row["status"] == "active" else None
+            for sid in chunk:
+                activity.setdefault(sid, None)
+
+    def _prefetch_live_states(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.live_states]
+        if not wanted:
+            return
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            for row in self.query(
+                "SELECT session_id, coalesce(started_at,created_at) at FROM session_turns "
+                f"WHERE session_id IN ({_placeholders(len(chunk))}) AND state in ('starting', 'active')",
+                *chunk,
+            ):
+                batch.live_states.setdefault(row["session_id"], ("running", row["at"]))
+        rem = [sid for sid in wanted if sid not in batch.live_states]
+        if rem:
+            if len(rem) > 1:
+                probe = (
+                    f"(SELECT id FROM agent_runs WHERE session_id=? AND status IN ({_LIVE_STATUSES_SQL}) LIMIT 1)"
+                )
+                active_rem = set()
+                for chunk in _chunks(rem, _SCALAR_SUBQUERY_BATCH_SIZE):
+                    for row in self.query(
+                        f"SELECT session_id FROM agent_runs WHERE id IN ({','.join(probe for _ in chunk)})",
+                        *chunk,
+                    ):
+                        active_rem.add(row["session_id"])
+                rem = [sid for sid in rem if sid in active_rem]
+            first_by_sid_status: dict[tuple[str, str], str] = {}
+            sub = f"(SELECT id FROM agent_runs WHERE session_id=? AND status=? AND {_TURN_RUN} LIMIT 1)"
+            for chunk in _chunks(rem, max(1, _SCALAR_SUBQUERY_BATCH_SIZE // len(_LIVE_STATUSES))):
+                subqueries = []
+                params = []
+                for sid in chunk:
+                    for status in _LIVE_STATUSES:
+                        subqueries.append(sub)
+                        params.extend((sid, status))
+                for row in self.query(
+                    "SELECT session_id, status, coalesce(started_at,created_at) at FROM agent_runs "
+                    f"WHERE id IN ({','.join(subqueries)})",
+                    *params,
+                ):
+                    first_by_sid_status.setdefault((row["session_id"], row["status"]), row["at"])
+            for sid in rem:
+                for status in _LIVE_STATUSES:
+                    if (sid, status) in first_by_sid_status:
+                        batch.live_states[sid] = (
+                            "queued" if status in ("queued", "pending") else "running",
+                            first_by_sid_status[(sid, status)],
+                        )
+                        break
+        rem = [sid for sid in wanted if sid not in batch.live_states]
+        if rem:
+            for chunk in _chunks(rem, _IN_BATCH_SIZE):
+                for row in self.query(
+                    "SELECT session_id, created_at FROM session_turns "
+                    f"WHERE session_id IN ({_placeholders(len(chunk))}) AND state='waiting'",
+                    *chunk,
+                ):
+                    batch.live_states.setdefault(row["session_id"], ("queued", row["created_at"]))
+        for sid in wanted:
+            batch.live_states.setdefault(sid, None)
+
+    def _prefetch_states(self, sids, batch: _DetailBatch) -> None:
+        self._prefetch_live_states(sids, batch)
+        idle = [sid for sid in dict.fromkeys(sids) if sid and batch.live_states.get(sid) is None and sid not in batch.latest_turns]
+        if not idle:
+            return
+        for sid in idle:
+            batch.latest_turns[sid] = None
+        if len(idle) == 1:
+            row = self.query(
+                "SELECT session_id, terminal_at FROM session_turns WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                idle[0],
+            ).first()
+            if row:
+                batch.latest_turns[row["session_id"]] = row["terminal_at"]
+            return
+        sub = "(SELECT id FROM session_turns WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1)"
+        for chunk in _chunks(idle, _SCALAR_SUBQUERY_BATCH_SIZE):
+            sql = f"SELECT session_id, terminal_at FROM session_turns WHERE id IN ({','.join(sub for _ in chunk)})"
+            for row in self.query(sql, *chunk):
+                batch.latest_turns[row["session_id"]] = row["terminal_at"]
+
+    def _prefetch_message_requests(self, raw_requests, *, first: bool, batch: _DetailBatch) -> None:
+        requests = []
+        for sid, author, kind in raw_requests:
+            if not sid:
+                continue
+            key = (sid, kind, author, first)
+            if key not in batch.messages:
+                batch.messages[key] = None
+                requests.append((sid, kind, author))
+        if not requests:
+            return
+        # Two plain-column covering-index seeks per (session, author, type) implement
+        # transcript coalesce(delivered_at,created_at) order without scanning history.
+        order = "ASC" if first else "DESC"
+        sub_null = (
+            "(SELECT id FROM messages WHERE session_id=? AND type=? AND author=? "
+            f"AND delivered_at IS NULL ORDER BY created_at {order}, id {order} LIMIT 1)"
+        )
+        sub_not_null = (
+            "(SELECT id FROM messages WHERE session_id=? AND type=? AND author=? "
+            f"AND delivered_at IS NOT NULL ORDER BY delivered_at {order}, id {order} LIMIT 1)"
+        )
+        choose = min if first else max
+        for chunk in _chunks(requests, _SCALAR_SUBQUERY_BATCH_SIZE // 2):
+            subqueries = []
+            params = []
+            for sid, kind, author in chunk:
+                subqueries.append(sub_null)
+                params.extend((sid, kind, author))
+                subqueries.append(sub_not_null)
+                params.extend((sid, kind, author))
+            grouped: dict[tuple[str, str, str], list] = defaultdict(list)
+            for row in self.query(
+                f"SELECT session_id, author, {_MSG_FIELDS} FROM messages WHERE id IN ({','.join(subqueries)})",
+                *params,
+            ):
+                grouped[(row["session_id"], row["type"], row["author"])].append(row)
+            for (sid, kind, author), rows in grouped.items():
+                batch.messages[(sid, kind, author, first)] = choose(rows, key=lambda r: (r["at"], r["id"]))
+
+    def _prefetch_messages(self, sids, specs, *, first: bool, batch: _DetailBatch) -> None:
+        self._prefetch_message_requests(
+            ((sid, author, kind) for sid in dict.fromkeys(sids) for author, kind in specs),
+            first=first,
+            batch=batch,
+        )
+
+    def _prefetch_parents(self, run_ids, batch: _DetailBatch) -> None:
+        wanted = [rid for rid in dict.fromkeys(run_ids) if rid and rid not in batch.parents]
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            # Query by PK only and filter source_kind in Python so SQLite never
+            # chooses a broad source_kind index over sqlite_autoindex_agent_runs_1.
+            for row in self.query(
+                f"SELECT id, source_kind, source_actor FROM agent_runs WHERE id IN ({_placeholders(len(chunk))})",
+                *chunk,
+            ):
+                batch.parents[row["id"]] = row["source_actor"] if row["source_kind"] == "agent" else None
+            for rid in chunk:
+                batch.parents.setdefault(rid, None)
+
+    def _prefetch_arrivals(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.arrivals]
+        if not wanted:
+            return
+        for sid in wanted:
+            batch.arrivals[sid] = None
+        sub = "(SELECT id FROM agent_runs WHERE session_id=? AND status=? AND run_type='agent_run' ORDER BY created_at,id LIMIT 1)"
+        for chunk in _chunks(wanted, max(1, _SCALAR_SUBQUERY_BATCH_SIZE // len(_LIVE_STATUSES))):
+            subqueries = []
+            params = []
+            for sid in chunk:
+                for status in _LIVE_STATUSES:
+                    subqueries.append(sub)
+                    params.extend((sid, status))
+            grouped: dict[str, list] = defaultdict(list)
+            for row in self.query(
+                "SELECT session_id, source_actor, source_kind, coalesce(message,prompt) content_text, created_at, id "
+                f"FROM agent_runs WHERE id IN ({','.join(subqueries)})",
+                *params,
+            ):
+                grouped[row["session_id"]].append(row)
+            for sid, rows in grouped.items():
+                batch.arrivals[sid] = min(rows, key=lambda r: (r["created_at"], r["id"]))
+
+    def _prefetch_assignments(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.assignments]
+        if not wanted:
+            return
+        for sid in wanted:
+            batch.assignments[sid] = None
+        best_by_sid: dict[str, tuple[str, str]] = {}
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            for row in self.query(
+                "SELECT d.recipient_session_id, m.id, coalesce(m.delivered_at,m.created_at) at "
+                "FROM session_delegations d CROSS JOIN messages m "
+                f"WHERE d.recipient_session_id IN ({_placeholders(len(chunk))}) AND m.id=d.message_id",
+                *chunk,
+            ):
+                sid = row["recipient_session_id"]
+                cand = (row["at"], row["id"])
+                prev = best_by_sid.get(sid)
+                if prev is None or cand > prev:
+                    best_by_sid[sid] = cand
+        if not best_by_sid:
+            return
+        known_by_id = {r["id"]: r for r in batch.messages.values() if r is not None}
+        missing_ids = [mid for _, mid in best_by_sid.values() if mid not in known_by_id]
+        for chunk in _chunks(list(dict.fromkeys(missing_ids)), _IN_BATCH_SIZE):
+            for row in self.query(
+                f"SELECT {_MSG_FIELDS} FROM messages WHERE id IN ({_placeholders(len(chunk))})",
+                *chunk,
+            ):
+                known_by_id[row["id"]] = row
+        for sid, (_, mid) in best_by_sid.items():
+            batch.assignments[sid] = known_by_id.get(mid)
+
+    def _prefetch_own(self, rows, batch: _DetailBatch) -> None:
+        items = []
+        seen: set[str] = set()
+        for r in rows:
+            if not r:
+                continue
+            sid = r["id"]
+            if sid in seen or sid in batch.own_turns:
+                continue
+            if r["who_line"] and _instant(r["who_set_at"]) is not None:
+                seen.add(sid)
+                items.append((sid, r["who_set_at"]))
+        if not items:
+            return
+        fields = "session_id, created_at, started_at, terminal_at, state"
+        before_by_sid: dict[str, object] = {}
+        sub_before = (
+            "(SELECT id FROM session_turns WHERE session_id=? AND start_receipt_outcome='accepted' "
+            "AND started_at<=? ORDER BY started_at DESC,id DESC LIMIT 1)"
+        )
+        for chunk in _chunks(items, _SCALAR_SUBQUERY_BATCH_SIZE):
+            params = [v for pair in chunk for v in pair]
+            for row in self.query(
+                f"SELECT {fields} FROM session_turns WHERE id IN ({','.join(sub_before for _ in chunk)})",
+                *params,
+            ):
+                before_by_sid[row["session_id"]] = row
+        after_by_sid: dict[str, list] = {sid: [] for sid, _ in items}
+        arm_after = (
+            f"SELECT * FROM (SELECT {fields} FROM session_turns "
+            "WHERE session_id=? AND start_receipt_outcome='accepted' AND started_at>? "
+            "ORDER BY started_at,id LIMIT ?)"
+        )
+        for chunk in _chunks(items, _UNION_BATCH_SIZE):
+            if len(chunk) == 1:
+                sid, at = chunk[0]
+                rows_after = self.query(
+                    f"SELECT {fields} FROM session_turns WHERE session_id=? AND start_receipt_outcome='accepted' "
+                    "AND started_at>? ORDER BY started_at,id LIMIT ?",
+                    sid,
+                    at,
+                    ALL_LIMIT + 1,
+                )
+            else:
+                params = []
+                for sid, at in chunk:
+                    params.extend((sid, at, ALL_LIMIT + 1))
+                rows_after = self.query(" UNION ALL ".join(arm_after for _ in chunk), *params)
+            for row in rows_after:
+                after_by_sid[row["session_id"]].append(row)
+        for sid, _ in items:
+            batch.own_turns[sid] = (before_by_sid.get(sid), after_by_sid[sid])
+
+    def _prefetch_watches(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.watches]
+        if not wanted:
+            return
+        for sid in wanted:
+            batch.watches[sid] = []
+        arm = (
+            "SELECT * FROM (SELECT session_id,id,substr(name,1,120) name FROM run_definitions "
+            "WHERE session_id=? AND enabled=1 AND deleted_at IS NULL AND retired_at IS NULL "
+            "AND definition_type='watch' LIMIT ?)"
+        )
+        for chunk in _chunks(wanted, _UNION_BATCH_SIZE):
+            if len(chunk) == 1:
+                rows = self.query(
+                    "SELECT session_id,id,substr(name,1,120) name FROM run_definitions "
+                    "WHERE session_id=? AND enabled=1 AND deleted_at IS NULL AND retired_at IS NULL "
+                    "AND definition_type='watch' LIMIT ?",
+                    chunk[0],
+                    COUNT_WINDOW + 1,
+                )
+            else:
+                params = []
+                for sid in chunk:
+                    params.extend((sid, COUNT_WINDOW + 1))
+                rows = self.query(" UNION ALL ".join(arm for _ in chunk), *params)
+            for row in rows:
+                batch.watches[row["session_id"]].append(("Watch", _single(row["name"] or row["id"])))
+
+    def _prefetch_tasks(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.tasks]
+        if not wanted:
+            return
+        from sqlalchemy import and_, case, func, select, union_all
+        from storage.background import definition_owner_session_id_expression
+        from storage.models import agent_sessions as s_tbl, run_definitions as d
+
+        owner_expr = definition_owner_session_id_expression()
+        owner_s = s_tbl.alias("owner_s")
+        effective_owner = case(
+            (owner_s.c.id.is_not(None), owner_s.c.id),
+            (d.c.session_policy.is_distinct_from("create_per_run"), d.c.session_id),
+            else_=None,
+        )
+        base_stmt = (
+            select(effective_owner.label("owner_sid"), d.c.id, func.substr(d.c.name, 1, 120).label("name"))
+            .select_from(
+                d.outerjoin(
+                    owner_s,
+                    and_(owner_s.c.id == owner_expr, owner_s.c.status != "archived"),
+                )
+            )
+            .where(
+                d.c.definition_type == "scheduled",
+                d.c.enabled == 1,
+                d.c.deleted_at.is_(None),
+                d.c.retired_at.is_(None),
+            )
+        )
+        raw_tasks: dict[str, list[tuple[str, str | None]]] = {sid: [] for sid in wanted}
+        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
+            rows = self.conn.execute(base_stmt.where(effective_owner.in_(chunk)).limit(COUNT_WINDOW + 1)).all()
+            for owner_sid, did, name in rows:
+                bucket = raw_tasks.get(owner_sid)
+                if bucket is not None and len(bucket) <= COUNT_WINDOW:
+                    bucket.append((did, name))
+            if len(rows) > COUNT_WINDOW and len(chunk) > 1:
+                # Keep the fast single-query path bounded; if a heavy owner fills
+                # the shared COUNT_WINDOW+1 cap, finish only incomplete owners
+                # with per-owner SQL LIMIT COUNT_WINDOW+1.
+                remaining = [sid for sid in chunk if len(raw_tasks[sid]) <= COUNT_WINDOW]
+                for sid in remaining:
+                    raw_tasks[sid] = []
+                for subchunk in _chunks(remaining, _UNION_BATCH_SIZE):
+                    if len(subchunk) == 1:
+                        fallback_stmt = base_stmt.where(effective_owner == subchunk[0]).limit(COUNT_WINDOW + 1)
+                    else:
+                        fallback_stmt = union_all(
+                            *(
+                                select(base_stmt.where(effective_owner == sid).limit(COUNT_WINDOW + 1).subquery())
+                                for sid in subchunk
+                            )
+                        )
+                    for owner_sid, did, name in self.conn.execute(fallback_stmt):
+                        raw_tasks[owner_sid].append((did, name))
+        need_body = []
+        for sid in wanted:
+            slots = max(0, 2 - len(batch.watches.get(sid, ())))
+            for idx, (did, name) in enumerate(raw_tasks[sid]):
+                if idx >= slots:
+                    break
+                if not name:
+                    need_body.append(did)
+        bodies: dict[str, str] = {}
+        for chunk in _chunks(list(dict.fromkeys(need_body)), _IN_BATCH_SIZE):
+            for row in self.query(
+                f"SELECT id, coalesce(nullif(message,''),prompt) body FROM run_definitions WHERE id IN ({_placeholders(len(chunk))}) "
+                "AND coalesce(shell_command,'')='' AND coalesce(command_json,'[]')='[]'",
+                *chunk,
+            ):
+                if row["body"]:
+                    bodies[row["id"]] = row["body"]
+        for sid in wanted:
+            slots = max(0, 2 - len(batch.watches.get(sid, ())))
+            names = []
+            for did, name in raw_tasks[sid]:
+                if not name and len(names) < slots and (body := bodies.get(did)):
+                    name = _cut(_single(normalize_transcript_text(body, {}, render_link_labels=True)), 72)
+                names.append(_single(name or did))
+            batch.tasks[sid] = names
+
+    def _prefetch_children(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.children]
+        if not wanted:
+            return
+        ids_by_sid: dict[str, dict[str, None]] = {sid: {} for sid in wanted}
+        arm = (
+            "SELECT * FROM (SELECT sender_session_id,recipient_session_id FROM session_delegations "
+            "WHERE sender_session_id=? AND state='open' LIMIT ?)"
+        )
+        for chunk in _chunks(wanted, _UNION_BATCH_SIZE):
+            if len(chunk) == 1:
+                rows = self.query(
+                    "SELECT sender_session_id,recipient_session_id FROM session_delegations "
+                    "WHERE sender_session_id=? AND state='open' LIMIT ?",
+                    chunk[0],
+                    COUNT_WINDOW + 1,
+                )
+            else:
+                params = []
+                for sid in chunk:
+                    params.extend((sid, COUNT_WINDOW + 1))
+                rows = self.query(" UNION ALL ".join(arm for _ in chunk), *params)
+            for row in rows:
+                ids_by_sid[row["sender_session_id"]][row["recipient_session_id"]] = None
+        rem = [sid for sid in wanted if len(ids_by_sid[sid]) <= COUNT_WINDOW]
+        if rem:
+            if len(rem) > 1:
+                probe = (
+                    "(SELECT id FROM agent_runs WHERE source_kind='agent' AND source_actor=? "
+                    f"AND status IN ({_LIVE_STATUSES_SQL}) AND run_type='agent_run' LIMIT 1)"
+                )
+                active_senders = set()
+                for chunk in _chunks(rem, _SCALAR_SUBQUERY_BATCH_SIZE):
+                    for row in self.query(
+                        f"SELECT source_actor FROM agent_runs WHERE id IN ({','.join(probe for _ in chunk)})",
+                        *chunk,
+                    ):
+                        active_senders.add(row["source_actor"])
+                rem = [sid for sid in rem if sid in active_senders]
+            by_sid_status: dict[tuple[str, str], list[str]] = defaultdict(list)
+            arm_runs = (
+                f"SELECT * FROM (SELECT DISTINCT r.source_actor, r.status, r.session_id FROM agent_runs r "
+                f"WHERE {_DISPATCH_WAIT} AND r.source_actor=? AND r.status=? LIMIT ?)"
+            )
+            run_pairs = [(sid, status) for sid in rem for status in _LIVE_STATUSES]
+            for chunk in _chunks(run_pairs, _UNION_BATCH_SIZE):
+                params = []
+                for sid, status in chunk:
+                    params.extend((sid, status, COUNT_WINDOW + 1))
+                for row in self.query(" UNION ALL ".join(arm_runs for _ in chunk), *params):
+                    by_sid_status[(row["source_actor"], row["status"])].append(row["session_id"])
+            for sid in rem:
+                bucket = ids_by_sid[sid]
+                for status in _LIVE_STATUSES:
+                    if len(bucket) > COUNT_WINDOW:
+                        break
+                    for child_sid in by_sid_status.get((sid, status), ()):
+                        bucket[child_sid] = None
+                        if len(bucket) > COUNT_WINDOW:
+                            break
+        for sid in wanted:
+            ids = ids_by_sid[sid]
+            batch.children[sid] = ([c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW)
+
+    def _prefetch_details(self, sids, batch: _DetailBatch) -> None:
+        self._prefetch_sessions(sids)
+        valid = [sid for sid in dict.fromkeys(sids) if not self.hidden(sid) and self._sessions.get(sid)]
+        if not valid:
+            return
+        self._prefetch_states(valid, batch)
+        self._prefetch_own([self._sessions[sid] for sid in valid], batch)
+        fresh_sids = set()
+        for sid in valid:
+            own = self.own(self._sessions[sid], _batch=batch)
+            if own and not own["possibly_stale"]:
+                fresh_sids.add(sid)
+        self._prefetch_messages(valid, INPUT_TURN_AUTHOR_TYPES, first=True, batch=batch)
+        first_by_sid = {}
+        parent_run_ids = []
+        no_first = []
+        for sid in valid:
+            first = min(
+                (r for a, k in INPUT_TURN_AUTHOR_TYPES if (r := batch.messages.get((sid, k, a, True)))),
+                key=lambda r: (r["at"], r["id"]),
+                default=None,
+            )
+            first_by_sid[sid] = first
+            if first and first["type"] == "harness" and first["run_id"]:
+                parent_run_ids.append(first["run_id"])
+            elif not first:
+                no_first.append(sid)
+        if parent_run_ids:
+            self._prefetch_parents(parent_run_ids, batch)
+        if no_first:
+            self._prefetch_arrivals(no_first, batch)
+        need_goal = [
+            sid
+            for sid in valid
+            if sid not in fresh_sids and (first_by_sid[sid] is not None or batch.arrivals.get(sid) is None)
+        ]
+        latest_requests = [(sid, "agent", "result") for sid in valid]
+        for sid in need_goal:
+            for author, kind in _LATEST_INPUT_SPECS:
+                latest_requests.append((sid, author, kind))
+        self._prefetch_message_requests(latest_requests, first=False, batch=batch)
+        if need_goal:
+            self._prefetch_assignments(need_goal, batch)
+        self._prefetch_watches(valid, batch)
+        self._prefetch_tasks(valid, batch)
+        self._prefetch_children(valid, batch)
+
     def session(self, sid):
         if self.hidden(sid):
             return None
@@ -201,133 +732,109 @@ class Roster:
         bot = self.bots.get(sid)
         return f"@<bot:{bot.handle}>" if bot else f"#<{sid}>"
 
-    def message(self, sid, kind, *, author, first=False):
-        # Two plain-column seeks implement transcript coalesce(delivered_at,created_at)
-        # order, including legacy rows without an acceptance timestamp.
-        order = "ASC" if first else "DESC"
-        ends = []
-        for where, column in [("IS NULL", "created_at"), ("IS NOT NULL", "delivered_at")]:
-            row = self.query(
-                f"SELECT {_MSG_FIELDS} FROM messages WHERE session_id=? AND type=? AND author=? "
-                f"AND delivered_at {where} ORDER BY {column} {order}, id {order} LIMIT 1",
-                sid,
-                kind,
-                author,
-            ).first()
-            if row:
-                ends.append(row)
-        return (min if first else max)(ends, key=lambda r: (r["at"], r["id"]), default=None)
+    def message(self, sid, kind, *, author, first=False, _batch: _DetailBatch | None = None):
+        if _batch is not None and (sid, kind, author, first) in _batch.messages:
+            return _batch.messages[(sid, kind, author, first)]
+        batch = _DetailBatch()
+        self._prefetch_messages([sid], ((author, kind),), first=first, batch=batch)
+        return batch.messages[(sid, kind, author, first)]
 
-    def inputs(self, sid):
+    def inputs(self, sid, *, need_goal: bool = True, _batch: _DetailBatch | None = None):
         first = min(
-            (r for a, k in INPUT_TURN_AUTHOR_TYPES if (r := self.message(sid, k, author=a, first=True))),
+            (r for a, k in INPUT_TURN_AUTHOR_TYPES if (r := self.message(sid, k, author=a, first=True, _batch=_batch))),
             key=lambda r: (r["at"], r["id"]),
             default=None,
         )
         parent = None
         if first and first["type"] == "harness" and first["run_id"]:
-            parent = self.conn.exec_driver_sql(
-                "SELECT source_actor FROM agent_runs WHERE id=? AND source_kind='agent'", (first["run_id"],)
-            ).scalar()
+            if _batch is not None and first["run_id"] in _batch.parents:
+                parent = _batch.parents[first["run_id"]]
+            else:
+                parent = self.conn.exec_driver_sql(
+                    "SELECT source_actor FROM agent_runs WHERE id=? AND source_kind='agent'", (first["run_id"],)
+                ).scalar()
         if not first:
             # A newly reserved Session has Run provenance before the delivery ledger
             # has a Message. Do not attribute a subsequent queue entry to its creator.
-            arrivals = [
-                r
-                for status in _LIVE_STATUSES
-                if (
-                    r := self.query(
-                        "SELECT source_actor,source_kind,coalesce(message,prompt) content_text,created_at,id FROM agent_runs "
-                        "WHERE session_id=? AND status=? AND run_type='agent_run' ORDER BY created_at,id LIMIT 1",
-                        sid,
-                        status,
-                    ).first()
+            if _batch is not None and sid in _batch.arrivals:
+                run = _batch.arrivals[sid]
+            else:
+                temp = _DetailBatch()
+                self._prefetch_arrivals([sid], temp)
+                run = temp.arrivals[sid]
+            if run:
+                return (
+                    run["source_actor"] if run["source_kind"] == "agent" else None,
+                    False,
+                    _snippet(run) if need_goal else "",
                 )
-            ]
-            if arrivals:
-                run = min(arrivals, key=lambda r: (r["created_at"], r["id"]))
-                return run["source_actor"] if run["source_kind"] == "agent" else None, False, _snippet(run)
-        choices = [first, self.message(sid, "user", author="user"), self.message(sid, "annotation", author="harness")]
+        if not need_goal:
+            return parent, bool(first and first["type"] == "user"), ""
+        choices = [
+            first,
+            self.message(sid, "user", author="user", _batch=_batch),
+            self.message(sid, "annotation", author="harness", _batch=_batch),
+        ]
         # One assignment per distinct inbound sender, not one row per historical
         # dispatch. Read only timestamps by Message PK, then fetch the winner's body.
         # A queued Message's id predates acceptance; a receipt can change pair.updated_at.
-        assignment = max(
-            self.query(
-                "SELECT m.id,coalesce(m.delivered_at,m.created_at) at FROM session_delegations d "
-                "CROSS JOIN messages m WHERE d.recipient_session_id=? AND m.id=d.message_id",
-                sid,
-            ),
-            key=lambda r: (r["at"], r["id"]),
-            default=None,
-        )
-        if assignment:
-            choices.append(self.query(f"SELECT {_MSG_FIELDS} FROM messages WHERE id=?", assignment["id"]).first())
+        if _batch is not None and sid in _batch.assignments:
+            assignment_msg = _batch.assignments[sid]
+        else:
+            temp = _DetailBatch()
+            self._prefetch_assignments([sid], temp)
+            assignment_msg = temp.assignments[sid]
+        if assignment_msg:
+            choices.append(assignment_msg)
         goal = max((r for r in choices if r), key=lambda r: (r["at"], r["id"]), default=None)
         return parent, bool(first and first["type"] == "user"), _snippet(goal)
 
-    def live_state(self, sid):
+    def live_state(self, sid, *, _batch: _DetailBatch | None = None):
         """A Session-keyed liveness probe, independent of global roster samples."""
-        live = self.query(
-            "SELECT coalesce(started_at,created_at) at FROM session_turns WHERE session_id=? "
-            "AND state in ('starting', 'active') LIMIT 1",
-            sid,
-        ).first()
-        if live:
-            return "running", live["at"]
-        for status in ("running", "processing", "queued", "pending"):
-            run = self.query(
-                "SELECT coalesce(started_at,created_at) at FROM agent_runs WHERE session_id=? "
-                f"AND status=? AND {_TURN_RUN} LIMIT 1",
-                sid,
-                status,
-            ).first()
-            if run:
-                return ("queued" if status in ("queued", "pending") else "running"), run["at"]
-        waiting = self.query(
-            "SELECT created_at FROM session_turns WHERE session_id=? AND state='waiting' LIMIT 1", sid
-        ).first()
-        return ("queued", waiting["created_at"]) if waiting else None
+        if _batch is not None and sid in _batch.live_states:
+            return _batch.live_states[sid]
+        batch = _DetailBatch()
+        self._prefetch_live_states([sid], batch)
+        return batch.live_states[sid]
 
-    def state(self, row):
+    def state(self, row, *, _batch: _DetailBatch | None = None):
         sid = row["id"]
-        if live := self.live_state(sid):
+        if live := self.live_state(sid, _batch=_batch):
             return live
-        turn = self.query(
-            "SELECT terminal_at FROM session_turns WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1", sid
-        ).first()
-        return "idle", (turn and turn["terminal_at"]) or row["last_active_at"] or row["created_at"]
+        if _batch is not None and sid in _batch.latest_turns:
+            terminal_at = _batch.latest_turns[sid]
+        else:
+            turn = self.query(
+                "SELECT terminal_at FROM session_turns WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1", sid
+            ).first()
+            terminal_at = turn and turn["terminal_at"]
+        return "idle", terminal_at or row["last_active_at"] or row["created_at"]
 
-    def own(self, row):
+    def own(self, row, *, _batch: _DetailBatch | None = None):
+        sid = row["id"]
+        if _batch is not None and sid in _batch.own_lines:
+            return _batch.own_lines[sid]
         at = row["who_set_at"]
         start = _instant(at)
         if not row["who_line"] or start is None:
+            if _batch is not None:
+                _batch.own_lines[sid] = None
             return None
         # Include the Turn in progress at set time in elapsed activity, but not
         # as a later Turn. Idle time between Turns never ages out the own line.
-        sid = row["id"]
-        fields = "created_at, started_at, terminal_at, state"
-        before = self.query(
-            f"SELECT {fields} FROM session_turns WHERE session_id=? AND start_receipt_outcome='accepted' AND started_at<=? "
-            "ORDER BY started_at DESC,id DESC LIMIT 1",
-            sid,
-            at,
-        ).first()
-        after = list(
-            self.query(
-                f"SELECT {fields} FROM session_turns WHERE session_id=? AND start_receipt_outcome='accepted' AND started_at>? "
-                "ORDER BY started_at,id LIMIT ?",
-                sid,
-                at,
-                ALL_LIMIT + 1,
-            )
-        )
+        if _batch is not None and sid in _batch.own_turns:
+            before, after = _batch.own_turns[sid]
+        else:
+            temp = _DetailBatch()
+            self._prefetch_own([row], temp)
+            before, after = temp.own_turns[sid]
         elapsed = timedelta()
         for turn in ([before] if before else []) + after:
             began = _instant(turn["started_at"])
             end = _instant(turn["terminal_at"]) or self.now
             if began:
                 elapsed += max(timedelta(), end - max(start, began))
-        return dict(
+        out = dict(
             text=row["who_line"],
             set_at=at,
             age_seconds=_seconds(self.now, at),
@@ -335,82 +842,66 @@ class Roster:
             more_turns=len(after) > ALL_LIMIT,
             possibly_stale=len(after) >= 3 or elapsed >= timedelta(hours=2),
         )
+        if _batch is not None:
+            _batch.own_lines[sid] = out
+        return out
 
-    def tasks(self, sid, *, preview_slots):
+    def tasks(self, sid, *, preview_slots, _batch: _DetailBatch | None = None):
         # A pure command/create-per-run Task need not have a target Session. Search
         # only armed Tasks and apply Harness's owner/legacy-fallback rule in SQL.
-        from sqlalchemy import func, select
-        from storage.background import scheduled_definition_owned_by_session_expression
-        from storage.models import run_definitions as d
+        if _batch is not None and sid in _batch.tasks:
+            return _batch.tasks[sid]
+        temp = _DetailBatch()
+        temp.watches[sid] = [("", "")] * max(0, 2 - preview_slots)
+        self._prefetch_tasks([sid], temp)
+        return temp.tasks[sid]
 
-        stmt = (
-            select(d.c.id, func.substr(d.c.name, 1, 120))
-            .where(
-                d.c.definition_type == "scheduled",
-                d.c.enabled == 1,
-                d.c.deleted_at.is_(None),
-                d.c.retired_at.is_(None),
-                scheduled_definition_owned_by_session_expression(sid),
-            )
-            .limit(COUNT_WINDOW + 1)
-        )
-        names = []
-        for did, name in self.conn.execute(stmt):
-            if not name and len(names) < preview_slots:
-                # Only fetch bodies for displayed message Tasks, never command payloads.
-                body = self.conn.exec_driver_sql(
-                    "SELECT coalesce(nullif(message,''),prompt) FROM run_definitions WHERE id=? "
-                    "AND coalesce(shell_command,'')='' AND coalesce(command_json,'[]')='[]'",
-                    (did,),
-                ).scalar()
-                if body:
-                    name = _cut(_single(normalize_transcript_text(body, {}, render_link_labels=True)), 72)
-            names.append(_single(name or did))
-        return names
-
-    def children(self, sid, *, target=None):
+    def children(self, sid, *, target=None, _batch: _DetailBatch | None = None):
         # If the normal sample overflowed, probe the caller specifically before
         # returning on_caller=False. The display cap is not an absence proof.
-        target_params = (target,) if target is not None else ()
+        if target is None and _batch is not None and sid in _batch.children:
+            return _batch.children[sid]
+        if target is None:
+            temp = _DetailBatch()
+            self._prefetch_children([sid], temp)
+            return temp.children[sid]
         ids = dict.fromkeys(
             r["recipient_session_id"]
             for r in self.query(
                 "SELECT recipient_session_id FROM session_delegations WHERE sender_session_id=? AND state='open' "
-                + ("AND recipient_session_id=? " if target_params else "")
-                + "LIMIT ?",
+                "AND recipient_session_id=? LIMIT ?",
                 sid,
-                *target_params,
+                target,
                 COUNT_WINDOW + 1,
             )
         )
-        for status in _LIVE_STATUSES:
-            if len(ids) > COUNT_WINDOW:
-                break
-            for r in self.query(
-                f"SELECT DISTINCT r.session_id FROM agent_runs r WHERE {_DISPATCH_WAIT} "
-                "AND r.source_actor=? AND r.status=? " + ("AND r.session_id=? " if target_params else "") + "LIMIT ?",
+        if len(ids) <= COUNT_WINDOW:
+            row = self.query(
+                f"SELECT r.session_id FROM agent_runs r WHERE {_DISPATCH_WAIT} "
+                f"AND r.source_actor=? AND r.status IN ({_LIVE_STATUSES_SQL}) AND r.session_id=? LIMIT 1",
                 sid,
-                status,
-                *target_params,
-                COUNT_WINDOW + 1,
-            ):
-                ids[r["session_id"]] = None
-                if len(ids) > COUNT_WINDOW:
-                    break
-        return [sid for sid in ids if not self.hidden(sid)], len(ids) > COUNT_WINDOW
+                target,
+            ).first()
+            if row:
+                ids[row["session_id"]] = None
+        return [c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW
 
-    def detail(self, sid):
+    def detail(self, sid, *, _batch: _DetailBatch | None = None):
+        if _batch is None:
+            _batch = _DetailBatch()
+            self._prefetch_details([sid], _batch)
         row = self.session(sid)
         if not row:
             raise WhoNotFound(f"No Session {sid}.")
-        parent, user_started, goal = self.inputs(sid)
-        state, since = self.state(row)
-        own = self.own(row)
-        reply = self.message(sid, "result", author="agent")
+        own = self.own(row, _batch=_batch)
+        fresh = bool(own and not own["possibly_stale"])
+        parent, user_started, goal = self.inputs(sid, need_goal=not fresh, _batch=_batch)
+        state, since = self.state(row, _batch=_batch)
+        reply = self.message(sid, "result", author="agent", _batch=_batch)
         last = _snippet(reply, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
         goal = goal or title
-        defs = [
+        defs = list(_batch.watches[sid]) if sid in _batch.watches else [
             ("Watch", _single(r["name"] or r["id"]))
             for r in self.query(
                 "SELECT id,substr(name,1,120) name FROM run_definitions WHERE session_id=? AND enabled=1 "
@@ -419,15 +910,15 @@ class Roster:
                 COUNT_WINDOW + 1,
             )
         ]
-        defs.extend(("Task", n) for n in self.tasks(sid, preview_slots=2 - len(defs)))
-        children, more_children = self.children(sid)
+        defs.extend(("Task", n) for n in self.tasks(sid, preview_slots=2 - len(defs), _batch=_batch))
+        children, more_children = self.children(sid, _batch=_batch)
         waits = [f'{kind} "{_cut(name, 80)}"' for kind, name in defs[:2]]
         if len(defs) > 2:
             n, lower = min(len(defs), COUNT_WINDOW) - 2, len(defs) > COUNT_WINDOW
             waits.append(f"+{n}{'+' if lower else ''} more {'Watch/Task' if n == 1 and not lower else 'Watches/Tasks'}")
         if self.caller and more_children and self.caller not in children:
             matches, _ = self.children(sid, target=self.caller)
-            children.extend(matches)
+            children = [*children, *matches]
         preview = children[:3]
         if self.caller in children and self.caller not in preview:
             preview[-1] = self.caller
@@ -440,7 +931,6 @@ class Roster:
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
         )
-        fresh = bool(own and not own["possibly_stale"])
         waits_detail = dict(
             watches=[n for k, n in defs[:2] if k == "Watch"],
             tasks=[n for k, n in defs[:2] if k == "Task"],
@@ -493,9 +983,9 @@ class Roster:
             active_since,
         )
 
-    def bot(self, bot, *, detail, all_rows):
+    def bot(self, bot, *, detail, all_rows, _batch: _DetailBatch | None = None):
         row = self.session(bot.session_id)
-        state, since = self.state(row) if row else ("idle", bot.agent.created_at)
+        state, since = self.state(row, _batch=_batch) if row else ("idle", bot.agent.created_at)
         matters = _matters(bot.directory)
         out = dict(
             handle=bot.handle,
@@ -521,11 +1011,14 @@ class Roster:
                 )
                 ids.extend(sid for _, sid in nlargest(COUNT_WINDOW + 1 - len(ids), peers))
                 more_children = len(ids) > COUNT_WINDOW
+            dispatched_ids = ids[: ALL_LIMIT if all_rows else ROW_LIMIT]
+            detail_batch = _DetailBatch()
+            self._prefetch_details(dispatched_ids, detail_batch)
             out.update(
                 matters=matters[: ALL_LIMIT if all_rows else 4],
                 open_count=min(len(ids), COUNT_WINDOW),
                 open_count_is_lower_bound=more_children,
-                dispatched=[self.detail(i) for i in ids[: ALL_LIMIT if all_rows else ROW_LIMIT] if self.session(i)],
+                dispatched=[self.detail(i, _batch=detail_batch) for i in dispatched_ids if self.session(i)],
             )
         return out
 
@@ -553,14 +1046,6 @@ class Roster:
         }
         recent = set(activity)
 
-        def active_at(sid):
-            if sid not in activity:
-                activity[sid] = self.conn.exec_driver_sql(
-                    "SELECT coalesce(last_active_at,created_at) FROM agent_sessions WHERE id=? AND status='active'",
-                    (sid,),
-                ).scalar()
-            return activity[sid]
-
         live = set()
         # Match the live-only partial indexes; terminal history is never visited.
         for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
@@ -582,7 +1067,9 @@ class Roster:
                 )
             )
         yours = set()
-        if self.caller and (caller := self.session(self.caller)):
+        batch = _DetailBatch()
+        caller = self.session(self.caller) if self.caller else None
+        if self.caller and caller:
             if caller["project_id"]:
                 for r in self.query(
                     "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' "
@@ -614,38 +1101,49 @@ class Roster:
             )
             # Acceptance can lag dispatch. Stream only this recipient's live
             # Agent Runs, deduplicating senders with its already-open pairs.
-            for status in _LIVE_STATUSES:
-                yours.update(
-                    r["source_actor"]
-                    for r in self.query(
-                        f"SELECT r.source_actor FROM agent_runs r INDEXED BY ix_who_runs_incoming "
-                        f"WHERE r.session_id=? AND r.status=? AND {_DISPATCH_WAIT}",
-                        self.caller,
-                        status,
-                    )
+            yours.update(
+                r["source_actor"]
+                for r in self.query(
+                    "SELECT r.source_actor FROM agent_runs r INDEXED BY ix_who_runs_incoming "
+                    f"WHERE r.session_id=? AND r.status IN ({_LIVE_STATUSES_SQL}) AND {_DISPATCH_WAIT}",
+                    self.caller,
                 )
+            )
+        self._prefetch_active_at(activity, (yours | live) - set(activity))
+        if self.caller and caller:
             # A global live sample can be full of unrelated work. Recent peers
             # already qualify; older peers need a keyed check, never a history read.
-            for sid in yours - live:
-                at = active_at(sid)
-                if at and at < cutoff and self.live_state(sid):
-                    live.add(sid)
+            old_yours = [sid for sid in yours - live if (at := activity.get(sid)) and at < cutoff]
+            if old_yours:
+                self._prefetch_live_states(old_yours, batch)
+                for sid in old_yours:
+                    if batch.live_states.get(sid):
+                        live.add(sid)
         excluded = set(self.bots) | {sid for sid in recent | live | yours if self.hidden(sid)}
         excluded.add(self.caller)
-        sections = {"yours": [], "live": [], "recent": []}
+        section_ids = {"yours": [], "live": [], "recent": []}
         seen = set(excluded)
         for group, ids in [("yours", yours), ("live", live), ("recent", recent if all_rows else [])]:
             ranked = sorted(
-                ((at, sid) for sid in set(ids) - seen if (at := active_at(sid)) and (sid in live or at >= cutoff)),
+                ((at, sid) for sid in set(ids) - seen if (at := activity.get(sid)) and (sid in live or at >= cutoff)),
                 reverse=True,
             )[:cap]
-            sections[group] = [self.detail(sid) for _, sid in ranked]
-            seen.update(sid for _, sid in ranked)
+            section_ids[group] = [sid for _, sid in ranked]
+            seen.update(section_ids[group])
             cap -= len(ranked)
             if not cap:
                 break
+        winner_sids = [sid for group in ("yours", "live", "recent") for sid in section_ids[group]]
+        bot_sids = [b.session_id for b in self.bots.values()]
+        self._prefetch_sessions([*winner_sids, *bot_sids])
+        self._prefetch_states(
+            [sid for sid in [*winner_sids, *bot_sids] if not self.hidden(sid) and self._sessions.get(sid)],
+            batch,
+        )
+        self._prefetch_details(winner_sids, batch)
+        sections = {group: [self.detail(sid, _batch=batch) for sid in sids] for group, sids in section_ids.items()}
         return dict(
-            bots=[self.bot(b, detail=False, all_rows=False) for b in self.bots.values()],
+            bots=[self.bot(b, detail=False, all_rows=False, _batch=batch) for b in self.bots.values()],
             sessions=sections,
             remaining=len(set(recent) - seen),
             remaining_is_lower_bound=len(recent) > COUNT_WINDOW,

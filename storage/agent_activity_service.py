@@ -41,18 +41,25 @@ are exactly the ones covered.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import bindparam, func, select, text
+from sqlalchemy import and_, bindparam, case, func, or_, select, text
 
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import AssistantMessage, message_from_dict
 from core.hosted_activity import native_activities
 from core.backend_failure import is_backend_failure_notification
-from core.tool_activity import ACTIVITY_FIELDS, SOURCE_KEY, linked_step
+from core.tool_activity import (
+    ACTIVITY_FIELDS,
+    SOURCE_KEY,
+    linked_step,
+    object_value,
+    project_response_summary,
+)
 from storage import agent_events_service, messages_service, tool_activity_service
-from storage.models import messages, session_turns
+from storage.db import try_read_index
+from storage.models import agent_events, messages, session_turns
 from vibe.message_types import (
     PROMOTED_FROM_KEY,
     PROMOTED_FROM_TYPES,
@@ -97,6 +104,11 @@ _ACTIVITY_TYPES = tuple(
     message_type
     for message_type in types_with("activityRole")
     if spec_for(message_type)["activityRole"] == "activity"
+)
+_TURN_START_TYPES = frozenset(
+    message_type
+    for message_type in types_with("activityRole")
+    if spec_for(message_type)["activityRole"] == "turn_start"
 )
 _RELEVANT_MESSAGE_TYPES = (
     *_TRANSCRIPT_ACTIVITY_TYPES,
@@ -322,6 +334,650 @@ def _project_native_traces(
     return result
 
 
+_EVENT_TAIL_INDEX = "ix_agent_events_session_type_created_id"
+_MESSAGE_PK_INDEX = "sqlite_autoindex_messages_1"
+# Safety margin subtracted from the window's oldest timestamp when bounding the
+# indexed agent_events range scan so same-second truncation or minor clock skew
+# between a message and its precedes_message_id / legacy_message_id trace never
+# omits an in-window event.
+_EVENT_CUTOFF_MARGIN_SECONDS = 60
+
+
+def _is_utc_iso_timestamp(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) < 20:
+        return False
+    return (value.endswith("Z") or value.endswith("+00:00")) and value[4] == "-" and value[10] == "T"
+
+
+def _event_window_cutoff(
+    oldest_msg_sort: Optional[int],
+    min_msg_ts: Optional[datetime],
+    all_utc_iso: bool,
+) -> Optional[str]:
+    """Return a conservative lexical ``created_at >=`` lower bound for UTC ISO windows.
+
+    Using ``YYYY-MM-DDTHH:MM:SS`` (without a trailing ``Z`` or ``+00:00``) sorts
+    strictly before every ISO-8601 UTC representation at or after that second.
+    Non-ISO or non-UTC test timestamps disable the bound so legacy/synthetic
+    rows keep unbounded scan behavior.
+    """
+    if oldest_msg_sort is None or oldest_msg_sort <= 0 or not all_utc_iso or min_msg_ts is None:
+        return None
+    try:
+        oldest_sort_dt = datetime.fromtimestamp(oldest_msg_sort / 1_000_000, tz=timezone.utc)
+        cutoff_dt = min(oldest_sort_dt, min_msg_ts) - timedelta(seconds=_EVENT_CUTOFF_MARGIN_SECONDS)
+        return cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _is_response_before_window(response_id: str, oldest_msg_sort: int) -> bool:
+    """Whether ``response_id`` carries a decoded clock strictly before ``oldest_msg_sort``."""
+    if len(response_id) >= 19 and response_id[3] == "_":
+        try:
+            return int(response_id[4:19], 16) < oldest_msg_sort
+        except ValueError:
+            return False
+    return False
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw or raw == "{}":
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _accepted_delivery_roles(conn, message_ids: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    accepted_roles: dict[str, dict[str, Any]] = {}
+    if not message_ids:
+        return accepted_roles
+    # This is a retained-message lookup, not a recovery-state lookup. Even
+    # with ANALYZE, SQLite can choose recovery_owner(state=?) for a 500-id IN
+    # list and walk every accepted Delivery in the database. Pin the keyed
+    # seek to the existing 0067 index; the IN predicate implies its partial
+    # message_id IS NOT NULL condition. Schema-compatible readers retain it.
+    rows = conn.execute(
+        text("""
+            SELECT message_deliveries.message_id,
+                   message_deliveries.id AS delivery_id,
+                   message_deliveries.materialized_at,
+                   session_turns.id AS turn_id,
+                   session_turns.initial_delivery_id,
+                   session_turns.started_at,
+                   session_turns.created_at AS turn_created_at
+            FROM message_deliveries INDEXED BY ix_message_deliveries_message
+            JOIN session_turns ON session_turns.id = message_deliveries.turn_id
+            WHERE message_deliveries.state = 'accepted'
+              AND message_deliveries.message_id IN :message_ids
+        """).bindparams(bindparam("message_ids", expanding=True)),
+        {"message_ids": message_ids},
+    ).mappings()
+    for row in rows:
+        if row["message_id"] is None:
+            continue
+        key = str(row["message_id"])
+        candidate = dict(row)
+        current = accepted_roles.get(key)
+        if current is None or candidate["delivery_id"] == candidate["initial_delivery_id"]:
+            accepted_roles[key] = candidate
+    return accepted_roles
+
+
+def _classify_message_item(
+    *,
+    row_id: Any,
+    mtype: Any,
+    author: Any,
+    created_at: Optional[str],
+    metadata: dict[str, Any],
+    text_value: Any,
+    accepted_role: Optional[dict[str, Any]],
+    include_text: bool,
+    content: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    activity_role = _activity_role(mtype, metadata)
+    if _is_terminal(mtype, author, metadata):
+        kind = "terminal"
+    elif is_detached_completion(
+        mtype if isinstance(mtype, str) else "",
+        metadata,
+    ):
+        kind = "detached_completion"
+    elif activity_role == "turn_start":
+        kind = (
+            "turn_start"
+            if accepted_role is None
+            or accepted_role["delivery_id"]
+            == accepted_role["initial_delivery_id"]
+            else "ignore"
+        )
+    elif activity_role == "activity":
+        # A row with no text (a response that only called tools, or a hidden silent
+        # final) shows nothing; other backends never persist one.
+        kind = "activity" if str(text_value or "").strip() else "ignore"
+    elif activity_role in {"boundary", "reply"}:
+        # A reply closes the activity before it, like a phase boundary; the
+        # Turn ends at its durable Turn row or the IM silent marker.
+        kind = "boundary"
+    else:
+        kind = "ignore"
+    effective_created_at = created_at
+    if kind == "turn_start" and accepted_role is not None:
+        effective_created_at = (
+            accepted_role.get("started_at")
+            or accepted_role.get("materialized_at")
+            or accepted_role.get("turn_created_at")
+            or effective_created_at
+        )
+    mts = _parse_ts(effective_created_at)
+    return {
+        "ts": mts,
+        "sort": (
+            int(mts.timestamp() * 1_000_000)
+            if accepted_role is not None and kind == "turn_start"
+            else _emit_micros(row_id, mts)
+        ),
+        "rank": _PHASE_RANK[kind],
+        "created_at": effective_created_at,
+        "kind": kind,
+        "id": row_id,
+        "mtype": mtype,
+        "turn_id": str(
+            metadata.get("turn_id")
+            or (accepted_role or {}).get("turn_id")
+            or ""
+        ).strip()
+        or None,
+        "is_transcript": bool(
+            spec_for(mtype if isinstance(mtype, str) else "")["transcript"]
+        ),
+        "row_kind": "assistant",
+        "text": text_value if include_text else None,
+        # An intermediate assistant message is rendered through Activity,
+        # not ``MessageRow``, so its citation sidecar has to travel with
+        # the row or the badge the transcript would draw degrades to the
+        # plain domain link here (see ``core.citations``).
+        "citations": (
+            (content or {}).get("citations") if include_text else None
+        ),
+        "references": (
+            (content or {}).get("references") if include_text else None
+        ),
+        # The silent marker is a terminal that is INVISIBLE in the transcript,
+        # so a group closing on it must anchor to the (visible) turn trigger
+        # rather than the marker itself; ``terminal_status`` is resolved here so
+        # ``notify`` failure/normal is decided with its metadata in hand.
+        "is_silent": False,
+        "terminal_status": (
+            _terminal_status(mtype, metadata)
+            if kind in {"boundary", "detached_completion", "terminal"}
+            else None
+        ),
+    }
+
+
+def _terminal_turn_items(conn, session_id: str) -> list[dict[str, Any]]:
+    terminal_items: list[dict[str, Any]] = []
+    for turn in conn.execute(
+        select(
+            session_turns.c.id,
+            session_turns.c.terminal_outcome,
+            session_turns.c.terminal_at,
+        )
+        .where(session_turns.c.session_id == session_id)
+        .where(session_turns.c.state == "terminal")
+        .where(session_turns.c.terminal_outcome != "not_written")
+        .where(session_turns.c.terminal_at.is_not(None))
+        # The Session's latest Turns in index order (``ix_session_turns_session_created``):
+        # a Session runs its Turns one at a time, so the latest created are the latest
+        # ended, and the scan stops at the window instead of sorting the whole history.
+        # The timeline is sorted by each terminal's own time below.
+        .order_by(
+            session_turns.c.created_at.desc(),
+            session_turns.c.id.desc(),
+        )
+        .limit(MESSAGE_SCAN_LIMIT)
+    ).mappings():
+        terminal_ts = _parse_ts(turn["terminal_at"])
+        terminal_items.append(
+            {
+                "ts": terminal_ts,
+                "sort": int(terminal_ts.timestamp() * 1_000_000),
+                "rank": _PHASE_RANK["terminal"],
+                "created_at": turn["terminal_at"],
+                "kind": "terminal",
+                "id": f"turn-terminal:{turn['id']}",
+                "mtype": "turn_terminal",
+                "turn_id": str(turn["id"] or "").strip() or None,
+                "row_kind": "turn_terminal",
+                "text": None,
+                "is_silent": True,
+                "terminal_status": _outcome_status(turn["terminal_outcome"]),
+            }
+        )
+    return terminal_items
+
+
+def _summary_event_rows(
+    conn,
+    session_id: str,
+    *,
+    limit: int,
+    min_created_at: Optional[str],
+) -> list[dict[str, Any]]:
+    """Bounded, minimal-column read of ``tool_call`` + ``silent_terminal`` events."""
+    cutoff_clause = "AND created_at >= :cutoff" if min_created_at is not None else ""
+    params: dict[str, Any] = {"sid": session_id, "limit": limit}
+    if min_created_at is not None:
+        params["cutoff"] = min_created_at
+    outer_select = """
+        SELECT id, event_type, turn_id, created_at, metadata_json,
+               CASE WHEN content_json LIKE '%"activity"%'
+                         AND json_valid(content_json) = 1
+                         AND json_type(content_json, '$.activity.order_micros') = 'integer'
+                    THEN json_extract(content_json, '$.activity.order_micros') END AS order_micros,
+               CASE WHEN content_json LIKE '%"activity"%'
+                         AND json_valid(content_json) = 1
+                         AND json_type(content_json, '$.activity.order_index') = 'integer'
+                    THEN json_extract(content_json, '$.activity.order_index') END AS order_index,
+               CASE WHEN content_json LIKE '%"hosted"%'
+                         AND content_json LIKE '%"pending"%'
+                         AND json_valid(content_json) = 1
+                         AND json_extract(content_json, '$.hosted.mode') = 'native'
+                         AND json_extract(content_json, '$.hosted.status') = 'pending'
+                    THEN json_array(
+                        json_extract(content_json, '$.hosted.response_id'),
+                        json_extract(content_json, '$.hosted.call_id')
+                    ) END AS pending_native_json
+        FROM (
+    """
+    hinted_sql = text(f"""
+        {outer_select}
+            SELECT id, event_type, turn_id, created_at, metadata_json, content_json
+            FROM agent_events INDEXED BY {_EVENT_TAIL_INDEX}
+            WHERE session_id = :sid AND event_type = 'tool_call' {cutoff_clause}
+            UNION ALL
+            SELECT id, event_type, turn_id, created_at, metadata_json, content_json
+            FROM agent_events INDEXED BY {_EVENT_TAIL_INDEX}
+            WHERE session_id = :sid AND event_type = 'silent_terminal' {cutoff_clause}
+            ORDER BY created_at DESC, id DESC LIMIT :limit
+        )
+    """)
+    with conn.begin_nested():
+        with try_read_index(_EVENT_TAIL_INDEX):
+            rows = [dict(row) for row in conn.execute(hinted_sql, params).mappings().all()]
+            rows.reverse()
+            return rows
+        fallback = (
+            select(
+                agent_events.c.id,
+                agent_events.c.event_type,
+                agent_events.c.turn_id,
+                agent_events.c.created_at,
+                agent_events.c.metadata_json,
+                case(
+                    (
+                        and_(
+                            agent_events.c.content_json.like('%"activity"%'),
+                            func.json_valid(agent_events.c.content_json) == 1,
+                            func.json_type(agent_events.c.content_json, "$.activity.order_micros") == "integer",
+                        ),
+                        func.json_extract(agent_events.c.content_json, "$.activity.order_micros"),
+                    ),
+                    else_=None,
+                ).label("order_micros"),
+                case(
+                    (
+                        and_(
+                            agent_events.c.content_json.like('%"activity"%'),
+                            func.json_valid(agent_events.c.content_json) == 1,
+                            func.json_type(agent_events.c.content_json, "$.activity.order_index") == "integer",
+                        ),
+                        func.json_extract(agent_events.c.content_json, "$.activity.order_index"),
+                    ),
+                    else_=None,
+                ).label("order_index"),
+                case(
+                    (
+                        and_(
+                            agent_events.c.content_json.like('%"hosted"%'),
+                            agent_events.c.content_json.like('%"pending"%'),
+                            func.json_valid(agent_events.c.content_json) == 1,
+                            func.json_extract(agent_events.c.content_json, "$.hosted.mode") == "native",
+                            func.json_extract(agent_events.c.content_json, "$.hosted.status") == "pending",
+                        ),
+                        func.json_array(
+                            func.json_extract(agent_events.c.content_json, "$.hosted.response_id"),
+                            func.json_extract(agent_events.c.content_json, "$.hosted.call_id"),
+                        ),
+                    ),
+                    else_=None,
+                ).label("pending_native_json"),
+            )
+            .where(agent_events.c.session_id == session_id)
+            .where(agent_events.c.event_type.in_(("tool_call", "silent_terminal")))
+            .order_by(agent_events.c.created_at.desc(), agent_events.c.id.desc())
+            .limit(limit)
+        )
+        if min_created_at is not None:
+            fallback = fallback.where(agent_events.c.created_at >= min_created_at)
+        rows = [dict(row) for row in conn.execute(fallback).mappings().all()]
+    rows.reverse()
+    return rows
+
+
+def _extra_summary_responses(conn, session_id: str, response_ids: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Fetch only linked responses outside the message tail window for summary dedup."""
+    hinted_sql = text(f"""
+        SELECT id, created_at, context_seq, metadata_json,
+               CASE WHEN context_seq IS NOT NULL
+                         AND metadata_json LIKE '%"tool_projection"%'
+                         AND (content_json LIKE '%"tool_call"%' OR content_json LIKE '%"hosted_tool"%')
+                         AND json_valid(metadata_json) = 1
+                         AND json_extract(metadata_json, '$.tool_projection.version') = 1
+                         AND json_extract(metadata_json, '$.tool_projection.backend') = 'vibey'
+                         AND json_valid(content_json) = 1
+                    THEN json_extract(content_json, '$.model.message') END AS model_message_json
+        FROM messages INDEXED BY {_MESSAGE_PK_INDEX}
+        WHERE id IN :ids AND session_id = :session AND context_seq IS NOT NULL
+    """).bindparams(bindparam("ids", expanding=True))
+    with conn.begin_nested():
+        with try_read_index(_MESSAGE_PK_INDEX):
+            return [dict(row) for row in conn.execute(hinted_sql, {"ids": response_ids, "session": session_id}).mappings().all()]
+        fallback = select(
+            messages.c.id,
+            messages.c.created_at,
+            messages.c.context_seq,
+            messages.c.metadata_json,
+            case(
+                (
+                    and_(
+                        messages.c.context_seq.is_not(None),
+                        messages.c.metadata_json.like('%"tool_projection"%'),
+                        or_(
+                            messages.c.content_json.like('%"tool_call"%'),
+                            messages.c.content_json.like('%"hosted_tool"%'),
+                        ),
+                        func.json_valid(messages.c.metadata_json) == 1,
+                        func.json_extract(messages.c.metadata_json, "$.tool_projection.version") == 1,
+                        func.json_extract(messages.c.metadata_json, "$.tool_projection.backend") == "vibey",
+                        func.json_valid(messages.c.content_json) == 1,
+                    ),
+                    func.json_extract(messages.c.content_json, "$.model.message"),
+                ),
+                else_=None,
+            ).label("model_message_json"),
+        ).where(
+            messages.c.session_id == session_id,
+            messages.c.id.in_(response_ids),
+            messages.c.context_seq.is_not(None),
+        )
+        return [dict(row) for row in conn.execute(fallback).mappings().all()]
+
+
+def _timeline_summary(conn, session_id: str) -> list[dict[str, Any]]:
+    """Fast, stateless summary timeline for ``list_turn_groups`` (no text/result hydration).
+
+    Produces the exact same group chronology, identities, step counts, anchors,
+    and timestamps as ``_timeline(..., include_text=True)`` while projecting only
+    the columns and responses inside the retained window (typically 4 SQL queries).
+    """
+    effective_limit = min(max(int(MESSAGE_SCAN_LIMIT), 1), 500)
+    order_value = messages_service.transcript_order_value()
+    msg_stmt = (
+        select(
+            messages.c.id,
+            messages.c.type,
+            messages.c.author,
+            messages.c.created_at,
+            messages.c.content_text,
+            messages.c.metadata_json,
+            messages.c.context_seq,
+            case(
+                (
+                    and_(
+                        or_(messages.c.content_text.is_(None), messages.c.content_text == ""),
+                        messages.c.type.in_(_ACTIVITY_TYPES),
+                        func.json_valid(messages.c.content_json) == 1,
+                    ),
+                    func.json_extract(messages.c.content_json, "$.text"),
+                ),
+                else_=None,
+            ).label("fallback_text"),
+            case(
+                (
+                    and_(
+                        messages.c.context_seq.is_not(None),
+                        messages.c.metadata_json.like('%"tool_projection"%'),
+                        or_(
+                            messages.c.content_json.like('%"tool_call"%'),
+                            messages.c.content_json.like('%"hosted_tool"%'),
+                        ),
+                        func.json_valid(messages.c.metadata_json) == 1,
+                        func.json_extract(messages.c.metadata_json, "$.tool_projection.version") == 1,
+                        func.json_extract(messages.c.metadata_json, "$.tool_projection.backend") == "vibey",
+                        func.json_valid(messages.c.content_json) == 1,
+                    ),
+                    func.json_extract(messages.c.content_json, "$.model.message"),
+                ),
+                else_=None,
+            ).label("model_message_json"),
+        )
+        .where(messages.c.session_id == session_id)
+        .where(messages.c.type.in_(_RELEVANT_MESSAGE_TYPES))
+        .order_by(order_value.desc(), messages.c.id.desc())
+        .limit(effective_limit)
+    )
+    msg_rows = list(conn.execute(msg_stmt).mappings().all())
+    msg_rows.reverse()
+
+    message_ids = tuple(str(row["id"]) for row in msg_rows if row["id"] is not None)
+    turn_start_message_ids = tuple(
+        str(row["id"])
+        for row in msg_rows
+        if row["id"] is not None and row["type"] in _TURN_START_TYPES
+    )
+    accepted_roles = _accepted_delivery_roles(conn, turn_start_message_ids)
+
+    items: list[dict[str, Any]] = []
+    projected_steps: list[dict[str, Any]] = []
+    msg_id_set = set(message_ids)
+    all_utc_iso = bool(msg_rows)
+    min_msg_ts: Optional[datetime] = None
+
+    for row in msg_rows:
+        row_id = row["id"]
+        metadata = _parse_json_dict(row["metadata_json"])
+        if row["model_message_json"] is not None:
+            projected_steps.extend(
+                project_response_summary(
+                    row_id=str(row_id),
+                    created_at=row["created_at"],
+                    context_seq=row["context_seq"],
+                    metadata=metadata,
+                    model_message_raw=row["model_message_json"],
+                )
+            )
+        if all_utc_iso and not _is_utc_iso_timestamp(row["created_at"]):
+            all_utc_iso = False
+        accepted_role = accepted_roles.get(str(row_id or ""))
+        item = _classify_message_item(
+            row_id=row_id,
+            mtype=row["type"],
+            author=row["author"],
+            created_at=row["created_at"],
+            metadata=metadata,
+            text_value=row["content_text"] or row["fallback_text"] or "",
+            accepted_role=accepted_role,
+            include_text=False,
+        )
+        if all_utc_iso and not _is_utc_iso_timestamp(item["created_at"]):
+            all_utc_iso = False
+        if min_msg_ts is None or item["ts"] < min_msg_ts:
+            min_msg_ts = item["ts"]
+        items.append(item)
+
+    oldest_msg_sort = min((item["sort"] for item in items), default=None)
+    events_cutoff = _event_window_cutoff(oldest_msg_sort, min_msg_ts, all_utc_iso)
+    ev_rows = _summary_event_rows(
+        conn,
+        session_id,
+        limit=EVENT_SCAN_LIMIT,
+        min_created_at=events_cutoff,
+    )
+
+    pending_candidates: dict[str, tuple[str, Any]] = {}
+    in_window_events: list[tuple[dict[str, Any], dict[str, Any], datetime, int]] = []
+    candidate_extra_links: list[tuple[str, str]] = []
+
+    for ev in ev_rows:
+        ev_meta = _parse_json_dict(ev["metadata_json"])
+        ets = _parse_ts(ev["created_at"])
+        precedes = ev_meta.get("precedes_message_id")
+        if isinstance(precedes, str) and precedes:
+            anchor = _emit_micros(precedes, ets)
+        else:
+            legacy_mid = ev_meta.get("legacy_message_id")
+            anchor = _emit_micros(str(legacy_mid) if legacy_mid else ev["id"], ets)
+
+        in_window = oldest_msg_sort is None or anchor >= oldest_msg_sort
+        if ev["pending_native_json"] is not None and in_window:
+            try:
+                p_resp, p_call = json.loads(ev["pending_native_json"])
+            except (TypeError, ValueError):
+                p_resp, p_call = None, None
+            resp_id = p_resp or precedes
+            if isinstance(resp_id, str) and resp_id:
+                pending_candidates[ev["id"]] = (resp_id, p_call)
+
+        if linked_step(ev_meta) is not None:
+            rid = ev_meta[SOURCE_KEY]["response_id"]
+            if rid not in msg_id_set and (
+                in_window
+                or oldest_msg_sort is None
+                or not _is_response_before_window(rid, oldest_msg_sort)
+            ):
+                candidate_extra_links.append((ev["id"], rid))
+
+        if in_window:
+            in_window_events.append((ev, ev_meta, ets, anchor))
+
+    deferred_native: set[tuple[str, Any]] = set()
+    if pending_candidates:
+        owner_ids = {owner for owner, _ in pending_candidates.values()}
+        for row_id, owner_session, raw in conn.execute(
+            select(messages.c.id, messages.c.session_id, messages.c.content_json)
+            .where(messages.c.id.in_(owner_ids))
+        ):
+            if owner_session != session_id:
+                continue
+            try:
+                message = message_from_dict(json.loads(raw or "{}")["model"]["message"])
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if isinstance(message, AssistantMessage):
+                deferred_native.update((row_id, call_id) for call_id in pending_hosted(message))
+
+    extra_response_ids = {
+        rid
+        for ev_id, rid in candidate_extra_links
+        if pending_candidates.get(ev_id) not in deferred_native
+    }
+    if extra_response_ids:
+        for erow in _extra_summary_responses(conn, session_id, tuple(extra_response_ids)):
+            if erow["model_message_json"] is None:
+                continue
+            projected_steps.extend(
+                project_response_summary(
+                    row_id=str(erow["id"]),
+                    created_at=erow["created_at"],
+                    context_seq=erow["context_seq"],
+                    metadata=object_value(erow["metadata_json"]),
+                    model_message_raw=erow["model_message_json"],
+                )
+            )
+
+    projected_ids = {step["id"] for step in projected_steps}
+
+    for ev, ev_meta, ets, anchor in in_window_events:
+        if pending_candidates.get(ev["id"]) in deferred_native:
+            continue
+        if linked_step(ev_meta) in projected_ids:
+            continue
+        if isinstance(ev["order_micros"], int):
+            event_sort = ev["order_micros"]
+        else:
+            precedes = ev_meta.get("precedes_message_id")
+            event_sort = anchor - 1 if isinstance(precedes, str) and precedes else anchor
+
+        if ev["event_type"] == "silent_terminal":
+            items.append(
+                {
+                    "ts": ets,
+                    "sort": event_sort,
+                    "rank": _PHASE_RANK["terminal"],
+                    "created_at": ev["created_at"],
+                    "kind": "terminal",
+                    "id": ev["id"],
+                    "mtype": "silent_terminal",
+                    "turn_id": str(ev["turn_id"] or "").strip() or None,
+                    "row_kind": "turn_terminal",
+                    "text": None,
+                    "is_silent": True,
+                    "terminal_status": _outcome_status(ev_meta.get("terminal_outcome")),
+                }
+            )
+            continue
+
+        item: dict[str, Any] = {
+            "ts": ets,
+            "sort": event_sort,
+            "rank": _PHASE_RANK["activity"],
+            "created_at": ev["created_at"],
+            "kind": "activity",
+            "id": ev["id"],
+            "mtype": "tool_call",
+            "turn_id": str(ev["turn_id"] or "").strip() or None,
+            "row_kind": "tool_call",
+            "text": None,
+            "hosted": None,
+        }
+        if ev["order_index"] is not None:
+            item["order_index"] = ev["order_index"]
+        items.append(item)
+
+    for step in projected_steps:
+        ets = _parse_ts(step["created_at"])
+        if oldest_msg_sort is not None and _emit_micros(step["response_id"], ets) < oldest_msg_sort:
+            continue
+        items.append(
+            {
+                "ts": ets,
+                "sort": step["order_micros"],
+                "rank": _PHASE_RANK["activity"],
+                "created_at": step["created_at"],
+                "kind": "activity",
+                "id": step["id"],
+                "mtype": "tool_call",
+                "turn_id": str(step["turn_id"] or "").strip() or None,
+                "row_kind": "tool_call",
+                "text": None,
+                "hosted": None,
+                "order_index": step["order_index"],
+            }
+        )
+
+    items.extend(_terminal_turn_items(conn, session_id))
+    items.sort(key=lambda item: (item["sort"], item["rank"], item.get("order_index", 0), item["id"]))
+    return items
+
+
 def _timeline(
     conn,
     session_id: str,
@@ -332,6 +988,8 @@ def _timeline(
     """Merge the recent tail of relevant messages + tool-call events into one
     chronologically-ordered list of classified items, projecting marked canonical
     tool calls and retaining legacy/non-Vibey trace readers."""
+    if not include_text and authorization_context is None:
+        return _timeline_summary(conn, session_id)
     msgs = messages_service.list_session_messages(
         conn,
         session_id=session_id,
@@ -340,148 +998,34 @@ def _timeline(
         types=_RELEVANT_MESSAGE_TYPES,
         authorization_context=authorization_context,
     )["messages"]
-    events = agent_events_service.list_session_events(
-        conn,
-        session_id=session_id,
-        event_types=("tool_call", "silent_terminal"),
-        limit=EVENT_SCAN_LIMIT,
-        newest_first=True,
-    )
-    events = _project_native_traces(conn, session_id, events, tuple(str(msg["id"]) for msg in msgs))
-    projection_ids = {str(msg["id"]) for msg in msgs}
-    # Validate bounded transitional aliases even when their source just fell out
-    # of the message window. Otherwise a late physical trace would reappear with
-    # an evt_ identity here and disappear again when that redundant row expires.
-    projection_ids.update(
-        event["metadata"][SOURCE_KEY]["response_id"] for event in events if linked_step(event.get("metadata"))
-    )
-    events = tool_activity_service.merge_steps(events, tool_activity_service.response_steps(
-        conn, session_id=session_id, response_ids=projection_ids,
-    ))
     message_ids = tuple(
         str(message["id"])
         for message in msgs
         if message.get("id") is not None
     )
-    accepted_roles: dict[str, dict[str, Any]] = {}
-    if message_ids:
-        # This is a retained-message lookup, not a recovery-state lookup. Even
-        # with ANALYZE, SQLite can choose recovery_owner(state=?) for a 500-id IN
-        # list and walk every accepted Delivery in the database. Pin the keyed
-        # seek to the existing 0067 index; the IN predicate implies its partial
-        # message_id IS NOT NULL condition. Schema-compatible readers retain it.
-        rows = conn.execute(
-            text("""
-                SELECT message_deliveries.message_id,
-                       message_deliveries.id AS delivery_id,
-                       message_deliveries.materialized_at,
-                       session_turns.id AS turn_id,
-                       session_turns.initial_delivery_id,
-                       session_turns.started_at,
-                       session_turns.created_at AS turn_created_at
-                FROM message_deliveries INDEXED BY ix_message_deliveries_message
-                JOIN session_turns ON session_turns.id = message_deliveries.turn_id
-                WHERE message_deliveries.state = 'accepted'
-                  AND message_deliveries.message_id IN :message_ids
-            """).bindparams(bindparam("message_ids", expanding=True)),
-            {"message_ids": message_ids},
-        ).mappings()
-        for row in rows:
-            if row["message_id"] is None:
-                continue
-            key = str(row["message_id"])
-            candidate = dict(row)
-            current = accepted_roles.get(key)
-            if current is None or candidate["delivery_id"] == candidate["initial_delivery_id"]:
-                accepted_roles[key] = candidate
+    turn_start_message_ids = tuple(
+        str(message["id"])
+        for message in msgs
+        if message.get("id") is not None and message.get("type") in _TURN_START_TYPES
+    )
+    accepted_roles = _accepted_delivery_roles(conn, turn_start_message_ids)
 
     items: list[dict[str, Any]] = []
     for msg in msgs:
-        mtype = msg.get("type")
-        author = msg.get("author")
-        metadata = msg.get("metadata") or {}
-        activity_role = _activity_role(mtype, metadata)
-        accepted_role = accepted_roles.get(str(msg.get("id") or ""))
-        if _is_terminal(mtype, author, metadata):
-            kind = "terminal"
-        elif is_detached_completion(
-            mtype if isinstance(mtype, str) else "",
-            metadata,
-        ):
-            kind = "detached_completion"
-        elif activity_role == "turn_start":
-            kind = (
-                "turn_start"
-                if accepted_role is None
-                or accepted_role["delivery_id"]
-                == accepted_role["initial_delivery_id"]
-                else "ignore"
-            )
-        elif activity_role == "activity":
-            # A row with no text (a response that only called tools, or a hidden silent
-            # final) shows nothing; other backends never persist one.
-            kind = "activity" if str(msg.get("text") or "").strip() else "ignore"
-        elif activity_role in {"boundary", "reply"}:
-            # A reply closes the activity before it, like a phase boundary; the
-            # Turn ends at its durable Turn row or the IM silent marker.
-            kind = "boundary"
-        else:
-            kind = "ignore"
-        created_at = msg.get("created_at")
-        if kind == "turn_start" and accepted_role is not None:
-            created_at = (
-                accepted_role.get("started_at")
-                or accepted_role.get("materialized_at")
-                or accepted_role.get("turn_created_at")
-                or created_at
-            )
-        mts = _parse_ts(created_at)
         items.append(
-            {
-                "ts": mts,
-                "sort": (
-                    int(mts.timestamp() * 1_000_000)
-                    if accepted_role is not None and kind == "turn_start"
-                    else _emit_micros(msg.get("id"), mts)
-                ),
-                "rank": _PHASE_RANK[kind],
-                "created_at": created_at,
-                "kind": kind,
-                "id": msg.get("id"),
-                "mtype": mtype,
-                "turn_id": str(
-                    metadata.get("turn_id")
-                    or (accepted_role or {}).get("turn_id")
-                    or ""
-                ).strip()
-                or None,
-                "is_transcript": bool(
-                    spec_for(mtype if isinstance(mtype, str) else "")["transcript"]
-                ),
-                "row_kind": "assistant",
-                "text": msg.get("text") if include_text else None,
-                # An intermediate assistant message is rendered through Activity,
-                # not ``MessageRow``, so its citation sidecar has to travel with
-                # the row or the badge the transcript would draw degrades to the
-                # plain domain link here (see ``core.citations``).
-                "citations": (
-                    (msg.get("content") or {}).get("citations") if include_text else None
-                ),
-                "references": (
-                    (msg.get("content") or {}).get("references") if include_text else None
-                ),
-                # The silent marker is a terminal that is INVISIBLE in the transcript,
-                # so a group closing on it must anchor to the (visible) turn trigger
-                # rather than the marker itself; ``terminal_status`` is resolved here so
-                # ``notify`` failure/normal is decided with its metadata in hand.
-                "is_silent": False,
-                "terminal_status": (
-                    _terminal_status(mtype, metadata)
-                    if kind in {"boundary", "detached_completion", "terminal"}
-                    else None
-                ),
-            }
+            _classify_message_item(
+                row_id=msg.get("id"),
+                mtype=msg.get("type"),
+                author=msg.get("author"),
+                created_at=msg.get("created_at"),
+                metadata=msg.get("metadata") or {},
+                text_value=msg.get("text"),
+                accepted_role=accepted_roles.get(str(msg.get("id") or "")),
+                include_text=include_text,
+                content=msg.get("content"),
+            )
         )
+
     # Bound events to the scanned message window: in a long session the 500-message
     # tail can start after some of the fetched events, and an event whose turn
     # boundary was NOT fetched would otherwise be grouped as pending and anchored to
@@ -490,6 +1034,36 @@ def _timeline(
     # second), so a same-second event emitted BEFORE the oldest scanned message is
     # dropped too.
     oldest_msg_sort = min((item["sort"] for item in items), default=None)
+
+    events = agent_events_service.list_session_events(
+        conn,
+        session_id=session_id,
+        event_types=("tool_call", "silent_terminal"),
+        limit=EVENT_SCAN_LIMIT,
+        newest_first=True,
+    )
+    events = _project_native_traces(conn, session_id, events, message_ids)
+    projection_ids = set(message_ids)
+    # Validate bounded transitional aliases even when their source just fell out
+    # of the message window. Otherwise a late physical trace would reappear with
+    # an evt_ identity here and disappear again when that redundant row expires.
+    # Skip aliases whose trace and response both lie strictly before the window.
+    for event in events:
+        if linked_step(event.get("metadata")) is None:
+            continue
+        rid = event["metadata"][SOURCE_KEY]["response_id"]
+        if rid in projection_ids:
+            continue
+        event_ts = _parse_ts(event.get("created_at"))
+        if (
+            oldest_msg_sort is None
+            or _event_anchor_micros(event, event_ts) >= oldest_msg_sort
+            or not _is_response_before_window(rid, oldest_msg_sort)
+        ):
+            projection_ids.add(rid)
+    events = tool_activity_service.merge_steps(events, tool_activity_service.response_steps(
+        conn, session_id=session_id, response_ids=projection_ids,
+    ))
     for event in events:
         facts = (event.get("content") or {}).get("activity")
         facts = facts if isinstance(facts, dict) else {}
@@ -542,43 +1116,7 @@ def _timeline(
                 **{key: value for key, value in facts.items() if key in ACTIVITY_FIELDS},
             }
         )
-    for turn in conn.execute(
-        select(
-            session_turns.c.id,
-            session_turns.c.terminal_outcome,
-            session_turns.c.terminal_at,
-        )
-        .where(session_turns.c.session_id == session_id)
-        .where(session_turns.c.state == "terminal")
-        .where(session_turns.c.terminal_outcome != "not_written")
-        .where(session_turns.c.terminal_at.is_not(None))
-        # The Session's latest Turns in index order (``ix_session_turns_session_created``):
-        # a Session runs its Turns one at a time, so the latest created are the latest
-        # ended, and the scan stops at the window instead of sorting the whole history.
-        # The timeline is sorted by each terminal's own time below.
-        .order_by(
-            session_turns.c.created_at.desc(),
-            session_turns.c.id.desc(),
-        )
-        .limit(MESSAGE_SCAN_LIMIT)
-    ).mappings():
-        terminal_ts = _parse_ts(turn["terminal_at"])
-        items.append(
-            {
-                "ts": terminal_ts,
-                "sort": int(terminal_ts.timestamp() * 1_000_000),
-                "rank": _PHASE_RANK["terminal"],
-                "created_at": turn["terminal_at"],
-                "kind": "terminal",
-                "id": f"turn-terminal:{turn['id']}",
-                "mtype": "turn_terminal",
-                "turn_id": str(turn["id"] or "").strip() or None,
-                "row_kind": "turn_terminal",
-                "text": None,
-                "is_silent": True,
-                "terminal_status": _outcome_status(turn["terminal_outcome"]),
-            }
-        )
+    items.extend(_terminal_turn_items(conn, session_id))
     # Canonical steps supply their response anchor and block order explicitly;
     # legacy rows retain decoded emission order. Rank only breaks phase ties.
     items.sort(key=lambda item: (item["sort"], item["rank"], item.get("order_index", 0), item["id"]))

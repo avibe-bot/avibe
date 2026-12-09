@@ -29,7 +29,7 @@ Any migration or custody choice that can pause remote access unattended, break a
 | `GatewayConfig` | `workspace_token`, `client_secret` | In-process client | Must survive unattended restart |
 | `ClaudeConfig` / `CodexConfig` / `AntigravityConfig` | `api_key` | Child CLI env (or in-process handoff) | Must survive unattended restart |
 | `VibeCloudRemoteAccessConfig` | `tunnel_token`, `instance_secret`, `session_secret` | `tunnel_token`: child `cloudflared` env; `instance_secret` / `session_secret`: in-process service & UI server | **Hard lockout boundary (§5.1):** must never enter a locked/paused state unattended |
-| Model Hub runtime (`vibe/model_hub_runtime/state.py`, `config.py`, `supervisor.py`) | Provider API keys referenced by `ModelHubSourceConfig.credential_ref` (both engine credential JSON files and rendered `config.yaml` / `runtime-secrets.json`) | Model Hub runtime | Included in the **same release** (final PR) **together with non-persistent engine config handoff and cleanup of legacy `config.yaml` files** (§7 Phase 3); if engine-side non-persistent handoff cannot ship in time, release notes must explicitly narrow the plaintext-at-rest claim rather than claiming those keys are off disk |
+| Model Hub runtime (`vibe/model_hub_runtime/`) | Source API keys in `credentials/<credential_ref>.json` | Model Hub runtime | Owner-approved Path 1: seal durable source keys on eligible hosts. Non-search keys still appear in the running engine’s private `0600` `config.yaml`; unlink it on confirmed stop (§7). |
 
 ### 1.3 Goals
 
@@ -101,7 +101,7 @@ Allowed characters per segment: `[a-z0-9_-]+`, exactly 5 dot-separated segments,
 | `agent.codex` | `default` | `sys.agent.codex.default.api_key` |
 | `agent.antigravity` | `default` | `sys.agent.antigravity.default.api_key` |
 | `remote.vibe_cloud` | `default` | `sys.remote.vibe_cloud.default.tunnel_token`<br>`sys.remote.vibe_cloud.default.instance_secret`<br>`sys.remote.vibe_cloud.default.session_secret` *(gated by §5.1)* |
-| `model_hub.source` | `<source_id>` | `sys.model_hub.source.<source_id>.api_key` |
+| `model_hub.source` | `<credential_ref>` | `sys.model_hub.source.<credential_ref>.api_key` |
 
 Future multi-account IM support (e.g., multiple Slack workspaces) replaces `default` with `<account_id>` with zero migration of existing keys.
 
@@ -378,17 +378,24 @@ Internally delivered as ordered PRs, shipped externally as **one complete post-3
 ### Phase 3 — Background Migration, Degraded UX, and Model Hub Cutover (`avibe-bot/avibe`)
 - Wire post-readiness / post-update-health-confirmation background migration (§5.2) + orphan GC + hot recovery.
 - Implement the 3-state health projection (§6.2) and Owner-approved copy (§6.3) across Web / Desktop / iPhone.
-- **Model Hub cutover (final PR of the release):**
-  - Migrate per-source API key JSON files (`vibe/model_hub_runtime/state.py`) into `sys.model_hub.source.<source_id>.api_key` under the same store and §5.3 protocol (and avoid persisting reusable plaintext in `runtime-secrets.json`).
-  - **Rendered `instance_dir / "config.yaml"` handoff & cleanup:** Because `vibe/model_hub_runtime/config.py` and `supervisor.py` currently render non-search provider API keys into `instance_dir / "config.yaml"` on disk at engine start, migrating `state.py` alone does not remove those keys from disk. The Model Hub PR must also replace persistent plaintext `config.yaml` writes with a **non-persistent credential handoff** on startup and reload (e.g., booting from a provider-key-free bootstrap config and pushing credentials in-memory over loopback `/v0/management/config.yaml` without disk persistence, or passing secrets via engine-supported env placeholders / ephemeral pipe/fd) **and** remove/scrub legacy rendered `config.yaml` files on upgrade.
-  - **Honesty gate:** Verify against the pinned Model Hub engine build that the engine does not re-persist pushed provider keys back to `config.yaml`. If the pinned engine binary cannot operate without persisting plaintext `config.yaml`, either land engine-side non-persistent config support before closing Phase 3, or explicitly narrow the release notes and docs to exclude rendered non-search Model Hub `config.yaml` files from the plaintext-at-rest claim.
+- **Model Hub cutover (Owner-approved Path 1):**
+  - On hosts eligible for live sealing, durable per-source API key records contain only metadata and the generation of `sys.model_hub.source.<credential_ref>.api_key`. The immutable envelopes live under `state/vault/system/model_hub.source/`, outside the User Vault. Legacy plaintext remains readable; the migration helper is for post-readiness, post-rollback-window use. macOS remains gated on Phase 0.
+  - Each engine start generates new management and gateway credentials. Only the installation’s public `server_id` persists in `runtime-secrets.json`; the supervisor keeps the launch credentials in memory for reload.
+  - **Running-engine exception:** CLIProxyAPI v8.1.12 (`1c0d1cd5`, `internal/config/config_file.go`, `internal/api/handlers/management/config_basic.go`) locks a regular config file. `PutConfigYAML` writes the submitted configuration to disk and reloads it. There is no `${ENV_VAR}` expansion or memory-only handoff. Non-search provider keys therefore remain in the private `0600` `instance_dir/config.yaml` during operation; search keys are not rendered. Confirmed stop or orphan reap removes the config, and the next start renders it afresh. An unconfirmed survivor keeps its config. Release notes must retain this exception until a separate engine-side change removes the disk requirement.
+
+### Backend implementation notes (config credentials)
+
+- The service's joined maintenance worker checks its lifetime lock and published readiness, then checks the restart supervisor's result. The supervisor writes its pending record before launch and its success only after the replacement service passes readiness and is claimed. An update notification is not health confirmation. The current supervisor reports failed restarts rather than reinstalling an older release; no timer is used to infer a successful update.
+- Each eligible field goes through the verified generation transaction. A strict config read defers rather than creating a plaintext recovery backup. The worker also collects retired config generations after ten minutes. It does not delete unrelated backups, migrate Model Hub sources or migrate Remote Access. Automatic sealing on macOS remains disabled. Where the managed binary pin is below the system-credential minimum, no incompatible download is attempted.
+- `/api/health` reads `system_credentials` from the controller's internal health response; `/health` stays a cheap Web liveness check. Only enabled IM transports actually paused by a failed read are named. If both actions are needed, approval is shown first, then remaining re-entry once the controller retries. Clearing the shared approval requirement wakes recovery on the next controller cleanup sweep; the saved platform roster is never edited by a pause.
+- A Gemini-key inventory follows the immutable key generation (including when a detached reader follows a rotation) and the connection settings. A stale-checked migration of the same plaintext key binds that exact generation and endpoint to the original account fingerprint, so existing ACP turns can keep publishing without a restart. Replacing the key drops this binding.
 
 ### Verification, Rehearsal, and Merge Gates
 1. **Installer-level rehearsal BEFORE final review:** Run full install, upgrade, automatic rollback simulation, reboot, and all 6 macOS scenarios on a signed macOS guest (not the owner's Mac), plus Linux local Incus upgrade regression.
 2. **Measured startup latency:** Report actual before/after startup time for single batched `system.unseal`, proving compliance with the <= 10s total startup budget.
 3. **Automated test invariants:**
    - Persisted-shape fixtures for released plaintext `config.json` shapes across all in-scope areas.
-   - Post-migration test asserting **zero plaintext values survive** in `config.json`, **zero plaintext `.bak` files** exist in `~/.avibe/config/`, and (for the Model Hub PR) **zero provider API keys survive in plaintext** in engine credential JSON files or rendered `instance_dir / "config.yaml"` after engine startup and reload.
+   - Post-migration test asserting **zero plaintext values survive** in `config.json`, **zero plaintext `.bak` files** exist in `~/.avibe/config/`, and (for the Model Hub PR) **zero provider API keys survive in plaintext** in migrated credential records and the rendered config is absent after confirmed stop (not while the engine is running).
    - Cross-process concurrency tests for §5.3: unpair vs concurrent pair, commit failure rollback vs concurrent writer, background migration vs concurrent live edit, GC running while a writer is paused between seal and lock acquisition (cannot delete an unpublished envelope or cause a dangling ref), and detached snapshot reader encountering concurrent rotation or unpair (reloads live generation / unset state without falsely flagging `needs_reentry`).
    - Automatic rollback window test: confirm migration does not fire before health confirmation completes.
    - Fault-injection tests: auto-repair on missing/old `avault`, corrupt single envelope isolating only one platform, and hot recovery after macOS approval.
