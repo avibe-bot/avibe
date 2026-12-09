@@ -24,6 +24,7 @@ from core.agent_core.ai.claude_thinking import is_claude_model, uses_adaptive_th
 from core.agent_core.ai.hosted import anthropic_hosted_block, citation, reported_counts
 from core.agent_core.ai.image_limits import LoadedImage
 from core.agent_core.ai._common import (
+    PIN_MODEL_HEADER,
     ServedHopResolver,
     WireRequest,
     auth_headers,
@@ -35,6 +36,7 @@ from core.agent_core.ai._common import (
     PARTIAL_ERROR_MESSAGE_CHARS,
     PAUSE_TURN,
     PIN_SOURCE_HEADER,
+    _header_value,
     PinUnavailable,
     REFUSED,
     pin_refusal,
@@ -50,6 +52,7 @@ from core.agent_core.ai._common import (
     usage_counter_error,
     validate_wire_shape,
 )
+from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER, THREAD_UNSUPPORTED, thread_error_fields
 from core.agent_core.ai.provider import (
     Done,
     ModelEndpoint,
@@ -243,6 +246,7 @@ class AnthropicAdapter(ProviderAdapter):
         route = threads.route_key(request.endpoint, self._gateway)
         plain_replay: str | None = None
         replacement = False
+        unsupported_replay = False
         attempt: threads.Attempt | None = None
         response_id: str | None = None
         lossless = True
@@ -327,6 +331,16 @@ class AnthropicAdapter(ProviderAdapter):
                     and assembler.source_identity == sending.endpoint.source_identity
                 )
 
+            def stream_error(body: str) -> ProviderError:
+                nonlocal explicit_thread_refusal
+                fields = thread_error_fields(400, body)
+                if speculative and fields.get("error_code") == THREAD_UNSUPPORTED:
+                    explicit_thread_refusal = True
+                    if not (message_started or visible or assembler.streamed):
+                        attempt.record.update(fields)
+                    return assembler.error(THREAD_UNSUPPORTED, kind="invalid_request")
+                return assembler.error(body)
+
             async def translate(events: AsyncIterator[Any]) -> AsyncIterator[Any]:
                 nonlocal message_started, message_stopped, stop_reason, paused, next_index, response_usage
                 nonlocal response_counts, refusal_detail, response_id, lossless
@@ -343,7 +357,7 @@ class AnthropicAdapter(ProviderAdapter):
                     if event.event == "error":
                         # Pi 7fbbd5f iterateAnthropicEvents handles named
                         # errors before JSON parsing; these may be plain text.
-                        terminal = assembler.terminal(assembler.error(event.data))
+                        terminal = assembler.terminal(stream_error(event.data))
                         if terminal is not None:
                             yield terminal
                         return
@@ -395,6 +409,16 @@ class AnthropicAdapter(ProviderAdapter):
                         terminal = assembler.terminal(
                             assembler.error(shape_error, kind="invalid_request")
                         )
+                        if terminal is not None:
+                            yield terminal
+                        return
+                    if event_type == "error":
+                        shape_error = _error_event_shape_error(chunk)
+                        error = (
+                            assembler.error(shape_error, kind="invalid_request")
+                            if shape_error is not None else stream_error(event.data)
+                        )
+                        terminal = assembler.terminal(error)
                         if terminal is not None:
                             yield terminal
                         return
@@ -874,23 +898,6 @@ class AnthropicAdapter(ProviderAdapter):
                         if isinstance(usage, Mapping) and "server_tool_use" in usage:
                             response_counts = reported_counts(usage.get("server_tool_use"), bound=None)
                             assembler.set_hosted_facts(counts=_bounded(_summed(carried_counts, response_counts)))
-                    elif event_type == "error":
-                        shape_error = _error_event_shape_error(chunk)
-                        if shape_error is not None:
-                            terminal = assembler.terminal(
-                                assembler.error(shape_error, kind="invalid_request")
-                            )
-                            if terminal is not None:
-                                yield terminal
-                            return
-                        terminal = assembler.terminal(
-                            assembler.error(
-                                json.dumps(dict(chunk), ensure_ascii=False),
-                            )
-                        )
-                        if terminal is not None:
-                            yield terminal
-                        return
                     elif event_type == "message_stop":
                         message_stopped = True
                         if stop_reason is None:
@@ -987,6 +994,16 @@ class AnthropicAdapter(ProviderAdapter):
                     observation.attempts.append(attempt.record)
 
                 speculative = bool(attempt and attempt.mode != "full")
+                explicit_thread_refusal = False
+                recovering_thread = unsupported_replay and not continuations
+                if recovering_thread and self._gateway:
+                    # The failed attempt was pinned to this exact Source. Keep
+                    # its authorization, but not the thread beta or declarations.
+                    replay_headers = {**wire.headers, THREAD_RECOVERY_HEADER: "1",
+                                      PIN_SOURCE_HEADER: sending.endpoint.source_id}
+                    if _header_value(sending.endpoint.model_id):
+                        replay_headers.setdefault(PIN_MODEL_HEADER, sending.endpoint.model_id)
+                    wire = replace(wire, headers=replay_headers)
                 response_id = None
                 lossless = True
                 shape = threads.ReplayShape()
@@ -994,6 +1011,14 @@ class AnthropicAdapter(ProviderAdapter):
                 failed = None
                 successful_wires = request.successful_wires
                 prior_receipts = len(successful_wires or ())
+                http_error_status: int | None = None
+
+                def record_http_error(status: int, body: str) -> None:
+                    nonlocal http_error_status, explicit_thread_refusal
+                    http_error_status = status
+                    threads.record_http_error(attempt.record, status, body, hub=self._gateway)
+                    explicit_thread_refusal = attempt.record.get("error_code") == THREAD_UNSUPPORTED
+
                 driver = drive_sse_stream(
                     self._client,
                     method="POST",
@@ -1010,8 +1035,10 @@ class AnthropicAdapter(ProviderAdapter):
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
                     bound_pin_handback=speculative,
                     on_send=record_send if attempt else None,
-                    on_http_error=(lambda status, body: threads.record_http_error(attempt.record, status, body, hub=self._gateway)) if attempt else None,
-                    refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) else None,
+                    on_http_error=record_http_error if attempt else None,
+                    refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) and not recovering_thread else None,
+                    capture_artifact=not recovering_thread,
+                    private_failure=(lambda: explicit_thread_refusal) if speculative else None,
                 )
                 rejected = continued = paused = message_started = message_stopped = False
                 unavailable: PinUnavailable | None = None
@@ -1020,6 +1047,9 @@ class AnthropicAdapter(ProviderAdapter):
                     async for event in driver:
                         if isinstance(event, PinUnavailable):
                             binding("pin_unavailable")
+                            if recovering_thread:
+                                yield ProviderError("thread_recovery_failed", "thread recovery failed: pin_unavailable", False)
+                                return
                             if speculative and not replacement:
                                 failed = "pin_unavailable"
                                 # A narrow hosted refusal still needs the ordinary handback path.
@@ -1038,12 +1068,35 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if isinstance(event, ProviderError):
                             binding("provider_error")
+                            if recovering_thread and event.kind != "aborted":
+                                # No retries at the Agent layer, even if this
+                                # failure ordinarily permits them. Never store
+                                # the provider's prose in an attempt or notice.
+                                diagnostic = f"thread recovery failed: {event.kind}"
+                                yield replace(
+                                    event,
+                                    kind="thread_recovery_failed",
+                                    message=diagnostic,
+                                    retryable=False,
+                                    continuable=False,
+                                    after_thinking=False,
+                                    refusal=None,
+                                    malformed_tool_calls=(),
+                                    partial=replace(event.partial, error_message=diagnostic) if event.partial else None,
+                                    pending_input_retry=(
+                                        http_error_status in (400, 404)
+                                        and event.kind == "invalid_request"
+                                        and not (visible or assembler.streamed or event.silence_exhausted)
+                                    ),
+                                )
+                                return
                             if (
                                 speculative
                                 and not replacement
                                 and not event.silence_exhausted
                                 and not cancel.cancelled
                                 and not (visible or assembler.streamed)
+                                and not (explicit_thread_refusal and message_started)
                             ):
                                 if response_usage:
                                     attempt.record["discarded_usage"] = usage_to_dict(response_usage)
@@ -1061,7 +1114,10 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.status
                                     else event.kind
                                 )
-                                if prefix_ttl is not None and _rejects_ttl(event):
+                                if explicit_thread_refusal:
+                                    failed = plain_replay = THREAD_UNSUPPORTED
+                                    unsupported_replay = True
+                                elif prefix_ttl is not None and _rejects_ttl(event):
                                     _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
                                 elif (
                                     failed == "thread_origin_mismatch"
@@ -1072,6 +1128,19 @@ class AnthropicAdapter(ProviderAdapter):
                                     # ordinary path, not another pinned send with the same shape.
                                     plain_replay = failed
                                 break
+                            if explicit_thread_refusal and event.kind != "aborted":
+                                yield replace(
+                                    event,
+                                    kind="invalid_request",
+                                    message=THREAD_UNSUPPORTED,
+                                    retryable=False,
+                                    continuable=False,
+                                    after_thinking=False,
+                                    refusal=None,
+                                    partial=replace(event.partial, error_message=THREAD_UNSUPPORTED)
+                                    if event.partial else None,
+                                )
+                                return
                             if event.status == 400:
                                 _log_refused_request_shape(sending, wire.body, continuations)
                             repair = search_replay_refusal(event, sending, wire.body)
@@ -1083,6 +1152,13 @@ class AnthropicAdapter(ProviderAdapter):
                                 event = replace(event, retryable=False, continuable=False, after_thinking=False)
                         elif isinstance(event, Done):
                             message = event.message
+                            if recovering_thread and message.stop_reason == "refusal":
+                                diagnostic = "thread recovery failed: refusal"
+                                yield ProviderError(
+                                    "thread_recovery_failed", diagnostic, False,
+                                    partial=replace(message, stop_reason="error", error_message=diagnostic),
+                                )
+                                return
                             if attempt and (speculative or attempt.capture_witness) and session:
                                 if speculative and not response_id:
                                     veto = "missing_or_invalid_message_id"

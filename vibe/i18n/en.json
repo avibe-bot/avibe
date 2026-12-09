@@ -1803,6 +1803,7 @@
       "streamInterrupted": "The model provider's response broke off before it finished. Try again.",
       "auth": "The model provider rejected the credentials of this route. Check the provider in Model Hub.",
       "invalidRequest": "The model provider rejected the request.",
+      "threadRecoveryFailed": "The model provider could not continue this conversation after a retry.",
       "modelError": "The model stopped with an error.",
       "toolsUnsupported": "The selected model does not support tools, which {backend} needs. Choose another model.",
       "providerProtocol": "The model provider sent a reply {backend} cannot use.",

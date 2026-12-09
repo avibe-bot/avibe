@@ -36,7 +36,7 @@ from core.handlers.model_hub.adapter import (
     UpstreamRejection,
     sanitize_response_correlation_ids,
 )
-from core.anthropic_thread_errors import thread_error_fields
+from core.anthropic_thread_errors import THREAD_UNSUPPORTED, thread_error_fields
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.classification import (
     UPSTREAM_DIAGNOSTIC_CODES,
@@ -2256,6 +2256,23 @@ def _reduce_protocol_observation(
                 observation.error_envelope_paths or (("error",),),
             )
         )
+        observed_thread_fields = (
+            thread_error_fields(
+                400 if http_status == 200 else http_status,
+                observation.error_payload or b"",
+                message=observation.error_message,
+            )
+            if source.protocol == "anthropic" else {}
+        )
+        if source.protocol == "anthropic" and http_status in (200, 400, 404) and THREAD_UNSUPPORTED in projected_codes:
+            observed_thread_fields["error_code"] = THREAD_UNSUPPORTED
+        if observed_thread_fields.get("error_code") == THREAD_UNSUPPORTED:
+            # The adapter gets a closed code in the Hub receipt. Do not store
+            # or display arbitrary provider text from this error.
+            upstream_detail = None
+        thread_fields = observed_thread_fields if not (
+            stream_started or (http_status == 200 and observation.usage is not None)
+        ) else {}
         if (
             http_status is not None and http_status >= 500
             and observation.error_payload
@@ -2292,7 +2309,7 @@ def _reduce_protocol_observation(
             usage=observation.usage,
             recovery_verified=observation.recovery_verified,
             upstream_detail=upstream_detail,
-            thread_error_fields=tuple(thread_error_fields(http_status, observation.error_payload or b"").items()) if source.protocol == "anthropic" and not stream_started else (),
+            thread_error_fields=tuple(thread_fields.items()),
             rejection=_upstream_rejection(
                 http_status,
                 stream_started,

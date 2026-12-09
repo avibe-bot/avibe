@@ -1803,6 +1803,7 @@
       "streamInterrupted": "模型服务商的回复中途断开了。可以重试。",
       "auth": "模型供应商拒绝了此路由的凭据。请检查模型网关中的供应商。",
       "invalidRequest": "模型服务商拒绝了这个请求。",
+      "threadRecoveryFailed": "重试后，模型服务商仍无法继续这段对话。",
       "modelError": "模型因错误而停止。",
       "toolsUnsupported": "所选模型不支持工具，而 {backend} 需要工具。请换一个模型。",
       "providerProtocol": "模型服务商返回的回复 {backend} 无法使用。",
