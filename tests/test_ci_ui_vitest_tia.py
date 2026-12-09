@@ -21,6 +21,7 @@ from scripts.ci_scope import (
 )
 from scripts.ci_ui_vitest_tia import (
     MAX_UI_SELECTED_FILES,
+    UI_DESIGN_GUARD_TESTS,
     UI_FULL_SHARDS,
     UI_SELECTED_SHARDS,
     UI_SRC_TREE_GUARD_TESTS,
@@ -270,7 +271,13 @@ def test_mixed_leaf_ui_with_docs_or_pure_python_stays_selected_while_external_ui
         "ui/tsconfig.app.json",
         "ui/tsconfig.tests.json",
         "ui/scripts/validate-theme.mjs",
-        "ui/design/frames/example.design.tsx",
+        "ui/design/Canvas.tsx",
+        "ui/design/frame.ts",
+        "ui/design/export/DesignFrame.tsx",
+        "ui/design/frames/chat/fixtures.tsx",
+        "ui/design/kit/icon.svg",
+        "ui/design/kit/example.d.ts",
+        "ui/design/kit/example.test.tsx",
         "ui/public/push-sw.js",
         "ui/index.html",
         ".github/workflows/lint.yml",
@@ -572,13 +579,13 @@ def test_real_repo_ui_tree_guards_have_no_drift_and_real_graph_builds_cleanly() 
     discovered = set(discover_ui_vitest_files(ui_root))
     assert len(discovered) > 500
 
-    registered = set(UI_SRC_TREE_GUARD_TESTS)
+    registered = set(UI_SRC_TREE_GUARD_TESTS) | set(UI_DESIGN_GUARD_TESTS)
     for guards in UI_SUBTREE_GUARD_TESTS.values():
         registered.update(guards)
     for guard in sorted(registered):
         assert guard in discovered, f"Registered UI guard missing from discovered Vitest files: {guard}"
 
-    # Every Vitest test using readdirSync/readdir on ui/src/ must be registered.
+    # Every Vitest test using readdirSync/readdir on ui/src/ or ui/design/ must be registered.
     # Tests that only walk tmpdir/e2e/docs contracts are explicitly excluded here.
     non_src_readdir_allowlist = {
         "scripts/lintPolicy.test.mjs",
@@ -597,9 +604,28 @@ def test_real_repo_ui_tree_guards_have_no_drift_and_real_graph_builds_cleanly() 
         f"UI Vitest test(s) scanning directories with readdir/readdirSync missing from TIA guard tables: {unregistered}"
     )
 
-    # Real repo dependency graph must build cleanly without UiGraphError.
-    reverse = build_ui_reverse_dependency_graph(ui_root, discovered_tests=discovered)
+    # Real repo dependency graph must build cleanly AND prove zero ui/src/** imports ui/design/**.
+    reverse = build_ui_reverse_dependency_graph(
+        ui_root,
+        discovered_tests=discovered,
+        verify_no_src_design_imports=True,
+    )
     assert reverse, "Expected non-empty UI reverse dependency graph"
+
+    # Real design-frame + design-kit PR (PR #5144 shape) runs only designKitGuard on 1 shard.
+    design_frame = "ui/design/frames/settings/storage-slimming.design.tsx"
+    design_kit = "ui/design/kit/StorageSlimmingCard.tsx"
+    if (ROOT / design_frame).is_file() and (ROOT / design_kit).is_file():
+        design_plan = select_ui_vitest_tests(
+            mode="PR",
+            portfolio=True,
+            ui_tests_job_route="run",
+            scope=_scope(design_frame, design_kit),
+            repo_root=ROOT,
+        )
+        assert design_plan.mode == "selected", design_plan.reason
+        assert design_plan.shards == UI_SELECTED_SHARDS
+        assert design_plan.selected_files == UI_DESIGN_GUARD_TESTS
 
     # Real leaf UI test selection works on actual repo files.
     plan = select_ui_vitest_tests(
@@ -613,14 +639,15 @@ def test_real_repo_ui_tree_guards_have_no_drift_and_real_graph_builds_cleanly() 
         assert plan.mode == "selected"
         assert plan.selected_files == ("src/components/ui/button.test.tsx",)
 
-    # Real leaf UI source file in ui/src/pet/ selects its tests + tree guards.
+    # Real leaf UI source file in ui/src/pet/ (+ design frame) selects its tests + tree guards on 1 shard.
     leaf_src = "ui/src/pet/fencedSource.ts"
     assert (ROOT / leaf_src).is_file()
+    leaf_paths = (leaf_src, design_frame) if (ROOT / design_frame).is_file() else (leaf_src,)
     leaf_plan = select_ui_vitest_tests(
         mode="PR",
         portfolio=True,
         ui_tests_job_route="run",
-        scope=_scope(leaf_src),
+        scope=_scope(*leaf_paths),
         repo_root=ROOT,
     )
     assert leaf_plan.mode == "selected"
@@ -628,6 +655,104 @@ def test_real_repo_ui_tree_guards_have_no_drift_and_real_graph_builds_cleanly() 
     assert "src/pet/fencedSource.test.ts" in leaf_plan.selected_files
     for guard in UI_SRC_TREE_GUARD_TESTS:
         assert guard in leaf_plan.selected_files
+
+
+def test_design_frame_and_kit_prs_select_design_guard_and_fail_closed_if_src_imports_design(
+    tmp_path: Path,
+) -> None:
+    """Design frames/kit stay 1-shard selected iff zero ui/src/** or non-guard Vitest file imports design/."""
+    repo = _make_mini_ui_repo(tmp_path)
+    _write(repo, "ui/design/frames/leaf/example.design.tsx", "export const Frame = () => null;\n")
+    _write(repo, "ui/design/kit/ExampleProposal.tsx", "export const Proposal = () => null;\n")
+
+    # 1. Design-frame + design-kit only PR selects designKitGuard on shard 1.
+    design_only = select_ui_vitest_tests(
+        mode="PR",
+        portfolio=True,
+        ui_tests_job_route="run",
+        scope=_scope(
+            "ui/design/frames/leaf/example.design.tsx",
+            "ui/design/kit/ExampleProposal.tsx",
+        ),
+        repo_root=repo,
+    )
+    assert design_only.mode == "selected", design_only.reason
+    assert design_only.shards == UI_SELECTED_SHARDS
+    assert design_only.selected_files == ("scripts/designKitGuard.test.mjs",)
+    assert "design-frames" in design_only.reason
+
+    # 2. Deleting a retired proposal kit file stays selected (designKitGuard verifies zero orphans).
+    retired_plan = select_ui_vitest_tests(
+        mode="PR",
+        portfolio=True,
+        ui_tests_job_route="run",
+        scope=_scope("ui/design/kit/RetiredProposal.tsx"),
+        repo_root=repo,
+    )
+    assert retired_plan.mode == "selected", retired_plan.reason
+    assert retired_plan.selected_files == ("scripts/designKitGuard.test.mjs",)
+
+    # 3. Mixed leaf ui/src source + design frame runs leaf tests + tree guards on 1 shard.
+    mixed = select_ui_vitest_tests(
+        mode="PR",
+        portfolio=True,
+        ui_tests_job_route="run",
+        scope=_scope(
+            "ui/src/components/leaf/Badge.tsx",
+            "ui/design/frames/leaf/example.design.tsx",
+        ),
+        repo_root=repo,
+    )
+    assert mixed.mode == "selected", mixed.reason
+    assert mixed.shards == UI_SELECTED_SHARDS
+    assert set(mixed.selected_files) == {
+        "scripts/designKitGuard.test.mjs",
+        "src/components/leaf/Badge.test.tsx",
+    }
+
+    # 4. If ANY ui/src/** file imports ui/design/** (static import, vi.mock, or readFileSync), fail closed!
+    for bad_file, bad_content in (
+        (
+            "ui/src/components/leaf/BadImport.tsx",
+            "import { Proposal } from '../../../design/kit/ExampleProposal';\nexport const X = Proposal;\n",
+        ),
+        (
+            "ui/src/components/leaf/BadMock.test.tsx",
+            "vi.mock('../../../design/kit/ExampleProposal', () => ({}));\n",
+        ),
+        (
+            "ui/src/components/leaf/BadRead.test.tsx",
+            "import { readFileSync } from 'node:fs';\n"
+            "const s = readFileSync('../../../design/kit/ExampleProposal.tsx', 'utf8');\nvoid s;\n",
+        ),
+    ):
+        bad_repo = _make_mini_ui_repo(tmp_path / Path(bad_file).stem)
+        _write(bad_repo, "ui/design/frames/leaf/example.design.tsx", "export const Frame = () => null;\n")
+        _write(bad_repo, "ui/design/kit/ExampleProposal.tsx", "export const Proposal = () => null;\n")
+        _write(bad_repo, bad_file, bad_content)
+        bad_plan = select_ui_vitest_tests(
+            mode="PR",
+            portfolio=True,
+            ui_tests_job_route="run",
+            scope=_scope("ui/design/frames/leaf/example.design.tsx"),
+            repo_root=bad_repo,
+        )
+        assert bad_plan.mode == "full", (bad_file, bad_plan)
+        assert bad_plan.shards == UI_FULL_SHARDS
+
+    # 5. If no design guard test exists in a minimal repo (0 selected), fail closed to full.
+    no_guard_repo = _make_mini_ui_repo(tmp_path / "no_guard")
+    (no_guard_repo / "ui/scripts/designKitGuard.test.mjs").unlink()
+    _write(no_guard_repo, "ui/design/frames/leaf/example.design.tsx", "export const Frame = () => null;\n")
+    no_guard_plan = select_ui_vitest_tests(
+        mode="PR",
+        portfolio=True,
+        ui_tests_job_route="run",
+        scope=_scope("ui/design/frames/leaf/example.design.tsx"),
+        repo_root=no_guard_repo,
+    )
+    assert no_guard_plan.mode == "full"
+    assert no_guard_plan.shards == UI_FULL_SHARDS
 
 
 def test_ci_scope_emits_ui_vitest_tia_outputs_end_to_end(tmp_path: Path) -> None:

@@ -158,8 +158,23 @@ def test_pr_without_fast_pr_enabled_never_uses_tia(tmp_path: Path) -> None:
         "vibe/restart_supervisor.py",
         "vibe/ui_server.py",
         "vibe/data/schema.json",
-        "ui/src/i18n/en.json",
-        "ui/src/App.tsx",
+        "ui/package.json",
+        "ui/package-lock.json",
+        "ui/vite.config.ts",
+        "ui/tsconfig.app.json",
+        "ui/e2e/main-flow/smoke.spec.ts",
+        "ui/index.html",
+        "ui/public/push-sw.js",
+        "ui/scripts/designKitGuard.test.mjs",
+        "ui/src/index.css",
+        "ui/src/lib/nativeVoiceHold.ts",
+        "ui/src/lib/useNativeHost.ts",
+        "ui/src/i18n/desktop/en.json",
+        "ui/src/desktop/bootstrapView.ts",
+        "ui/src/lib/desktopShell.ts",
+        "ui/src/lib/applicationRoutes.ts",
+        "ui/src/pet/petBridge.ts",
+        "ui/src/helper.py",
         "desktop/src-tauri/src/lib.rs",
         "assets/logo.png",
         "docs/plans/some-plan.md",
@@ -1500,3 +1515,313 @@ def test_runtime_map_preserves_uninstrumented_subprocess_callers(tmp_path: Path)
     assert "tests/test_subproc_isolated_flag.py" in selected
     assert "tests/test_unrelated_subproc_env.py" not in selected
     assert not (selected & set(fanout_tests))
+
+
+def test_ui_path_python_tia_dynamically_discovers_direct_helper_param_and_broad_readers(
+    tmp_path: Path,
+) -> None:
+    """Dynamic AST + path-literal discovery covers direct, transitive, parameterized, and broad UI readers."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "ui/design/frames/card.design.tsx", "export const Frame = () => null;\n")
+    _write(repo, "ui/design/kit/CardProposal.tsx", "export const CardProposal = () => null;\n")
+    _write(repo, "ui/src/components/Card.tsx", "export const Card = () => null;\n")
+    _write(repo, "ui/src/components/Other.tsx", "export const Other = () => null;\n")
+    _write(repo, "ui/src/i18n/en.json", '{"ok": "OK"}\n')
+    _write(repo, "ui/src/i18n/zh.json", '{"ok": "好"}\n')
+
+    # 1. Broad ui/ scanner via `for top in ("ui", "desktop"): ROOT / top`
+    _write(
+        repo,
+        "tests/test_broad_ui_loop.py",
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "def test_scan():\n"
+        "    for top in ('ui', 'desktop'):\n"
+        "        assert (ROOT / top).exists() or top == 'desktop'\n",
+    )
+    # 2. Broad repo scanner via `git ls-files -z` with cwd=ROOT
+    _write(
+        repo,
+        "tests/test_git_ls_all.py",
+        "from pathlib import Path\n"
+        "import subprocess\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "def test_tracked():\n"
+        "    assert subprocess.run(['git', 'ls-files', '-z'], cwd=ROOT) is not None\n",
+    )
+    # 3. Whole ui/src/ scanner
+    _write(
+        repo,
+        "tests/test_ui_src_walk.py",
+        "from pathlib import Path\n"
+        "def test_src_walk():\n"
+        "    assert list(Path('ui/src').rglob('*.tsx'))\n",
+    )
+    # 4. Exact file reader via transitive non-test helper module (like tests/citation_bridge.py)
+    _write(
+        repo,
+        "tests/ui_bridge_helper.py",
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "def load_card_source() -> str:\n"
+        "    return (ROOT / 'ui' / 'src' / 'components' / 'Card.tsx').read_text(encoding='utf-8')\n",
+    )
+    _write(
+        repo,
+        "tests/test_uses_ui_bridge.py",
+        "from tests.ui_bridge_helper import load_card_source\n"
+        "def test_card():\n"
+        "    assert 'Card' in load_card_source()\n",
+    )
+    # 5. Parameterized helper (`repo_root / "ui"`) called with ROOT vs tmp_path
+    _write(
+        repo,
+        "tests/ui_param_scanner.py",
+        "from pathlib import Path\n"
+        "def scan_ui_tree(repo_root: Path) -> list[Path]:\n"
+        "    return list((repo_root / 'ui').rglob('*'))\n",
+    )
+    _write(
+        repo,
+        "tests/test_calls_param_with_root.py",
+        "from pathlib import Path\n"
+        "from tests.ui_param_scanner import scan_ui_tree\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "def test_real_scan():\n"
+        "    assert scan_ui_tree(ROOT)\n",
+    )
+    _write(
+        repo,
+        "tests/test_calls_param_with_tmp.py",
+        "from tests.ui_param_scanner import scan_ui_tree\n"
+        "def test_tmp_scan(tmp_path):\n"
+        "    assert scan_ui_tree(tmp_path) == []\n",
+    )
+    # 6. i18n reader inside def test_* plus an unrelated test importing a non-UI helper from it
+    _write(
+        repo,
+        "tests/test_ui_i18n_contract.py",
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "def pure_helper() -> int:\n"
+        "    return 1\n"
+        "def test_i18n():\n"
+        "    for lang in ('en', 'zh'):\n"
+        "        assert (ROOT / 'ui' / 'src' / 'i18n' / f'{lang}.json').is_file()\n",
+    )
+    _write(
+        repo,
+        "tests/test_imports_pure_helper_only.py",
+        "from tests.test_ui_i18n_contract import pure_helper\n"
+        "def test_pure():\n"
+        "    assert pure_helper() == 1\n",
+    )
+
+    # A. Design-frame + kit PR selects ONLY broad ui/ readers & ROOT-calling param scanners.
+    design_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/design/frames/card.design.tsx", "ui/design/kit/CardProposal.tsx"),
+        repo_root=repo,
+    )
+    assert design_plan.mode == "selected", design_plan.reason
+    assert "ui-design" in design_plan.reason
+    assert set(design_plan.selected_files) == {
+        "tests/test_broad_ui_loop.py",
+        "tests/test_calls_param_with_root.py",
+        "tests/test_git_ls_all.py",
+    }
+
+    # B. Specific ui/src component PR adds ui/src/ walker + transitive helper consumer, NOT i18n or tmp-only caller.
+    card_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Card.tsx"),
+        repo_root=repo,
+    )
+    assert card_plan.mode == "selected", card_plan.reason
+    assert set(card_plan.selected_files) == {
+        "tests/test_broad_ui_loop.py",
+        "tests/test_calls_param_with_root.py",
+        "tests/test_git_ls_all.py",
+        "tests/test_ui_src_walk.py",
+        "tests/test_uses_ui_bridge.py",
+    }
+
+    # C. Different leaf component does NOT pull Card's exact-file helper consumer.
+    other_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Other.tsx"),
+        repo_root=repo,
+    )
+    assert other_plan.mode == "selected", other_plan.reason
+    assert "tests/test_uses_ui_bridge.py" not in other_plan.selected_files
+    assert "tests/test_ui_src_walk.py" in other_plan.selected_files
+
+    # D. i18n catalog change pulls i18n test without dragging in pure_helper-only importers.
+    i18n_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/i18n/en.json"),
+        repo_root=repo,
+    )
+    assert i18n_plan.mode == "selected", i18n_plan.reason
+    assert "ui-i18n" in i18n_plan.reason
+    assert "tests/test_ui_i18n_contract.py" in i18n_plan.selected_files
+    assert "tests/test_imports_pure_helper_only.py" not in i18n_plan.selected_files
+
+    # E. Mixed eligible UI + leaf Python unions both closures cleanly.
+    mixed_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Card.tsx", "core/leaf_helper.py"),
+        repo_root=repo,
+    )
+    assert mixed_plan.mode == "selected", mixed_plan.reason
+    assert "tests/test_uses_ui_bridge.py" in mixed_plan.selected_files
+    assert "tests/test_leaf.py" in mixed_plan.selected_files
+
+
+def test_ui_path_python_tia_fail_closed_invariants(tmp_path: Path) -> None:
+    """Zero matches, scenario-cited UI deletions, symlinks, and syntax errors fail closed."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "ui/src/components/Card.tsx", "export const Card = () => null;\n")
+
+    # 1. Zero matching Python tests for an eligible UI file fails closed to full.
+    zero_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Card.tsx"),
+        repo_root=repo,
+    )
+    assert zero_plan.mode == "full"
+    assert "0 unit test files" in zero_plan.reason
+
+    # 2. Deleted UI file still read by a Python test selects that test when uncited in scenarios.
+    _write(
+        repo,
+        "tests/test_reads_deleted_ui.py",
+        "from pathlib import Path\n"
+        "def test_card():\n"
+        "    assert Path('ui/src/components/Removed.tsx').is_file()\n",
+    )
+    del_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Removed.tsx", status="D"),
+        repo_root=repo,
+    )
+    assert del_plan.mode == "selected", del_plan.reason
+    assert del_plan.selected_files == ("tests/test_reads_deleted_ui.py",)
+
+    # 3. Deleted UI file cited in tests/scenarios/*/catalog.yaml fails closed to full.
+    _write(
+        repo,
+        "tests/scenarios/ui_demo/catalog.yaml",
+        "scenarios:\n  - id: U1\n    test: ui/src/components/CitedRemoved.test.tsx::works\n",
+    )
+    cited_del_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/CitedRemoved.test.tsx", status="D"),
+        repo_root=repo,
+    )
+    assert cited_del_plan.mode == "full"
+    assert "scenario catalog" in cited_del_plan.reason
+
+    # 4. Symlink under ui/src/ fails closed to full.
+    link = repo / "ui/src/components/Linked.tsx"
+    link.symlink_to(repo / "ui/src/components/Card.tsx")
+    link_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Linked.tsx"),
+        repo_root=repo,
+    )
+    assert link_plan.mode == "full"
+
+    # 5. SyntaxError in repo Python file fails closed during UI AST scan.
+    _write(repo, "core/broken_ui_scan.py", "def broken(:\n")
+    broken_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Removed.tsx", status="D"),
+        repo_root=repo,
+    )
+    assert broken_plan.mode == "full"
+    assert "UI AST dependency scan failed" in broken_plan.reason
+
+
+def test_real_repo_ui_path_python_tia_selects_sound_subset_for_pr5152_and_pr5144() -> None:
+    """Real-repo soundness: PR #5152 (UI + ApiContext + i18n) and PR #5144 (design frames) run 1 shard."""
+    pr5152_scope = _scope(
+        "ui/design/frames/settings/diagnostics.design.tsx",
+        "ui/design/frames/settings/storage-slimming.design.tsx",
+        "ui/design/kit/StorageSlimmingCard.tsx",
+        "ui/src/components/settings/SettingsDiagnosticsPage.tsx",
+        "ui/src/components/settings/StorageSlimmingCard.test.tsx",
+        "ui/src/components/settings/StorageSlimmingCard.tsx",
+        "ui/src/components/settings/storageSlimmingFormat.ts",
+        "ui/src/context/ApiContext.tsx",
+        "ui/src/i18n/en.json",
+        "ui/src/i18n/zh.json",
+    )
+    pr5152_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=pr5152_scope,
+        repo_root=ROOT,
+    )
+    assert pr5152_plan.mode == "selected", pr5152_plan.reason
+    assert len(pr5152_plan.selected_files) <= MAX_SELECTED_FILES
+    assert pr5152_plan.estimated_weight_seconds <= MAX_SELECTED_WEIGHT_SECONDS
+    pr5152_set = set(pr5152_plan.selected_files)
+    expected_pr5152_readers = {
+        "tests/test_ci_scope.py",
+        "tests/test_ci_ui_vitest_tia.py",
+        "tests/test_ios_first_open_rounds.py",
+        "tests/test_api_save_config_merge.py",
+        "tests/test_backend_registration_contract.py",
+        "tests/test_show_page_legacy_ui_removed.py",
+        "tests/test_internal_client_timeouts.py",
+        "tests/test_ci_desktop_i18n_contract.py",
+        "tests/test_user_copy_unfinished_state.py",
+        "tests/test_hosted_activity.py",
+        "tests/test_local_deps.py",
+        "tests/test_model_hub_runtime.py",
+        "tests/test_vault_api.py",
+        "tests/test_ios_rehearsal_instance_copy.py",
+        "tests/scenarios/model_hub/test_model_hub_migration_scenarios.py",
+    }
+    assert expected_pr5152_readers <= pr5152_set, (
+        f"Missing expected real-repo UI contract tests: {sorted(expected_pr5152_readers - pr5152_set)}"
+    )
+
+    pr5144_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope(
+            "ui/design/frames/settings/storage-slimming.design.tsx",
+            "ui/design/kit/StorageSlimmingCard.tsx",
+        ),
+        repo_root=ROOT,
+    )
+    assert pr5144_plan.mode == "selected", pr5144_plan.reason
+    pr5144_set = set(pr5144_plan.selected_files)
+    assert {"tests/test_ci_scope.py", "tests/test_ci_ui_vitest_tia.py", "tests/test_ios_first_open_rounds.py"} <= pr5144_set
+    assert "tests/test_model_hub_runtime.py" not in pr5144_set
+    assert "tests/test_api_save_config_merge.py" not in pr5144_set
+    assert len(pr5144_plan.selected_files) < len(pr5152_plan.selected_files)
