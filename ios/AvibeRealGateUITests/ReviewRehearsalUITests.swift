@@ -287,6 +287,135 @@ enum RehearsalInstancePredicates {
             || isCannotCompleteCode(snapshotBody)
     }
 
+    /// Classifies an `XCTIssue`'s in-process `compactDescription` (preferred) /
+    /// `detailedDescription` (fallback) into a closed diagnostic token without logging, storing,
+    /// or exposing raw text, and without inspecting exception names or `associatedError`.
+    /// Completely independent of `isToleratedAXSnapshotCompactDescription`: returning a snapshot
+    /// or AX class here never authorizes retrying the issue.
+    static func classifyOpenIssueClass(
+        compactDescription: String,
+        detailedDescription: String? = nil,
+        isAssertionFailure: Bool = false
+    ) -> RehearsalOpenIssueClass {
+        func isUIQueryTimeout(_ text: Substring) -> Bool {
+            let token = "Timed out while evaluating UI query"
+            guard text.hasPrefix(token) else { return false }
+            let rest = text.dropFirst(token.count)
+            return rest.isEmpty || rest == "." || rest.hasPrefix(". ") || rest.hasPrefix(".\n")
+        }
+
+        func isAppNotRunning(_ text: Substring) -> Bool {
+            if text.hasPrefix("Lost connection to the application")
+                || text.hasPrefix("Lost connection to application")
+                || text.hasPrefix("Target application is not running")
+            {
+                return true
+            }
+            if text.hasPrefix("Application ") {
+                return text.contains(" is not running") || text.contains(" crashed")
+            }
+            return false
+        }
+
+        func isKeyboardFocus(_ text: Substring) -> Bool {
+            text.hasPrefix("Neither element nor any descendant has keyboard focus")
+                || text.hasPrefix("Failed to synthesize event: Neither element nor any descendant has keyboard focus")
+                || text.hasPrefix("The element does not have keyboard focus")
+        }
+
+        func isNotHittable(_ text: Substring) -> Bool {
+            if text.hasPrefix("Failed to scroll to visible")
+                || text.hasPrefix("Failed to find hittable point")
+                || text.hasPrefix("Could not determine hit point")
+            {
+                return true
+            }
+            if text.hasPrefix("Hit point ") || text.hasPrefix("Element ") {
+                return text.contains(" is not hittable") || text.contains(" not hittable")
+            }
+            return false
+        }
+
+        func isNoMatch(_ text: Substring) -> Bool {
+            if text.hasPrefix("No matches found for ")
+                || text.hasPrefix("Multiple matching elements found for ")
+                || text.hasPrefix("Failed to find matching element")
+            {
+                return true
+            }
+            if text.hasPrefix("Element at index ") {
+                return text.contains(" disappeared") || text.contains(" does not exist")
+            }
+            return false
+        }
+
+        func isExplicitAssertion(_ text: Substring) -> Bool {
+            text.hasPrefix("XCTAssert")
+                || text.hasPrefix("Assertion Failure")
+                || text.hasPrefix("Assertion failed")
+                || text.hasPrefix("failed - ")
+        }
+
+        func classifyTemplate(_ raw: String) -> RehearsalOpenIssueClass {
+            let full = raw[...]
+            guard !full.isEmpty else { return .unrecognized }
+
+            // Explicit assertion prefixes take precedence so assertion messages quoting XCUITest
+            // templates are classified as `assertion_text`, never as AX/snapshot/app errors.
+            if isExplicitAssertion(full) { return .assertionText }
+
+            let hasSnapshotWrapper: Bool
+            let body: Substring
+            if full.hasPrefix("Failed to get matching snapshot: ") {
+                hasSnapshotWrapper = true
+                body = full.dropFirst("Failed to get matching snapshot: ".count)
+            } else if full.hasPrefix("Failed to get matching snapshots: ") {
+                hasSnapshotWrapper = true
+                body = full.dropFirst("Failed to get matching snapshots: ".count)
+            } else {
+                hasSnapshotWrapper = false
+                body = full
+            }
+
+            // Stable priority inside or outside a snapshot shell: specific causes before generic
+            // snapshot fallback.
+            if isKeyboardFocus(body) { return .keyboardFocus }
+            if isAppNotRunning(body) { return .appNotRunning }
+            if isNotHittable(body) { return .notHittable }
+            if isNoMatch(body) { return .noMatch }
+            if body.hasPrefix("Error getting main window ") { return .mainWindow }
+            if matchesTokenPrefix(body, "kAXErrorCannotComplete")
+                || matchesTokenPrefix(body, "Error kAXErrorCannotComplete")
+                || matchesTokenPrefix(body, "AX error -25204")
+            {
+                return .axCannotComplete
+            }
+            if isUIQueryTimeout(body) { return .snapshotTimeout }
+            if hasSnapshotWrapper
+                || body.hasPrefix("Failed to get snapshot")
+                || body.hasPrefix("Snapshot request for ")
+            {
+                return .snapshotTimeout
+            }
+            return .unrecognized
+        }
+
+        let compactClass = classifyTemplate(compactDescription)
+        if compactClass != .unrecognized { return compactClass }
+
+        if let detailed = detailedDescription, !detailed.isEmpty {
+            let detailedClass = classifyTemplate(detailed)
+            if detailedClass != .unrecognized { return detailedClass }
+        }
+
+        if isAssertionFailure,
+           !compactDescription.isEmpty || !(detailedDescription?.isEmpty ?? true)
+        {
+            return .assertionText
+        }
+        return .unrecognized
+    }
+
     /// Fixed canonical order of `AppShell` mobile nav tabs.
     static var navControls: [(token: String, predicate: NSPredicate)] {
         [
@@ -341,6 +470,20 @@ enum RehearsalInstancePredicates {
             )),
         ]
     }
+}
+
+/// Closed diagnostic classification of the first strict `XCTIssue` in `open_instance`.
+/// Independent of the retry whitelist: classifying a template here never permits retrying it.
+enum RehearsalOpenIssueClass: String, Equatable {
+    case snapshotTimeout = "snapshot_timeout"
+    case mainWindow = "main_window"
+    case axCannotComplete = "ax_cannot_complete"
+    case noMatch = "no_match"
+    case notHittable = "not_hittable"
+    case appNotRunning = "app_not_running"
+    case keyboardFocus = "keyboard_focus"
+    case assertionText = "assertion_text"
+    case unrecognized
 }
 
 /// Pure-Foundation stability timer and shared-deadline gate used directly by `open_instance`'s
@@ -491,8 +634,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         case assertion
         case thrown
         case system
-        case timeout
-        case other
+        case uncaught
+        case unmatchedExpected = "unmatched_expected"
+        case performance
     }
 
     private enum ConsentOutcome: String {
@@ -526,6 +670,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private struct OpenInstanceObservation {
         let issuePhase: OpenIssuePhase
         let issueType: OpenIssueType
+        let issueClass: RehearsalOpenIssueClass?
         let axIssues: Int
         let consentTapped: Bool
         let consentOutcome: ConsentOutcome
@@ -537,7 +682,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         var suffix: String {
             var parts = " issue_phase=\(issuePhase.rawValue) issue_type=\(issueType.rawValue)"
-                + " ax_issues=\(axIssues)"
+            if let issueClass {
+                parts += " issue_class=\(issueClass.rawValue)"
+            }
+            parts += " ax_issues=\(axIssues)"
                 + " consent_tapped=\(consentTapped ? "true" : "false")"
                 + " consent_outcome=\(consentOutcome.rawValue)"
             if let landingReads {
@@ -574,8 +722,18 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private var issueCount = 0
     private var activeObservationScope: ObservationScope?
     private var activeOpenIssuePhase: OpenIssuePhase?
-    private var firstOpenIssuePhase: OpenIssuePhase?
-    private var firstOpenIssueType: OpenIssueType?
+    private var firstOpenStrictIssue: FirstOpenStrictIssue?
+
+    private struct StrictIssueSummary {
+        let type: OpenIssueType
+        let issueClass: RehearsalOpenIssueClass
+    }
+
+    private struct FirstOpenStrictIssue {
+        let phase: OpenIssuePhase
+        let type: OpenIssueType
+        let issueClass: RehearsalOpenIssueClass
+    }
 
     private enum ObservationScope {
         case diagnostic(IssueFlag)
@@ -591,7 +749,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         private var _toleratedIssueSeen = false
         private var _strictIssueSeen = false
         private var _strictIssueRecordedInOverride = false
-        private var _firstStrictIssueType: OpenIssueType?
+        private var _firstStrictIssue: StrictIssueSummary?
 
         var toleratedIssueSeen: Bool {
             lock.lock()
@@ -617,32 +775,36 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             lock.unlock()
         }
 
-        func markStrictFromMatcher(type: OpenIssueType) {
+        func markStrictFromMatcher(_ summary: StrictIssueSummary) {
             lock.lock()
             _strictIssueSeen = true
-            if _firstStrictIssueType == nil { _firstStrictIssueType = type }
+            if _firstStrictIssue == nil { _firstStrictIssue = summary }
             lock.unlock()
         }
 
-        func markStrictFromRecordOverride(type: OpenIssueType) {
+        func markStrictFromRecordOverride(_ summary: StrictIssueSummary) -> StrictIssueSummary {
             lock.lock()
+            defer { lock.unlock() }
             _strictIssueSeen = true
             _strictIssueRecordedInOverride = true
-            if _firstStrictIssueType == nil { _firstStrictIssueType = type }
-            lock.unlock()
+            let first = _firstStrictIssue ?? summary
+            _firstStrictIssue = first
+            return first
         }
 
-        func strictFallbackIfMissedByRecordOverride() -> OpenIssueType? {
+        func strictFallbackIfMissedByRecordOverride() -> StrictIssueSummary? {
             lock.lock()
             defer { lock.unlock() }
             guard _strictIssueSeen, !_strictIssueRecordedInOverride else { return nil }
-            return _firstStrictIssueType ?? .other
+            return _firstStrictIssue
         }
     }
 
     private static func mapIssueType(_ type: XCTIssue.IssueType) -> OpenIssueType {
-        // Apple's public `XCTIssue.IssueType` has no dedicated timeout or snapshot case.
-        // Never infer from issue descriptions, associatedError, or rawValue.
+        // Map all six public Apple `XCTIssue.IssueType` cases verbatim. Never alias a future
+        // `@unknown default` case onto one of the six known types: return `.none` as an
+        // impossible-to-represent sentinel while keeping the hard `test_issue` failure (the
+        // Python parser withholds `detail=test_issue` records whose `issue_type` is `none`).
         switch type {
         case .assertionFailure:
             return .assertion
@@ -650,11 +812,25 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return .thrown
         case .system:
             return .system
-        case .performanceRegression, .uncaughtException, .unmatchedExpectedFailure:
-            return .other
+        case .uncaughtException:
+            return .uncaught
+        case .unmatchedExpectedFailure:
+            return .unmatchedExpected
+        case .performanceRegression:
+            return .performance
         @unknown default:
-            return .other
+            return .none
         }
+    }
+
+    private static func summarizeStrictIssue(_ issue: XCTIssue) -> StrictIssueSummary {
+        let type = mapIssueType(issue.type)
+        let issueClass = RehearsalInstancePredicates.classifyOpenIssueClass(
+            compactDescription: issue.compactDescription,
+            detailedDescription: issue.detailedDescription,
+            isAssertionFailure: type == .assertion
+        )
+        return StrictIssueSummary(type: type, issueClass: issueClass)
     }
 
     private static func isToleratedOpenInstanceAXIssue(_ issue: XCTIssue) -> Bool {
@@ -664,27 +840,30 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return RehearsalInstancePredicates.isToleratedAXSnapshotCompactDescription(issue.compactDescription)
     }
 
-    private func recordStrictIssue(type: OpenIssueType) {
+    private func recordStrictIssue(_ summary: @autoclosure () -> StrictIssueSummary) {
         issueCount += 1
-        if firstOpenIssuePhase == nil, let phase = activeOpenIssuePhase {
-            firstOpenIssuePhase = phase
-            firstOpenIssueType = type
+        if firstOpenStrictIssue == nil, let phase = activeOpenIssuePhase {
+            let first = summary()
+            firstOpenStrictIssue = FirstOpenStrictIssue(
+                phase: phase,
+                type: first.type,
+                issueClass: first.issueClass
+            )
         }
     }
 
     override func record(_ issue: XCTIssue) {
         switch activeObservationScope {
         case .none:
-            recordStrictIssue(type: Self.mapIssueType(issue.type))
+            recordStrictIssue(Self.summarizeStrictIssue(issue))
         case .diagnostic(let flag):
             flag.raised = true
         case .mainPageSample(let tracker):
             if Self.isToleratedOpenInstanceAXIssue(issue) {
                 tracker.markTolerated()
             } else {
-                let mappedType = Self.mapIssueType(issue.type)
-                tracker.markStrictFromRecordOverride(type: mappedType)
-                recordStrictIssue(type: mappedType)
+                let first = tracker.markStrictFromRecordOverride(Self.summarizeStrictIssue(issue))
+                recordStrictIssue(first)
             }
         }
         super.record(issue)
@@ -748,8 +927,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var openObservation: OpenInstanceObservation?
         step(.openInstance, suffix: { openObservation?.suffix ?? "" }) {
             let beforeTapIssues = issueCount
-            firstOpenIssuePhase = nil
-            firstOpenIssueType = nil
+            firstOpenStrictIssue = nil
             activeOpenIssuePhase = .rowLookup
             defer { activeOpenIssuePhase = nil }
 
@@ -766,11 +944,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             guard tapInitiated else {
                 let hadIssue = issueCount != beforeTapIssues
-                let phase: OpenIssuePhase = hadIssue ? (firstOpenIssuePhase ?? .rowLookup) : .none
-                let issueType: OpenIssueType = hadIssue ? (firstOpenIssueType ?? .other) : .none
+                let phase: OpenIssuePhase = hadIssue ? (firstOpenStrictIssue?.phase ?? .rowLookup) : .none
+                let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .none) : .none
+                let issueClass: RehearsalOpenIssueClass? = hadIssue ? (firstOpenStrictIssue?.issueClass ?? .unrecognized) : nil
                 openObservation = OpenInstanceObservation(
                     issuePhase: phase,
                     issueType: issueType,
+                    issueClass: issueClass,
                     axIssues: 0,
                     consentTapped: false,
                     consentOutcome: .notShown,
@@ -807,6 +987,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     openObservation = OpenInstanceObservation(
                         issuePhase: .none,
                         issueType: .none,
+                        issueClass: nil,
                         axIssues: axIssues,
                         consentTapped: consent.tapped,
                         consentOutcome: .notPassed,
@@ -821,6 +1002,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 openObservation = OpenInstanceObservation(
                     issuePhase: .none,
                     issueType: .none,
+                    issueClass: nil,
                     axIssues: axIssues,
                     consentTapped: consent.tapped,
                     consentOutcome: consentOutcome,
@@ -835,9 +1017,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
             let hadIssue = issueCount != beforeTapIssues
             let phase: OpenIssuePhase = hadIssue
-                ? (firstOpenIssuePhase ?? (enteredLandingProbe ? .landingProbe : .tap))
+                ? (firstOpenStrictIssue?.phase ?? (enteredLandingProbe ? .landingProbe : .tap))
                 : .none
-            let issueType: OpenIssueType = hadIssue ? (firstOpenIssueType ?? .other) : .none
+            let issueType: OpenIssueType = hadIssue ? (firstOpenStrictIssue?.type ?? .none) : .none
+            let issueClass: RehearsalOpenIssueClass? = hadIssue ? (firstOpenStrictIssue?.issueClass ?? .unrecognized) : nil
 
             // The open already failed (`wrong_landing` or `test_issue`). Isolate extra read-only
             // observations in narrow non-strict XCTExpectFailure scopes so diagnostic AX issues
@@ -876,6 +1059,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             openObservation = OpenInstanceObservation(
                 issuePhase: phase,
                 issueType: issueType,
+                issueClass: issueClass,
                 axIssues: axIssues,
                 consentTapped: consent.tapped,
                 consentOutcome: consent.outcome(reachedStableWorkbench: false),
@@ -1508,7 +1692,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 tracker.markTolerated()
                 return true
             }
-            tracker.markStrictFromMatcher(type: Self.mapIssueType(issue.type))
+            tracker.markStrictFromMatcher(Self.summarizeStrictIssue(issue))
             return false
         }
         let continuing = continueAfterFailure
@@ -1523,8 +1707,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             defer { activeObservationScope = previousScope }
             return body(tracker)
         }
-        if let missedType = tracker.strictFallbackIfMissedByRecordOverride() {
-            recordStrictIssue(type: missedType)
+        if let missed = tracker.strictFallbackIfMissedByRecordOverride() {
+            recordStrictIssue(missed)
         }
         let hadStrictIssue = tracker.strictIssueSeen
         let tolerated = tracker.toleratedIssueSeen

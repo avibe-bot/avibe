@@ -134,6 +134,27 @@ precondition(member(20.2, awaiting: true) == nil && member(20.3) == nil)
 precondition(stability.recordCleanSample(landing: "workbench", loading: false, awaiting: false, at: 24) == nil)
 precondition(member(56.5) == nil && member(59) == nil && member(60) == nil)
 precondition(stability.canTapStrictContinue(at: 59.999) && !stability.canTapStrictContinue(at: 60))
+// Diagnostics classify strict issues independently of the retry whitelist.
+for (message, expected) in [
+    ("Failed to get matching snapshot: Timed out while evaluating UI query.", "snapshot_timeout"),
+    ("Failed to get matching snapshot: Error getting main window kAXErrorServerNotFound", "main_window"),
+    ("Failed to get matching snapshots: AX error -25204.", "ax_cannot_complete"),
+    ("No matches found for 'private@example.invalid'", "no_match"),
+    ("Hit point for Element 'private-canary' is not hittable", "not_hittable"),
+    ("Application 'private-canary' is not running", "app_not_running"),
+    ("Failed to synthesize event: Neither element nor any descendant has keyboard focus.", "keyboard_focus"),
+    ("Assertion Failure: Failed to get matching snapshot: private-canary", "assertion_text"),
+    ("private@example.invalid\n::warning::private-canary", "unrecognized"),
+    ("Timed out while evaluating UI queryable", "unrecognized"),
+    ("Failed to get matching snapshot: AX error -25205", "snapshot_timeout"),
+] {
+    precondition(P.classifyOpenIssueClass(compactDescription: message).rawValue == expected)
+}
+precondition(!P.isToleratedAXSnapshotCompactDescription("Failed to get matching snapshot: AX error -25205"))
+precondition(P.classifyOpenIssueClass(compactDescription: "No matches found for private-canary",
+    detailedDescription: "Application 'private-canary' crashed") == .noMatch)
+precondition(P.classifyOpenIssueClass(compactDescription: "opaque private-canary",
+    detailedDescription: "Application 'private-canary' crashed") == .appNotRunning)
 print("instance-predicates=ok")
 ''', encoding="utf-8")
     result = subprocess.run([swift, str(script)], capture_output=True, check=False, timeout=35,

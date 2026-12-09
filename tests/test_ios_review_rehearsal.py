@@ -41,7 +41,10 @@ LINE = re.compile(
     r"detail=(?:ok|unavailable|after_failure|config|not_hittable|not_signed_in|not_found|wrong_landing|"
     r"consent_state_unproven|consent_granted|no_bubble|no_reply|test_issue|missing_evidence|"
     r"password_field_not_focused|new_conversation_unavailable)"
-    r"(?: issue_phase=(?:none|row_lookup|tap|landing_probe) issue_type=(?:assertion|thrown|system|timeout|other|none)"
+    r"(?: issue_phase=(?:none|row_lookup|tap|landing_probe)"
+    r" issue_type=(?:assertion|thrown|system|uncaught|unmatched_expected|performance|none)"
+    r"(?: issue_class=(?:snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
+    r"keyboard_focus|assertion_text|unrecognized))?"
     r" ax_issues=(?:0|[1-9][0-9]?)"
     r" consent_tapped=(?:true|false) consent_outcome=(?:passed|not_passed|not_shown)(?: landing_reads=[1-3])?)?"
     r"(?: landing=(?:workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
@@ -110,7 +113,7 @@ def test_pass_and_optional_voice_skip(tmp_path, detail):
 @pytest.mark.parametrize("account", ("true", "false", "unknown"))
 def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landing, account, preflight):
     suffix = NO_ISSUE if phase == "none" else (
-        " issue_phase=landing_probe issue_type=system ax_issues=2 consent_tapped=false consent_outcome=not_shown landing_reads=3"
+        " issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=false consent_outcome=not_shown landing_reads=3"
     )
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail={detail}{suffix}"
            f" landing={landing} account_signed_in={account} observation=valid\n").encode()
@@ -129,12 +132,12 @@ def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landi
 
 
 @pytest.mark.parametrize("needle", (
-    "issue_phase=landing_probe", "issue_type=system", "ax_issues=2", "consent_tapped=true", "consent_outcome=not_passed",
-    "landing_reads=3", "consent_page account_signed_in=unknown", "observation=ax_issue",
+    "issue_phase=landing_probe", "issue_type=system", "issue_class=snapshot_timeout", "ax_issues=2",
+    "consent_tapped=true", "consent_outcome=not_passed", "landing_reads=3", "consent_page account_signed_in=unknown", "observation=ax_issue",
 ))
 def test_password_scan_covers_instance_observation_suffix(tmp_path, needle):
     row = (b"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue"
-           b" issue_phase=landing_probe issue_type=system ax_issues=2 consent_tapped=true consent_outcome=not_passed"
+           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=true consent_outcome=not_passed"
            b" landing_reads=3 landing=consent_page account_signed_in=unknown observation=ax_issue\n")
     (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
     (tmp_path / "voice.log").write_bytes(VOICE_PASS)
@@ -148,13 +151,13 @@ def test_password_scan_covers_instance_observation_suffix(tmp_path, needle):
 
 
 @pytest.mark.parametrize("field", (
-    b"issue_phase", b"issue_type", b"ax_issues", b"consent_tapped", b"consent_outcome", b"landing_reads", b"landing",
+    b"issue_phase", b"issue_type", b"issue_class", b"ax_issues", b"consent_tapped", b"consent_outcome", b"landing_reads", b"landing",
     b"account_signed_in", b"observation",
 ))
 @pytest.mark.parametrize("poison", POISONS + (b"tap\n::warning::private",))
 def test_instance_observation_rejects_poison(tmp_path, field, poison):
     row = (b"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue"
-           b" issue_phase=landing_probe issue_type=system ax_issues=2 consent_tapped=true consent_outcome=not_passed"
+           b" issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=true consent_outcome=not_passed"
            b" landing_reads=3 landing=consent_page account_signed_in=unknown observation=ax_issue\n")
     bad = re.sub(rb"(?<= " + field + rb"=)[a-z0-9_]+", lambda _: poison, row)
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_INSTANCE]) + bad)
@@ -175,7 +178,7 @@ def test_main_ax_count_rejects_missing_or_noncanonical_values(tmp_path, replacem
     assert "::warning::private" not in "\n".join(lines)
 
 
-INSTANCE_ISSUE = " issue_phase=landing_probe issue_type=system ax_issues=2 consent_tapped=false consent_outcome=not_shown"
+INSTANCE_ISSUE = " issue_phase=landing_probe issue_type=system issue_class=snapshot_timeout ax_issues=2 consent_tapped=false consent_outcome=not_shown"
 
 
 PAGE_IDENTITY = (
@@ -185,9 +188,10 @@ PAGE_IDENTITY = (
 )
 MAX_OPEN_FAILURE = (
     "[rehearsal] step=open_instance result=failed ms=999999 detail=test_issue"
-    " issue_phase=landing_probe issue_type=assertion ax_issues=99 consent_tapped=false consent_outcome=not_passed"
+    " issue_phase=landing_probe issue_type=unmatched_expected issue_class=ax_cannot_complete"
+    " ax_issues=99 consent_tapped=false consent_outcome=not_passed"
     " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"
-    + PAGE_IDENTITY
+    + PAGE_IDENTITY.replace("=true", "=false")
 )
 
 
@@ -220,10 +224,11 @@ def test_failed_open_page_identity_rejects_poison_or_ambiguous_lists(tmp_path, o
     assert rc == 1 and lines[OPEN_INSTANCE].endswith("detail=missing_evidence")
 
 
-@pytest.mark.parametrize("password", (MARKER, "nav_kinds=inbox,workbench,capabilities,apps", "ax_issues=99"))
+@pytest.mark.parametrize("password", (MARKER, "nav_kinds=inbox,workbench,capabilities,apps", "ax_issues=99",
+                                      "issue_type=unmatched_expected", "issue_class=ax_cannot_complete"))
 def test_maximal_open_identity_fits_the_scanned_candidate(tmp_path, password):
     row = MAX_OPEN_FAILURE.encode() + b"\n"
-    assert 256 < len(row) <= rehearsal.STEP_LINE_LIMIT
+    assert len(row) == 575 <= rehearsal.STEP_LINE_LIMIT
     raw = tmp_path / "raw-rehearsal.log"
     voice = tmp_path / "voice.log"
     raw.write_bytes(b"".join(CANDIDATES[:OPEN_INSTANCE]) + row)
@@ -240,9 +245,16 @@ def test_maximal_open_identity_fits_the_scanned_candidate(tmp_path, password):
 
 
 @pytest.mark.parametrize(("result", "detail", "suffix"), [
+    ("failed", "test_issue", INSTANCE_ISSUE.replace(" issue_class=snapshot_timeout", "")
+     + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"),
+    ("failed", "test_issue", INSTANCE_ISSUE.replace("issue_type=system", "issue_type=none")
+     + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"),
+    ("failed", "test_issue", INSTANCE_ISSUE.replace("issue_type=system", "issue_type=other")
+     + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"),
+    ("passed", "ok", NO_ISSUE.replace("ax_issues=0", "issue_class=unrecognized ax_issues=0") + " landing=workbench"),
     ("failed", "not_hittable", NO_ISSUE.replace("ax_issues=0", "ax_issues=3")),
-    ("failed", "test_issue", " issue_phase=row_lookup issue_type=other ax_issues=1 consent_tapped=false consent_outcome=not_shown"),
-    ("failed", "test_issue", " issue_phase=tap issue_type=other ax_issues=1 consent_tapped=false consent_outcome=not_shown"
+    ("failed", "test_issue", " issue_phase=row_lookup issue_type=uncaught issue_class=unrecognized ax_issues=1 consent_tapped=false consent_outcome=not_shown"),
+    ("failed", "test_issue", " issue_phase=tap issue_type=uncaught issue_class=unrecognized ax_issues=1 consent_tapped=false consent_outcome=not_shown"
      " landing=workbench_member observation=valid"),
     ("passed", "ok", " landing=workbench"),
     ("passed", "ok", NO_ISSUE + " landing=workbench account_signed_in=true"),
@@ -272,7 +284,7 @@ def test_instance_observation_rejects_inconsistent_outcomes(tmp_path, result, de
     assert rc == 1 and lines[OPEN_INSTANCE].endswith("ms=0 detail=missing_evidence")
 
 
-@pytest.mark.parametrize("suffix", (NO_ISSUE.encode(), b" ax_issues=3", b" landing=workbench",
+@pytest.mark.parametrize("suffix", (NO_ISSUE.encode(), b" ax_issues=3", b" issue_class=unrecognized", b" landing=workbench",
                                     b" landing=other account_signed_in=unknown observation=valid" + PAGE_IDENTITY.encode()))
 def test_instance_observation_rejects_fields_on_other_steps(tmp_path, suffix):
     first = CANDIDATES[0].rstrip(b"\n") + suffix + b"\n"
@@ -293,15 +305,15 @@ def test_skipped_open_instance_cannot_carry_ax_count(tmp_path):
     ("row_lookup", "assertion", ""), ("tap", "thrown", " landing=workbench observation=valid"),
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=unknown observation=ax_issue"),
     ("landing_probe", "system", " landing_reads=1 landing=unread account_signed_in=true observation=ax_issue"),
-    ("landing_probe", "timeout", " landing_reads=2 landing=sign_in_page account_signed_in=unknown observation=valid"),
-    ("landing_probe", "other", " landing_reads=2 landing=workbench_member observation=valid" + PAGE_IDENTITY),
+    ("landing_probe", "system", " landing_reads=2 landing=sign_in_page account_signed_in=unknown observation=valid"),
+    ("landing_probe", "uncaught", " landing_reads=2 landing=workbench_member observation=valid" + PAGE_IDENTITY),
     ("landing_probe", "assertion", " landing_reads=3 landing=welcome_or_list account_signed_in=unknown observation=ax_issue"),
-    ("landing_probe", "other", " landing_reads=3 landing=unread account_signed_in=unknown observation=valid"),
+    ("landing_probe", "unmatched_expected", " landing_reads=3 landing=unread account_signed_in=unknown observation=valid"),
 ])
 def test_open_instance_preserves_test_issue_and_observation(tmp_path, phase, kind, observation):
     ax_issues = 2 if phase == "landing_probe" else 0
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue issue_phase={phase} issue_type={kind}"
-           f" ax_issues={ax_issues} consent_tapped=false consent_outcome=not_shown{observation}")
+           f" issue_class=unrecognized ax_issues={ax_issues} consent_tapped=false consent_outcome=not_shown{observation}")
     tail = [f"[rehearsal] step={step} result=skipped ms=0 detail=after_failure\n".encode()
             for step in STEPS[OPEN_INSTANCE + 1:]]
     rc, lines = _run_report(tmp_path, b"".join([*CANDIDATES[:OPEN_INSTANCE], row.encode() + b"\n", *tail]), "failed")
@@ -562,12 +574,16 @@ def test_exact_swift_step_outcomes_cross_the_report_boundary(tmp_path):
 
     tail = [_step_row(step, "skipped", "after_failure") for step in STEPS[OPEN_INSTANCE + 1:]]
     open_rows = [("failed", "not_hittable", NO_ISSUE)]
-    for issue_type in ("assertion", "thrown", "system", "other"):
-        open_rows.append(("failed", "test_issue", f" issue_phase=row_lookup issue_type={issue_type} ax_issues=0"
+    for issue_type in ("assertion", "thrown", "system", "uncaught", "unmatched_expected", "performance"):
+        open_rows.append(("failed", "test_issue", f" issue_phase=row_lookup issue_type={issue_type} issue_class=unrecognized ax_issues=0"
                           " consent_tapped=false consent_outcome=not_shown"))
         for landing in ("workbench", "workbench_member"):
-            open_rows.append(("failed", "test_issue", f" issue_phase=tap issue_type={issue_type} ax_issues=0"
+            open_rows.append(("failed", "test_issue", f" issue_phase=tap issue_type={issue_type} issue_class=unrecognized ax_issues=0"
                               f" consent_tapped=false consent_outcome=not_shown landing={landing} observation=valid"))
+    for issue_class in ("snapshot_timeout", "main_window", "ax_cannot_complete", "no_match", "not_hittable",
+                        "app_not_running", "keyboard_focus", "assertion_text", "unrecognized"):
+        open_rows.append(("failed", "test_issue", INSTANCE_ISSUE.replace("snapshot_timeout", issue_class)
+                          + " landing_reads=1 landing=unread account_signed_in=unknown observation=valid"))
     approved = NO_ISSUE.replace("tapped=false", "tapped=true").replace("not_shown", "passed")
     tapped_failure = approved.replace("outcome=passed", "outcome=not_passed")
     for landing in ("workbench", "workbench_member"):
