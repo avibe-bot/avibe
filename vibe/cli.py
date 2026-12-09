@@ -8895,6 +8895,178 @@ def _print_data_retention_human(payload: dict) -> None:
         print(f"retention status: {status}")
 
 
+def cmd_data_slim(args):
+    from storage import sqlite_slimming
+    from storage.db import create_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    inactive_days_raw = getattr(args, "inactive_days", sqlite_slimming.DEFAULT_INACTIVE_BACKGROUND_DAYS)
+    if inactive_days_raw is None:
+        inactive_days_raw = sqlite_slimming.DEFAULT_INACTIVE_BACKGROUND_DAYS
+    try:
+        inactive_days = sqlite_slimming.validate_inactive_background_days(
+            inactive_days_raw, field="--inactive-days"
+        )
+    except ValueError:
+        print(
+            f"--inactive-days must be between {sqlite_slimming.MIN_INACTIVE_BACKGROUND_DAYS} and "
+            f"{sqlite_slimming.MAX_INACTIVE_BACKGROUND_DAYS}; refusing to run instead of silently clamping.",
+            file=sys.stderr,
+        )
+        return 1
+
+    max_batches = getattr(args, "max_batches", None)
+    if max_batches is not None:
+        try:
+            max_batches = sqlite_slimming.validate_max_batches(max_batches, field="--max-batches")
+        except ValueError:
+            print("--max-batches must be a positive integer.", file=sys.stderr)
+            return 1
+
+    compact = bool(getattr(args, "compact", False))
+    should_run = bool(getattr(args, "run", False)) or compact
+
+    maintenance = contextlib.ExitStack()
+    try:
+        if compact:
+            from vibe import runtime
+
+            try:
+                maintenance.enter_context(runtime.offline_maintenance())
+            except runtime.OfflineMaintenanceUnavailable as exc:
+                print(f"{exc} To run slimming online, omit --compact. No slimming was performed.", file=sys.stderr)
+                return 1
+        ensure_sqlite_state()
+        engine = create_sqlite_engine(read_only=not should_run)
+        # LIFO cleanup closes SQLite before the offline boundary admits starts.
+        maintenance.callback(engine.dispose)
+
+        exit_code = 0
+        if should_run:
+            payload = sqlite_slimming.run_slim(
+                engine,
+                inactive_background_days=inactive_days,
+                max_batches=max_batches,
+                compact=compact,
+            )
+            run_status = str(payload.get("status"))
+            if run_status in {"busy", "lease_lost", "cancelled"}:
+                exit_code = 1
+        else:
+            payload = {
+                "mode": "plan",
+                **sqlite_slimming.plan_slim(engine, inactive_background_days=inactive_days),
+            }
+        if getattr(args, "json", False):
+            _print_cli_payload("data_slim", **payload)
+        else:
+            _print_data_slim_human(payload)
+        return exit_code
+    except Exception as exc:  # noqa: BLE001
+        from storage.migrations import ServiceUpdatePending
+
+        if isinstance(exc, ServiceUpdatePending):
+            raise
+        print(f"Database slimming command failed: {str(exc)}", file=sys.stderr)
+        return 1
+    finally:
+        maintenance.close()
+
+
+def _print_data_slim_human(payload: dict) -> None:
+    mode = str(payload.get("mode") or "run")
+    if mode == "plan":
+        categories = payload.get("categories") or {}
+        thinking = categories.get("thinking_signatures") or {}
+        cache = categories.get("cache_baselines") or {}
+        skills = categories.get("skill_catalogs") or {}
+        vault = categories.get("vault_audit_snapshots") or {}
+        print(
+            "Eligible rows: {rows} ({size} reclaimable logically).".format(
+                rows=int(payload.get("total_eligible_rows") or 0),
+                size=_format_byte_size(int(payload.get("total_reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  thinking signatures: {rows} row(s) across {sessions} session(s) ({size})".format(
+                rows=int(thinking.get("eligible_rows") or 0),
+                sessions=int(thinking.get("eligible_sessions") or 0),
+                size=_format_byte_size(int(thinking.get("reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  cache baselines: {rows} row(s) ({size})".format(
+                rows=int(cache.get("eligible_rows") or 0),
+                size=_format_byte_size(int(cache.get("reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  skill catalogs: {rows} row(s) ({size})".format(
+                rows=int(skills.get("eligible_rows") or 0),
+                size=_format_byte_size(int(skills.get("reclaimable_bytes") or 0)),
+            )
+        )
+        print(
+            "  vault audit snapshots: {rows} row(s) ({size})".format(
+                rows=int(vault.get("eligible_rows") or 0),
+                size=_format_byte_size(int(vault.get("reclaimable_bytes") or 0)),
+            )
+        )
+        orphans = payload.get("orphan_legacy_indexes") or []
+        print(
+            "auto_vacuum={mode}, freelist={freelist} page(s) ({size}), orphan legacy indexes={orphans}.".format(
+                mode=str(payload.get("auto_vacuum_mode") or "UNKNOWN"),
+                freelist=int(payload.get("freelist_count") or 0),
+                size=_format_byte_size(int(payload.get("reclaimable_freelist_bytes") or 0)),
+                orphans=", ".join(orphans) if orphans else "none",
+            )
+        )
+        return
+
+    status = str(payload.get("status") or "unknown")
+    if status in {"ok", "ok_with_contested_compaction"}:
+        print(
+            "Slimming pass updated {rows} row(s) ({size} reclaimed logically in {batches} batch(es)).".format(
+                rows=int(payload.get("modified_rows") or 0),
+                size=_format_byte_size(int(payload.get("saved_bytes") or 0)),
+                batches=int(payload.get("batches") or 0),
+            )
+        )
+        if payload.get("truncated"):
+            print("Stopped at --max-batches limit; re-run to continue.")
+        inc_pages = int(payload.get("incremental_reclaimed_pages") or 0)
+        if inc_pages > 0:
+            print(f"Incremental vacuum reclaimed {inc_pages} page(s) online.")
+        compaction = payload.get("compaction") or {}
+        compaction_status = str(compaction.get("status") or "not_attempted")
+        if compaction_status == "vacuumed":
+            dropped = compaction.get("dropped_indexes") or []
+            dropped_msg = f"; dropped orphan indexes: {', '.join(dropped)}" if dropped else ""
+            print(
+                "Database compacted (auto_vacuum={mode}); {size} returned to disk{dropped}.".format(
+                    mode=str(compaction.get("auto_vacuum_mode") or "UNKNOWN"),
+                    size=_format_byte_size(int(compaction.get("reclaimed_bytes") or 0)),
+                    dropped=dropped_msg,
+                )
+            )
+        elif compaction_status == "deferred":
+            print(
+                "Compaction deferred ({reason}); row slimming committed, disk space returns on a later safe pass.".format(
+                    reason=_COMPACTION_REASONS.get(str(compaction.get("reason")), "compaction was not safe to run")
+                )
+            )
+        elif compaction_status == "skipped":
+            print("Compaction skipped: nothing to compact.")
+    elif status == "busy":
+        print("Another slimming run is active; try again later.")
+    elif status == "lease_lost":
+        print("This pass lost its lease to another slimming run; slimming stopped partway. Retry once the other run finishes.")
+    elif status == "cancelled":
+        print("Slimming stopped at a batch boundary; no completion was recorded.")
+    else:
+        print(f"slim status: {status}")
+
+
 def cmd_data_skill_usage(args):
     """Instance-management diagnostics; statistics remain off the user-facing UI."""
     try:
@@ -21557,12 +21729,12 @@ def build_parser():
 
     data_parser = subparsers.add_parser(
         "data",
-        help="Inspect Avibe data, and run explicit trace-retention maintenance",
-        description="Inspect local Avibe SQLite state with guarded read-only SQL, or run explicit maintenance: `query` is read-only, `retention --run` deletes old internal trace events online, and `retention --compact` requires the service and Web UI to be stopped.",
+        help="Inspect Avibe data, and run explicit retention or slimming maintenance",
+        description="Inspect local Avibe SQLite state with guarded read-only SQL, or run explicit maintenance: `query` is read-only, `retention --run` / `slim --run` run online, and `--compact` requires the service and Web UI to be stopped.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe data --help",
     )
-    data_subparsers = data_parser.add_subparsers(dest="data_command", metavar="{query,cache,retention,skill-usage}")
+    data_subparsers = data_parser.add_subparsers(dest="data_command", metavar="{query,cache,retention,slim,skill-usage}")
     data_subparsers.required = True
     skill_usage_parser = data_subparsers.add_parser(
         "skill-usage", help="Inspect or clear local Skill statistics (Instance Member or Owner)",
@@ -21657,6 +21829,46 @@ def build_parser():
         help="Also physically compact the database (VACUUM); implies --run. Requires both the service and Web UI to be stopped and excludes startup until maintenance finishes. Never stops them automatically; omit --compact for online retention.",
     )
     _add_json_flag(data_retention_parser)
+    data_slim_parser = data_subparsers.add_parser(
+        "slim",
+        help="Preview or run bounded SQLite slimming and incremental auto_vacuum maintenance",
+        description=(
+            "Preview or reclaim zero-feature-loss SQLite dead weight: dead pre-compaction / stale-background "
+            "thinking signatures, historical Epoch-3/4 compact backfills, and (with --compact) orphan legacy "
+            "index cleanup plus auto_vacuum=INCREMENTAL and VACUUM."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe data slim --help",
+    )
+    data_slim_parser.add_argument(
+        "--run",
+        action="store_true",
+        help="Run bounded online slimming batches now (default without --run is read-only plan).",
+    )
+    data_slim_parser.add_argument(
+        "--compact",
+        action="store_true",
+        help=(
+            "Also drop verified orphan legacy indexes, upgrade auto_vacuum to INCREMENTAL, and run VACUUM; "
+            "implies --run. Requires both the service and Web UI to be stopped and excludes startup until "
+            "maintenance finishes. Never stops them automatically; omit --compact for online slimming."
+        ),
+    )
+    data_slim_parser.add_argument(
+        "--inactive-days",
+        type=int,
+        default=30,
+        metavar="N",
+        help="Inactivity threshold in days for stale background sessions (minimum 7, default 30).",
+    )
+    data_slim_parser.add_argument(
+        "--max-batches",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum number of write batches to run in this pass.",
+    )
+    _add_json_flag(data_slim_parser)
 
     show_path_parser = show_subparsers.add_parser(
         "path",
@@ -22645,6 +22857,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("model-requests", "show"): "owner",
     ("model-requests", "export"): "owner",
     ("data", "retention"): "member",
+    ("data", "slim"): "member",
     # ``vibe mcp`` admits itself from raw argv (vibe/mcp_cli.py): discovery and
     # calls at Editor like Skills, management Owner-only. This floor is reached
     # only if argparse ever dispatches it. ``mcp-add`` / ``mcp-discover`` are
@@ -23114,6 +23327,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_data_skill_usage(args))
         if args.data_command == "retention":
             sys.exit(cmd_data_retention(args))
+        if args.data_command == "slim":
+            sys.exit(cmd_data_slim(args))
         parser.error("data command is required")
     if args.command == "task":
         if args.task_command == "add":

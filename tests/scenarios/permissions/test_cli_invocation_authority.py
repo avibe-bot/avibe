@@ -709,6 +709,8 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("viewer", _CREATE_AGENT, ("agent", "create"), False),
         ("viewer", ["data", "retention"], ("data", "retention"), False),
         ("member", ["data", "retention"], ("data", "retention"), True),
+        ("viewer", ["data", "slim"], ("data", "slim"), False),
+        ("member", ["data", "slim"], ("data", "slim"), True),
         ("member", _CREATE_AGENT, ("agent", "create"), True),
         ("editor", _CREATE_AGENT, ("agent", "create"), True),
         ("member", ["vault", "key", "export"], ("vault", "key", "export"), False),
