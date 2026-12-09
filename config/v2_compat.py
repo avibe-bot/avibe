@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
+from config.credential_fields import PlatformCredentialHealth
 from config.v2_config import (
     DEFAULT_AGENT_BACKEND,
     DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
@@ -55,6 +56,9 @@ class AntigravityCompatConfig:
     base_url: Optional[str] = None
     gcp_project: Optional[str] = None
     gcp_location: Optional[str] = None
+    api_key_ref: Optional[str] = None
+    api_key_generation: Optional[str] = None
+    api_key_inventory_binding: Optional[str] = None
 
 
 @dataclass
@@ -95,6 +99,7 @@ class AppCompatConfig:
     # Mirrors ``V2Config.runtime.harness_prompt_echo``; read on the IM turn path, so
     # it has to reach the controller's runtime config like ``resource_governance``.
     harness_prompt_echo: bool = True
+    system_credentials: PlatformCredentialHealth = field(default_factory=PlatformCredentialHealth)
 
     def enabled_platforms(self) -> list[str]:
         enabled = self.platforms.get("enabled") if isinstance(self.platforms, dict) else None
@@ -208,6 +213,9 @@ def to_app_config(
             base_url=v2.agents.antigravity.base_url,
             gcp_project=v2.agents.antigravity.gcp_project,
             gcp_location=v2.agents.antigravity.gcp_location,
+            api_key_ref=v2.agents.antigravity.api_key_ref,
+            api_key_generation=v2.agents.antigravity.api_key_generation,
+            api_key_inventory_binding=v2.agents.antigravity.api_key_inventory_binding,
         )
     slack = SlackConfig(**v2.slack.__dict__)
     return AppCompatConfig(
