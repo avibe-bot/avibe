@@ -480,9 +480,8 @@ export function VaultFieldRemoveConfirm({ field, revokesGrants }: { field: strin
 }
 
 /** Field presets for a single value; the value already typed moves into the default field. */
-export function VaultFieldTemplateMenu({ disabled, showTotpTemplate = false, onApply }: {
+export function VaultFieldTemplateMenu({ disabled, onApply }: {
   disabled?: boolean;
-  showTotpTemplate?: boolean;
   onApply: (fields: string[], defaultField: string) => void;
 }) {
   const { t } = useTranslation();
@@ -492,7 +491,7 @@ export function VaultFieldTemplateMenu({ disabled, showTotpTemplate = false, onA
   const appliedRef = useRef(false);
   const templates = [
     { label: t('vaults.fields.templateLogin'), fields: ['username', 'password'] },
-    ...(showTotpTemplate ? [{ label: t('vaults.fields.templateLogin2fa'), fields: ['username', 'password', 'totp'] }] : []),
+    { label: t('vaults.fields.templateLogin2fa'), fields: ['username', 'password', 'totp'] },
   ];
   return (
     <Popover open={open} onOpenChange={setOpen}>

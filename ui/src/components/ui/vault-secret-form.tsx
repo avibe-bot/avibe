@@ -1616,7 +1616,7 @@ export const VaultSecretForm: React.FC<{
           </Button>
           <InfoHint hover content={t('vaults.fields.multiHint')} label={t('vaults.dialog.moreInfo')} />
         </span>
-        <VaultFieldTemplateMenu disabled={submitting || staticSource === 'file'} showTotpTemplate={totpAllowed} onApply={applyFieldTemplate} />
+        <VaultFieldTemplateMenu disabled={submitting || staticSource === 'file'} onApply={applyFieldTemplate} />
       </div>
       {staticSource === 'file' ? <span className="text-[11px] text-muted">{t('vaults.fields.singleFile')}</span> : null}
     </div>
