@@ -592,38 +592,60 @@ def test_ci_unit_test_shards_and_lanes_execute_only_tia_selected_files_end_to_en
 
 def test_ci_pytest_metrics_records_loaded_repo_modules_only_when_opted_in(tmp_path: Path) -> None:
     """Zero-overhead sys.modules telemetry is emitted only when CI_TEST_METRICS_MODULES=1."""
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "core").mkdir()
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "core" / "__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "core" / "sample_telemetry_mod.py").write_text("X = 7\n", encoding="utf-8")
-    (tmp_path / "tests" / "test_telemetry.py").write_text(
+    from tests.test_ci_python_runtime_telemetry import _create_isolated_venv, _telemetry_pth_files
+
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "core").mkdir()
+    (repo / "scripts").mkdir()
+    (repo / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "core" / "sample_telemetry_mod.py").write_text("X = 7\n", encoding="utf-8")
+    (repo / "tests" / "test_telemetry.py").write_text(
         "import os\nfrom core.sample_telemetry_mod import X\n"
         "def test_mod(tmp_path):\n    os.chdir(tmp_path)\n    assert X == 7\n",
         encoding="utf-8",
     )
-    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", tmp_path / "scripts/ci_unit_test_shards.py")
-    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", tmp_path / "scripts/ci_pytest_metrics.py")
+    shutil.copyfile(ROOT / "scripts/ci_unit_test_shards.py", repo / "scripts/ci_unit_test_shards.py")
+    shutil.copyfile(ROOT / "scripts/ci_pytest_metrics.py", repo / "scripts/ci_pytest_metrics.py")
+    venv_python, venv_site = _create_isolated_venv(tmp_path)
+    host_before_pth = _telemetry_pth_files()
 
     def _run(opt_in: str) -> dict:
         env = {
-            **os.environ,
-            "PYTHON": sys.executable,
-            "CI_UNIT_TEST_PREFORK": "1",
-            "CI_TEST_FILE_TIMEOUT_SECONDS": "15",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-            "PYTEST_ADDOPTS": "",
-            "CI_TEST_METRICS_MODULES": opt_in,
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "VIRTUAL_ENV",
+                "CI_TEST_METRICS_FILE",
+                "AVIBE_CI_CHILD_MODULES_DIR",
+                "AVIBE_CI_REPO_ROOT",
+                "CI_UNIT_TEST_SELECTED_FILES",
+            }
         }
+        env.update(
+            {
+                "PYTHON": str(venv_python),
+                "CI_UNIT_TEST_PREFORK": "1",
+                "CI_TEST_FILE_TIMEOUT_SECONDS": "15",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTEST_ADDOPTS": "",
+                "CI_TEST_METRICS_MODULES": opt_in,
+            }
+        )
         res = subprocess.run(
-            [sys.executable, str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "1"],
-            cwd=tmp_path,
+            [str(venv_python), str(ROOT / "scripts/ci_unit_test_lanes.py"), "0", "1", "1"],
+            cwd=repo,
             env=env,
             capture_output=True,
             text=True,
             timeout=30,
         )
         assert res.returncode == 0, res.stdout + res.stderr
+        assert _telemetry_pth_files([venv_site]) == set()
+        assert _telemetry_pth_files() == host_before_pth
         records = [
             json.loads(line.removeprefix("CI_TEST_METRICS "))
             for line in res.stderr.splitlines()

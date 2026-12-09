@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import site
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -139,88 +141,46 @@ CHILD_MODULES_DIR_ENV = "AVIBE_CI_CHILD_MODULES_DIR"
 REPO_ROOT_ENV = "AVIBE_CI_REPO_ROOT"
 METRICS_MODULES_ENV = "CI_TEST_METRICS_MODULES"
 METRICS_FILE_ENV = "CI_TEST_METRICS_FILE"
+CHILD_PTH_PREFIX = "_avibe_ci_child_telemetry_"
+CHILD_PTH_SUFFIX = ".pth"
 
-# Lightweight stdlib-only sitecustomize.py placed in a temporary helper dir on
-# PYTHONPATH only when CI_TEST_METRICS_MODULES=1. Captures repo-local `.py`
-# modules imported inside child (and nested grandchild) Python subprocesses.
-_CHILD_SITECUSTOMIZE_SOURCE = '''"""Capture repo-local Python modules imported by child subprocesses in CI."""
+# Lightweight stdlib-only hook executed via a reversible site-packages `.pth`
+# file only when CI_TEST_METRICS_MODULES=1. Because `.pth` hooks run inside
+# Python's `site` initialization without touching `PYTHONPATH` or shadowing
+# `sitecustomize.py`, tests asserting clean `PYTHONPATH` or custom
+# `sitecustomize.py` stay completely unaffected while child and grandchild
+# subprocesses still capture repo-local `.py` imports.
+_CHILD_CAPTURE_SOURCE = '''try:
+    import atexit as _atexit
+    import os as _os
+    import sys as _sys
 
-import atexit as _avibe_ci_atexit
-import os as _avibe_ci_os
-import sys as _avibe_ci_sys
-
-_AVIBE_CI_EXCLUDED = frozenset({
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    ".git",
-    "_tmp",
-})
-
-
-def _avibe_ci_chain_existing_sitecustomize() -> None:
-    try:
-        this_file = _avibe_ci_os.path.realpath(__file__)
-        this_dir = _avibe_ci_os.path.dirname(this_file)
-        search_paths = []
-        has_other = False
-        for entry in _avibe_ci_sys.path:
-            try:
-                resolved = _avibe_ci_os.path.realpath(entry or ".")
-            except OSError:
-                resolved = ""
-            if resolved == this_dir:
-                continue
-            search_paths.append(entry)
-            if not has_other and isinstance(entry, str):
-                base = entry or "."
-                if _avibe_ci_os.path.isfile(
-                    _avibe_ci_os.path.join(base, "sitecustomize.py")
-                ) or _avibe_ci_os.path.isfile(
-                    _avibe_ci_os.path.join(base, "sitecustomize", "__init__.py")
-                ):
-                    has_other = True
-        if not has_other:
+    def _avibe_ci_install_child_capture() -> None:
+        if getattr(_sys, "_avibe_ci_child_capture_installed", False):
             return
-        import importlib.machinery
-        import importlib.util
-
-        spec = importlib.machinery.PathFinder.find_spec("sitecustomize", search_paths)
-        if spec is None or spec.loader is None:
+        out_dir = _os.environ.get("AVIBE_CI_CHILD_MODULES_DIR", "").strip()
+        repo_root = _os.environ.get("AVIBE_CI_REPO_ROOT", "").strip()
+        if not out_dir or not repo_root or not _os.path.isdir(out_dir):
             return
-        origin = getattr(spec, "origin", None)
-        if origin and _avibe_ci_os.path.realpath(origin) == this_file:
-            return
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        for key, value in mod.__dict__.items():
-            if not key.startswith("__") and not key.startswith("_avibe_ci_") and not key.startswith("_AVIBE_CI_"):
-                globals()[key] = value
-    except Exception:
-        pass
-
-
-def _avibe_ci_install_child_capture() -> None:
-    try:
-        out_dir = _avibe_ci_os.environ.get("AVIBE_CI_CHILD_MODULES_DIR", "").strip()
-        repo_root = _avibe_ci_os.environ.get("AVIBE_CI_REPO_ROOT", "").strip()
-        if not out_dir or not repo_root or not _avibe_ci_os.path.isdir(out_dir):
-            return
-        root = _avibe_ci_os.path.realpath(repo_root)
-        sep = _avibe_ci_os.sep
+        _sys._avibe_ci_child_capture_installed = True
+        excluded = frozenset({
+            ".venv",
+            "venv",
+            "node_modules",
+            "__pycache__",
+            ".git",
+            "_tmp",
+        })
+        root = _os.path.realpath(repo_root)
+        sep = _os.sep
         root_prefix = root if root.endswith(sep) else root + sep
-        this_file = _avibe_ci_os.path.realpath(__file__)
-        this_dir = _avibe_ci_os.path.dirname(this_file)
-        this_dir_prefix = this_dir if this_dir.endswith(sep) else this_dir + sep
-        out_dir_real = _avibe_ci_os.path.realpath(out_dir)
+        out_dir_real = _os.path.realpath(out_dir)
 
         def _dump(
-            _os=_avibe_ci_os,
-            _sys=_avibe_ci_sys,
-            _excluded=_AVIBE_CI_EXCLUDED,
+            _os=_os,
+            _sys=_sys,
+            _excluded=excluded,
             _root_prefix=root_prefix,
-            _this_dir_prefix=this_dir_prefix,
             _out_dir=out_dir_real,
             _sep=sep,
         ) -> None:
@@ -239,8 +199,6 @@ def _avibe_ci_install_child_capture() -> None:
                         if mod_file.startswith(_root_prefix) and ".." not in mod_file
                         else realpath(mod_file)
                     )
-                    if candidate.startswith(_this_dir_prefix):
-                        continue
                     if not candidate.startswith(_root_prefix):
                         continue
                     rel = candidate[len(_root_prefix) :]
@@ -266,13 +224,11 @@ def _avibe_ci_install_child_capture() -> None:
                     except OSError:
                         pass
 
-        _avibe_ci_atexit.register(_dump)
-    except Exception:
-        pass
+        _atexit.register(_dump)
 
-
-_avibe_ci_chain_existing_sitecustomize()
-_avibe_ci_install_child_capture()
+    _avibe_ci_install_child_capture()
+except Exception:
+    pass
 '''
 
 
@@ -280,12 +236,99 @@ def default_repo_root() -> Path:
     return Path(__file__).resolve().parents[1].resolve()
 
 
-def create_child_sitecustomize_dir(parent_dir: Path | None = None) -> Path:
-    """Create a temporary directory containing the child-capture `sitecustomize.py`."""
-    kwargs = {"dir": str(parent_dir)} if parent_dir is not None else {}
-    site_dir = Path(tempfile.mkdtemp(prefix="avibe-ci-site-", **kwargs))
-    (site_dir / "sitecustomize.py").write_text(_CHILD_SITECUSTOMIZE_SOURCE, encoding="utf-8")
-    return site_dir
+def _child_telemetry_pth_line() -> str:
+    return (
+        "import os, sys; "
+        f"os.environ.get({CHILD_MODULES_DIR_ENV!r}) "
+        "and not getattr(sys, '_avibe_ci_child_capture_installed', False) "
+        f"and exec({ascii(_CHILD_CAPTURE_SOURCE)}, {{}})\n"
+    )
+
+
+def _candidate_site_packages_dirs() -> list[Path]:
+    """Return active interpreter site-packages dirs scanned by `site` (purelib first)."""
+    site_dirs: list[Path] = []
+    seen: set[str] = set()
+    try:
+        raw_site_packages = list(site.getsitepackages())
+    except Exception:
+        raw_site_packages = []
+
+    site_realpaths: set[str] = set()
+    for raw in raw_site_packages:
+        if not raw:
+            continue
+        try:
+            site_realpaths.add(os.path.realpath(raw))
+        except OSError:
+            pass
+
+    ordered_raw: list[str] = []
+    purelib = sysconfig.get_path("purelib")
+    if purelib:
+        try:
+            if not site_realpaths or os.path.realpath(purelib) in site_realpaths:
+                ordered_raw.append(purelib)
+        except OSError:
+            pass
+    ordered_raw.extend(raw_site_packages)
+
+    for raw in ordered_raw:
+        if not raw:
+            continue
+        try:
+            resolved = os.path.realpath(raw)
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        path = Path(raw)
+        if path.is_dir():
+            seen.add(resolved)
+            site_dirs.append(path)
+    return site_dirs
+
+
+def install_child_telemetry_pth(site_dir: Path | None = None) -> Path | None:
+    """Atomically install a unique reversible `.pth` child-capture hook in site-packages.
+
+    Returns the installed `.pth` path, or `None` if no active site-packages
+    directory is writable. Each caller gets a unique filename so concurrent
+    shards, lanes, or nested telemetry tests never delete each other's hook.
+    """
+    candidates = [site_dir] if site_dir is not None else _candidate_site_packages_dirs()
+    content = _child_telemetry_pth_line()
+    pid = os.getpid()
+    nonce = os.urandom(6).hex()
+    final_name = f"{CHILD_PTH_PREFIX}{pid}_{nonce}{CHILD_PTH_SUFFIX}"
+    tmp_name = f".{CHILD_PTH_PREFIX}{pid}_{nonce}.tmp"
+
+    for target_dir in candidates:
+        if target_dir is None or not target_dir.is_dir():
+            continue
+        tmp_path = target_dir / tmp_name
+        final_path = target_dir / final_name
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp_path, final_path)
+            return final_path
+        except OSError:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return None
+
+
+def remove_child_telemetry_pth(pth_path: Path | None) -> None:
+    """Remove a previously installed child-capture `.pth` hook, ignoring missing files."""
+    if pth_path is None:
+        return
+    try:
+        pth_path.unlink()
+    except OSError:
+        pass
 
 
 def _dir_prefix(path: Path) -> str:
@@ -440,7 +483,7 @@ class FileMetrics:
         started_at: float,
         *,
         repo_root: Path | None = None,
-        site_dir: Path | None = None,
+        manage_child_hook: bool = True,
     ):
         self.test_file = test_file
         self.started_at = started_at
@@ -450,9 +493,8 @@ class FileMetrics:
         self._metrics_file: Path | None = (
             Path(os.path.abspath(raw_metrics_file)) if raw_metrics_file else None
         )
-        self._external_site_dir = site_dir
-        self._active_site_dir: Path | None = None
-        self._owned_site_dir: Path | None = None
+        self._manage_child_hook = manage_child_hook
+        self._owned_pth_path: Path | None = None
         self._child_modules_dir: Path | None = None
         self._saved_env: dict[str, str | None] | None = None
         self._captured_child: tuple[set[str], int] | None = None
@@ -476,29 +518,16 @@ class FileMetrics:
         if self._modules_enabled:
             saved[CHILD_MODULES_DIR_ENV] = os.environ.get(CHILD_MODULES_DIR_ENV)
             saved[REPO_ROOT_ENV] = os.environ.get(REPO_ROOT_ENV)
-            saved["PYTHONPATH"] = os.environ.get("PYTHONPATH")
             self._saved_env = saved
             try:
                 child_dir = Path(tempfile.mkdtemp(prefix="avibe-ci-child-mods-"))
                 self._child_modules_dir = child_dir
-                if self._external_site_dir is not None:
-                    site_dir = self._external_site_dir
-                else:
-                    site_dir = create_child_sitecustomize_dir()
-                    self._owned_site_dir = site_dir
-                self._active_site_dir = site_dir
+                if self._manage_child_hook:
+                    self._owned_pth_path = install_child_telemetry_pth()
                 os.environ.pop(METRICS_MODULES_ENV, None)
                 os.environ.pop(METRICS_FILE_ENV, None)
                 os.environ[CHILD_MODULES_DIR_ENV] = str(child_dir)
                 os.environ[REPO_ROOT_ENV] = str(self._repo_root)
-                existing_pp = saved["PYTHONPATH"] or ""
-                site_str = str(site_dir)
-                if existing_pp:
-                    parts = existing_pp.split(os.pathsep)
-                    if parts[0] != site_str:
-                        os.environ["PYTHONPATH"] = f"{site_str}{os.pathsep}{existing_pp}"
-                else:
-                    os.environ["PYTHONPATH"] = site_str
             except BaseException:
                 self._cleanup_context()
                 raise
@@ -512,11 +541,9 @@ class FileMetrics:
             return self._captured_child
         if self._child_modules_dir is None:
             return set(), 0
-        exclude_dirs = (self._active_site_dir,) if self._active_site_dir is not None else ()
         captured = collect_child_repo_modules(
             self._child_modules_dir,
             self._repo_root,
-            exclude_dirs=exclude_dirs,
         )
         self._captured_child = captured
         return captured
@@ -532,9 +559,9 @@ class FileMetrics:
         if self._child_modules_dir is not None:
             shutil.rmtree(self._child_modules_dir, ignore_errors=True)
             self._child_modules_dir = None
-        if self._owned_site_dir is not None:
-            shutil.rmtree(self._owned_site_dir, ignore_errors=True)
-            self._owned_site_dir = None
+        if self._owned_pth_path is not None:
+            remove_child_telemetry_pth(self._owned_pth_path)
+            self._owned_pth_path = None
         self._in_context = False
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -624,8 +651,7 @@ class FileMetrics:
             not self._in_context and os.environ.get(METRICS_MODULES_ENV) == "1"
         )
         if modules_enabled:
-            exclude_dirs = (self._active_site_dir,) if self._active_site_dir is not None else ()
-            parent_modules = loaded_repo_modules(self._repo_root, exclude_dirs=exclude_dirs)
+            parent_modules = loaded_repo_modules(self._repo_root)
             child_modules, child_count = self._snapshot_child_modules()
             payload["loaded_repo_modules"] = sorted(set(parent_modules) | child_modules)
             payload["child_process_count"] = child_count

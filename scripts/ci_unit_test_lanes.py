@@ -646,7 +646,7 @@ def _run_child_test_file(
     close_fds: list[int],
     *,
     child_tmp: Path | None = None,
-    site_dir: Path | None = None,
+    manage_child_hook: bool = True,
 ) -> None:
     """Execute one test file inside a freshly forked OS process and exit."""
     for fd in close_fds:
@@ -698,7 +698,7 @@ def _run_child_test_file(
     if child_tmp is not None:
         argv.append(f"--basetemp={child_tmp / 'pytest'}")
     sys.argv = ["pytest", *argv]
-    with FileMetrics(item.path, started_at, site_dir=site_dir) as metrics:
+    with FileMetrics(item.path, started_at, manage_child_hook=manage_child_hook) as metrics:
         failure_logs = _make_failure_info_log_plugin()
         exit_code = int(pytest.main(argv, plugins=[metrics, failure_logs]))
         metrics.emit(diagnostics, exit_code)
@@ -821,24 +821,27 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
     coordinator_pid = os.getpid()
     tmpfs_root: Path | None = None
-    site_dir: Path | None = None
+    child_pth: Path | None = None
+    remove_child_pth = None
     metrics_modules_enabled = os.environ.get("CI_TEST_METRICS_MODULES") == "1"
     metrics_file_raw = os.environ.get("CI_TEST_METRICS_FILE", "").strip()
     metrics_file = Path(os.path.abspath(metrics_file_raw)) if metrics_file_raw else None
     try:
         if metrics_file is not None or metrics_modules_enabled:
             from scripts.ci_pytest_metrics import (
-                create_child_sitecustomize_dir,
                 emit_prefork_baseline,
                 initialize_metrics_file,
+                install_child_telemetry_pth,
                 loaded_repo_modules,
+                remove_child_telemetry_pth,
             )
 
+            remove_child_pth = remove_child_telemetry_pth
             if metrics_file is not None:
                 initialize_metrics_file(metrics_file)
             if metrics_modules_enabled:
                 emit_prefork_baseline(sys.stderr, loaded_repo_modules(), metrics_file=metrics_file)
-                site_dir = create_child_sitecustomize_dir()
+                child_pth = install_child_telemetry_pth()
         tmpfs_root = _create_tmpfs_root("avibe-ci-unit")
         if tmpfs_root is not None:
             print(
@@ -882,7 +885,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                         stderr_w,
                         other_fds,
                         child_tmp=child_tmp,
-                        site_dir=site_dir,
+                        manage_child_hook=False,
                     )
                     os._exit(1)
 
@@ -1019,8 +1022,8 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     finally:
         if os.getpid() == coordinator_pid:
             selector.close()
-            if site_dir is not None:
-                _rmtree_best_effort(site_dir)
+            if child_pth is not None and remove_child_pth is not None:
+                remove_child_pth(child_pth)
             if tmpfs_root is not None:
                 _rmtree_best_effort(tmpfs_root)
 
