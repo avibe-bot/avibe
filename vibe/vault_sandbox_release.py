@@ -54,6 +54,12 @@ CAPABILITIES_BY_PIN_ID = MappingProxyType({
     }),
 })
 
+# Source-owned registry of reviewed complete pins whose sandbox build supports
+# live Protected TOTP 2FA reveal (`fieldType: "totp"`). Empty for the current
+# 31abc4f6 pin; populated only when a reviewed TOTP-capable build is promoted
+# and pinned here.
+TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset()
+
 
 @dataclass(frozen=True)
 class PinSupport:
@@ -63,6 +69,7 @@ class PinSupport:
     ordinary_input_types: tuple[str, ...]
     hd_input_types: tuple[str, ...]
     ecdsa_return_types: tuple[str, ...]
+    totp_reveal: bool = False
 
     @property
     def cohort(self) -> dict[str, str]:
@@ -138,8 +145,19 @@ def support_for_pin(pin: Any) -> PinSupport | None:
     value = CAPABILITIES_BY_PIN_ID.get(pin_id)
     if not _valid_support(value):
         return None
-    return PinSupport(pin_id, pin["buildHash"], pin["manifestHash"], **value)
+    return PinSupport(
+        pin_id,
+        pin["buildHash"],
+        pin["manifestHash"],
+        totp_reveal=pin_id in TOTP_REVEAL_PIN_IDS,
+        **value,
+    )
 
 
 def current_support() -> PinSupport | None:
     return support_for_pin(load_packaged_pin())
+
+
+def supports_totp_reveal() -> bool:
+    support = current_support()
+    return bool(support and support.totp_reveal)

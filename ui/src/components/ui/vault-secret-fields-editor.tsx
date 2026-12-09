@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useApi, type VaultFieldsBatchPayload, type VaultSecret } from '@/context/ApiContext';
+import { useApi, type VaultFieldType, type VaultFieldsBatchPayload, type VaultSecret } from '@/context/ApiContext';
 import { sealBlindBox, standardCreateBlindBoxContext } from '@/lib/vaultCrypto';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
 import { useProtectedVault } from '@/lib/useProtectedVault';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
-import { vaultDefaultField, vaultFieldNameIssue, vaultFieldNames, vaultMaxFields, vaultRecordName } from '@/lib/vaultFields';
+import { isVaultTotpField, vaultDefaultField, vaultFieldNameIssue, vaultFieldNames, vaultMaxFields, vaultRecordName } from '@/lib/vaultFields';
+import { parseTotpInput } from '@/lib/vaultTotp';
 import { isAvaultAuthorizationRequired } from '@/lib/useAvaultAuthorization';
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
 import { Button } from './button';
@@ -18,7 +19,9 @@ import {
   VaultFieldRemoveConfirm,
   VaultFieldRow,
   VaultFieldsHeader,
+  VaultTotpQrButton,
 } from './vault-field-list';
+import { TotpLivePreviewCard } from './vault-totp-reveal-dialog';
 import { VaultProtectedUnlock } from './vault-protected-unlock';
 import { VaultGenerateControl, VaultGeneratedBadge } from './vault-generate';
 import { VaultGeneratedOrigins } from './vault-generated-origin';
@@ -108,10 +111,12 @@ export type VaultFieldsCommit = {
  * refetch and is cleared with it, including when sealing a Protected value clears the drafts.
  */
 export function VaultSecretFieldsEditor({
-  secret, disabled, onBusyChange, commitRef, onChange,
+  secret, disabled, totpSupported = false, onBusyChange, commitRef, onChange,
 }: {
   secret: VaultSecret;
   disabled: boolean;
+  /** Whether TOTP 2FA fields are supported for this secret's protection tier on this instance. */
+  totpSupported?: boolean;
   onBusyChange: (busy: boolean) => void;
   /** Filled with this editor's commit, for the dialog's Save. */
   commitRef: { current: VaultFieldsCommit | null };
@@ -132,6 +137,9 @@ export function VaultSecretFieldsEditor({
   const defaultLabelDirtyRef = useRef(false);
   const [newField, setNewField] = useState<string | null>(null);
   const [newValue, setNewValue] = useState('');
+  const [newFieldType, setNewFieldType] = useState<VaultFieldType>('secret');
+  const [fieldTypeOverrides, setFieldTypeOverrides] = useState<Map<string, VaultFieldType>>(() => new Map());
+  const [pendingUnmarkField, setPendingUnmarkField] = useState<string | null>(null);
   // Saved extra fields the user removed in this dialog; they go with the Save.
   const [removed, setRemoved] = useState<string[]>([]);
   const [focusedName, setFocusedName] = useState<'default' | 'new' | null>(null);
@@ -202,6 +210,23 @@ export function VaultSecretFieldsEditor({
     // An open popup stays with its record, as the draft does (a renamed default moves it; a label
     // that now names a different record must not inherit it), and closes when the record is gone.
     setGeneratorOpen((open) => (open === null || open === NEW_FIELD ? open : reconciled.rekey(open)));
+    // Reconcile staged field_type overrides and pending unmark confirmations across remote renames/removals.
+    setFieldTypeOverrides((prev) => {
+      if (prev.size === 0) return prev;
+      const nextOverrides = new Map<string, VaultFieldType>();
+      for (const [name, override] of prev) {
+        const key = reconciled.rekey(name);
+        if (key === null) continue;
+        const baseType: VaultFieldType = isVaultTotpField(next, key) ? 'totp' : 'secret';
+        if (override !== baseType) nextOverrides.set(key, override);
+      }
+      return nextOverrides;
+    });
+    setPendingUnmarkField((pending) => {
+      if (pending === null) return null;
+      const key = reconciled.rekey(pending);
+      return key !== null && isVaultTotpField(next, key) ? key : null;
+    });
     if (reconciled.removed.length > 0) {
       setDraftNotice(t('vaults.fields.draftsDropped', { fields: reconciled.removed.join(', ') }));
     } else {
@@ -348,13 +373,15 @@ export function VaultSecretFieldsEditor({
     if (fieldsCorrupt || locked || !valid) return false;
     const captured = new Map<string, string>();
     for (const [field, value] of draftsRef.current) if (value && !removed.includes(field)) captured.set(field, value);
-    const adding = newField !== null && newValue ? { field: newField, value: newValue } : null;
+    const adding = newField !== null && newValue ? { field: newField, value: newValue, fieldType: newFieldType } : null;
     // The default field as the user saw it: its draft follows the default, any other draft must
     // stay an extra field (if another write made it the default meanwhile, that is a conflict).
     const capturedDefault = vaultDefaultField(currentRef.current);
     const renameTo = defaultLabel !== capturedDefault ? defaultLabel : null;
     const removing = [...removed];
-    if (!captured.size && !adding && !renameTo && !removing.length) return true;
+    const typeChanges = new Map(fieldTypeOverrides);
+    for (const removedField of removing) typeChanges.delete(removedField);
+    if (!captured.size && !adding && !renameTo && !removing.length && !typeChanges.size) return true;
     const clearAll = () => {
       updateDrafts(new Map());
       setNewValue('');
@@ -384,12 +411,23 @@ export function VaultSecretFieldsEditor({
         const record = vaultRecordName(truth.name, field, finalDefault);
         values.push({ field, record, ...(await sealFor(record, value, clearAll)) });
       }
+      const fieldTypesPayload: Record<string, VaultFieldType> = {};
+      if (totpSupported) {
+        for (const [field, nextType] of typeChanges) {
+          const targetField = field === capturedDefault ? finalDefault : field;
+          fieldTypesPayload[targetField] = nextType;
+        }
+        if (adding && adding.fieldType === 'totp') {
+          fieldTypesPayload[adding.field] = 'totp';
+        }
+      }
       try {
         return await api.updateVaultSecretFields(truth.name, {
           expected_updated_at: truth.updated_at,
           ...(renameTo ? { default_field: renameTo } : {}),
           values,
           remove: removing,
+          ...(Object.keys(fieldTypesPayload).length > 0 ? { field_types: fieldTypesPayload } : {}),
         }, { handleError: false });
       } catch (writeError) {
         if (hasErrorCode(writeError, 'record_mismatch')) return { ok: false, code: 'record_mismatch' };
@@ -412,6 +450,8 @@ export function VaultSecretFieldsEditor({
         if (result.ok && result.secret) {
           clearAll();
           setNewField(null);
+          setNewFieldType('secret');
+          setFieldTypeOverrides(new Map());
           setRemoved([]);
         }
         return result;
@@ -429,6 +469,7 @@ export function VaultSecretFieldsEditor({
   const discardNewField = () => {
     setNewField(null);
     setNewValue('');
+    setNewFieldType('secret');
     setNewGenerated(false);
     setGeneratorOpen((open) => (open === NEW_FIELD ? null : open));
   };
@@ -447,13 +488,62 @@ export function VaultSecretFieldsEditor({
   const { labelIssue, newIssue, keptCount } = layout;
   const focusedIssue = focusedName === 'default' ? labelIssue : focusedName === 'new' ? newIssue : null;
   const showNameRule = focusedName !== null && focusedIssue !== 'nameInvalid' && focusedIssue !== 'nameTaken';
+  const effectiveFieldType = (field: string): VaultFieldType =>
+    fieldTypeOverrides.get(field) ?? (isVaultTotpField(current, field) ? 'totp' : 'secret');
+  const applySavedFieldType = (field: string, nextType: VaultFieldType) => {
+    const baseType: VaultFieldType = isVaultTotpField(current, field) ? 'totp' : 'secret';
+    setFieldTypeOverrides((prev) => {
+      const next = new Map(prev);
+      if (nextType === baseType) next.delete(field);
+      else next.set(field, nextType);
+      return next;
+    });
+  };
+  const toggleSavedFieldType = (field: string) => {
+    const baseType: VaultFieldType = isVaultTotpField(current, field) ? 'totp' : 'secret';
+    const currentEffective = effectiveFieldType(field);
+    if (baseType === 'totp' && currentEffective === 'totp') {
+      // Un-marking a saved TOTP field exposes its raw seed to vault run/inject and expires grants:
+      // ask for explicit inline confirmation first.
+      setPendingUnmarkField((prev) => (prev === field ? null : field));
+      return;
+    }
+    setPendingUnmarkField((prev) => (prev === field ? null : prev));
+    applySavedFieldType(field, currentEffective === 'totp' ? 'secret' : 'totp');
+  };
+  const totpDraftValid = (raw: string): boolean => {
+    if (!raw.trim()) return true;
+    try {
+      const parsed = parseTotpInput(raw);
+      parsed.secret.fill(0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const hasTypeChanges = totpSupported && [...fieldTypeOverrides.keys()].some((field) => !removed.includes(field));
+  // Any field converted from regular -> TOTP MUST provide a valid non-empty TOTP seed draft so we
+  // never mark an unverified regular password as TOTP. Existing TOTP fields only validate non-empty drafts.
+  const totpDraftsOk = !totpSupported || (
+    fields.every((field) => {
+      if (removed.includes(field)) return true;
+      if (effectiveFieldType(field) !== 'totp') return true;
+      const draftVal = drafts.get(field) ?? '';
+      if (!isVaultTotpField(current, field)) {
+        return Boolean(draftVal.trim()) && totpDraftValid(draftVal);
+      }
+      return totpDraftValid(draftVal);
+    }) &&
+    (newField === null || newFieldType !== 'totp' || (Boolean(newValue.trim()) && totpDraftValid(newValue)))
+  );
   const renaming = defaultLabel !== defaultField;
   const hasValues = [...drafts].some(([field, value]) => Boolean(value) && !removed.includes(field));
-  const dirty = hasValues || renaming || removed.length > 0 || (newField !== null && (Boolean(newValue) || Boolean(newField)));
+  const dirty = hasValues || renaming || removed.length > 0 || hasTypeChanges || (newField !== null && (Boolean(newValue) || Boolean(newField)));
   // Corrupt field metadata blocks field changes, not the dialog: with nothing drafted here its
   // Save still saves description, tags and policy.
   const valid = !dirty || (!fieldsCorrupt
     && layout.valid
+    && totpDraftsOk
     && (newField === null || Boolean(newValue))
     && (!(hasValues || (newField !== null && newValue)) || canWriteValue));
   // The latest commit for the dialog's Save, refreshed after every render.
@@ -484,6 +574,7 @@ export function VaultSecretFieldsEditor({
       >
         {fields.filter((field) => !removed.includes(field)).map((field) => {
           const isDefault = field === defaultField;
+          const isTotp = totpSupported && effectiveFieldType(field) === 'totp';
           const draft = drafts.get(field) ?? '';
           const renamingRow = isDefault && renaming;
           return (
@@ -491,6 +582,8 @@ export function VaultSecretFieldsEditor({
               key={field}
               field={field}
               isDefault={isDefault}
+              isTotp={isTotp}
+              onToggleTotp={totpSupported ? () => toggleSavedFieldType(field) : undefined}
               name={isDefault ? {
                 editable: true,
                 value: defaultLabel,
@@ -505,25 +598,84 @@ export function VaultSecretFieldsEditor({
               value={{
                 value: draft,
                 label: t('vaults.fields.value', { field }),
-                placeholder: t('vaults.fields.replacePlaceholder'),
+                placeholder: isTotp ? t('vaults.totp.inputPlaceholder') : t('vaults.fields.replacePlaceholder'),
                 onChange: (next) => setDraft(field, next, false),
-                forceReveal: generatorOpen === field,
-                generated: Boolean(draft) && generated.has(field),
+                forceReveal: !isTotp && generatorOpen === field,
+                generated: !isTotp && Boolean(draft) && generated.has(field),
               }}
-              note={draft && generated.has(field) && generatorOpen !== field ? <VaultGeneratedBadge /> : undefined}
-              wrapValue={(input) => (
-                <VaultGenerateControl
-                  recipe={recipes.get(field) ?? DEFAULT_PASSWORD_RECIPE}
-                  onRecipeChange={(next) => updateRecipes(new Map(recipesRef.current).set(field, next))}
-                  onValue={(next) => setDraft(field, next, true)}
-                  open={generatorOpen === field}
-                  onOpenChange={(open) => setGeneratorOpen(open ? field : null)}
-                  triggerOutside
-                  disabled={fieldMutationLocked}
-                >
-                  {input}
-                </VaultGenerateControl>
-              )}
+              action={
+                isTotp ? (
+                  <VaultTotpQrButton
+                    disabled={fieldMutationLocked}
+                    onDecoded={(decoded) => {
+                      setError(null);
+                      setDraft(field, decoded, false);
+                    }}
+                    onError={(message) => setError(message)}
+                  />
+                ) : undefined
+              }
+              note={
+                pendingUnmarkField === field ? (
+                  <div
+                    role="alert"
+                    className="flex flex-col gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-foreground"
+                  >
+                    <span className="font-semibold text-destructive-ink">
+                      {t('vaults.totp.unmarkConfirmTitle', { field })}
+                    </span>
+                    <span className="text-muted">{t('vaults.totp.unmarkConfirmBody')}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="xs"
+                        disabled={fieldMutationLocked}
+                        onClick={() => {
+                          setPendingUnmarkField(null);
+                          applySavedFieldType(field, 'secret');
+                        }}
+                      >
+                        {t('vaults.totp.unmarkConfirmAction')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        disabled={fieldMutationLocked}
+                        onClick={() => setPendingUnmarkField(null)}
+                      >
+                        {t('vaults.totp.unmarkCancelAction')}
+                      </Button>
+                    </div>
+                  </div>
+                ) : isTotp && draft ? (
+                  <TotpLivePreviewCard rawValue={draft} />
+                ) : isTotp && !isVaultTotpField(current, field) ? (
+                  <p role="alert" className="rounded-lg border border-gold/40 bg-gold/10 px-3 py-2 text-xs text-gold-ink">
+                    {t('vaults.totp.requireSeedHint')}
+                  </p>
+                ) : draft && generated.has(field) && generatorOpen !== field ? (
+                  <VaultGeneratedBadge />
+                ) : undefined
+              }
+              wrapValue={
+                isTotp
+                  ? undefined
+                  : (input) => (
+                      <VaultGenerateControl
+                        recipe={recipes.get(field) ?? DEFAULT_PASSWORD_RECIPE}
+                        onRecipeChange={(next) => updateRecipes(new Map(recipesRef.current).set(field, next))}
+                        onValue={(next) => setDraft(field, next, true)}
+                        open={generatorOpen === field}
+                        onOpenChange={(open) => setGeneratorOpen(open ? field : null)}
+                        triggerOutside
+                        disabled={fieldMutationLocked}
+                      >
+                        {input}
+                      </VaultGenerateControl>
+                    )
+              }
               remove={isDefault ? undefined : {
                 label: t('vaults.fields.remove', { field }),
                 confirm: <VaultFieldRemoveConfirm field={field} revokesGrants />,
@@ -539,11 +691,19 @@ export function VaultSecretFieldsEditor({
           <VaultFieldRow
             field={newField || t('vaults.fields.newName')}
             isDefault={false}
+            isTotp={totpSupported && newFieldType === 'totp'}
+            onToggleTotp={totpSupported ? () => {
+              setNewFieldType((prev) => (prev === 'totp' ? 'secret' : 'totp'));
+              setNewGenerated(false);
+            } : undefined}
             name={{
               editable: true,
               value: newField,
               label: t('vaults.fields.newName'),
-              onChange: setNewField,
+              onChange: (next) => {
+                setNewField(next);
+                if (totpSupported && next === 'totp' && !newValue) setNewFieldType('totp');
+              },
               onFocus: () => setFocusedName('new'),
               onBlur: () => setFocusedName(null),
               autoFocus: true,
@@ -551,31 +711,54 @@ export function VaultSecretFieldsEditor({
             value={{
               value: newValue,
               label: t('vaults.fields.newValue'),
-              placeholder: t('vaults.dialog.valuePlaceholder'),
+              placeholder: totpSupported && newFieldType === 'totp' ? t('vaults.totp.inputPlaceholder') : t('vaults.dialog.valuePlaceholder'),
               onChange: (next) => {
                 setNewValue(next);
                 setNewGenerated(false);
               },
-              forceReveal: generatorOpen === NEW_FIELD,
-              generated: Boolean(newValue) && newGenerated,
+              forceReveal: !(totpSupported && newFieldType === 'totp') && generatorOpen === NEW_FIELD,
+              generated: !(totpSupported && newFieldType === 'totp') && Boolean(newValue) && newGenerated,
             }}
-            note={newValue && newGenerated && generatorOpen !== NEW_FIELD ? <VaultGeneratedBadge /> : undefined}
-            wrapValue={(input) => (
-              <VaultGenerateControl
-                recipe={newRecipe}
-                onRecipeChange={setNewRecipe}
-                onValue={(next) => {
-                  setNewValue(next);
-                  setNewGenerated(true);
-                }}
-                open={generatorOpen === NEW_FIELD}
-                onOpenChange={(open) => setGeneratorOpen(open ? NEW_FIELD : null)}
-                triggerOutside
-                disabled={fieldMutationLocked}
-              >
-                {input}
-              </VaultGenerateControl>
-            )}
+            action={
+              totpSupported && newFieldType === 'totp' ? (
+                <VaultTotpQrButton
+                  disabled={fieldMutationLocked}
+                  onDecoded={(decoded) => {
+                    setError(null);
+                    setNewValue(decoded);
+                    setNewGenerated(false);
+                  }}
+                  onError={(message) => setError(message)}
+                />
+              ) : undefined
+            }
+            note={
+              totpSupported && newFieldType === 'totp' ? (
+                <TotpLivePreviewCard rawValue={newValue} />
+              ) : newValue && newGenerated && generatorOpen !== NEW_FIELD ? (
+                <VaultGeneratedBadge />
+              ) : undefined
+            }
+            wrapValue={
+              totpSupported && newFieldType === 'totp'
+                ? undefined
+                : (input) => (
+                    <VaultGenerateControl
+                      recipe={newRecipe}
+                      onRecipeChange={setNewRecipe}
+                      onValue={(next) => {
+                        setNewValue(next);
+                        setNewGenerated(true);
+                      }}
+                      open={generatorOpen === NEW_FIELD}
+                      onOpenChange={(open) => setGeneratorOpen(open ? NEW_FIELD : null)}
+                      triggerOutside
+                      disabled={fieldMutationLocked}
+                    >
+                      {input}
+                    </VaultGenerateControl>
+                  )
+            }
             remove={{ label: t('vaults.fields.discardNew'), onRemove: discardNewField }}
             // An empty new row is skipped by Save only while nothing else changed; then its blank
             // name is no error, and leaving it says nothing (and moves nothing). Once it blocks Save

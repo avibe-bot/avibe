@@ -27,6 +27,7 @@ import {
   useApi,
   type DependencyItem,
   type SigningAddresses,
+  type VaultCapabilities,
   type VaultRequestSpec,
   type VaultSecret,
   type VaultCreatePayload,
@@ -80,7 +81,10 @@ import {
   VaultFieldRow,
   VaultFieldsHeader,
   VaultFieldTemplateMenu,
+  VaultTotpQrButton,
 } from './vault-field-list';
+import { TotpLivePreviewCard } from './vault-totp-reveal-dialog';
+import { parseTotpInput } from '@/lib/vaultTotp';
 import { HintLine, KeySourceTabs } from './vault-key-builder-parts';
 import { VaultProtectedKeyFields } from './vault-protected-key-fields';
 import {
@@ -109,10 +113,29 @@ type FieldDraft = {
   recipe?: GenerateRecipe;
   /** The generator filled this row and it hasn't been typed over. A flag, never a copy of the value. */
   generated?: boolean;
+  /** Optional field type ('totp' for 2FA seed fields). */
+  fieldType?: 'secret' | 'totp';
 };
 
 let nextFieldDraftId = 0;
-const fieldDraft = (name: string, value = ''): FieldDraft => ({ id: nextFieldDraftId++, name, value });
+const fieldDraft = (name: string, value = '', fieldType?: 'secret' | 'totp'): FieldDraft => ({
+  id: nextFieldDraftId++,
+  name,
+  value,
+  ...(fieldType === 'totp' ? { fieldType: 'totp' as const } : {}),
+});
+
+function isValidTotpDraft(row: FieldDraft): boolean {
+  if (row.fieldType !== 'totp') return true;
+  if (!row.value.trim()) return false;
+  try {
+    const parsed = parseTotpInput(row.value);
+    parsed.secret.fill(0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const AVAULT_P2_MIN_VERSION = '0.1.3';
 /** Seed-phrase wallets: avault imports the seed and signs by derivation path (avault DESIGN). */
@@ -369,17 +392,21 @@ export const VaultSecretForm: React.FC<{
     };
   }, [api]);
 
+  const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
+
   // Suggestions for the Tags field: tags already used across the user's secrets, plus
   // every detected global skill offered as a `skill:<name>` option. Best-effort — a
-  // failure just means no dropdown, never a blocked form.
+  // failure just means no dropdown, never a blocked form. Also reads Vault capabilities
+  // so 2FA controls stay absent whenever the active tier lacks helper/sandbox support.
   useEffect(() => {
-    if (isTemporary) return undefined;
     let alive = true;
     void Promise.all([
       api.listVaultSecrets().catch(() => null),
-      api.listSkills({ scope: 'global' }).catch(() => null),
+      isTemporary ? Promise.resolve(null) : api.listSkills({ scope: 'global' }).catch(() => null),
     ]).then(([secretsRes, skillsRes]) => {
       if (!alive) return;
+      setVaultCapabilities(secretsRes?.capabilities ?? {});
+      if (isTemporary) return;
       const plain = new Set<string>();
       const skillNames = new Set<string>();
       for (const secret of secretsRes?.secrets ?? []) {
@@ -438,7 +465,7 @@ export const VaultSecretForm: React.FC<{
     if (requestSpec.policy?.auth?.type) setFetchAuthMode(requestSpec.policy.auth.type);
     if (requestSpec.policy?.auth?.name) setFetchAuthName(requestSpec.policy.auth.name);
     if (requestSpec.fields?.length) {
-      setFieldRows(requestSpec.fields.map((field) => fieldDraft(field)));
+      setFieldRows(requestSpec.fields.map((field) => fieldDraft(field, '', requestSpec.field_types?.[field])));
       setDefaultFieldIndex(Math.max(0, requestSpec.fields.indexOf(requestSpec.default_field ?? requestSpec.fields[0])));
     }
   }, [requestSpec, provisionRequestId, isTemporary]);
@@ -590,10 +617,16 @@ export const VaultSecretForm: React.FC<{
     };
   }, [signingKey, api]);
 
+  const totpAllowed = protection === 'protected'
+    ? Boolean(vaultCapabilities.totp_protected)
+    : Boolean(vaultCapabilities.totp_standard);
+  const hasStagedTotpRow = Boolean(fieldRows?.some((row) => row.fieldType === 'totp'));
+  const hasUnsupportedTotpDraft = !totpAllowed && hasStagedTotpRow;
   const staticFieldsOverLimit = Boolean(fieldRows && fieldRows.length > vaultMaxFields(protection));
   const staticValueReady = fieldRows
     ? !staticFieldsOverLimit &&
-      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name)) &&
+      !hasUnsupportedTotpDraft &&
+      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name) && isValidTotpDraft(field)) &&
       new Set(fieldRows.map((field) => field.name)).size === fieldRows.length
     : staticSource === 'file' ? selectedFile != null && selectedFile.size > 0 : Boolean(value);
   const valueReady = isHd
@@ -1188,12 +1221,25 @@ export const VaultSecretForm: React.FC<{
         const pubkey = await api.getVaultPubkey();
         cryptoFields = { blind_box: await sealBlindBox(plaintext, pubkey, standardCreateBlindBoxContext(secretName)) };
       }
+      if (!isKeypair && hasUnsupportedTotpDraft) {
+        setError(t('vaults.totp.tierUnsupportedNotice'));
+        return;
+      }
+      const totpFieldTypes = !isKeypair && fieldRows
+        ? Object.fromEntries(fieldRows.filter((row) => row.fieldType === 'totp').map((row) => [row.name, 'totp' as const]))
+        : {};
       const created = await api.createVaultSecret(
         {
           ...base,
           ...(protectedPublicMeta ? { kind: 'keypair', signer_kind: 'local', public_meta: protectedPublicMeta } : {}),
           ...cryptoFields,
-          ...(!isKeypair && fieldRows ? { default_field: fieldRows[defaultFieldIndex].name, fields: extraFields } : {}),
+          ...(!isKeypair && fieldRows
+            ? {
+                default_field: fieldRows[defaultFieldIndex].name,
+                fields: extraFields,
+                ...(Object.keys(totpFieldTypes).length > 0 ? { field_types: totpFieldTypes } : {}),
+              }
+            : {}),
           ...(establishingVmk
             ? {
                 establishing_vmk: true,
@@ -1405,7 +1451,11 @@ export const VaultSecretForm: React.FC<{
     leaveSingleValue();
   };
   const applyFieldTemplate = (fields: string[], defaultField: string) => {
-    const rows = fields.map((field) => (field === defaultField ? carriedValue(field) : fieldDraft(field)));
+    const rows = fields.map((field) =>
+      field === defaultField
+        ? carriedValue(field)
+        : fieldDraft(field, '', totpAllowed && field === 'totp' ? 'totp' : undefined),
+    );
     setFieldRows(rows);
     setDefaultFieldIndex(fields.indexOf(defaultField));
     setFocusField({ id: (rows.find((row) => !row.value) ?? rows[0]).id, part: 'value' });
@@ -1428,13 +1478,20 @@ export const VaultSecretForm: React.FC<{
   const focusedNameIssue = fieldNameIssues[fieldRows?.findIndex((row) => row.id === focusedNameId) ?? -1];
   const showNameRule = focusedNameId !== null && focusedNameIssue !== 'nameInvalid' && focusedNameIssue !== 'nameTaken';
 
+  const hasTotpRow = totpAllowed && hasStagedTotpRow;
   const staticFields = fieldRows ? (
     <div className="flex flex-col gap-2">
       <VaultFieldsHeader count={fieldRows.length} />
       {staticFieldsOverLimit && <p role="alert" className="text-xs text-destructive-ink">{t('errors.too_many_fields')}</p>}
+      {hasUnsupportedTotpDraft && (
+        <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive-ink">
+          {t('vaults.totp.tierUnsupportedNotice')}
+        </p>
+      )}
       <VaultFieldList onAdd={addFieldRow} addDisabled={submitting || fieldRows.length >= vaultMaxFields(protection)}>
         {fieldRows.map((row, index) => {
           const label = row.name || String(index + 1);
+          const isTotp = row.fieldType === 'totp';
           const nameIssue = fieldNameIssues[index];
           // A blank name or value only counts as an error once the user has been there.
           const issue = nameIssue === 'nameRequired'
@@ -1445,6 +1502,12 @@ export const VaultSecretForm: React.FC<{
               key={row.id}
               field={label}
               isDefault={index === defaultFieldIndex}
+              isTotp={isTotp}
+              onToggleTotp={totpAllowed ? () =>
+                patchFieldRow(row.id, {
+                  fieldType: isTotp ? 'secret' : 'totp',
+                  generated: false,
+                }) : undefined}
               name={{
                 editable: true,
                 value: row.name,
@@ -1460,30 +1523,56 @@ export const VaultSecretForm: React.FC<{
               value={{
                 value: row.value,
                 label: t('vaults.fields.value', { field: label }),
-                placeholder: row.name ? t('vaults.fields.value', { field: row.name }) : t('vaults.dialog.valuePlaceholder'),
+                placeholder: isTotp
+                  ? t('vaults.totp.inputPlaceholder')
+                  : row.name
+                    ? t('vaults.fields.value', { field: row.name })
+                    : t('vaults.dialog.valuePlaceholder'),
                 onChange: (next) => patchFieldRow(row.id, { value: next, generated: false }),
                 onBlur: () => patchFieldRow(row.id, { valueTouched: true }),
                 autoFocus: focusField?.id === row.id && focusField.part === 'value',
-                forceReveal: generatorOpen === row.id,
-                generated: Boolean(row.value && row.generated),
+                forceReveal: !isTotp && generatorOpen === row.id,
+                generated: !isTotp && Boolean(row.value && row.generated),
               }}
-              note={row.value && row.generated && generatorOpen !== row.id ? <VaultGeneratedBadge /> : undefined}
-              wrapValue={(input) => (
-                <VaultGenerateControl
-                  recipe={row.recipe ?? rowPreset(row, index)}
-                  onRecipeChange={(next) => patchFieldRow(row.id, { recipe: next })}
-                  // Only the value: the settings were already set by onRecipeChange in the same tick.
-                  onValue={(next) => patchFieldRow(row.id, { value: next, generated: true, valueTouched: true })}
-                  open={generatorOpen === row.id}
-                  onOpenChange={(open) => setGeneratorOpen(open ? row.id : null)}
-                  triggerOutside
-                  suggested={!row.recipe && Boolean(specRecipe) && rowPreset(row, index) === specRecipe}
-                  suggestionAdjusted={!row.recipe && Boolean(specPreset?.adjusted) && rowPreset(row, index) === specRecipe}
-                  disabled={submitting}
-                >
-                  {input}
-                </VaultGenerateControl>
-              )}
+              action={
+                totpAllowed && isTotp ? (
+                  <VaultTotpQrButton
+                    disabled={formBusy}
+                    onDecoded={(decoded) => {
+                      setError(null);
+                      patchFieldRow(row.id, { value: decoded, valueTouched: true, generated: false });
+                    }}
+                    onError={(message) => setError(message)}
+                  />
+                ) : undefined
+              }
+              note={
+                isTotp ? (
+                  <TotpLivePreviewCard rawValue={row.value} />
+                ) : row.value && row.generated && generatorOpen !== row.id ? (
+                  <VaultGeneratedBadge />
+                ) : undefined
+              }
+              wrapValue={
+                isTotp
+                  ? undefined
+                  : (input) => (
+                      <VaultGenerateControl
+                        recipe={row.recipe ?? rowPreset(row, index)}
+                        onRecipeChange={(next) => patchFieldRow(row.id, { recipe: next })}
+                        // Only the value: the settings were already set by onRecipeChange in the same tick.
+                        onValue={(next) => patchFieldRow(row.id, { value: next, generated: true, valueTouched: true })}
+                        open={generatorOpen === row.id}
+                        onOpenChange={(open) => setGeneratorOpen(open ? row.id : null)}
+                        triggerOutside
+                        suggested={!row.recipe && Boolean(specRecipe) && rowPreset(row, index) === specRecipe}
+                        suggestionAdjusted={!row.recipe && Boolean(specPreset?.adjusted) && rowPreset(row, index) === specRecipe}
+                        disabled={submitting}
+                      >
+                        {input}
+                      </VaultGenerateControl>
+                    )
+              }
               onSetDefault={() => setDefaultFieldIndex(index)}
               remove={{
                 label: t('vaults.fields.remove', { field: label }),
@@ -1498,6 +1587,15 @@ export const VaultSecretForm: React.FC<{
           );
         })}
       </VaultFieldList>
+      {hasTotpRow ? (
+        <p className="rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs text-muted">
+          {t(
+            protection === 'protected'
+              ? 'vaults.totp.custodyNoticeProtected'
+              : 'vaults.totp.custodyNoticeStandard',
+          )}
+        </p>
+      ) : null}
       <VaultFieldNameRule shown={showNameRule} />
       <VaultFieldReferences
         secretName={secretName}
@@ -1754,6 +1852,7 @@ export const VaultSecretForm: React.FC<{
           {t('vaults.edit.lockedHint')}
         </p>
         {!isKeypair && <VaultSecretFieldsEditor key={editSecret.name} secret={editSecret} disabled={formBusy} onBusyChange={setFieldEditBusy}
+          totpSupported={editSecret.protection === 'protected' ? Boolean(vaultCapabilities.totp_protected) : Boolean(vaultCapabilities.totp_standard)}
           commitRef={fieldsCommitRef} onChange={setFieldsState} />}
 
         <label className="flex flex-col gap-1.5">

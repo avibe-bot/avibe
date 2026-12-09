@@ -287,11 +287,15 @@ export type SigningAddresses = {
   solana?: string;
 };
 
+export type VaultFieldType = 'secret' | 'totp';
+
 export type VaultSecret = {
   name: string;
   /** Absent on legacy servers; the default record is always the bare secret name. */
   default_field?: string;
   fields?: string[];
+  /** Non-default per-field types (e.g. `{ totp: 'totp' }`). Absent when every field is a regular secret. */
+  field_types?: Record<string, VaultFieldType>;
   /** Present only when the stored extra-field section could not be read safely. */
   fields_state?: 'corrupt';
   /** Fields whose current value an Agent (`vibe vault generate` from a Session) or the CLI generated
@@ -427,6 +431,7 @@ export type VaultRequestSpec = {
   kind?: 'static';
   default_field?: string;
   fields?: string[];
+  field_types?: Record<string, VaultFieldType>;
   /** Advisory browser preset only; never generates, saves, or authorizes a value. */
   generate?: VaultGenerateRecipe;
   protection?: 'standard' | 'protected';
@@ -586,7 +591,21 @@ export type VaultRevealContextResult = {
   ok: boolean;
   context?: VaultSignedOperationContext;
   envelope?: VaultSealedEnvelope;
+  field_type?: VaultFieldType;
   code?: string;
+  message?: string;
+};
+
+export type VaultTotpCodeResult = {
+  ok: boolean;
+  name?: string;
+  field?: string;
+  record?: string;
+  code?: string;
+  period?: number;
+  remaining_seconds?: number;
+  expires_at_unix?: number;
+  error_code?: string;
   message?: string;
 };
 
@@ -661,10 +680,16 @@ export type VaultWebAuthnRegistrationPayload = {
   authz?: VaultWebAuthnAuthz;
 };
 
+export type VaultCapabilities = {
+  totp_standard?: boolean;
+  totp_protected?: boolean;
+};
+
 export type VaultCreatePayload = {
   name: string;
   default_field?: string;
   fields?: VaultCreateFieldPayload[];
+  field_types?: Record<string, VaultFieldType>;
   protection?: 'standard' | 'protected';
   blind_box?: VaultBlindBox;
   sealed?: VaultSealedEnvelope;
@@ -737,6 +762,7 @@ export type VaultFieldsBatchPayload = {
   default_field?: string;
   values?: Array<{ field: string; record: string; blind_box?: VaultBlindBox; sealed?: VaultSealedEnvelope }>;
   remove?: string[];
+  field_types?: Record<string, VaultFieldType>;
 };
 
 export type VaultCreateFieldPayload = {
@@ -1360,7 +1386,7 @@ export type ApiContextType = {
     payload: { name?: string; command?: string; trial_id?: string; enabled?: boolean },
   ) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
   removeCustomAssistant: (id: string) => Promise<{ ok: boolean }>;
-  listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[] }>;
+  listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }>;
   getVaultVmk: () => Promise<VaultVmkResult>;
   getVaultPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
   getVaultAgentPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
@@ -1381,6 +1407,10 @@ export type ApiContextType = {
     name: string,
     payload?: { session_label?: string; field?: string },
   ) => Promise<VaultRevealContextResult>;
+  generateVaultTotpCode: (
+    name: string,
+    payload?: { field?: string; min_ttl_secs?: number },
+  ) => Promise<VaultTotpCodeResult>;
   deriveSigningAddresses: (publicKey: string) => Promise<{ ok: boolean; addresses?: SigningAddresses; code?: string; message?: string }>;
   createVaultAuthzWebAuthnOptions: () => Promise<VaultWebAuthnRegistrationOptions>;
   registerVaultAuthzWebAuthnFactor: (
@@ -6246,6 +6276,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveVaultSettings: (payload) => patchJson('/api/vault/settings', payload, { handleError: false }),
     createVaultRevealContext: (name, payload) =>
       postJson(`/api/vault/secrets/${encodeURIComponent(name)}/reveal-context`, payload ?? {}, { handleError: false }),
+    generateVaultTotpCode: (name, payload) =>
+      postJson(`/api/vault/secrets/${encodeURIComponent(name)}/totp`, payload ?? {}, { handleError: false }),
     deriveSigningAddresses: (publicKey) =>
       postJson('/api/vault/signing-addresses', { public_key: publicKey }, { handleError: false }),
     createVaultAuthzWebAuthnOptions: () => postJson('/api/vault/authz/factors/webauthn/options', {}),

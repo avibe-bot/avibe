@@ -7363,6 +7363,22 @@ def vault_secret_reveal_context_post(name):
         return _vault_error_response(exc)
 
 
+@app.route("/api/vault/secrets/<name>/totp", methods=["POST"])
+def vault_secret_totp_post(name):
+    from vibe import api
+
+    try:
+        return jsonify(
+            api.generate_vault_totp_code(
+                name,
+                request.json or {},
+                user_context=getattr(g, "authorization_context", None),
+            )
+        )
+    except ValueError as exc:
+        return _vault_error_response(exc)
+
+
 @app.route("/api/vault/requests", methods=["GET"])
 def vault_requests_get():
     from vibe import api

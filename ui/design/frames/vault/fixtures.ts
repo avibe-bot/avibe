@@ -1,7 +1,7 @@
 // The Vault reads the shipped page and its dialogs make (`/api/vault/*`), served through the design
 // network stub: a household of secrets, the grants an agent holds right now, and the requests agents
 // are waiting on.
-import type { SigningAddresses, VaultAuditEvent, VaultGrant, VaultRequest, VaultSecret } from '@/context/ApiContext';
+import type { SigningAddresses, VaultAuditEvent, VaultCapabilities, VaultGrant, VaultRequest, VaultSecret } from '@/context/ApiContext';
 
 import { DESIGN_NOW } from '../../shell/clock';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
@@ -193,9 +193,10 @@ export function vaultApi({
   secrets = vaultSecrets,
   grants = vaultGrants,
   requests = vaultRequests,
-}: { secrets?: VaultSecret[]; grants?: VaultGrant[]; requests?: VaultRequest[] } = {}): Record<string, unknown> {
+  capabilities,
+}: { secrets?: VaultSecret[]; grants?: VaultGrant[]; requests?: VaultRequest[]; capabilities?: VaultCapabilities } = {}): Record<string, unknown> {
   return {
-    '/api/vault/secrets': { ok: true, secrets },
+    '/api/vault/secrets': { ok: true, secrets, ...(capabilities ? { capabilities } : {}) },
     '/api/vault/grants': { ok: true, grants },
     '/api/vault/requests': { ok: true, requests },
     '/api/vault/audit': { ok: true, events: auditEvents },

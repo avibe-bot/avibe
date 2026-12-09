@@ -315,7 +315,10 @@ def test_complete_registered_api_management_inventory():
     # + 4 configured assistant settings operations; all require backend-settings write authority.
     # + 1 read-only credential health summary (Member, like Settings diagnostics).
     # + 4 Local database storage slimming diagnostics and control routes (Member, matching GET /api/doctor & POST /api/control).
-    assert len(endpoints) == 433
+    # + 1 Standard Vault TOTP code generation route (Member, matching Vault secret use; handler enforces per-secret ACL).
+    assert len(endpoints) == 434
+    assert ("POST", "/api/vault/secrets/{name}/totp") in endpoints
+    assert http_authorization_policy("POST", "/api/vault/secrets/GITHUB_LOGIN/totp").minimum_role == "member"
     assert ("GET", "/api/storage/slim") in endpoints
     assert http_authorization_policy("GET", "/api/storage/slim").minimum_role == "member"
     for suffix in ("online", "cancel", "compact"):

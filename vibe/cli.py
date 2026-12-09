@@ -11562,6 +11562,16 @@ def _pin_vault_run_approval(delivery: dict, identities: list[DeliveryIdentity]) 
         delivery["temporary_provision_request_ids"] = request_pins
 
 
+def _record_is_totp(metas: dict[str, dict], captures: dict[str, CapturedDelivery], record: str) -> bool:
+    from storage import vault_service
+
+    meta = metas.get(_record_secret_name(record))
+    captured = captures.get(record)
+    if not isinstance(meta, dict) or captured is None:
+        return False
+    return vault_service.field_type_for(meta, captured.identity.field) == "totp"
+
+
 def _resolve_vault_run_delivery(
     engine,
     mapping: dict[str, str],
@@ -11612,6 +11622,7 @@ def _resolve_vault_run_delivery(
                         "env": env_name,
                         "envelope": captures[record].envelope,
                         "tier": "standard",
+                        **({"totp": True} if _record_is_totp(metas, captures, record) else {}),
                     }
                     for env_name, record in mapping.items()
                 ], audit_identities
@@ -11722,6 +11733,7 @@ def _resolve_vault_run_delivery(
                             "env": env_name,
                             "envelope": captures[record].envelope,
                             "tier": "protected",
+                            **({"totp": True} if _record_is_totp(metas, captures, record) else {}),
                         }
                     )
                     continue
@@ -11755,6 +11767,7 @@ def _resolve_vault_run_delivery(
                         "env": env_name,
                         "envelope": captures[record].envelope,
                         "tier": "standard",
+                        **({"totp": True} if _record_is_totp(metas, captures, record) else {}),
                     }
                     secrets.append(item)
                     continue
@@ -11854,6 +11867,7 @@ def _resolve_vault_inject_delivery(
                         "key": env_name,
                         "envelope": captures[record].envelope,
                         "tier": "protected",
+                        **({"totp": True} if _record_is_totp(metas, captures, record) else {}),
                     }
                     for env_name, record in mapping.items()
                 ], audit_identities
@@ -11888,6 +11902,7 @@ def _resolve_vault_inject_delivery(
                     "key": env_name,
                     "envelope": captures[record].envelope,
                     "tier": "standard",
+                    **({"totp": True} if _record_is_totp(metas, captures, record) else {}),
                 }
                 for env_name, record in mapping.items()
             ]
@@ -11959,6 +11974,7 @@ def _resolve_vault_inject_delivery(
                             "envelope": captures[record].envelope,
                             "tier": "standard",
                             "protected": False,
+                            **({"totp": True} if _record_is_totp(metas, captures, record) else {}),
                         }
                     )
                     continue
@@ -11982,6 +11998,7 @@ def _resolve_vault_inject_delivery(
                             "envelope": captures[record].envelope,
                             "tier": "protected",
                             "protected": True,
+                            **({"totp": True} if _record_is_totp(metas, captures, record) else {}),
                         }
                     )
                     continue
@@ -13022,6 +13039,12 @@ def _build_vault_fetch_request(
         raise vault_service.KeypairNotValueDeliverableError(
             f"{name} is a signing key; use vault_sign instead of value delivery"
         )
+    if record_meta.get("field_type") == "totp":
+        raise TaskCliError(
+            f"field '{name}' is a TOTP 2FA secret and cannot be delivered via vault fetch; use 'vibe vault totp' instead",
+            code="totp_fetch_not_supported",
+            help_command=help_command,
+        )
     allowed = policy.get("allowed_hosts") or []
     if not allowed:
         raise TaskCliError(
@@ -13382,6 +13405,183 @@ _AVAULT_AUTHORIZE_FAILURES = {
         "Run: vibe doctor repair avault --yes",
     ),
 }
+
+
+def cmd_vault_totp(args):
+    """Compute a live RFC 6238 TOTP code via local avault without exposing the raw seed."""
+    from storage import vault_service
+    from vibe import api
+
+    help_command = "vibe vault totp --help"
+    engine = None
+    one_shot_grants: list[dict] = []
+    handoff_started = False
+    grant: dict | None = None
+    tier = "standard"
+    record_name = ""
+    requester: dict | None = None
+    delivery: dict | None = None
+    try:
+        ref = str(getattr(args, "ref", None) or "").strip()
+        if not ref:
+            raise TaskCliError("secret reference NAME or NAME.field is required", code="missing_ref", help_command=help_command)
+        raw_min_ttl = getattr(args, "min_ttl", None)
+        min_ttl_secs: int | None = None
+        if raw_min_ttl is not None:
+            if raw_min_ttl < 0 or raw_min_ttl > 60:
+                raise TaskCliError("--min-ttl must be between 0 and 60 seconds", code="invalid_min_ttl", help_command=help_command)
+            min_ttl_secs = int(raw_min_ttl)
+        reason = str(getattr(args, "reason", None) or "").strip() or None
+        if not api.avault_supports_totp():
+            raise TaskCliError(
+                "2FA codes aren't available on this machine yet because the local credential helper needs an update.",
+                code="totp_unsupported",
+                help_command=help_command,
+            )
+        engine = _open_vault_engine()
+        with engine.connect() as conn:
+            row, entry = vault_service.resolve_totp_record_ref(conn, ref, delivery_mode="totp")
+            secret_name = str(row["name"])
+            field_name = str(entry["field"])
+            record_name = str(entry["name"])
+        requester, delivery, _session_id = _vault_cli_delivery_context(
+            args, mode="totp", command=["vibe", "vault", "totp", f"{secret_name}.{field_name}"]
+        )
+        delivery["field"] = field_name
+        if reason:
+            delivery["reason"] = reason
+            requester["reason"] = reason
+        approval_wait = _vault_approval_wait_seconds(args, help_command=help_command)
+        waited_for_approval = False
+        while True:
+            try:
+                grant, one_shot_grant, captured = _resolve_single_vault_delivery(
+                    engine,
+                    record_name,
+                    requester=requester,
+                    delivery=delivery,
+                    purpose="totp",
+                )
+                break
+            except TaskCliError as exc:
+                if exc.code == "approval_required" and approval_wait > 0 and not waited_for_approval:
+                    _wait_for_vault_delivery_approval(
+                        args,
+                        exc,
+                        timeout=approval_wait,
+                        help_command=help_command,
+                        operation="vault totp",
+                    )
+                    waited_for_approval = True
+                    continue
+                raise
+        if one_shot_grant is not None:
+            one_shot_grants.append(one_shot_grant)
+        # Re-read protection tier from the fresh post-approval capture to prevent TOCTOU.
+        tier = str(captured.metadata.get("protection") or "standard")
+        if tier == "protected":
+            if grant is None:
+                raise TaskCliError(
+                    "protected TOTP code generation requires an active grant",
+                    code="approval_required",
+                    help_command=help_command,
+                )
+            handoff_started = True
+            totp_result = api.avault_agent_totp(
+                grant_id=grant["id"],
+                name=record_name,
+                tier="protected",
+                envelope=captured.envelope,
+                min_ttl_secs=min_ttl_secs,
+            )
+        else:
+            handoff_started = True
+            totp_result = api.avault_totp(record_name, captured.envelope, min_ttl_secs=min_ttl_secs)
+        _consume_after_possible_use(one_shot_grants, reason="vault-totp-one-shot", engine=engine)
+        try:
+            with engine.begin() as conn:
+                vault_service.audit(
+                    conn,
+                    "totp_code_issued",
+                    secret_name=secret_name,
+                    requester=requester,
+                    grant_id=grant["id"] if grant is not None else None,
+                    delivery={
+                        "field": field_name,
+                        "record": record_name,
+                        "tier": tier,
+                        "surface": "cli",
+                        "period": totp_result["period"],
+                    },
+                )
+        except Exception:
+            pass
+        _print_cli_payload(
+            "vault_totp",
+            name=secret_name,
+            field=field_name,
+            record=record_name,
+            code=totp_result["code"],
+            period=totp_result["period"],
+            remaining_seconds=totp_result["remaining_seconds"],
+            expires_at_unix=totp_result["expires_at_unix"],
+        )
+        return 0
+    except vault_service.SecretNotFoundError as exc:
+        _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
+        return 1
+    except vault_service.KeypairNotValueDeliverableError as exc:
+        _print_task_error(TaskCliError(str(exc), code="keypair_not_value_deliverable", help_command=help_command))
+        return 1
+    except (
+        vault_service.InvalidSecretNameError,
+        vault_service.InvalidFieldNameError,
+        vault_service.FieldNotFoundError,
+        vault_service.FieldsNotSupportedError,
+        vault_service.FieldsCorruptError,
+        vault_service.InvalidRequestError,
+        vault_service.TemporarySecretDeliveryError,
+    ) as exc:
+        _print_task_error(TaskCliError(str(exc), code="invalid_totp_target", help_command=help_command))
+        return 1
+    except api.AvaultError as exc:
+        if engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
+            if one_shot_grants:
+                _release_one_shot_reservations(engine, one_shot_grants)
+            req = _expire_agent_grant_after_missing(
+                engine,
+                grant["id"],
+                [record_name],
+                requester=requester,
+                delivery=delivery,
+                purpose="totp",
+            )
+            details = {"request_id": req.get("id")} if isinstance(req, dict) and req.get("id") else None
+            _print_task_error(
+                TaskCliError(
+                    f"protected TOTP grant for '{record_name}' is no longer cached in avault; fresh approval required",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
+            return 1
+        if engine is not None and one_shot_grants:
+            if not handoff_started or isinstance(exc, api.AvaultPreHandoffError):
+                _release_one_shot_reservations(engine, one_shot_grants)
+            else:
+                _consume_after_possible_use(one_shot_grants, reason="vault-totp-failed", engine=engine)
+        _print_task_error(TaskCliError(str(exc), code="avault_error", help_command=help_command))
+        return 1
+    except TaskCliError as exc:
+        if engine is not None and one_shot_grants and not handoff_started:
+            _release_one_shot_reservations(engine, one_shot_grants)
+        _print_task_error(exc, help_command=help_command)
+        return 1
+    except Exception:
+        if engine is not None and one_shot_grants and not handoff_started:
+            _release_one_shot_reservations(engine, one_shot_grants)
+        raise
 
 
 def cmd_vault_key_authorize(args):
@@ -21666,6 +21866,24 @@ def build_parser():
     vault_inject_parser.add_argument("--format", default="dotenv", choices=["dotenv", "json", "yaml", "toml"], help="Output format (default dotenv)")
     _add_json_noop(vault_inject_parser)
 
+    vault_totp_parser = vault_subparsers.add_parser(
+        "totp",
+        help="Compute a live 6/8-digit 2FA (TOTP) code without exposing the raw seed",
+        description=(
+            "Compute a current RFC 6238 TOTP code inside local avault for a TOTP-typed field "
+            "(NAME or NAME.field). The raw 2FA seed never leaves avault."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe vault totp --help",
+    )
+    vault_totp_parser.add_argument("ref", metavar="NAME[.field]", help="Vault secret or TOTP field reference (e.g. GITHUB_LOGIN.totp)")
+    vault_totp_parser.add_argument("--min-ttl", type=int, default=None, metavar="SECS", help="Wait for the next code if fewer than SECS remain (0-60)")
+    vault_totp_parser.add_argument("--reason", default=None, metavar="TEXT", help="Human-readable reason shown on the approval card")
+    vault_totp_parser.add_argument("--session-id", default=None, help="Bind approval request/grant to this session id")
+    vault_totp_parser.add_argument("--approval-wait", type=float, default=None, metavar="SECS", help="Seconds to wait for approval if required")
+    vault_totp_parser.add_argument("--no-approval-wait", action="store_true", help="Return approval_required immediately instead of waiting")
+    _add_json_noop(vault_totp_parser)
+
     vault_key_parser = vault_subparsers.add_parser(
         "key",
         help="Back up / restore the vault machine key (for migration)",
@@ -22880,6 +23098,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("vault", "release"): "member",
     ("vault", "request"): "member",
     ("vault", "inject"): "member",
+    ("vault", "totp"): "member",
     ("vault", "export"): "member",
     ("vault", "generate"): "member",
     ("vault", "edit"): "member",
@@ -23365,6 +23584,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_vault_export(args))
         if args.vault_command == "inject":
             sys.exit(cmd_vault_inject(args))
+        if args.vault_command == "totp":
+            sys.exit(cmd_vault_totp(args))
         if args.vault_command == "key":
             if args.vault_key_command == "export":
                 sys.exit(cmd_vault_key_export(args))

@@ -745,7 +745,7 @@ export function useProtectedVault() {
    */
   const revealProtectedSecret = useCallback(
     async (
-      items: Array<{ material: ProtectedUnlockMaterial; context: VaultSignedOperationContext }>,
+      items: Array<{ material: ProtectedUnlockMaterial; context: VaultSignedOperationContext; fieldType?: 'secret' | 'totp' }>,
       defaultFieldLabel: string,
       authorizationWindow?: string,
     ): Promise<{ completed: boolean }> => {
