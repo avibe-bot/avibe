@@ -2241,7 +2241,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             crate::main_thread_diag::run_on_main_request(
                 operation,
                 crate::main_thread_diag::MAIN_THREAD_TIMEOUT,
-                move |run| main.with_webview(move |platform| run(platform)),
+                move |run| main.with_webview(run),
                 move |platform| {
                     // SAFETY: Tauri hands out the live objects on the main thread.
                     let (window, webview) = unsafe {
@@ -2600,7 +2600,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
             crate::main_thread_diag::try_read_with_budget(
                 &LINES,
                 crate::main_thread_diag::TRACE_EXIT_RETRY_BUDGET,
-                |lines| format_lines(lines),
+                format_lines,
             )
             .unwrap_or_else(|reason| reason.to_owned())
         }
