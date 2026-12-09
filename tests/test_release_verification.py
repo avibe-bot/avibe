@@ -479,7 +479,12 @@ def test_predecessor_rehearsal_has_no_publish_authority():
     checkout = job['steps'][0]
     assert checkout['uses'] == _step(_job('publish.yml', 'build'), 'Checkout')['uses'].split()[0]
     assert checkout['with'] == {'ref': '${{ github.event.pull_request.head.sha || github.sha }}', 'persist-credentials': False}
-    gate, artifact = job['steps'][-2:]
+    gate, report, artifact = job['steps'][-3:]
+    assert report['name'] == 'Compact forms fall-back on the last published epoch-4 build'
+    assert report['if'] == '${{ !cancelled() }}' and not report.get('continue-on-error')
+    assert report['env'] == {'RELEASE_TAG': '${{ inputs.release-tag }}'} and report['shell'] == 'bash'
+    assert 'scripts.sqlite_compact_roundtrip' in report['run'] and 'git rev-parse HEAD' in report['run']
+    subprocess.run(['bash', '-n'], input=report['run'], text=True, check=True)
     assert gate['with']['observe-no-shm'] == 'true'
     assert not gate.get('continue-on-error')
     assert artifact['if'] == '${{ !cancelled() }}' and artifact['continue-on-error'] is True

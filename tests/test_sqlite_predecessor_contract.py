@@ -15,8 +15,181 @@ from urllib.error import HTTPError
 import pytest
 
 from scripts import sqlite_predecessor_contract as contract
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 
 pytestmark = pytest.mark.no_sqlite_template
+
+
+def test_compact_cohorts_fail_closed_on_reader_loss(fresh_paired_home, monkeypatch):
+    """Source controls for the assertions; never evidence about a published wheel."""
+    from scripts import sqlite_compact_roundtrip as leg
+    from storage import agent_activity_service, compatibility
+
+    home = fresh_paired_home
+    for action in ('history', 'before', 'short'):
+        with monkeypatch.context() as old:
+            if action == 'before':
+                old.setattr(compatibility, '_served_post_cut_epoch', lambda _: False)
+            leg.run(action, home)
+    sid, cohorts = json.loads((home / 'compact-cohorts.json').read_text())
+    db = home / 'state/vibe.sqlite'
+    for effect in ('duplicate', 'missing'):
+        original = agent_activity_service.get_turn_group
+        def bad_group(*args, **kwargs):
+            group = original(*args, **kwargs)
+            rows = group['rows']
+            tools = [r for r in rows if r['kind'] == 'tool_call' and r['id'].startswith('tool:')]
+            return {**group, 'rows': rows + tools if effect == 'duplicate' else [r for r in rows if r not in tools]}
+        with monkeypatch.context() as m:
+            m.setattr(agent_activity_service, 'get_turn_group', bad_group)
+            with pytest.raises(AssertionError, match='duplicate or missing Activity step'):
+                leg.run('read', home)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE session_cache_state SET record_json='{}' WHERE session_id=? AND model='short'", (sid,))
+    with pytest.raises(AssertionError, match='unreadable short cache baseline'):
+        leg.run('read', home)
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE session_cache_state SET record_json=? WHERE session_id=? AND model=?',
+                     (json.dumps(cohorts['short']['spare']), sid, 'short'))
+    leg.run('read', home)
+    with monkeypatch.context() as old:
+        old.setattr(compatibility, '_served_post_cut_epoch', lambda _: False)
+        leg.run('after', home)
+    leg.run('return', home)
+    with sqlite3.connect(db) as conn:
+        conn.execute('DELETE FROM vault_audit WHERE id=?', (cohorts['short']['audits']['denied'][0],))
+    with pytest.raises(AssertionError, match='missing or rewritten denied Vault audit'):
+        leg.run('return', home)
+
+
+def _rc9():
+    return {'tag': 'gh-v3.2.12rc9', 'digest': 'sha256:810dde810219e3fd620ee4511da5ef06702e563fc550803b02f271fe13b5aa6d',
+            'name': 'avibe_os-3.2.12rc9-py3-none-any.whl', 'release_id': 17, 'asset_id': 23}
+
+
+@pytest.mark.parametrize(('failure', 'expected'), [('admit history', 'did not refuse epoch 4'),
+    ('mutation', 'changed compact home'), ('opener', 'refused compact fall-back'), ('service', 'service refused'),
+    (None, None)])
+def test_compact_round_trip_stops_at_first_failed_open(tmp_path, monkeypatch, failure, expected):
+    work, home = tmp_path, tmp_path / 'new-home'
+    seeds = {key: {'version': version, 'storage': str(work / name / 'storage/__init__.py'), 'revision': 'head'}
+             for key, version, name in [('history', '3.2.11', 'history'), ('profile', '3.2.13', 'candidate')]}
+    (work / 'bootstrap.json').write_text(json.dumps({'predecessor': _rc9(), 'compact_middle': _rc9(), 'seed': seeds,
+        'history_wheel': {'tag': 'v3.2.11'}, 'history_venv': 'history'}))
+    order = []
+    def probe(p, action, root):
+        role = p.parent.parent.name
+        order.append((role, action))
+        version = {'venv': '3.2.12rc9', 'history': '3.2.11', 'candidate': '3.2.13'}[role]
+        identity = {'storage': str(p.parent.parent / 'storage/__init__.py'), 'version': version}
+        if action == 'epoch3-prepare':
+            (root / 'state/mobile').mkdir(parents=True)
+            (root / 'state/vibe.sqlite').touch()
+            (root / 'state/mobile/mobile.sqlite3').touch()
+        if action == 'open-read-only':
+            if failure == 'mutation':
+                (root / 'state/backups').mkdir()
+                (root / 'state/backups/new').touch()
+            return {**identity, 'refused': failure != 'admit history', 'reason': 'unsupported compatibility_epoch 4; test'}
+        if action == 'compact-roundtrip-return':
+            (root / 'compact-cohorts.json').write_text('["session", {}]')
+        if action.startswith('compact-roundtrip-'):
+            return {**identity, 'stage': action, 'verdict': 'passed'}
+        return {**identity, 'parent': 'parent', 'revision': 'middle-head' if role == 'venv' else 'head',
+                'epoch': 4, 'pairing': {}, 'refused': failure == 'opener' and role == 'venv'}
+    monkeypatch.setattr(contract, 'run_probe', probe)
+    monkeypatch.setattr(contract, '_require_position', lambda *a: None)
+    def ready(p, *args, **kwargs):
+        role = p.parent.parent.name
+        order.append((role, 'service'))
+        if ('venv', 'open') in order and role == 'venv':
+            assert kwargs['expected_position'] == ('head', 4)  # candidate stamp, NOT middle-head
+            if failure == 'service':
+                raise RuntimeError('service refused')
+        return {'version': '3.2.12rc9' if role == 'venv' else '3.2.13', 'storage': str(p.parent.parent / 'storage/__init__.py')}
+    monkeypatch.setattr(contract, '_start_installed_service', ready)
+    if failure:
+        with pytest.raises(RuntimeError, match=expected):
+            contract._verify_compact_fallback(work, home)
+    else:
+        assert contract._verify_compact_fallback(work, home)['wheel'] == _rc9()
+    chain = [('history', 'compact-roundtrip-history'), ('venv', 'service'), ('venv', 'compact-roundtrip-before'),
+        ('candidate', 'service'), ('candidate', 'compact-roundtrip-short'), ('history', 'open-read-only'),
+        ('venv', 'open'), ('venv', 'service'), ('venv', 'compact-roundtrip-read'), ('venv', 'compact-roundtrip-after'),
+        ('candidate', 'open'), ('candidate', 'compact-roundtrip-return')]
+    stop = {'admit history': 6, 'mutation': 6, 'opener': 7, 'service': 8, None: len(chain)}[failure]
+    assert [(r, a) for r, a in order if a in ('service', 'open', 'open-read-only') or a.startswith('compact-roundtrip-')] == chain[:stop]
+
+
+@pytest.mark.parametrize('tag', ['', 'gh-v3.2.12rc10', 'v3.2.13'])
+def test_compact_report_requires_exact_head_and_published_wheel(tmp_path, capsys, tag):
+    from scripts.sqlite_compact_roundtrip import report
+
+    path, head = tmp_path / 'result.json', 'a' * 40
+    with pytest.raises(RuntimeError, match='no completed real-wheel receipt'):
+        report(path, head, tag)
+    wheel = _rc9()
+    good = {'status': 'passed', 'head': head, 'wheel': wheel, 'predecessor': 'v3.2.11', 'history_refusal': 'v3.2.11'}
+    for delta in [{'status': 'not proved'}, {'head': 'c' * 40}, {'history_refusal': None},
+                  {'wheel': {'tag': 'v3.2.12', 'name': 'avibe_os-3.2.12-py3-none-any.whl', 'digest': 'sha256:' + 'b' * 64}},
+                  {'wheel': {**wheel, 'tag': 'gh-v3.2.12rc8'}}, {'wheel': {**wheel, 'digest': 'sha256:' + 'b' * 64}},
+                  {'wheel': {**wheel, 'name': 'avibe_os-3.2.12rc8-py3-none-any.whl'}}]:
+        path.write_text(json.dumps({**good, **delta}))
+        with pytest.raises(RuntimeError):
+            report(path, head, tag)
+    path.write_text(json.dumps(good))
+    report(path, head, tag)
+    assert f'passed; head={head}' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('case', ['reuse', 'history predecessor', 'newer predecessor', 'replaced asset', 'stable',
+    'rc9 missing', 'wrong tag', 'wrong digest', 'wrong name', 'transport error'])
+def test_compact_bootstrap_selects_and_installs_only_authenticated_middle(tmp_path, monkeypatch, case):
+    middle = _rc9()
+    predecessor = {**middle, 'tag': {'history predecessor': 'v3.2.11', 'newer predecessor': 'gh-v3.2.12rc10'}.get(case, middle['tag'])}
+    if case == 'replaced asset':
+        predecessor['asset_id'] += 1
+    release = _release(middle['tag'], 'published', prerelease=True, id=17,
+                       assets=[{'name': middle['name'], 'id': 23, 'digest': middle['digest']}])
+    if case == 'wrong tag':
+        release['tag_name'] = 'gh-v3.2.12rc8'
+    if case == 'wrong name':
+        release['assets'][0]['name'] = 'other.whl'
+    if case == 'wrong digest':
+        release['assets'][0]['digest'] = 'sha256:' + '1' * 64
+    published = {'/tags/gh-v3.2.12rc9': release}
+    if case in ('stable', 'rc9 missing'):
+        stable = _release('v3.2.12', 'published later', prerelease=False, id=18, assets=[
+            {'name': 'avibe_os-3.2.12-py3-none-any.whl', 'id': 24, 'digest': 'sha256:' + 'b' * 64}])
+        published['/tags/v3.2.12'] = stable
+        predecessor = contract._published_wheel_identity(stable, 'predecessor')
+    if case == 'rc9 missing':
+        del published['/tags/gh-v3.2.12rc9']
+    lookups, installs = [], []
+    def lookup(repo, tail):
+        lookups.append(tail)
+        if case == 'transport error' or tail not in published:
+            raise HTTPError('url', 503 if case == 'transport error' else 404, 'lookup failed', None, None)
+        return published[tail], ''
+    monkeypatch.setattr(contract, '_github_releases', lookup)
+    def download(repo, selected, work, *, role):
+        assert selected == release and role == 'compact-middle'
+        return work / middle['name'], contract._published_wheel_identity(selected, role)
+    monkeypatch.setattr(contract, '_published_wheel', download)
+    monkeypatch.setattr(contract, '_install_wheel', lambda path, env: installs.append((path.name, env.name)))
+    if case == 'rc9 missing':
+        with pytest.raises(RuntimeError, match=r'The pinned pre-release gh-v3\.2\.12rc9 and its wheel must stay published\.'):
+            contract._install_compact_middle('test/repo', tmp_path, predecessor)
+    elif case == 'transport error':
+        with pytest.raises(HTTPError):
+            contract._install_compact_middle('test/repo', tmp_path, predecessor)
+    elif case.startswith('wrong') or case == 'replaced asset':
+        with pytest.raises(RuntimeError):
+            contract._install_compact_middle('test/repo', tmp_path, predecessor)
+    else:
+        assert contract._install_compact_middle('test/repo', tmp_path, predecessor) == middle
+    assert lookups == ['/tags/gh-v3.2.12rc9']
+    assert installs == ([(middle['name'], 'compact-middle')] if case in ('stable', 'history predecessor', 'newer predecessor') else [])
 
 
 def test_bounded_candidate_build_copy_retains_wheel_inputs(tmp_path):
@@ -631,6 +804,7 @@ def test_installed_post_cut_revisions_are_classified(tmp_path):
     ('table', 'refuse', 1, 'wrong sentence', 'did not refuse with service_update_pending'),
     ('index', 'admit', 0, 'main', 'changed protected bytes'),
     ('index', 'admit', 0, 'frames', 'zero-frame'),
+    ('index', 'admit', 0, 'lock', 'changed protected bytes'),
     ('index', 'admit', 0, 'journal', 'Rollback journal'),
     ('table', None, 0, None, 'not classified'),
 ])
@@ -668,6 +842,8 @@ def test_classified_successor_command(tmp_path, monkeypatch, successor, shape, d
             db.write_bytes(b'changed')
         elif effect == 'frames':
             db.with_name('vibe.sqlite-wal').write_bytes(b'x' * (32 + 24 + 4096))
+        elif effect == 'lock':
+            db.with_name('migration.lock').write_bytes(b'1234')
         elif effect == 'journal':
             db.with_name('vibe.sqlite-journal').touch()
         else:
@@ -682,7 +858,7 @@ def test_classified_successor_command(tmp_path, monkeypatch, successor, shape, d
     monkeypatch.setattr(contract, '_run_ordinary_cli', command)
     required = contract._requires_held_refusal(pending)
     assert required is (declared == 'refuse')
-    args = dict(required=required, block_size=os.statvfs(home).f_frsize)
+    args = dict(required=required, has_pending=bool(pending), block_size=os.statvfs(home).f_frsize)
     if error:
         with pytest.raises(RuntimeError, match=error):
             contract._ordinary_command(Path('candidate'), home, **args)
@@ -738,7 +914,8 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
             return {**result, 'revision': late if later else cut}
         return result
 
-    def ordinary(python, home, *, required, block_size):
+    def ordinary(python, home, *, required, block_size, has_pending):
+        assert has_pending is bool(later)
         assert python == candidate and home == tmp_path
         assert required is expect_refusal and block_size == 4096
         calls.append('ordinary')

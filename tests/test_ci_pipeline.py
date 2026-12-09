@@ -2107,7 +2107,7 @@ def test_migration_release_guard_lanes_cover_exact_suite_and_fail_closed(tmp_pat
         "tests/test_device_legacy_notice.py",
         "tests/test_device_legacy_attachment.py",
         "tests/release_vault_measurement.py::test_released_v3211_compact_vault_pages",
-        "tests/release_vault_measurement.py::test_service_prepared_current_inline_vault_pages",
+        "tests/release_vault_measurement.py::test_service_prepared_current_compact_vault_pages",
         "tests/test_device_sealed_health_adopt.py",
         "tests/test_device_sealed_health_upgrade.py",
         "tests/test_epoch3_low_space.py::test_low_space_released_home_reaches_cut_after_required_parent_backup[v3.2.9]",

@@ -50,6 +50,11 @@ if [[ ${1:-} == --namespace ]]; then
     ln -s /proof/tmp "$root/tmp"
     mount --bind "$volume" "$root/proof"
     mount -o remount,bind,rw,nodev,nosuid "$root/proof"
+    if [[ ${!#} == compact-fallback ]]; then
+        # Reuse the installed wheels read-only. The new home, WAL, temp files
+        # and caches are on ordinary scratch, not either measured loop image.
+        rb "${volume%/*}/final/work" /proof/work
+    fi
     mount -o remount,ro "$root"
     exec chroot "$root" /usr/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups \
         --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
@@ -95,6 +100,7 @@ if (( activate )); then
     done
     [[ -n $release_tag && $release_tag == "${AVIBE_BUILD_TAG:-}" ]]
 fi
+if [[ -n ${RUNNER_TEMP:-} ]]; then rm -f -- "$RUNNER_TEMP/sqlite-compact-result.json"; fi
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sqlite-proof.XXXXXXXX")
 bootstrap=$scratch/bootstrap final=$scratch/final jail=$scratch/jail
 mkdir "$bootstrap" "$final" "$jail"
@@ -163,6 +169,17 @@ priv umount "$bootstrap"
 rm -- "$bootstrap.img"
 rmdir "$bootstrap"
 run_phase exercise "$final" --proof-result /proof/verified.json
+compact=$scratch/compact
+mkdir -p "$compact"/{work,home,tmp,cache}
+run_phase compact-fallback "$compact"
+# A result is emitted only after the installed-wheel assertions pass in every mode.
+# Missing evidence (including a skipped phase) cannot reach activation.
+release_tag=
+for ((i=0; i<${#args[@]}; i++)); do
+    if [[ ${args[i]} == --release-tag ]]; then release_tag=${args[i+1]:-}; fi
+done
+"$python" -B -m scripts.sqlite_compact_roundtrip "$compact/compact-result.json" "$(git rev-parse HEAD)" "$release_tag"
+if [[ -n ${RUNNER_TEMP:-} ]]; then cp -- "$compact/compact-result.json" "$RUNNER_TEMP/sqlite-compact-result.json"; fi
 if (( activate )); then
     # Only the parent applies the verified predecessor literal. All fixture and
     # proof processes ran with only /proof writable; no checkout write from jail.

@@ -29,9 +29,9 @@ from tests.test_vault_audit_snapshots import _member, _secret_snapshot
 @pytest.mark.parametrize(('stored_epoch', 'compact', 'tool_projection'), [
     (2, False, True),
     (3, True, True),
-    (4, False, False),
+    (4, True, True),
 ])
-def test_default_writer_gates_preserve_rc9_behavior_by_stored_epoch(stored_epoch, compact, tool_projection):
+def test_default_writer_gates_by_stored_epoch(stored_epoch, compact, tool_projection):
     engine = create_engine('sqlite://')
     try:
         with engine.begin() as conn:
@@ -39,6 +39,39 @@ def test_default_writer_gates_preserve_rc9_behavior_by_stored_epoch(stored_epoch
             conn.exec_driver_sql("INSERT INTO state_meta VALUES ('compatibility_epoch', ?)", (str(stored_epoch),))
             assert compatibility.permits_compact_writes(conn) is compact
             assert compatibility.permits_tool_trace_suppression(conn) is tool_projection
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('registry_shape', ['installed', 'table'], indirect=True)
+def test_gates_follow_served_post_cut_epochs_and_preserve_pre_cut_proofs(registry_shape, monkeypatch):
+    # Vary the marker on an isolated component, never restamp a paired home.
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+            for epoch, proofs, trace_proofs in (
+                (None, (), ()), (1, (), ()), (2, (), (2, 3)), (3, (3,), (3,)),
+            ):
+                if epoch is not None:
+                    conn.exec_driver_sql("INSERT OR REPLACE INTO state_meta VALUES ('compatibility_epoch', ?)", (str(epoch),))
+                for proof in (None, 1, 2, 3, 5):
+                    monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', proof)
+                    assert compatibility.permits_compact_writes(conn) is (proof in proofs)
+                    assert compatibility.permits_tool_trace_suppression(conn) is (proof in trace_proofs)
+
+            # A later Alembic stamp need not introduce an epoch. If a future
+            # build adds epoch 5 to its reader set, both 4 and 5 qualify; 6 does not.
+            monkeypatch.setattr(compatibility, '_KNOWN_READER_EPOCHS', compatibility._KNOWN_READER_EPOCHS | {5})
+            for ships in (False, True):
+                monkeypatch.setattr(compatibility.device_channel_release, 'SHIPS_V1', ships)
+                for epoch in (4, 5, 6):
+                    conn.exec_driver_sql("UPDATE state_meta SET value_json=?", (str(epoch),))
+                    for proof in (None, 1, 2, 3, 5):
+                        monkeypatch.setattr(compatibility, 'VERIFIED_COMPACT_WRITER_EPOCH', proof)
+                        expected = ships and epoch in (4, 5)
+                        assert compatibility.permits_compact_writes(conn) is expected
+                        assert compatibility.permits_tool_trace_suppression(conn) is expected
     finally:
         engine.dispose()
 
@@ -90,19 +123,6 @@ def compact_audit(audit_store, captured_snapshot, monkeypatch):
     return audit_store, captured_snapshot
 
 
-def test_current_vault_capture_preserves_inline_identity(fresh_paired_home, captured_snapshot):
-    engine = create_sqlite_engine(fresh_paired_home / 'state' / 'vibe.sqlite')
-    try:
-        with engine.begin() as conn:
-            assert not compatibility.permits_compact_writes(conn)
-            vault_service.audit(conn, 'proxied', secret_name='KEY', access_snapshot=captured_snapshot)
-            row = conn.execute(select(vault_audit).where(vault_audit.c.event == 'proxied')).mappings().one()
-            assert json.loads(row['delivery'])['_resource_access_snapshot'] == captured_snapshot
-            assert row['id'] in {event['id'] for event in vault_service.list_audit(conn, user_context=_member())}
-    finally:
-        engine.dispose()
-
-
 @pytest.fixture
 async def cache_backend(monkeypatch, historical_parent_writer):
     monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
@@ -114,7 +134,7 @@ async def cache_backend(monkeypatch, historical_parent_writer):
 
 @pytest.mark.parametrize("proof,epoch,compact,projection", [
     (None, 3, False, False), (2, 3, False, False), (3, 2, False, True),
-    (3, 3, True, True), (3, 4, False, False),
+    (3, 3, True, True), (3, 4, True, True),
 ])
 def test_shared_gate_requires_both_proof_and_boundary(db, audit_store, monkeypatch, proof, epoch, compact, projection):
     # Give the migration proof the opposite answer. It cannot authorize or

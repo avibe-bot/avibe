@@ -7,6 +7,7 @@ on:
       - '.github/workflows/sqlite-predecessor-rehearsal.yml'
       - 'scripts/run_sqlite_predecessor_contract.sh'
       - 'scripts/sqlite_predecessor_contract.py'
+      - 'scripts/sqlite_compact_roundtrip.py'
       - 'scripts/sqlite_cut_release_probe.py'
       - 'scripts/sqlite_device_v1_oracle.py'
       - 'scripts/sqlite_epoch3_probe.py'
@@ -82,6 +83,14 @@ jobs:
           release-tag: ${{ inputs.release-tag }}
           activate: 'false'
           observe-no-shm: 'true'
+      - name: Compact forms fall-back on the last published epoch-4 build
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          set -euo pipefail
+          python -B -m scripts.sqlite_compact_roundtrip "$RUNNER_TEMP/sqlite-compact-result.json" "$(git rev-parse HEAD)" "$RELEASE_TAG"
       - name: Upload informational no-SHM observation
         if: ${{ !cancelled() }}
         continue-on-error: true

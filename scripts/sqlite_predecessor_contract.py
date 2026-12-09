@@ -38,6 +38,9 @@ FUTURE_REVISION = "20991231_9999"
 BULK_MESSAGES = 1152
 BULK_BATCH = 32
 BULK_TEXT = 'synthetic release proof. ' * 7000
+COMPACT_RC_TAG = 'gh-v3.2.12rc9'
+COMPACT_RC_WHEEL = 'avibe_os-3.2.12rc9-py3-none-any.whl'
+COMPACT_RC_DIGEST = 'sha256:810dde810219e3fd620ee4511da5ef06702e563fc550803b02f271fe13b5aa6d'
 COMPACT_HISTORY_TAG = 'v3.2.11'
 ADDITIVE_WRITER_TAG = 'v3.2.9'
 REGISTRY_WAL = 'state/vibe.sqlite-wal'
@@ -49,6 +52,7 @@ SHM_REGION_BYTES = 32 * 1024
 STRICT_PREDECESSOR = 'v3.2.12'
 PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 # Independent release-proof expectations for revisions strictly after the device cut.
+# A UNIQUE index or constraint, or an index a query pins with INDEXED BY, is never "needs nothing".
 OPENER_NEEDS_NOTHING = frozenset({'20261209_0108'})  # Five performance indexes; no required schema.
 OPENER_REQUIRES_REFUSAL = frozenset({'20261209_0109'})  # Vault commands need the temporary lifetime table.
 EXTRA = {"opaque": ["future", {"value": 7}]}
@@ -112,6 +116,10 @@ def _probe(action: str, home: Path) -> dict:
     except importlib.metadata.PackageNotFoundError:
         version = "source"
     identity = {"version": version, "storage": str(Path(storage.__file__).resolve())}
+    if action.startswith('compact-roundtrip-'):
+        probe = runpy.run_path(str(Path(__file__).with_name('sqlite_compact_roundtrip.py')))
+        probe['run'](action.removeprefix('compact-roundtrip-'), home)
+        return {**identity, 'stage': action, 'verdict': 'passed'}
     if action == 'post-cut-openers':
         from scripts.migration_release_openers import check_openers
 
@@ -743,7 +751,7 @@ def _run_ordinary_cli(python: Path, home: Path, env: dict) -> subprocess.Complet
                           cwd=home, env=env, capture_output=True, timeout=30)
 
 
-def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: int) -> int:
+def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: int, has_pending: bool = False) -> int:
     """Enforce the selected CLI outcome and return permitted physical growth."""
     env = _probe_env(home)
     ignored = {REGISTRY_WAL, REGISTRY_SHM}
@@ -766,7 +774,8 @@ def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: i
             raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
                                f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
     elif result.returncode != 0:
-        raise RuntimeError(f'Ordinary command listed as needing nothing but refused or failed: '
+        expectation = 'listed as needing nothing' if has_pending else 'expected to run with no later revisions pending'
+        raise RuntimeError(f'Ordinary command {expectation} but refused or failed: '
                            f'exit={result.returncode}, stderr={result.stderr!r}')
     after_allocated = _ordinary_sidecar_allocation(home, block_size)
     after = _protected_bytes(home, ignore=ignored)
@@ -782,8 +791,7 @@ def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: i
                   - before_allocated - (before_lock[1] if before_lock else 0))
 
 
-def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict,
-                           source: dict) -> dict:
+def _start_installed_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict) -> dict:
     env = _probe_env(home)
     with (home / 'service.out').open('w+') as log:
         process = subprocess.Popen(
@@ -812,6 +820,12 @@ def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple
             raise RuntimeError('Readiness client imported the wrong binary')
         if process.returncode != 0:
             raise RuntimeError(f'Candidate service terminated with exit {process.returncode}')
+    return ready
+
+
+def _run_candidate_service(python: Path, home: Path, *, expected_position: tuple, pairing: dict,
+                           source: dict) -> dict:
+    ready = _start_installed_service(python, home, expected_position=expected_position, pairing=pairing)
     (home / 'projection-sources.json').write_text(json.dumps(source, ensure_ascii=False))
     projection = run_probe(python, 'projection-files', home)
     if (projection.get('storage'), projection.get('version')) != (ready['storage'], ready['version']):
@@ -870,7 +884,7 @@ def _cut_probe(action: str, interpreter: Path, identity: dict, home: Path) -> di
     result = run_probe(interpreter, action, home)
     if any(result.get(key) != identity[key] for key in ('version', 'storage')):
         raise RuntimeError(f'{action}: probe imported the wrong installed binary')
-    if action in ('epoch3-read', 'epoch3-seed', 'epoch3-exercise', 'epoch3-return', 'projection-seed', 'projection-read'):
+    if action.startswith('compact-roundtrip-') or action in ('epoch3-read', 'epoch3-seed', 'epoch3-exercise', 'epoch3-return', 'projection-seed', 'projection-read'):
         if set(result) != {'version', 'storage', 'stage', 'verdict'} or result.get('stage') != action:
             raise RuntimeError(f'Unexpected {action} probe result: {result}')
         if result['verdict'] != 'passed':
@@ -970,6 +984,7 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
         before_used = baseline['used_bytes_before']
         # No verifier opens either held DB before these two physical samples.
         allowed_growth = _ordinary_command(candidate, home, required=refusal_required,
+                                           has_pending=bool(path['pending_application']),
                                            block_size=baseline['filesystem_block_bytes'])
         refused = refusal_required
         after_open = check_window(volume, db, floor, stage='after ordinary opener')
@@ -1262,6 +1277,123 @@ def _install_wheel(wheel: Path, venv: Path) -> Path:
     return python
 
 
+def _compact_middle_version(wheel: dict) -> str:
+    if (wheel.get('tag'), wheel.get('name'), wheel.get('digest')) == (COMPACT_RC_TAG, COMPACT_RC_WHEEL, COMPACT_RC_DIGEST):
+        return '3.2.12rc9'
+    raise RuntimeError('Wrong published compact middle wheel: ' + str(wheel))
+
+
+def _compact_middle_release(repo: str) -> dict:
+    # The middle must write long forms at epoch 4. A later stable is not a substitute.
+    required = f'The pinned pre-release {COMPACT_RC_TAG} and its wheel must stay published.'
+    try:
+        release, _ = _github_releases(repo, f'/tags/{COMPACT_RC_TAG}')
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError(required) from exc
+        raise
+    if (release.get('tag_name') != COMPACT_RC_TAG or not release.get('published_at')
+            or release.get('draft') is not False or release.get('prerelease') is not True):
+        raise RuntimeError(required)
+    return release
+
+
+def _compact_middle_env(middle: dict, predecessor: dict) -> str:
+    _compact_middle_version(middle)
+    if middle['tag'] != predecessor['tag']:
+        return 'compact-middle'
+    if middle != predecessor:
+        raise RuntimeError('Published compact middle differs from installed predecessor wheel')
+    return 'venv'
+
+
+def _install_compact_middle(repo: str, work: Path, predecessor: dict) -> dict:
+    release = _compact_middle_release(repo)
+    middle = _published_wheel_identity(release, 'compact-middle')
+    env = _compact_middle_env(middle, predecessor)
+    if env != 'venv':
+        path, installed = _published_wheel(repo, release, work, role='compact-middle')
+        if installed != middle:
+            raise RuntimeError('Compact middle wheel changed before installation')
+        _install_wheel(path, work / env)
+    return middle
+
+
+def _verify_compact_fallback(work: Path, home: Path) -> dict:
+    """On a fresh home, require the released middle to serve the actual candidate stamp."""
+    record = json.loads((work / 'bootstrap.json').read_text())
+    wheel = record['compact_middle']
+    middle_env = _compact_middle_env(wheel, record['predecessor'])
+    if record['history_wheel']['tag'] != COMPACT_HISTORY_TAG:
+        raise RuntimeError('Wrong published wheels for compact fall-back')
+    home.mkdir(exist_ok=False)
+    (home / 'proof-id').write_text(uuid4().hex)
+    db = home / 'state/vibe.sqlite'
+    history, middle, candidate = (work / v / 'bin/python' for v in (record['history_venv'], middle_env, 'candidate'))
+    profiles = {p: run_probe(p, 'contract-profile', home) for p in (history, middle, candidate)}
+    for p, profile in profiles.items():
+        if not Path(profile['storage']).is_relative_to(p.parent.parent):
+            raise RuntimeError(f'Wrong installed compact proof interpreter: {p}')
+    if (profiles[history]['version'], profiles[middle]['version']) != ('3.2.11', _compact_middle_version(wheel)):
+        raise RuntimeError('Compact proof requires the actual published history and middle packages')
+    for role, p in [('history', history), ('profile', candidate)]:
+        if any(profiles[p].get(k) != record['seed'][role].get(k) for k in ('version', 'storage', 'revision')):
+            raise RuntimeError('Compact proof must reuse the installed wheel from the crossed proof')
+    print(json.dumps({'compact_home': str(home), 'installed_history': profiles[history],
+                      'predecessor': record['predecessor']['tag'], 'middle_wheel': wheel,
+                      'installed_middle': profiles[middle], 'installed_candidate': profiles[candidate]}), flush=True)
+
+    def probe(p, action):
+        return _cut_probe(action, p, profiles[p], home)
+
+    for action in ('epoch3-prepare', 'seed'):
+        probe(history, action)
+    pairing = probe(history, 'seed-pairing')['pairing']
+    probe(history, 'seed-phone')
+    probe(history, 'compact-roundtrip-history')
+    _require_position(db, profiles[middle]['parent'], 3)
+    inodes = {role: [p.stat().st_dev, p.stat().st_ino] for role, p in (
+        ('main', db), ('private', home / 'state/mobile/mobile.sqlite3'))}
+    def serve(p, position):
+        ready = _start_installed_service(p, home, expected_position=position, pairing=pairing)
+        if any(ready.get(k) != profiles[p][k] for k in ('version', 'storage')):
+            raise RuntimeError('Wrong installed service readiness client in compact fall-back proof')
+        _require_position(db, *position)
+        _require_same_inodes(home, {'inodes': inodes})
+
+    for p, action in ((middle, 'before'), (candidate, 'short')):
+        head = (profiles[p]['revision'], profiles[p]['epoch'])
+        if head[1] != 4:
+            raise RuntimeError('Expected epoch 4 on the compact release chain')
+        serve(p, head)
+        probe(p, 'compact-roundtrip-' + action)
+    _require_position(db, *head)
+    before = _logical_db(db), _artifacts(home)
+    refusal = probe(history, 'open-read-only')
+    if refusal.get('refused') is not True or 'unsupported compatibility_epoch 4;' not in refusal.get('reason', ''):
+        raise RuntimeError(f'{COMPACT_HISTORY_TAG} did not refuse epoch 4: {refusal}')
+    if (_logical_db(db), _artifacts(home)) != before:
+        raise RuntimeError(f'{COMPACT_HISTORY_TAG} changed compact home during refusal')
+    opened = probe(middle, 'open')
+    if opened.get('refused') is not False:
+        raise RuntimeError(f"{wheel['tag']} refused compact fall-back home at {head}: {opened}")
+    _require_position(db, *head)
+    serve(middle, head)
+    probe(middle, 'compact-roundtrip-read')
+    probe(middle, 'compact-roundtrip-after')
+    if probe(candidate, 'open').get('refused') is not False:
+        raise RuntimeError('Returning candidate refused compact fall-back home')
+    probe(candidate, 'compact-roundtrip-return')
+    _require_position(db, *head)
+    _require_same_inodes(home, {'inodes': inodes})
+    session, cohorts = json.loads((home / 'compact-cohorts.json').read_text())
+    print(json.dumps({'compact_session': session, 'compact_position': head, 'verified_wheel': wheel,
+                      'verified_rows': {stage: {'response': c['response'], 'attempt': c['attempt'], 'fork': c['fork'],
+                          'catalogs': list(c['events']), 'audits': [row[0] for row in c['audits'].values()]}
+                          for stage, c in cohorts.items()}}), flush=True)
+    return {'wheel': wheel, 'predecessor': record['predecessor']['tag'], 'history_refusal': COMPACT_HISTORY_TAG}
+
+
 def _seed_pre_cut(repo: str, work: Path) -> dict:
     release = _stable_release(repo, ADDITIVE_WRITER_TAG)
     wheel, identity = _published_wheel(repo, release, work, role='below-parent')
@@ -1328,6 +1460,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
         history = _stable_release(repo, COMPACT_HISTORY_TAG)
         path, history_wheel = _published_wheel(repo, history, work, role='compact-history')
         history_python = _install_wheel(path, work / 'compact-writer')
+    middle = _install_compact_middle(repo, work, predecessor)
     candidate = _build_candidate(work)
     seed = _seed_cut(candidate, history_python, work / 'state-proof')
     volume = _capacity_volume()
@@ -1337,7 +1470,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     additive = _seed_pre_cut(repo, work)
     with db.open('rb') as file:
         digest = hashlib.file_digest(file, 'sha256').hexdigest()
-    record = dict(seed=seed, additive=additive, predecessor=predecessor, history_wheel=history_wheel,
+    record = dict(seed=seed, additive=additive, predecessor=predecessor, compact_middle=middle, history_wheel=history_wheel,
                   history_venv=history_python.parent.parent.name, allocated_main=allocated, main_sha256=digest)
     (work / 'bootstrap.json').write_text(json.dumps(record))
 
@@ -1367,6 +1500,7 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCa
     _published_wheel_identity(previous_release(repo, release_tag=tag), 'predecessor', expected=predecessor)
     _published_wheel_identity(_stable_release(repo, COMPACT_HISTORY_TAG), 'compact-history', expected=record['history_wheel'])
     _published_wheel_identity(_stable_release(repo, ADDITIVE_WRITER_TAG), 'below-parent', expected=record['additive']['wheel'])
+    _published_wheel_identity(_compact_middle_release(repo), 'compact-middle', expected=record['compact_middle'])
     return proofs, predecessor['tag']
 
 
@@ -1459,9 +1593,11 @@ def main(argv: list[str] | None = None) -> int:
                                             'epoch3-prepare', 'epoch3-seed', 'epoch3-read', 'epoch3-exercise', 'epoch3-return',
                                             'seed-pairing', 'read-pairing', 'service-ready', 'contract-profile', 'read-seed',
                                             'additive-parent', 'parent-upgrade-path', 'seed-phone', 'seed-bulk-history', 'read-bulk-history',
-                                            'device-floor', 'projection-files'),
+                                            'device-floor', 'projection-files', 'compact-roundtrip-history', 'compact-roundtrip-before',
+                                            'compact-roundtrip-short', 'compact-roundtrip-read', 'compact-roundtrip-after',
+                                            'compact-roundtrip-return'),
                         help=argparse.SUPPRESS)
-    parser.add_argument('--capacity-phase', choices=('seed', 'exercise', 'diagnostic'), help=argparse.SUPPRESS)
+    parser.add_argument('--capacity-phase', choices=('seed', 'exercise', 'diagnostic', 'compact-fallback'), help=argparse.SUPPRESS)
     parser.add_argument('--proof-result', type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -1484,6 +1620,15 @@ def main(argv: list[str] | None = None) -> int:
             wheel, _ = _published_wheel(args.repo, release, home)
             verify_predecessor(_install_wheel(wheel, home / 'venv'), home / 'state-proof',
                                expected_version=package_version_from_release_tag(release['tag_name']), require_refusal=True)
+        return 0
+    if args.capacity_phase == 'compact-fallback':
+        # Separate fresh scratch mount; the existing capacity proof has finished.
+        root = Path('/proof')
+        receipt = _verify_compact_fallback(root / 'work', root / 'compact-home')
+        receipt['status'] = 'passed'
+        receipt['head'] = _run('git', '-C', str(ROOT), 'rev-parse', 'HEAD').strip()
+        with (root / 'compact-result.json').open('x') as file:
+            json.dump(receipt, file)
         return 0
     volume = _capacity_volume()
     work = volume / 'work'
