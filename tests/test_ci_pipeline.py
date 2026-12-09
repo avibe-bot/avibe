@@ -3677,3 +3677,58 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(
     assert "first-lane" in summary and "exit=11" in summary
     assert "second-lane" in summary and "exit=22" in summary
     assert "reporting first failure in lane order: first-lane exit=11" in summary
+
+
+def test_python_tia_runtime_telemetry_artifact_is_master_only_and_ungated_on_prs() -> None:
+    """Master push Python 3.12 shards upload JSONL metrics and publish a compact map without touching PR gates."""
+    jobs = _jobs()
+    shard = jobs["unit-test-shards"]
+    master_py312 = "github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12'"
+
+    run_step, = [
+        step for step in shard["steps"]
+        if step.get("name") == "Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}"
+    ]
+    assert run_step["env"]["CI_TEST_METRICS_MODULES"] == f"${{{{ {master_py312} && '1' || '' }}}}"
+    assert run_step["env"]["CI_TEST_METRICS_FILE"] == (
+        f"${{{{ {master_py312} && format('/tmp/ci-test-metrics-shard-{{0}}.jsonl', matrix.shard) || '' }}}}"
+    )
+
+    upload_step, = [
+        step for step in shard["steps"]
+        if step.get("name") == "Upload Python TIA runtime metrics shard"
+    ]
+    assert upload_step["if"] == master_py312
+    assert upload_step["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    assert upload_step["with"] == {
+        "name": "python-tia-metrics-shard-${{ matrix.shard }}",
+        "path": "/tmp/ci-test-metrics-shard-${{ matrix.shard }}.jsonl",
+        "if-no-files-found": "warn",
+        "retention-days": 3,
+    }
+
+    pub = jobs["publish-python-tia-map"]
+    assert pub["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/master'"
+    assert pub["needs"] == ["unit-test-shards"]
+    assert pub["runs-on"] == "ubuntu-latest"
+    assert pub["permissions"] == {"contents": "read"}
+
+    dl_step, = [s for s in pub["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert dl_step["with"]["pattern"] == "python-tia-metrics-shard-*"
+
+    build_step, = [s for s in pub["steps"] if "scripts/build_python_tia_runtime_map.py" in s.get("run", "")]
+    assert "--expected-input-files 8" in build_step["run"]
+    assert "--out python-tia-runtime-map.json" in build_step["run"]
+
+    pub_upload, = [s for s in pub["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert pub_upload["with"] == {
+        "name": "python-tia-runtime-map",
+        "path": "python-tia-runtime-map.json",
+        "if-no-files-found": "error",
+        "retention-days": 14,
+    }
+
+    # Must NOT be added to any PR-required gate or master-full-backstop.
+    for gate in ("fast-gate", "sensitive-proof", "unit-tests", "master-full-backstop"):
+        needs = jobs[gate].get("needs", [])
+        assert "publish-python-tia-map" not in ([needs] if isinstance(needs, str) else needs)
