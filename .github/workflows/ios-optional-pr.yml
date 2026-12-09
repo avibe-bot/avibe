@@ -723,35 +723,31 @@ jobs:
             }
           }
           Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
-          Object.defineProperty(globalThis, 'matchMedia', {
-            value: () => ({
-              matches: false,
-              media: '',
-              onchange: null,
-              addEventListener() {},
-              removeEventListener() {},
-              addListener() {},
-              removeListener() {},
-            }),
-            configurable: true,
-            writable: true,
+          const matchMediaStub = () => ({
+            matches: false,
+            media: '',
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            addListener() {},
+            removeListener() {},
           });
-          Object.defineProperty(globalThis, 'ResizeObserver', {
-            value: class {
-              observe() {}
-              unobserve() {}
-              disconnect() {}
-            },
-            configurable: true,
-            writable: true,
-          });
+          class ResizeObserverStub {
+            observe() {}
+            unobserve() {}
+            disconnect() {}
+          }
+          for (const target of [dom.window, globalThis]) {
+            Object.defineProperty(target, 'matchMedia', { value: matchMediaStub, configurable: true, writable: true });
+            Object.defineProperty(target, 'ResizeObserver', { value: ResizeObserverStub, configurable: true, writable: true });
+          }
 
           const ids = (process.env.DESIGN_FRAME_IDS || '').split(',').filter(Boolean);
           if (ids.length === 0) process.exit(1);
 
           const server = await createServer({
             root: process.cwd(),
-            server: { middlewareMode: true },
+            server: { middlewareMode: true, hmr: false },
             appType: 'custom',
             logLevel: 'silent',
           });
