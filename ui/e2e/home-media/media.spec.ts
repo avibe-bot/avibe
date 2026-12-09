@@ -11,7 +11,7 @@ test('draft files follow final project and Agent selection through picker cancel
   await expect(page.getByText(file.name, { exact: true })).toBeVisible();
   expect(await writes(page, '/api/sessions')).toEqual([]);
   expect(await writes(page, '/attachments')).toEqual([]);
-  const openProject = () => page.getByRole('button', { name: en.newSession.newProject, exact: true });
+  const openProject = () => page.getByRole('button', { name: en.projects.newProject, exact: true });
   const projectChip = (name: string) => page.getByRole('button', { name, exact: true });
   await openProject().click();
   await expect.poll(async () => (await writes(page, '/api/browse')).at(-1)?.body.path).toBe('/fixture/中文项目');
