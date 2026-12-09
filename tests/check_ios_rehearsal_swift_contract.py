@@ -20,6 +20,9 @@ SIGNIN_PREFIX = (
     b"[rehearsal] step=signin_password result=passed ms=0 detail=ok\n"
     b"[rehearsal] step=list_instance result=passed ms=0 detail=ok\n"
 )
+# Conservative bound: prior 418-byte budget, +6 for an unread New count,
+# plus four dimension fields (unknown is widest) and four 15-byte frame values.
+CONVERSATION_LINE_BUDGET = 601
 
 
 def verify(executable: Path) -> tuple[int, int]:
@@ -28,6 +31,8 @@ def verify(executable: Path) -> tuple[int, int]:
     seen_steps = set()
     conversation_paths = set()
     conversation_contexts = set()
+    geometry_cases = set()
+    longest_conversation = 0
     count = longest = 0
     longest_row = b""
     continued_prefixes = {}
@@ -63,7 +68,9 @@ def verify(executable: Path) -> tuple[int, int]:
                     fields = dict(token.split("=", 1) for token in suffix.split())
                     conversation_paths.add(fields["lookup_path"])
                     conversation_contexts.add("issues_before" in fields)
-                    if len(raw) > 418:
+                    geometry_cases.add(fields["last_unmet"])
+                    longest_conversation = max(longest_conversation, len(raw))
+                    if len(raw) > CONVERSATION_LINE_BUDGET:
                         raise ValueError("Conversation diagnostics exceeded their closed-field byte budget")
         except BaseException:
             producer.kill()
@@ -72,8 +79,11 @@ def verify(executable: Path) -> tuple[int, int]:
             raise ValueError("Swift fixture failed")
     if seen_steps != set(reader["STEPS"]) or count <= 2**15 or set(continued_prefixes) != {b"tabbar", b"composer"}:
         raise ValueError("Swift fixtures did not cover the expected step, fingerprint and continuation matrix")
-    if conversation_paths != {"semantic_nav", "geometry", "none"} or conversation_contexts != {True, False}:
-        raise ValueError("Swift fixtures must cover all conversation lookup paths, with and without a prior issue")
+    if conversation_paths != {"semantic_nav", "row_geometry", "geometry", "none"} or conversation_contexts != {True, False}:
+        raise ValueError("Swift fixtures must cover live and reserved conversation lookup paths, with and without a prior issue")
+    if not {"invalid_window", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing"} <= geometry_cases:
+        raise ValueError("Swift fixtures must distinguish every geometry failure")
+    print(f"Conversation diagnostics: longest fixture {longest_conversation} bytes (budget {CONVERSATION_LINE_BUDGET})")
     if longest != reader["STEP_LINE_LIMIT"]:
         raise ValueError(f"The longest Swift record ({longest} bytes) must exercise the exact physical line limit")
     rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
