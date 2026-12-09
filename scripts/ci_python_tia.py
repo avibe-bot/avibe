@@ -2498,6 +2498,10 @@ def select_unit_tests(
                 ephemeral_product_loaders = frozenset(
                     f for f in ephemeral_loader_files if not f.startswith("tests/")
                 )
+                # Always union complete recorded runtime test sets of AST-verified
+                # bounded global invalidators before per-module fallback branches
+                # so drifted/unobserved/fallback `continue` paths never skip them.
+                selected.update(runtime_ctx.ast_verified_bounded_tests)
 
                 for prod in changed_product_py:
                     if prod in runtime_ctx.unbounded_set:
@@ -2577,15 +2581,13 @@ def select_unit_tests(
                     #    (sys.modules mutation, spec_from_file_location/runpy, custom-env/isolated subprocesses)
                     # 5. Runtime test sets of drifted bounded non-test modules, their transitive
                     #    consumers, and incomplete-telemetry product dependents + consumer tests
-                    # 6. Complete recorded runtime test sets of AST-verified bounded
-                    #    global invalidators (covers runtime-only dynamic/shared-state consumers)
+                    # (AST-verified bounded global invalidator tests are already unioned above.)
                     selected.update(runtime_tests)
                     selected.update(f for f in reverse.get(prod, ()) if f in discovered_set)
                     selected.update(static_closure_prod & runtime_ctx.unmeasured_tests)
                     selected.update(static_closure_prod & ephemeral_loader_tests)
                     selected.update(static_closure_prod & runtime_ctx.reachability_drifted_tests)
                     selected.update(drifted_extra_tests)
-                    selected.update(runtime_ctx.ast_verified_bounded_tests)
             else:
                 visited_product = _reverse_closure(reverse, changed_product_py)
                 selected.update(f for f in visited_product if f in discovered_set)

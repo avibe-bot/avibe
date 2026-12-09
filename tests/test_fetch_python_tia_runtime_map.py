@@ -858,6 +858,40 @@ def test_bounded_ast_verified_module_unions_runtime_only_computed_dynamic_import
         "tests/test_dynamic_caller.py",
     }
 
+    # Even when the PR's changed leaf module ALSO drifted on master (triggering the
+    # per-module `prod in drifted_set` fallback `continue`), ast_verified_bounded_tests
+    # MUST still be unioned so the dynamic caller test is never dropped.
+    write(repo, "core/bounded_leaf.py", "VALUE = 2\n")
+    c3 = commit(repo)
+    ok_both, msg_both = fetch_tia_map.fetch_runtime_map(
+        repo="avibe-bot/avibe",
+        base_sha=c3,
+        out_path=out_path,
+        repo_root=repo,
+        env={"GH_TOKEN": "test-token"},
+    )
+    assert ok_both is True, msg_both
+    written_both = json.loads(out_path.read_text(encoding="utf-8"))
+    # Remove core/hub_fanout.py so static fallback stays bounded and we can assert exact selection.
+    (repo / "core/hub_fanout.py").unlink()
+    for idx in range(MAX_SELECTED_FILES + 5):
+        (repo / f"tests/test_hub_{idx:03d}.py").unlink()
+    drifted_leaf_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=scope_of([("M", "100644", "100644", "core/bounded_leaf.py")], True),
+        repo_root=repo,
+        runtime_map=written_both,
+        expected_base_sha=c3,
+        require_verified_fetch=True,
+    )
+    assert drifted_leaf_plan.mode == "selected", drifted_leaf_plan.reason
+    assert set(drifted_leaf_plan.selected_files) == {
+        "tests/test_direct_leaf.py",
+        "tests/test_dynamic_caller.py",
+    }
+
 
 def test_select_unit_tests_rejects_forged_ast_verified_fetch_context(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
