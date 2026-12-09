@@ -55,7 +55,7 @@ for label in ["Inbox", "收件箱"] {
 }
 for (predicate, english, chinese) in [
     (P.workbenchNavLabel, "Workbench", "工作台"),
-    (P.newSessionCenterLabel, "New chat", "新建会话"),
+    (P.newSessionCenterLabel, "New", "新建"),
     (P.newSessionTitleLabel, "New session", "新建会话"),
     (P.newSessionLoadErrorLabel, "Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"),
     (P.noProjectForChatLabel, "No projects yet — add one before starting a chat", "还没有项目 — 先添加一个，再开始对话"),
@@ -69,11 +69,7 @@ for (predicate, english, chinese) in [
     check(predicate, chinese)
     check(predicate, "Unrelated fixture", false)
 }
-check(P.newSessionCenterLabel, "New project", false)
-check(P.newSessionCenterLabel, "新建项目", false)
 check(P.newSessionCenterLabel, "新项目", false)
-check(P.newSessionCenterLabel, "New", false)
-check(P.newSessionCenterLabel, "新建", false)
 check(P.accountAvatarLabel, "账号（）", false)
 check(P.accountAvatarLabel, "Account ()", false)
 for (predicate, english, chinese) in [

@@ -13,7 +13,7 @@ enum RehearsalInstanceCopy {
     static let navWorkbench = ["Workbench", "工作台"] // i18n: nav.workbench
     static let navCapabilities = ["Capabilities", "能力"] // i18n: nav.capabilities
     static let navApps = ["Apps", "Apps"] // i18n: nav.apps
-    static let newSessionCenter = ["New chat", "新建会话"] // i18n: appShell.newSession
+    static let newSessionCenter = ["New", "新建"] // i18n: appShell.newSession
     static let newSessionTitle = ["New session", "新建会话"] // i18n: newSession.title
     static let newSessionLoadError = ["Couldn't load projects — close and reopen to retry.", "项目加载失败，关掉重开可重试。"] // i18n: newSession.loadError
     static let newSessionCreateFailed = ["Couldn't start the session. Please try again.", "会话创建失败，请重试。"] // i18n: newSession.createFailed
