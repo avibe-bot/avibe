@@ -267,23 +267,16 @@ enum RehearsalInstancePredicates {
         return true
     }
 
-    enum GeometryPlusSelectionResult: Equatable {
-        case picked(index: Int)
+    enum GeometryPlusSelectionResult<Element> {
+        case picked(Element)
         case ambiguous(hittableCount: Int)
         case notHittable(positionedCount: Int)
         case notFound
         case invalidWindow
+        case aborted
     }
 
-    struct GeometryButtonCandidate: Equatable {
-        let minX: Double
-        let minY: Double
-        let width: Double
-        let height: Double
-        let isHittable: Bool
-    }
-
-    struct GeometryWindowFrame: Equatable {
+    struct GeometryRect: Equatable {
         let minX: Double
         let minY: Double
         let width: Double
@@ -292,45 +285,81 @@ enum RehearsalInstancePredicates {
         var isValid: Bool {
             minX.isFinite && minY.isFinite && width.isFinite && height.isFinite
                 && width > 0 && height > 0
+                && (minX + width).isFinite && (minY + height).isFinite
         }
     }
 
-    /// Evaluates geometry-only WebView button candidates against the visible app windows. Fails
-    /// closed when 0 or >1 valid windows exist, or when 0 or >1 hittable buttons qualify; separates
-    /// positioned-but-not-hittable candidates (`notHittable`) from absent candidates (`notFound`).
-    static func selectGeometryCenterPlus(
-        windows: [GeometryWindowFrame],
-        buttons: [GeometryButtonCandidate]
-    ) -> GeometryPlusSelectionResult {
-        let validWindows = windows.filter(\.isValid)
-        guard validWindows.count == 1 else {
-            return .invalidWindow
-        }
-        let window = validWindows[0]
-        var positionedCount = 0
-        var hittableIndices: [Int] = []
-        for (idx, button) in buttons.enumerated() {
-            if matchesCenterPlusGeometry(
-                buttonMinX: button.minX,
-                buttonMinY: button.minY,
-                buttonWidth: button.width,
-                buttonHeight: button.height,
-                windowMinX: window.minX,
-                windowMinY: window.minY,
-                windowWidth: window.width,
-                windowHeight: window.height
-            ) {
-                positionedCount += 1
-                if button.isHittable {
-                    hittableIndices.append(idx)
+    /// Single shared lazy geometry selector used directly by BOTH live
+    /// `locateOpenConversationCenterNewButton` and offline predicate fixtures:
+    /// - Validates visible windows lazily and fails closed (`.invalidWindow`) unless exactly one
+    ///   valid window exists, never invoking `loadButtons` when window validation fails.
+    /// - Enumerates buttons lazily and invokes `isButtonHittable` ONLY for buttons whose frame
+    ///   passes `matchesCenterPlusGeometry` (never prefetching hittability across all buttons).
+    /// - Checks `shouldContinue` before and after every callback; returns `.aborted` immediately
+    ///   so callers discard the incomplete round without committing partial diagnostics.
+    static func selectGeometryCenterPlus<Window, Button>(
+        shouldContinue: () -> Bool = { true },
+        loadWindows: () -> [Window],
+        windowFrame: (Window) -> GeometryRect?,
+        loadButtons: () -> [Button],
+        buttonFrame: (Button) -> GeometryRect?,
+        isButtonHittable: (Button) -> Bool
+    ) -> GeometryPlusSelectionResult<Button> {
+        guard shouldContinue() else { return .aborted }
+        let windows = loadWindows()
+        guard shouldContinue() else { return .aborted }
+        var validWindow: GeometryRect?
+        var validWindowCount = 0
+        for window in windows {
+            guard shouldContinue() else { return .aborted }
+            let frame = windowFrame(window)
+            guard shouldContinue() else { return .aborted }
+            if let frame, frame.isValid {
+                validWindowCount += 1
+                validWindow = frame
+                if validWindowCount > 1 {
+                    return .invalidWindow
                 }
             }
         }
-        if hittableIndices.count == 1 {
-            return .picked(index: hittableIndices[0])
+        guard validWindowCount == 1, let window = validWindow else {
+            return .invalidWindow
         }
-        if hittableIndices.count > 1 {
-            return .ambiguous(hittableCount: hittableIndices.count)
+
+        guard shouldContinue() else { return .aborted }
+        let buttons = loadButtons()
+        guard shouldContinue() else { return .aborted }
+        var positionedCount = 0
+        var hittableButtons: [Button] = []
+        for button in buttons {
+            guard shouldContinue() else { return .aborted }
+            let frame = buttonFrame(button)
+            guard shouldContinue() else { return .aborted }
+            guard let frame,
+                  matchesCenterPlusGeometry(
+                      buttonMinX: frame.minX,
+                      buttonMinY: frame.minY,
+                      buttonWidth: frame.width,
+                      buttonHeight: frame.height,
+                      windowMinX: window.minX,
+                      windowMinY: window.minY,
+                      windowWidth: window.width,
+                      windowHeight: window.height
+                  ) else {
+                continue
+            }
+            positionedCount += 1
+            let ready = isButtonHittable(button)
+            guard shouldContinue() else { return .aborted }
+            if ready {
+                hittableButtons.append(button)
+            }
+        }
+        if hittableButtons.count == 1 {
+            return .picked(hittableButtons[0])
+        }
+        if hittableButtons.count > 1 {
+            return .ambiguous(hittableCount: hittableButtons.count)
         }
         if positionedCount > 0 {
             return .notHittable(positionedCount: positionedCount)
@@ -614,6 +643,8 @@ enum RehearsalInstancePredicates {
         ]
     }
 }
+
+extension RehearsalInstancePredicates.GeometryPlusSelectionResult: Equatable where Element: Equatable {}
 
 // BEGIN REHEARSAL RECORD FORMATTER
 /// Closed diagnostic classification of the first strict `XCTIssue` in `open_instance`.
@@ -3297,68 +3328,69 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
         }
 
-        // Path 2: pure geometry inside the single visible app window, scoped to `web.buttons`.
-        guard shouldContinue() else { return nil }
-        let appWindows = app.windows.allElementsBoundByIndex
-        guard shouldContinue() else { return nil }
-        var visibleWindowFrames: [CGRect] = []
-        for window in appWindows {
-            guard shouldContinue() else { return nil }
-            guard window.exists, shouldContinue() else { continue }
-            let frame = window.frame
-            guard shouldContinue() else { return nil }
-            if validFrame(frame), frame.width > 0, frame.height > 0 {
-                visibleWindowFrames.append(frame)
-            }
-        }
-        var geometryPositionedCount = 0
-        var geometryHittableCandidates: [XCUIElement] = []
-        if visibleWindowFrames.count == 1 {
-            let windowFrame = visibleWindowFrames[0]
-            let webButtons = web.buttons.allElementsBoundByIndex
-            guard shouldContinue() else { return nil }
-            for button in webButtons {
-                guard shouldContinue() else { return nil }
-                guard button.exists, shouldContinue() else { continue }
-                let frame = button.frame
-                guard shouldContinue() else { return nil }
-                guard RehearsalInstancePredicates.matchesCenterPlusGeometry(
-                    buttonMinX: Double(frame.minX),
-                    buttonMinY: Double(frame.minY),
-                    buttonWidth: Double(frame.width),
-                    buttonHeight: Double(frame.height),
-                    windowMinX: Double(windowFrame.minX),
-                    windowMinY: Double(windowFrame.minY),
-                    windowWidth: Double(windowFrame.width),
-                    windowHeight: Double(windowFrame.height)
-                ) else { continue }
-                geometryPositionedCount += 1
-                let isReady = hittable(button)
-                guard shouldContinue() else { return nil }
-                if isReady {
-                    geometryHittableCandidates.append(button)
-                }
-            }
-            if geometryHittableCandidates.count == 1 {
-                let sample = OpenConversationLookupSample(
-                    navContainers: navContainers.count,
-                    inboxItems: totalInboxInNav,
-                    workbenchLinks: totalWorkbenchInNav,
-                    newInBar: 1,
-                    lookupPath: .geometry,
-                    noProjectSeen: false,
-                    lastUnmet: .none
+        // Path 2: pure geometry inside the single visible app window, scoped to `web.buttons`,
+        // delegated directly to the shared lazy `selectGeometryCenterPlus` selector.
+        let geometryResult = RehearsalInstancePredicates.selectGeometryCenterPlus(
+            shouldContinue: shouldContinue,
+            loadWindows: { app.windows.allElementsBoundByIndex },
+            windowFrame: { window in
+                guard shouldContinue(), window.exists, shouldContinue() else { return nil }
+                let frame = window.frame
+                guard shouldContinue(), validFrame(frame) else { return nil }
+                return RehearsalInstancePredicates.GeometryRect(
+                    minX: Double(frame.minX),
+                    minY: Double(frame.minY),
+                    width: Double(frame.width),
+                    height: Double(frame.height)
                 )
-                return (geometryHittableCandidates[0], sample)
+            },
+            loadButtons: { web.buttons.allElementsBoundByIndex },
+            buttonFrame: { button in
+                guard shouldContinue(), button.exists, shouldContinue() else { return nil }
+                let frame = button.frame
+                guard shouldContinue(), validFrame(frame) else { return nil }
+                return RehearsalInstancePredicates.GeometryRect(
+                    minX: Double(frame.minX),
+                    minY: Double(frame.minY),
+                    width: Double(frame.width),
+                    height: Double(frame.height)
+                )
+            },
+            isButtonHittable: { button in
+                hittable(button)
             }
+        )
+
+        var geometryHittableCount = 0
+        var geometryPositionedCount = 0
+        switch geometryResult {
+        case .aborted:
+            return nil
+        case .picked(let target):
+            let sample = OpenConversationLookupSample(
+                navContainers: navContainers.count,
+                inboxItems: totalInboxInNav,
+                workbenchLinks: totalWorkbenchInNav,
+                newInBar: 1,
+                lookupPath: .geometry,
+                noProjectSeen: false,
+                lastUnmet: .none
+            )
+            return (target, sample)
+        case .ambiguous(let hittableCount):
+            geometryHittableCount = hittableCount
+        case .notHittable(let positionedCount):
+            geometryPositionedCount = positionedCount
+        case .notFound, .invalidWindow:
+            break
         }
 
         // Both paths failed: fail closed with `lookup_path=none`.
-        let reportedNewInBar = geometryHittableCandidates.count > 0
-            ? geometryHittableCandidates.count
+        let reportedNewInBar = geometryHittableCount > 0
+            ? geometryHittableCount
             : semanticNewHittableCount
         let unmet: RehearsalOpenConversationUnmetGate
-        if geometryHittableCandidates.count > 1 || semanticNewHittableCount > 1 {
+        if geometryHittableCount > 1 || semanticNewHittableCount > 1 {
             unmet = .plusAmbiguous
         } else if geometryPositionedCount > 0 || semanticNewNonHittableCount > 0 {
             unmet = .plusNotHittable
