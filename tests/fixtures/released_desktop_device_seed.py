@@ -3,7 +3,8 @@
 Populates a synthetic pre-move Avibe home using the released 3.2.11 writers
 (no hand-written SQL, no account, no phone, no secrets), then reads back and
 verifies both the pre-move layout (revision 20261201_0106) and the post-move
-layout (revision 20261201_0107) in strict read-only SQLite mode.
+layout (at the installed head of the build that moved the home, on or after
+the device cut 20261201_0107) in strict read-only SQLite mode.
 
 Modes when run as a script (including under the released 3.2.11 interpreter):
   seed     Populate a stopped released home using Avibe's released writers.
@@ -30,7 +31,7 @@ import urllib.request
 
 RELEASED_VERSION = "3.2.11"
 RELEASED_ALEMBIC_REVISION = "20261201_0106"
-MOVED_ALEMBIC_REVISION = "20261201_0107"
+DEVICE_CUT_REVISION = "20261201_0107"
 
 REHEARSAL_ALARM_ID = "rehearsal-alarm-1"
 REHEARSAL_REMINDER_ID = "rehearsal-reminder-1"
@@ -627,13 +628,20 @@ def verify_pre_move_seed(home: Path) -> dict[str, Any]:
     return summary
 
 
-def verify_post_move_summary(home: Path, before_summary: dict[str, Any]) -> dict[str, Any]:
-    """Verify the moved layout and confirm the seeded day/phone/schedule still read back identically."""
+def verify_post_move_summary(
+    home: Path,
+    before_summary: dict[str, Any],
+    *,
+    expected_revision: str,
+) -> dict[str, Any]:
+    """Verify the moved layout at `expected_revision` and confirm seeded data still reads back identically."""
+    if not isinstance(expected_revision, str) or not expected_revision.strip():
+        raise SeedError(f"Expected a non-empty expected_revision, got {expected_revision!r}")
     main_db = home / "state" / "vibe.sqlite"
     with closing(_connect_ro(main_db)) as conn:
         revisions = [row[0] for row in conn.execute("SELECT version_num FROM alembic_version")]
-        if revisions != [MOVED_ALEMBIC_REVISION]:
-            raise SeedError(f"Expected moved revision {MOVED_ALEMBIC_REVISION}, got {revisions}")
+        if revisions != [expected_revision]:
+            raise SeedError(f"Expected moved revision {expected_revision}, got {revisions}")
         row = conn.execute("SELECT value_json FROM state_meta WHERE key = 'device.storage.cut.v1'").fetchone()
         if row is None:
             raise SeedError("Expected device.storage.cut.v1 receipt after move")
@@ -660,7 +668,7 @@ def verify_post_move_summary(home: Path, before_summary: dict[str, Any]) -> dict
 
     day = after_summary["health"]["days"][0]
     print(
-        f"Verified post-move readback: revision={MOVED_ALEMBIC_REVISION}, phase=paired, "
+        f"Verified post-move readback: revision={expected_revision}, phase=paired, "
         f"day={day['day']}, metric={day['metric']}, value={day['value']}, timezone={day['timezone']}",
         flush=True,
     )

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import yaml
 
 import pytest
@@ -13,6 +16,7 @@ import pytest
 from scripts import windows_desktop_bundle_proof as proof
 from tests.e2e import windows_desktop_bundle_device_ready as runner
 from tests.fixtures import released_desktop_device_seed as seed
+from tests.fixtures.registry_positions import installed_head
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -660,11 +664,12 @@ def test_seed_verifier_reads_pre_and_post_move_layouts_and_guards_real_home(tmp_
     before = seed.verify_pre_move_seed(home)
     assert before["health"]["days"][0]["value"] == {"count": 4321}
 
-    # Simulate the post-move schema rename + cutover receipt.
+    # Simulate the post-move schema rename + cutover receipt at the installed head.
+    head = installed_head()
     with sqlite3.connect(main_db) as conn:
+        conn.execute("UPDATE alembic_version SET version_num = ?", (head,))
         conn.executescript(
             """
-            UPDATE alembic_version SET version_num = '20261201_0107';
             INSERT INTO state_meta VALUES ('device.storage.cut.v1', '{"phase":"paired"}');
             ALTER TABLE system_schedule_operations RENAME TO device_sealed_system_schedule_operations;
             ALTER TABLE system_schedule_attempts RENAME TO device_sealed_system_schedule_attempts;
@@ -679,8 +684,122 @@ def test_seed_verifier_reads_pre_and_post_move_layouts_and_guards_real_home(tmp_
             """
         )
 
-    after = seed.verify_post_move_summary(home, before)
+    after = seed.verify_post_move_summary(home, before, expected_revision=head)
     assert after == before
+
+    # Control 1: a home still stamped at the released 3.2.11 revision must fail.
+    with sqlite3.connect(main_db) as conn:
+        conn.execute("UPDATE alembic_version SET version_num = ?", (seed.RELEASED_ALEMBIC_REVISION,))
+    with pytest.raises(seed.SeedError, match=f"Expected moved revision {head}"):
+        seed.verify_post_move_summary(home, before, expected_revision=head)
+
+    # Control 2: two rows in alembic_version must fail even if one matches head.
+    with sqlite3.connect(main_db) as conn:
+        conn.execute("DELETE FROM alembic_version")
+        conn.execute("INSERT INTO alembic_version VALUES (?)", (head,))
+        conn.execute("INSERT INTO alembic_version VALUES (?)", (seed.RELEASED_ALEMBIC_REVISION,))
+    with pytest.raises(seed.SeedError, match=f"Expected moved revision {head}"):
+        seed.verify_post_move_summary(home, before, expected_revision=head)
+
+    # Control 3: a home left at the device cut fails when the installed head is later.
+    if head != seed.DEVICE_CUT_REVISION:
+        with sqlite3.connect(main_db) as conn:
+            conn.execute("DELETE FROM alembic_version")
+            conn.execute("INSERT INTO alembic_version VALUES (?)", (seed.DEVICE_CUT_REVISION,))
+        with pytest.raises(seed.SeedError, match=f"Expected moved revision {head}"):
+            seed.verify_post_move_summary(home, before, expected_revision=head)
+
+
+def test_post_move_verifier_rejects_cut_stamp_when_installed_head_is_later(tmp_path):
+    head = installed_head()
+    if head == seed.DEVICE_CUT_REVISION:
+        pytest.skip("installed head is currently the device cut itself")
+    assert head != seed.DEVICE_CUT_REVISION
+
+    home = tmp_path / "home"
+    state_dir = home / "state"
+    state_dir.mkdir(parents=True)
+    main_db = state_dir / "vibe.sqlite"
+    with sqlite3.connect(main_db) as conn:
+        conn.executescript(
+            f"""
+            CREATE TABLE alembic_version (version_num TEXT);
+            INSERT INTO alembic_version VALUES ('{seed.DEVICE_CUT_REVISION}');
+            CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT);
+            INSERT INTO state_meta VALUES ('device.storage.cut.v1', '{{"phase":"paired"}}');
+            CREATE TABLE device_sealed_system_schedule_operations (operation_id TEXT);
+            CREATE TABLE device_sealed_system_schedule_attempts (operation_id TEXT);
+            """
+        )
+
+    with pytest.raises(seed.SeedError, match=f"Expected moved revision {head}"):
+        seed.verify_post_move_summary(home, {}, expected_revision=head)
+
+
+def test_read_installed_migration_head_queries_bundled_interpreter_in_isolated_mode(tmp_path, monkeypatch):
+    fake_python = tmp_path / "python" / "python.exe"
+    bundle = {"python": fake_python, "root": tmp_path}
+    recorded: dict[str, object] = {}
+    head = installed_head()
+
+    def _fake_run(cmd, **kwargs):
+        recorded["cmd"] = cmd
+        recorded["env"] = kwargs["env"]
+        recorded["cwd"] = kwargs["cwd"]
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"head": head, "has_cut": True}) + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setenv("PYTHONPATH", "/should/be/stripped")
+    monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+    assert runner.read_installed_migration_head(bundle) == head
+    cmd = recorded["cmd"]
+    assert cmd[:4] == [str(fake_python), "-I", "-B", "-c"]
+    assert cmd[4] == runner._INSTALLED_HEAD_PROBE
+    assert cmd[-1] == seed.DEVICE_CUT_REVISION
+    assert "PYTHONPATH" not in recorded["env"]
+    assert recorded["cwd"] == tmp_path
+
+    # Reject a graph whose head does not contain the device cut.
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"head": seed.RELEASED_ALEMBIC_REVISION, "has_cut": False}), stderr=""
+        ),
+    )
+    with pytest.raises(RuntimeError, match="does not contain device cut"):
+        runner.read_installed_migration_head(bundle)
+
+    # Reject a failing probe (e.g. multiple heads or broken runtime).
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="Expected exactly one installed Alembic head"
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Expected exactly one installed Alembic head"):
+        runner.read_installed_migration_head(bundle)
+
+
+def test_installed_head_probe_executes_against_real_migration_graph():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT)
+    probe = subprocess.run(
+        [sys.executable, "-B", "-c", runner._INSTALLED_HEAD_PROBE, seed.DEVICE_CUT_REVISION],
+        env=env,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr or probe.stdout
+    payload = json.loads(probe.stdout.strip())
+    assert payload == {"head": installed_head(), "has_cut": True}
 
 
 def test_nightly_workflow_keeps_contract_and_pins_actions():
