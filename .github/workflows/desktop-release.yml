@@ -159,7 +159,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
+          sparse-checkout: scripts
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -243,7 +244,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            desktop
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -345,7 +349,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
+          sparse-checkout: scripts
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
@@ -425,7 +430,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
+          # desktop_updater.py produce verifies refs/tags/<tag>^{commit} locally.
+          fetch-tags: true
+          sparse-checkout: |
+            scripts
+            desktop
           persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -482,7 +492,7 @@ jobs:
       - name: Install Tauri updater signer
         if: needs.resolve-desktop-release.outputs.updater_enabled == 'true'
         working-directory: desktop
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Verify the exact recorded installer immediately before updater signing
         shell: pwsh
@@ -503,6 +513,8 @@ jobs:
           AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           python scripts/desktop_updater.py produce `
             --directory desktop-package `
@@ -535,7 +547,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            desktop/cua-driver
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
@@ -660,7 +676,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
+          # desktop_updater.py produce verifies refs/tags/<tag>^{commit} locally.
+          fetch-tags: true
+          sparse-checkout: |
+            scripts
+            desktop
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
@@ -679,7 +701,7 @@ jobs:
 
       - name: Install Tauri updater signer
         working-directory: desktop
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Sign final Windows updater artifact
         env:
@@ -689,6 +711,8 @@ jobs:
           AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           python scripts/desktop_updater.py produce `
             --directory desktop-package `
@@ -723,7 +747,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts
+            desktop
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         if: needs.resolve-desktop-release.outputs.inner_signing == 'false'
@@ -757,6 +785,8 @@ jobs:
           UPDATER_ENABLED: ${{ needs.resolve-desktop-release.outputs.updater_enabled }}
           AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
           GH_TOKEN: ${{ github.token }}
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
         shell: bash
         run: |
           set -euo pipefail
