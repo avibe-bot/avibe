@@ -710,3 +710,77 @@ def test_managed_watch_store_reload_skips_enrichment_and_matches_resident_watche
     finally:
         if watch_store.sqlite_backend is not None:
             watch_store.sqlite_backend.close()
+
+
+def test_count_watches_reads_all_components_from_one_sqlite_snapshot(tmp_path: Path) -> None:
+    """Concurrent writes between count queries must never double-count a watch."""
+    from storage import loop_writers
+
+    path = tmp_path / "state.sqlite"
+    migrations.run_migrations(path)
+    store = SQLiteBackgroundTaskStore(path)
+    writer = SQLiteBackgroundTaskStore(path)
+    ts = "2026-12-09T10:00:00+00:00"
+    try:
+        with writer.engine.begin() as conn:
+            conn.execute(
+                run_definitions.insert(),
+                [
+                    store._watch_values(
+                        {
+                            "id": "w-race",
+                            "name": "Race Watch",
+                            "shell_command": "true",
+                            "mode": "forever",
+                            "enabled": True,
+                            "created_at": ts,
+                            "updated_at": ts,
+                        }
+                    )
+                ],
+            )
+            conn.execute(
+                agent_runs.insert(),
+                [
+                    store._run_values(
+                        {
+                            "id": "run-w-race",
+                            "request_type": "watch",
+                            "status": "running",
+                            "definition_id": "w-race",
+                            "created_at": ts,
+                            "started_at": ts,
+                            "updated_at": ts,
+                        }
+                    )
+                ],
+            )
+
+        mutated = False
+
+        def _disable_watch_mid_count(_conn, _cursor, statement, _parameters, _context, _executemany):
+            nonlocal mutated
+            # Fire immediately after _live_in_flight_definitions reads run_definitions by PK,
+            # before the GROUP BY enabled / paused_base bucket queries run.
+            if not mutated and "run_definitions.retired_at" in statement and "GROUP BY" not in statement:
+                mutated = True
+                assert writer.set_definition_enabled("w-race", False, definition_type="watch")
+
+        event.listen(store.engine, "after_cursor_execute", _disable_watch_mid_count)
+        loop_writers._totals.clear()
+        loop_writers.bind_loop_thread()
+        try:
+            counts = store.count_watches()
+        finally:
+            loop_writers.unbind_loop_thread()
+            event.remove(store.engine, "after_cursor_execute", _disable_watch_mid_count)
+
+        assert mutated is True
+        assert counts == {"total": 1, "running": 1, "waiting": 0, "paused": 0, "finished": 0}
+        # Only the explicit concurrent writer commit should be counted; the read snapshot must not.
+        assert all("count_watches" not in str(site) and "_sqlite_read_snapshot" not in str(site) for site in loop_writers._totals)
+        # Subsequent read after snapshot rollback still sees exactly 1 running watch.
+        assert store.count_watches() == {"total": 1, "running": 1, "waiting": 0, "paused": 0, "finished": 0}
+    finally:
+        writer.close()
+        store.close()

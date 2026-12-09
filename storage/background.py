@@ -1089,6 +1089,30 @@ def task_schedule_generation_matches_definition() -> list[Any]:
     ]
 
 
+@contextmanager
+def _sqlite_read_snapshot(conn: Any):
+    """Pin one SQLite WAL read snapshot across multiple SELECTs on ``conn``.
+
+    Python's ``sqlite3`` driver leaves plain ``SELECT`` statements in autocommit
+    mode under its default ``isolation_level``, so separate reads on the same
+    connection can observe different committed states. Issuing a deferred
+    ``BEGIN`` and closing it with ``ROLLBACK`` directly on the DBAPI connection
+    holds one consistent read snapshot without taking a write lock or tripping
+    ``CensusConnection``'s write-transaction accounting.
+    """
+
+    raw = getattr(conn.connection, "driver_connection", None)
+    if raw is None or getattr(raw, "in_transaction", False):
+        yield
+        return
+    raw.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if getattr(raw, "in_transaction", False):
+            raw.execute("ROLLBACK")
+
+
 def _in_flight_definition_ids(conn: Any) -> Optional[tuple[str, ...]]:
     """Return all definition IDs holding a live non-runtime Run, or ``None`` if oversized.
 
@@ -4016,7 +4040,7 @@ class SQLiteBackgroundTaskStore:
             include_retired=include_retired,
             columns=(run_definitions,),
         ).order_by(run_definitions.c.created_at, run_definitions.c.id)
-        with self.engine.connect() as conn:
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
             raw_rows = list(conn.execute(stmt).mappings())
             if not raw_rows:
                 return []
@@ -4061,7 +4085,7 @@ class SQLiteBackgroundTaskStore:
     ) -> PageResult[dict[str, Any]]:
         if status and status != "all" and not DEFINITION_STATUS_FILTERS.get(status):
             raise ValueError("status must be one of: " + ", ".join(DEFINITION_STATUS_FILTERS))
-        with self.engine.connect() as conn:
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
             # Resolve live in-flight IDs lazily: queries whose WHERE clause does
             # not depend on lifecycle (such as default/unfiltered pages or the
             # enabled partition of ``watch``) only evaluate ``lifecycle_state``
@@ -6205,7 +6229,7 @@ class SQLiteBackgroundTaskStore:
         session_id: Optional[str] = None,
     ) -> dict[str, int]:
         counts = {key: 0 for key in DEFINITION_STATUS_COUNTS}
-        with self.engine.connect() as conn:
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
             live_in_flight = _live_in_flight_definitions(conn, definition_type)
             in_flight_ids: Optional[tuple[str, ...]] = (
                 None
