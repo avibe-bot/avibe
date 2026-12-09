@@ -329,8 +329,5 @@ def test_profile_marker_names_frozen_approved_snapshots_on_both_platforms() -> N
     for digest in frozen.values():
         assert digest in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
     assert frozen["windows"] in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
-    # The shell selects the same pair from its own frozen copy.
-    shell = Path("desktop/runtime-host/src/computer_use.rs").read_text(encoding="utf-8")
-    assert f'"{COMPUTER_USE_TOOL_PROFILE}"' in shell
-    for digest in frozen.values():
-        assert f'"{digest}"' in shell
+    # The shell's frozen copy is bound to the same shipped bytes by the
+    # runtime-host test shipped_current_files_are_the_frozen_session_display_v1_pair.
