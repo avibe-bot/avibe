@@ -118,7 +118,7 @@ Documentation = "https://docs.avibe.bot"
 Issues = "https://github.com/avibe-bot/avibe/issues"
 
 [project.scripts]
-vibe = "vibe.cli:main"
+vibe = "vibe._fast_cli:main"
 
 [tool.hatch.version]
 source = "vcs"

@@ -159,7 +159,7 @@ class _Pre335Cursor(sqlite3.Cursor):
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize("sqlite_drops_columns", [True, False], ids=["sqlite", "sqlite-before-3.35"])
 async def test_a_released_database_upgrades_and_its_running_turn_ends_without_a_reply(
-    tmp_path, monkeypatch, sqlite_drops_columns
+    tmp_path, monkeypatch, sqlite_drops_columns, historical_parent_graph
 ):
     """MESSAGE-DELIVERY-335: a database a released version wrote (no table) upgrades with its
     running Turn intact; that Turn has no reply on record, so its content-free end settles

@@ -97,11 +97,10 @@ class Phone:
 
 @pytest.fixture
 def phones(install, monkeypatch, prepare_moved_device):
-    def configure():
-        pair_health_install(install,monkeypatch)
-        return install
-
-    moved = prepare_moved_device('empty-file', configure=configure)
+    moved = prepare_moved_device('empty-file', configure=lambda: install)
+    # Binding reconciliation writes the registry; the candidate can only do it
+    # after the service has migrated the released home to its installed head.
+    pair_health_install(install, monkeypatch)
     mock_device_access(monkeypatch,{'owner':('owner','owner'),'member':('viewer','direct')})
     from core.handlers.device_health_service import _prepare
     instance = install.remote_access.vibe_cloud.instance_id

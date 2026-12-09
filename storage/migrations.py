@@ -146,6 +146,7 @@ class MigrationPreflight:
     imports_complete: bool = False
     fresh_registry: bool = False
     move_after_parent: bool = False
+    committed_cut_hop: tuple[str, str] | None = None
     direct_backup_edge: DirectBackupEdge | None = None
 
 
@@ -215,7 +216,11 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
 SEALED_SCHEDULE_TABLES = {
     "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
-HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | SEALED_SCHEDULE_TABLES
+HEAD_TABLES = (
+    (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"})
+    | SEALED_SCHEDULE_TABLES
+    | {"vault_temporary_lifetimes"}
+)
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
     "agent_runs",
@@ -403,28 +408,67 @@ def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | No
     return cfg
 
 
-@lru_cache(maxsize=4)
-def _installed_script_directory(location: str, versions_mtime: int) -> ScriptDirectory:
-    # An installed binary's graph is immutable. The directory mtime also keeps
-    # isolated source/check-out tests honest when a new revision file is added.
+def _versions_fingerprint(versions_dir: Path) -> tuple[tuple[str, int, int, int, int, int], ...]:
+    entries: list[tuple[str, int, int, int, int, int]] = []
+    with os.scandir(versions_dir) as it:
+        for entry in it:
+            if entry.name.endswith(".py") and entry.is_file():
+                st = entry.stat()
+                entries.append(
+                    (entry.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino)
+                )
+    entries.sort()
+    return tuple(entries)
+
+
+@lru_cache(maxsize=8)
+def _installed_script_directory(
+    location: str,
+    versions_fingerprint: tuple[tuple[str, int, int, int, int, int], ...],
+) -> ScriptDirectory:
+    # An installed binary's graph is immutable. Keying on each version file's
+    # stat metadata keeps isolated source/test graphs honest on additions,
+    # deletions, replacements, and in-place edits.
     cfg = Config()
     set_literal_main_option(cfg, "script_location", location)
-    return ScriptDirectory.from_config(cfg)
+    script = ScriptDirectory.from_config(cfg)
+    # Eagerly materialize Alembic's lazy revision map before publishing the
+    # cached instance so concurrent readers never race on its initialization.
+    script.get_heads()
+    return script
 
 
 def _script_directory(cfg: Config) -> ScriptDirectory:
     location = cfg.get_main_option("script_location")
-    if not cfg.get_main_option("version_locations") and location and Path(location).is_dir():
-        return _installed_script_directory(location, (Path(location) / "versions").stat().st_mtime_ns)
+    if (
+        not cfg.get_main_option("version_locations")
+        and not cfg.get_main_option("recursive_version_locations")
+        and not cfg.get_main_option("sourceless")
+        and location
+    ):
+        versions_dir = Path(location) / "versions"
+        if versions_dir.is_dir():
+            return _installed_script_directory(location, _versions_fingerprint(versions_dir))
     return ScriptDirectory.from_config(cfg)
+
+
+@lru_cache(maxsize=512)
+def _cached_file_migration_epoch(
+    path: str, mtime_ns: int, ctime_ns: int, size: int, dev: int, ino: int
+) -> int | None:
+    return declared_migration_epoch(Path(path).read_text(encoding="utf-8"), strict=True)
 
 
 def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -> int:
     """Epoch at an exact bridge-or-later revision set, using the Alembic graph."""
     epochs = []
     for item in script.iterate_revisions(tuple(revisions), BRIDGE_REVISION, inclusive=True):
+        path = Path(item.path)
+        st = path.stat()
         try:
-            epoch = declared_migration_epoch(Path(item.path).read_text(encoding="utf-8"), strict=True)
+            epoch = _cached_file_migration_epoch(
+                str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_dev, st.st_ino
+            )
         except (ValueError, SyntaxError) as exc:
             raise CompatibilityEpochError(f"invalid compatibility_epoch declaration in {item.revision}: {exc}") from exc
         # Module-level annotations/defaults and opaque breaking helpers can
@@ -610,25 +654,27 @@ def _run_migrations_locked(
             logger.warning("SQLite migration completed without expiry evidence; retaining backups", exc_info=True)
     if prune_backups_after_upgrade and not decision.skip_snapshot and not decision.backup_omitted:
         prune_state_backups(target_db.parent / "backups", json_retention=None)
+    final = decision
     if decision.move_after_parent:
-        # Both operations run under the caller's one registry lock. Only this
-        # frame has the attempt returned when the pre-cut copy was created.
         final = _run_migrations_locked(target_db, revision=revision, cfg=cfg,
                                        prune_backups_after_upgrade=prune_backups_after_upgrade)
-        if backup_attempt is not None and final.backup_omitted and binding is not None:
-            from storage.device_migration_target import device_boundary
-            from vibe.runtime import service_preparation_owns
+    if decision.backup_omitted and binding is not None:
+        from storage.device_migration_target import device_boundary
+        from vibe.runtime import service_preparation_owns
 
-            cut = device_boundary(_script_directory(cfg))
-            if (cut is not None and decision.effective_revision == cut.down_revision
-                    and final.stored_revisions == {cut.down_revision} and final.effective_revision == cut.revision
-                    and service_preparation_owns(target_db)):
-                binding.check()
-                info = target_db.stat()
-                return replace(final, direct_backup_edge=DirectBackupEdge(
-                    backup_attempt, cut.down_revision, cut.revision, (info.st_dev, info.st_ino)))
-        return final
-    return decision
+        cut = device_boundary(_script_directory(cfg))
+        if (cut is not None and decision.stored_revisions == {cut.down_revision}
+                and decision.effective_revision == cut.revision and service_preparation_owns(target_db)):
+            # This frame committed the no-copy hop; subsequent migrations returned successfully.
+            final = replace(final, committed_cut_hop=(cut.down_revision, cut.revision))
+    if backup_attempt is not None and binding is not None and final.committed_cut_hop is not None:
+        parent, cut_revision = final.committed_cut_hop
+        if decision.effective_revision == parent:
+            # Only the frame that made the copy owns its attempt, under the same migration lock.
+            info = binding.check()
+            return replace(final, direct_backup_edge=DirectBackupEdge(
+                backup_attempt, parent, cut_revision, (info.st_dev, info.st_ino)))
+    return final
 
 
 def _needs_hot_journal_recovery(exc: sqlite3.OperationalError, db_path: Path) -> bool:
@@ -723,13 +769,15 @@ def _open_existing_for_write(path: Path, binding: RegistryBinding | None) -> sql
 
 def preflight_database(
     db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False,
-    binding_read: bool = False,
+    application_open: bool = True,
 ) -> MigrationPreflight:
     """Refuse incompatible state before backup, repair, import or index rebuild.
 
     The caller holds the existing migration lock when it will mutate state.
     Compatible-open is deliberately read-only *initialization*, not a read-only
     database: supported application readers/writers may operate afterwards.
+    A non-application inspection of the capped parent need not use head models;
+    this exception is read-only and never applies to an unknown or installed head.
     """
     from storage.device_migration_target import device_boundary, target
 
@@ -831,7 +879,7 @@ def preflight_database(
                     and current_revisions == target_revisions == {boundary.down_revision}
                 ):
                     require_supported_compatibility_epoch(epoch)
-                    if current_revisions == installed_heads or not (binding_read and read_only):
+                    if current_revisions == installed_heads or application_open or not read_only:
                         problem = _compatible_schema_problem(conn, script=script)
                         if problem:
                             if cfg.attributes['parent_ceiling'] and isinstance(problem, _MissingApplicationSchema):
@@ -914,7 +962,7 @@ def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirecto
     if script is None:
         # Normal readiness uses the installed graph, not a URL for a second DB.
         location = alembic_dir()
-        script = _installed_script_directory(str(location), (location / 'versions').stat().st_mtime_ns)
+        script = _installed_script_directory(str(location), _versions_fingerprint(location / 'versions'))
     boundary = device_boundary(script)
     return boundary is not None and epoch >= cut_epoch(boundary)
 

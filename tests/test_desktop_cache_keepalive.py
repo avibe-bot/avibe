@@ -335,11 +335,21 @@ def test_pr_shell_cache_is_restore_only_and_cannot_create_pr_entries():
     )
     steps = shell['jobs']['shell']['steps']
     ids = {s['id']: s for s in steps if 'id' in s}
+    assert ids['trusted']['if'] == (
+        "matrix.os != 'xcode-27' && (github.event_name == 'push' || "
+        "(github.event_name == 'pull_request' && steps.artifact-unpack.outputs.ready != 'true'))"
+    )
     assert ids['reuse']['if'] == "steps.artifact-unpack.outputs.ready == 'true' || steps.cargo-read.outputs.cache-hit == 'true'"
-    assert ids['cargo-size']['if'].startswith("matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master' &&")
-    assert "steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained" in ids['cargo-size']['if']
+    assert ids['cargo-size']['if'].startswith("github.event_name == 'push' && github.ref == 'refs/heads/master' &&")
+    assert "matrix.os != 'xcode-27' && steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained" in ids['cargo-size']['if']
+    assert ids['cargo-size']['env']['CHECK_ACTIONS_CACHE'] == (
+        "${{ matrix.os != 'xcode-27' && steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained }}"
+    )
     assert save['with']['key'] == '${{ steps.cargo-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}'
-    assert save['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.fits == 'true'"
+    assert save['if'] == (
+        "matrix.os != 'xcode-27' && github.event_name == 'push' && github.ref == 'refs/heads/master' && "
+        "steps.cargo-size.outputs.fits == 'true'"
+    )
     artifact_save = ids['cargo-artifact-save']
     assert artifact_save['if'] == "github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.cargo-size.outputs.artifact_fits == 'true'"
 

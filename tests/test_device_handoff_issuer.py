@@ -14,7 +14,7 @@ from sqlalchemy.pool import NullPool
 
 from config import paths
 from storage import device_cutover as cut, migrations
-from storage.importer import ensure_sqlite_state
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from storage.mobile_store import mobile_store_path
 from tests.fake_pid_helpers import fake_pid
 from tests.test_device_cutover import released_empty_file  # noqa: F401
@@ -33,17 +33,8 @@ from vibe.device_storage_state import READY, UNUSABLE_KEY
 pytestmark = pytest.mark.no_sqlite_template
 
 
-def _seed_released_main(monkeypatch) -> None:
-    """Create a real released (pre-cut) registry before handing the home to this build."""
-    from core import device_channel_release
-    from storage.db import dispose_cached_sqlite_engines
-    from storage.importer import reset_ensured_sqlite_state
-
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        ensure_sqlite_state()
-    dispose_cached_sqlite_engines()
-    reset_ensured_sqlite_state()
+def _seed_released_main(tmp_path) -> None:
+    seed_empty_predecessor(paths.get_sqlite_state_path(), test_root=tmp_path)
 
 
 def _phase(main: Path) -> str:
@@ -66,22 +57,25 @@ def _install_worker_hook(monkeypatch, snippet: str) -> None:
     monkeypatch.setattr(handoff.subprocess, 'Popen', hooked)
 
 
-@pytest.mark.parametrize('fresh', [True, False], ids=['absent-registry', 'existing-registry'])
-def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh, tagged_device_seed):
+@pytest.mark.parametrize(('fresh', 'registry_shape'), [
+    pytest.param(True, 'installed', id='absent-registry'),
+    pytest.param(True, 'table', id='absent-registry-table'),
+    pytest.param(True, 'column', id='absent-registry-column'),
+    pytest.param(False, 'installed', id='existing-registry'),
+], indirect=['registry_shape'])
+def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh, registry_shape, request):
     from config.v2_config import V2Config
     from core import device_channel_release
-    from storage.device_migration_target import device_boundary
     import main as service
 
     main = paths.get_sqlite_state_path()
     if fresh:
         assert not os.path.lexists(main) and not os.path.lexists(main.parent / 'mobile' / 'mobile.sqlite3')
         monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-        revision = device_boundary(migrations._script_directory(migrations.alembic_config(main))).revision
-        graph = nullcontext(revision)
+        graph = nullcontext(installed_head())
     else:
-        _seed_released_main(monkeypatch)
-        copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
+        _seed_released_main(tmp_path)
+        copy_released_empty_file(request.getfixturevalue('tagged_device_seed'), mobile_store_path(), tmp_path)
         graph = cut_graph(tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     with graph as revision:
@@ -191,14 +185,15 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch,
     from core.scheduled_tasks import ScheduledTaskService
     import asyncio
 
-    _seed_released_main(monkeypatch)
+    _seed_released_main(tmp_path)
     private = released_empty_file(phase='callback-request')
     with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
         (request_id, session_id), = db.execute(
             "SELECT id,callback_session FROM requests WHERE operation='health.connect'"
         ).fetchall()
         assert session_id == 'original'
-    with get_cached_sqlite_engine().begin() as reg:
+    from tests.fixtures.registry_positions import parent_writer_context
+    with parent_writer_context(monkeypatch, tmp_path), get_cached_sqlite_engine().begin() as reg:
         reg.execute(agent_sessions.insert().values(id=session_id, agent_backend='fixture', agent_variant='fixture',
                     session_anchor='fixture', native_session_id=session_id, status='active', metadata_json='{}', created_at='2026-01-01', updated_at='2026-01-01'))
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
@@ -303,7 +298,7 @@ def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_pat
 
     released_device_data()
     main = paths.get_sqlite_state_path()
-    _seed_released_main(monkeypatch)
+    _seed_released_main(tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     with cut_graph(tmp_path) as revision:
         try:
@@ -336,7 +331,7 @@ def test_guarded_service_preparation_reports_only_storage_failure_after_exit(tmp
     env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
     released_device_data()
-    _seed_released_main(monkeypatch)
+    _seed_released_main(tmp_path)
     registry = paths.get_sqlite_state_path()
     private = registry.parent / 'mobile' / 'mobile.sqlite3'
     before_private = private.read_bytes()
@@ -399,7 +394,7 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
     from storage.db import dispose_cached_sqlite_engines
 
     main = paths.get_sqlite_state_path()
-    _seed_released_main(monkeypatch)
+    _seed_released_main(tmp_path)
     # This rollback point predates the cut. The cut itself no longer takes one.
     point = backups.create_sqlite_migration_backup(main, to_revisions=['20261201_0106'])
     backups.begin_sqlite_backup_migration(main, point)
@@ -457,16 +452,15 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
     import main as service
     from types import SimpleNamespace
     from storage.db import dispose_cached_sqlite_engines
-    from storage.device_migration_target import device_boundary
     from storage.importer import reset_ensured_sqlite_state
     from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 
     main = paths.get_sqlite_state_path()
-    _seed_released_main(monkeypatch)
+    _seed_released_main(tmp_path)
     private = mobile_store_path()
     copy_released_empty_file(tagged_device_seed, private, tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
-    revision = device_boundary(migrations._script_directory(migrations.alembic_config(main))).revision
+    revision = installed_head()
     try:
         with service._shipping_preparation() as prepare:
             prepare(SimpleNamespace(platform='avibe'))
@@ -673,7 +667,7 @@ def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_
     env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
     if fault != 'during-bootstrap':
-        _seed_released_main(monkeypatch)
+        _seed_released_main(tmp_path)
         released_device_data()
     code = '''
 import os, sys

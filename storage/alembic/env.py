@@ -5,7 +5,6 @@ from logging.config import fileConfig
 import sqlite3
 
 from alembic import context
-from alembic.script import ScriptDirectory
 from sqlalchemy import engine_from_config, event, pool
 from sqlalchemy.schema import CreateIndex
 
@@ -88,6 +87,9 @@ def run_migrations_online() -> None:
             "ix_agent_runs_timeline_times", "ix_turns_session_started", "ix_who_messages_legacy",
             "ix_who_runs_incoming", "ix_who_runs_outgoing", "ix_delegations_recipient_message",
             "ix_definitions_armed_kind", "ix_agents_archived",
+            "ix_agent_events_created_visibility_type", "ix_messages_author_type_created_context",
+            "ix_vault_audit_secret_event_ts_id", "ix_agent_runs_definition_type_updated_id",
+            "ix_vault_requests_status_expires",
         }:
             logging.getLogger("storage.migrations").info("Building SQLite index %s", clauseelement.element.name)
 
@@ -99,7 +101,14 @@ def run_migrations_online() -> None:
 
         context.configure(connection=connection, target_metadata=target_metadata)
         migration_fn = context.get_context().opts["fn"]
-        script = ScriptDirectory.from_config(config)
+        from storage.migrations import _script_directory
+
+        script = (
+            context.script
+            if config.get_main_option("version_locations") and getattr(context, "script", None) is not None
+            else _script_directory(config)
+        )
+        script_heads = set(script.get_heads())
         installed = {item.revision for item in script.walk_revisions()}
         modern = (
             {item.revision for item in script.walk_revisions(base=BRIDGE_REVISION)}
@@ -188,19 +197,20 @@ def run_migrations_online() -> None:
             # The release-graph guard drives historical version_locations with
             # today's env.py. A historical head must not require today's new
             # columns; only the actual installed head owns this schema check.
-            from storage.device_migration_target import device_boundary
+            if heads == script_heads or config.attributes.get('parent_ceiling'):
+                from storage.device_migration_target import device_boundary
 
-            installed_graph = set(ScriptDirectory.from_config(alembic_config()).get_heads()) == set(script.get_heads())
-            boundary = device_boundary(script) if installed_graph else None
-            at_parent_target = (config.attributes.get('parent_ceiling') and boundary is not None
-                                and heads == {boundary.down_revision})
-            if installed_graph and (heads == set(script.get_heads()) or at_parent_target):
-                require_supported_compatibility_epoch(epoch)
-                problem = _compatible_schema_problem(raw, script=script)
-                if problem:
-                    if at_parent_target and isinstance(problem, _MissingApplicationSchema):
-                        raise ServiceUpdatePending()
-                    raise RuntimeError(problem)
+                installed_graph = set(_script_directory(alembic_config()).get_heads()) == script_heads
+                boundary = device_boundary(script) if installed_graph else None
+                at_parent_target = (config.attributes.get('parent_ceiling') and boundary is not None
+                                    and heads == {boundary.down_revision})
+                if installed_graph and (heads == script_heads or at_parent_target):
+                    require_supported_compatibility_epoch(epoch)
+                    problem = _compatible_schema_problem(raw, script=script)
+                    if problem:
+                        if at_parent_target and isinstance(problem, _MissingApplicationSchema):
+                            raise ServiceUpdatePending()
+                        raise RuntimeError(problem)
 
         context.configure(
             connection=connection, target_metadata=target_metadata, fn=transactional_steps,

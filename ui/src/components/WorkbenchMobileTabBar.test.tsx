@@ -6,8 +6,11 @@ import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 import { Inbox } from 'lucide-react';
 
 import { BotsContext, type BotsState } from '../context/BotsContext';
+import { InstanceAuthorizationContext } from '../context/InstanceAuthorizationContext';
 import { WorkbenchInboxContext, type InboxState } from '../context/WorkbenchInboxContext';
 import type { Bot } from '../lib/bots';
+import type { InstanceCapabilities } from '../lib/sessionInfo';
+import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { noteAppVoice } from '../lib/appVoice';
 
@@ -21,21 +24,36 @@ const hold = vi.hoisted(() => ({
     startsAtRecognition?: () => boolean;
   },
   phase: 'idle',
+  over: 'home',
+  settleFor: null as 'send' | 'edit' | null,
+  editText: '',
   progress: 0,
+  sendLocked: vi.fn(),
+  cancelLocked: vi.fn(),
+  editLocked: vi.fn(),
+  sendEdited: vi.fn(),
+  cancelEdit: vi.fn(),
+  startLocked: vi.fn(),
 }));
 vi.mock('../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../context/ApiContext')>()),
   useApi: () => api,
 }));
-vi.mock('./voice/useHoldToTalk', () => ({
+vi.mock('./voice/useHoldToTalk', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./voice/useHoldToTalk')>()),
   useHoldToTalk: (options: NonNullable<typeof hold.options>) => {
     hold.options = options;
     return {
-      phase: hold.phase, interruptReason: null, text: '', stash: '', seconds: 0, progress: hold.progress, outcome: null,
+      phase: hold.phase, over: hold.over, settleFor: hold.settleFor, interruptReason: null,
+      text: '', stash: '', editText: hold.editText, setEditText: vi.fn(),
+      seconds: 0, progress: hold.progress, outcome: null, canUndoCancel: false, geo: null, pointer: 'touch',
       // The hold has answered every pointer press here: it spends the click that follows.
       available: true, holdable: true, canRetry: false,
       bind: { onClick: (event: { detail: number; preventDefault: () => void }) => { if (event.detail !== 0) event.preventDefault(); } },
-      sendInterrupted: () => {}, retry: () => {}, discard: () => {}, dismiss: () => {},
+      sendInterrupted: () => {}, sendLocked: hold.sendLocked, cancelLocked: hold.cancelLocked,
+      editLocked: hold.editLocked, undoCancel: () => {}, sendEdited: hold.sendEdited,
+      cancelEdit: hold.cancelEdit, startLocked: hold.startLocked,
+      retry: () => {}, discard: () => {}, dismiss: () => {},
     };
   },
 }));
@@ -59,10 +77,13 @@ const main: Bot = {
 
 const bots = (overrides: Partial<BotsState>): BotsState => ({
   enabled: true,
+  canManage: true,
   bots: [main],
   loaded: true,
   listed: true,
   mainBot: main,
+  limit: null,
+  atLimit: false,
   statusBySession: {},
   botForSession: () => undefined,
   botForAgent: () => undefined,
@@ -81,23 +102,38 @@ const inbox = (unreadBySession: Record<string, number>) => ({ unreadBySession })
 
 const ChatProbe = () => <div data-testid="chat">{useParams().sessionId}</div>;
 
-function barView(state: BotsState, unread: Record<string, number> = {}, onNewSession?: () => void) {
+function barView(
+  state: BotsState,
+  unread: Record<string, number> = {},
+  onNewSession?: () => void,
+  barHidden = false,
+  capabilities: InstanceCapabilities = capabilitiesFor('owner'),
+) {
   return (
-    <BotsContext.Provider value={state}>
-      <WorkbenchInboxContext.Provider value={inbox(unread)}>
-        <MemoryRouter initialEntries={['/projects']}>
-          <Routes>
-            <Route path="/projects" element={<WorkbenchMobileTabBar items={[{ to: '/inbox', label: 'nav.inbox', icon: Inbox }]} onNewSession={onNewSession} />} />
-            <Route path="/chat/:sessionId" element={<ChatProbe />} />
-          </Routes>
-        </MemoryRouter>
-      </WorkbenchInboxContext.Provider>
-    </BotsContext.Provider>
+    <InstanceAuthorizationContext.Provider
+      value={{ remote: false, instanceKind: null, instanceRole: null, capabilities }}
+    >
+      <BotsContext.Provider value={state}>
+        <WorkbenchInboxContext.Provider value={inbox(unread)}>
+          <MemoryRouter initialEntries={['/projects']}>
+            <Routes>
+              <Route path="/projects" element={<WorkbenchMobileTabBar items={[{ to: '/inbox', label: 'nav.inbox', icon: Inbox }]} barHidden={barHidden} onNewSession={onNewSession} />} />
+              <Route path="/chat/:sessionId" element={<ChatProbe />} />
+            </Routes>
+          </MemoryRouter>
+        </WorkbenchInboxContext.Provider>
+      </BotsContext.Provider>
+    </InstanceAuthorizationContext.Provider>
   );
 }
 
-function renderBar(state: BotsState, unread: Record<string, number> = {}, onNewSession?: () => void) {
-  return render(barView(state, unread, onNewSession));
+function renderBar(
+  state: BotsState,
+  unread: Record<string, number> = {},
+  onNewSession?: () => void,
+  capabilities: InstanceCapabilities = capabilitiesFor('owner'),
+) {
+  return render(barView(state, unread, onNewSession, false, capabilities));
 }
 
 afterEach(() => {
@@ -105,6 +141,9 @@ afterEach(() => {
   vi.clearAllMocks();
   hold.options = null;
   hold.phase = 'idle';
+  hold.over = 'home';
+  hold.settleFor = null;
+  hold.editText = '';
   hold.progress = 0;
 });
 
@@ -191,6 +230,99 @@ describe('WorkbenchMobileTabBar', () => {
   it('keeps the new-session ＋ for a reader without Bots', () => {
     const onNewSession = vi.fn();
     renderBar(bots({ enabled: false, bots: [], mainBot: null }), {}, onNewSession);
+
+    expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'appShell.newSession' }));
+    expect(onNewSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('turns the avatar into Send while locked, hides the tab bar while editing in place, and offers hands-free start for VoiceOver', () => {
+    const { rerender } = renderBar(bots({}), {}, vi.fn());
+    fireEvent.click(screen.getByRole('button', { name: 'voice.recordHandsFreeTo:{"name":"Vibey"}' }));
+    expect(hold.startLocked).toHaveBeenCalledTimes(1);
+
+    hold.phase = 'locked';
+    rerender(barView(bots({}), {}, vi.fn()));
+    // Both the Lock-slot Send button in the arc and the tab-bar avatar send while locked.
+    const arcSend = document.querySelector<HTMLButtonElement>('[data-voice-target="send"]')!;
+    expect(arcSend).toBeTruthy();
+    expect(arcSend.getAttribute('aria-label')).toBe('voice.send');
+    fireEvent.click(arcSend);
+    expect(hold.sendLocked).toHaveBeenCalledTimes(1);
+
+    const nav = document.querySelector('[data-mobile-tab-bar]')!;
+    const avatarSend = nav.querySelector<HTMLButtonElement>('button[aria-label="voice.send"]')!;
+    expect(avatarSend).toBeTruthy();
+    fireEvent.click(avatarSend, { detail: 0 });
+    expect(hold.sendLocked).toHaveBeenCalledTimes(2);
+    // Sibling nav tabs are inerted/dimmed while locked so taps and keyboard focus cannot navigate away over the overlay.
+    expect(nav.querySelectorAll('[inert]').length).toBeGreaterThanOrEqual(2);
+
+    hold.phase = 'editing';
+    hold.editText = 'Tidied avatar draft';
+    rerender(barView(bots({}), {}, vi.fn()));
+    expect(document.querySelector('[data-mobile-tab-bar]')).toBeNull();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Tidied avatar draft');
+    fireEvent.click(screen.getByRole('button', { name: 'voice.send' }));
+    expect(hold.sendEdited).toHaveBeenCalledTimes(1);
+
+    // Keeping the bar mounted with barHidden (when native keyboard opens) keeps the edit card alive.
+    rerender(barView(bots({}), {}, vi.fn(), true));
+    expect(document.querySelector('[data-mobile-tab-bar]')).toBeNull();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Tidied avatar draft');
+  });
+
+  it('reads only: shows the main Bot in the center, tap opens its conversation, and hold does nothing', () => {
+    const viewerCaps = capabilitiesFor('viewer');
+    const slimMain: Bot = { ...main, role: '', agent_name: '' };
+    renderBar(
+      bots({ enabled: true, canManage: false, bots: [slimMain], mainBot: slimMain, statusBySession: { ses_main: 'running' } }),
+      { ses_main: 2 },
+      undefined,
+      viewerCaps,
+    );
+
+    const center = screen.getByRole('button', { name: 'appShell.openMainBot:{"name":"Vibey"}' });
+    expect(center.textContent).toContain('2');
+    expect(center.querySelector('.animate-ping')).toBeTruthy();
+    // No hold-to-talk hook or hands-free action for a read-only reader.
+    expect(hold.options).toBeNull();
+    expect(screen.queryByRole('button', { name: /voice\.recordHandsFreeTo/ })).toBeNull();
+
+    // Pressing and releasing without a click does nothing; tapping opens the conversation.
+    fireEvent.pointerDown(center, { button: 0, pointerType: 'touch' });
+    fireEvent.pointerUp(center, { button: 0, pointerType: 'touch' });
+    expect(api.sendSessionMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(center);
+    expect(screen.getByTestId('chat').textContent).toBe('ses_main');
+  });
+
+  it('reads and chats: shows the main Bot in the center with both tap and hold-to-talk enabled', async () => {
+    api.sendSessionMessage.mockResolvedValue({ id: 'msg-2' });
+    const memberCaps = capabilitiesFor('member');
+    renderBar(
+      bots({ enabled: true, canManage: false }),
+      { ses_main: 1 },
+      vi.fn(),
+      memberCaps,
+    );
+
+    expect(screen.getByRole('button', { name: 'appShell.openMainBot:{"name":"Vibey"}' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'voice.recordHandsFreeTo:{"name":"Vibey"}' })).toBeTruthy();
+    expect(hold.options).not.toBeNull();
+    await expect(hold.options!.send('Status update', { input: 'voice' })).resolves.toBe(true);
+    expect(api.sendSessionMessage).toHaveBeenCalledWith('ses_main', { text: 'Status update', metadata: { input: 'voice' } });
+  });
+
+  it('keeps the new-session ＋ for a non-owner chatter when the main Bot is not in the roster', () => {
+    const onNewSession = vi.fn();
+    renderBar(
+      bots({ enabled: true, canManage: false, bots: [], mainBot: null }),
+      {},
+      onNewSession,
+      capabilitiesFor('member'),
+    );
 
     expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'appShell.newSession' }));

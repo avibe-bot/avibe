@@ -72,6 +72,16 @@ const modelMenus: Record<string, unknown> = {
 
 const team: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, api: modelMenus };
 const fresh: WorkbenchFixtures = { projects: demoProjects, bots: [mainBot], api: modelMenus };
+const freshNoModelAgents = builtinAgents.map((agent) =>
+  agent.name === 'vibey' || agent.name === 'main'
+    ? { ...agent, model: null, reasoning_effort: null }
+    : agent,
+);
+const freshNoModel: WorkbenchFixtures = {
+  projects: demoProjects,
+  bots: [mainBot],
+  api: { ...modelMenus, '/api/session': { remote: false } },
+};
 const atLimit: WorkbenchFixtures = { projects: demoProjects, bots: fullTeam, api: modelMenus };
 const removed: WorkbenchFixtures = { projects: demoProjects, bots: demoBots.filter((bot) => bot.handle !== 'cso'), api: modelMenus };
 /** A member of a shared instance: Bots are the Owner's, so there are none here (D1). */
@@ -245,6 +255,40 @@ const designFrames = frames([
     route: '/agents',
     fixtures: fresh,
     render: desktop(page({ rows: builtinAgents, bots: [mainBot], selectedName: 'main', detail: panel(full('main')) })),
+  },
+  ...([1024, 1100, 1200, 1280, 1400] as const).map((width) => ({
+    name: `no-model-${width}`,
+    title: `伙伴与 Agents · 未选模型（${width}px）`,
+    width,
+    height: 900,
+    status: 'shipped' as const,
+    route: '/agents',
+    fixtures: freshNoModel,
+    render: desktop(
+      page({
+        rows: freshNoModelAgents,
+        bots: [mainBot],
+        withoutModel: new Set(['main', 'vibey']),
+        selectedName: 'vibey',
+        detail: panel(full('vibey', freshNoModelAgents), true),
+      }),
+    ),
+  })),
+  {
+    name: 'phone-no-model',
+    title: '伙伴与 Agents · 手机 · 未选模型',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/agents',
+    fixtures: freshNoModel,
+    render: phone(
+      page({
+        rows: freshNoModelAgents,
+        bots: [mainBot],
+        withoutModel: new Set(['main', 'vibey']),
+      }),
+    ),
   },
   {
     name: 'member',

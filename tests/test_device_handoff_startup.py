@@ -17,6 +17,7 @@ from core import device_channel_release
 from storage import device_cutover_admission as admission
 from tests.fake_pid_helpers import fake_pid
 from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, runtime_overlay, settle_launch_files
+from tests.fixtures.registry_positions import installed_head, seed_empty_predecessor
 from tests.fixtures.device_test_helpers import measure_device_boundary, reap_child
 from vibe import device_cutover_handoff as handoff, runtime
 from vibe.device_storage_state import UNUSABLE_KEY
@@ -24,13 +25,9 @@ from vibe.device_storage_state import UNUSABLE_KEY
 pytestmark = pytest.mark.no_sqlite_template
 
 
-def _seed_predecessor_home(monkeypatch):
-    import main
-
+def _seed_predecessor_home(tmp_path):
     config = SimpleNamespace(platform='avibe')
-    with monkeypatch.context() as prior:
-        prior.setattr(device_channel_release, 'SHIPS_V1', False)
-        path = main.prepare_sqlite_state(config).db_path
+    path = seed_empty_predecessor(paths.get_sqlite_state_path(), test_root=tmp_path)
     return config, path
 
 
@@ -198,7 +195,7 @@ def test_missing_registry_and_unattributed_sidecar_start_as_off(monkeypatch, tmp
                 target_at_admission, = created
                 assert os.path.samestat(path.lstat(), link) and path.readlink() == target
                 assert os.path.samestat(path.stat(), target_at_admission) and path.samefile(target)
-            expected_version = [('20261201_0107',)]
+            expected_version = [(installed_head(),)]
         else:
             assert main.prepare_sqlite_state(config).db_path == target
             expected_version = [('20261201_0106',)]
@@ -262,7 +259,7 @@ def test_exclusive_registry_holder_is_contention_not_a_phase(tmp_path, monkeypat
     import main
     from storage import migrations
 
-    config, path = _seed_predecessor_home(monkeypatch)
+    config, path = _seed_predecessor_home(tmp_path)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     def incomplete(**_):
         raise handoff.processes.CoverageUnknown
@@ -377,15 +374,29 @@ with main._shipping_preparation() as prepare:
         runtime.release_service_instance_lock()
 
 
-@pytest.mark.parametrize('when', ['in-census', 'before-repair', 'after-repair'])
-def test_lost_physical_service_lock_waits_and_preserves_successor(monkeypatch, when, released_device_data):
+@pytest.mark.parametrize(('when', 'registry_shape'), [
+    pytest.param('in-census', 'installed', id='in-census'),
+    pytest.param('before-repair', 'installed', id='before-repair'),
+    pytest.param('before-repair', 'table', id='before-repair-table-successor'),
+    pytest.param('before-repair', 'column', id='before-repair-column-successor'),
+    pytest.param('before-repair', 'index', id='before-repair-index-only-successor'),
+    pytest.param('after-repair', 'installed', id='after-repair'),
+], indirect=['registry_shape'])
+def test_lost_physical_service_lock_waits_and_preserves_successor(tmp_path, monkeypatch, when, registry_shape, released_device_data):
     import main
 
-    config, path = _seed_predecessor_home(monkeypatch)
+    from storage import migrations
+    from tests.fixtures.registry_positions import assert_refusal_preserved_database, parent_should_refuse, sqlite_file_snapshot
+
+    config, path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
-    before_health = private.read_bytes()
+    before_health = sqlite_file_snapshot(private)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    refused = when == 'before-repair' and parent_should_refuse(registry_shape)
+    before_registry = sqlite_file_snapshot(path) if refused else None
+    if refused:
+        assert set(before_registry) == {path.name}
     lock = runtime.get_service_lock_path()
     pid = paths.get_runtime_pid_path()
     successor_pid = str(fake_pid())
@@ -410,14 +421,21 @@ def test_lost_physical_service_lock_waits_and_preserves_successor(monkeypatch, w
         with main._shipping_preparation() as prepare:
             if when == 'before-repair':
                 replace()
-            assert prepare(config).db_path == path
+            if refused:
+                with pytest.raises(migrations.ServiceUpdatePending) as pending:
+                    prepare(config)
+                assert_refusal_preserved_database(path, before_registry)
+                assert pending.value.code == 'service_update_pending'
+                assert not hasattr(prepare, 'device_storage')
+            else:
+                assert prepare(config).db_path == path
+                assert prepare.device_storage.state == 'waiting'
         assert not runtime.current_process_owns_service_instance()
-        assert prepare.device_storage.state == 'waiting'
         assert not getattr(prepare, 'device_staged_generation', None)
     finally:
         runtime.release_service_instance_lock(verify_owner=True)
     assert pid.read_text() == successor_pid and lock.read_text() == 'successor-generation'
-    assert private.read_bytes() == before_health
+    assert sqlite_file_snapshot(private) == before_health
     assert not list(private.parent.glob('baseline-*'))
     if when == 'before-repair':
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
@@ -492,7 +510,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
     from tests.test_service_readiness import _install_runtime_ready_dependencies
     from vibe import restart_supervisor
 
-    config, reg_path = _seed_predecessor_home(monkeypatch)
+    config, reg_path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = reg_path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
@@ -548,7 +566,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
             assert events == ['restore polls', 'recover owners']
             assert child.stdout.readline().strip() == 'registered'
             with closing(sqlite3.connect(report.db_path)) as db:
-                assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0] == '20261201_0107'
+                assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0] == installed_head()
             assert private.read_bytes() == before_health
             assert not list(report.db_path.parent.glob('mobile/baseline-*'))
         finally:
@@ -594,11 +612,11 @@ def test_candidate_restart_uses_exact_code_not_ambient_import_path(monkeypatch, 
     [('ui', False), ('ui', True), ('service', False)],
     ids=['older-ui-quiet', 'older-ui-serving', 'older-service-deadline'],
 )
-def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, role, serving, released_device_data):
+def test_unpublished_ui_never_turns_timeout_into_permission(tmp_path, monkeypatch, role, serving, released_device_data):
     import main
     from vibe import restart_supervisor as supervisor
 
-    config, path = _seed_predecessor_home(monkeypatch)
+    config, path = _seed_predecessor_home(tmp_path)
     released_device_data()
     private = path.parent / 'mobile' / 'mobile.sqlite3'
     before_health = private.read_bytes()
@@ -639,11 +657,11 @@ def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, role, s
         handoff._parent(time.monotonic() + 5.0)
 
 
-def test_sealing_uses_bounded_preparation_not_readiness(monkeypatch, released_device_data):
+def test_sealing_uses_bounded_preparation_not_readiness(tmp_path, monkeypatch, released_device_data):
     import main
     from storage import importer
 
-    config, _ = _seed_predecessor_home(monkeypatch)
+    config, _ = _seed_predecessor_home(tmp_path)
     released_device_data()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])

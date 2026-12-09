@@ -191,7 +191,9 @@ def test_reconcile_mirrors_core_before_advertising_a_complete_desktop_stable(mon
             if key == mirror.INDEX_KEY:
                 written_indexes.append(json.loads(path.read_bytes()))
 
-    bucket = IndexBucket({}, None)
+    # If this legacy release originally shipped Desktop, its pins survive rollout.
+    pins = {f"releases/{tag}/{a['name']}": a['digest'][7:] for a in item['assets'] if a['name'] != assets[0]}
+    bucket = IndexBucket({mirror.RETIRED_KEY: 1}, json.dumps(pins).encode())
     monkeypatch.setattr(mirror, "github_releases", lambda repository: [item])
     monkeypatch.setattr(mirror, "tag_commits", lambda repository: {tag: "0" * 40})
     monkeypatch.setattr(mirror, "download", lambda asset, destination: destination.write_bytes(b""))
@@ -664,8 +666,9 @@ def test_latest_installers_are_copied_from_their_verified_source_and_stale_ones_
         {
             "latest/Avibe_x86_64-pc-windows-msvc.exe": 1,
             "latest/Avibe_obsolete.exe": 1,
+            mirror.RETIRED_KEY: 1,
         },
-        None,
+        json.dumps({f"releases/v1.0.0/{a['name']}": a['digest'][7:] for a in item['assets']}).encode(),
     )
     monkeypatch.setattr(mirror, "github_releases", lambda repository: [item])
     monkeypatch.setattr(mirror, "tag_commits", lambda repository: {"v1.0.0": "0" * 40})
@@ -830,7 +833,7 @@ def test_runtime_objects_are_immutable_but_never_update_candidates(mirror_cycle,
     assert blobs[f"releases/{tag}/{wheel}"] == wheel.encode()
 
 
-def test_notes_remain_mutable_and_stage_two_can_add_new_names(mirror_cycle):
+def test_notes_remain_mutable_and_new_non_desktop_names_can_be_added(mirror_cycle):
     run, items, writes, blobs, _ = mirror_cycle
     rc = github_release("gh-v3.2.7rc1", prerelease=True, published_at="2026-01-01")
     items.append(rc)
@@ -845,8 +848,8 @@ def test_notes_remain_mutable_and_stage_two_can_add_new_names(mirror_cycle):
         entry, = json.loads(blobs[mirror.INDEX_KEY])["releases"]
         assert entry.get("update_notification", "default") == policy
 
-    rc["assets"] += github_release(rc["tag_name"], published_at="2026-01-01", assets=("desktop.dmg",))["assets"]
-    assert run() == 0 and writes == ["releases/gh-v3.2.7rc1/desktop.dmg", mirror.INDEX_KEY]
+    rc["assets"] += github_release(rc["tag_name"], published_at="2026-01-01", assets=("core.txt",))["assets"]
+    assert run() == 0 and writes == ["releases/gh-v3.2.7rc1/core.txt", mirror.INDEX_KEY]
     assert blobs[key] == b"a.tgz"
 
 

@@ -1238,7 +1238,7 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     expect(onWrite).toHaveBeenCalledTimes(1);
   });
 
-  it('never fetches or shows Vibey hints for viewers/editors without add permission or non-Vibey backends', async () => {
+  it('never fetches or shows Vibey hints for viewers without add permission or non-Vibey backends', async () => {
     hubMode = 'hub';
     const getCandidates = vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
       builtin: [],
@@ -1247,7 +1247,7 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
       new_model_ids: ['claude-opus-5-5'],
     });
     const user = userEvent.setup();
-    render(<VibeyOwner role="editor" />);
+    render(<VibeyOwner role="viewer" />);
 
     await user.click(screen.getByRole('button', { name: /vibey/i }));
     await screen.findByText('chat.picker.model');

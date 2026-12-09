@@ -325,7 +325,12 @@ def test_skill_status_drives_native_restore_without_changing_user_history(resolv
     if self_managed:
         _native_git(workspace, "init", "--initial-branch=trunk")
         _native_git(workspace, "add", "page.txt")
-        _native_git(workspace, "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "baseline")
+        # Only the fixture's initial commit writes user history. Don't let it
+        # launch background maintenance that mutates .git across the snapshots.
+        _native_git(
+            workspace, "-c", "maintenance.auto=false", "-c", "user.name=fixture",
+            "-c", "user.email=fixture@example.test", "commit", "-m", "baseline",
+        )
     user_git = workspace / ".git"
     before = {str(path.relative_to(user_git)): path.read_bytes() for path in user_git.rglob("*") if path.is_file()} if self_managed else None
     repo = _repo(session_id, resolved_git)

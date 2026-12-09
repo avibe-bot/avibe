@@ -10,11 +10,14 @@ export type VoiceTelemetryOutcome =
   | 'timeout'
   | 'too_large'
   | 'unavailable'
-  // How a press-and-hold ended (`dictation_finalized`, entry `hold`): sent; nothing to send because
-  // the take was silent (`too_short`), its graph rendered no frames (`no_frames`), or the system
-  // held the microphone (`muted`); the microphone refused (`denied`) or its permission asked
-  // (`asking`); cancelled, kept for later (`kept`), or interrupted with its words kept.
+  // How a press-and-hold ended (`dictation_finalized`, entry `hold`): sent; a plain release within
+  // `HOLD_MIN_TAKE_MS` of the press after crossing the hold threshold that converted to a tap
+  // (`hold_tap`); nothing to send because the take was silent (`too_short`), its graph rendered no
+  // frames (`no_frames`), or the system held the microphone (`muted`); the microphone refused
+  // (`denied`) or its permission asked (`asking`); cancelled, kept for later (`kept`), or
+  // interrupted with its words kept.
   | 'sent'
+  | 'hold_tap'
   | 'too_short'
   | 'no_frames'
   | 'muted'

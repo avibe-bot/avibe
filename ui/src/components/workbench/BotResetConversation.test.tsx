@@ -79,6 +79,7 @@ const ordinarySession: WorkbenchSession = {
 };
 
 const botsContextValue: BotsContextValue = {
+  canManage: true,
   bots: [mainBot],
   listed: true,
   limit: { count: 0, max: 5 },

@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import {
   Asterisk,
   Check,
+  Clock,
   Eye,
   EyeOff,
   FileText,
@@ -198,6 +199,9 @@ export const VaultSecretForm: React.FC<{
   provisionRequestId?: string | null;
   requestSpec?: VaultRequestSpec | null;
   treatExistingAsFulfilled?: boolean;
+  /** Non-null when answering a temporary provision request (`--temp [minutes]`): hides the tier
+   *  chooser and tags field, forces Standard/static, and shows the auto-delete notice line. */
+  temporaryMinutes?: number | null;
   /** When set, metadata and individual field values can be edited. */
   editSecret?: VaultSecret | null;
   /** Called after a successful metadata edit (edit mode only). */
@@ -214,6 +218,7 @@ export const VaultSecretForm: React.FC<{
   provisionRequestId,
   requestSpec,
   treatExistingAsFulfilled = false,
+  temporaryMinutes = null,
   editSecret,
   onSaved,
 }) => {
@@ -238,7 +243,8 @@ export const VaultSecretForm: React.FC<{
   }, []);
   const [staticSource, setStaticSource] = useState<StaticSecretSource>('text');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [kind, setKind] = useState<VaultKind>(requestSpec?.kind ?? 'static');
+  const isTemporary = Boolean(fixedName) && !editSecret && temporaryMinutes != null;
+  const [kind, setKind] = useState<VaultKind>(isTemporary ? 'static' : requestSpec?.kind ?? 'static');
   const [signingSource, setSigningSource] = useState<'generate' | 'import'>('generate');
   const [chain, setChain] = useState<KeyChain>('evm-bitcoin');
   // A Solana key is created by avault, not here: generating needs no input, and an import is the
@@ -302,7 +308,7 @@ export const VaultSecretForm: React.FC<{
   // A handoff that asks for Protected (defaultProtection) is never lowered by what was chosen before.
   const plainAdd = !requestSpec && !fixedName && !editSecret && defaultProtection !== 'protected';
   const [protection, setProtection] = useState<VaultProtection>(
-    requestSpec?.protection ?? (plainAdd ? rememberedAddTier() ?? defaultProtection : defaultProtection),
+    isTemporary ? 'standard' : requestSpec?.protection ?? (plainAdd ? rememberedAddTier() ?? defaultProtection : defaultProtection),
   );
   // Whether the typed name is free (checked on leaving the field and again before anything is made).
   // `refused`: the server itself refused this name at save; a later list read (possibly cached) that
@@ -367,6 +373,7 @@ export const VaultSecretForm: React.FC<{
   // every detected global skill offered as a `skill:<name>` option. Best-effort — a
   // failure just means no dropdown, never a blocked form.
   useEffect(() => {
+    if (isTemporary) return undefined;
     let alive = true;
     void Promise.all([
       api.listVaultSecrets().catch(() => null),
@@ -391,7 +398,7 @@ export const VaultSecretForm: React.FC<{
     return () => {
       alive = false;
     };
-  }, [api]);
+  }, [api, isTemporary]);
 
   const protectedVault = useProtectedVault();
   // Re-render when a failed in-app passkey step moves the desktop app to the browser hand-off.
@@ -419,12 +426,14 @@ export const VaultSecretForm: React.FC<{
     const seedKey = provisionRequestId ?? '__spec__';
     if (seededSpecRef.current === seedKey) return;
     seededSpecRef.current = seedKey;
-    if (requestSpec.kind) setKind(requestSpec.kind);
-    if (requestSpec.protection) setProtection(requestSpec.protection);
+    if (!isTemporary && requestSpec.kind) setKind(requestSpec.kind);
+    if (!isTemporary && requestSpec.protection) setProtection(requestSpec.protection);
     if (requestSpec.description) setDescription(requestSpec.description);
-    const parts = partitionTags(requestSpec.tags);
-    const specSkills = [...new Set([...parts.skills, ...(requestSpec.links?.skills ?? [])])];
-    if (requestSpec.tags?.length || specSkills.length) setTags(mergeTags(parts.tags, specSkills));
+    if (!isTemporary) {
+      const parts = partitionTags(requestSpec.tags);
+      const specSkills = [...new Set([...parts.skills, ...(requestSpec.links?.skills ?? [])])];
+      if (requestSpec.tags?.length || specSkills.length) setTags(mergeTags(parts.tags, specSkills));
+    }
     if (requestSpec.policy?.allowed_hosts) setAllowHosts(requestSpec.policy.allowed_hosts);
     if (requestSpec.policy?.auth?.type) setFetchAuthMode(requestSpec.policy.auth.type);
     if (requestSpec.policy?.auth?.name) setFetchAuthName(requestSpec.policy.auth.name);
@@ -432,7 +441,7 @@ export const VaultSecretForm: React.FC<{
       setFieldRows(requestSpec.fields.map((field) => fieldDraft(field)));
       setDefaultFieldIndex(Math.max(0, requestSpec.fields.indexOf(requestSpec.default_field ?? requestSpec.fields[0])));
     }
-  }, [requestSpec, provisionRequestId]);
+  }, [requestSpec, provisionRequestId, isTemporary]);
 
   // Edit mode: seed editable metadata from the existing secret. Name / kind / protection are
   // shown read-only (not seeded into editable controls); the value is never loaded; always_ask
@@ -1044,11 +1053,11 @@ export const VaultSecretForm: React.FC<{
         generatedKey = generateSigningKey();
       }
       const keyToSave = generatedKey ?? signingKey;
-      const mergedTags = mergeTags(tags, []);
-      const skillLinks = partitionTags(tags).skills;
+      const mergedTags = isTemporary ? [] : mergeTags(tags, []);
+      const skillLinks = isTemporary ? [] : partitionTags(tags).skills;
       const base = {
         name: secretName,
-        protection,
+        protection: isTemporary ? ('standard' as const) : protection,
         description: description.trim() || undefined,
         tags: mergedTags.length ? mergedTags : undefined,
         // Bridge: send the bare skill names too. The pre-Track-B backend resolves skill scopes
@@ -1805,22 +1814,40 @@ export const VaultSecretForm: React.FC<{
     );
   }
 
-  // ---- Provision ($NAME) mode — ui/design: vault/secret-dialog/provide ---------------
+  // ---- Provision ($NAME) mode — ui/design: vault/secret-dialog/provide, vault/temporary-secret/form ---
   // A provision fulfils a specific value the agent asked for, so kind stays fixed to static.
   // The metadata below (protection tier, tags, Advanced proxy policy) uses the SAME field
   // components and layout as create mode, so the two dialogs read and behave identically.
+  // A temporary request omits the tier chooser and tags field, and carries the auto-delete line.
   if (isProvision) {
     return (
       <form className={cn('flex min-w-0 flex-col gap-4', className)} onSubmit={onSubmit}>
         {/* Name highlight — the secret the agent is waiting on. */}
-        <div className="flex items-center gap-3 rounded-xl bg-accent/15 p-3.5">
-          <Asterisk className="size-[18px] shrink-0 text-accent-ink" />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">{t('vaults.dialog.nameUpper')}</span>
-            <span className="whitespace-normal break-all font-mono text-[15px] font-semibold text-foreground">{secretName}</span>
+        {isTemporary ? (
+          <div className="flex flex-col gap-2.5 rounded-xl bg-accent/15 p-3.5">
+            <div className="flex items-center gap-3">
+              <Asterisk className="size-[18px] shrink-0 text-accent-ink" />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">{t('vaults.dialog.nameUpper')}</span>
+                <span className="whitespace-normal break-all font-mono text-[15px] font-semibold text-foreground">{secretName}</span>
+              </div>
+              <Badge variant="success">{t('vaults.temp.badge')}</Badge>
+            </div>
+            <div className="flex items-center gap-1.5 border-t border-accent/20 pt-2.5 text-xs font-medium text-mint-ink">
+              <Clock className="size-3.5 shrink-0" />
+              <span>{t('vaults.temp.autoDeleteAfterFill', { minutes: temporaryMinutes })}</span>
+            </div>
           </div>
-          <Badge variant="secondary">{t('vaults.request.notSetYet')}</Badge>
-        </div>
+        ) : (
+          <div className="flex items-center gap-3 rounded-xl bg-accent/15 p-3.5">
+            <Asterisk className="size-[18px] shrink-0 text-accent-ink" />
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">{t('vaults.dialog.nameUpper')}</span>
+              <span className="whitespace-normal break-all font-mono text-[15px] font-semibold text-foreground">{secretName}</span>
+            </div>
+            <Badge variant="secondary">{t('vaults.request.notSetYet')}</Badge>
+          </div>
+        )}
 
         {!isKeypair && (
           <div className="flex flex-col gap-1.5">
@@ -1838,11 +1865,11 @@ export const VaultSecretForm: React.FC<{
           />
         </label>
 
-        {tagsField}
+        {!isTemporary && tagsField}
 
         {/* Protection tier + Advanced proxy policy — identical to create mode (allowed hosts for a
             brokered-fetch secret live under Advanced, collapsed by default with a dot when prefilled). */}
-        {protectionCards}
+        {!isTemporary && protectionCards}
 
         {advancedSection}
 

@@ -49,11 +49,18 @@ from core.vibe_agents import (
     normalize_agent_name,
 )
 from core.inbox_events import publish_bots_changed
-from storage.agent_session_rows import BOT_SESSION_ID_PREFIX, is_bot_session_id, reserve_write_lock
+from storage.agent_session_rows import (
+    BOT_SESSION_ID_PREFIX,
+    SYSTEM_BOT_HANDLES,
+    is_bot_session_id,
+    reserve_write_lock,
+    visible_bot_session_agent_id,
+    visible_bot_session_ids,
+)
 from storage.agent_session_rows import hidden_bot_session_ids as stored_hidden_bot_session_ids
 from storage.messages_service import canonical_message_timestamp
 from storage.models import agent_sessions, agents, messages
-from vibe.authorization import AuthorizationContext, require_instance_role
+from vibe.authorization import AuthorizationContext, require_instance_read, require_instance_role
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +68,6 @@ BOT_BACKEND = "vibey"
 BOT_HANDLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,23}$")
 BOT_HANDLE_MAX_LENGTH = 24
 #: The hidden system Bots to come: the memory and operations Bots (D2, D10).
-SYSTEM_BOT_HANDLES = frozenset({"memory", "ops"})
 #: Handles kept for the built-in Bots: the main Bot and the system Bots (D2).
 RESERVED_BOT_HANDLES = frozenset({MAIN_BOT_HANDLE, *SYSTEM_BOT_HANDLES})
 #: Custom Bots a user can have at once (D12). Attention is limited, and the limit keeps Bots standing members
@@ -277,16 +283,21 @@ class Bot:
                 return {"kind": "image", "url": f"/api/bots/{self.handle}/avatar?v={version}"}
         return None
 
-    def to_payload(self) -> dict[str, Any]:
+    def roster_payload(self) -> dict[str, Any]:
         return {
             "handle": self.handle,
             # Empty means the main Bot's localized default name (D5).
             "display_name": self.display_name,
             "avatar": self.avatar_payload(),
-            "role": self.role,
-            "agent_name": self.agent.name,
             "session_id": self.session_id,
             "builtin": self.builtin,
+        }
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            **self.roster_payload(),
+            "role": self.role,
+            "agent_name": self.agent.name,
             "hide_details": self.hide_details,
             "last_user_message_at": self.last_user_message_at,
         }
@@ -392,6 +403,11 @@ def list_bots_in(conn: Connection) -> list[Bot]:
     return sorted(bots, key=_creation_order)
 
 
+def list_visible_bots_in(conn: Connection) -> list[Bot]:
+    visible = visible_bot_session_ids(conn)
+    return [bot for bot in list_bots_in(conn) if bot.session_id in visible]
+
+
 def last_user_messages(conn: Connection, session_ids: Iterable[str]) -> dict[str, tuple[str, str]]:
     """The newest message the user sent into each of these Sessions, as ``(created_at, id)`` by Session id; a Session
     without one is absent.
@@ -420,10 +436,10 @@ def last_user_messages(conn: Connection, session_ids: Iterable[str]) -> dict[str
     return {session_id: (str(at), str(message_id)) for session_id, at, message_id in rows}
 
 
-def list_bots_by_recent_use(conn: Connection) -> list[Bot]:
+def list_bots_by_recent_use(conn: Connection, *, visible_only: bool = False) -> list[Bot]:
     """Every Bot in display order (D13): the main Bot first; then the Bots the user last sent a message, newest first;
     then those never messaged, in creation order. Every Web surface that lists Bots shows this order."""
-    bots = list_bots_in(conn)
+    bots = list_visible_bots_in(conn) if visible_only else list_bots_in(conn)
     latest = last_user_messages(conn, (bot.session_id for bot in bots))
     bots = [
         replace(bot, last_user_message_at=latest[bot.session_id][0]) if bot.session_id in latest else bot
@@ -463,9 +479,8 @@ def require_room_for_bot(conn: Connection) -> None:
 
 
 def hidden_bot_session_ids(conn: Connection, context: AuthorizationContext | None) -> list[str]:
-    """Bots' Sessions a reader may not see: every one for a non-Owner (D1), else those of removed Bots."""
-    owner = context is None or context.is_instance_owner
-    return sorted(stored_hidden_bot_session_ids(conn, owner=owner))
+    """Retained Bot conversations that are not on this reader's roster."""
+    return sorted(stored_hidden_bot_session_ids(conn, can_read=context is None or context.can_read_instance))
 
 
 # --- directories ------------------------------------------------------------------------------------------------
@@ -582,6 +597,18 @@ class BotService:
         self.close()
 
     # reads
+
+    @staticmethod
+    def roster(conn: Connection, *, authorization_context: AuthorizationContext) -> list[Bot]:
+        require_instance_read(authorization_context)
+        return list_bots_by_recent_use(conn, visible_only=True)
+
+    @staticmethod
+    def roster_avatar_path(conn: Connection, handle: str, *, authorization_context: AuthorizationContext) -> Path:
+        require_instance_read(authorization_context)
+        if visible_bot_session_agent_id(conn, bot_session_id(handle)) is None:
+            raise _not_found(handle)
+        return BotService._avatar_file(BotService._require_bot(conn, handle))
 
     def list_bots(self, *, authorization_context: Any = None) -> list[Bot]:
         require_instance_role(authorization_context, "owner")
@@ -842,10 +869,13 @@ class BotService:
         return updated
 
     def avatar_path(self, handle: str, *, authorization_context: Any = None) -> Path:
-        bot = self.get_bot(handle, authorization_context=authorization_context)
+        return self._avatar_file(self.get_bot(handle, authorization_context=authorization_context))
+
+    @staticmethod
+    def _avatar_file(bot: Bot) -> Path:
         path = bot.directory / AVATAR_FILENAME
         if bot.builtin or (bot.avatar or {}).get("kind") != "image" or not path.is_file():
-            raise BotError("bot_avatar_missing", f"Bot '{handle}' has no uploaded avatar", status=404)
+            raise BotError("bot_avatar_missing", f"Bot '{bot.handle}' has no uploaded avatar", status=404)
         return path
 
     # internals

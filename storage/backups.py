@@ -1292,7 +1292,7 @@ class DirectBackupEdge:
     """In-memory evidence from the migration that created this copy, never recovered from disk."""
     attempt: str
     parent: str
-    final: str
+    cut: str
     identity: tuple[int, int]
 
 
@@ -1303,8 +1303,22 @@ def confirm_direct_backup_readiness(db_path: Path, edge: DirectBackupEdge, now: 
         if not (record and record['phase'] == 'migrated' and record['attempt_id'] == edge.attempt
                 and tuple(record['database_identity']) == edge.identity and record['to_revisions'] == [edge.parent]):
             return False
-        _validate_migrated_database(target, (edge.final,))
-        _advance_backup_lifecycle(target, record, phase='ready', service_final_revision=edge.final,
+        from storage.compatibility import read_compatibility_epoch
+        from storage.device_migration_target import _descendants, device_boundary
+        from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
+
+        graph = _script_directory(alembic_config(target))
+        cut = device_boundary(graph)
+        if cut is None or (cut.down_revision, cut.revision) != (edge.parent, edge.cut):
+            return False
+        with closing(sqlite3.connect(f'{target.as_uri()}?mode=ro', uri=True)) as conn:
+            conn.execute('BEGIN')
+            stamps = conn.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
+            if len(stamps) != 1 or (final := stamps[0][0]) not in _descendants(graph, cut):
+                return False
+            if read_compatibility_epoch(conn) != declared_compatibility_epoch(graph, {final}):
+                return False
+        _advance_backup_lifecycle(target, record, phase='ready', service_final_revision=final,
                                   validated_at=now.isoformat(), ready_at=now.isoformat())
         return True
 
@@ -1745,7 +1759,8 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
     # Ordinary open preflight admits incomplete device storage. A restore must
     # independently establish that the image being installed predates the cut.
     try:
-        decision = preflight_database(staged, cfg=cfg, read_only=True)
+        # Stage a predecessor for the service to upgrade, not for head-model queries.
+        decision = preflight_database(staged, cfg=cfg, read_only=True, application_open=False)
         if epoch is not None:
             with closing(sqlite3.connect(staged.as_uri() + '?mode=ro', uri=True)) as db:
                 db.execute('BEGIN')

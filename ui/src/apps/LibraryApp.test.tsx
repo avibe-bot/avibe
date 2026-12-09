@@ -8,6 +8,7 @@ const dockState: {
   order: string[];
   pins: { session_id: string; title_snapshot: string; pinned_at: string }[];
   builtinIds?: string[];
+  canEdit?: boolean;
   dock: ReturnType<typeof vi.fn>;
   undock: ReturnType<typeof vi.fn>;
   unpin: ReturnType<typeof vi.fn>;
@@ -64,6 +65,7 @@ beforeEach(() => {
   dockState.order = ['files', 'terminal', 'editor', 'library'];
   dockState.pins = [];
   dockState.builtinIds = undefined;
+  dockState.canEdit = undefined;
   mockShowPages = [];
   authState.capabilities = { can_manage_instance: true };
   modelHubEnabled = true;
@@ -147,5 +149,16 @@ describe('LibraryApp Model Hub integration', () => {
     render(<LibraryApp />);
     expect(screen.getByText(/旧版代码助手/)).toBeTruthy();
     expect(screen.getByText(/common\.removedAssistant/)).toBeTruthy();
+  });
+
+  it('hides the Apps tab and opens directly on Show Pages when Dock editing is unavailable (read-only Viewer)', () => {
+    dockState.canEdit = false;
+    dockState.order = ['library'];
+    dockState.builtinIds = ['library'];
+
+    render(<LibraryApp />);
+    expect(screen.queryByRole('button', { name: /library\.tab\.apps/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /library\.tab\.ai/ })).toBeTruthy();
+    expect(screen.getByTestId('show-pages-view')).toBeTruthy();
   });
 });

@@ -227,7 +227,7 @@ def test_probe_never_creates_or_changes_unknown_files(tmp_path, state):
         assert not db.parent.exists()
 
 
-def test_uncached_initialization_repairs_replacement_before_returning(ready_db, tmp_path):
+def test_uncached_initialization_repairs_replacement_before_returning(ready_db, tmp_path, historical_parent_writer):
     importer.ensure_sqlite_state(db_path=ready_db, state_dir=ready_db.parent)
     replacement = tmp_path / "replacement" / "vibe.sqlite"
     migrations.run_migrations(replacement, revision="20261020_0071")
@@ -242,7 +242,7 @@ def test_uncached_initialization_repairs_replacement_before_returning(ready_db, 
     assert report.imported is True
 
 
-def test_startup_waits_for_concurrent_upgrade_instead_of_using_old_revision(ready_db, monkeypatch, precut_registry):
+def test_startup_waits_for_concurrent_upgrade_instead_of_using_old_revision(ready_db, monkeypatch, historical_parent_writer):
     downgrade_legacy_schema(migrations.alembic_config(ready_db), "20261020_0071")
     before_stamp = threading.Event()
     allow_stamp = threading.Event()

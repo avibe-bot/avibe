@@ -11,8 +11,8 @@ import { MemberHome } from './home/MemberHome';
  */
 export const Workbench: React.FC = () => {
   const { capabilities, provisional } = useInstanceAuthorization();
-  const { enabled: hasBots } = useBots();
+  const { canManage } = useBots();
   // Replayed capabilities may predate a grant; confirm before leaving `/`.
   if (!capabilities.can_chat) return provisional ? null : <Navigate to="/projects" replace />;
-  return hasBots ? <MainBotHome /> : <MemberHome />;
+  return canManage ? <MainBotHome /> : <MemberHome />;
 };

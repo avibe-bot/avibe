@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react';
-import { AlertTriangle, ChevronUp, CloudOff, MessagesSquare, MicOff, RotateCcw, Send, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { AlertTriangle, ChevronUp, CloudOff, Loader2, MessagesSquare, MicOff, RotateCcw, Send, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
@@ -8,7 +8,7 @@ import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Button } from '../ui/button';
-import type { HoldInterruptReason } from './useHoldToTalk';
+import { LOCKED_WARN_SECONDS, type HoldInterruptReason } from './useHoldToTalk';
 import { VoiceMeter } from './VoiceMeter';
 
 // The parts every hold-to-talk shares (ui/design: mobile/main-bot-voice/d-recording,
@@ -16,7 +16,7 @@ import { VoiceMeter } from './VoiceMeter';
 // finger slides to to cancel. The tab bar's main Bot anchors them above the bar; a
 // composer anchors them above itself.
 
-export type VoiceCardPhase = 'listening' | 'recording' | 'armed' | 'settling' | 'interrupted';
+export type VoiceCardPhase = 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
 
 /** Who the take goes to. `title` replaces "To {name}" (a Session's 发到「…」); with no avatar
  *  the card shows a neutral conversation icon. */
@@ -84,8 +84,10 @@ export function VoiceCard({
   const scroller = useRef<HTMLDivElement | null>(null);
   const fade = useRef<HTMLDivElement | null>(null);
   const armed = phase === 'armed';
+  const locked = phase === 'locked';
   const interrupted = phase === 'interrupted';
-  const running = phase === 'listening' || phase === 'recording' || armed;
+  const running = phase === 'listening' || phase === 'recording' || armed || locked;
+  const nearCap = locked && seconds >= LOCKED_WARN_SECONDS;
   // Keep the newest words in view while they arrive (once the take is over the reader scrolls),
   // and fade the top edge only when there is more above.
   useLayoutEffect(() => {
@@ -101,48 +103,68 @@ export function VoiceCard({
         dropped: t('voice.interrupted.dropped'),
         failed: t('voice.interrupted.failed'),
         system: t('voice.interrupted.system'),
+        cap: t('voice.interrupted.cap'),
         'send-failed': t('voice.interrupted.sendFailed'),
       }
     : {
         dropped: t('voice.interrupted.droppedEmpty'),
         failed: t('voice.interrupted.failedEmpty'),
         system: t('voice.interrupted.systemEmpty'),
+        cap: t('voice.interrupted.capEmpty'),
         'send-failed': t('voice.interrupted.sendFailed'),
       };
   return (
     // The page right around the card is dimmed and blurred, strongest at its edge and clear a short
     // way out (`.voice-card-halo`), so the rest of the screen stays readable while the user talks
     // (owner decision, 2026-11-04). Every hold-to-talk draws this card, so they all share it.
-    <div className="relative w-full">
+    <div className="relative isolate w-full">
       <div className="voice-card-halo" aria-hidden="true" />
       <div
         className={clsx(
           'flex w-full flex-col gap-3 rounded-3xl border bg-surface p-4 transition',
-          armed && 'border-destructive/40 opacity-60',
-          interrupted && 'border-gold/45',
-          // Listening, the card is floating and live at once: both shadows.
-          !armed && !interrupted ? 'border-mint/35 shadow-elevation-2-live' : 'shadow-elevation-2',
+          armed && 'border-destructive/40',
+          (interrupted || nearCap) && 'border-gold/45',
+          // Listening / locked, the card is floating and live at once: both shadows.
+          !armed && !interrupted && !nearCap ? 'border-mint/35 shadow-elevation-2-live' : 'shadow-elevation-2',
         )}
       >
         <div className="flex items-center gap-2 text-xs">
           {to.avatar !== undefined ? (
             <BotAvatar avatar={to.avatar} name={to.name} size={22} />
           ) : (
-            <span className="grid size-5.5 place-items-center rounded-full bg-surface-2 text-muted">
+            <span className="grid size-5.5 shrink-0 place-items-center rounded-full bg-surface-2 text-muted">
               <MessagesSquare className="size-3" />
             </span>
           )}
-          <span className="min-w-0 truncate font-semibold text-foreground">{to.title ?? t('voice.to', { name: to.name })}</span>
-          <span className="flex-1" />
-          {interrupted ? (
-            <span className="rounded-full bg-gold-soft px-2 py-0.5 font-semibold text-gold-ink">{t('voice.cutOff')}</span>
+          <span className="min-w-0 flex-1 truncate font-semibold text-foreground">{to.title ?? t('voice.to', { name: to.name })}</span>
+          {locked ? (
+            <span
+              className={clsx(
+                'inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 font-bold',
+                nearCap
+                  ? 'border-gold/45 bg-gold-soft text-gold-ink'
+                  : 'border-mint/40 bg-mint-soft text-mint-ink',
+              )}
+            >
+              <span
+                className={clsx(
+                  'voice-rec-dot size-2 shrink-0 rounded-full',
+                  nearCap ? 'bg-gold shadow-glow-dot-gold' : 'bg-mint shadow-glow-xs-mint',
+                )}
+                aria-hidden="true"
+              />
+              {t('voice.lockedChip')}
+              <span className="font-mono font-semibold">{clock(seconds)}</span>
+            </span>
+          ) : interrupted ? (
+            <span className="inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded-full border border-gold/45 bg-gold-soft px-2.5 font-bold text-gold-ink">{t('voice.cutOff')}</span>
           ) : (
-            <span className={clsx('font-mono', armed ? 'text-destructive-ink' : 'text-muted')}>{clock(seconds)}</span>
+            <span className={clsx('shrink-0 whitespace-nowrap font-mono', armed ? 'text-destructive-ink' : 'text-muted')}>{clock(seconds)}</span>
           )}
         </div>
         <div className="relative">
           <div ref={scroller} className={clsx('max-h-40', running ? 'overflow-hidden' : 'overflow-y-auto')} aria-live="polite">
-            <p className={clsx('min-h-14 text-lg leading-relaxed', armed && 'line-through decoration-destructive/60')}>
+            <p className={clsx('min-h-14 text-lg leading-relaxed break-words', armed && 'opacity-60 line-through decoration-destructive/60')}>
               {text || stash ? (
                 <>
                   <span className="text-foreground">{text}</span>
@@ -190,7 +212,7 @@ export function VoiceCard({
         )}
         {running && (captureState === 'recorder' && !armed
           ? <VoiceRecordingMark />
-          : <VoiceMeter level={captureState === 'no_sound' ? NO_SOUND_LEVEL : level} mode={armed ? 'armed' : 'live'} />)}
+          : <VoiceMeter level={captureState === 'no_sound' ? NO_SOUND_LEVEL : level} mode={armed ? 'armed' : 'live'} fill />)}
       </div>
     </div>
   );
@@ -285,5 +307,105 @@ export function VoiceClose({ label, onClick }: { label: string; onClick: () => v
     >
       <X className="size-4" />
     </button>
+  );
+}
+
+/** Avatar entry's in-place edit card: the preview card becomes an editable text field with Cancel
+ *  and Send, showing `整理中…` while the tidy pass finishes. */
+export function VoiceEditCard({
+  to,
+  value,
+  onChange,
+  settling,
+  sending = false,
+  onCancel,
+  onSend,
+  inputRef,
+}: {
+  to: VoiceTarget;
+  value: string;
+  onChange: (next: string) => void;
+  settling: boolean;
+  sending?: boolean;
+  onCancel: () => void;
+  onSend: () => void;
+  inputRef?: React.RefObject<HTMLTextAreaElement | null>;
+}) {
+  const { t } = useTranslation();
+  const localRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaRef = inputRef ?? localRef;
+  // Once the tidied words land (leaving settling), focus with the caret at the end.
+  useEffect(() => {
+    if (settling || sending) return;
+    const frame = requestAnimationFrame(() => {
+      const node = textareaRef.current;
+      if (!node) return;
+      node.focus({ preventScroll: true });
+      node.setSelectionRange(node.value.length, node.value.length);
+      node.scrollTop = node.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sending, settling, textareaRef]);
+  const label = to.title ?? t('voice.to', { name: to.name });
+  const fieldLabel = to.name ? t('voice.editField', { name: to.name }) : label;
+  return (
+    <div className="relative isolate w-full" role="dialog" aria-label={label}>
+      <div className="voice-card-halo" aria-hidden="true" />
+      <div className="flex w-full flex-col gap-3 rounded-3xl border border-mint/35 bg-surface p-4 shadow-elevation-2-live">
+        <div className="flex items-center gap-2 text-xs">
+          {to.avatar !== undefined ? (
+            <BotAvatar avatar={to.avatar} name={to.name} size={22} />
+          ) : (
+            <span className="grid size-5.5 place-items-center rounded-full bg-surface-2 text-muted">
+              <MessagesSquare className="size-3" />
+            </span>
+          )}
+          <span className="min-w-0 truncate font-semibold text-foreground">{label}</span>
+          <span className="flex-1" />
+          {settling && (
+            <span className="inline-flex items-center gap-1.5 font-mono text-mint-ink">
+              <Loader2 className="size-3.5 animate-spin" />
+              {t('voice.tidying')}
+            </span>
+          )}
+        </div>
+        <textarea
+          ref={textareaRef}
+          rows={3}
+          aria-label={fieldLabel}
+          readOnly={sending}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && value.trim() && !settling && !sending) {
+              event.preventDefault();
+              onSend();
+            }
+          }}
+          placeholder={settling ? t('voice.tidying') : ''}
+          className="min-h-24 max-h-[40vh] w-full resize-none border-0 bg-transparent p-0 text-lg leading-relaxed text-foreground caret-mint outline-none select-text placeholder:text-muted"
+        />
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            aria-label={t('voice.cancel')}
+            disabled={sending}
+            onClick={onCancel}
+            className="grid size-11 place-items-center rounded-full text-muted transition active:bg-field-hover disabled:opacity-40"
+          >
+            <X className="size-5.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!value.trim() || settling || sending}
+            onClick={onSend}
+            className="ml-auto inline-flex h-11 items-center gap-1.5 rounded-full bg-primary px-5 text-[15px] font-bold text-primary-foreground shadow-glow-sm-mint transition active:scale-96 disabled:opacity-40 disabled:shadow-none"
+          >
+            {sending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
+            {t('voice.send')}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

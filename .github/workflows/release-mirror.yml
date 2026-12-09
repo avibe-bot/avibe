@@ -38,6 +38,7 @@ jobs:
   mirror:
     name: Reconcile the release mirror
     if: github.repository == 'avibe-bot/avibe'
+    environment: release-mirror
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

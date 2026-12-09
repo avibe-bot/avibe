@@ -233,7 +233,8 @@ def test_permissions_026_health_commands_answer_every_role_as_the_owner(role, en
     data = compare(devices.health_read, ['steps'], period='today')
     watch = background_command_env(session_id=None, source='watch', metadata={
         'resource_user_context': _snapshot(role, instance_id=instance)})
-    assert cli._cli_invocation_authority(watch).instance_role == role
+    expected_role = 'member' if role == 'editor' else role
+    assert cli._cli_invocation_authority(watch).instance_role == expected_role
     assert _as_caller(watch, devices.health_read, ['steps'], period='today') == data
     assert data['metrics']['steps']['items'][0]['value']['count'] == 987654321
 
@@ -418,11 +419,13 @@ def test_permissions_026_health_admits_only_a_context_with_a_recognized_role(pre
     from vibe.authorization import instance_owner_context
 
     def configure():
-        _pair_instance()
-        return V2Config.load()
+        cfg = V2Config.default()
+        cfg.save()
+        return cfg
 
     require_health_authority(instance_owner_context())
     store = prepare_moved_device('empty-file', configure=configure).mobile_store()
+    _pair_instance()
     for context in (
         AuthorizationContext(),
         AuthorizationContext(instance_role='admin'),
@@ -472,7 +475,9 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     ("caller", "expected_role", "expected_remote"),
     [
         ("local", None, False),
-        ("editor", "editor", True),
+        ("viewer", "viewer", True),
+        ("member", "member", True),
+        ("editor", "member", True),
         ("owner", "owner", True),
     ],
 )
@@ -497,7 +502,7 @@ def test_permissions_026_authority_comes_from_the_caller_env(caller, expected_ro
 @pytest.mark.parametrize("bound_session", [False, True])
 def test_permissions_026_a_declared_remote_caller_without_provenance_fails_closed(provenance, bound_session):
     """PERMISSIONS-026: unusable provenance is anonymous remote, never local Owner."""
-    env = _caller_env("editor")
+    env = _caller_env("member")
     if not bound_session:
         env.pop(AVIBE_SESSION_ID_ENV, None)
     if provenance == "missing":
@@ -505,7 +510,7 @@ def test_permissions_026_a_declared_remote_caller_without_provenance_fails_close
     elif provenance == "malformed":
         env[AVIBE_CALLER_RESOURCE_CONTEXT_ENV] = "{not json"
     else:
-        env[AVIBE_CALLER_RESOURCE_CONTEXT_ENV] = json.dumps(["editor"])
+        env[AVIBE_CALLER_RESOURCE_CONTEXT_ENV] = json.dumps(["member"])
 
     authority = cli._cli_invocation_authority(env)
     assert authority is not None
@@ -518,28 +523,50 @@ def test_permissions_026_a_personal_pairing_admits_a_snapshot_without_organizati
     """PERMISSIONS-026: validation is about the pairing, not about carrying Org claims."""
     _pair_instance(instance_kind="personal")
 
-    authority = cli._cli_invocation_authority(_caller_env("editor", instance_kind="personal"))
+    for wire_role in ("member", "editor"):
+        authority = cli._cli_invocation_authority(_caller_env(wire_role, instance_kind="personal"))
+        assert authority.instance_role == "member"
+        assert authority.is_remote is True
+        assert authority.instance_kind == "personal"
+        assert authority.organization_id is None
 
-    assert authority.instance_role == "editor"
-    assert authority.is_remote is True
-    assert authority.instance_kind == "personal"
-    assert authority.organization_id is None
 
-
-def test_permissions_026_unbound_background_editor_cannot_become_local_owner(invoke, monkeypatch, capsys):
-    """PERMISSIONS-026: a background command carrying an Editor's snapshot stays that Editor."""
+def test_permissions_026_unbound_background_viewer_cannot_become_local_owner(invoke, monkeypatch, capsys):
+    """PERMISSIONS-026: a background command carrying a remote snapshot stays that caller."""
     from core.caller_context import background_command_env
 
-    env = background_command_env(
+    viewer_env = background_command_env(
         session_id=None,
         source="scheduled_task",
-        metadata={"resource_user_context": _snapshot("editor")},
+        metadata={"resource_user_context": _snapshot("viewer")},
         run_id="run_background",
     )
-    assert AVIBE_SESSION_ID_ENV not in env
+    assert AVIBE_SESSION_ID_ENV not in viewer_env
     # A forbidden command is refused by the real entry point before any restart.
     monkeypatch.setattr(cli, "cmd_restart", lambda *_a, **_kw: pytest.fail("must not restart"))
-    assert invoke(["restart"], caller={key: value for key, value in env.items() if key in CALLER_CONTEXT_ENV_NAMES}) == 1
+    assert (
+        invoke(
+            ["restart"],
+            caller={key: value for key, value in viewer_env.items() if key in CALLER_CONTEXT_ENV_NAMES},
+        )
+        == 1
+    )
+    assert _refusal(capsys)["code"] == "instance_access_forbidden"
+
+    member_env = background_command_env(
+        session_id=None,
+        source="scheduled_task",
+        metadata={"resource_user_context": _snapshot("member")},
+        run_id="run_background_member",
+    )
+    assert AVIBE_SESSION_ID_ENV not in member_env
+    assert (
+        invoke(
+            ["vault", "key", "export"],
+            caller={key: value for key, value in member_env.items() if key in CALLER_CONTEXT_ENV_NAMES},
+        )
+        == 1
+    )
     assert _refusal(capsys)["code"] == "instance_access_forbidden"
 
 
@@ -638,7 +665,7 @@ def test_permissions_026_a_stale_snapshot_cannot_reach_a_command_that_forwards_i
     finally:
         store.close()
 
-    caller = _caller_env("editor")
+    caller = _caller_env("member")
     _pair_instance(instance_id="inst-cli-repaired")
 
     engine = create_sqlite_engine()
@@ -674,16 +701,22 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("owner", ["who"], ("who",), True),
         ("member", ["who", "set", "working"], ("who", "set"), True),
         ("member", ["who", "set", "--clear"], ("who", "set"), True),
-        ("editor", ["who", "set", "working"], ("who", "set"), False),
+        ("editor", ["who", "set", "working"], ("who", "set"), True),
         ("viewer", ["who", "set", "--clear"], ("who", "set"), False),
         ("viewer", ["agent", "list"], ("agent", "list"), False),
+        ("member", ["agent", "list"], ("agent", "list"), True),
         ("editor", ["agent", "list"], ("agent", "list"), True),
-        ("editor", _CREATE_AGENT, ("agent", "create"), False),
-        ("editor", ["data", "retention"], ("data", "retention"), False),
+        ("viewer", _CREATE_AGENT, ("agent", "create"), False),
+        ("viewer", ["data", "retention"], ("data", "retention"), False),
+        ("member", ["data", "retention"], ("data", "retention"), True),
+        ("viewer", ["data", "slim"], ("data", "slim"), False),
+        ("member", ["data", "slim"], ("data", "slim"), True),
         ("member", _CREATE_AGENT, ("agent", "create"), True),
+        ("editor", _CREATE_AGENT, ("agent", "create"), True),
         ("member", ["vault", "key", "export"], ("vault", "key", "export"), False),
+        ("editor", ["vault", "key", "export"], ("vault", "key", "export"), False),
         ("owner", ["vault", "key", "export"], ("vault", "key", "export"), True),
-        ("editor", ["remote", "direct", "status"], ("remote", "direct", "status"), False),
+        ("viewer", ["remote", "direct", "status"], ("remote", "direct", "status"), False),
         ("member", ["remote", "direct", "status"], ("remote", "direct", "status"), True),
         ("member", ["remote", "direct", "on"], ("remote", "direct", "on"), False),
         ("member", ["remote", "direct", "off"], ("remote", "direct", "off"), False),
@@ -730,7 +763,7 @@ def test_permissions_026_a_refused_command_leaves_the_record_it_would_have_writt
     finally:
         store.close()
 
-    assert invoke(["agent", "update", "codex", "--description", "rewritten"], caller=_caller_env("editor")) == 1
+    assert invoke(["agent", "update", "codex", "--description", "rewritten"], caller=_caller_env("viewer")) == 1
     assert _refusal(capsys)["code"] == "instance_access_forbidden"
 
     store = VibeAgentStore()
@@ -747,14 +780,13 @@ def test_permissions_026_a_refused_command_leaves_the_record_it_would_have_writt
         store.close()
 
 
-@pytest.mark.parametrize("caller", ["editor", "member", "local"])
+@pytest.mark.parametrize("caller", ["viewer", "member", "local"])
 def test_permissions_026_an_existing_resource_guard_now_sees_the_invocation_caller(caller):
     """PERMISSIONS-026: namespace admission is not the answer; the resource's own policy still is.
 
-    ``vibe vault edit`` is Editor work as a namespace, exactly as it is over HTTP,
-    and the secret's own management policy decides the rest. That policy always
-    existed — it simply never saw a CLI caller, because an omitted context
-    resolved to Owner. Now it sees the invocation.
+    The secret's own management policy decides whether metadata edits are
+    permitted, and now sees the invocation caller rather than defaulting to
+    standalone Owner.
     """
     from storage import vault_service as vs
     from storage.db import create_sqlite_engine
@@ -769,7 +801,7 @@ def test_permissions_026_an_existing_resource_guard_now_sees_the_invocation_call
     authority = None if caller == "local" else cli._cli_invocation_authority(_caller_env(caller))
     with invocation_authority(authority):
         with engine.begin() as conn:
-            if caller == "editor":
+            if caller == "viewer":
                 with pytest.raises(vs.VaultSecretAccessError):
                     vs.update_secret_metadata(conn, "EDIT_KEY", description="rewritten")
             else:
@@ -777,7 +809,7 @@ def test_permissions_026_an_existing_resource_guard_now_sees_the_invocation_call
 
     with engine.connect() as conn:
         stored = vs.get_secret_meta(conn, "EDIT_KEY")
-    assert (stored.get("description") == "rewritten") is (caller != "editor")
+    assert (stored.get("description") == "rewritten") is (caller != "viewer")
 
 
 def test_permissions_026_an_explicit_context_still_outranks_the_invocation():
@@ -826,8 +858,8 @@ def test_permissions_026_authority_lasts_exactly_one_invocation(monkeypatch, inv
     )
 
     assert current_invocation_authority() is None
-    assert invoke(["agent", "list"], caller=_caller_env("editor")) == 0
-    assert seen[-1].instance_role == "editor"
+    assert invoke(["agent", "list"], caller=_caller_env("member")) == 0
+    assert seen[-1].instance_role == "member"
     # ``sys.exit`` unwinds through the context manager, so nothing survives it.
     assert current_invocation_authority() is None
     assert default_authorization_context().instance_role == "owner"
@@ -847,10 +879,12 @@ def test_permissions_026_a_below_floor_command_is_refused_while_a_remote_owner_i
         lambda parser, args: dispatched.append(args.command) or sys.exit(0),
     )
 
-    assert invoke(["restart"], caller=_caller_env("editor")) == 1
+    assert invoke(["restart"], caller=_caller_env("viewer")) == 1
     assert dispatched == []
     assert invoke(["restart"], caller=_caller_env("member")) == 0
     assert dispatched == ["restart"]
+    assert invoke(["restart"], caller=_caller_env("owner")) == 0
+    assert dispatched == ["restart", "restart"]
 
 
 @pytest.mark.parametrize(
@@ -881,9 +915,9 @@ def test_permissions_026_internal_activation_entry_points_stay_owner_work(
 @pytest.mark.parametrize(
     ("role", "argv", "floor"),
     [
-        ("viewer", ["mcp", "--help"], "editor"),
-        ("viewer", ["mcp", "--unknown-option"], "editor"),
-        ("editor", ["mcp", "server", "--remove", "extra"], "owner"),
+        ("viewer", ["mcp", "--help"], "member"),
+        ("viewer", ["mcp", "--unknown-option"], "member"),
+        ("member", ["mcp", "server", "--remove", "extra"], "owner"),
     ],
 )
 def test_permissions_026_raw_mcp_admission_precedes_help_and_usage(invoke, capsys, role, argv, floor):
@@ -1063,7 +1097,7 @@ def test_permissions_026_a_runtime_owned_process_starts_without_the_caller(
     from vibe import runtime
 
     monkeypatch.setattr(runtime.paths, "get_runtime_dir", lambda: tmp_path)
-    caller_environment("editor")
+    caller_environment("member")
     assert os.environ[AVIBE_CALLER_RESOURCE_CONTEXT_ENV]
 
     probe = "import json, os; print(json.dumps(sorted(k for k in os.environ if k.startswith('AVIBE_'))))"

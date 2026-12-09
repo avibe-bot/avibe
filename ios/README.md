@@ -1738,8 +1738,19 @@ gate's screen class: `system-alert`, `not-foreground`, `health-consent`,
 `listener-failure`, `open-timeout`, `open-notice`, `loading`, `web-error`,
 `consent`, `instance-list`, `signin-page`, `onboarding-welcome`, `workbench`,
 `web-blank`, `no-webview`, or `none` when nothing in it was true) and how many were
-true, `other_view_count` (0–9). The repository is public: no screenshot, no
-attachment and no label text is taken or printed.
+true, `other_view_count` (0–9). If the test fails or does not produce a landing,
+`noresult_view` and `noresult_view_count` reuse those same queries before App
+termination, or say `unknown` and `0` if no complete observation is available
+(including a failure after the landing line). An outer nine-minute timeout
+stops a wedged test invocation so the workflow can record the round and clean up.
+`noresult_app_log` counts only fixed first-open notices and runtime stage
+signposts (0–9 each); `noresult_app_log_lines` counts stamped App-subsystem
+entries in the round window (0–99). Both are `unknown` if the log is
+unavailable. A successful landing has `none` for all four fields; per-arm
+summaries count no-result rounds by stage and by view. The timeout notice is
+observed as a view; it has no separate App log marker.
+The repository and runner logs are public. The rounds do not take screenshots
+or attachments, print label text or raw App log lines, or upload anything.
 Only `ios/scripts/first_open_rounds.py` prints about the rounds, in a closed
 alphabet: where each open landed, what the App showed after an `other`, and the second open's steps, the first load's
 path, the late-route and awaiting-the-user lines, the guard's line, the probes,
@@ -1751,14 +1762,37 @@ WebKit Networking crash reports with integer time offsets, and summaries per arm
 sign-in landing in eight rounds; `networking_crash` is the rounds with a
 modern-named Networking crash report, as each round's `networking_crash_new`
 says, and `legacy_crash` the rounds with only a report of another name), and
-which process a round's new crash reports belong to: `crash_kinds`, from the start
-of each report's file name only (`avibe-app`, `webkit-networking`,
-`webkit-webcontent`, `webkit-gpu`, `xctest-runner`, `simulator-system`, `other`;
-no name, path, process id or content is printed), counted per arm; nothing is uploaded. The job also builds the
+which process a round's new crash reports belong to: `crash_kinds` uses closed
+process prefixes (`avibe-app`, `webkit-networking`, `webkit-webcontent`,
+`webkit-gpu`, `xctest-runner`, `simulator-system`), plus
+`webkit-networking-legacy-name` for a name containing `WebKit.Networking` without
+the modern prefix, and `other` for the rest. Crash-list entries are NUL-delimited
+so even a filename with a line break stays one entry. Only closed kinds and
+counts leave the runner;
+no name, path, process ID or report content is printed. The job also builds the
 Release App unsigned and fails if it contains any DEBUG-only hook or the probes'
 log text, and if any tracked file still carries the retired cookie experiment.
 Rounds take about 2–3.5 minutes each, two per `rounds`, plus about 10–25 minutes
 of builds.
+
+`.github/workflows/ios-send-probe.yml` uses the same dispatch and account guards.
+It checks the pinned iOS 27.2 simulator inventory and resets the existing iPhone 17e,
+iPhone 18 Pro Max, and iPad (A16) slots in that order; all three are required. The first
+is the smallest preinstalled phone (390 × 844 points). The App supports iOS 17.4, so
+physical iPhone SE (2nd/3rd generation, 375 × 667 points) is smaller. The App stays
+`UIDeviceFamily = [1]`, so the iPad attempt is in iPhone compatibility mode. The
+report includes the App window size in portrait points; it is SE-size layout evidence
+only if the iPad App window measures 375 × 667.
+It signs in and opens the demo instance, then navigates to the Main Bot's
+conversation rather than sending from Home. A pass requires that the software
+keyboard is up, a normal Send tap works, and an empty editor and that attempt's
+matching user-side bubble are observed after leaving and reopening the Main Bot route without
+restarting the App. The test never dismisses the
+keyboard to recover. A safe coordinate tap is diagnostic only and still fails.
+The public report contains one closed line per device and `all_reachable`; a
+blocked stage, absent simulator, or unsuccessful measurement makes the job red.
+No raw log or result bundle is published. The workflow does not test physical
+devices, hardware keyboards, or the App Store archive.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not

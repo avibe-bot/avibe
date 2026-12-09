@@ -25,18 +25,19 @@ def client(monkeypatch, tmp_path):
     return app.test_client()
 
 
-def test_every_bots_route_is_owner_only():
+def test_only_roster_and_avatar_reads_are_open_to_instance_readers():
     from vibe.authorization import http_authorization_policy
 
+    assert http_authorization_policy("GET", "/api/bots").minimum_role == "viewer"
+    assert http_authorization_policy("GET", "/api/bots/cso/avatar").minimum_role == "viewer"
+    assert http_authorization_policy("GET", "/api/sessions/main").minimum_role == "owner"
     for method, path in (
-        ("GET", "/api/bots"),
         ("POST", "/api/bots"),
         ("POST", "/api/bots/set"),
         ("POST", "/api/bots/handle-suggestion"),
         ("PATCH", "/api/bots/cso"),
         ("DELETE", "/api/bots/cso"),
         ("PUT", "/api/bots/cso/avatar"),
-        ("GET", "/api/bots/cso/avatar"),
     ):
         assert http_authorization_policy(method, path).minimum_role == "owner", (method, path)
 

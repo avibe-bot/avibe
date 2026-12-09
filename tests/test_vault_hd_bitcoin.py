@@ -317,10 +317,9 @@ def test_preparation_audit_failure_rolls_back_then_lost_response_is_safe(runtime
     assert len(runtime.calls) == 1 and runtime.calls[0][0] == ["keypair", "derive-public"]
 
 
-@pytest.mark.parametrize("role", ["viewer", "editor"])
-def test_prepare_requires_resource_management_before_custody(runtime, role):
+def test_prepare_requires_resource_management_before_custody(runtime):
     create(runtime)
-    context = resource_access_service.ResourceUserContext(instance_role=role, subject="not-owner", is_remote=True)
+    context = resource_access_service.ResourceUserContext(instance_role="viewer", subject="not-owner", is_remote=True)
     with pytest.raises(api.VaultApiError) as error:
         api.prepare_vault_hd_bitcoin_types(NAME, {}, user_context=context)
     assert error.value.code == "forbidden" and error.value.status == 403

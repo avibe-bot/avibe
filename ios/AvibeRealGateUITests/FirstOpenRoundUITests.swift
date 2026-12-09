@@ -54,8 +54,10 @@ import XCTest
 /// `other_view_count` is how many of the list were true, clamped to 9. The read is bounded by
 /// `otherViewSeconds`; a query that raised an XCTest issue ends it, as in the controls read.
 /// It never fails for where it landed: that is the measurement. It fails only when
-/// it could not measure (configuration, sign-in, the instance row of the first open). No
-/// screenshots, no attachments, no label text, host or address in any line.
+/// it could not measure (configuration, sign-in, the instance row of the first open).
+/// When the test body does not emit a landing, teardown tries the same existence queries before
+/// terminating the App. A missing App or incomplete read is `unknown`, not a guessed screen.
+/// No screenshots, no attachments, no label text, host or address in any line.
 final class FirstOpenRoundUITests: RealGateUITestCase {
     override var capturesScreenshots: Bool { false }
 
@@ -93,6 +95,9 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
 
     /// Epoch seconds: when the screen the last `waitForLanding` returned was first seen.
     private var landingSeenAt = 0
+    private var roundIdentity: (index: Int, arm: String)?
+    private var roundApp: XCUIApplication?
+    private var printedLanding = false
 
     enum Landed: String {
         case workbench
@@ -161,14 +166,15 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             XCTFail("Stage 0 (config): ROUND_INDEX must be 1-10 and ROUND_ARM probes_off or probes_on")
             return
         }
+        roundIdentity = (roundIndex, arm)
         let config = loadConfigOrFail()
         let deadline = Date().addingTimeInterval(8 * 60)
 
         let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
+        roundApp = avibe
         avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
             + armArguments
         avibe.launch()
-        defer { avibe.terminate() }
         guard avibe.wait(for: .runningForeground, timeout: 30) else {
             XCTFail("Stage 2 (sign-in): Avibe did not reach runningForeground within 30s")
             return
@@ -202,6 +208,20 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
         }
         line += "\n[rounds] marks round=\(roundIndex) arm=\(arm) list_at=\(firstRow.onlineAt) tap_at=\(firstRow.tappedAt) landed_at=\(landedAt)"
         print(line)
+        printedLanding = true
+    }
+
+    override func tearDown() {
+        defer { super.tearDown() }
+        // An assertion can stop the test body before it reaches its own failure branch. Read
+        // here, before terminating the App, if XCTest could still run teardown.
+        if !printedLanding, let round = roundIdentity {
+            let view = roundApp.map { otherView(in: $0, requireComplete: true) } ?? OtherView(name: "unknown")
+            print("[rounds] noresult round=\(round.index) arm=\(round.arm) noresult_view=\(view.name) noresult_view_count=\(view.count)")
+        }
+        if let app = roundApp, app.state != .notRunning {
+            app.terminate()
+        }
     }
 
     /// Set by the expected-failure matcher when a query inside the controls read raised an issue.
@@ -287,13 +307,20 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
     /// `otherViews` in its order and how many were true. A token whose read did not happen in
     /// time, or after a query raised an XCTest issue, is not true, and the tokens before it were
     /// all read, so the name is the first true of those read.
-    private func otherView(in app: XCUIApplication) -> OtherView {
+    private func otherView(in app: XCUIApplication, requireComplete: Bool = false) -> OtherView {
         let end = Date().addingTimeInterval(Self.otherViewSeconds)
         let flag = IssueFlag()
         let continuing = continueAfterFailure
         continueAfterFailure = true
         defer { continueAfterFailure = continuing }
         return XCTExpectFailure("the landing read is diagnostic only", options: Self.diagnosticOptions(flag)) { () -> OtherView in
+            func appCanBeQueried() -> Bool {
+                let state = app.state
+                return !flag.raised && state != .notRunning && state != .unknown
+            }
+            if requireComplete && !appCanBeQueried() {
+                return OtherView(name: "unknown")
+            }
             let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
             let webView = app.webViews.firstMatch
             var webExists = false
@@ -332,13 +359,19 @@ final class FirstOpenRoundUITests: RealGateUITestCase {
             ]
             var result = OtherView()
             for (token, read) in reads {
-                guard Date() < end, !flag.raised else { break }
+                guard Date() < end, !flag.raised else {
+                    if requireComplete { return OtherView(name: "unknown") }
+                    break
+                }
                 let value = read()
                 guard !flag.raised, let token, value else { continue }
                 if result.name == "none" {
                     result.name = token
                 }
                 result.count += 1
+            }
+            if requireComplete && (flag.raised || result.count == 0 || !appCanBeQueried()) {
+                return OtherView(name: "unknown")
             }
             result.count = min(result.count, 9)
             return result

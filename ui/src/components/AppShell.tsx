@@ -13,6 +13,8 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
 import { APP_TAB_PARAM, isStandaloneAppRoutePath, isStandaloneAppTab } from '../apps/appLaunch';
+import type { AppId } from '../apps/registry';
+import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
@@ -52,7 +54,7 @@ import { useNativeKeyboardOpen } from '../lib/nativeKeyboard';
 import { hasNativeCapability } from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
 import { adoptPersistedLanguage } from '../lib/useLanguageSelection';
-import { isOwnerOnlyPath } from '../lib/adminNavigation';
+import { isInstanceOwnerOnlyPath, isOwnerOnlyPath } from '../lib/adminNavigation';
 import { useSettingsResumePath } from '../lib/settingsSectionMemory';
 import {
   closeSettingsOverlay,
@@ -238,10 +240,17 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
+  const isWindowAppAllowed = useCallback(
+    (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
+    [capabilities],
+  );
   // Where the sidebar's Settings control points: the section this device was
   // left on, or General when there is none to resume. Subscribed, because the
   // rail that moves it can be in another tab of the same origin.
-  const settingsEntryPath = useSettingsResumePath(capabilities.can_manage_instance);
+  const settingsEntryPath = useSettingsResumePath(
+    capabilities.can_manage_instance,
+    capabilities.is_instance_owner,
+  );
   const api = useApi();
   const location = useLocation();
   const navigate = useNavigate();
@@ -433,18 +442,24 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   }, [navigate, settingsOpen, settingsOverlayOrigin]);
 
   const isRunning = status.state === 'running';
-  const canUseApps = capabilities.can_chat;
+  const canUseDock = capabilities.can_chat;
+  const canUseAppsSurface = capabilities.can_chat || capabilities.can_use_show_pages;
+  const isLibraryAppPath =
+    location.pathname === '/apps/library' || location.pathname.startsWith('/apps/library/');
   const canUseShowPageApp =
-    location.pathname.startsWith('/apps/show/') && capabilities.can_use_show_pages;
+    (location.pathname.startsWith('/apps/show/') || isLibraryAppPath)
+    && capabilities.can_use_show_pages;
   const localSystemPath = isOwnerOnlyPath(location.pathname);
+  const instanceOwnerPath = isInstanceOwnerOnlyPath(location.pathname);
   const resourceUseDenied =
     (location.pathname.startsWith('/agents') && !capabilities.can_use_agents) ||
     (location.pathname.startsWith('/harness') && !capabilities.can_chat) ||
     (location.pathname.startsWith('/skills') && !capabilities.can_use_skills) ||
     (location.pathname.startsWith('/vaults') && !capabilities.can_use_vault_secrets);
-  const appAccessDenied = location.pathname.startsWith('/apps/') && !canUseApps && !canUseShowPageApp;
+  const appAccessDenied = location.pathname.startsWith('/apps/') && !canUseDock && !canUseShowPageApp;
   if (
     (localSystemPath && !capabilities.can_manage_instance) ||
+    (instanceOwnerPath && !capabilities.is_instance_owner) ||
     resourceUseDenied ||
     appAccessDenied
   ) {
@@ -491,7 +506,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     // Apps (§7.1b): replaces the old 更多 route tab. Tapping toggles the Dock
     // drawer (the mobile Dock) rather than navigating; `grid-2x2` distinguishes
     // it from Capabilities' `layout-grid`.
-    ...(canUseApps
+    ...(canUseAppsSurface
       ? [{ label: t('nav.apps'), icon: Grid2x2, onClick: () => setAppsDrawerOpen((v) => !v), match: () => appsDrawerOpen }]
       : []),
   ];
@@ -512,6 +527,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // the surface location, so Settings opened over the home keeps the home's own
   // background behind the overlay.
   const isWorkbenchHome = surfaceLocation.pathname === '/';
+  // Single source of truth for the shell (< md) and <main> (md+) page glow so
+  // Settings always takes precedence over Home at every viewport width.
+  const pageGlow = chromeless
+    ? null
+    : isSettings
+      ? 'settings'
+      : isWorkbenchHome
+        ? 'flat'
+        : 'console';
 
   const showBottomNav = !isFullScreenMobile && !chromeless && location.pathname !== '/setup';
   const bottomNavVisible = showBottomNav && !nativeKeyboardOpen;
@@ -540,18 +564,27 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     <DesktopClientPresentation />
     <VaultHandoffReturn />
     <SettingsFocusHandoffContext.Provider value={settingsFocusHandoffRef}>
-    <WindowManagerProvider standalone={standaloneAppTab} onWindowForeground={leaveSettingsForWindow}>
+    <WindowManagerProvider standalone={standaloneAppTab} onWindowForeground={leaveSettingsForWindow} isAppAllowed={isWindowAppAllowed}>
     <StandaloneAppTabContext.Provider value={standaloneAppTab}>
     {!standaloneAppTab && <DesktopCompose />}
-    <DockProvider enabled={canUseApps}>
+    <DockProvider enabled={canUseDock}>
     <ShowPageDragProvider>
-    {canUseApps && <RouteSurfaceActivityBoundary active={!settingsOpen}><NativeAppLaunchFallback /></RouteSurfaceActivityBoundary>}
+    {canUseAppsSurface && <RouteSurfaceActivityBoundary active={!settingsOpen}><NativeAppLaunchFallback /></RouteSurfaceActivityBoundary>}
     <DesktopWindowChrome enabled={windowChrome} hidden={settingsOpen}>
     {/* Chromeless (single-app tab): the locked full-viewport column applies on DESKTOP too —
-        the app fills the browser area exactly, with nothing to scroll around it. */}
+        the app fills the browser area exactly, with nothing to scroll around it.
+        On phones (< md), the page glow lives on this non-scrolling viewport shell rather
+        than on the overflow-y-auto <main>: iOS WebKit repaints fixed backgrounds on an
+        accelerated overflow scroller into its scrolled-contents layer sized to scrollHeight
+        and cropped to the padded content bounds, creating visible side seams. */}
     <div
       className={clsx(
-        'flex h-[var(--app-shell-h)] flex-col overflow-hidden bg-background text-foreground',
+        'flex h-[var(--app-shell-h)] flex-col overflow-hidden text-foreground',
+        pageGlow === 'settings'
+          ? 'max-md:page-glow-settings md:bg-background'
+          : pageGlow === 'console'
+            ? 'max-md:page-glow-console md:bg-background'
+            : 'bg-background',
         !chromeless && 'md:block md:h-auto md:min-h-screen md:overflow-visible'
       )}
     >
@@ -601,7 +634,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 take the control away — `onWindowForeground` below leaves first so
                 the window arrives visible, exactly as clicking Inbox leaves for
                 Inbox. Its Dock goes with it — same component. */}
-            {canUseApps && (
+            {canUseAppsSurface && (
               <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
                 <AppsLauncher />
               </RouteSurfaceActivityBoundary>
@@ -702,12 +735,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           // Harness, Vaults, Inbox, chat), so this is scoped to `/` alone and
           // repaints nothing else. `bg-background` rather than no class at all:
           // the flatness is the decision, and a computed `background-image: none`
-          // is what a test can hold it to.
-          !chromeless && (
-            isSettings ? 'page-glow-settings'
-              : isWorkbenchHome ? 'bg-background'
-                : 'page-glow-console'
-          )
+          // is what a test can hold it to. Below md the non-scrolling shell
+          // above owns the aurora so `<main>` stays transparent while scrolling.
+          pageGlow === 'settings'
+            ? 'md:page-glow-settings'
+            : pageGlow === 'flat'
+              ? 'bg-background'
+              : pageGlow === 'console'
+                ? 'md:page-glow-console'
+                : undefined
         )}
       >
         <MacOSLoginSessionNotice overlay={(isChat || isSearch) && !isDesktop} />
@@ -736,9 +772,10 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         </div>
       </main>
 
-      {bottomNavVisible && (
+      {showBottomNav && (
         <WorkbenchMobileTabBar
           items={workbenchTabs}
+          barHidden={!bottomNavVisible}
           onNewSession={capabilities.can_chat ? () => setNewSessionOpen(true) : undefined}
         />
       )}
@@ -746,7 +783,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only
           (md:hidden internally); mounted inside DockProvider so it reads the same
           docked tiles + order as the desktop Dock. */}
-      {!settingsCoversSidebar && canUseApps && (
+      {!settingsCoversSidebar && canUseAppsSurface && (
         <MobileDockDrawer open={appsDrawerOpen} onClose={() => setAppsDrawerOpen(false)} />
       )}
 
@@ -797,7 +834,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           on top this layer is back. That holds for every way a window can come
           forward, not just the launcher — the manager announces it, rather than
           each caller checking what happens to be covering the layer. */}
-      {canUseApps && (
+      {canUseAppsSurface && (
         <div
           hidden={settingsOpen}
           inert={settingsOpen || undefined}

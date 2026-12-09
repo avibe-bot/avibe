@@ -6,6 +6,7 @@ import sqlite3
 import pytest
 
 from config import paths
+from tests.fixtures.registry_positions import installed_head
 from config.v2_config import V2Config
 from tests.test_device_legacy_cut import released_home
 from vibe import runtime
@@ -28,6 +29,6 @@ def test_service_refuses_device_move_for_multiply_linked_main(tmp_path, monkeypa
         assert not getattr(prepare, 'device_staged_generation', None)
         assert registry.samefile(alias) and private.read_bytes() == before
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0107',)]
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(installed_head(),)]
     finally:
         runtime.release_service_instance_lock()

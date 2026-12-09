@@ -114,16 +114,15 @@ def test_upgrade_onboarding_inventories_custom_and_system_agents_as_private(monk
             group_ids=["group-engineering"],
         )
         _apply_agent_intent(store, builtins[0].id, revision=1, access_level="public")
+        assert store.list_agents(user_context=_organization_context(subject="viewer-1", instance_role="viewer")) == []
+        # Instance Members can use every Agent without changing its saved ACL.
         visible = {
             agent.name
             for agent in store.list_agents(
-                user_context=_organization_context(subject="editor-1", instance_role="editor"),
+                user_context=_organization_context(subject="member-1", instance_role="member"),
             )
         }
-        # Editor access is still narrowed by each Agent ACL: the matching scope
-        # grant and public grant are visible, while the untouched private Agent
-        # remains hidden.
-        assert visible == {legacy.name, builtins[0].name}
+        assert visible == {legacy.name, "main", "vibey", *(agent.name for agent in builtins)}
     finally:
         store.close()
 
@@ -154,12 +153,11 @@ def test_fresh_install_onboarding_preserves_new_private_agent_and_authorizes_int
             access_level="scope",
             group_ids=["group-engineering"],
         )
+        assert store.list_agents(user_context=_organization_context(subject="viewer-1", instance_role="viewer")) == []
         visible = store.list_agents(
-            user_context=_organization_context(subject="editor-1", instance_role="editor"),
+            user_context=_organization_context(subject="member-1", instance_role="member"),
         )
-        # The scoped builtin is visible to this group; the private custom Agent
-        # remains owner-only until its ACL is changed.
-        assert {agent.name for agent in visible} == {builtin.name}
+        assert {agent.name for agent in visible} == {builtin.name, custom.name}
     finally:
         store.close()
 
@@ -170,9 +168,8 @@ def test_onboarding_preserves_existing_acl_revision(monkeypatch, tmp_path) -> No
     try:
         agent = store.create(name="revisioned", backend="codex")
         # Bulk onboarding claims every policy-less Agent under the caller, so it
-        # is Owner-only. Seed every non-Owner role rather than naming one, so a
-        # role added later is covered here without editing this test.
-        for role in ("viewer", "editor", "member"):
+        # is Owner-only; cover both canonical non-Owner roles.
+        for role in ("viewer", "member"):
             context = _organization_context(subject=f"{role}-1", instance_role=role)
             with pytest.raises(VibeAgentAccessError):
                 store.organization_onboarding_inventory(user_context=context)
@@ -393,7 +390,7 @@ def test_owner_http_workflow_lists_and_onboards_agents_and_editor_is_admitted(mo
 
     client.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
-        _organization_cookie(config, instance_role="editor"),
+        _organization_cookie(config, instance_role="member"),
         domain="alex.avibe.bot",
     )
     denied = client.get(

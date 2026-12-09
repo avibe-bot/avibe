@@ -9,12 +9,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import AsyncIterator, Callable
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
 from modules.agents.catalog import display_name_for_backend
 
 from config.v2_config import (
+    ClaudeConfig,
     ModelHubAgentSourcesConfig,
     ModelHubAgentSupplyConfig,
     ModelHubBackendModelConfig,
@@ -40,24 +42,34 @@ from core.handlers.model_hub.service import (
     PRE_ATTEMPT_SETTLEMENT_GENERATION,
     ModelHubError,
     ModelHubService,
+    V2ModelHubConfigStore,
 )
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
+from core.handlers import session_handler
 from core.native_dispatch_phase import (
     DISPATCH_PHASE_PREWRITE,
     prewrite_failure_evidence,
     set_dispatch_phase,
 )
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+from core.services.settings import default_config
+from modules.agents.base import AgentRequest
+from modules.agents.claude_agent import ClaudeAgent
 from modules.agents.model_hub import (
     ModelHubRuntimeRouter,
     bind_launch,
     bind_persisted_launch,
+    launch_for_context,
     opencode_model_for_overlay,
     opencode_requested_model_for_overlay,
     persisted_launch_identity,
     resolve_model_hub_launch,
     resolve_opencode_overlay_launch,
 )
+from modules.claude_sdk_compat import ResultMessage
+from modules.im import MessageContext
+from tests.test_claude_cli_path import _Controller as ClaudeRuntimeController
+from vibe import ui_server
 from vibe.i18n import t as i18n_t
 
 
@@ -265,7 +277,7 @@ def _config(*sources: ModelHubSourceConfig) -> ModelHubConfig:
 
 def _service(
     tmp_path: Path,
-    store: MemoryStore,
+    store: MemoryStore | V2ModelHubConfigStore,
     adapter: AdapterBoundaryFake,
     *,
     now,
@@ -1156,6 +1168,197 @@ def test_mh_evt_002_switch_events_survive_router_and_service_restart(tmp_path: P
             await second_gateway.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("retry_result", [
+    "success", "quota", "invalid_login", "local_only", "interrupted", "higher_priority_key", "superseded",
+])
+async def test_mh_retry_native_003_claude_turn_settles_only_observed_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry_result: str,
+) -> None:
+    """MH-RETRY-NATIVE-003: eligibility allows a retry; only inference success clears the pause."""
+    model_id = "claude-opus-5-5"
+    native = replace(
+        _source("src_native01", channel="native_cli", kind="subscription"),
+        vendor="anthropic", protocol="anthropic",
+        state=ModelHubSourceStateConfig(status="active"),
+        models=[ModelHubModelConfig(id=model_id, provenance="discovered")],
+    )
+    backup = replace(_source("src_backup01"), models=native.models)
+    config = default_config()
+    config.model_hub = _config(native, backup)
+    config.model_hub.agents["claude"].routes.clear()
+    # The SDK is the provider boundary. The executable is only checked for readiness.
+    cli = tmp_path / "claude"
+    cli.touch(mode=0o700)
+    config.agents.claude = ClaudeConfig(enabled=True, cli_path=str(cli))
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    config.save()
+
+    clock = ScenarioClock()
+    hub_success = AdapterResult(RawOutcomeKind.SUCCESS, status=200, body=b'{"ok":true}', recovery_verified=True)
+    adapter = AdapterBoundaryFake([hub_success] * (2 if retry_result == "higher_priority_key" else 1))
+    service = _service(tmp_path, V2ModelHubConfigStore(), adapter, now=clock.now, monotonic=clock.monotonic)
+    gateway = ModelHubTurnGateway(service)
+    router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+    controller = ClaudeRuntimeController(tmp_path)
+    controller.model_hub_runtime = router
+    controller.im_client.formatter = SimpleNamespace(format_result_footer=lambda *_args, **_kwargs: "")
+    controller.claude_client = SimpleNamespace(_is_skip_message=lambda _message: False)
+    controller.session_manager = SimpleNamespace(get_or_create_session=AsyncMock(return_value=None))
+    controller.agent_auth_service = SimpleNamespace(maybe_emit_auth_recovery_message=AsyncMock(return_value=False))
+    controller.emit_agent_message = AsyncMock()
+    controller.session_handler = session_handler.SessionHandler(controller)
+    agent = ClaudeAgent(controller)
+    requests: list[str] = []
+    result = "quota"
+    turn_id = ""
+    controller.session_turns = SimpleNamespace(model_hub_turn_id_for_task=lambda: turn_id)
+
+    class MockClaude:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def query(self, prompt, *, session_id):
+            [frame] = [frame async for frame in prompt]
+            assert frame["message"]["content"] == "Reply with OK"
+            if self.options.env.get("ANTHROPIC_BASE_URL"):
+                requests.append("hub")
+                async with aiohttp.ClientSession(trust_env=False) as client:
+                    async with client.post(
+                        f"{self.options.env['ANTHROPIC_BASE_URL']}/v1/messages",
+                        headers={"Authorization": f"Bearer {self.options.env['ANTHROPIC_AUTH_TOKEN']}"},
+                        json={
+                            "model": model_id, "messages": [frame["message"]], "max_tokens": 16,
+                        },
+                    ) as response:
+                        assert response.status == 200, await response.text()
+                        assert await response.json(content_type=None) == {"ok": True}
+                self.result = "success"
+            else:
+                requests.append("native_cli")
+                self.result = result
+                if result == "superseded":
+                    # The older Result arrives after another session has
+                    # already claimed settlement for the same Source.
+                    newer = await router.resolve("claude", model_id, process_scope="other-session")
+                    assert newer.source_id == native.id
+
+        async def receive_messages(self):
+            diagnostic = {
+                "quota": "usage quota exceeded",
+                "invalid_login": "Not logged in · Please run /login",
+            }.get(self.result)
+            yield ResultMessage(
+                subtype="success", duration_ms=100,
+                duration_api_ms=0 if self.result == "local_only" else 75,
+                is_error=diagnostic is not None, num_turns=1,
+                session_id="fixture-native", result=diagnostic or "OK",
+                terminal_reason="aborted_streaming" if self.result == "interrupted" else "completed",
+            )
+
+    monkeypatch.setattr(session_handler.claude_sdk, "ClaudeSDKClient", MockClaude)
+    monkeypatch.setattr(ui_server, "_model_hub_service", lambda: service)
+    browser = ui_server.app.test_client()
+
+    async def read_api(path: str) -> dict:
+        response = await asyncio.to_thread(browser.get, f"/api/models/{path}")
+        assert response.status_code == 200
+        return response.get_json()
+
+    async def source_state() -> dict:
+        sources = (await read_api("sources"))["sources"]
+        return next(row["state"] for row in sources if row["id"] == native.id)
+
+    async def native_hop() -> dict:
+        chain = (await read_api(f"agents/claude/chain?model={model_id}"))["chain"]["chain"]
+        return next(hop for hop in chain if hop["source_id"] == native.id)
+
+    async def send() -> str:
+        nonlocal turn_id
+        turn_id = f"synthetic-{len(requests)}"
+        context = MessageContext(
+            user_id="U123", channel_id="C123",
+            platform_specific={"turn_token": turn_id},
+        )
+        request = AgentRequest(
+            context=context, message="Reply with OK", user_message="Reply with OK",
+            working_path=str(tmp_path), base_session_id="slack_C123",
+            composite_session_id=f"slack_C123:{tmp_path}", session_key="test::C123",
+            subagent_model=model_id,
+        )
+        controller.emit_agent_message.reset_mock()
+        await agent.handle_message(request)
+        for task in list(controller.receiver_tasks.values()):
+            await task
+        terminal = controller.emit_agent_message.await_args
+        assert terminal is not None and terminal.args[1] == "result"
+        launch = launch_for_context(context)
+        assert launch is not None
+        assert launch.target_model == model_id
+        return launch.source_id
+
+    try:
+        assert await send() == native.id
+        cooled = await source_state()
+        assert cooled == {
+            "status": "cooldown", "retry_at": (clock.now() + timedelta(seconds=300)).isoformat(),
+            "detail_key": "models.source.cooldown.quota_exhausted",
+        }
+        clock.advance(timedelta(seconds=299))
+        assert (await native_hop())["runnable"] is False
+        assert await send() == backup.id
+        assert [source for source, _, _ in adapter.invocations] == [backup.id]
+        assert await source_state() == cooled
+        clock.advance(timedelta(seconds=2))
+        due = await native_hop()
+        assert due["runnable"] is True
+        assert due["health"] == "cooldown"
+        probe = await service.probe_agent("claude", model_id)
+        assert probe["reachable"] is True and probe["source_id"] == native.id
+        assert await source_state() == cooled
+
+        if retry_result == "higher_priority_key":
+            def prioritize_key(cfg: ModelHubConfig) -> bool:
+                cfg.agents["claude"].sources.order = [backup.id, native.id]
+                return True
+
+            service.store.mutate(prioritize_key)
+            assert (await native_hop())["runnable"] is True
+            assert await send() == backup.id
+            assert requests == ["native_cli", "hub", "hub"]
+        else:
+            result = retry_result
+            assert await send() == native.id
+            assert requests == ["native_cli", "hub", "native_cli"]
+        if retry_result == "success":
+            expected = {"status": "active", "retry_at": None, "detail_key": None}
+            assert await source_state() == expected
+            hop = await native_hop()
+            assert (hop["health"], hop["runnable"], hop["retry_at"]) == ("healthy", True, None)
+            assert sum(event["kind"] == "recover" for event in service.events.list(limit=20)) == 1
+        elif retry_result == "quota":
+            expected = {**cooled, "retry_at": (clock.now() + timedelta(seconds=300)).isoformat()}
+            assert (await native_hop())["runnable"] is False
+        else:
+            expected = cooled
+        assert await source_state() == expected
+        if retry_result != "success":
+            assert not any(event["kind"] == "recover" for event in service.events.list(limit=20))
+    finally:
+        await gateway.close()
+        for key in list(controller.claude_sessions):
+            await controller.session_handler.cleanup_session(key)
+    # A new service and store read the state from disk, not the router's memory.
+    service = _service(tmp_path, V2ModelHubConfigStore(), adapter, now=clock.now)
+    assert await source_state() == expected
 
 
 def _restart_runtime(

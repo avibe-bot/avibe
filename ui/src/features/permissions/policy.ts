@@ -1,9 +1,11 @@
 import type {
   AccessEntry,
+  AccessRole,
   PermissionProject,
   PrincipalKind,
   ProjectBinding,
   ResourceAccessLevel,
+  WireAccessRole,
 } from './types';
 
 export type ProjectAccessMode = 'inherit' | 'owner_only' | 'restricted';
@@ -24,10 +26,14 @@ export function hasDuplicateAccessEntries(entries: AccessEntry[]): boolean {
   return new Set(keys).size !== keys.length;
 }
 
-const ACCESS_ROLE_RANK: Record<AccessEntry['role'], number> = {
+export function normalizeAccessRole(role: WireAccessRole): AccessRole {
+  return role === 'editor' ? 'member' : role;
+}
+
+const ACCESS_ROLE_RANK: Record<WireAccessRole, number> = {
   viewer: 1,
   editor: 2,
-  member: 3,
+  member: 2,
 };
 
 export function requiresAccessNarrowing(

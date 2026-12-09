@@ -317,8 +317,11 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   );
   // Only selectable Agents are offered: a Bot's Agent never is (docs/plans/bots.md D1),
   // though a route already on one still shows it as its current value above.
-  const { bots, listed: botsListed } = useBots();
-  const botAgents = useMemo(() => liveBotAgentNames({ bots, listed: botsListed }), [bots, botsListed]);
+  const { bots, listed: botsListed, canManage: canManageBots } = useBots();
+  const botAgents = useMemo(
+    () => liveBotAgentNames({ bots, listed: botsListed, canManage: canManageBots }),
+    [bots, botsListed, canManageBots],
+  );
   const visibleAgents = useMemo(
     () => agents.filter(
       (agent) => isSelectableAgent(agent, botAgents)

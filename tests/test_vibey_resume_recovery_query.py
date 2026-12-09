@@ -165,7 +165,7 @@ def _recovery_query_plan(
     return " ".join(str(row[3]) for row in rows)
 
 
-def test_migration_round_trip_owns_the_recovery_index(tmp_path: Path) -> None:
+def test_migration_round_trip_owns_the_recovery_index(tmp_path: Path, historical_parent_graph) -> None:
     db_path = tmp_path / "vibe.sqlite"
     run_migrations(db_path, revision=_MIGRATION.down_revision)
     with sqlite3.connect(db_path) as conn:

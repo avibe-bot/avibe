@@ -32,7 +32,8 @@ type FooterSheet = 'account' | 'more';
 export const MobileDockDrawer: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { order, pins, undock, unpin } = useDock();
+  const { order, pins, undock, unpin, canEdit: dockCanEdit } = useDock();
+  const canEditDock = dockCanEdit !== false;
   const { email } = useAuthAccount();
   const { pages } = useShowPageInventory(open);
 
@@ -106,6 +107,7 @@ export const MobileDockDrawer: React.FC<{ open: boolean; onClose: () => void }> 
   };
 
   const onTilePointerDown = (item: ResidentTile, label: string) => {
+    if (!canEditDock) return;
     clearTimer();
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
@@ -161,10 +163,10 @@ export const MobileDockDrawer: React.FC<{ open: boolean; onClose: () => void }> 
         {/* Grabber. */}
         <div className="mx-auto mb-3 h-1 w-10 shrink-0 rounded-full bg-border" />
 
-        {/* Header: title + "synced with desktop Dock" caption. */}
+        {/* Header: title + "synced with desktop Dock" caption (only when the caller has a synced Dock). */}
         <div className="mb-3 flex items-baseline justify-between gap-3">
           <h2 className="text-[17px] font-bold text-foreground">{t('nav.apps')}</h2>
-          <span className="truncate text-[11.5px] text-muted">{t('apps.dock.syncedCaption')}</span>
+          {canEditDock && <span className="truncate text-[11.5px] text-muted">{t('apps.dock.syncedCaption')}</span>}
         </div>
 
         {/* Tile grid — the docked set, in server order. */}

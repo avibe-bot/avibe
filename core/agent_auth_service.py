@@ -2460,10 +2460,13 @@ class AgentAuthService:
             logger.warning("Failed to clear OpenCode provider option apiKey after OAuth for %s: %s", provider, err)
 
     def _load_backend_runtime_config(self, backend: str):
+        from config.credential_fields import FIELDS
         from config.v2_compat import to_app_config
         from config.v2_config import V2Config
+        from vibe.system_secrets import runtime_config
 
-        return getattr(to_app_config(V2Config.load()), backend, None)
+        fields = (item for item in FIELDS if item.group == f"agent.{backend}")
+        return getattr(to_app_config(runtime_config(V2Config.load(), fields=fields)), backend, None)
 
     def reconcile_native_auth_snapshot(self, snapshot: dict[str, dict[str, Any]]) -> None:
         """Mirror committed auth fields without invoking any runtime or native writer.
@@ -2724,7 +2727,7 @@ class AgentAuthService:
         """
         if is_builtin_backend(backend):
             return
-        runtime_config = self._load_backend_runtime_config(backend)
+        runtime_config = await _native_auth_thread(self._load_backend_runtime_config, backend)
         if runtime_config is None:
             await self._stop_disabled_backend(backend, unregister=True)
             return
@@ -2769,7 +2772,7 @@ class AgentAuthService:
             refresh_runtime_config = getattr(agent_service, "refresh_runtime_config", None)
             runtime_config = None
             if callable(refresh_runtime_config):
-                runtime_config = self._load_backend_runtime_config(backend)
+                runtime_config = await _native_auth_thread(self._load_backend_runtime_config, backend)
                 if runtime_config is None:
                     await self._stop_disabled_backend(backend, unregister=True)
                     return
@@ -2793,7 +2796,7 @@ class AgentAuthService:
             refresh_config = getattr(agent, "refresh_runtime_config", None)
             if callable(refresh_config):
                 if runtime_config is None:
-                    runtime_config = self._load_backend_runtime_config(backend)
+                    runtime_config = await _native_auth_thread(self._load_backend_runtime_config, backend)
                 if runtime_config is None:
                     return
                 await refresh_config(runtime_config)
@@ -3251,60 +3254,27 @@ class AgentAuthService:
                     env=self._build_claude_full_subprocess_env(force_oauth=True),
                 )
 
-        default_auth_mode = "oauth-personal" if backend == "antigravity" else "oauth"
-        try:
-            config = getattr(self.controller, "config", None)
-            target = getattr(getattr(config, "agents", None), backend, None)
-            saver = getattr(config, "save", None) if config is not None else None
-            if target is not None and callable(saver):
-                try:
-                    from config.v2_config import CONFIG_LOCK
+        from vibe.system_secrets import SystemSecretStore
 
-                    with CONFIG_LOCK:
-                        target.auth_mode = default_auth_mode
-                        target.api_key = None
-                        # Drop the relay base_url too: if the user
-                        # signed in via OAuth after this, the stored
-                        # base_url would still get injected as
-                        # ``ANTHROPIC_BASE_URL`` / Codex provider
-                        # override, sending OAuth requests to a relay
-                        # that only accepts API keys (401).
-                        target.base_url = None
-                        # Sign-out is a full reset of saved codex auth
-                        # state — the OAuth-transition relay marker goes
-                        # with it (Codex-only field; setattr no-ops on
-                        # backends without it via the getattr guard).
-                        if backend == "codex":
-                            target.oauth_relay_marker = None
-                        # Sign out is an explicit user choice — flip
-                        # the marker so ``build_claude_subprocess_env``
-                        # honors ``auth_mode == "oauth"`` strictly
-                        # and strips inherited ``ANTHROPIC_*`` env vars
-                        # (Codex-only field; setattr is a no-op for
-                        # other backends).
-                        if backend == "claude":
-                            target.auth_mode_set = True
-                        if backend == "antigravity":
-                            target.gcp_project = None
-                            target.gcp_location = None
-                        saver()
-                except ImportError:
-                    target.auth_mode = default_auth_mode
-                    target.api_key = None
-                    target.base_url = None
-                    if backend == "codex":
-                        target.oauth_relay_marker = None
-                    if backend == "claude":
-                        target.auth_mode_set = True
-                    if backend == "antigravity":
-                        target.gcp_project = None
-                        target.gcp_location = None
-                    saver()
-        except Exception as err:  # noqa: BLE001
-            # Disk state has already been cleared; surface the V2Config
-            # write failure but report partial success so the UI shows
-            # the auth as removed (which is the user-visible truth).
-            logger.warning("Failed to clear V2Config after remove for %s: %s", backend, err)
+        def clear_saved_auth(config) -> None:
+            target = getattr(config.agents, backend)
+            target.auth_mode = "oauth-personal" if backend == "antigravity" else "oauth"
+            target.api_key = None
+            target.base_url = None
+            if backend == "codex":
+                target.oauth_relay_marker = None
+            elif backend == "claude":
+                target.auth_mode_set = True
+            else:
+                target.gcp_project = target.gcp_location = None
+
+        # Native logout does not remove a V2 key. Retire it and its companion
+        # settings in one lock-fresh transaction, without opening the envelope.
+        try:
+            await _native_auth_thread(SystemSecretStore().update_backend, backend, None, clear_saved_auth)
+        except Exception:
+            logger.warning("Could not finish saved credential removal for %s", backend, exc_info=True)
+            return {"ok": False, "error": "remove_failed"}
 
         if backend == "antigravity":
             await _native_auth_thread(bump_antigravity_auth_epoch)
@@ -3369,41 +3339,35 @@ class AgentAuthService:
         from core.vibe_agents import recommended_agent_model
 
         model = require_agent_model(model or recommended_agent_model(backend), backend)
-        binary = (
-            await _native_auth_thread(self._get_cli_binary, backend)
-            if backend == "antigravity"
-            else self._get_cli_binary(backend)
-        )
         probe_cwd = self._resolve_backend_probe_cwd(
             backend,
             prepare=backend != "codex",
         )
         if backend == "antigravity":
-            antigravity_cfg = self._resolve_backend_config("antigravity")
-            if antigravity_cfg is None:
-                def _load_saved_antigravity_config() -> tuple[Any | None, str | None]:
-                    try:
-                        from config.v2_config import V2Config, config_recovery_refusal
+            def _probe_input():
+                from config.v2_config import V2Config, config_recovery_refusal
+                from vibe.system_secrets import antigravity_probe_config
 
-                        loaded = V2Config.load(persist_migrations=False)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug(
-                            "Failed to load persisted antigravity config for Settings test",
-                            exc_info=True,
-                        )
-                        return None, str(exc) or "Antigravity configuration could not be read."
-                    refusal = config_recovery_refusal(loaded, "agents", "agents.antigravity")
-                    if refusal is not None:
-                        return None, refusal
-                    return loaded.agents.antigravity, None
+                # Keep the executable, credential and endpoint from one snapshot.
+                config = getattr(self.controller, "config", None)
+                cfg = getattr(config, "antigravity", None)
+                if cfg is None:
+                    if getattr(getattr(config, "agents", None), "antigravity", None) is None:
+                        config = V2Config.load(persist_migrations=False)
+                    if isinstance(config, V2Config):
+                        refusal = config_recovery_refusal(config, "agents", "agents.antigravity")
+                        if refusal:
+                            raise ValueError(refusal)
+                        cfg = antigravity_probe_config(config)
+                    else:
+                        cfg = config.agents.antigravity
+                cli = getattr(cfg, "cli_path", None) or getattr(cfg, "binary", None) or "agy"
+                return resolve_antigravity_cli_path(cli), cfg
 
-                antigravity_cfg, config_error = await _native_auth_thread(_load_saved_antigravity_config)
-                if config_error is not None or antigravity_cfg is None:
-                    return {
-                        "ok": False,
-                        "error": "config_unavailable",
-                        "detail": config_error or "Saved Antigravity configuration is unavailable.",
-                    }
+            try:
+                binary, antigravity_cfg = await _native_auth_thread(_probe_input)
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": "config_unavailable", "detail": str(exc)}
             return await run_antigravity_connection_probe(
                 binary=binary,
                 cwd=probe_cwd,
@@ -3415,6 +3379,7 @@ class AgentAuthService:
                 ),
                 pick_excerpt=_pick_probe_response_excerpt,
             )
+        binary = self._get_cli_binary(backend)
         auth_mode = None
         if backend == "claude":
             backend_cfg = self._resolve_backend_config("claude")
@@ -5046,7 +5011,8 @@ class AgentAuthService:
                     backend == "codex"
                     and auth_mode == "oauth"
                     and (
-                        bool(getattr(cfg_target, "api_key", None))
+                        bool(getattr(cfg_target, "api_key_ref", None))
+                        or bool(getattr(cfg_target, "api_key", None))
                         or bool(getattr(cfg_target, "base_url", None))
                         or getattr(cfg_target, "oauth_relay_marker", None) is not None
                         or captured_codex_relay is not None
@@ -5095,7 +5061,12 @@ class AgentAuthService:
             # synchronous file I/O. Keep both the fresh-snapshot decision and
             # the mutation inside the worker, but do not block the ASGI loop
             # that services OAuth polling and unrelated UI requests.
-            await _native_auth_thread(update_config_fields, _apply_auth_fields)
+            if backend == "codex" and auth_mode == "oauth":
+                from vibe.system_secrets import SystemSecretStore
+
+                await _native_auth_thread(SystemSecretStore().update_backend, backend, None, _apply_auth_fields)
+            else:
+                await _native_auth_thread(update_config_fields, _apply_auth_fields)
 
             if applied.get("skip"):
                 return
@@ -5109,6 +5080,9 @@ class AgentAuthService:
                     setattr(obj, "auth_mode_set", True)
                 if applied["needs_codex_oauth_cleanup"]:
                     setattr(obj, "api_key", None)
+                    for sidecar in ("api_key_ref", "api_key_generation", "api_key_masked"):
+                        if hasattr(obj, sidecar):
+                            setattr(obj, sidecar, None)
                     setattr(obj, "base_url", None)
                     setattr(obj, "oauth_relay_marker", applied["resolved_marker"])
 

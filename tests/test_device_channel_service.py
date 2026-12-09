@@ -198,7 +198,7 @@ def test_two_accounts_linking_one_installation_keep_independent_credentials(enro
         sid = 'signed-' + subject
         with get_cached_sqlite_engine().begin() as db:
             db.execute(remote_device_sessions.insert().values(session_id=sid, binding='binding', subject=subject,
-                email='fixture@example.invalid', login_role='editor', device_id=sid, identity_source='session',
+                email='fixture@example.invalid', login_role='member', device_id=sid, identity_source='session',
                 kind='browser', signed_in_at=now, last_active_at=now, cookie_exp=now+900, expires_at=now+900))
         assert device_registry.describe_self('binding', subject, sid, report, now) == 200
         viewers.append(('binding', subject, False, sid))

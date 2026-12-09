@@ -34,7 +34,8 @@ type ResidentItem =
 export const Dock: React.FC = () => {
   const { t } = useTranslation();
   const wm = useWindowManager();
-  const { order, pins, undock, setOrder } = useDock();
+  const { order, pins, undock, setOrder, canEdit: dockCanEdit } = useDock();
+  const canEditDock = dockCanEdit !== false;
   const { pages } = useShowPageInventory();
   const { windows, focusedId } = wm;
   const minimized = windows.filter((w) => w.minimized);
@@ -159,8 +160,8 @@ export const Dock: React.FC = () => {
   const menuItemCount = (item: ResidentItem) => {
     const running = windowsFor(item).length > 0;
     // New Window (+ Show All Windows if running) + Open in New Tab (any tile with
-    // a standalone surface) + Unpin from Dock (every tile).
-    return 1 + (running ? 1 : 0) + (tabHrefFor(item) ? 1 : 0) + 1;
+    // a standalone surface) + Unpin from Dock (when the caller may edit the Dock).
+    return 1 + (running ? 1 : 0) + (tabHrefFor(item) ? 1 : 0) + (canEditDock ? 1 : 0);
   };
 
   return (
@@ -185,8 +186,12 @@ export const Dock: React.FC = () => {
                 key={id}
                 value={id}
                 as="div"
-                onDragEnd={commitOrder}
-                className="group/tile relative flex w-[60px] cursor-grab flex-col items-center gap-1 active:cursor-grabbing"
+                dragListener={canEditDock}
+                onDragEnd={canEditDock ? commitOrder : undefined}
+                className={clsx(
+                  'group/tile relative flex w-[60px] flex-col items-center gap-1',
+                  canEditDock ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
+                )}
               >
                 {/* Icon wrapper positions the ＋ affordance to the icon's corner. */}
                 <div className="relative">
@@ -404,13 +409,15 @@ export const Dock: React.FC = () => {
                   onClick={() => openInTab(item)}
                 />
               )}
-              {/* Unpin (undock) is available on EVERY tile now, built-ins included. */}
-              <ContextMenuItem
-                icon={<PinOff className="size-[15px]" />}
-                label={t('apps.dock.unpin')}
-                danger
-                onClick={() => undockItem(item.id)}
-              />
+              {/* Unpin (undock) is available on EVERY tile when the caller may edit the Dock. */}
+              {canEditDock && (
+                <ContextMenuItem
+                  icon={<PinOff className="size-[15px]" />}
+                  label={t('apps.dock.unpin')}
+                  danger
+                  onClick={() => undockItem(item.id)}
+                />
+              )}
             </ContextMenu>
           );
         })()}

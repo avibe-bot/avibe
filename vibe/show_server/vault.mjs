@@ -82,6 +82,9 @@ function validate(value, operation) {
       if (operation !== 'vault.fetch' || value.execution !== 'not_executed' || payload.code !== 'approval_required'
           || typeof approval?.auth !== 'string' || !approval.auth
           || typeof approval.request_id !== 'string' || !approval.request_id
+          || (Object.hasOwn(approval, 'provision_request_id')
+            && (typeof approval.provision_request_id !== 'string'
+              || !/^vrq_[0-9a-f]{12}$/.test(approval.provision_request_id)))
           || !Number.isFinite(approval.timeout) || approval.timeout <= 0) throw new Error('ambiguous');
     }
   } else if (operation === 'vault.fetch' && payload.kind === 'vault_fetch') {
@@ -186,6 +189,8 @@ export async function vaultFetch(options, context = {}) {
     if (response.exit_code === 0 && response.payload.kind === 'vault_fetch_approved') {
       response = await submit(target, 'vault.fetch', {
         ...args, auth: approval.auth, approval_wait: null, no_approval_wait: true,
+        ...(Object.hasOwn(approval, 'provision_request_id')
+          ? { provision_request_id: approval.provision_request_id } : {}),
       }, callerEnv, cwd, 125, context.signal);
     }
   }

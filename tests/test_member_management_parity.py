@@ -21,7 +21,12 @@ from config.v2_settings import BindCode, ChannelSettings, GuildSettings, Setting
 from storage.importer import ensure_sqlite_state
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
 from vibe import api, internal_client, remote_access, ui_server
-from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, http_authorization_policy
+from vibe.authorization import (
+    AuthorizationContext,
+    InstanceAuthorizationError,
+    context_from_session_payload,
+    http_authorization_policy,
+)
 
 BASE_URL = "https://alex.avibe.bot"
 MEMBER = AuthorizationContext(
@@ -159,14 +164,13 @@ _RETAINED_OWNER_ROUTES = {
     ("DELETE", "/api/bind-codes/{code}"),
     ("GET", "/api/setup/first-bind-code"),
     # Bots are the instance Owner's (docs/plans/bots.md D1, "Web API (owner-only)").
-    ("GET", "/api/bots"),
+    ("GET", "/api/sessions/main"),
     ("POST", "/api/bots"),
     ("POST", "/api/bots/set"),
     ("POST", "/api/bots/handle-suggestion"),
     ("PATCH", "/api/bots/{handle}"),
     ("DELETE", "/api/bots/{handle}"),
     ("PUT", "/api/bots/{handle}/avatar"),
-    ("GET", "/api/bots/{handle}/avatar"),
     # Browser policy stays Owner-only. Exact device routes use the independent
     # bearer/code boundary, covered by test_mobile_health.py.
     # Native channel: the browser-policy fallback is Owner. No role substitutes
@@ -316,14 +320,14 @@ def test_complete_registered_api_management_inventory():
     assert ("POST", "/api/devices/health/clear") in endpoints
     assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
     assert ("POST", "/api/devices/storage/clear") in endpoints
-    assert http_authorization_policy("POST", "/api/devices/storage/clear").minimum_role == "editor"
+    assert http_authorization_policy("POST", "/api/devices/storage/clear").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
     for method in ("GET", "POST"):
         assert (method, "/api/backend/antigravity/auth") in endpoints
         assert http_authorization_policy(method, "/api/backend/antigravity/auth").minimum_role == "member"
     assert ("GET", "/api/antigravity/models") in endpoints
-    assert http_authorization_policy("GET", "/api/antigravity/models").minimum_role == "editor"
+    assert http_authorization_policy("GET", "/api/antigravity/models").minimum_role == "member"
     for action in ("check", "update", "auto-update"):
         path = f"/api/dependencies/model-hub-engine/{action}"
         assert ("POST", path) in endpoints
@@ -338,7 +342,7 @@ def test_complete_registered_api_management_inventory():
         assert http_authorization_policy(method, path).minimum_role == "viewer"
     for path in ("/api/system-schedule/claim", "/api/system-schedule/receipt"):
         assert ("POST", path) in endpoints
-        assert http_authorization_policy("POST", path).minimum_role == "editor"
+        assert http_authorization_policy("POST", path).minimum_role == "member"
     idle_policy = http_authorization_policy("GET", "/api/desktop/update/idle")
     assert idle_policy.minimum_role == "member"
     assert idle_policy.direct_loopback_only
@@ -351,23 +355,22 @@ def test_complete_registered_api_management_inventory():
         policy = http_authorization_policy(method, path)
         assert policy.minimum_role == "owner"
         assert policy.direct_loopback_only
-    # Editors who use Vault read avault's authorization state; the handler admits only
-    # instance managers to raise the Keychain dialog on the host.
+    # Members who use Vault read avault's authorization state and can start host authorization.
     for method in ("GET", "POST"):
         assert (method, "/api/vault/avault-authorization") in endpoints
-        assert http_authorization_policy(method, "/api/vault/avault-authorization").minimum_role == "editor"
+        assert http_authorization_policy(method, "/api/vault/avault-authorization").minimum_role == "member"
     for tool in ("web_search", "web_fetch"):
         retry_route = f"/api/models/hosted-tools/{tool}/services/{{source_id}}/retry"
         assert ("POST", retry_route) in endpoints
         assert http_authorization_policy("POST", retry_route).minimum_role == "member"
     assert ("GET", "/api/sessions/main") in endpoints
-    assert http_authorization_policy("POST", "/api/vault/requests/{request_id}/approve-delete").minimum_role == "editor"
-    # Approvers still read policy and remember duration; protection fields add a service check.
+    assert http_authorization_policy("POST", "/api/vault/requests/{request_id}/approve-delete").minimum_role == "member"
+    # Vault settings remain in the Member namespace; Viewer never gains access.
     for method in ("GET", "PATCH"):
-        assert http_authorization_policy(method, "/api/vault/settings").minimum_role == "editor"
+        assert http_authorization_policy(method, "/api/vault/settings").minimum_role == "member"
     for method in ("PUT", "DELETE"):
         assert (method, "/api/vault/secrets/{name}/fields/{field}") in endpoints
-        assert http_authorization_policy(method, "/api/vault/secrets/LOGIN/fields/username").minimum_role == "editor"
+        assert http_authorization_policy(method, "/api/vault/secrets/LOGIN/fields/username").minimum_role == "member"
     for method, path in (
         ("GET", "/api/vault/secrets/{name}/hd-reconciliation"),
         ("POST", "/api/vault/secrets/{name}/fields"),
@@ -379,8 +382,8 @@ def test_complete_registered_api_management_inventory():
         ("POST", "/api/vault/secrets/{name}/signing-policy/challenge"),
     ):
         assert (method, path) in endpoints
-        assert http_authorization_policy(method, path).minimum_role == "editor"
-    assert http_authorization_policy("POST", "/api/desktop-mini/session").minimum_role == "editor"
+        assert http_authorization_policy(method, path).minimum_role == "member"
+    assert http_authorization_policy("POST", "/api/desktop-mini/session").minimum_role == "member"
     assert http_authorization_policy("GET", "/api/desktop/capabilities").minimum_role == "member"
     assert http_authorization_policy("GET", "/api/desktop/computer-use/status").minimum_role == "member"
     assert ("POST", "/api/desktop/update/request") in endpoints
@@ -396,7 +399,11 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles = json.loads(
         (Path(__file__).parent / "fixtures/member_management_existing_read_roles.json").read_text()
     )
+    # Main's initializer stays owner-only; the read-only Bot roster supplies its Session ID.
+    baseline_read_roles.pop("GET /api/sessions/main")
     baseline_read_roles.update({
+        "GET /api/bots": "viewer",
+        "GET /api/bots/example/avatar": "viewer",
         "GET /api/antigravity/models": "editor",
         # Viewer reaches these handlers, not the operation: link checks the caller's
         # current installation SID, subject and binding; approval also checks the
@@ -418,7 +425,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/sessions/example/messages/find": "viewer",
         "POST /api/sessions/example/reset": "editor",
     })
-    actual_read_roles = {}
+    actual_roles = {}
     owners = {
         (method, raw)
         for method, raw in endpoints
@@ -428,10 +435,10 @@ def test_complete_registered_api_management_inventory():
     for method, raw in endpoints:
         path = re.sub(r"\{[^}]+\}", "example", raw)
         minimum = http_authorization_policy(method, path).minimum_role
-        if minimum in {"viewer", "editor"}:
-            actual_read_roles[f"{method} {path}"] = minimum
+        assert minimum in {"viewer", "member", "owner"}, (method, raw, minimum)
+        actual_roles[f"{method} {path}"] = minimum
         for kind in ("personal", "organization"):
-            for role in ("owner", "member", "editor", "viewer", None):
+            for role in ("owner", "member", "viewer", None):
                 context = AuthorizationContext(
                     instance_role=role,
                     instance_kind=kind,
@@ -440,13 +447,29 @@ def test_complete_registered_api_management_inventory():
                 )
                 if role in {"owner", "member"}:
                     assert context.has_role(minimum) == (role == "owner" or (method, raw) not in _RETAINED_OWNER_ROUTES)
-                if role in {"editor", "viewer"}:
+                if role == "viewer":
                     old_minimum = baseline_read_roles.get(f"{method} {path}")
-                    expected = old_minimum == "viewer" or (old_minimum == "editor" and role == "editor")
-                    assert context.has_role(minimum) is expected, (role, method, path)
+                    assert context.has_role(minimum) is (old_minimum == "viewer"), (role, method, path)
                 if role is None:
                     assert not context.has_role(minimum), (method, raw)
-    assert actual_read_roles == baseline_read_roles
+            legacy_editor = context_from_session_payload(
+                {
+                    "sub": "legacy-editor",
+                    "vibe_instance_role": "editor",
+                    "vibe_instance_access_source": "organization_group",
+                    "vibe_instance_kind": kind,
+                    "vibe_organization_role": "owner",
+                }
+            )
+            assert legacy_editor.instance_role == "member"
+            assert legacy_editor.has_role(minimum) == ((method, raw) not in _RETAINED_OWNER_ROUTES), (
+                kind, method, path
+            )
+    expected_viewer_routes = {route for route, role in baseline_read_roles.items() if role == "viewer"}
+    historical_editor_routes = {route for route, role in baseline_read_roles.items() if role == "editor"}
+    assert {route for route, role in actual_roles.items() if role == "viewer"} == expected_viewer_routes
+    for route in historical_editor_routes:
+        assert actual_roles.get(route) == "member", route
 
 
 @pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
@@ -463,20 +486,20 @@ def test_desktop_local_enrollment_refuses_every_remote_role(management_http, rol
         assert response.get_json() == {"ok": False, "error": "direct_loopback_required"}
 
 
-@pytest.mark.parametrize("role, status", [("editor", 403), ("member", 200), ("owner", 200)])
+@pytest.mark.parametrize("role, status", [("viewer", 403), ("editor", 200), ("member", 200), ("owner", 200)])
 def test_authorize_avault_http_needs_instance_management(management_http, monkeypatch, role, status):
     started = []
     monkeypatch.setattr(api, "start_avault_authorization", lambda: started.append(True) or {"ok": True})
     request_http = management_http(role)
 
-    assert request_http("GET", "/api/vault/avault-authorization").status_code == 200
+    assert request_http("GET", "/api/vault/avault-authorization").status_code == status
     response = request_http("POST", "/api/vault/avault-authorization", payload={})
 
     assert response.status_code == status, response.get_json()
     assert started == ([True] if status == 200 else [])
 
 
-@pytest.mark.parametrize("role, status", [("editor", 403), ("member", 200), ("owner", 200)])
+@pytest.mark.parametrize("role, status", [("viewer", 403), ("editor", 200), ("member", 200), ("owner", 200)])
 def test_approve_delete_http_uses_management_authority(management_http, role, status):
     """The real HTTP path must pass remote authority to the deletion transaction."""
     from sqlalchemy import select
@@ -504,7 +527,7 @@ def test_approve_delete_http_uses_management_authority(management_http, role, st
             remaining = conn.execute(select(vault_secrets.c.name).where(vault_secrets.c.name == "DELETE_HTTP")).first()
             decided = conn.execute(select(vault_requests.c.status).where(vault_requests.c.id == pending["id"])).scalar_one()
         if status == 403:
-            assert response.get_json()["code"] == "resource_access_forbidden"
+            assert response.get_json()["error"] == "instance_access_forbidden"
             assert remaining is not None and decided == "pending"
         else:
             assert response.get_json()["removed"] is True
@@ -520,9 +543,10 @@ def test_backend_connection_native_route_preserves_management_roles(management_h
     ipc = AsyncMock(side_effect=AssertionError("no live IPC"))
     monkeypatch.setattr(api, "get_backend_connection", readiness)
     monkeypatch.setattr(internal_client, "backend_application", ipc)
+    admitted = role in {"owner", "member", "editor"}
     for name in ("claude", "codex", "opencode"):
         response = request("GET", f"/api/backend/{name}/connection")
-        if role in {"owner", "member"}:
+        if admitted:
             assert response.status_code == 200, response.get_json()
             assert response.get_json() == readiness.return_value
             assert response.headers["Cache-Control"] == "private, no-store"
@@ -532,7 +556,7 @@ def test_backend_connection_native_route_preserves_management_roles(management_h
             readiness.assert_not_awaited()
     previous_calls = readiness.await_count
     unsupported = request("GET", "/api/backend/unknown/connection")
-    assert unsupported.status_code == (400 if role in {"owner", "member"} else 401 if role is None else 403)
+    assert unsupported.status_code == (400 if admitted else 401 if role is None else 403)
     assert readiness.await_count == previous_calls
     ipc.assert_not_awaited()
 
@@ -540,25 +564,31 @@ def test_backend_connection_native_route_preserves_management_roles(management_h
 @pytest.mark.parametrize(
     "role, payload, status",
     [
-        ("editor", {"strict_approvals": True}, 403),
-        ("editor", {"unlock_window_seconds": 1800}, 403),
+        ("viewer", {"strict_approvals": True}, 403),
+        ("viewer", {"unlock_window_seconds": 1800}, 403),
+        ("viewer", {"last_grant_ttl": 1800}, 403),
+        ("viewer", {"strict_approvals": True, "unlock_window_seconds": 1800, "last_grant_ttl": 1800}, 403),
+        ("editor", {"strict_approvals": True}, 200),
+        ("editor", {"unlock_window_seconds": 1800}, 200),
         ("editor", {"last_grant_ttl": 1800}, 200),
         ("editor", {"last_grant_ttl": "one-time"}, 200),
-        ("editor", {"strict_approvals": True, "unlock_window_seconds": 1800, "last_grant_ttl": 1800}, 403),
+        ("editor", {"strict_approvals": True, "unlock_window_seconds": 1800, "last_grant_ttl": 1800}, 200),
         ("member", {"strict_approvals": True}, 200),
         ("owner", {"strict_approvals": True}, 200),
     ],
 )
 def test_vault_settings_patch_http_splits_field_authority(management_http, role, payload, status):
-    """The route remains Editor-tier, but protected settings fields require management."""
+    """Vault settings require Member (including legacy wire editor alias); Viewer gains nothing."""
     from sqlalchemy import select
     from storage import vault_service
     from storage.models import state_meta
 
     request = management_http(role)
-    before = request("GET", "/api/vault/settings")
+    owner = management_http("owner")
+    before = owner("GET", "/api/vault/settings")
     assert before.status_code == 200, before.get_json()
     before_settings = before.get_json()["settings"]
+    assert request("GET", "/api/vault/settings").status_code == status
     engine = api._vault_engine()
     try:
         with engine.connect() as conn:
@@ -571,11 +601,10 @@ def test_vault_settings_patch_http_splits_field_authority(management_http, role,
     response = request("PATCH", "/api/vault/settings", payload=payload)
     assert response.status_code == status, response.get_json()
     body = response.get_json()
-    after = request("GET", "/api/vault/settings")
+    after = owner("GET", "/api/vault/settings")
     assert after.status_code == 200, after.get_json()
     if status == 403:
-        assert body["ok"] is False
-        assert body["code"] == "resource_access_forbidden"
+        assert body["error"] == "instance_access_forbidden"
         assert after.get_json()["settings"] == before_settings
         engine = api._vault_engine()
         try:
@@ -783,7 +812,7 @@ def test_member_config_equal_protected_echo_is_valid_but_omission_cannot_reset(m
     assert V2Config.load().slack.require_bind
 
 
-@pytest.mark.parametrize("role", ["editor", "viewer"])
+@pytest.mark.parametrize("role", ["viewer"])
 def test_organization_owner_does_not_supply_instance_management(management_http, role):
     request = management_http(role, organization_role="owner")
     before = paths.get_config_path().read_bytes()
@@ -955,6 +984,7 @@ def test_remote_management_handlers_reach_only_stubbed_host_effects(management_h
     monkeypatch.setattr(cli, "_doctor", effect("doctor"))
     monkeypatch.setattr(remote_access, "apply_settings", effect("transport"))
     request = management_http(role)
+    admitted = role in {"owner", "member", "editor"}
     for method, path, payload in (
         ("GET", "/api/backend/claude/runtime", None),
         ("POST", "/api/dependencies/avault/install", {}),
@@ -963,11 +993,11 @@ def test_remote_management_handlers_reach_only_stubbed_host_effects(management_h
         ("POST", "/api/remote-access/settings", {"connector_mode": "manual"}),
     ):
         response = request(method, path, payload=payload)
-        assert response.status_code == (200 if role in {"owner", "member"} else 403), response.get_json()
-        if role in {"owner", "member"}:
+        assert response.status_code == (200 if admitted else 403), response.get_json()
+        if admitted:
             assert response.get_json()["ok"]
     assert [call[0] for call in calls] == (
-        ["runtime", "dependency", "platform", "doctor", "transport"] if role in {"owner", "member"} else []
+        ["runtime", "dependency", "platform", "doctor", "transport"] if admitted else []
     )
     if calls:
         assert calls[0][1] == ("claude", None)
@@ -1021,7 +1051,7 @@ def test_remote_member_vault_metadata_and_protected_use_boundary(management_http
             assert result["status"] == "approval_required"
             assert result.get("envelope") is None
         assert (
-            management_http("editor")(
+            management_http("viewer")(
                 "PATCH", "/api/vault/secrets/MANAGED_TEST", payload={"description": "forbidden"}
             ).status_code
             == 403

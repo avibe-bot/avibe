@@ -58,13 +58,13 @@ def exact_epoch3_graph(tmp_path, monkeypatch):
     env = graph / "env.py"
     env_source = env.read_text(encoding="utf-8")
     installed_head_expression = (
-        "ScriptDirectory.from_config(alembic_config()).get_heads()"
+        "_script_directory(alembic_config()).get_heads()"
     )
     assert installed_head_expression in env_source
     env.write_text(
         env_source.replace(
             installed_head_expression,
-            f"ScriptDirectory({str(source)!r}).get_heads()",
+            f"__import__('alembic.script', fromlist=['ScriptDirectory']).ScriptDirectory({str(source)!r}).get_heads()",
         ),
         encoding="utf-8",
     )
@@ -191,7 +191,8 @@ def test_low_space_released_home_reaches_cut_after_required_parent_backup(releas
     from vibe import runtime
 
     path = released_3210_home
-    boundary = device_boundary(ScriptDirectory.from_config(migrations.alembic_config(path)))
+    graph = ScriptDirectory.from_config(migrations.alembic_config(path))
+    boundary = device_boundary(graph)
     capacity(monkeypatch, 1)
     if request.node.callspec.params['released_3210_home'] == 'v3.2.9':
         # This positive case models a released home whose ordinary data
@@ -237,7 +238,7 @@ def test_low_space_released_home_reaches_cut_after_required_parent_backup(releas
     finally:
         runtime.release_service_instance_lock()
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.revision,)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(graph.get_current_head(),)]
         assert migrations.read_compatibility_epoch(db) == 4
         assert json.loads(db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()[0])['phase'] == 'uninspected'
     assert not list((path.parent / 'mobile').glob('baseline-*'))

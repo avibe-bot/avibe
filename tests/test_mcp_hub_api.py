@@ -149,8 +149,10 @@ def test_project_reads_require_project_access(owner, monkeypatch, tmp_path):
     client = app.test_client()
     assert [row["name"] for row in client.get(f"/api/mcp?project={project_id}").get_json()["servers"]] == ["echo"]
 
-    editor = AuthorizationContext(instance_role="editor", email="member@example.com", is_remote=True)
-    monkeypatch.setattr(ui_server, "_request_authorization_context", lambda context=None: editor)
+    # The local route admits the request; inject the Viewer only into its
+    # Project read check so this exercises the separate ACL, not the route floor.
+    viewer = AuthorizationContext(instance_role="viewer", email="viewer@example.com", is_remote=True)
+    monkeypatch.setattr(ui_server, "_request_authorization_context", lambda context=None: viewer)
     for path in (f"/api/mcp?project={project_id}", f"/api/mcp/echo?project={project_id}"):
         response = client.get(path)
         assert response.status_code == 404
@@ -185,8 +187,8 @@ def test_malformed_json_add_returns_top_level_error_without_batch_arrays(owner):
 @pytest.mark.parametrize(
     ("method", "path", "role"),
     [
-        ("GET", "/api/mcp", "editor"),
-        ("GET", "/api/mcp/echo", "editor"),
+        ("GET", "/api/mcp", "member"),
+        ("GET", "/api/mcp/echo", "member"),
         ("GET", "/api/mcp/oauth/callback", "viewer"),
         ("POST", "/api/mcp", "owner"),
         ("POST", "/api/mcp/discover", "owner"),

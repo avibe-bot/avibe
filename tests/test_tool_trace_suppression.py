@@ -31,7 +31,7 @@ from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401 -- iso
     "supported", "unverified", "bridge-proof", "epoch-one", "unmarked", "unknown-version",
     "other-backend", "uncommitted", "malformed", "missing-response", "wrong-call", "wrong-session", "wrong-scope", "wrong-platform",
 ])
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('historical_parent_writer')
 async def test_writer_requires_epoch_proof_and_exact_committed_response(engine, session, monkeypatch, case):
     store = await _store(engine)
     mark = _mark()
@@ -85,7 +85,7 @@ async def test_writer_requires_epoch_proof_and_exact_committed_response(engine, 
             assert step["status"] == "completed" and step["started_at"] is None
 
 
-@pytest.mark.usefixtures('precut_registry')
+@pytest.mark.usefixtures('historical_parent_writer')
 async def test_historical_fixture_helper_cannot_relabel_projection_data(engine, session):
     from tests.migration_helpers import downgrade_legacy_schema
 
@@ -135,19 +135,18 @@ os._exit(72)
 
 
 @pytest.mark.no_sqlite_template
-def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp_path, monkeypatch, precut_registry):
+def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp_path, monkeypatch, historical_parent_writer):
     """Model the released, verified epoch-three graph, not the candidate's proof.
 
     The additive child extends the admitted epoch-three stamp. Keeping the later
     device break in this fixture would fork the graph; the candidate itself has
     no verified predecessor for that break. This is not release-guard evidence.
     """
-    from alembic.script import ScriptDirectory
-    from pathlib import Path
+    from tests.fixtures.registry_positions import PARENT
     from storage import importer
     from tests.test_sqlite_readiness import COMPLETED, DATA_MARKER
 
-    path = precut_registry(tmp_path / "vibe.sqlite")
+    path = historical_parent_writer(tmp_path / "vibe.sqlite")
     importer.ensure_sqlite_state(db_path=path, state_dir=path.parent)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("INSERT INTO state_meta(key, value_json, updated_at) VALUES (?, ?, ?) "
@@ -155,16 +154,11 @@ def test_verified_epoch_three_keeps_no_copy_for_subsequent_additive_upgrades(tmp
                      (DATA_MARKER, json.dumps(COMPLETED), COMPLETED["updated_at"]))
     graph = tmp_path / "alembic"
     shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns("__pycache__"))
-    parent = latest_migration_revision()
-    script = ScriptDirectory.from_config(migrations.alembic_config(path))
-    ancestors = {item.revision for item in script.walk_revisions(head=parent)}
-    for item in script.walk_revisions():
-        if item.revision not in ancestors:
-            (graph / 'versions' / Path(item.path).name).unlink()
+    assert latest_migration_revision() == PARENT
     monkeypatch.setattr(migrations, 'VERIFIED_PREDECESSOR_EPOCH', 3)  # Historical proof, not SHIPS_V1.
     (graph / "versions" / "20990101_9999_additive.py").write_text(
         "from alembic import op\nrevision='20990101_9999'\n"
-        f"down_revision={parent!r}\n"
+        f"down_revision={PARENT!r}\n"
         "MIGRATION_COMPATIBILITY='additive'\n"
         "def upgrade():\n    op.create_index('ix_epoch_two_next', 'agents', ['description'], unique=False)\n"
     )

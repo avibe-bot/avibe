@@ -114,7 +114,7 @@ def test_census_refusal_logs_the_parent_observation(monkeypatch, caplog, reason)
     ('handoff_unavailable', 'from storage import device_cutover_admission as a; '
                             'a.CutoverAdmissionGuard.require_live = lambda *_: refuse()'),
 ])
-def test_storage_refusal_survives_real_worker_pipe(monkeypatch, released_device_data, caplog, why, hook):
+def test_storage_refusal_survives_real_worker_pipe(tmp_path, monkeypatch, released_device_data, caplog, why, hook):
     from contextlib import ExitStack
     import main
     from config import paths
@@ -122,7 +122,7 @@ def test_storage_refusal_survives_real_worker_pipe(monkeypatch, released_device_
     from tests.test_device_cutover_handoff import _seed_predecessor
     from tests.test_device_move_storage import _install_worker_hook
 
-    cfg = _seed_predecessor(monkeypatch, released_device_data)
+    cfg = _seed_predecessor(tmp_path, released_device_data)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     caplog.set_level('INFO', logger=handoff.__name__)
     # Exercise the actual refusal/catch in the worker, never emit the exception text.

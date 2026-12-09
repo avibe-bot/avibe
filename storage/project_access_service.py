@@ -13,7 +13,7 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_bot_session
+from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 from storage.models import (
     agent_sessions,
     project_access_bindings,
@@ -326,8 +326,6 @@ def get_effective_project_role(
     instance_role = context.instance_role
     if instance_role not in _ROLE_RANK:
         return None
-    if context.is_personal_instance and context.has_role("editor"):
-        return instance_role
     policy = get_project_policy(conn, project_id)
     if policy is None or policy["mode"] == "inherit":
         return instance_role
@@ -371,18 +369,34 @@ def get_effective_session_role(
     conn: Connection,
     context: AuthorizationContext,
     session_id: str,
+    *,
+    bot_conversation: bool = False,
 ) -> str | None:
+    if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
+        if context.can_read_instance and visible_bot_session_agent_id(conn, session_id) is not None:
+            return context.instance_role
+        return None
     project_id = get_session_project_id(conn, session_id)
     if project_id is None:
         if context.is_instance_owner:
             return "owner"
         if is_bot_session(conn, session_id):
-            # Bots are the Owner's (``docs/plans/bots.md`` D1): no other member reaches a Bot's Session.
             return None
         if context.can_manage_instance and session_exists(conn, session_id):
             return context.instance_role
         return None
     return get_effective_project_role(conn, context, project_id)
+
+
+def can_chat_session(
+    conn: Connection, context: AuthorizationContext, session_id: str, *, bot_conversation: bool = False,
+) -> bool:
+    if not context.can_chat:
+        return False
+    role = get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation)
+    if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
+        return role is not None
+    return role_allows(role, "editor")
 
 
 def get_session_project_id(conn: Connection, session_id: str) -> str | None:

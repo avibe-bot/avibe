@@ -237,10 +237,10 @@ def resolve_resource_access_context(
 def ensure_harness_definition_write(
     user_context: ResourceUserContext | Mapping[str, Any] | None = None,
 ) -> ResourceUserContext:
-    """Require Editor role for Harness definitions, independent of request origin."""
+    """Require Member role for Harness definitions, independent of request origin."""
 
     context = resolve_resource_access_context(user_context)
-    if not context.has_role("editor"):
+    if not context.has_role("member"):
         raise ResourceAccessError(HARNESS_ACCESS_FORBIDDEN_CODE)
     return context
 
@@ -265,7 +265,7 @@ def metadata_allows_harness_runtime(
         context = resource_user_context_from_metadata(metadata)
     except ResourceAccessError:
         return False
-    return bool(context is not None and context.has_role("editor"))
+    return bool(context is not None and context.has_role("member"))
 
 
 def _normalized_snapshot_email(email: str | None) -> str | None:
@@ -471,7 +471,11 @@ def _configured_show_page_instance() -> tuple[str, str] | None | object:
     return instance_id, cloud.instance_kind
 
 
-def _configured_resource_state(*, recover: bool = True) -> ConfiguredResourceState:
+def _configured_resource_state(
+    *,
+    recover: bool = True,
+    allow_missing_config: bool = False,
+) -> ConfiguredResourceState:
     """Return one typed, fail-closed read of the configured pairing state.
 
     ``UNAVAILABLE`` is intentionally distinct from a successfully read
@@ -525,9 +529,16 @@ def _configured_resource_state(*, recover: bool = True) -> ConfiguredResourceSta
         credentials = cloud.runtime_credentials()
     except FileNotFoundError:
         # The writer treats missing config as an unpaired install so pair()
-        # can redeem. Admission requires a successful read before waiving a copy.
+        # can redeem. Upgrade copy-waiver admission requires a successful read
+        # before waiving a copy; current-schema startup probing may match the
+        # writer's missing-config semantics while still refusing unreadable or
+        # corrupt config without recovery writes.
         return ConfiguredResourceState(
-            status=RESOURCE_BINDING_STATE_UNPAIRED if recover else RESOURCE_BINDING_STATE_UNAVAILABLE,
+            status=(
+                RESOURCE_BINDING_STATE_UNPAIRED
+                if (recover or allow_missing_config)
+                else RESOURCE_BINDING_STATE_UNAVAILABLE
+            ),
             instance_id=None,
             instance_kind=None,
             runtime_ready=False,
@@ -736,14 +747,22 @@ def _has_unbound_deferred_snapshots(connection: Connection | sqlite3.Connection)
     return False
 
 
-def unpaired_deferred_import_is_noop(connection: sqlite3.Connection, db_path: Path) -> bool:
+def unpaired_deferred_import_is_noop(
+    connection: sqlite3.Connection,
+    db_path: Path,
+    *,
+    allow_missing_config: bool = False,
+) -> bool:
     """An absent receipt is safe to leave absent for this startup, not a seal."""
     from config import paths
 
     try:
         return (
             db_path.resolve() == paths.get_sqlite_state_path().resolve()
-            and _configured_resource_state(recover=False).status == RESOURCE_BINDING_STATE_UNPAIRED
+            and _configured_resource_state(
+                recover=False,
+                allow_missing_config=allow_missing_config,
+            ).status == RESOURCE_BINDING_STATE_UNPAIRED
             and not _has_unbound_deferred_snapshots(connection)
         )
     except Exception:
@@ -777,7 +796,9 @@ def _migrate_deferred_metadata_value(
     if not isinstance(snapshot, Mapping):
         return None
     if member_repair_cutoff is not None:
-        # Attribute an old Member authorization snapshot, not an immutable row.
+        # Attribute an old *stored* Member authorization snapshot, not an immutable row.
+        # Do not normalize this provenance predicate: the compatibility alias
+        # must not expand the set eligible for the historical binding repair.
         # Authorization re-snapshot and timestamped lifecycle writes advance
         # updated_at; diagnostics and stable-Agent rewrites can preserve it.
         # Current lifecycle checks still apply, including soft deletion.
@@ -1472,7 +1493,7 @@ def _policy_allows(
     if resource_kind in {"skill", "vault_secret"}:
         if (
             context.is_remote
-            and context.has_role("editor")
+            and context.has_role("member")
             and (context.is_active_organization_member or context.is_personal_instance)
         ):
             return True
@@ -1512,11 +1533,11 @@ def _policy_allows_management(context: ResourceUserContext, policy: Mapping[str,
     if policy is None:
         return False
     # Skills and Vault ACL rows are retained for compatibility, but MVP runtime
-    # access and management follow the Instance Editor capability directly.
+    # access and management follow the Instance Member capability directly.
     if policy.get("resource_kind") in {"skill", "vault_secret"}:
-        return context.has_role("editor")
+        return context.has_role("member")
     return bool(
-        context.has_role("editor")
+        context.has_role("member")
         and context.subject
         and context.subject == _clean_optional_string(policy.get("owner_user_id"))
     )

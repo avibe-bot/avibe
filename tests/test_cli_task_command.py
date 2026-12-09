@@ -684,7 +684,7 @@ def test_remote_editor_task_add_persists_authorization_context(
         "AVIBE_CALLER_BACKEND": "codex",
         "AVIBE_NATIVE_SESSION_ID": "native-codex-1",
         "AVIBE_CALLER_REMOTE": "1",
-        "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps(_snapshot("editor")),
+        "AVIBE_CALLER_RESOURCE_CONTEXT": json.dumps(_snapshot("member")),
     }
 
     with (
@@ -700,7 +700,7 @@ def test_remote_editor_task_add_persists_authorization_context(
     assert "resource_user_context" not in payload["definition"]["metadata"]
     stored = scheduled_tasks.ScheduledTaskStore(store_path).list_tasks()
     assert len(stored) == 1
-    assert stored[0].metadata["resource_user_context"]["vibe_instance_role"] == "editor"
+    assert stored[0].metadata["resource_user_context"]["vibe_instance_role"] == "member"
 
 
 def test_task_add_create_per_run_scope_id_records_session_scope_metadata(tmp_path: Path, capsys, sqlite_schema_db_factory) -> None:

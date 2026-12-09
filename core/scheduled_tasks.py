@@ -8381,6 +8381,7 @@ class ScheduledTaskService:
         engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
 
         def load_pending() -> list[dict[str, Any]]:
+            self._sweep_temporary_vault_secrets(engine)
             with engine.begin() as conn:
                 # Expiry is lazy (only on request reads), so proactively expire overdue pending
                 # requests here — otherwise an unattended timed-out request would never arm its
@@ -8402,6 +8403,15 @@ class ScheduledTaskService:
                 # A callback run was enqueued into the run store; drain it promptly.
                 self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
 
+    @staticmethod
+    def _sweep_temporary_vault_secrets(engine) -> None:
+        from storage import vault_service
+
+        try:
+            vault_service.sweep_temporary_secrets(engine)
+        except Exception:
+            logger.warning("Temporary Vault secret sweep failed", exc_info=True)
+
     def _scan_vault_callback_work(
         self,
         *,
@@ -8412,6 +8422,11 @@ class ScheduledTaskService:
         from storage import vault_service
 
         engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+        # The existing runtime-work supervisor scans on startup and on its
+        # reconciliation tick, off the controller loop. Keep failures isolated
+        # from request expiry and callback recovery.
+        if cursor is None:
+            self._sweep_temporary_vault_secrets(engine)
         after = None
         if cursor:
             parts = cursor.split("\x1f", 1)
