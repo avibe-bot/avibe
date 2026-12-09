@@ -154,6 +154,11 @@ _NEW_SESSIONS_SINCE_ROWID_SQL = (
     "WHERE rowid > :snapshot_max_rowid "
     "ORDER BY rowid ASC"
 )
+_SESSION_SENTINEL_BY_ROWID_SQL = (
+    "SELECT id, created_at FROM agent_sessions NOT INDEXED "
+    "WHERE rowid = :snapshot_max_rowid"
+)
+_MAX_FORK_WATCH_REFRESHES = 3
 
 
 def validate_inactive_background_days(value: Any, *, field: str = "inactive background days") -> int:
@@ -450,9 +455,18 @@ class _SessionThinkingRule:
 
 @dataclass(frozen=True)
 class _ForkWatchState:
-    """Bounded fork-change witness captured on the read snapshot for Pass A."""
+    """Bounded fork-change witness captured on the read snapshot for Pass A.
+
+    SQLite allocates unkeyed rowids strictly above ``MAX(rowid)`` as long as
+    the highest-rowid sentinel row ``(snapshot_max_rowid, sentinel_id,
+    sentinel_created_at)`` still exists unchanged. If that sentinel is deleted
+    (enabling rowid reuse), the batch aborts without mutating and Pass A
+    refreshes the witness on an unlocked read connection.
+    """
 
     snapshot_max_rowid: int
+    sentinel_id: Optional[str]
+    sentinel_created_at: Optional[str]
     watched_children_by_ancestor: dict[str, set[str]]
 
 
@@ -625,16 +639,26 @@ def _compute_thinking_session_rules(
     indexes: set[str],
 ) -> tuple[list[_SessionThinkingRule], _ForkWatchState]:
     """Compute per-session stripping boundaries and a bounded fork-watch witness."""
-    empty_watch = _ForkWatchState(snapshot_max_rowid=0, watched_children_by_ancestor={})
+    empty_watch = _ForkWatchState(
+        snapshot_max_rowid=0,
+        sentinel_id=None,
+        sentinel_created_at=None,
+        watched_children_by_ancestor={},
+    )
     if "agent_sessions" not in tables or "messages" not in tables:
         return [], empty_watch
     open_turns = _open_turn_session_ids(conn, tables, indexes=indexes)
     has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
     has_events_table = "agent_events" in tables
 
-    snapshot_max_rowid = int(
-        conn.exec_driver_sql("SELECT COALESCE(MAX(rowid), 0) FROM agent_sessions").scalar() or 0
-    )
+    sentinel_row = conn.exec_driver_sql(
+        "SELECT rowid, id, created_at FROM agent_sessions NOT INDEXED ORDER BY rowid DESC LIMIT 1"
+    ).first()
+    if sentinel_row is None:
+        return [], empty_watch
+    snapshot_max_rowid = int(sentinel_row[0])
+    sentinel_id = str(sentinel_row[1])
+    sentinel_created_at = str(sentinel_row[2])
     session_rows = conn.execute(
         select(
             agent_sessions.c.id,
@@ -734,6 +758,8 @@ def _compute_thinking_session_rules(
             rules.append(_SessionThinkingRule(sid, strip_all=False, strip_before_seq=effective))
     return rules, _ForkWatchState(
         snapshot_max_rowid=snapshot_max_rowid,
+        sentinel_id=sentinel_id,
+        sentinel_created_at=sentinel_created_at,
         watched_children_by_ancestor=watched_children_by_ancestor,
     )
 
@@ -1159,10 +1185,16 @@ def _flush_thinking_batch(
     tables: set[str],
     indexes: set[str],
     fork_watch: _ForkWatchState,
-) -> tuple[int, int]:
-    """Re-verify eligibility under the write lock and strip thinking signatures."""
+) -> tuple[int, int, bool]:
+    """Re-verify eligibility under the write lock and strip thinking signatures.
+
+    Returns ``(modified_rows, saved_bytes, witness_invalidated)``. When the
+    max-rowid sentinel row was deleted (making rowid reuse possible), the batch
+    makes zero mutations and returns ``witness_invalidated=True`` so the caller
+    can refresh ``_ForkWatchState`` outside SQLite's write lock.
+    """
     if not batch:
-        return 0, 0
+        return 0, 0, False
     ids = [item[0] for item in batch]
     rules_by_id = {item[0]: (item[1], item[2], item[3]) for item in batch}
     batch_sids = {item[1] for item in batch}
@@ -1176,150 +1208,170 @@ def _flush_thinking_batch(
     modified = 0
     saved_bytes = 0
     ownership = True
+    witness_invalidated = False
     with engine.begin() as conn:
         reserve_write_lock(conn)
-        # 1. Re-check open turns strictly for batch sessions via partial indexes.
-        open_sessions = _open_turn_session_ids(
-            conn, tables, session_ids=batch_sids, indexes=indexes
-        )
-        running_sessions: set[str] = set()
-        still_whole_eligible: set[str] = set()
-        sess_rows = conn.execute(
-            select(
-                agent_sessions.c.id,
-                agent_sessions.c.status,
-                agent_sessions.c.visibility,
-                agent_sessions.c.agent_status,
-                agent_sessions.c.last_active_at,
-                agent_sessions.c.updated_at,
-            ).where(agent_sessions.c.id.in_(batch_sids))
-        ).mappings().all()
-        for srow in sess_rows:
-            sid_val = str(srow["id"])
-            if sid_val in open_sessions or str(srow["agent_status"] or "") == "running":
-                running_sessions.add(sid_val)
-                continue
-            if sid_val in whole_sids:
-                is_archived = str(srow["status"] or "") == "archived"
-                activity_dt = _parse_iso(srow["last_active_at"]) or _parse_iso(srow["updated_at"])
-                is_stale_bg = (
-                    str(srow["visibility"] or "") == "background"
-                    and activity_dt is not None
-                    and activity_dt < cutoff
-                )
-                if is_archived or is_stale_bg:
-                    still_whole_eligible.add(sid_val)
-
-        # 2. Bounded live-fork revalidation (O(new sessions since snapshot) +
-        # O(pre-existing fork children of batch_sids)); never scans agent_sessions.
-        candidate_fork_rows = []
-        new_sess_rows = conn.execute(
-            text(_NEW_SESSIONS_SINCE_ROWID_SQL),
-            {"snapshot_max_rowid": fork_watch.snapshot_max_rowid},
-        ).mappings().all()
-        for nrow in new_sess_rows:
-            if "fork_source_session_id" in str(nrow["metadata_json"] or ""):
-                candidate_fork_rows.append(nrow)
-        if watched_child_ids:
-            seen_ids = {str(r["id"]) for r in candidate_fork_rows}
-            remaining_watched = watched_child_ids - seen_ids
-            if remaining_watched:
-                watched_rows = conn.execute(
-                    select(
-                        agent_sessions.c.id,
-                        agent_sessions.c.status,
-                        agent_sessions.c.visibility,
-                        agent_sessions.c.agent_status,
-                        agent_sessions.c.last_active_at,
-                        agent_sessions.c.updated_at,
-                        agent_sessions.c.metadata_json,
-                    ).where(agent_sessions.c.id.in_(remaining_watched))
-                ).mappings().all()
-                candidate_fork_rows.extend(watched_rows)
-
-        live_fork_children: list[tuple[str, str]] = []
-        if candidate_fork_rows:
-            fork_child_ids = {str(r["id"]) for r in candidate_fork_rows}
-            fork_open = _open_turn_session_ids(conn, tables, session_ids=fork_child_ids, indexes=indexes)
-            for frow in candidate_fork_rows:
-                fid = str(frow["id"])
-                f_open = fid in fork_open or str(frow["agent_status"] or "") == "running"
-                if str(frow["status"] or "") == "archived" and not f_open:
+        # 0. Verify the highest-rowid sentinel row is intact (O(1) PK seek).
+        # If it was deleted or replaced, rowid reuse is possible: bail out with
+        # zero mutations and refresh the witness outside the write lock.
+        if fork_watch.snapshot_max_rowid > 0:
+            sentinel = conn.execute(
+                text(_SESSION_SENTINEL_BY_ROWID_SQL),
+                {"snapshot_max_rowid": fork_watch.snapshot_max_rowid},
+            ).first()
+            if (
+                sentinel is None
+                or str(sentinel[0]) != fork_watch.sentinel_id
+                or str(sentinel[1]) != fork_watch.sentinel_created_at
+            ):
+                witness_invalidated = True
+        if witness_invalidated:
+            if not renew_lease(conn, state.token):
+                ownership = False
+        else:
+            # 1. Re-check open turns strictly for batch sessions via partial indexes.
+            open_sessions = _open_turn_session_ids(
+                conn, tables, session_ids=batch_sids, indexes=indexes
+            )
+            running_sessions: set[str] = set()
+            still_whole_eligible: set[str] = set()
+            sess_rows = conn.execute(
+                select(
+                    agent_sessions.c.id,
+                    agent_sessions.c.status,
+                    agent_sessions.c.visibility,
+                    agent_sessions.c.agent_status,
+                    agent_sessions.c.last_active_at,
+                    agent_sessions.c.updated_at,
+                ).where(agent_sessions.c.id.in_(batch_sids))
+            ).mappings().all()
+            for srow in sess_rows:
+                sid_val = str(srow["id"])
+                if sid_val in open_sessions or str(srow["agent_status"] or "") == "running":
+                    running_sessions.add(sid_val)
                     continue
-                f_act = _parse_iso(frow["last_active_at"]) or _parse_iso(frow["updated_at"])
-                f_stale_bg = (
-                    str(frow["visibility"] or "") == "background"
-                    and not f_open
-                    and f_act is not None
-                    and f_act < cutoff
-                )
-                if not f_stale_bg:
-                    live_fork_children.append((fid, str(frow["metadata_json"] or "")))
-        tx_ancestor_caps = (
-            _protect_live_fork_ancestors(
-                conn,
-                live_fork_children=live_fork_children,
-                compaction_floors={},
-                has_compaction_index=has_compaction_index,
-                has_events_table=has_events_table,
-                target_ancestors=batch_sids,
-            )
-            if live_fork_children
-            else {}
-        )
+                if sid_val in whole_sids:
+                    is_archived = str(srow["status"] or "") == "archived"
+                    activity_dt = _parse_iso(srow["last_active_at"]) or _parse_iso(srow["updated_at"])
+                    is_stale_bg = (
+                        str(srow["visibility"] or "") == "background"
+                        and activity_dt is not None
+                        and activity_dt < cutoff
+                    )
+                    if is_archived or is_stale_bg:
+                        still_whole_eligible.add(sid_val)
 
-        # 3. Re-verify clean compaction floor for compacted sessions in this batch.
-        tx_compaction_floors: dict[str, Optional[int]] = {}
-        for sid_val in compacted_sids:
-            if sid_val in running_sessions:
-                tx_compaction_floors[sid_val] = None
-                continue
-            tx_compaction_floors[sid_val] = (
-                _latest_clean_compaction_floor(conn, sid_val, has_compaction_index=has_compaction_index)
-                if has_events_table
-                else None
-            )
+            # 2. Bounded live-fork revalidation (O(new sessions since snapshot) +
+            # O(pre-existing fork children of batch_sids)); never scans agent_sessions.
+            candidate_fork_rows = []
+            new_sess_rows = conn.execute(
+                text(_NEW_SESSIONS_SINCE_ROWID_SQL),
+                {"snapshot_max_rowid": fork_watch.snapshot_max_rowid},
+            ).mappings().all()
+            for nrow in new_sess_rows:
+                if "fork_source_session_id" in str(nrow["metadata_json"] or ""):
+                    candidate_fork_rows.append(nrow)
+            if watched_child_ids:
+                seen_ids = {str(r["id"]) for r in candidate_fork_rows}
+                remaining_watched = watched_child_ids - seen_ids
+                if remaining_watched:
+                    watched_rows = conn.execute(
+                        select(
+                            agent_sessions.c.id,
+                            agent_sessions.c.status,
+                            agent_sessions.c.visibility,
+                            agent_sessions.c.agent_status,
+                            agent_sessions.c.last_active_at,
+                            agent_sessions.c.updated_at,
+                            agent_sessions.c.metadata_json,
+                        ).where(agent_sessions.c.id.in_(remaining_watched))
+                    ).mappings().all()
+                    candidate_fork_rows.extend(watched_rows)
 
-        rows = conn.execute(
-            select(messages.c.id, messages.c.session_id, messages.c.context_seq, messages.c.content_json).where(
-                messages.c.id.in_(ids)
-            )
-        ).all()
-        for row_id, sid, ctx_seq, content_json in rows:
-            expected_sid, strip_all, strip_before = rules_by_id[str(row_id)]
-            if str(sid or "") != expected_sid or expected_sid in running_sessions:
-                continue
-            cap = tx_ancestor_caps.get(expected_sid)
-            if strip_all:
-                if expected_sid not in still_whole_eligible:
-                    continue
-                if cap is not None:
-                    if ctx_seq is None or int(ctx_seq) >= cap:
+            live_fork_children: list[tuple[str, str]] = []
+            if candidate_fork_rows:
+                fork_child_ids = {str(r["id"]) for r in candidate_fork_rows}
+                fork_open = _open_turn_session_ids(conn, tables, session_ids=fork_child_ids, indexes=indexes)
+                for frow in candidate_fork_rows:
+                    fid = str(frow["id"])
+                    f_open = fid in fork_open or str(frow["agent_status"] or "") == "running"
+                    if str(frow["status"] or "") == "archived" and not f_open:
                         continue
-            else:
-                fresh_floor = tx_compaction_floors.get(expected_sid)
-                if fresh_floor is None or strip_before is None:
-                    continue
-                effective_floor = min(strip_before, fresh_floor)
-                if cap is not None:
-                    effective_floor = min(effective_floor, cap)
-                if ctx_seq is None or int(ctx_seq) >= effective_floor:
-                    continue
-            stripped = _strip_thinking_signatures_from_json(str(content_json))
-            if stripped is None:
-                continue
-            new_json, delta = stripped
-            conn.execute(
-                messages.update().where(messages.c.id == row_id).values(content_json=new_json)
+                    f_act = _parse_iso(frow["last_active_at"]) or _parse_iso(frow["updated_at"])
+                    f_stale_bg = (
+                        str(frow["visibility"] or "") == "background"
+                        and not f_open
+                        and f_act is not None
+                        and f_act < cutoff
+                    )
+                    if not f_stale_bg:
+                        live_fork_children.append((fid, str(frow["metadata_json"] or "")))
+            tx_ancestor_caps = (
+                _protect_live_fork_ancestors(
+                    conn,
+                    live_fork_children=live_fork_children,
+                    compaction_floors={},
+                    has_compaction_index=has_compaction_index,
+                    has_events_table=has_events_table,
+                    target_ancestors=batch_sids,
+                )
+                if live_fork_children
+                else {}
             )
-            modified += 1
-            saved_bytes += delta
-        if not renew_lease(conn, state.token):
-            ownership = False
-    state.batches += 1
+
+            # 3. Re-verify clean compaction floor for compacted sessions in this batch.
+            tx_compaction_floors: dict[str, Optional[int]] = {}
+            for sid_val in compacted_sids:
+                if sid_val in running_sessions:
+                    tx_compaction_floors[sid_val] = None
+                    continue
+                tx_compaction_floors[sid_val] = (
+                    _latest_clean_compaction_floor(conn, sid_val, has_compaction_index=has_compaction_index)
+                    if has_events_table
+                    else None
+                )
+
+            rows = conn.execute(
+                select(messages.c.id, messages.c.session_id, messages.c.context_seq, messages.c.content_json).where(
+                    messages.c.id.in_(ids)
+                )
+            ).all()
+            for row_id, sid, ctx_seq, content_json in rows:
+                expected_sid, strip_all, strip_before = rules_by_id[str(row_id)]
+                if str(sid or "") != expected_sid or expected_sid in running_sessions:
+                    continue
+                cap = tx_ancestor_caps.get(expected_sid)
+                if strip_all:
+                    if expected_sid not in still_whole_eligible:
+                        continue
+                    if cap is not None:
+                        if ctx_seq is None or int(ctx_seq) >= cap:
+                            continue
+                else:
+                    fresh_floor = tx_compaction_floors.get(expected_sid)
+                    if fresh_floor is None or strip_before is None:
+                        continue
+                    effective_floor = min(strip_before, fresh_floor)
+                    if cap is not None:
+                        effective_floor = min(effective_floor, cap)
+                    if ctx_seq is None or int(ctx_seq) >= effective_floor:
+                        continue
+                stripped = _strip_thinking_signatures_from_json(str(content_json))
+                if stripped is None:
+                    continue
+                new_json, delta = stripped
+                conn.execute(
+                    messages.update().where(messages.c.id == row_id).values(content_json=new_json)
+                )
+                modified += 1
+                saved_bytes += delta
+            if not renew_lease(conn, state.token):
+                ownership = False
+    if not witness_invalidated:
+        state.batches += 1
     if not ownership:
         state.lease_lost = True
-    return modified, saved_bytes
+    return modified, saved_bytes, witness_invalidated
 
 
 def _fetch_thinking_chunk(
@@ -1376,57 +1428,72 @@ def _run_pass_a_thinking(
 ) -> dict[str, int]:
     modified_rows = 0
     saved_bytes = 0
-    pending: list[tuple[str, str, bool, Optional[int]]] = []
-    for rule in rules:
-        if state.stop_requested():
-            break
-        last_created = ""
-        last_id = ""
-        last_seq = -1
-        while not state.stop_requested():
-            with engine.connect() as read_conn:
-                chunk, last_created, last_id, last_seq, done = _fetch_thinking_chunk(
-                    read_conn,
-                    rule,
-                    last_created=last_created,
-                    last_id=last_id,
-                    last_seq=last_seq,
-                )
-            for row_id, content_json in chunk:
-                if state.stop_requested():
-                    break
-                if _strip_thinking_signatures_from_json(content_json) is None:
-                    continue
-                pending.append((row_id, rule.session_id, rule.strip_all, rule.strip_before_seq))
-                if len(pending) >= state.batch_rows:
-                    m, s = _flush_thinking_batch(
-                        engine,
-                        pending,
-                        state,
-                        cutoff=cutoff,
-                        tables=tables,
-                        indexes=indexes,
-                        fork_watch=fork_watch,
-                    )
-                    modified_rows += m
-                    saved_bytes += s
-                    pending = []
-                    if state.stop_requested():
-                        break
-            if done:
+    refreshes = 0
+    current_rules = rules
+    current_watch = fork_watch
+    while not state.stop_requested():
+        witness_invalidated = False
+        pending: list[tuple[str, str, bool, Optional[int]]] = []
+        for rule in current_rules:
+            if state.stop_requested() or witness_invalidated:
                 break
-    if pending and not state.stop_requested():
-        m, s = _flush_thinking_batch(
-            engine,
-            pending,
-            state,
-            cutoff=cutoff,
-            tables=tables,
-            indexes=indexes,
-            fork_watch=fork_watch,
-        )
-        modified_rows += m
-        saved_bytes += s
+            last_created = ""
+            last_id = ""
+            last_seq = -1
+            while not state.stop_requested() and not witness_invalidated:
+                with engine.connect() as read_conn:
+                    chunk, last_created, last_id, last_seq, done = _fetch_thinking_chunk(
+                        read_conn,
+                        rule,
+                        last_created=last_created,
+                        last_id=last_id,
+                        last_seq=last_seq,
+                    )
+                for row_id, content_json in chunk:
+                    if state.stop_requested() or witness_invalidated:
+                        break
+                    if _strip_thinking_signatures_from_json(content_json) is None:
+                        continue
+                    pending.append((row_id, rule.session_id, rule.strip_all, rule.strip_before_seq))
+                    if len(pending) >= state.batch_rows:
+                        m, s, witness_invalidated = _flush_thinking_batch(
+                            engine,
+                            pending,
+                            state,
+                            cutoff=cutoff,
+                            tables=tables,
+                            indexes=indexes,
+                            fork_watch=current_watch,
+                        )
+                        modified_rows += m
+                        saved_bytes += s
+                        pending = []
+                        if state.stop_requested() or witness_invalidated:
+                            break
+                if done:
+                    break
+        if pending and not state.stop_requested() and not witness_invalidated:
+            m, s, witness_invalidated = _flush_thinking_batch(
+                engine,
+                pending,
+                state,
+                cutoff=cutoff,
+                tables=tables,
+                indexes=indexes,
+                fork_watch=current_watch,
+            )
+            modified_rows += m
+            saved_bytes += s
+        if not witness_invalidated or state.stop_requested():
+            break
+        refreshes += 1
+        if refreshes > _MAX_FORK_WATCH_REFRESHES:
+            break
+        # Refresh rules and fork witness on an unlocked read snapshot.
+        with engine.connect() as read_conn:
+            current_rules, current_watch = _compute_thinking_session_rules(
+                read_conn, cutoff=cutoff, tables=tables, indexes=indexes
+            )
     return {"modified_rows": modified_rows, "saved_bytes": saved_bytes}
 
 

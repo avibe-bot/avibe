@@ -1045,7 +1045,7 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
 
     assert token is not None
     state = sqlite_slimming._RunState(batch_rows=10, max_batches=None, token=token, cancel_event=None)
-    m, s = sqlite_slimming._flush_thinking_batch(
+    m, s, invalidated = sqlite_slimming._flush_thinking_batch(
         engine,
         [
             ("m_mid_fork", "ses_mid_fork", True, None),
@@ -1060,7 +1060,7 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
     )
     with engine.begin() as conn:
         sqlite_slimming.release_lease(conn, token)
-    assert (m, s) == (0, 0)
+    assert (m, s, invalidated) == (0, 0, False)
 
     # All 4 rows must still retain their thinking signatures.
     with engine.connect() as conn:
@@ -1069,6 +1069,103 @@ def test_pass_a_toctou_mid_run_fork_invalidated_compaction_and_fail_closed_ances
             parsed = message_from_dict(json.loads(raw)["model"]["message"])
             tbs = [b for b in parsed.content if isinstance(b, ThinkingBlock)]
             assert tbs[0].signature is not None, mid
+
+
+def test_pass_a_detects_max_rowid_deletion_and_rowid_reuse_by_new_fork(slim_db) -> None:
+    engine, _ = slim_db
+    stale_at = _NOW - timedelta(days=45)
+    recent_at = _NOW - timedelta(days=1)
+
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_target_bg", status="active", visibility="background", last_active_at=stale_at)
+        _insert_message(
+            conn,
+            "m_target_bg",
+            "ses_target_bg",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="SIG_TARGET_BG_" + "t" * 300),
+        )
+        _insert_session(conn, "ses_unrelated_arch", status="archived", visibility="foreground", last_active_at=stale_at)
+        _insert_message(
+            conn,
+            "m_unrelated_arch",
+            "ses_unrelated_arch",
+            context_seq=1,
+            content_json=_response_content_json(thinking_sig="SIG_UNRELATED_" + "u" * 300),
+        )
+        # Inserted last -> holds the highest rowid sentinel in agent_sessions.
+        _insert_session(conn, "ses_highest_ephemeral", status="active", visibility="foreground", last_active_at=recent_at)
+
+    with engine.connect() as conn:
+        tables = sqlite_slimming._existing_tables(conn)
+        indexes = sqlite_slimming._existing_indexes(conn)
+        rules, stale_watch = sqlite_slimming._compute_thinking_session_rules(
+            conn, cutoff=_NOW - timedelta(days=30), tables=tables, indexes=indexes
+        )
+    assert stale_watch.sentinel_id == "ses_highest_ephemeral"
+
+    # Physically delete the highest-rowid session, then insert a live fork of ses_target_bg:
+    # SQLite reuses the deleted maximum rowid (<= snapshot_max_rowid)!
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.delete().where(agent_sessions.c.id == "ses_highest_ephemeral"))
+        _insert_session(
+            conn,
+            "ses_reused_fork_child",
+            status="active",
+            visibility="foreground",
+            last_active_at=recent_at,
+            metadata={"fork_source_session_id": "ses_target_bg", "fork_source_context_seq": 2},
+        )
+        reused_rowid = int(
+            conn.exec_driver_sql(
+                "SELECT rowid FROM agent_sessions WHERE id = 'ses_reused_fork_child'"
+            ).scalar_one()
+        )
+        assert reused_rowid <= stale_watch.snapshot_max_rowid
+        token = sqlite_slimming.try_acquire_lease(conn, now=_NOW)
+
+    assert token is not None
+    state = sqlite_slimming._RunState(batch_rows=10, max_batches=None, token=token, cancel_event=None)
+    # 1. Direct batch flush detects sentinel loss with 0 mutations and reports invalidated=True.
+    m, s, invalidated = sqlite_slimming._flush_thinking_batch(
+        engine,
+        [("m_target_bg", "ses_target_bg", True, None)],
+        state,
+        cutoff=_NOW - timedelta(days=30),
+        tables=tables,
+        indexes=indexes,
+        fork_watch=stale_watch,
+    )
+    assert (m, s, invalidated) == (0, 0, True)
+
+    # 2. Full _run_pass_a_thinking starting from stale_watch refreshes outside the write lock,
+    # preserves ses_target_bg (now protected by ses_reused_fork_child), and strips ses_unrelated_arch.
+    res = sqlite_slimming._run_pass_a_thinking(
+        engine,
+        rules,
+        state,
+        cutoff=_NOW - timedelta(days=30),
+        tables=tables,
+        indexes=indexes,
+        fork_watch=stale_watch,
+    )
+    with engine.begin() as conn:
+        sqlite_slimming.release_lease(conn, token)
+    assert res["modified_rows"] == 1
+    with engine.connect() as conn:
+        target_raw = conn.execute(select(messages.c.content_json).where(messages.c.id == "m_target_bg")).scalar_one()
+        target_tbs = [
+            b for b in message_from_dict(json.loads(target_raw)["model"]["message"]).content
+            if isinstance(b, ThinkingBlock)
+        ]
+        assert target_tbs[0].signature is not None
+
+        unrel_raw = conn.execute(select(messages.c.content_json).where(messages.c.id == "m_unrelated_arch")).scalar_one()
+        unrel_tbs = [
+            b for b in message_from_dict(json.loads(unrel_raw)["model"]["message"]).content
+            if isinstance(b, ThinkingBlock)
+        ]
+        assert unrel_tbs[0].signature is None
 
 
 def test_pass_b2_skips_non_shrinking_empty_catalogs_and_rejects_nan() -> None:
@@ -1183,6 +1280,16 @@ def test_incremental_vacuum_steps_full_page_budget_and_scale_query_plans(slim_db
         ]
         assert any("INTEGER PRIMARY KEY (rowid>?)" in step for step in new_sessions_plan), new_sessions_plan
         assert not any("TEMP B-TREE" in step for step in new_sessions_plan), new_sessions_plan
+
+        sentinel_plan = [
+            str(row[3])
+            for row in conn.execute(
+                text("EXPLAIN QUERY PLAN " + sqlite_slimming._SESSION_SENTINEL_BY_ROWID_SQL),
+                {"snapshot_max_rowid": 10},
+            ).fetchall()
+        ]
+        assert any("INTEGER PRIMARY KEY (rowid=?)" in step for step in sentinel_plan), sentinel_plan
+        assert not any("TEMP B-TREE" in step for step in sentinel_plan), sentinel_plan
 
     # Verify Pass B3 SQL skips already-ref'd vault_audit rows directly in SQL.
     with engine.begin() as conn:
