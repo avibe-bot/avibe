@@ -62,57 +62,124 @@ def test_compact_cohorts_fail_closed_on_reader_loss(fresh_paired_home, monkeypat
         leg.run('return', home)
 
 
-def test_compact_round_trip_refusal_never_runs_fallback_writes(tmp_path, monkeypatch):
+def _rc9():
+    return {'tag': 'gh-v3.2.12rc9', 'digest': 'sha256:810dde810219e3fd620ee4511da5ef06702e563fc550803b02f271fe13b5aa6d',
+            'name': 'avibe_os-3.2.12rc9-py3-none-any.whl', 'release_id': 17, 'asset_id': 23}
+
+
+@pytest.mark.parametrize(('failure', 'expected'), [('admit history', 'did not refuse epoch 4'),
+    ('mutation', 'changed compact home'), ('opener', 'refused compact fall-back'), ('service', 'service refused'),
+    (None, None)])
+def test_compact_round_trip_stops_at_first_failed_open(tmp_path, monkeypatch, failure, expected):
     work, home = tmp_path, tmp_path / 'new-home'
     seeds = {key: {'version': version, 'storage': str(work / name / 'storage/__init__.py'), 'revision': 'head'}
              for key, version, name in [('history', '3.2.11', 'history'), ('profile', '3.2.13', 'candidate')]}
-    (work / 'bootstrap.json').write_text(json.dumps({'predecessor': {'tag': 'v3.2.12'}, 'seed': seeds,
+    (work / 'bootstrap.json').write_text(json.dumps({'predecessor': _rc9(), 'compact_middle': _rc9(), 'seed': seeds,
         'history_wheel': {'tag': 'v3.2.11'}, 'history_venv': 'history'}))
     order = []
     def probe(p, action, root):
         role = p.parent.parent.name
         order.append((role, action))
-        version = {'venv': '3.2.12', 'history': '3.2.11', 'candidate': '3.2.13'}[role]
+        version = {'venv': '3.2.12rc9', 'history': '3.2.11', 'candidate': '3.2.13'}[role]
         identity = {'storage': str(p.parent.parent / 'storage/__init__.py'), 'version': version}
         if action == 'epoch3-prepare':
             (root / 'state/mobile').mkdir(parents=True)
             (root / 'state/vibe.sqlite').touch()
             (root / 'state/mobile/mobile.sqlite3').touch()
+        if action == 'open-read-only':
+            if failure == 'mutation':
+                (root / 'state/backups').mkdir()
+                (root / 'state/backups/new').touch()
+            return {**identity, 'refused': failure != 'admit history', 'reason': 'unsupported compatibility_epoch 4; test'}
+        if action == 'compact-roundtrip-return':
+            (root / 'compact-cohorts.json').write_text('["session", {}]')
         if action.startswith('compact-roundtrip-'):
             return {**identity, 'stage': action, 'verdict': 'passed'}
-        return {**identity, 'parent': 'parent', 'revision': 'head', 'epoch': 4, 'pairing': {}, 'refused': True}
+        return {**identity, 'parent': 'parent', 'revision': 'middle-head' if role == 'venv' else 'head',
+                'epoch': 4, 'pairing': {}, 'refused': failure == 'opener' and role == 'venv'}
     monkeypatch.setattr(contract, 'run_probe', probe)
     monkeypatch.setattr(contract, '_require_position', lambda *a: None)
     def ready(p, *args, **kwargs):
         role = p.parent.parent.name
         order.append((role, 'service'))
-        return {'version': '3.2.12' if role == 'venv' else '3.2.13', 'storage': str(p.parent.parent / 'storage/__init__.py')}
+        if ('venv', 'open') in order and role == 'venv':
+            assert kwargs['expected_position'] == ('head', 4)  # candidate stamp, NOT middle-head
+            if failure == 'service':
+                raise RuntimeError('service refused')
+        return {'version': '3.2.12rc9' if role == 'venv' else '3.2.13', 'storage': str(p.parent.parent / 'storage/__init__.py')}
     monkeypatch.setattr(contract, '_start_installed_service', ready)
-    with pytest.raises(RuntimeError, match='3.2.12 refused compact fall-back'):
-        contract._verify_compact_fallback(work, home)
-    assert [(r, a) for r, a in order if a in ('service', 'open') or a.startswith('compact-roundtrip-')] == [
-        ('history', 'compact-roundtrip-history'), ('venv', 'service'), ('venv', 'compact-roundtrip-before'),
-        ('candidate', 'service'), ('candidate', 'compact-roundtrip-short'), ('venv', 'open')]
+    if failure:
+        with pytest.raises(RuntimeError, match=expected):
+            contract._verify_compact_fallback(work, home)
+    else:
+        assert contract._verify_compact_fallback(work, home)['wheel'] == _rc9()
+    chain = [('history', 'compact-roundtrip-history'), ('venv', 'service'), ('venv', 'compact-roundtrip-before'),
+        ('candidate', 'service'), ('candidate', 'compact-roundtrip-short'), ('history', 'open-read-only'),
+        ('venv', 'open'), ('venv', 'service'), ('venv', 'compact-roundtrip-read'), ('venv', 'compact-roundtrip-after'),
+        ('candidate', 'open'), ('candidate', 'compact-roundtrip-return')]
+    stop = {'admit history': 6, 'mutation': 6, 'opener': 7, 'service': 8, None: len(chain)}[failure]
+    assert [(r, a) for r, a in order if a in ('service', 'open', 'open-read-only') or a.startswith('compact-roundtrip-')] == chain[:stop]
 
 
-def test_compact_report_requires_exact_head_and_stable_wheel(tmp_path, capsys):
+@pytest.mark.parametrize('tag', ['', 'gh-v3.2.12rc10', 'v3.2.13'])
+def test_compact_report_requires_exact_head_and_published_wheel(tmp_path, capsys, tag):
     from scripts.sqlite_compact_roundtrip import report
 
-    path, head, tag = tmp_path / 'result.json', 'a' * 40, 'v3.2.13'
-    report(path, head, '')
-    assert 'NOT PROVED' in capsys.readouterr().out
-    with pytest.raises(RuntimeError, match='strict failure'):
+    path, head = tmp_path / 'result.json', 'a' * 40
+    with pytest.raises(RuntimeError, match='no completed real-wheel receipt'):
         report(path, head, tag)
-    wheel = {'tag': 'v3.2.12', 'digest': 'sha256:' + 'b' * 64, 'name': 'avibe_os-3.2.12-py3-none-any.whl'}
-    for result in [{'status': 'not proved', 'head': head}, {'status': 'passed', 'head': 'c' * 40, 'wheel': wheel},
-                   {'status': 'passed', 'head': head, 'wheel': {**wheel, 'tag': 'v3.2.11'}},
-                   {'status': 'passed', 'head': head, 'wheel': {**wheel, 'digest': ''}}]:
-        path.write_text(json.dumps(result))
-        with pytest.raises(RuntimeError, match='strict failure'):
+    wheel = _rc9()
+    good = {'status': 'passed', 'head': head, 'wheel': wheel, 'predecessor': 'v3.2.11', 'history_refusal': 'v3.2.11'}
+    for delta in [{'status': 'not proved'}, {'head': 'c' * 40}, {'history_refusal': None},
+                  {'wheel': {**wheel, 'tag': 'gh-v3.2.12rc8'}}, {'wheel': {**wheel, 'digest': 'sha256:' + 'b' * 64}},
+                  {'wheel': {**wheel, 'name': 'avibe_os-3.2.12rc8-py3-none-any.whl'}}]:
+        path.write_text(json.dumps({**good, **delta}))
+        with pytest.raises(RuntimeError):
             report(path, head, tag)
-    path.write_text(json.dumps({'status': 'passed', 'head': head, 'wheel': wheel}))
+    path.write_text(json.dumps(good))
     report(path, head, tag)
     assert f'passed; head={head}' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('case', ['reuse', 'history predecessor', 'newer predecessor', 'replaced asset', 'stable',
+    'both missing', 'wrong tag', 'wrong digest', 'wrong name', 'stable unavailable'])
+def test_compact_bootstrap_selects_and_installs_only_authenticated_middle(tmp_path, monkeypatch, case):
+    middle = _rc9()
+    predecessor = {**middle, 'tag': {'history predecessor': 'v3.2.11', 'newer predecessor': 'gh-v3.2.12rc10'}.get(case, middle['tag'])}
+    if case == 'replaced asset':
+        predecessor['asset_id'] += 1
+    if case == 'stable':
+        middle.update(tag='v3.2.12', name='avibe_os-3.2.12-py3-none-any.whl', digest='sha256:' + 'b' * 64)
+    release = _release(middle['tag'], 'published', prerelease=case != 'stable', id=17,
+                       assets=[{'name': middle['name'], 'id': 23, 'digest': middle['digest']}])
+    if case == 'wrong tag':
+        release['tag_name'] = 'gh-v3.2.12rc8'
+    if case == 'wrong name':
+        release['assets'][0]['name'] = 'other.whl'
+    if case == 'wrong digest':
+        release['assets'][0]['digest'] = 'sha256:' + '1' * 64
+    lookups, installs = [], []
+    def lookup(repo, tail):
+        lookups.append(tail)
+        if case == 'both missing' or (tail == '/tags/v3.2.12' and case != 'stable'):
+            raise HTTPError('url', 503 if case == 'stable unavailable' else 404, 'lookup failed', None, None)
+        return release, ''
+    monkeypatch.setattr(contract, '_github_releases', lookup)
+    def download(repo, selected, work, *, role):
+        assert selected == release and role == 'compact-middle'
+        return work / middle['name'], contract._published_wheel_identity(selected, role)
+    monkeypatch.setattr(contract, '_published_wheel', download)
+    monkeypatch.setattr(contract, '_install_wheel', lambda path, env: installs.append((path.name, env.name)))
+    if case in ('both missing', 'stable unavailable'):
+        with pytest.raises(HTTPError):
+            contract._install_compact_middle('test/repo', tmp_path, predecessor)
+    elif case.startswith('wrong') or case == 'replaced asset':
+        with pytest.raises(RuntimeError):
+            contract._install_compact_middle('test/repo', tmp_path, predecessor)
+    else:
+        assert contract._install_compact_middle('test/repo', tmp_path, predecessor) == middle
+    assert lookups == ['/tags/v3.2.12'] + ([] if case in ('stable', 'stable unavailable') else ['/tags/gh-v3.2.12rc9'])
+    assert installs == ([(middle['name'], 'compact-middle')] if case in ('stable', 'history predecessor', 'newer predecessor') else [])
 
 
 def test_bounded_candidate_build_copy_retains_wheel_inputs(tmp_path):

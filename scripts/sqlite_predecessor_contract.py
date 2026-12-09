@@ -38,6 +38,9 @@ FUTURE_REVISION = "20991231_9999"
 BULK_MESSAGES = 1152
 BULK_BATCH = 32
 BULK_TEXT = 'synthetic release proof. ' * 7000
+COMPACT_RC_TAG = 'gh-v3.2.12rc9'
+COMPACT_RC_WHEEL = 'avibe_os-3.2.12rc9-py3-none-any.whl'
+COMPACT_RC_DIGEST = 'sha256:810dde810219e3fd620ee4511da5ef06702e563fc550803b02f271fe13b5aa6d'
 COMPACT_HISTORY_TAG = 'v3.2.11'
 ADDITIVE_WRITER_TAG = 'v3.2.9'
 REGISTRY_WAL = 'state/vibe.sqlite-wal'
@@ -1274,27 +1277,70 @@ def _install_wheel(wheel: Path, venv: Path) -> Path:
     return python
 
 
+def _compact_middle_version(wheel: dict) -> str:
+    if (wheel.get('tag'), wheel.get('name'), wheel.get('digest')) == (COMPACT_RC_TAG, COMPACT_RC_WHEEL, COMPACT_RC_DIGEST):
+        return '3.2.12rc9'
+    if (wheel.get('tag') == STRICT_PREDECESSOR and wheel.get('name') == 'avibe_os-3.2.12-py3-none-any.whl'
+            and re.fullmatch(r'sha256:[0-9a-f]{64}', wheel.get('digest') or '')):
+        return '3.2.12'
+    raise RuntimeError('Wrong published compact middle wheel: ' + str(wheel))
+
+
+def _compact_middle_release(repo: str) -> dict:
+    stable = _published_3212(repo)
+    if stable is not None:
+        return stable
+    release, _ = _github_releases(repo, f'/tags/{COMPACT_RC_TAG}')
+    if (release.get('tag_name') != COMPACT_RC_TAG or not release.get('published_at')
+            or release.get('draft') is not False or release.get('prerelease') is not True):
+        raise RuntimeError(f'Compact fall-back requires the published {COMPACT_RC_TAG} prerelease')
+    return release
+
+
+def _compact_middle_env(middle: dict, predecessor: dict) -> str:
+    _compact_middle_version(middle)
+    if middle['tag'] != predecessor['tag']:
+        return 'compact-middle'
+    if middle != predecessor:
+        raise RuntimeError('Published compact middle differs from installed predecessor wheel')
+    return 'venv'
+
+
+def _install_compact_middle(repo: str, work: Path, predecessor: dict) -> dict:
+    release = _compact_middle_release(repo)
+    middle = _published_wheel_identity(release, 'compact-middle')
+    env = _compact_middle_env(middle, predecessor)
+    if env != 'venv':
+        path, installed = _published_wheel(repo, release, work, role='compact-middle')
+        if installed != middle:
+            raise RuntimeError('Compact middle wheel changed before installation')
+        _install_wheel(path, work / env)
+    return middle
+
+
 def _verify_compact_fallback(work: Path, home: Path) -> dict:
-    """Only the strict stable chain qualifies. No preview verdict or publisher switch."""
+    """On a fresh home, require the released middle to serve the actual candidate stamp."""
     record = json.loads((work / 'bootstrap.json').read_text())
-    wheel = record['predecessor']
-    if wheel['tag'] != STRICT_PREDECESSOR or record['history_wheel']['tag'] != COMPACT_HISTORY_TAG:
+    wheel = record['compact_middle']
+    middle_env = _compact_middle_env(wheel, record['predecessor'])
+    if record['history_wheel']['tag'] != COMPACT_HISTORY_TAG:
         raise RuntimeError('Wrong published wheels for compact fall-back')
     home.mkdir(exist_ok=False)
     (home / 'proof-id').write_text(uuid4().hex)
     db = home / 'state/vibe.sqlite'
-    history, stable, candidate = (work / v / 'bin/python' for v in (record['history_venv'], 'venv', 'candidate'))
-    profiles = {p: run_probe(p, 'contract-profile', home) for p in (history, stable, candidate)}
+    history, middle, candidate = (work / v / 'bin/python' for v in (record['history_venv'], middle_env, 'candidate'))
+    profiles = {p: run_probe(p, 'contract-profile', home) for p in (history, middle, candidate)}
     for p, profile in profiles.items():
         if not Path(profile['storage']).is_relative_to(p.parent.parent):
             raise RuntimeError(f'Wrong installed compact proof interpreter: {p}')
-    if (profiles[history]['version'], profiles[stable]['version']) != ('3.2.11', '3.2.12'):
-        raise RuntimeError('Compact proof requires the actual stable history and fall-back packages')
+    if (profiles[history]['version'], profiles[middle]['version']) != ('3.2.11', _compact_middle_version(wheel)):
+        raise RuntimeError('Compact proof requires the actual published history and middle packages')
     for role, p in [('history', history), ('profile', candidate)]:
         if any(profiles[p].get(k) != record['seed'][role].get(k) for k in ('version', 'storage', 'revision')):
             raise RuntimeError('Compact proof must reuse the installed wheel from the crossed proof')
     print(json.dumps({'compact_home': str(home), 'installed_history': profiles[history],
-                      'installed_stable': profiles[stable], 'installed_candidate': profiles[candidate]}), flush=True)
+                      'predecessor': record['predecessor']['tag'], 'middle_wheel': wheel,
+                      'installed_middle': profiles[middle], 'installed_candidate': profiles[candidate]}), flush=True)
 
     def probe(p, action):
         return _cut_probe(action, p, profiles[p], home)
@@ -1304,23 +1350,36 @@ def _verify_compact_fallback(work: Path, home: Path) -> dict:
     pairing = probe(history, 'seed-pairing')['pairing']
     probe(history, 'seed-phone')
     probe(history, 'compact-roundtrip-history')
-    _require_position(db, profiles[stable]['parent'], 3)
+    _require_position(db, profiles[middle]['parent'], 3)
     inodes = {role: [p.stat().st_dev, p.stat().st_ino] for role, p in (
         ('main', db), ('private', home / 'state/mobile/mobile.sqlite3'))}
-    for p, action in ((stable, 'before'), (candidate, 'short')):
-        head = (profiles[p]['revision'], profiles[p]['epoch'])
-        if head[1] != 4:
-            raise RuntimeError('Expected epoch 4 on this stable release chain')
-        ready = _start_installed_service(p, home, expected_position=head, pairing=pairing)
+    def serve(p, position):
+        ready = _start_installed_service(p, home, expected_position=position, pairing=pairing)
         if any(ready.get(k) != profiles[p][k] for k in ('version', 'storage')):
             raise RuntimeError('Wrong installed service readiness client in compact fall-back proof')
-        _require_position(db, *head)
+        _require_position(db, *position)
         _require_same_inodes(home, {'inodes': inodes})
+
+    for p, action in ((middle, 'before'), (candidate, 'short')):
+        head = (profiles[p]['revision'], profiles[p]['epoch'])
+        if head[1] != 4:
+            raise RuntimeError('Expected epoch 4 on the compact release chain')
+        serve(p, head)
         probe(p, 'compact-roundtrip-' + action)
-    if probe(stable, 'open').get('refused') is not False:
-        raise RuntimeError('3.2.12 refused compact fall-back home')
-    probe(stable, 'compact-roundtrip-read')
-    probe(stable, 'compact-roundtrip-after')
+    _require_position(db, *head)
+    before = _logical_db(db), _artifacts(home)
+    refusal = probe(history, 'open-read-only')
+    if refusal.get('refused') is not True or 'unsupported compatibility_epoch 4;' not in refusal.get('reason', ''):
+        raise RuntimeError(f'{COMPACT_HISTORY_TAG} did not refuse epoch 4: {refusal}')
+    if (_logical_db(db), _artifacts(home)) != before:
+        raise RuntimeError(f'{COMPACT_HISTORY_TAG} changed compact home during refusal')
+    opened = probe(middle, 'open')
+    if opened.get('refused') is not False:
+        raise RuntimeError(f"{wheel['tag']} refused compact fall-back home at {head}: {opened}")
+    _require_position(db, *head)
+    serve(middle, head)
+    probe(middle, 'compact-roundtrip-read')
+    probe(middle, 'compact-roundtrip-after')
     if probe(candidate, 'open').get('refused') is not False:
         raise RuntimeError('Returning candidate refused compact fall-back home')
     probe(candidate, 'compact-roundtrip-return')
@@ -1331,7 +1390,7 @@ def _verify_compact_fallback(work: Path, home: Path) -> dict:
                       'verified_rows': {stage: {'response': c['response'], 'attempt': c['attempt'], 'fork': c['fork'],
                           'catalogs': list(c['events']), 'audits': [row[0] for row in c['audits'].values()]}
                           for stage, c in cohorts.items()}}), flush=True)
-    return wheel
+    return {'wheel': wheel, 'predecessor': record['predecessor']['tag'], 'history_refusal': COMPACT_HISTORY_TAG}
 
 
 def _seed_pre_cut(repo: str, work: Path) -> dict:
@@ -1400,6 +1459,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
         history = _stable_release(repo, COMPACT_HISTORY_TAG)
         path, history_wheel = _published_wheel(repo, history, work, role='compact-history')
         history_python = _install_wheel(path, work / 'compact-writer')
+    middle = _install_compact_middle(repo, work, predecessor)
     candidate = _build_candidate(work)
     seed = _seed_cut(candidate, history_python, work / 'state-proof')
     volume = _capacity_volume()
@@ -1409,7 +1469,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     additive = _seed_pre_cut(repo, work)
     with db.open('rb') as file:
         digest = hashlib.file_digest(file, 'sha256').hexdigest()
-    record = dict(seed=seed, additive=additive, predecessor=predecessor, history_wheel=history_wheel,
+    record = dict(seed=seed, additive=additive, predecessor=predecessor, compact_middle=middle, history_wheel=history_wheel,
                   history_venv=history_python.parent.parent.name, allocated_main=allocated, main_sha256=digest)
     (work / 'bootstrap.json').write_text(json.dumps(record))
 
@@ -1439,6 +1499,7 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCa
     _published_wheel_identity(previous_release(repo, release_tag=tag), 'predecessor', expected=predecessor)
     _published_wheel_identity(_stable_release(repo, COMPACT_HISTORY_TAG), 'compact-history', expected=record['history_wheel'])
     _published_wheel_identity(_stable_release(repo, ADDITIVE_WRITER_TAG), 'below-parent', expected=record['additive']['wheel'])
+    _published_wheel_identity(_compact_middle_release(repo), 'compact-middle', expected=record['compact_middle'])
     return proofs, predecessor['tag']
 
 
@@ -1562,11 +1623,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.capacity_phase == 'compact-fallback':
         # Separate fresh scratch mount; the existing capacity proof has finished.
         root = Path('/proof')
-        if _requires_3212(args.release_tag):
-            wheel = _verify_compact_fallback(root / 'work', root / 'compact-home')
-            receipt = {'status': 'passed', 'wheel': wheel}
-        else:
-            receipt = {'status': 'not proved'}
+        receipt = _verify_compact_fallback(root / 'work', root / 'compact-home')
+        receipt['status'] = 'passed'
         receipt['head'] = _run('git', '-C', str(ROOT), 'rev-parse', 'HEAD').strip()
         with (root / 'compact-result.json').open('x') as file:
             json.dump(receipt, file)

@@ -172,7 +172,7 @@ run_phase exercise "$final" --proof-result /proof/verified.json
 compact=$scratch/compact
 mkdir -p "$compact"/{work,home,tmp,cache}
 run_phase compact-fallback "$compact"
-# A strict result is emitted only after the installed-wheel assertions pass.
+# A result is emitted only after the installed-wheel assertions pass in every mode.
 # Missing evidence (including a skipped phase) cannot reach activation.
 release_tag=
 for ((i=0; i<${#args[@]}; i++)); do

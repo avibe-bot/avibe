@@ -20,26 +20,18 @@ SECRET = 'COMPACT_ROUNDTRIP'
 
 
 def report(path: Path, head: str, tag: str) -> None:
-    from scripts.sqlite_predecessor_contract import _requires_3212
+    from scripts.sqlite_predecessor_contract import COMPACT_HISTORY_TAG, _compact_middle_version
 
-    strict = _requires_3212(tag or None)
     if not path.is_file():
-        if not strict:
-            print('Compact fall-back: NOT PROVED (non-strict rehearsal; no result).')
-            return
-        raise RuntimeError('Compact fall-back: strict failure; NOT PROVED (no completed real-wheel receipt)')
+        raise RuntimeError('Compact fall-back failed: no completed real-wheel receipt')
     result = json.loads(path.read_text())
-    if not strict:
-        if result != {'status': 'not proved', 'head': head}:
-            raise RuntimeError('Unexpected non-strict compact rehearsal receipt')
-        print('Compact fall-back: NOT PROVED (non-strict rehearsal).')
-        return
-    wheel = result.get('wheel', {})
     if (result.get('status') != 'passed' or result.get('head') != head or not re.fullmatch(r'[a-f0-9]{40}', head)
-            or wheel.get('tag') != 'v3.2.12' or wheel.get('name') != 'avibe_os-3.2.12-py3-none-any.whl'
-            or not re.fullmatch(r'sha256:[a-f0-9]{64}', wheel.get('digest', ''))):
-        raise RuntimeError('Compact fall-back: strict failure; missing exact-head / stable-wheel evidence')
-    print(f"Compact fall-back: passed; head={head} stable={wheel['name']} {wheel['digest']}")
+            or result.get('history_refusal') != COMPACT_HISTORY_TAG or not result.get('predecessor')):
+        raise RuntimeError('Compact fall-back failed: missing exact-head round-trip evidence')
+    wheel = result['wheel']
+    _compact_middle_version(wheel)
+    print(f"Compact fall-back: passed; head={head} target={tag or 'PR/dispatch'} predecessor={result['predecessor']} "
+          f"history/refusal={COMPACT_HISTORY_TAG} middle={wheel['tag']} {wheel['name']} {wheel['digest']}")
 
 
 def _member():

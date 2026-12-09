@@ -83,7 +83,7 @@ jobs:
           release-tag: ${{ inputs.release-tag }}
           activate: 'false'
           observe-no-shm: 'true'
-      - name: Compact forms fall-back on published 3.2.12
+      - name: Compact forms fall-back on the last published epoch-4 build
         if: ${{ !cancelled() }}
         shell: bash
         env:
