@@ -776,7 +776,9 @@ def test_audit_retention_prunes_only_allowlisted_old_audit_events_in_batches(sta
     assert result["deleted_trace_rows"] == 1
     assert result["deleted_audit_rows"] == 4
     assert result["deleted_rows"] == 5
-    assert batch_callbacks == 3  # 1 trace batch (1 row) + 2 audit batches (2 + 2 rows)
+    # 1 trace batch + 3 bounded audit candidate chunks (5 audit candidates at
+    # batch_rows=2: 4 deleted + au-with-seq rejected on revalidation).
+    assert batch_callbacks == 4
 
     with engine.connect() as conn:
         remaining = {row[0] for row in conn.execute(select(agent_events.c.id))}
@@ -928,32 +930,50 @@ def test_audit_retention_skips_sessions_with_open_turns(state, open_state: str) 
     assert agent_events_retention.run_retention(engine, retention_days=30, now=_NOW)["deleted_audit_rows"] == 2
 
 
-def test_audit_retention_uses_indexed_query_plan_and_falls_back_if_index_absent(state) -> None:
-    """Candidate selection and deletion seek via ix_agent_events_created_visibility_type
-    with zero SCAN agent_events or TEMP B-TREE, and still work if the index is absent."""
+def test_audit_retention_uses_indexed_query_plan_and_falls_back_if_index_absent(state, monkeypatch) -> None:
+    """Plan, covering-index cursor scan pages, and bounded rowid deletes use
+    indexed plans with zero SCAN agent_events or TEMP B-TREE, and still work
+    in bounded rowid pages if ix_agent_events_created_visibility_type is absent."""
     import sqlite3
     from sqlalchemy import event
 
     engine = state
     old = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
-    _seed_event(engine, event_id="au-plan-1", event_type="model_attempt", visibility="audit", created_at=old)
+    for i in range(5):
+        _seed_event(
+            engine,
+            event_id=f"au-plan-{i}",
+            event_type="model_attempt",
+            visibility="audit",
+            created_at=old + timedelta(minutes=i),
+        )
 
-    captured: list[tuple[str, tuple]] = []
+    monkeypatch.setattr(agent_events_retention, "AUDIT_SCAN_PAGE_ROWS", 2)
+    plan_queries: list[tuple[str, tuple]] = []
+    scan_queries: list[tuple[str, tuple]] = []
+    delete_queries: list[tuple[str, tuple]] = []
 
     @event.listens_for(engine, "before_cursor_execute")
     def _capture(_conn, _cursor, statement, parameters, _context, _executemany):
-        if "newer_audit" in statement:
-            captured.append((statement, parameters))
+        if "DELETE FROM agent_events" in statement and "newer_audit" in statement:
+            delete_queries.append((statement, parameters))
+        elif "newer_audit" in statement:
+            plan_queries.append((statement, parameters))
+        elif "SELECT rowid, agent_events.created_at" in statement:
+            scan_queries.append((statement, parameters))
 
     with engine.connect() as conn:
         agent_events_retention.plan(conn, retention_days=30, now=_NOW)
-    with engine.begin() as conn:
-        agent_events_retention._delete_audit_batch(conn, agent_events_retention.cutoff_iso(30, now=_NOW), 1000)
+    result = agent_events_retention.run_retention(engine, retention_days=30, batch_rows=2, now=_NOW)
+    assert result["deleted_audit_rows"] == 5
 
-    assert len(captured) == 2  # plan() count/sum + _delete_audit_batch()
+    assert len(plan_queries) == 1
+    assert len(scan_queries) >= 2  # initial page + at least one cursor-resumed page
+    assert len(delete_queries) == 3  # 2 + 2 + 1 bounded rowid deletes
+
     raw = sqlite3.connect(engine.url.database)
     try:
-        for sql, params in captured:
+        for sql, params in plan_queries:
             details = [row[3] for row in raw.execute("EXPLAIN QUERY PLAN " + sql, params)]
             assert any(
                 "SEARCH agent_events USING INDEX ix_agent_events_created_visibility_type (created_at<?)" in line
@@ -964,16 +984,159 @@ def test_audit_retention_uses_indexed_query_plan_and_falls_back_if_index_absent(
             assert any("ix_agent_events_session_type_created_id" in line for line in details), details
             assert not any("SCAN agent_events" in line for line in details), details
             assert not any("TEMP B-TREE" in line for line in details), details
+
+        for sql, params in scan_queries:
+            details = [row[3] for row in raw.execute("EXPLAIN QUERY PLAN " + sql, params)]
+            assert any(
+                "SEARCH agent_events USING COVERING INDEX ix_agent_events_created_visibility_type" in line
+                for line in details
+            ), details
+            assert not any("SCAN agent_events" in line for line in details), details
+            assert not any("TEMP B-TREE" in line for line in details), details
+
+        for sql, params in delete_queries:
+            details = [row[3] for row in raw.execute("EXPLAIN QUERY PLAN " + sql, params)]
+            assert any(
+                "SEARCH agent_events USING INTEGER PRIMARY KEY (rowid=?)" in line
+                for line in details
+            ), details
+            assert any("uq_session_turns_live_session" in line for line in details), details
+            assert any("uq_session_turns_waiting_successor" in line for line in details), details
+            assert any("ix_agent_events_session_type_created_id" in line for line in details), details
+            assert not any("SCAN agent_events" in line for line in details), details
+            assert not any("TEMP B-TREE" in line for line in details), details
     finally:
         raw.close()
 
-    # Safe fallback when ix_agent_events_created_visibility_type is absent.
-    _seed_event(engine, event_id="au-fallback", event_type="fork_turn", visibility="audit", created_at=old)
+    # Safe bounded fallback when ix_agent_events_created_visibility_type is absent.
+    for i in range(3):
+        _seed_event(
+            engine,
+            event_id=f"au-fallback-{i}",
+            event_type="fork_turn",
+            visibility="audit",
+            created_at=old + timedelta(minutes=i),
+        )
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP INDEX ix_agent_events_created_visibility_type")
     with engine.connect() as conn:
-        assert agent_events_retention.plan(conn, retention_days=30, now=_NOW)["eligible_audit_rows"] == 1
-    assert agent_events_retention.run_retention(engine, retention_days=30, now=_NOW)["deleted_audit_rows"] == 1
+        assert agent_events_retention.plan(conn, retention_days=30, now=_NOW)["eligible_audit_rows"] == 3
+    assert agent_events_retention.run_retention(engine, retention_days=30, batch_rows=2, now=_NOW)["deleted_audit_rows"] == 3
+
+
+def test_audit_cursor_bounds_scan_and_revalidates_concurrent_live_turn(state, monkeypatch) -> None:
+    """Preserved context/protected-audit prefixes never re-scan or inflate delete
+    transactions, identical-timestamp ties split cleanly across scan pages, and
+    a live turn starting between scan and delete is respected on revalidation."""
+    from sqlalchemy import event
+
+    engine = state
+    old = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(agent_events_retention, "AUDIT_SCAN_PAGE_ROWS", 3)
+
+    # 1. Preserved context history only -> zero audit DELETE transactions opened.
+    for i in range(10):
+        _seed_event(
+            engine,
+            event_id=f"ctx-prefix-{i}",
+            event_type="tool_result",
+            visibility="context",
+            created_at=old + timedelta(seconds=i),
+        )
+    audit_deletes: list[tuple[str, tuple]] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _track_deletes(_conn, _cursor, statement, parameters, _context, _executemany):
+        if "DELETE FROM agent_events" in statement and "newer_audit" in statement:
+            audit_deletes.append((statement, parameters))
+
+    empty_res = agent_events_retention.run_retention(engine, retention_days=30, batch_rows=2, now=_NOW)
+    assert empty_res["deleted_audit_rows"] == 0
+    assert audit_deletes == []
+
+    # 2. Protected active-session rows + same-timestamp eligible ties split across pages.
+    for s in range(4):
+        sid = f"ses-protected-{s}"
+        _seed_session(engine, sid, status="active")
+        _seed_event(
+            engine,
+            event_id=f"prot-{s}",
+            event_type="model_attempt",
+            visibility="audit",
+            created_at=old + timedelta(minutes=1, seconds=s),
+            session_id=sid,
+        )
+    tie_ts = old + timedelta(minutes=2)
+    for i in range(5):
+        _seed_event(
+            engine,
+            event_id=f"tie-eligible-{i}",
+            event_type="fork_turn",
+            visibility="audit",
+            created_at=tie_ts,
+            session_id=None,
+        )
+
+    # 3. Session that becomes live between candidate scan and delete revalidation.
+    _seed_session(engine, "ses-race", status="active")
+    _seed_event(
+        engine,
+        event_id="race-old",
+        event_type="model_attempt",
+        visibility="audit",
+        created_at=old + timedelta(minutes=3),
+        session_id="ses-race",
+    )
+    _seed_event(
+        engine,
+        event_id="race-new",
+        event_type="model_attempt",
+        visibility="audit",
+        created_at=_NOW - timedelta(days=1),
+        session_id="ses-race",
+    )
+
+    original_delete = agent_events_retention._delete_audit_candidates
+    turn_started = False
+
+    def _delete_after_concurrent_turn(conn, cutoff, candidate_rowids):
+        nonlocal turn_started
+        assert len(candidate_rowids) <= 2  # strictly bounded by batch_rows
+        if not turn_started:
+            turn_started = True
+            # Simulate a live turn starting on ses-race right before the write commits.
+            conn.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            conn.execute(
+                session_turns.insert().values(
+                    id="turn-race",
+                    session_id="ses-race",
+                    initial_delivery_id="del-race",
+                    state="active",
+                    backend="vibey",
+                    start_attempt_id="att-race",
+                    start_receipt_outcome="accepted",
+                    dispatch_text="hi",
+                    dispatch_sha256="sha",
+                    created_at=_iso(_NOW),
+                    updated_at=_iso(_NOW),
+                    started_at=_iso(_NOW),
+                )
+            )
+        return original_delete(conn, cutoff, candidate_rowids)
+
+    monkeypatch.setattr(agent_events_retention, "_delete_audit_candidates", _delete_after_concurrent_turn)
+    res = agent_events_retention.run_retention(engine, retention_days=30, batch_rows=2, now=_NOW)
+    # 5 tie-eligible rows deleted; 4 protected rows + race-old (turn started) preserved.
+    assert res["deleted_audit_rows"] == 5
+    # 10 total candidate audit rows (4 protected + 5 ties + 1 race-old) -> exactly 5 chunks of 2,
+    # proving the cursor never re-visited the 4 protected rows on later batches.
+    assert len(audit_deletes) == 5
+
+    with engine.connect() as conn:
+        remaining = {row[0] for row in conn.execute(select(agent_events.c.id))}
+    assert {f"prot-{s}" for s in range(4)} <= remaining
+    assert "race-old" in remaining and "race-new" in remaining
+    assert not any(eid.startswith("tie-eligible-") for eid in remaining)
 
 
 def test_audit_retention_cancels_cooperatively_and_fails_closed_on_policy(state) -> None:

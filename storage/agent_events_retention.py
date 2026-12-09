@@ -43,9 +43,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
-from sqlalchemy import Engine, LargeBinary, cast, delete, exists, func, literal, select, tuple_
+from sqlalchemy import Engine, LargeBinary, cast, delete, exists, func, literal, literal_column, select, tuple_
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.engine import Connection
 
@@ -72,6 +72,14 @@ VACUUM_FREE_SPACE_MARGIN_BYTES = 256 * 1024 * 1024
 RETENTION_MARKER_KEY = "agent_events_trace_retention.last_run"
 RETENTION_LEASE_KEY = "agent_events_trace_retention.lease"
 AUDIT_RETENTION_EVENT_TYPES: tuple[str, ...] = ("fork_turn", "model_attempt")
+_AUDIT_EVENT_TYPE_SET: frozenset[str] = frozenset(AUDIT_RETENTION_EVENT_TYPES)
+AUDIT_RETENTION_INDEX_NAME = "ix_agent_events_created_visibility_type"
+# Covering-index page size for read-only audit candidate discovery. Keeps each
+# scan step and each write transaction O(1) regardless of preserved history.
+AUDIT_SCAN_PAGE_ROWS = 4000
+# Hard cap per DELETE ... WHERE rowid IN (...) bind list (well below SQLite's
+# variable limit even if a caller passes an oversized batch_rows).
+_MAX_ROWID_BIND_CHUNK = 5000
 
 
 def run_skill_retention(engine: Engine, *, now=None, cancel_event=None, max_batches: int = 10) -> dict:
@@ -341,20 +349,112 @@ def _delete_batch(conn: Connection, cutoff: str, batch_rows: int) -> int:
     return int(result.rowcount or 0)
 
 
-def _audit_batch_select(cutoff: str, batch_rows: int):
-    """Select one bounded oldest-first batch of eligible audit event ids."""
-    return (
-        select(agent_events.c.id)
-        .where(eligible_audit_filter(cutoff))
-        .order_by(agent_events.c.created_at)
-        .limit(batch_rows)
-    )
+def _has_audit_retention_index(conn: Connection) -> bool:
+    row = conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (AUDIT_RETENTION_INDEX_NAME,),
+    ).first()
+    return row is not None
 
 
-def _delete_audit_batch(conn: Connection, cutoff: str, batch_rows: int) -> int:
+def _audit_scan_indexed_select(
+    cutoff: str,
+    cursor: Optional[tuple[str, str, str, int]],
+    page_rows: int,
+):
+    """One covering-index page over ``ix_agent_events_created_visibility_type``.
+
+    Paginating by the index's exact key ``(created_at, visibility, event_type,
+    rowid)`` keeps every page strictly O(page_rows) with zero table lookups and
+    zero temp B-trees, even when millions of preserved context/trace rows
+    precede any eligible audit row.
+    """
+    rowid_col = literal_column("rowid")
+    stmt = select(
+        rowid_col,
+        agent_events.c.created_at,
+        agent_events.c.visibility,
+        agent_events.c.event_type,
+    ).where(agent_events.c.created_at < cutoff)
+    if cursor is not None:
+        stmt = stmt.where(
+            tuple_(
+                agent_events.c.created_at,
+                agent_events.c.visibility,
+                agent_events.c.event_type,
+                rowid_col,
+            )
+            > tuple_(*cursor)
+        )
+    return stmt.order_by(
+        agent_events.c.created_at,
+        agent_events.c.visibility,
+        agent_events.c.event_type,
+        rowid_col,
+    ).limit(page_rows)
+
+
+def _scan_audit_candidates_page(
+    conn: Connection,
+    cutoff: str,
+    *,
+    use_index: bool,
+    indexed_cursor: Optional[tuple[str, str, str, int]],
+    fallback_rowid: int,
+    page_rows: int,
+) -> tuple[list[int], Optional[tuple[str, str, str, int]], int, bool]:
+    """Read one bounded page of audit candidate rowids outside any write lock."""
+    if use_index:
+        rows = conn.execute(
+            _audit_scan_indexed_select(cutoff, indexed_cursor, page_rows)
+        ).all()
+        if not rows:
+            return [], indexed_cursor, fallback_rowid, True
+        candidates = [
+            int(row[0])
+            for row in rows
+            if row[2] == "audit" and row[3] in _AUDIT_EVENT_TYPE_SET
+        ]
+        last = rows[-1]
+        next_cursor = (str(last[1]), str(last[2]), str(last[3]), int(last[0]))
+        return candidates, next_cursor, fallback_rowid, len(rows) < page_rows
+
+    rowid_col = literal_column("rowid")
+    rows = conn.execute(
+        select(
+            rowid_col,
+            agent_events.c.created_at,
+            agent_events.c.visibility,
+            agent_events.c.event_type,
+        )
+        .where(rowid_col > fallback_rowid)
+        .order_by(rowid_col)
+        .limit(page_rows)
+    ).all()
+    if not rows:
+        return [], indexed_cursor, fallback_rowid, True
+    candidates = [
+        int(row[0])
+        for row in rows
+        if row[2] == "audit" and row[3] in _AUDIT_EVENT_TYPE_SET and str(row[1]) < cutoff
+    ]
+    next_rowid = int(rows[-1][0])
+    return candidates, indexed_cursor, next_rowid, len(rows) < page_rows
+
+
+def _delete_audit_candidates(
+    conn: Connection,
+    cutoff: str,
+    candidate_rowids: Sequence[int],
+) -> int:
+    """Delete only the given bounded candidate rowids, revalidating all guards."""
+    if not candidate_rowids:
+        return 0
+    rowid_col = literal_column("agent_events.rowid")
     result = conn.execute(
         delete(agent_events).where(
-            agent_events.c.id.in_(_audit_batch_select(cutoff, batch_rows))
+            rowid_col.in_(tuple(candidate_rowids)),
+            eligible_audit_filter(cutoff),
         )
     )
     return int(result.rowcount or 0)
@@ -396,54 +496,124 @@ def run_retention(
     lease_token: Optional[str] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
-    """Delete eligible rows in bounded batches, one transaction per batch.
+    """Delete eligible trace and audit rows in bounded batches, one transaction per batch.
 
-    ``between_batches`` runs after each committed batch (test hook for
-    simulating concurrent writers between transactions). With ``lease_token``
-    the lease is renewed between batches so long runs stay owned.
+    ``between_batches`` runs after each committed batch that removed rows (test
+    hook for simulating concurrent writers between transactions). With
+    ``lease_token`` the lease is renewed between batches and during long
+    read-only audit scans so ownership stays valid.
+
+    Audit candidate discovery paginates outside any write transaction over the
+    covering index ``ix_agent_events_created_visibility_type`` (or by ``rowid``
+    if absent), then revalidates ``eligible_audit_filter`` inside a bounded
+    ``DELETE ... WHERE rowid IN (...)`` write transaction. This keeps SQLite's
+    write lock O(batch_rows) even when large preserved history precedes or
+    surrounds audit rows.
     """
     cutoff = cutoff_iso(retention_days, now=now)
+    effective_batch_rows = max(1, int(batch_rows))
+    audit_delete_chunk = min(effective_batch_rows, _MAX_ROWID_BIND_CHUNK)
+    scan_page_rows = max(1, int(AUDIT_SCAN_PAGE_ROWS))
     deleted_trace_rows = 0
     deleted_audit_rows = 0
     batches = 0
     lease_lost = False
     cancelled = False
-    trace_done = False
+    last_lease_renew = time.monotonic()
+
+    # Phase 1: bounded tool-trace retention (uses partial index ix_agent_events_trace_retention).
     while max_batches is None or batches < max_batches:
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
         ownership = True
-        removed_trace = 0
-        removed_audit = 0
         with engine.begin() as conn:
-            if not trace_done:
-                removed_trace = _delete_batch(conn, cutoff, batch_rows)
-                if removed_trace == 0:
-                    trace_done = True
-            if trace_done:
-                removed_audit = _delete_audit_batch(conn, cutoff, batch_rows)
-            if lease_token is not None and not renew_lease(conn, lease_token):
-                ownership = False
-        batches += 1
-        removed = removed_trace + removed_audit
+            removed_trace = _delete_batch(conn, cutoff, effective_batch_rows)
+            if lease_token is not None:
+                ownership = renew_lease(conn, lease_token)
+                last_lease_renew = time.monotonic()
         if not ownership:
             # The committed batch is counted, but ownership was lost mid-run:
             # propagate the loss so run_once skips the marker write and
             # compaction rather than racing the replacement runner.
+            batches += 1
             lease_lost = True
             deleted_trace_rows += removed_trace
-            deleted_audit_rows += removed_audit
             break
-        if removed == 0:
+        if removed_trace == 0:
             break
+        batches += 1
         deleted_trace_rows += removed_trace
-        deleted_audit_rows += removed_audit
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
             break
         if between_batches is not None:
             between_batches()
+
+    # Phase 2: bounded cursor-paginated audit retention (fork_turn / model_attempt).
+    if not lease_lost and not cancelled and (max_batches is None or batches < max_batches):
+        with engine.connect() as conn:
+            use_audit_index = _has_audit_retention_index(conn)
+        indexed_cursor: Optional[tuple[str, str, str, int]] = None
+        fallback_rowid = 0
+        audit_exhausted = False
+        pending_rowids: list[int] = []
+
+        while max_batches is None or batches < max_batches:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            while len(pending_rowids) < audit_delete_chunk and not audit_exhausted:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                if (
+                    lease_token is not None
+                    and time.monotonic() - last_lease_renew >= LEASE_HEARTBEAT_SECONDS
+                ):
+                    with engine.begin() as conn:
+                        ownership = renew_lease(conn, lease_token)
+                    last_lease_renew = time.monotonic()
+                    if not ownership:
+                        lease_lost = True
+                        break
+                with engine.connect() as conn:
+                    page_candidates, indexed_cursor, fallback_rowid, audit_exhausted = (
+                        _scan_audit_candidates_page(
+                            conn,
+                            cutoff,
+                            use_index=use_audit_index,
+                            indexed_cursor=indexed_cursor,
+                            fallback_rowid=fallback_rowid,
+                            page_rows=scan_page_rows,
+                        )
+                    )
+                if page_candidates:
+                    pending_rowids.extend(page_candidates)
+            if cancelled or lease_lost:
+                break
+            if not pending_rowids:
+                break
+            chunk = pending_rowids[:audit_delete_chunk]
+            del pending_rowids[:audit_delete_chunk]
+            ownership = True
+            with engine.begin() as conn:
+                removed_audit = _delete_audit_candidates(conn, cutoff, chunk)
+                if lease_token is not None:
+                    ownership = renew_lease(conn, lease_token)
+                    last_lease_renew = time.monotonic()
+            batches += 1
+            if not ownership:
+                lease_lost = True
+                deleted_audit_rows += removed_audit
+                break
+            deleted_audit_rows += removed_audit
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if removed_audit > 0 and between_batches is not None:
+                between_batches()
+
     return {
         "cutoff": cutoff,
         "deleted_rows": deleted_trace_rows + deleted_audit_rows,
