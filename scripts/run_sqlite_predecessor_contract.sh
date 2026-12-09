@@ -177,7 +177,7 @@ main = r['allocated_main']
 if type(main) is not int or not 0 < main <= used or type(r['seed']['floor']) is not int:
     raise SystemExit('Invalid seeded capacity measurement')
 other = used - main
-print(math.ceil((main + other + r['seed']['floor']) / 1048576) + 256)
+print(math.ceil((main + other + r['seed']['floor']) / 1048576) + 512)
 PY
 )
 make_volume "$final" "$size"

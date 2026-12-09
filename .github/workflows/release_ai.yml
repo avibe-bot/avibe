@@ -419,7 +419,7 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
       - name: Install build and test dependencies
-        run: uv pip install --system --compile-bytecode -e . build pytest
+        run: uv pip install --system --compile-bytecode -c vibe/dependency_constraints.txt -e . build pytest
 
       - name: Verify the published predecessor before building Python distributions
         uses: ./release-automation/.github/actions/sqlite-predecessor-contract
