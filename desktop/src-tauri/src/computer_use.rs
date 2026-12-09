@@ -1463,7 +1463,7 @@ impl UnmarkedVersion {
 
 /// Whether a lifecycle start may launch the driver now.
 ///
-/// A released rc1-rc6 Runtime fixes its snapshot when its server starts, so an
+/// A released 3.2.12rc Runtime fixes its snapshot when its server starts, so an
 /// unmarked eligible Runtime must not see a Ready Legacy driver before its
 /// version outcome is settled; the start waits in the non-ready Starting phase.
 fn spawn_admitted(capabilities: &CapabilityCache, version: &UnmarkedVersion) -> bool {
