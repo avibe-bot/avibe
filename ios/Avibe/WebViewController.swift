@@ -863,9 +863,10 @@ final class WebViewController: UIViewController {
     private var primaryLoadFailed = false
     private var primaryNavigationDestination: NavigationDestination?
     /// The scheme of the primary page on screen, or nil while it is unknown
-    /// or the load-failure view covers it. It drives the status bar and the
-    /// native chrome only; the WebViews keep the system appearance, so a page
-    /// that follows the system never sees its own report come back.
+    /// or the load-failure view covers it. It drives the status bar, the
+    /// primary WebView's tint color, and the native chrome only; the WebViews
+    /// keep the system appearance, so a page that follows the system never
+    /// sees its own report come back.
     private(set) var pageColorScheme: PageColorScheme?
     private var websiteDataStore: WKWebsiteDataStore?
     private let showAccount: () -> Void
@@ -1079,6 +1080,7 @@ final class WebViewController: UIViewController {
         }
         let created = makeWebViewFactory().makeWebView(delegate: self)
         retainedWebView = created
+        created.tintColor = Self.resolvedWebViewTintColor(for: pageColorScheme)
         observePrimaryNavigationState(created)
         created.addGestureRecognizer(NativeHoldTouchObserver())
         NativeHoldCapture.shared.watch(created)
@@ -2077,12 +2079,32 @@ final class WebViewController: UIViewController {
         updatePageColorScheme()
     }
 
+    /// Resolves the app's `AccentColor` for the reported page scheme so text
+    /// selection handles follow the page rather than the system appearance
+    /// while the WebView's `overrideUserInterfaceStyle` stays `.unspecified`.
+    private static func resolvedWebViewTintColor(
+        for scheme: PageColorScheme?
+    ) -> UIColor? {
+        let style: UIUserInterfaceStyle
+        switch scheme {
+        case .light:
+            style = .light
+        case .dark:
+            style = .dark
+        case nil:
+            return nil
+        }
+        return UIColor(named: "AccentColor")?
+            .resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+    }
+
     private func updatePageColorScheme() {
         let scheme = primaryLoadFailed ? nil : reportedPageColorScheme
         guard pageColorScheme != scheme else {
             return
         }
         pageColorScheme = scheme
+        retainedWebView?.tintColor = Self.resolvedWebViewTintColor(for: scheme)
         setNeedsStatusBarAppearanceUpdate()
         pageColorSchemeChanged(scheme)
     }
