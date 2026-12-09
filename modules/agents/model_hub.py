@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig
+from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
 from core.agent_session_context import session_speed_for_context
 from core.handlers.model_hub.capability_evidence import identity_digest
 from core.handlers.model_hub.native_refusal import NativeRefusal, PendingFirstBind
@@ -152,6 +152,7 @@ class ModelHubLaunch:
     pending_first_bind: PendingFirstBind | None = field(default=None, repr=False, compare=False)
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
+    native_retry_state: ModelHubSourceStateConfig | None = field(default=None, repr=False, compare=False)
 
     def to_hop_resolution(self) -> dict[str, Any]:
         """Project C-6 from the same launch that owns routing and credentials."""
@@ -1430,7 +1431,10 @@ class ModelHubRuntimeRouter:
                     pass
             launch = replace(
                 description,
-                settlement_generation=self.service._reserve_settlement_generation(source.id),
+                settlement_generation=self.service._reserve_settlement_generation(source.id, source=source),
+                # Selection already checked the deadline; hold the exact pause the
+                # native request can clear. This is not part of client reuse.
+                native_retry_state=source.state if source.state.status == "cooldown" else None,
             )
             if self.turn_gateway is not None:
                 self.turn_gateway.correlation.begin_native_attempt(
@@ -1582,6 +1586,21 @@ class ModelHubRuntimeRouter:
         config = snapshot if snapshot is not None else self.service.store.load()
         self._emit_transition(launch, config)
         return launch
+
+    async def record_native_success(self, context: Any) -> None:
+        """Settle a verified native result, not a launch, probe or Hub response."""
+
+        launch = launch_for_context(context)
+        if (
+            launch is None or launch.channel != "native_cli" or not launch.source_id
+            or launch.native_retry_state is None or launch.settlement_generation is None
+            or getattr(context, _CONTEXT_FAILURE_RECORDED_ATTR, False)
+        ):
+            return
+        await self.service.record_native_recovery(
+            launch.source_id, launch.native_retry_state, launch.settlement_generation,
+            backend=cast(EventAgent, launch.backend), model_id=launch.requested_model,
+        )
 
     async def record_native_failure(
         self, context: Any, diagnostic: str, *, error_kind: str | None = None

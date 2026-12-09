@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import plistlib
 import re
 import secrets
 import stat
+import subprocess
 import sys
 from typing import BinaryIO, Iterator
 from urllib.parse import quote, quote_plus
@@ -26,7 +29,7 @@ FAILURES = {
     "open_instance": "not_hittable wrong_landing",
     "open_conversation": "new_conversation_unavailable",
     "send_message": "not_hittable no_bubble",
-    "agent_reply": "no_reply",
+    "agent_reply": "no_reply no_echo ax_unread",
     "voice_consent": "wrong_landing",
     "account_and_data": "not_hittable not_found",
     "privacy_policy": "not_hittable not_found",
@@ -40,18 +43,30 @@ PAGE_FIELDS = ("bar_kinds", "nav_kinds", "composer_exists", "keyboard_up", "list
 BAR_KINDS = ("back", "switch-bot", "actions", "attach", "voice", "send", "main-bot", "new", "inbox", "workbench",
              "projects", "capabilities", "apps", "settings", "account")
 NAV_KINDS = ("inbox", "workbench", "capabilities", "apps")
+ISSUE_CALLSITES = (
+    "page_classify", "loading", "awaiting", "consent_recheck", "wrapper", "row_tap", "composer_query", "nav_query", "other",
+)
+READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
-    + rb") result=(passed|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
+    + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
     rb"detail=(ok|config|not_hittable|not_signed_in|password_field_not_focused|not_found|wrong_landing|no_bubble|no_reply|"
-    rb"new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
+    rb"no_echo|ax_unread|new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
     rb"after_failure|test_issue)"
-    rb"(?: issue_phase=(none|row_lookup|tap|landing_probe) issue_type=(assertion|thrown|system|timeout|other|none)"
+    rb"(?: issue_phase=(none|row_lookup|tap|landing_probe|step_finalize)"
+    rb" issue_type=(assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type|none)"
+    rb"(?: issue_class=(snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
+    rb"keyboard_focus|assertion_text|unrecognized)"
+    rb" issue_line=(absent|[1-9][0-9]{0,4}) issue_in_test_file=(true|false|unknown)"
+    rb" issue_raw_type=([0-9]|1[0-5]|other) issue_callsite=(" + b"|".join(site.encode("ascii") for site in ISSUE_CALLSITES)
+    + rb"))?"
+    rb" ax_issues=(0|[1-9][0-9]?)"
     rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
     rb"(?: landing=(workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
+    rb"(?: agent_bubble=(true|false|unknown))?(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -62,9 +77,18 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
-STEP_LINE_LIMIT = 576  # The closed maximum with 15 bar and 4 nav tokens is 519 bytes including LF.
+# Longest legal failed landing_probe: the previous 575-byte row plus 97 bytes
+# for the four issue fields (including spaces). Continuation and later rows are shorter.
+STEP_LINE_LIMIT = 672
 MAX_LOG = 32 * 1024 * 1024
-SCAN_REASONS = {"raw_log_missing", "raw_log_unreadable", "password_found", "scanner_crashed", "cleanup_overwrote", "other"}
+SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
+SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
+# The shell emits this fixed sequence after cleanup. No path or diagnostic text
+# from cleanup is ever appended to the scanned report.
+CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_delete", "github_env",
+                  "evidence_remove", "evidence_remains")
+VOICE_OUTPUT_ERROR = PREFIX + b"voice_delivery=github_output"
+PUBLIC_REPORT_LIMIT = 16 * 1024  # Must match the shell's bounded read, including its overflow sentinel.
 
 
 class LogTooLarge(ValueError):
@@ -94,12 +118,15 @@ def allowed_origin(value: str) -> bool:
     return value in ("https://demo-app.avibe.bot", "https://demo-app.avibe.bot/")
 
 
-def private_lines(stream: BinaryIO, limit: int = LINE_LIMIT, *, records_only: bool = True) -> Iterator[bytes]:
-    """Read LF-delimited private records; do not treat control bytes as separators."""
+WITHHELD_REASONS = ("alphabet", "consistency", "length", "prefix", "other")
+
+
+def private_records(stream: BinaryIO, limit: int, *, prefix: bytes | None) -> Iterator[tuple[bytes, str]]:
+    """Read bounded LF records; expose only fixed rejection categories alongside private bytes."""
     total = 0
     while raw := stream.readline(limit + 1):
         total += len(raw)
-        candidate = not records_only or raw.startswith(PREFIX)
+        candidate = prefix is None or raw.startswith(prefix)
         if len(raw) > limit:
             # Drain overlong physical lines without considering any continuation a candidate.
             while raw and not raw.endswith(b"\n") and total <= MAX_LOG:
@@ -108,36 +135,58 @@ def private_lines(stream: BinaryIO, limit: int = LINE_LIMIT, *, records_only: bo
             if total > MAX_LOG:
                 raise LogTooLarge
             if candidate:
-                yield b""
+                yield b"", "length"
         elif total > MAX_LOG:
             raise LogTooLarge
         elif candidate:
-            yield raw.removesuffix(b"\n") if raw.endswith(b"\n") else b""
+            yield (raw[:-1], "") if raw.endswith(b"\n") else (b"", "other")
 
 
-def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, tapped: str, consent: str, reads: str,
-                      landing: str, account: str, observation: str) -> bool:
+def private_lines(stream: BinaryIO, limit: int = LINE_LIMIT, *, records_only: bool = True) -> Iterator[bytes]:
+    for raw, _ in private_records(stream, limit, prefix=PREFIX if records_only else None):
+        yield raw
+
+
+def note_withheld(counts: dict[str, int], reason: str) -> None:
+    counts[reason] = min(99, counts.get(reason, 0) + 1)
+
+
+def valid_open_fields(result: str, detail: str, phase: str, issue_type: str, issue_class: str, ax_issues: str,
+                      tapped: str, consent: str, reads: str, landing: str, account: str, observation: str,
+                      callsite: str) -> bool:
     if not phase:
-        return False  # Executed open_instance must always include phase, issue type and consent state.
+        return False  # Executed open_instance must include strict issue, AX count and consent evidence.
+    if (phase in ("row_lookup", "tap") or detail == "not_hittable") and ax_issues != "0":
+        return False  # Those paths do not enter the read-only main landing loop.
     if detail == "test_issue":
-        if phase == "none" or issue_type == "none" or bool(reads) != (phase == "landing_probe"):
+        expected_reads = phase == "landing_probe" and result == "failed"
+        if phase == "none" or issue_type == "none" or not issue_class or bool(reads) != expected_reads:
             return False
-    elif phase != "none" or issue_type != "none" or reads:
+    elif phase != "none" or issue_type != "none" or issue_class or reads:
         return False
     if tapped == "true" and consent == "not_shown":
         return False
+    if result == "passed_with_issue":
+        return (detail == "test_issue" and phase == "landing_probe" and callsite in READ_ONLY_CALLSITES
+                and landing in WORKBENCH_LANDINGS and not account and observation == "valid"
+                and (tapped, consent) in {("false", "not_shown"), ("true", "passed")})
     if result == "passed":
         return (landing in WORKBENCH_LANDINGS and not (account or observation)
                 and (tapped, consent) in {("true", "passed"), ("false", "not_shown")})
     if consent == "passed" or (landing == "consent_page" and consent != "not_passed"):
         return False
+    if phase == "step_finalize" and not landing:
+        return ax_issues == "0" and not (account or observation) and (tapped, consent) == ("false", "not_shown")
     if phase == "row_lookup" or detail == "not_hittable":
         return not (landing or account or observation) and (tapped, consent) == ("false", "not_shown")
     if phase == "tap" and tapped == "true":
         return False  # A failed instance-row tap is observed, never followed by a consent tap.
     if landing in WORKBENCH_LANDINGS:
-        return not account and observation == "valid" and (
-            detail == "test_issue" or (detail, tapped, consent) == ("wrong_landing", "false", "not_passed")
+        return not account and (
+            (phase == "step_finalize" and not observation)
+            or (observation == "valid" and (
+                detail == "test_issue" or (detail, tapped, consent) == ("wrong_landing", "false", "not_passed")
+            ))
         )
     # An AX issue in the landing read yields unread; its independently completed
     # Account read can still be definitive. An issue in Account yields unknown.
@@ -153,24 +202,31 @@ def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
     return kinds == [kind for kind in allowed if kind in kinds]
 
 
-def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], int]:
-    # XCTest chatter is outside the reserved protocol. Only prefixed lines are records.
+def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
+    # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
-    withheld = 0
+    withheld: dict[str, int] = {}
     # `last_index` advances only on an accepted row; a withheld row cannot set the failure latch.
     last_index = -1
     failed = False
-    for raw in private_lines(stream, STEP_LINE_LIMIT):
+    continued = False
+    last_issues = 0
+    for raw, reason in private_records(stream, STEP_LINE_LIMIT, prefix=PREFIX[:-1]):
+        if reason or not raw.startswith(PREFIX):
+            note_withheld(withheld, reason or "prefix")
+            continue
         match = LINE.fullmatch(raw)
         if match is None:
-            withheld = min(99, withheld + 1)
+            note_withheld(withheld, "alphabet")
             continue
-        step, result, ms, detail, phase, kind, tapped, consent, reads, landing, account, observation, *page = (
+        (step, result, ms, detail, phase, kind, issue_class, issue_line, issue_in_test_file, issue_raw_type,
+         issue_callsite, ax_issues, tapped, consent, reads, landing, account, observation, *tail) = (
             (field or b"").decode("ascii") for field in match.groups()
         )
+        *page, agent_bubble, issues_before = tail
         index = STEPS.index(step)
         if len(page) != len(PAGE_FIELDS) or index <= last_index:
-            withheld = min(99, withheld + 1)
+            note_withheld(withheld, "other" if len(page) != len(PAGE_FIELDS) else "consistency")
             continue
         if failed:
             valid = (result, detail) == ("skipped", "after_failure")
@@ -179,38 +235,57 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = index > len(records)
         elif result == "passed":
             valid = detail == "ok"
+        elif result == "passed_with_issue":
+            valid = (step == "open_instance" and detail == "test_issue"
+                     and all(records.get(key, (None,))[0] == "passed" for key in STEPS[:2]))
         elif result == "failed":
             valid = detail == "test_issue" or detail in FAILURES[step].split()
         else:
             valid = step == "voice_consent" and detail in ("unavailable", "consent_state_unproven", "consent_granted")
         if step == "open_instance" and result != "skipped":
-            valid = valid and valid_open_fields(result, detail, phase, kind, tapped, consent, reads,
-                                                landing, account, observation)
+            valid = valid and valid_open_fields(result, detail, phase, kind, issue_class, ax_issues, tapped, consent,
+                                                reads, landing, account, observation, issue_callsite)
             if page[0]:
                 valid = (valid and result == "failed" and ordered_kinds(page[0], BAR_KINDS)
                          and ordered_kinds(page[1], NAV_KINDS))
         else:
             valid = valid and not (phase or landing)  # The regex nests all other fields under these two.
+        if step == "agent_reply" and result != "skipped":
+            expected_bubble = {"no_reply": "false", "no_echo": "true", "ax_unread": "unknown"}.get(detail)
+            valid = valid and bool(agent_bubble) and (expected_bubble is None or agent_bubble == expected_bubble)
+        else:
+            valid = valid and not agent_bubble
+        count = int(issues_before) if issues_before else 0
+        if continued:
+            valid = valid and count >= max(1, last_issues)
+            if (result, detail) not in (("failed", "test_issue"), ("skipped", "after_failure")):
+                # A second strict issue must stop the path, not permit another UI action.
+                valid = valid and count == 1
+        else:
+            valid = valid and not issues_before
         if not valid:
-            withheld = min(99, withheld + 1)
+            note_withheld(withheld, "consistency")
             continue
+        continued |= result == "passed_with_issue"
+        last_issues = count
         failed |= result == "failed" or detail == "after_failure"
         last_index = index
         suffix = "".join(
             f" {key}={value}" for key, value in (
-                ("issue_phase", phase), ("issue_type", kind), ("consent_tapped", tapped), ("consent_outcome", consent),
+                ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class),
+                ("issue_line", issue_line), ("issue_in_test_file", issue_in_test_file), ("issue_raw_type", issue_raw_type),
+                ("issue_callsite", issue_callsite), ("ax_issues", ax_issues),
+                ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
+                ("agent_bubble", agent_bubble), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
     return records, withheld
 
 
-def parse_voice(raw: bytes) -> tuple[str, int, int, str, int, str] | None:
-    match = VOICE_LINE.fullmatch(raw)
-    if match is None:
-        return None
+def parse_voice_match(match: re.Match[bytes]) -> tuple[str, int, int, str, int, str] | None:
     result, http_raw, chars_raw, words, ms_raw, detail = (field.decode("ascii") for field in match.groups())
     http, chars, ms = int(http_raw), int(chars_raw), int(ms_raw)
     success = 200 <= http < 300
@@ -238,83 +313,124 @@ def parse_voice(raw: bytes) -> tuple[str, int, int, str, int, str] | None:
 MISSING_VOICE = ("failed", 0, 0, "false", 0, "missing_evidence")
 
 
-def read_voice(log: Path) -> tuple[tuple[str, int, int, str, int, str], int]:
+def read_voice(log: Path) -> tuple[tuple[str, int, int, str, int, str], dict[str, int], bool]:
     voice = None
-    withheld = 0
+    withheld: dict[str, int] = {}
+    output_failed = False
     try:
         with open_log(log) as stream:
-            for raw in private_lines(stream, records_only=False):
-                parsed = parse_voice(raw) if voice is None else None
-                if parsed is None:
-                    withheld = min(99, withheld + 1)
+            # Unlike mixed XCTest stdout, this file is reserved for protocol records only.
+            for raw, reason in private_records(stream, LINE_LIMIT, prefix=None):
+                if reason or not raw.startswith(PREFIX):
+                    note_withheld(withheld, reason or "prefix")
+                elif raw == VOICE_OUTPUT_ERROR:
+                    if voice is not None and not output_failed:
+                        output_failed = True
+                    else:
+                        note_withheld(withheld, "consistency")
+                elif (match := VOICE_LINE.fullmatch(raw)) is None:
+                    note_withheld(withheld, "alphabet")
+                elif voice is not None or (parsed := parse_voice_match(match)) is None:
+                    note_withheld(withheld, "consistency")
                 else:
                     voice = parsed
     except FileNotFoundError:
-        pass  # No voice evidence; a readable UI log can still be reported.
-    return voice or MISSING_VOICE, withheld
+        pass  # Voice is independent of the UI evidence.
+    except (OSError, LogTooLarge):
+        return ("failed", 0, 0, "false", 0, "unreadable_evidence"), {}, False
+    return voice or MISSING_VOICE, withheld, output_failed
 
 
-def render_report(directory: Path, preflight: str, voice_status: str, status: str, password_scan: str,
-                  *, reason: str = "other") -> tuple[bytes, int]:
-    # Fall back to fixed rows unless the credential-aware caller can read and scan evidence.
-    inspect_private = voice_status == "success" and password_scan == "false"
-    records = {}
-    withheld = 0
-    voice_data = MISSING_VOICE
-    runner_failed = status != "passed"
-    if inspect_private:
+LIFECYCLE_ENTERED = b"[rehearsal-lifecycle] event=test_entered"
+LIFECYCLE_LAUNCH_RETURNED = b"[rehearsal-lifecycle] event=app_launch_returned"
+XCODE_WAIT_STATES = {"exited", "signal", "timeout", "unknown"}
+
+
+def missing_ui_lifecycle(directory: Path, xcode_wait: str) -> str:
+    # Missing or malformed evidence is not proof that a boundary was not crossed.
+    entered = launched = "unknown"
+    first = second = 0
+    try:
         with open_log(directory / "raw-rehearsal.log") as stream:
-            records, withheld = read_steps(stream)
-        voice_data, voice_withheld = read_voice(directory / "voice.log")
-        withheld = min(99, withheld + voice_withheld)
+            for row in private_lines(stream, records_only=False):
+                if row == LIFECYCLE_ENTERED:
+                    first = min(2, first + 1)
+                elif row == LIFECYCLE_LAUNCH_RETURNED:
+                    second = min(2, second + 1) if first == 1 else 2
+        if first == 1:
+            entered = "true"
+            if second == 1:
+                launched = "true"
+    except (OSError, LogTooLarge):
+        pass
+    readable = "unknown"
+    bundle = directory / "Rehearsal.xcresult"
+    if bundle.is_dir() and not bundle.is_symlink():
+        try:
+            probe = subprocess.run(
+                ["/usr/bin/xcrun", "xcresulttool", "get", "test-results", "tests", "--path", str(bundle)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                env={key: os.environ[key] for key in ("PATH", "DEVELOPER_DIR") if key in os.environ}, check=False,
+            )
+            if probe.returncode == 0:
+                readable = "true"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return (f"[rehearsal] xctest_lifecycle detail=missing_evidence test_entered={entered}"
+            f" app_launch_returned={launched} xcresult_readable={readable} xcode_wait={xcode_wait}\n")
+
+
+def render_report(directory: Path, preflight: str, status: str, xcode_wait: str | None = None) -> bytes:
+    # Called only by the scanner. Voice can produce evidence even if its
+    # consent gate prevented XCTest from running.
+    records = {}
+    ui_withheld: dict[str, int] = {}
+    ui_ran = status != "voice_gate"
+    if ui_ran:
+        with open_log(directory / "raw-rehearsal.log") as stream:
+            records, ui_withheld = read_steps(stream)
+    voice_data, voice_withheld, voice_output_failed = read_voice(directory / "voice.log")
+    withheld = min(99, sum(ui_withheld.values()) + sum(voice_withheld.values()))
     voice, http, chars, words, ms, detail = voice_data
     preflight_result = "clean" if preflight == "success" else "not_clean"
     rows = [f"[rehearsal] password_preflight_result={preflight_result}\n",
             f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
+    if voice_output_failed:
+        rows.append(VOICE_OUTPUT_ERROR.decode("ascii") + "\n")
+    if not ui_ran:
+        rows.append("[rehearsal] ui_not_run=voice_gate\n")
+    if status == "timeout":
+        rows.append("[rehearsal] xctest=timeout\n")
+    if ui_ran and xcode_wait is not None and any(step not in records for step in STEPS):
+        rows.append(missing_ui_lifecycle(directory, xcode_wait))
     ui_failure = "none"
-    for index, step in enumerate(STEPS):
-        observation = ""
-        if inspect_private:
-            result, ms, detail, observation = records.get(step, ("failed", 0, "missing_evidence", ""))
-        elif voice_status != "success" or index > 0:
-            result, ms, detail = "skipped", 0, "after_failure"
-        else:
-            result, ms, detail = "failed", 0, "password_scan_blocked"
-            closed_reason = "password_found" if password_scan == "true" else reason if reason in SCAN_REASONS else "other"
-            observation = f" reason={closed_reason}"
-        if result == "failed" and ui_failure == "none":
+    for step in STEPS:
+        result, ms, detail, observation = (records.get(step, ("failed", 0, "missing_evidence", "")) if ui_ran
+                                           else ("skipped", 0, "after_failure", ""))
+        if result in ("failed", "passed_with_issue") and ui_failure == "none":
             ui_failure = step
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
     if withheld:
         rows.append(f"[rehearsal] lines_withheld={withheld}\n")
-    failed_step = VOICE_STEP if voice == "failed" else ui_failure
+        for source, counts in (("ui", ui_withheld), ("voice", voice_withheld)):
+            for reason in WITHHELD_REASONS:
+                if count := counts.get(reason, 0):
+                    rows.append(f"[rehearsal] withheld_reason={reason} source={source} count={count}\n")
+    # A continued strict issue remains the run's failure even if later evidence is red too.
+    continued = records.get("open_instance", (None,))[0] == "passed_with_issue"
+    failed_step = VOICE_STEP if voice == "failed" and not continued else ui_failure
     if failed_step == "none" and preflight != "success":
         failed_step = "preflight_not_clean"
-    if failed_step == "none" and runner_failed:
-        failed_step = "test_error"
+    if failed_step == "none" and voice_output_failed:
+        failed_step = VOICE_STEP
+    if failed_step == "none" and status != "passed":
+        failed_step = "test_error" if ui_ran else "voice_gate"
     if failed_step == "none" and withheld:
         failed_step = "lines_withheld"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
-    return "".join(rows).encode("ascii"), int(failed_step != "none")
-
-
-def publish_report(directory: Path, preflight: str, voice_status: str, password_scan: str, reason: str = "other") -> int:
-    if password_scan == "false":
-        try:
-            with open_log(directory / "public-report.log") as stream:
-                candidate = stream.read(MAX_LOG + 1)
-            if not candidate or len(candidate) > MAX_LOG:
-                raise OSError
-        except (OSError, LogTooLarge):
-            password_scan, reason = "unknown", "cleanup_overwrote"
-        else:
-            sys.stdout.buffer.write(candidate)
-            return int(not candidate.endswith(b"[rehearsal] overall=passed failed_step=none\n"))
-    candidate, status = render_report(directory, preflight, voice_status, "failed", password_scan, reason=reason)
-    sys.stdout.buffer.write(candidate)
-    return status
+    return "".join(rows).encode("ascii")
 
 
 def transformed_passwords(password: str) -> tuple[bytes, ...]:
@@ -332,6 +448,22 @@ def output_scan(candidate: bytes, password: str) -> str:
     if not password or not candidate or len(candidate) > MAX_LOG:
         return "unknown"
     return "true" if any(value in candidate for value in transformed_passwords(password)) else "false"
+
+
+def scan_publication(candidate: bytes, password: str) -> str:
+    if not password or not 0 < len(candidate) < PUBLIC_REPORT_LIMIT:
+        return "unknown"
+    spellings = transformed_passwords(password)
+    if any(value in SIMULATOR_CLEARED for value in spellings):
+        return "true"
+    # Cleanup runs after the scanner. Certify every possible successful-scan
+    # publication, including the separators between its fixed lines and report.
+    for size in range(len(CLEANUP_TOKENS) + 1):
+        for tokens in combinations(CLEANUP_TOKENS, size):
+            cleanup = PREFIX + b"cleanup=" + (",".join(tokens) or "ok").encode("ascii") + b"\n"
+            if any(value in SCAN_CLEAN_LINE + cleanup + candidate for value in spellings):
+                return "true"
+    return "false"
 
 
 def preflight(directory: Path, marker: str, status: str, expected: str, candidate: bytes) -> str:
@@ -428,8 +560,6 @@ def main(args: list[str]) -> int:
             return int(not isinstance(value, str) or not allowed_origin(value))
         except (KeyError, OSError, TypeError, ValueError):
             return 1
-    if len(args) == 6 and args[0] == "report":
-        return publish_report(Path(args[1]), *args[2:])
     if args == ["synthetic-password"]:
         print('Aa9!/"\\?>' + secrets.token_urlsafe(27))
         return 0
@@ -453,30 +583,40 @@ def main(args: list[str]) -> int:
             result = preflight(Path(args[1]), marker, args[2], args[3], candidate)
         print(result, flush=True)
         return int(result != "clean")
-    if len(args) == 3 and args[0] == "scan-password":
+    if len(args) in (3, 4) and args[0] == "scan-password":
         password = os.environ.pop("TEST_RUNNER_REHEARSAL_PASSWORD", "")
         directory = Path(args[1])
         result, reason = "unknown", "scanner_crashed"
+        attestation = ""
+        xcode_wait = args[3] if len(args) == 4 else None
+        wait_valid = xcode_wait is None or (
+            xcode_wait in XCODE_WAIT_STATES
+            and (xcode_wait == "timeout") == (args[2] == "timeout")
+            and (args[2] != "passed" or xcode_wait == "exited")
+            and (args[2] != "voice_gate" or xcode_wait == "unknown")
+        )
         try:
-            try:
-                candidate, _ = render_report(directory, os.environ.get("PREFLIGHT", ""), "success", args[2], "false")
-            except FileNotFoundError:
-                reason = "raw_log_missing"
-            except (OSError, LogTooLarge):
-                reason = "raw_log_unreadable"
+            if password and wait_valid and args[2] in {"passed", "failed", "timeout", "voice_gate"}:
+                try:
+                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait)
+                except FileNotFoundError:
+                    reason = "raw_log_missing"
+                except (OSError, LogTooLarge):
+                    reason = "raw_log_unreadable"
+                else:
+                    result = scan_publication(candidate, password)
+                    if result == "false":
+                        with (directory / "public-report.log").open("xb") as output:
+                            if output.write(candidate) != len(candidate):
+                                raise OSError
+                        attestation = hashlib.sha256(candidate).hexdigest()
             else:
-                reason = "raw_log_unreadable" if password else "other"
-                if candidate:
-                    result = output_scan(candidate + b"[rehearsal] password_in_public_output=false\npassword_scan=false\n",
-                                         password)
-                if result == "false":
-                    with (directory / "public-report.log").open("xb") as output:
-                        if output.write(candidate) != len(candidate):
-                            raise OSError
+                reason = "other"
         except Exception:
             # No traceback or exception message may reach this credentialed command's output.
             result, reason = "unknown", "scanner_crashed"
-        print(f"unknown {reason}" if result == "unknown" else result, flush=True)
+        print(f"false {attestation}" if result == "false" else f"unknown {reason}" if result == "unknown" else result,
+              flush=True)
         return int(result != "false")
     return 1
 

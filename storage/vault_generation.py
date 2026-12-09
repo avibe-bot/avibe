@@ -96,6 +96,7 @@ def capture_target(conn: Connection, name: str, field: str | None) -> dict[str, 
     if existing is not None and existing != name:
         raise vs.SecretNameCaseConflictError(name, existing)
     if existing is None:
+        vs.preflight_secret_create(conn, name=name)
         return {"name": name, "field": field or "value", "record": name, "row": None}
     row = vs.require_secret_management(conn, name)
     if row.get("kind") != "static" or row.get("protection") != "standard":

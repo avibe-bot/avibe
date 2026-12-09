@@ -1843,6 +1843,18 @@ vault_secrets = Table(
 )
 Index("uq_vault_secrets_name_folded", func.lower(vault_secrets.c.name), unique=True)
 
+# This side row is value-free. The opaque envelope stays behind the existing
+# vault_secrets data-query fence, including when running a released predecessor.
+vault_temporary_lifetimes = Table(
+    "vault_temporary_lifetimes",
+    metadata,
+    Column("secret_id", String, primary_key=True),
+    Column("request_id", String, nullable=False, unique=True),
+    Column("expires_at", String, nullable=False),
+    Column("parent_updated_at", String, nullable=False),
+    Index("ix_vault_temporary_lifetimes_expiry", "expires_at"),
+)
+
 # One queue for everything that needs a human: P0 uses ``provision`` (dynamic ask via
 # ``$<NAME>``); ``access``/``sign``/``proxy``/``keygen`` are P1+.
 vault_requests = Table(
@@ -1867,6 +1879,7 @@ vault_requests = Table(
     Index("ix_vault_requests_status_expires", "status", "expires_at"),
     Index("ix_vault_requests_callback_status", "callback_status", "decided_at"),
 )
+
 event.listen(
     vault_requests,
     "after_create",

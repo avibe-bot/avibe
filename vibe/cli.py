@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     )
     from core.watches import ManagedWatchStore, WatchRuntimeStateStore
     from storage.background import DefinitionWriteConflict, SQLiteBackgroundTaskStore
-    from storage.vault_service import CapturedDelivery
+    from storage.vault_service import CapturedDelivery, DeliveryIdentity
     from vibe import runtime
 
 logger = logging.getLogger(__name__)
@@ -10212,6 +10212,7 @@ def _resolve_vault_run_selectors(
     args,
     *,
     help_command: str = "vibe vault run --help",
+    delivery_mode: str = "run",
 ) -> tuple[dict[str, str], dict]:
     """Expand --env/--tag/--skill to a canonical env-name -> record plan."""
 
@@ -10239,6 +10240,7 @@ def _resolve_vault_run_selectors(
             expanded = vault_service.expand_value_delivery_selector(
                 conn,
                 source_selector=selector,
+                delivery_mode=delivery_mode,
             )
     except vault_service.InvalidRequestError as exc:
         message = str(exc)
@@ -10367,6 +10369,8 @@ def _vault_secret_row(secret: dict) -> dict:
             "name": secret["name"],
             "kind": secret.get("kind"),
             "protection": secret.get("protection"),
+            "temporary": secret.get("temporary"),
+            "expires_at": secret.get("expires_at"),
             "fields": fields,
             "default_field": default_field if len(fields) > 1 else None,
             "fields_state": "corrupt" if secret.get("fields_state") == "corrupt" else None,
@@ -10927,14 +10931,41 @@ def _vault_cli_delivery_context(args, *, mode: str, **extra) -> tuple[dict, dict
     return requester, delivery, session_id
 
 
-def _capture_vault_batch(engine, records: list[str]):
+def _capture_vault_batch(
+    engine, records: list[str], *, mode: str = "run", temporary_pins: dict[str, DeliveryIdentity] | None = None,
+    provision_request_ids: list[str] | None = None,
+):
     from storage import vault_service
 
     refs = list(dict.fromkeys(records))
     with engine.connect() as conn:
-        captures = dict(zip(refs, vault_service.capture_deliveries(conn, refs)))
+        captures = dict(zip(refs, vault_service.capture_deliveries(
+            conn, refs, delivery_mode=mode, temporary_pins=temporary_pins, provision_request_ids=provision_request_ids,
+        )))
     metas = {capture.identity.name: capture.metadata for capture in captures.values()}
     return metas, captures
+
+
+def _check_vault_temporary_handoff(engine, identities, *, mode: str) -> None:
+    from storage import vault_service
+
+    if any(item.expires_at is not None for item in identities):
+        with engine.connect() as conn:
+            vault_service.require_live_temporary_deliveries(conn, identities, mode=mode)
+
+
+def _vault_expired_error(engine, exc, *, help_command: str) -> TaskCliError:
+    from storage import vault_service
+
+    # The delivery transaction has rolled back. Commit cleanup separately so
+    # the refusal cannot undo it, and never target a replacement by name.
+    if exc.secret_id is not None:
+        try:
+            with engine.begin() as conn:
+                vault_service.expire_temporary_secret(conn, exc.secret_id)
+        except Exception:
+            logger.warning("Failed to delete an expired temporary Vault record", exc_info=True)
+    return TaskCliError(str(exc), code=exc.code, help_command=help_command)
 
 
 @contextlib.contextmanager
@@ -11314,6 +11345,12 @@ def _finish_one_shot_after_avault_error(
         _consume_after_possible_use(grants, reason=reason, engine=engine)
 
 
+def _pin_vault_run_approval(delivery: dict, identities: list[DeliveryIdentity]) -> None:
+    request_pins = list(dict.fromkeys(item.provision_request_id for item in identities if item.provision_request_id))
+    if request_pins:
+        delivery["temporary_provision_request_ids"] = request_pins
+
+
 def _resolve_vault_run_delivery(
     engine,
     mapping: dict[str, str],
@@ -11321,14 +11358,24 @@ def _resolve_vault_run_delivery(
     *,
     args=None,
     source_selector: dict | None = None,
+    temporary_pins: dict[str, DeliveryIdentity] | None = None,
 ):
     from storage import vault_service
 
     requester, delivery, session_id = _vault_cli_delivery_context(args, mode="run", command=command_argv)
     if source_selector:
         delivery["source_selector"] = source_selector
-    metas, captures = _capture_vault_batch(engine, list(mapping.values()))
+    metas, captures = _capture_vault_batch(
+        engine, list(mapping.values()), temporary_pins=temporary_pins,
+        provision_request_ids=getattr(args, "provision_request_id", None),
+    )
+    if temporary_pins is not None:
+        temporary_pins.update({
+            ref: captured.identity for ref, captured in captures.items()
+            if captured.identity.expires_at is not None
+        })
     audit_identities = [capture.identity for capture in captures.values()]
+    _pin_vault_run_approval(delivery, audit_identities)
     protected_names = [
         name
         for name in dict.fromkeys(_record_secret_name(record) for record in mapping.values())
@@ -11517,12 +11564,15 @@ def _resolve_single_vault_delivery(
     requester: dict,
     delivery: dict,
     purpose: str = "run",
+    provision_request_id: str | None = None,
 ) -> tuple[dict | None, dict | None, CapturedDelivery]:
     from storage import vault_service
     from storage.agent_session_rows import reserve_write_lock
 
     with engine.begin() as conn:
         reserve_write_lock(conn)
+        if provision_request_id is not None:
+            vault_service.require_temporary_provision_deliveries(conn, [provision_request_id], [name], mode=purpose)
         resolved = vault_service.resolve_secret_access(
             conn,
             name,
@@ -11532,7 +11582,7 @@ def _resolve_single_vault_delivery(
             reserve_one_shot=True,
         )
         captured = (
-            vault_service.capture_deliveries(conn, [name])[0]
+            vault_service.capture_deliveries(conn, [name], delivery_mode=purpose)[0]
             if resolved["status"] in {"standard", "agent_delivery_ready"} else None
         )
     if resolved["status"] == "approval_required":
@@ -11567,7 +11617,7 @@ def _resolve_vault_inject_delivery(
     requester, delivery, session_id = _vault_cli_delivery_context(args, mode="inject", path=path, format=fmt)
     names = list(mapping.values())
     secret_names = list(dict.fromkeys(_record_secret_name(record) for record in names))
-    metas, captures = _capture_vault_batch(engine, names)
+    metas, captures = _capture_vault_batch(engine, names, mode="inject")
     audit_identities = [capture.identity for capture in captures.values()]
     if source_selector:
         delivery["source_selector"] = source_selector
@@ -11773,6 +11823,9 @@ def cmd_vault_run(args):
             )
         approval_wait = _vault_approval_wait_seconds(args, help_command=help_command)
         waited_for_approval = False
+        # A pending batch can outlive its temporary member. Approval permits
+        # resuming with the original member only, not reusing its name.
+        temporary_pins: dict[str, DeliveryIdentity] = {}
         while True:
             try:
                 grant, one_shot_grants, secrets, audit_identities = _resolve_vault_run_delivery(
@@ -11781,6 +11834,7 @@ def cmd_vault_run(args):
                     command_argv,
                     args=args,
                     source_selector=source_selector,
+                    temporary_pins=temporary_pins,
                 )
                 break
             except TaskCliError as exc:
@@ -11795,6 +11849,9 @@ def cmd_vault_run(args):
                     waited_for_approval = True
                     continue
                 raise
+    except vault_service.SecretExpiredError as exc:
+        _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
+        return 1
     except vault_service.SecretNotFoundError as exc:
         _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
         return 1
@@ -11844,6 +11901,7 @@ def cmd_vault_run(args):
                 sys.stderr.buffer,
                 env_exclude=secret_env_names,
             ) as output_bridge:
+                _check_vault_temporary_handoff(engine, audit_identities, mode="run")
                 handoff_started = True
                 result = api.avault_agent_deliver_run(
                     grant_id=grant["id"],
@@ -11861,8 +11919,17 @@ def cmd_vault_run(args):
             exit_code = int(result["exit_code"])
             delivered = True
         else:
+            _check_vault_temporary_handoff(engine, audit_identities, mode="run")
             handoff_started = True
             exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
+    except vault_service.SecretExpiredError as exc:
+        _release_one_shot_reservations(engine, one_shot_grants)
+        _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
+        return 1
+    except vault_service.SecretNotFoundError as exc:
+        _release_one_shot_reservations(engine, one_shot_grants)
+        _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
+        return 1
     except TaskCliError as exc:
         if handoff_started:
             _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
@@ -11877,6 +11944,7 @@ def cmd_vault_run(args):
                 [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
             )
             requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=command_argv)
+            _pin_vault_run_approval(delivery, audit_identities)
             protected_names = [
                 _record_secret_name(secret["name"])
                 for secret in secrets
@@ -11909,10 +11977,15 @@ def cmd_vault_run(args):
         return 1
     if delivered:
         _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
+        # Standalone avault returns the same status channel for a child failure
+        # and its own pre-spawn errors. Nonzero is not proof of a completed use
+        # for temporary history; leave ordinary audit and reservation behavior intact.
+        confirmed = [identity for identity in audit_identities
+                     if identity.expires_at is None or grant is not None or exit_code == 0]
         try:
             with engine.begin() as conn:
                 vault_service.record_deliveries(
-                    conn, audit_identities, requester={"source": "cli", "pid": os.getpid()}, mode="run"
+                    conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
                 )
         except Exception:
             pass
@@ -12127,14 +12200,25 @@ def _wait_for_vault_delivery_approval(args, exc: TaskCliError, *, timeout: float
         vault_service.release_request_waiter_lock(lock, discard=terminal)
 
 
-def _vault_provision_success_usage(engine, name: str) -> str:
+def _vault_provision_success_usage(engine, name: str, *, temporary_request_id: str | None = None) -> str:
     from storage import vault_service
 
     try:
         with engine.connect() as conn:
-            metadata = vault_service.get_secret_meta(conn, name)
+            if temporary_request_id is None:
+                metadata = vault_service.get_secret_meta(conn, name)
+            else:
+                metadata = vault_service.get_temporary_provision_secret(conn, temporary_request_id, name)
+                if metadata is None:
+                    raise TaskCliError(
+                        "the temporary secret from this request is no longer available",
+                        code="secret_not_found", details={"request_id": temporary_request_id},
+                        help_command="vibe vault request --help",
+                    )
     except vault_service.SecretNotFoundError:
         return " — check `vibe vault list` for its current availability."
+    if temporary_request_id is not None:
+        return vault_service.temporary_provision_usage(metadata, temporary_request_id)
     if vault_service.has_named_field_shape(metadata):
         return vault_service.provision_field_hint(metadata)
     return f" — use it via: vibe vault run --env {name} -- <command>"
@@ -12156,6 +12240,7 @@ def cmd_vault_request(args):
                 name,
                 reason=getattr(args, "reason", None),
                 spec=spec,
+                temporary_minutes=getattr(args, "temp", None),
                 # Carry the caller session (AVIBE_SESSION_ID) so the provision card can be
                 # scoped to the originating chat, like access/sign requests.
                 requester=_vault_cli_requester(args),
@@ -12216,13 +12301,16 @@ def cmd_vault_request(args):
                         )
                     )
                     return 1
+                usage = _vault_provision_success_usage(
+                    engine, name, temporary_request_id=req["id"] if req.get("temporary") else None,
+                )
                 _print_cli_payload(
                     "vault_request",
                     request_id=req["id"],
                     secret_name=name,
                     status="fulfilled",
                     request=waited,
-                    message=f"'{name}' is now available{_vault_provision_success_usage(engine, name)}",
+                    message=f"'{name}' is now available{usage}",
                 )
                 return 0
             _print_task_error(
@@ -12256,6 +12344,9 @@ def cmd_vault_request(args):
         return 1
     except vault_service.VaultSecretAccessError as exc:
         _print_task_error(TaskCliError(str(exc), code="vault_access_forbidden", help_command=help_command))
+        return 1
+    except vault_service.SecretExistsError as exc:
+        _print_task_error(TaskCliError(f"secret '{exc}' already exists", code="secret_exists", help_command=help_command))
         return 1
     except vault_service.VaultServiceError as exc:
         _print_task_error(TaskCliError(str(exc), code="invalid_spec", help_command=help_command))
@@ -12451,6 +12542,38 @@ def cmd_vault_await(args):
     except Exception as exc:
         _print_task_error(exc, help_command=help_command)
         return 1
+
+
+def _vault_temporary_minutes(value: str) -> int:
+    from storage.vault_temporary import MAX_TEMPORARY_MINUTES, MIN_TEMPORARY_MINUTES
+
+    if not value.isascii() or not value.isdecimal() or len(value) > 4 or not MIN_TEMPORARY_MINUTES <= int(value) <= MAX_TEMPORARY_MINUTES:
+        raise argparse.ArgumentTypeError("--temp requires an integer from 5 to 1440 minutes")
+    return int(value)
+
+
+def cmd_vault_release(args):
+    from storage import vault_crypto, vault_service
+
+    help_command = "vibe vault release --help"
+    name = args.name
+    try:
+        if not vault_crypto.is_valid_secret_name(name):
+            raise TaskCliError("release needs a whole secret name", code="invalid_name", help_command=help_command)
+        with _open_vault_engine().begin() as conn:
+            vault_service.release_temporary_secret(conn, name)
+        _publish_cli_vaults_updated(scope="secret", secret_name=name)
+        _print_cli_payload("vault_released", secret_name=name)
+        return 0
+    except vault_service.TemporarySecretReleaseError as exc:
+        _print_task_error(TaskCliError(str(exc), code=exc.code, help_command=help_command))
+    except vault_service.VaultSecretAccessError as exc:
+        _print_task_error(TaskCliError(str(exc), code="vault_access_forbidden", help_command=help_command))
+    except vault_service.SecretNotFoundError as exc:
+        _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
+    except Exception as exc:
+        _print_task_error(exc, help_command=help_command)
+    return 1
 
 
 def cmd_vault_withdraw(args):
@@ -12784,6 +12907,8 @@ def cmd_vault_fetch(args):
     arguments = {key: getattr(args, key, None) for key in (
         "auth", "url", "method", "header", "session_id", "approval_wait",
     )}
+    if getattr(args, "provision_request_id", None) is not None:
+        arguments["provision_request_id"] = args.provision_request_id
     arguments.update(caller_pid=os.getpid(), no_approval_wait=bool(getattr(args, "no_approval_wait", False)))
     output = getattr(args, "output", None)
     try:
@@ -12810,6 +12935,8 @@ def cmd_vault_fetch(args):
             # The previous fetch proved no handoff. Continue once, with the same
             # bytes and canonical record; never reopen a pipe or wait twice.
             arguments.update(auth=approval["auth"], no_approval_wait=True, approval_wait=None)
+            if "provision_request_id" in approval:
+                arguments["provision_request_id"] = approval["provision_request_id"]
             response = _vault_control_request("vault.fetch", arguments, timeout=125.0)
     payload = response["payload"]
     if payload.get("kind") != "vault_fetch":
@@ -12902,6 +13029,7 @@ def cmd_vault_inject(args):
             engine,
             selector_args,
             help_command=help_command,
+            delivery_mode="inject",
         )
         grant, one_shot_grants, secrets, audit_identities = _resolve_vault_inject_delivery(
             engine,
@@ -12971,6 +13099,9 @@ def cmd_vault_inject(args):
         else:
             _release_one_shot_reservations(engine, one_shot_grants)
         _print_task_error(exc)
+        return 1
+    except vault_service.TemporarySecretDeliveryError as exc:
+        _print_task_error(TaskCliError(str(exc), code=exc.code, help_command=help_command))
         return 1
     except api.AvaultError as exc:
         _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-inject-one-shot")
@@ -20986,7 +21117,7 @@ def build_parser():
     )
     vault_subparsers = vault_parser.add_subparsers(
         dest="vault_command",
-        metavar="{list,find,tags,edit,remove,run,fetch,access,sign,await,request,export,inject,key}",
+        metavar="{list,find,tags,edit,remove,run,fetch,access,sign,await,request,release,export,inject,key}",
     )
     vault_subparsers.required = True
 
@@ -21129,6 +21260,8 @@ def build_parser():
     )
     vault_run_parser.add_argument("--tag", action="append", metavar="TAG", help="Inject all value-deliverable secrets with this tag. Repeatable.")
     vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
+    vault_run_parser.add_argument("--provision-request-id", action="append", metavar="ID",
+                                  help="Require the selected temporary record from this fulfilled request (repeatable)")
     _add_vault_approval_wait_args(vault_run_parser)
     vault_run_parser.add_argument("command_argv", nargs=argparse.REMAINDER, help="-- followed by the command to run")
     _add_json_noop(vault_run_parser)
@@ -21153,6 +21286,8 @@ def build_parser():
     vault_fetch_parser.add_argument("--data", help="Request body (string)")
     vault_fetch_parser.add_argument("--data-file", help="Request body read from this file")
     vault_fetch_parser.add_argument("--output", help="Write the response body to this file instead of stdout")
+    vault_fetch_parser.add_argument("--provision-request-id", metavar="ID",
+                                    help="Require the selected temporary record from this fulfilled request")
     _add_vault_approval_wait_args(vault_fetch_parser)
     _add_json_noop(vault_fetch_parser)
 
@@ -21359,7 +21494,15 @@ def build_parser():
         error_help_command="vibe vault request --help",
     )
     vault_request_parser.add_argument("name", help="Secret name being requested")
+    from storage.vault_temporary import DEFAULT_TEMPORARY_MINUTES
+
+    vault_request_parser.add_argument("--temp", nargs="?", type=_vault_temporary_minutes,
+                                      const=DEFAULT_TEMPORARY_MINUTES, metavar="MINUTES",
+                                      help="Automatically delete the secret 5–1440 minutes after it is saved (default: 15)")
     vault_request_parser.add_argument("--reason", help="Why the secret is needed (shown to the user)")
+    vault_release_parser = vault_subparsers.add_parser("release", help="Delete a temporary secret you are allowed to use")
+    vault_release_parser.add_argument("name", help="Temporary secret name")
+    _add_json_noop(vault_release_parser)
     vault_request_parser.add_argument("--spec", help="Read non-secret creation hints from this JSON file, or '-' for stdin")
     vault_request_parser.add_argument("--spec-json", help="Inline JSON object with non-secret creation hints")
     vault_request_parser.add_argument("--wait", type=float, metavar="SECONDS", help="Block until fulfilled, up to SECONDS")
@@ -22466,6 +22609,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("vault", "sign"): "member",
     ("vault", "await"): "member",
     ("vault", "withdraw"): "member",
+    ("vault", "release"): "member",
     ("vault", "request"): "member",
     ("vault", "inject"): "member",
     ("vault", "export"): "member",
@@ -22944,6 +23088,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_vault_await(args))
         if args.vault_command == "withdraw":
             sys.exit(cmd_vault_withdraw(args))
+        if args.vault_command == "release":
+            sys.exit(cmd_vault_release(args))
         if args.vault_command == "request":
             sys.exit(cmd_vault_request(args))
         if args.vault_command == "export":

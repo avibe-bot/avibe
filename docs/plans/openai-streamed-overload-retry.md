@@ -39,10 +39,13 @@ their existing budget, so total upstream attempts need not be limited to two.
 If no retry can be admitted, only the resolver's terminal error is delivered.
 
 For an HTTP 200 Responses `error` event (`type:error`) with machine code
-`upstream_http2_stream_error`, the gateway instead immediately resends the full
-request to the same eligible Source/model/identity. The code may be at the
-root or in the engine's nested `error.code`; conflicting codes or prose alone
-never grant replay. A failure before the first output uses the same spool.
+`upstream_http2_stream_error` or `upstream_stream_read_error`, the gateway instead
+immediately resends the full request to the same eligible Source/model/identity.
+The code may be at the root or under `error.code`. A `response.failed` event
+with `response.error.code: upstream_stream_read_error` uses the same path;
+a nonempty or malformed terminal output snapshot cannot prove that no hosted
+execution took place. Conflicting codes or prose alone never grant replay.
+A failure before the first output uses the same spool.
 The first body must still be private, with no observed provider-hosted tool
 call item or progress event; merely declaring a tool is not execution.
 Stateful continuations and background work are not replayed. This is not a

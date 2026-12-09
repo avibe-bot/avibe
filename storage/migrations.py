@@ -216,7 +216,11 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
 SEALED_SCHEDULE_TABLES = {
     "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
-HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | SEALED_SCHEDULE_TABLES
+HEAD_TABLES = (
+    (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"})
+    | SEALED_SCHEDULE_TABLES
+    | {"vault_temporary_lifetimes"}
+)
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
     "agent_runs",

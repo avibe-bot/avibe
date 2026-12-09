@@ -386,18 +386,23 @@ def main() -> int:
             outcome, consent = run_probe(Sites(), password, lambda: synthesize(private_dir))
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-        if consent is not None:
-            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
-                output.write(f"consent_state={consent}\n")
     except ProbeFailure as error:
         outcome, consent = error.outcome, None
     except Exception:
         # No traceback or exception message may carry a URL, header, or body.
         outcome, consent = Outcome("failed", "internal"), None
     print(outcome.line(min(999_999, int((time.monotonic() - start) * 1000))), flush=True)
-    # Authentication/interaction failures block the second login. After a trusted
-    # status read, the final report can fail ASR independently of the UI path.
-    return int(consent is None)
+    # Preserve the private outcome even when handing off the consent bit fails.
+    # The nonzero exit still bars UI login; a later scan may publish the voice row.
+    if consent is None:
+        return 1
+    try:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+            output.write(f"consent_state={consent}\n")
+    except (KeyError, OSError):
+        print("[rehearsal] voice_delivery=github_output", flush=True)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
