@@ -7495,7 +7495,7 @@
       "parsedBase32": "已识别 · Base32 2FA 密钥",
       "previewMeta": "{{algorithm}} · {{digits}} 位 / {{period}} 秒 · 点击复制",
       "previewInvalid": "请输入有效的 otpauth://totp 链接或 Base32 密钥以预览动态码。",
-      "previewInvalidHotp": "仅支持基于时间的 otpauth://totp 链接（暂不支持计数器型 HOTP）。",
+      "previewInvalidHotp": "仅支持基于时间的 otpauth://totp 链接，不支持计数器型 HOTP。",
       "previewInvalidAlgorithm": "不支持的哈希算法，仅支持 SHA1、SHA256 或 SHA512。",
       "previewInvalidDigits": "仅支持 6 位或 8 位 2FA 动态码。",
       "previewInvalidPeriod": "刷新周期需在 1 至 300 秒之间。",

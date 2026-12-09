@@ -208,6 +208,23 @@ export function VaultSecretFieldsEditor({
     // An open popup stays with its record, as the draft does (a renamed default moves it; a label
     // that now names a different record must not inherit it), and closes when the record is gone.
     setGeneratorOpen((open) => (open === null || open === NEW_FIELD ? open : reconciled.rekey(open)));
+    // Reconcile staged field_type overrides and pending unmark confirmations across remote renames/removals.
+    setFieldTypeOverrides((prev) => {
+      if (prev.size === 0) return prev;
+      const nextOverrides = new Map<string, VaultFieldType>();
+      for (const [name, override] of prev) {
+        const key = reconciled.rekey(name);
+        if (key === null) continue;
+        const baseType: VaultFieldType = isVaultTotpField(next, key) ? 'totp' : 'secret';
+        if (override !== baseType) nextOverrides.set(key, override);
+      }
+      return nextOverrides;
+    });
+    setPendingUnmarkField((pending) => {
+      if (pending === null) return null;
+      const key = reconciled.rekey(pending);
+      return key !== null && isVaultTotpField(next, key) ? key : null;
+    });
     if (reconciled.removed.length > 0) {
       setDraftNotice(t('vaults.fields.draftsDropped', { fields: reconciled.removed.join(', ') }));
     } else {

@@ -402,7 +402,7 @@ export function VaultTotpRevealDialog({
 
   const [code, setCode] = useState<string | null>(null);
   const [period, setPeriod] = useState(30);
-  const [expiresAtUnix, setExpiresAtUnix] = useState<number | null>(null);
+  const [deadlineMs, setDeadlineMs] = useState<number | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState(30);
   const [error, setError] = useState<string | null>(null);
   const [needsAuth, setNeedsAuth] = useState(false);
@@ -435,27 +435,29 @@ export function VaultTotpRevealDialog({
       if (!res?.ok || !res.code) {
         setNeedsAuth(isAvaultAuthorizationRequired(res));
         setCode(null);
-        setExpiresAtUnix(null);
+        setDeadlineMs(null);
         setError(vaultErrorMessage(tRef.current, res, tRef.current('vaults.totp.loadFailed')));
         return;
       }
       const nextPeriod = typeof res.period === 'number' && res.period > 0 ? res.period : 30;
-      const nextExpires =
-        typeof res.expires_at_unix === 'number' && res.expires_at_unix > 0
-          ? res.expires_at_unix
-          : Math.floor(Date.now() / 1000) + (res.remaining_seconds ?? nextPeriod);
-      const nextRemaining = Math.max(1, nextExpires - Math.floor(Date.now() / 1000));
+      const serverRemaining =
+        typeof res.remaining_seconds === 'number' && Number.isFinite(res.remaining_seconds) && res.remaining_seconds > 0
+          ? res.remaining_seconds
+          : typeof res.expires_at_unix === 'number' && res.expires_at_unix > 0
+            ? Math.max(1, res.expires_at_unix - Math.floor(Date.now() / 1000))
+            : nextPeriod;
+      const nextRemaining = Math.max(1, Math.min(nextPeriod, Math.ceil(serverRemaining)));
       setError(null);
       setNeedsAuth(false);
       setCode(res.code);
       setPeriod(nextPeriod);
-      setExpiresAtUnix(nextExpires);
+      setDeadlineMs(Date.now() + nextRemaining * 1000);
       setRemainingSeconds(nextRemaining);
     } catch (err: unknown) {
       if (!openRef.current) return;
       setNeedsAuth(isAvaultAuthorizationRequired(err));
       setCode(null);
-      setExpiresAtUnix(null);
+      setDeadlineMs(null);
       setError(vaultErrorMessage(tRef.current, err, tRef.current('vaults.totp.loadFailed')));
     } finally {
       inFlightRef.current = false;
@@ -474,7 +476,7 @@ export function VaultTotpRevealDialog({
         copyTimerRef.current = null;
       }
       setCode(null);
-      setExpiresAtUnix(null);
+      setDeadlineMs(null);
       setError(null);
       setNeedsAuth(false);
       setCopyState('idle');
@@ -482,11 +484,10 @@ export function VaultTotpRevealDialog({
   }, [open, secretName, field, fetchNonce, loadCode]);
 
   useEffect(() => {
-    if (!open || !expiresAtUnix || error) return undefined;
+    if (!open || !deadlineMs || error) return undefined;
     let timer = 0;
     const tick = () => {
-      const nowSecs = Math.floor(Date.now() / 1000);
-      const left = expiresAtUnix - nowSecs;
+      const left = Math.ceil((deadlineMs - Date.now()) / 1000);
       if (left <= 0) {
         window.clearInterval(timer);
         setRemainingSeconds(0);
@@ -497,7 +498,7 @@ export function VaultTotpRevealDialog({
     };
     timer = window.setInterval(tick, 500);
     return () => window.clearInterval(timer);
-  }, [open, expiresAtUnix, error, loadCode]);
+  }, [open, deadlineMs, error, loadCode]);
 
   const handleCopy = useCallback(() => {
     if (!code || remainingSeconds <= 0) return;
