@@ -152,6 +152,15 @@ STEP_LINE_LIMIT = 850
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
+SCREEN_STATES = ("none", "ready", "secure_field_present", "secure_field_unreadable", "capture_unavailable",
+                 "publication_unverified")
+# The post-cleanup upload can still fail. Certify both outcomes for a ready pair.
+SCREEN_DISPOSITIONS = (
+    PREFIX + b"screens=none\n",
+    PREFIX + b"screens=uploaded count=2\n",
+    *(PREFIX + f"screens=withheld reason={state}\n".encode("ascii") for state in SCREEN_STATES[2:]),
+)
+SCREEN_ISSUE_PREFIX = b"[rehearsal-screenshot-issue]"
 # The shell emits this fixed sequence after cleanup. No path or diagnostic text
 # from cleanup is ever appended to the scanned report.
 CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_erase", "github_env",
@@ -649,7 +658,7 @@ def step_fields(suffix: str) -> dict[str, str]:
 def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password_in_public_output: str,
                        cleanup: str, preflight: str, ui_withheld: bool = False, device: str | None = None,
                        window_size: tuple[int, int] = (0, 0), status: str | None = None,
-                       xcode_wait: str | None = None) -> bytes:
+                       xcode_wait: str | None = None, strict_screenshot_issue: bool = False) -> bytes:
     # `counts` does not mean issue-free: every reviewer step has positive evidence,
     # and the only allowed blemish is the declared raw-102 landing-probe limit.
     # Voice probes and descriptive diagnostics (e.g. severity or agent_bubble) are not gates.
@@ -663,6 +672,8 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
         reason = "preflight_not_clean"
     elif device == "ipad-a16" and not 1 <= window_size[0] < window_size[1] <= 4096:
         reason = "window_unobserved"
+    elif strict_screenshot_issue:
+        reason = "unallowed_issue"
     elif ui_withheld:
         reason = "ui_records_withheld"
     else:
@@ -702,9 +713,13 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     ui_withheld: dict[str, int] = {}
     ui_ran = status != "voice_gate"
     width = height = 0
+    strict_screenshot_issue = False
     if ui_ran:
         with open_log(directory / "raw-rehearsal.log") as stream:
             records, ui_withheld = read_steps(stream)
+            stream.seek(0)
+            # Even a truncated or malformed reserved marker cannot prove absence of a strict issue.
+            strict_screenshot_issue = any(True for _ in private_records(stream, 64, prefix=SCREEN_ISSUE_PREFIX))
             if device is not None:
                 stream.seek(0)
                 width, height = read_window(stream)
@@ -764,7 +779,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     return b"".join(
         submission_verdict(steps, password_in_public_output="false", cleanup=cleanup,
                            preflight=preflight_result, ui_withheld=bool(ui_withheld), device=device,
-                           window_size=(width, height), status=status, xcode_wait=xcode_wait)
+                           window_size=(width, height), status=status, xcode_wait=xcode_wait,
+                           strict_screenshot_issue=strict_screenshot_issue)
         for cleanup in ("ok", "failed")
     ) + body
 
@@ -790,17 +806,21 @@ def scan_publication(candidate: bytes, password: str) -> str:
     if not password or not 0 < len(candidate) < PUBLIC_REPORT_LIMIT:
         return "unknown"
     spellings = transformed_passwords(password)
-    if any(value in SIMULATOR_CLEARED for value in spellings):
+    command_lines = (SIMULATOR_CLEARED, *(f"screens={state}\n".encode("ascii") for state in SCREEN_STATES))
+    if any(value in line for line in command_lines for value in spellings):
         return "true"
-    # Cleanup runs after the scanner. Certify every possible successful-scan
-    # publication, including the separators between its fixed lines and report.
+    # Cleanup and upload run after the scanner. Cover the report and all fixed
+    # screenshot outcomes, including a match spanning the report's final LF.
     clean_verdict, failed_verdict, body = candidate.split(b"\n", 2)
     for size in range(len(CLEANUP_TOKENS) + 1):
         for tokens in combinations(CLEANUP_TOKENS, size):
             cleanup = PREFIX + b"cleanup=" + (",".join(tokens) or "ok").encode("ascii") + b"\n"
             verdict = failed_verdict if tokens else clean_verdict
-            if any(value in SCAN_CLEAN_LINE + cleanup + verdict + b"\n" + body for value in spellings):
-                return "true"
+            public = SCAN_CLEAN_LINE + cleanup + verdict + b"\n" + body
+            for line in SCREEN_DISPOSITIONS:
+                published = public + line
+                if any(value in published for value in spellings):
+                    return "true"
     return "false"
 
 
@@ -884,7 +904,45 @@ def configure_test_run(products: Path) -> None:
         plistlib.dump(spec, stream)
 
 
+SCREEN_NAMES = ("previous_step.png", "account_step_failed.png")
+SCREEN_LIMIT = 2 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SCREEN_WITHHELD = (b"secure_field_present\n", b"secure_field_unreadable\n", b"capture_unavailable\n")
+
+
+def stage_failure_screens(source: Path, destination: Path) -> str:
+    """Stage an all-or-nothing pair from the private XCTest writer, never read the result bundle."""
+    if source.is_symlink() or not source.is_dir():
+        return "capture_unavailable"
+    try:
+        names = {entry.name for entry in source.iterdir()}
+        with open_log(source / "screens.status") as receipt:
+            status = receipt.read(32)
+        if names == {"screens.status"} and status in SCREEN_WITHHELD:
+            return status.decode("ascii").rstrip("\n")
+        if status != b"ready\n" or names != {"screens.status", *SCREEN_NAMES}:
+            return "capture_unavailable"
+        images = []
+        for name in SCREEN_NAMES:
+            with open_log(source / name) as image:
+                data = image.read(SCREEN_LIMIT + 1)
+            if not len(PNG_SIGNATURE) < len(data) <= SCREEN_LIMIT or not data.startswith(PNG_SIGNATURE):
+                return "capture_unavailable"
+            images.append(data)
+        destination.mkdir(mode=0o700)
+        for name, data in zip(SCREEN_NAMES, images):
+            with (destination / name).open("xb") as image:
+                if image.write(data) != len(data):
+                    return "capture_unavailable"
+        return "ready"
+    except (OSError, LogTooLarge):
+        return "capture_unavailable"
+
+
 def main(args: list[str]) -> int:
+    if len(args) == 3 and args[0] == "stage-failure-screens":
+        print(stage_failure_screens(Path(args[1]), Path(args[2])))
+        return 0
     if len(args) == 2 and args[0] == "configure-test-run":
         try:
             configure_test_run(Path(args[1]))
