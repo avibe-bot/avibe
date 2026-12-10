@@ -17,11 +17,12 @@ import {
   useActionShortcuts,
 } from '../../lib/actionShortcuts';
 import { isComposingKey } from '../../lib/imeComposition';
-import type { EffortMenu, ModelCandidate } from '../settings/models/types';
+import type { EffortMenu, FamilySelections, ModelCandidate } from '../settings/models/types';
 import {
   hubCatalogModels,
   loadBackendModelsWithRefresh,
   modelOptionLabel,
+  resolveFamilySelection,
   supersedesHubAnswer,
   type BackendModels,
 } from '../../lib/backendModels';
@@ -189,6 +190,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const [effortMenusByBackend, setEffortMenusByBackend] = useState<
     Record<string, Record<string, EffortMenu>>
   >({});
+  const [familySelectionsByBackend, setFamilySelectionsByBackend] = useState<
+    Record<string, FamilySelections>
+  >({});
   const [catalogSourceByBackend, setCatalogSourceByBackend] = useState<
     Record<string, BackendModels['catalogSource']>
   >({});
@@ -264,9 +268,20 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const backendOffersModels = displayedAgent?.backend_capabilities?.offers_models !== false;
   const backendCanResume = displayedAgent?.backend_capabilities?.can_resume !== false;
   const currentEffort = displayValue.reasoning_effort;
+  const familySelections = familySelectionsByBackend[backend];
+  const displayedCurrent = useMemo(
+    () => resolveFamilySelection(familySelections, currentModel, currentEffort),
+    [familySelections, currentModel, currentEffort],
+  );
+  const displayedCurrentModel = displayedCurrent.model;
+  const displayedCurrentEffort = displayedCurrent.effort;
+  const currentModelAliased = displayedCurrent.aliased;
   // The closed trigger names the model as the menu does, from labels remembered
   // across pickers and loads; the raw id stays one hover away.
-  const currentModelLabel = useRememberedModelLabel(backend, currentModel) ?? currentModel;
+  const rememberedCurrentModelLabel = useRememberedModelLabel(backend, displayedCurrentModel);
+  const currentModelLabel = currentModelAliased && displayedCurrentModel
+    ? modelOptionLabel(displayedCurrentModel, modelLabelsByBackend[backend])
+    : (rememberedCurrentModelLabel ?? displayedCurrentModel);
   // Fast mode is the route's to ask for and the response's to confirm. The toggle
   // works wherever the model's hop is asked for the fast tier, confirmed or not;
   // the mark says which: a filled bolt where the last fast response ran fast, a
@@ -277,14 +292,27 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // The model a turn runs on: the route's own, else its Agent's default, which a
   // Session that materialized its Agent at the first turn keeps without copying.
   const effectiveModel = currentModel || displayedAgent?.model || null;
-  const fastState = useRememberedFastModel(backend, effectiveModel, fastControls && (fastOn || open));
+  const displayedEffective = useMemo(
+    () => resolveFamilySelection(familySelections, effectiveModel, currentEffort),
+    [familySelections, effectiveModel, currentEffort],
+  );
+  const displayedEffectiveModel = displayedEffective.model;
+  const fastState = useRememberedFastModel(backend, displayedEffectiveModel, fastControls && (fastOn || open));
   const fastOffered = fastState === 'offered';
   const fastActive = fastControls && fastOn && fastOffered;
   const fastUnconfirmed = fastControls && fastOn && fastState === 'unconfirmed';
   // A locked Agent's trigger leads with the model a turn runs on: the route's own,
   // else its Agent's default.
   const lockedModel = agentLocked ? effectiveModel : null;
-  const lockedModelLabel = useRememberedModelLabel(backend, lockedModel) ?? lockedModel;
+  const displayedLocked = resolveFamilySelection(familySelections, lockedModel, currentEffort);
+  const displayedLockedModel = displayedLocked.model;
+  const displayedTriggerEffort = agentLocked && !currentModel && displayedLocked.aliased
+    ? displayedLocked.effort
+    : displayedCurrentEffort;
+  const rememberedLockedModelLabel = useRememberedModelLabel(backend, displayedLockedModel);
+  const lockedModelLabel = displayedLocked.aliased && displayedLockedModel
+    ? modelOptionLabel(displayedLockedModel, modelLabelsByBackend[backend])
+    : (rememberedLockedModelLabel ?? displayedLockedModel);
   const snapshotAgentLabel = displayValue.agent_display_name?.trim() || null;
   // Only a direct configured-assistant archived row yields to the Session's binding snapshot
   // (or localized removed when no snapshot exists). A named custom Agent backed by a
@@ -345,6 +373,12 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         delete next.opencode;
         return next;
       });
+      setFamilySelectionsByBackend((prev) => {
+        if (!prev.opencode) return prev;
+        const next = { ...prev };
+        delete next.opencode;
+        return next;
+      });
     };
     window.addEventListener('avibe:opencode-model-options-changed', clearOpenCodeModels);
     return () => {
@@ -365,6 +399,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     setModelLabelsByBackend({});
     setReasoningByBackend({});
     setEffortMenusByBackend({});
+    setFamilySelectionsByBackend({});
     setCatalogSourceByBackend({});
   }, [surfaceActive]);
 
@@ -394,7 +429,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       api,
       backend,
       (result) => {
-        const { models, modelLabels, reasoningOptions, effortMenus, catalogRefreshPending, catalogSource } = result;
+        const { models, modelLabels, reasoningOptions, effortMenus, familySelections: nextFamilySelections, catalogRefreshPending, catalogSource } = result;
         const knownHub = hubBackendsRef.current.has(backend);
         const knownDirectTrial = directTrialBackendsRef.current.has(backend);
         // A Hub or direct trial answer marks its backend; a confirmed non-trial Direct
@@ -417,6 +452,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         if (!supersedesHubAnswer(result, knownHub || knownDirectTrial)) return;
         setReasoningByBackend((prev) => ({ ...prev, [backend]: reasoningOptions ?? {} }));
         setEffortMenusByBackend((prev) => ({ ...prev, [backend]: effortMenus ?? {} }));
+        setFamilySelectionsByBackend((prev) => ({ ...prev, [backend]: nextFamilySelections ?? {} }));
         setCatalogSourceByBackend((prev) => ({ ...prev, [backend]: catalogSource }));
         setModelsByBackend((prev) => ({ ...prev, [backend]: models }));
         setModelLabelsByBackend((prev) => ({ ...prev, [backend]: modelLabels ?? {} }));
@@ -473,11 +509,12 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // current choice visible as the active row to change, never silently replaced
   // and never re-offered once switched away.
   const selectedModel = agentLocked ? effectiveModel : currentModel;
+  const displayedSelectedModel = agentLocked ? displayedEffectiveModel : displayedCurrentModel;
   const staleSelectedModel =
     catalogAnswered
     && !assistantOwnedModel
     && Boolean(selectedModel)
-    && !models.includes(selectedModel!)
+    && !models.includes(displayedSelectedModel!)
       ? selectedModel!
       : null;
   // Show the search field only when the list is long enough to warrant it, so
@@ -502,19 +539,19 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const resolvedHighlightedModel = useMemo(() => {
     if (!open || !compact || filteredModels.length === 0) return null;
     if (draftModel !== undefined && filteredModels.includes(draftModel)) return draftModel;
-    if (currentModel && filteredModels.includes(currentModel)) return currentModel;
-    if (effectiveModel && filteredModels.includes(effectiveModel)) return effectiveModel;
+    if (displayedCurrentModel && filteredModels.includes(displayedCurrentModel)) return displayedCurrentModel;
+    if (displayedEffectiveModel && filteredModels.includes(displayedEffectiveModel)) return displayedEffectiveModel;
     return filteredModels[0] ?? null;
-  }, [compact, currentModel, draftModel, effectiveModel, filteredModels, open]);
+  }, [compact, displayedCurrentModel, displayedEffectiveModel, draftModel, filteredModels, open]);
   // In compact keyboard navigation, effort options and hints follow the
   // highlighted model (or hide cleanly when a filter matches zero models).
   const previewModel = compact && open && !agentPage && keyboardNavActive
     ? resolvedHighlightedModel
-    : currentModel;
+    : displayedCurrentModel;
   // For a direct assistant_trial catalog, resolve efforts against the inherited
   // Agent model when the session has no explicit model override (including locked
   // Bot routes), while keeping empty options when neither supplies a model.
-  const effortLookupModel = isDirectTrialCatalog ? (previewModel ?? effectiveModel) : previewModel;
+  const effortLookupModel = isDirectTrialCatalog ? (previewModel ?? displayedEffectiveModel) : previewModel;
   const effortOptions = useMemo(
     () => (
       catalogAnswered
@@ -530,12 +567,12 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const effortNotOn = (previewModel && effortMenus?.[previewModel]?.not_on) || null;
   // Routing now refuses the saved effort on every hop: it is out of the menu, but
   // the route still sends it, so it shows as itself and says so.
-  const refusedEffort = catalogAnswered && previewModel === currentModel && draftEffort === undefined
-    ? refusedSavedEffort(currentEffort, currentModel, effortMenus)
+  const refusedEffort = catalogAnswered && previewModel === displayedCurrentModel && draftEffort === undefined
+    ? refusedSavedEffort(displayedCurrentEffort, displayedCurrentModel, effortMenus)
     : null;
-  const rawPreviewEffort = draftEffort !== undefined ? draftEffort : (currentEffort ?? null);
+  const rawPreviewEffort = draftEffort !== undefined ? draftEffort : (displayedCurrentEffort ?? null);
   const previewEffort = useMemo(() => {
-    if (!compact || !open || agentPage || !keyboardNavActive) return currentEffort ?? null;
+    if (!compact || !open || agentPage || !keyboardNavActive) return displayedCurrentEffort ?? null;
     if (resolvedHighlightedModel === null) return null;
     if (rawPreviewEffort === null) return null;
     if (refusedEffort !== null && rawPreviewEffort === refusedEffort) return rawPreviewEffort;
@@ -543,7 +580,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     return isEffortSupported(backend, resolvedHighlightedModel, rawPreviewEffort, backendReasoning)
       ? rawPreviewEffort
       : null;
-  }, [agentPage, backend, backendReasoning, catalogAnswered, compact, currentEffort, keyboardNavActive, open, rawPreviewEffort, refusedEffort, resolvedHighlightedModel]);
+  }, [agentPage, backend, backendReasoning, catalogAnswered, compact, displayedCurrentEffort, keyboardNavActive, open, rawPreviewEffort, refusedEffort, resolvedHighlightedModel]);
   // The layout and the column read one answer, so a refused-only column keeps its place.
   const showEffortColumn = effortOptions.length > 0 || refusedEffort !== null;
   // Names only when an effort needs one; a role that cannot read Sources gets the
@@ -585,15 +622,26 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       reasoning_effort: agent.reasoning_effort ?? null,
     });
   const pickModel = (model: string, reasoning = backendReasoning) => {
+    // Clicking the projected family row of an already-saved exact member keeps
+    // the saved exact selection intact instead of silently rewriting it.
+    if (currentModelAliased && model === displayedCurrentModel) return;
     const patch: AgentRoutePatch = { model };
     // Switching to a model whose effort set no longer includes
     // the current effort: clear it in the same patch so the displayed
     // route matches what dispatches. Choosing the current model
     // again changes nothing, a refused saved effort included.
-    if (model !== currentModel && !isEffortSupported(backend, model, currentEffort, reasoning)) {
+    if (model !== displayedCurrentModel && !isEffortSupported(backend, model, currentEffort, reasoning)) {
       patch.reasoning_effort = null;
     }
     applyPatch(patch);
+  };
+  const pickEffort = (effort: string | null) => {
+    if (currentModelAliased) {
+      if (effort === displayedCurrentEffort) return;
+      applyPatch({ model: displayedCurrentModel, reasoning_effort: effort });
+      return;
+    }
+    applyPatch({ reasoning_effort: effort });
   };
   // Added in place, the new model is the one picked when routeable; the next
   // open reads the list again, as every Hub open does.
@@ -606,6 +654,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       setModelLabelsByBackend((prev) => ({ ...prev, [backend]: catalog.modelLabels ?? {} }));
       setReasoningByBackend((prev) => ({ ...prev, [backend]: catalog.reasoningOptions ?? {} }));
       setEffortMenusByBackend((prev) => ({ ...prev, [backend]: catalog.effortMenus ?? {} }));
+      setFamilySelectionsByBackend((prev) => ({ ...prev, [backend]: catalog.familySelections ?? {} }));
     }
     if (model) pickModel(model, catalog?.reasoningOptions ?? backendReasoning);
   });
@@ -740,6 +789,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           setModelLabelsByBackend((prev) => ({ ...prev, vibey: catalog.modelLabels ?? {} }));
           setReasoningByBackend((prev) => ({ ...prev, vibey: catalog.reasoningOptions ?? {} }));
           setEffortMenusByBackend((prev) => ({ ...prev, vibey: catalog.effortMenus ?? {} }));
+          setFamilySelectionsByBackend((prev) => ({ ...prev, vibey: catalog.familySelections ?? {} }));
           rememberModelLabels('vibey', catalog.modelLabels ?? {});
           rememberFastModels('vibey', {
             offered: catalog.fastModels ?? [],
@@ -827,8 +877,10 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     if (loadingModels || !resolvedHighlightedModel) return;
     const nextModel = resolvedHighlightedModel;
     const nextEffort = previewEffort;
-    const modelChanged = currentModel ? nextModel !== currentModel : nextModel !== effectiveModel;
-    const effortChanged = nextEffort !== (currentEffort ?? null);
+    const modelChanged = displayedCurrentModel
+      ? nextModel !== displayedCurrentModel
+      : nextModel !== displayedEffectiveModel;
+    const effortChanged = nextEffort !== (displayedCurrentEffort ?? null);
     if (modelChanged || effortChanged) {
       const patch: AgentRoutePatch = {};
       if (modelChanged) {
@@ -841,6 +893,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           patch.reasoning_effort = validEffort;
         }
       } else {
+        if (currentModelAliased && displayedCurrentModel) {
+          patch.model = displayedCurrentModel;
+        }
         patch.reasoning_effort = nextEffort;
       }
       applyPatch(patch);
@@ -1129,12 +1184,12 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                   {currentModelLabel}
                 </span>
               )}
-              {currentEffort && (
+              {displayedTriggerEffort && (
                 <span
                   data-route-detail="effort"
                   className="h-5 shrink-0 whitespace-nowrap text-[10px] capitalize leading-5 text-muted before:mr-1.5 before:content-['·']"
                 >
-                  {t(`chat.picker.effortOptions.${currentEffort}`, { defaultValue: currentEffort })}
+                  {t(`chat.picker.effortOptions.${displayedTriggerEffort}`, { defaultValue: displayedTriggerEffort })}
                 </span>
               )}
             </span>
@@ -1152,13 +1207,13 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                   </span>
                 </>
               )}
-              {currentEffort && (
+              {displayedCurrentEffort && (
                 <>
                   <span className="text-muted">·</span>
                   {/* Localize via the same key the column uses so the closed trigger
                       doesn't show raw low/max in zh builds; unknown falls back to raw. */}
                   <span className="shrink-0 text-[10px] capitalize text-muted">
-                    {t(`chat.picker.effortOptions.${currentEffort}`, { defaultValue: currentEffort })}
+                    {t(`chat.picker.effortOptions.${displayedCurrentEffort}`, { defaultValue: displayedCurrentEffort })}
                   </span>
                 </>
               )}
@@ -1275,17 +1330,25 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       pickModel(model);
     };
     const pickCompactEffort = (effort: string | null) => {
-      const patch: AgentRoutePatch = { reasoning_effort: effort };
       const modelStaged = draftModel !== undefined || trimmedQuery.length > 0;
-      if (keyboardNavActive && modelStaged && resolvedHighlightedModel && resolvedHighlightedModel !== currentModel) {
-        patch.model = resolvedHighlightedModel;
-      }
+      const stagedDifferentModel = Boolean(
+        keyboardNavActive && modelStaged && resolvedHighlightedModel && resolvedHighlightedModel !== displayedCurrentModel,
+      );
       setDraftModel(undefined);
       setDraftEffort(undefined);
       setKeyboardNavActive(false);
+      if (!stagedDifferentModel && currentModelAliased) {
+        if (effort === displayedCurrentEffort) return;
+        applyPatch({ model: displayedCurrentModel, reasoning_effort: effort });
+        return;
+      }
+      const patch: AgentRoutePatch = { reasoning_effort: effort };
+      if (stagedDifferentModel && resolvedHighlightedModel) {
+        patch.model = resolvedHighlightedModel;
+      }
       applyPatch(patch);
     };
-    const displayedEffort = keyboardNavActive ? previewEffort : (currentEffort ?? null);
+    const displayedEffort = keyboardNavActive ? previewEffort : (displayedCurrentEffort ?? null);
     const srModelLabel = resolvedHighlightedModel ? modelOptionLabel(resolvedHighlightedModel, modelLabels) : null;
     const srEffortLabel = effortOptions.length > 0
       ? (previewEffort ? effortLabel(previewEffort) : defaultEffortLabel)
@@ -1326,7 +1389,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         <RouteColumn title={t('chat.picker.model')} className={clsx('max-h-[40vh]', !agentLocked && 'border-t border-border')}>
           {modelListBody((model, staleSelected) => {
             const label = modelOptionLabel(model, modelLabels);
-            const active = staleSelected || model === currentModel;
+            const active = staleSelected || model === displayedCurrentModel;
             const highlighted = !staleSelected && keyboardNavActive && model === resolvedHighlightedModel;
             return (
               <RouteItem
@@ -1576,7 +1639,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
             {modelListBody((model, staleSelected) => (
               <RouteItem
                 key={staleSelected ? `stale:${model}` : model}
-                active={staleSelected || model === currentModel}
+                active={staleSelected || model === displayedCurrentModel}
                 disabled={!staleSelected && loadingModels}
                 onClick={() => (staleSelected ? setOpen(false) : pickModel(model))}
               >
@@ -1604,9 +1667,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
               {/* No effort set is a state too: the model's own default runs, and
                   the menu says so rather than showing no choice at all. */}
               <RouteItem
-                active={!currentEffort}
+                active={!displayedCurrentEffort}
                 disabled={loadingModels}
-                onClick={() => applyPatch({ reasoning_effort: null })}
+                onClick={() => pickEffort(null)}
               >
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span>{defaultEffortLabel}</span>
@@ -1618,9 +1681,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                 return (
                   <RouteItem
                     key={opt}
-                    active={opt === currentEffort}
+                    active={opt === displayedCurrentEffort}
                     disabled={loadingModels}
-                    onClick={() => applyPatch({ reasoning_effort: opt })}
+                    onClick={() => pickEffort(opt)}
                   >
                     <span className="flex min-w-0 flex-1 flex-col">
                       <span className="capitalize">{effortLabel(opt)}</span>

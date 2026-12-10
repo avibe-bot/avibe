@@ -2011,4 +2011,67 @@ describe('AgentRoutePicker stale unrouteable selected model', () => {
       document.execCommand = originalExecCommand;
     }
   });
+
+  it.each([
+    { label: 'legacy saved member ID', presentation: 'compact' as const, savedId: 'gemini-4-hydrogen-high', savedEffort: null as string | null, expectedEffort: 'high' },
+    { label: 'opaque member ID differing from family label', presentation: 'columns' as const, savedId: 'opaque-member-x7', savedEffort: 'low' as string | null, expectedEffort: 'high' },
+  ])('normalizes $label via family_selections in $presentation without rewriting untouched saves', async ({ presentation, savedId, savedEffort, expectedEffort }) => {
+    hubMode = 'hub';
+    directTrialPayload = {
+      ...hubCatalog([
+        { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], routeable: true },
+        { id: 'claude-sonnet-5', display_name: 'Claude Sonnet 5', reasoning_efforts: ['low', 'medium', 'high'], routeable: true },
+      ]),
+      family_selections: {
+        [savedId]: ['gemini-4-hydrogen', expectedEffort],
+      },
+    };
+    const onWrite = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <OptimisticOwner
+        presentation={presentation}
+        initial={{
+          agent_name: 'claude-main',
+          agent_id: 'agt-1',
+          agent_backend: 'claude',
+          agent_variant: 'claude',
+          model: savedId,
+          reasoning_effort: savedEffort,
+        }}
+        onWrite={onWrite}
+      />,
+    );
+
+    // Open menu: saved exact member resolves to the projected family row and its declared effort menu, not stale.
+    await user.click(screen.getByRole('button', { name: new RegExp(savedId) }));
+    const modelScope = within((await screen.findByText('chat.picker.model')).parentElement as HTMLElement);
+    const familyRow = await modelScope.findByRole('button', { name: /Gemini 4 Hydrogen/ });
+    expect(familyRow.className).toContain('text-cyan-ink');
+    expect(modelScope.queryByRole('button', { name: savedId })).toBeNull();
+
+    // Declared effort options are shown with the server-declared level active.
+    const effortScope = presentation === 'compact'
+      ? within(screen.getByRole('radiogroup', { name: 'chat.picker.effort' }))
+      : within(screen.getByText('chat.picker.effort').parentElement as HTMLElement);
+    const activeEffortButton = effortScope.getByRole(presentation === 'compact' ? 'radio' : 'button', {
+      name: `chat.picker.effortOptions.${expectedEffort}`,
+    });
+    if (presentation === 'compact') {
+      expect(activeEffortButton.getAttribute('aria-checked')).toBe('true');
+    } else {
+      expect(activeEffortButton.className).toContain('text-cyan-ink');
+    }
+    expect(effortScope.getByRole(presentation === 'compact' ? 'radio' : 'button', { name: 'chat.picker.effortOptions.xhigh' })).toBeTruthy();
+
+    // Clicking the active projected family row or the already-represented effort leaves the saved exact selection untouched.
+    await user.click(familyRow);
+    await user.click(activeEffortButton);
+    expect(onWrite).not.toHaveBeenCalled();
+
+    // Explicitly choosing a different effort switches cleanly to the family ID at the new level.
+    await user.click(effortScope.getByRole(presentation === 'compact' ? 'radio' : 'button', { name: 'chat.picker.effortOptions.xhigh' }));
+    expect(onWrite).toHaveBeenCalledTimes(1);
+    expect(onWrite).toHaveBeenCalledWith({ model: 'gemini-4-hydrogen', reasoning_effort: 'xhigh' });
+  });
 });

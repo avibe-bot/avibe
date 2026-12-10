@@ -57,8 +57,10 @@ vi.mock('./CapabilityTabs', () => ({ CapabilityTabs: () => null }));
 // the entries the Hub catalog would have projected.
 type FakeModelCatalog = {
   models: string[];
+  modelLabels?: Record<string, string>;
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
   effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+  familySelections?: Record<string, readonly [string, string]>;
   hubUnread?: true;
   catalogRefreshPending?: boolean;
 };
@@ -1778,6 +1780,46 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     expect(updateVibeAgent).not.toHaveBeenCalled();
     expect(screen.getByText('xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
+  });
+
+  it('normalizes an existing Agent saved with an opaque family member ID without rewriting untouched saves', async () => {
+    modelCatalog = {
+      models: ['gemini-4-hydrogen'],
+      modelLabels: { 'gemini-4-hydrogen': 'Gemini 4 Hydrogen' },
+      reasoningOptions: {
+        'gemini-4-hydrogen': [
+          { value: 'low', label: 'low' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+      },
+      familySelections: {
+        'opaque-member-x7': ['gemini-4-hydrogen', 'high'],
+      },
+    };
+    const initial = { ...brief('agent-a', 'description'), model: 'opaque-member-x7', reasoning_effort: null };
+    const full = fullAgent(initial, 'initial prompt');
+    full.agent.reasoning_effort = null;
+    const getVibeAgent = vi.fn().mockResolvedValue(full);
+    const updateVibeAgent = vi.fn().mockResolvedValue({ ok: true });
+    const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent, undefined, undefined, updateVibeAgent);
+    renderPage(api, { canManageAgents: true });
+
+    await waitFor(() => expect(shown('description')).toBeTruthy());
+    // Displays the projected family name and its declared effort menu with `high` active.
+    expect(screen.getByRole('combobox').textContent).toContain('Gemini 4 Hydrogen');
+    expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft');
+
+    // Re-clicking the already-represented effort writes nothing (keeps saved exact ID intact).
+    fireEvent.click(screen.getByRole('button', { name: 'high', exact: true }));
+    expect(updateVibeAgent).not.toHaveBeenCalled();
+
+    // Explicitly changing effort updates to the projected family ID at the new level.
+    fireEvent.click(screen.getByRole('button', { name: 'xhigh', exact: true }));
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', {
+      model: 'gemini-4-hydrogen',
+      reasoning_effort: 'xhigh',
+    }));
   });
 
   it('reads the effort menu again as the effort field is used, since any turn can change it', async () => {

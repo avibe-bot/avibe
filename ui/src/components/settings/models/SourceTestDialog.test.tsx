@@ -879,4 +879,75 @@ describe('SourceTestDialog', () => {
     await screen.findByRole('status');
     expect(document.querySelector('[data-responses-continuation]')).toBeNull();
   });
+
+  it('uses explicit test_models transport IDs instead of grouped Source.models rows, including opaque member IDs', async () => {
+    const groupedSource: Source = {
+      ...source,
+      kind: 'subscription',
+      vendor: 'gemini',
+      models: [
+        { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'upstream' },
+      ],
+      test_models: [
+        { id: 'opaque-member-x7', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null },
+        { id: 'opaque-member-retired', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, retired: true },
+      ],
+    };
+    vi.mocked(settlement.unread).mockResolvedValue(landing([groupedSource]));
+    const probe = vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({ model_id: 'opaque-member-x7' }));
+    const trackTarget: TrackSourceMutation = (work) => work(groupedSource, settlement);
+
+    render(view(groupedSource, trackTarget));
+    const combo = screen.getByRole('combobox');
+    expect(combo.textContent).toContain('opaque-member-x7');
+    expect(combo.textContent).not.toContain('gemini-4-hydrogen');
+
+    await userEvent.click(combo);
+    expect(screen.getByRole('option', { name: 'opaque-member-x7' })).toBeTruthy();
+    expect(screen.queryByRole('option', { name: 'gemini-4-hydrogen' })).toBeNull();
+    expect(screen.queryByRole('option', { name: 'opaque-member-retired' })).toBeNull();
+    await userEvent.keyboard('{Escape}');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await waitFor(() => expect(probe).toHaveBeenCalledWith(groupedSource.id, 'opaque-member-x7'));
+    expect((await screen.findByRole('status')).textContent).toContain('opaque-member-x7');
+  });
+
+  it('treats an explicit empty test_models array as no test options instead of falling back to grouped models', () => {
+    const emptyTestSource: Source = {
+      ...source,
+      models: [
+        { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'upstream' },
+      ],
+      test_models: [],
+    };
+    render(view(emptyTestSource));
+    expect((screen.getByRole('button', { name: 'Run test' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/no models|没有可测试/i)).toBeTruthy();
+  });
+
+  it('marks a grouped Source probe unconfirmed when reconciled test_models removes the probed opaque member', async () => {
+    const groupedSource: Source = {
+      ...source,
+      models: [
+        { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen', origin: 'discovered', reasoning_efforts: ['high'], reasoning_efforts_source: 'upstream' },
+      ],
+      test_models: [
+        { id: 'opaque-member-x7', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null },
+      ],
+    };
+    const afterProbe: Source = {
+      ...groupedSource,
+      test_models: [
+        { id: 'opaque-member-x7', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, retired: true },
+      ],
+    };
+    vi.mocked(settlement.unread).mockResolvedValue(landing([afterProbe]));
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({ model_id: 'opaque-member-x7' }));
+    const trackTarget: TrackSourceMutation = (work) => work(groupedSource, settlement);
+
+    render(view(groupedSource, trackTarget));
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+  });
 });

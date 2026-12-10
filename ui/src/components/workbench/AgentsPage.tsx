@@ -51,7 +51,7 @@ import { onPageReactivated } from '../../lib/pageActivity';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
-import { loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
+import { loadBackendModelsWithRefresh, modelOptionLabel, resolveFamilySelection, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
 import { compatibleEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
@@ -60,7 +60,7 @@ import { agentDisplayLabel, backendDisplayLabel, getBackendUiMeta, isConfiguredA
 import { isBuiltinAgent } from '../onboarding/setupTargets';
 import { modelsApi } from '../settings/models/modelsApi';
 import { agentsWithoutModel } from '../settings/models/supply';
-import type { EffortMenu } from '../settings/models/types';
+import type { EffortMenu, FamilySelections } from '../settings/models/types';
 import { errorMessage } from '@/lib/errorMessage';
 // Tab set + its cross-visit memory live together so the remembered value can
 // never name a tab this page no longer renders (see agentsViewMemory).
@@ -1787,6 +1787,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         modelOptions: ComboboxOption[];
         reasoningOptions: Record<string, { value: string; label: string }[]>;
         effortMenus?: Record<string, EffortMenu>;
+        familySelections?: FamilySelections;
       }
     >
   >({});
@@ -1872,13 +1873,14 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // backend doesn't know about yet (e.g. a freshly-released preview). Read
   // again when Settings uncovers the page: the Model Hub there edits the list,
   // so the rows read before the visit go when Settings covers it.
-  const applyModelCatalog = useCallback((backend: string, { models, modelLabels, reasoningOptions: opts, effortMenus }: BackendModels) => {
+  const applyModelCatalog = useCallback((backend: string, { models, modelLabels, reasoningOptions: opts, effortMenus, familySelections }: BackendModels) => {
     setModelCatalogs((current) => ({
       ...current,
       [backend]: {
         modelOptions: models.map((m) => ({ value: m, label: modelOptionLabel(m, modelLabels) })),
         reasoningOptions: opts ?? {},
         effortMenus,
+        familySelections,
       },
     }));
   }, []);
@@ -1984,11 +1986,15 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   }, [agent.backend, api, surfaceActive]);
 
   const systemPromptTokens = estimateTokens(systemPrompt);
+  const displayedSelection = resolveFamilySelection(activeModelCatalog?.familySelections, model || null, effort);
+  const displayedModel = displayedSelection.model ?? '';
+  const displayedEffort = displayedSelection.effort;
+  const modelAliased = displayedSelection.aliased;
   // Effort options follow the backend + selected model when the catalog provides them.
-  const effortOptions = resolveEffortOptions(agent.backend, model, reasoningOptions);
+  const effortOptions = resolveEffortOptions(agent.backend, displayedModel, reasoningOptions);
   // Routing now refuses the saved effort on every hop: out of the options, but the
   // Agent still sends it, so it shows as itself and says so.
-  const refusedEffort = refusedSavedEffort(effort, model, activeModelCatalog?.effortMenus);
+  const refusedEffort = refusedSavedEffort(displayedEffort, displayedModel, activeModelCatalog?.effortMenus);
   // The efforts shown before the catalog answers are the backend's fallback
   // ladder, which may hold one the model rejects; they stay visible but cannot
   // be picked until the read (or its failure) lands.
@@ -2068,6 +2074,19 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   };
 
   const submitEffortChoice = (value: string) => {
+    if (modelAliased) {
+      if (value === displayedEffort) return;
+      if (displayedModel) {
+        markFieldEdit('model');
+        markFieldSubmitted('model');
+        markFieldEdit('effort');
+        markFieldSubmitted('effort');
+        setModel(displayedModel);
+        setEffort(value);
+        consumeBackgroundMutation(submitFields({ model: displayedModel, reasoning_effort: value }, ['model', 'effort']));
+        return;
+      }
+    }
     markFieldEdit('effort');
     markFieldSubmitted('effort');
     setEffort(value);
@@ -2080,7 +2099,16 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       if (!choice || !surfaceActive || !canEdit || choice.model !== model) return;
       // An unread Hub must not replace its last accepted menu with the native
       // ladder. A failed read retains the same last-answer policy as the picker.
-      const options = resolveEffortOptions(agent.backend, model, result ? result.reasoningOptions ?? {} : reasoningOptions);
+      const resolved = resolveFamilySelection(
+        result ? result.familySelections : activeModelCatalog?.familySelections,
+        model || null,
+        effort,
+      );
+      const options = resolveEffortOptions(
+        agent.backend,
+        resolved.model ?? '',
+        result ? result.reasoningOptions ?? {} : reasoningOptions,
+      );
       if (!options.includes(choice.value)) {
         showToast(t('agents.detail.effortUnavailable', {
           effort: choice.value === 'none' ? t('chat.picker.effortOptions.none') : choice.value,
@@ -2139,9 +2167,10 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
 
   const chooseModel = (next: string, catalogReasoning = reasoningOptions) => {
     const value = next.trim();
-    // Choosing the current model again is no edit: nothing to write, and a
-    // refused saved effort stays what it is.
-    if (!value || value === model) return;
+    // Choosing the current model (or the projected family of a saved exact
+    // member) again is no edit: nothing to write, and a refused saved effort
+    // stays what it is.
+    if (!value || value === model || (modelAliased && value === displayedModel)) return;
     markFieldEdit('model');
     markFieldSubmitted('model');
     setModel(value);
@@ -2308,14 +2337,14 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
         {!canEdit ? (
           <div className="flex items-center gap-2 rounded-lg border border-edge bg-surface-3 px-3 py-2 shadow-elevation-0">
             <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-foreground">
-              {model || t('agents.noConfig')}
+              {displayedModel || t('agents.noConfig')}
             </span>
             <Lock className="size-3 shrink-0 text-muted" />
           </div>
         ) : (
           <Combobox
             options={modelOptions}
-            value={model}
+            value={displayedModel}
             onValueChange={chooseModel}
             onOpenChange={(next) => { if (next) refreshModelCatalog(); }}
             placeholder={t('agents.detail.modelPlaceholder')}
@@ -2362,7 +2391,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
             </span>
           )}
           {effortOptions.map((opt) => {
-            const active = effort === opt;
+            const active = displayedEffort === opt;
             return (
               <button
                 key={opt}

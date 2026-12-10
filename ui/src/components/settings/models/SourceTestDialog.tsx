@@ -16,7 +16,7 @@ import { foldRegionRead } from './regionRead';
 import { serverText } from './serverCopy';
 import { classifySourceStatus } from './sourceStateClassification';
 import { selectTestModel } from './testModelPreference';
-import type { Source, SourceProbeProviderResponse, SourceProbeResult, SourceProbeStage } from './types';
+import type { Source, SourceProbeProviderResponse, SourceProbeResult, SourceProbeStage, SuppliedModel } from './types';
 
 type TestStatus =
   | { kind: 'result'; result: SourceProbeResult; stillBlocked: boolean }
@@ -99,6 +99,13 @@ function formatUnconfirmedFallback(error: unknown, t: TFunction): string | null 
   return lead;
 }
 
+/** Explicit raw transport rows eligible for Source probing. Falls back to
+ *  `source.models` only when `test_models` is absent; an explicit empty array
+ *  means no transport test targets exist. */
+const sourceTestModels = (source: Source): readonly SuppliedModel[] => (
+  Array.isArray(source.test_models) ? source.test_models : source.models
+);
+
 async function executeSourceProbe(
   trackMutation: TrackSourceMutation,
   selected: string,
@@ -147,7 +154,7 @@ async function executeSourceProbe(
         && current.base_url === latest.base_url && current.protocol === latest.protocol
         // Every credential change mints a new generation, which verification keeps.
         && (current.credential_generation ?? null) === (latest.credential_generation ?? null)
-        && current.models.some((model) => model.id === selected && !model.retired);
+        && sourceTestModels(current).some((model) => model.id === selected && !model.retired);
       // Only a verified reply clears a Source-wide block, so the reconciled
       // state, not `reachable`, says whether the provider is available.
       resultStatus = matches
@@ -166,7 +173,8 @@ export const SourceTestDialog: React.FC<{
   trackMutation: TrackSourceMutation;
 }> = ({ source, onClose, trackMutation }) => {
   const { t } = useTranslation();
-  const [selection, setSelection] = React.useState(() => selectTestModel(source.models));
+  const testModels = sourceTestModels(source);
+  const [selection, setSelection] = React.useState(() => selectTestModel(testModels));
   const [busy, setBusy] = React.useState(false);
   const [status, setStatus] = React.useState<TestStatus>(null);
   const [expandedFor, setExpandedFor] = React.useState<TestStatus>(null);
@@ -176,13 +184,13 @@ export const SourceTestDialog: React.FC<{
   const running = React.useRef(false);
   // Every credential change, a same-handle reauthentication included, mints a new generation that verification keeps.
   const identity = `${source.id}/${source.credential_ref}/${source.credential_generation ?? ''}/${source.base_url}/${source.protocol}`;
-  const selected = selectTestModel(source.models, selection);
+  const selected = selectTestModel(testModels, selection);
   React.useEffect(() => {
     continuation.invalidate();
     setStatus(null);
     return () => { continuation.invalidate(); };
   }, [continuation, identity, selected]);
-  const options = source.models.filter((model) => !model.retired).map((model) => ({
+  const options = testModels.filter((model) => !model.retired).map((model) => ({
     value: model.id, label: model.id,
   }));
   const run = async () => {

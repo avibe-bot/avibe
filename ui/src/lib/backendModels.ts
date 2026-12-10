@@ -4,6 +4,7 @@ import { routeableCatalogModelIds } from '../components/settings/models/backendC
 import type {
   DirectTrialCatalogModel,
   EffortMenu,
+  FamilySelections,
   PickerAgentCatalog,
   PickerCatalogModel,
 } from '../components/settings/models/types';
@@ -31,6 +32,10 @@ export interface BackendModels {
   /** The models whose hop was asked for the fast tier and whose last fast
    *  response did not confirm it ran (`fast_mode_confirmed: false`). */
   fastUnconfirmed?: string[];
+  /** Server-derived mapping from a saved exact member ID to its projected
+   *  `[family_id, level]` pair (`family_selections`). Display normalization
+   *  only; never inferred client-side and never written back untouched. */
+  familySelections?: FamilySelections;
   /** True while a background remote-catalog refresh may produce a newer snapshot. */
   catalogRefreshPending?: boolean;
   /** Model Hub gave no answer (the read failed, or the server predates the read),
@@ -48,6 +53,49 @@ export function modelOptionLabel(model: string, labels?: Record<string, string>)
   return labels && Object.prototype.hasOwnProperty.call(labels, model) && labels[model]
     ? labels[model]
     : model;
+}
+
+const parseFamilySelections = (
+  raw: PickerAgentCatalog['family_selections'],
+): FamilySelections | undefined => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out = Object.create(null) as Record<string, readonly [string, string]>;
+  let count = 0;
+  for (const [savedId, pair] of Object.entries(raw)) {
+    if (
+      !savedId
+      || !Array.isArray(pair)
+      || pair.length < 2
+      || typeof pair[0] !== 'string'
+      || typeof pair[1] !== 'string'
+      || !pair[0]
+      || !pair[1]
+    ) {
+      continue;
+    }
+    out[savedId] = [pair[0], pair[1]];
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+};
+
+/** Normalize a saved `(model, effort)` selection for display against server-supplied
+ *  `family_selections`. Returns `[family_id, level]` only when `model` is an exact
+ *  key in `familySelections`; never parses IDs, suffixes, or display names. */
+export function resolveFamilySelection(
+  familySelections: FamilySelections | undefined,
+  model: string | null | undefined,
+  effort: string | null | undefined,
+): { model: string | null; effort: string | null; aliased: boolean } {
+  if (
+    model
+    && familySelections
+    && Object.prototype.hasOwnProperty.call(familySelections, model)
+  ) {
+    const [familyId, level] = familySelections[model];
+    return { model: familyId, effort: level, aliased: true };
+  }
+  return { model: model ?? null, effort: effort ?? null, aliased: false };
 }
 
 // In Hub mode the persisted catalog is authoritative. A missing catalog uses
@@ -101,7 +149,16 @@ export const hubCatalogModels = (agent: PickerAgentCatalog | null, backend: stri
       (row.fast_mode_confirmed === false ? fastUnconfirmed : fastModels).push(id);
     }
   }
-  return { models, modelLabels, reasoningOptions, effortMenus, fastModels, fastUnconfirmed };
+  const familySelections = parseFamilySelections(agent.family_selections);
+  return {
+    models,
+    modelLabels,
+    reasoningOptions,
+    effortMenus,
+    fastModels,
+    fastUnconfirmed,
+    ...(familySelections ? { familySelections } : {}),
+  };
 };
 
 /**

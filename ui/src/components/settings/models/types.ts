@@ -165,6 +165,11 @@ export type Source = {
    *  never secret material; may be null. */
   masked_credential?: string | null;
   models: SuppliedModel[];
+  /** Server-derived, read-only: explicit raw transport rows eligible for Source
+   *  probing when `models` carries projected family rows. Absent when `models`
+   *  already holds raw transport rows; an explicit empty array means no test
+   *  options are available. Never written back. */
+  test_models?: SuppliedModel[];
   /** Opaque handle. Secret material NEVER appears here. */
   credential_ref?: string | null;
   /** Server-derived persisted Route-reference projection. */
@@ -264,10 +269,16 @@ export type DirectTrialCatalogModel = {
   routeable: boolean;
 };
 
+/** Server-derived, read-only mapping from a saved exact member ID to its
+ *  projected `[family_id, level]` pair for display normalization. */
+export type FamilySelections = Record<string, readonly [string, string]>;
+
 /** The model picker's read of one backend's catalog (`GET /api/models/agents/<backend>/models`). */
 export type PickerAgentCatalog = Pick<AgentSupply, 'backend' | 'mode'> & {
   source?: string | null;
   catalog_models?: readonly (PickerCatalogModel | DirectTrialCatalogModel)[] | null;
+  /** Server-derived saved exact-member aliases (`saved_id -> [family_id, level]`). */
+  family_selections?: FamilySelections | null;
 };
 
 /** `baseline` is the last full list this caller observed; `models` is its

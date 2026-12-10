@@ -8,9 +8,11 @@ import {
   fetchBackendFastModels,
   fetchBackendModelLabels,
   fetchBackendModels,
+  hubCatalogModels,
   loadBackendModelsWithRefresh,
   modelOptionLabel,
   readHubBackendModels,
+  resolveFamilySelection,
   supersedesHubAnswer,
 } from './backendModels';
 import { resolveEffortOptions } from './effortOptions';
@@ -700,5 +702,63 @@ describe('direct assistant_trial catalog', () => {
         'acp_kimi',
       ),
     ).toBeNull();
+  });
+
+  it('preserves server-supplied family_selections for legacy and opaque member IDs without client parsing', () => {
+    const catalog = hubCatalogModels(
+      {
+        backend: 'vibey',
+        mode: 'hub',
+        catalog_models: [
+          {
+            id: 'gemini-4-hydrogen',
+            display_name: 'Gemini 4 Hydrogen',
+            origin: 'provider',
+            models_dev_id: null,
+            context_window: null,
+            max_output_tokens: null,
+            input_modalities: ['text'],
+            output_modalities: ['text'],
+            supports_tools: true,
+            supports_reasoning: true,
+            reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+            locked: false,
+            routeable: true,
+          },
+        ],
+        family_selections: {
+          'gemini-4-hydrogen-high': ['gemini-4-hydrogen', 'high'],
+          'opaque-transport-99x': ['gemini-4-hydrogen', 'xhigh'],
+        },
+      },
+      'vibey',
+    );
+
+    expect(catalog?.familySelections).toEqual({
+      'gemini-4-hydrogen-high': ['gemini-4-hydrogen', 'high'],
+      'opaque-transport-99x': ['gemini-4-hydrogen', 'xhigh'],
+    });
+    expect(resolveFamilySelection(catalog?.familySelections, 'gemini-4-hydrogen-high', null)).toEqual({
+      model: 'gemini-4-hydrogen',
+      effort: 'high',
+      aliased: true,
+    });
+    // Opaque member ID overrides stale saved effort strictly from server mapping.
+    expect(resolveFamilySelection(catalog?.familySelections, 'opaque-transport-99x', 'low')).toEqual({
+      model: 'gemini-4-hydrogen',
+      effort: 'xhigh',
+      aliased: true,
+    });
+    // Unmapped suffix-like IDs are never guessed or stripped client-side.
+    expect(resolveFamilySelection(catalog?.familySelections, 'gemini-4-hydrogen-low', 'medium')).toEqual({
+      model: 'gemini-4-hydrogen-low',
+      effort: 'medium',
+      aliased: false,
+    });
+    expect(resolveFamilySelection(catalog?.familySelections, 'constructor', null)).toEqual({
+      model: 'constructor',
+      effort: null,
+      aliased: false,
+    });
   });
 });
