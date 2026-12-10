@@ -695,7 +695,7 @@ final class DeviceLinkTests: XCTestCase {
             (.confirmedNormalized, ["account-1": ["instance-1": "HTTPS://INSTANCE-ONE.EXAMPLE:443/"]], true),
         ]
         for (kind, listed, shouldSend) in cases {
-            store.state = DeviceLinkState()
+            store = MemoryDeviceLinkStore()
             channel = FakeDeviceChannel()
             channel.respond = { _ in DeviceChannelResponse(status: 204, body: nil, retryAfter: nil) }
             loggedLines = []
@@ -744,7 +744,7 @@ final class DeviceLinkTests: XCTestCase {
             ["account-1": [:]],
             nil,
         ] as [[String: [String: String]]?] {
-            store.state = DeviceLinkState()
+            store = MemoryDeviceLinkStore()
             channel = FakeDeviceChannel()
             listedOrigins = ["account-1": ["instance-1": origin]]
             let coordinator = makeCoordinator()

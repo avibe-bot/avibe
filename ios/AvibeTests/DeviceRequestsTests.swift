@@ -1791,6 +1791,9 @@ final class DeviceRequestsTests: XCTestCase {
                 XCTAssertNil(healthResponse, mode.rawValue)
                 XCTAssertEqual(consentOutcome, expectAddressChanged ? .notSent : .notSentYet, mode.rawValue)
             }
+            active = false
+            loop.refresh()
+            active = true
         }
 
         // 2. Cold-start unconfirmed waits, then sends manifests, poll, and pending
@@ -1817,6 +1820,7 @@ final class DeviceRequestsTests: XCTestCase {
             self.channel.requests.contains { $0.path == .manifest && $0.origin == self.one }
                 && self.channel.requests.contains { $0.path == .claim && $0.origin == self.one }
                 && self.channel.requests.contains { $0.path == .result && $0.origin == self.one }
+                && ((try? self.results.load())?.isEmpty == true)
         }
         let flushedReceipts = try results.load()
         XCTAssertTrue(flushedReceipts.isEmpty, "queued receipt flushed once confirmed")
@@ -1833,6 +1837,8 @@ final class DeviceRequestsTests: XCTestCase {
         await loop.listConfirmed()
         XCTAssertFalse(loop.isStopped("instance-1"))
         XCTAssertGreaterThan(channel.requests.filter { $0.origin == one }.count, beforeMismatch)
+        active = false
+        loop.refresh()
     }
 
     func testUntypedRefusalOrAnswerFromUnlistedAddressEndsResendingWithoutBackoff() async throws {

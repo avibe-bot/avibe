@@ -40,8 +40,8 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         links = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
             route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
-            listedOrigin: { [origin, origin2] accountID, instanceID in
-                guard accountID == "account-1" else { return .confirmedAbsent }
+            listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
                 switch instanceID {
                 case "instance-1": return .confirmed(origin)
                 case "instance-2": return .confirmed(origin2)
@@ -117,8 +117,8 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             presentable: { [weak self] id in self?.open == id },
             exactPresentable: { [weak self] _, _ in self?.exactAllows ?? false },
             manifestBody: { ["capabilities": ["alarm": "authorized"]] },
-            listedOrigin: { [origin, origin2] accountID, instanceID in
-                guard accountID == "account-1" else { return .confirmedAbsent }
+            listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
                 switch instanceID {
                 case "instance-1": return .confirmed(origin)
                 case "instance-2": return .confirmed(origin2)
@@ -310,8 +310,8 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             presentable: { _ in false },
             exactPresentable: { _, operation in asked.append(operation); return operation == .reminderCreate },
             manifestBody: { [:] },
-            listedOrigin: { [origin, origin2] accountID, instanceID in
-                guard accountID == "account-1" else { return .confirmedAbsent }
+            listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
                 switch instanceID {
                 case "instance-1": return .confirmed(origin)
                 case "instance-2": return .confirmed(origin2)
