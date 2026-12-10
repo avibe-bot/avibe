@@ -88,7 +88,7 @@ test('the token hangs and nothing is reachable: the take is kept, said honestly,
   await expect(card.getByText(en.voice.cutOff)).toBeVisible({ timeout: 60_000 });
   console.log(`cut off ${Date.now() - releasedAt} ms after the release`);
   // Nothing came back, so the card says so: no "everything heard is above" over an empty card.
-  await expect(card.getByText(en.voice.noText)).toBeVisible();
+  await expect(card.getByText(en.voice.noText, { exact: true })).toBeVisible();
   await expect(card.getByText(en.voice.interrupted.droppedEmpty)).toBeVisible();
   await expect(card.getByText(/above/)).toHaveCount(0);
   expect(await sent(page)).toEqual([]);

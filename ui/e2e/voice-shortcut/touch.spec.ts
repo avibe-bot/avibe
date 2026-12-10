@@ -7,24 +7,33 @@ import en from '../../src/i18n/en.json' with { type: 'json' };
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
-/** A finger held on `at`, then slid `slideUp` px up, then lifted: real touch input. The slide is
- *  a finger's drag to the cancel target (about 400 px/s) that rests there before lifting, as the
- *  target turns red. A flick would leave a fling behind, and Chromium swallows the tap that
+/** A finger held on `at`, optionally slid onto the arc's Cancel target, then lifted: real touch
+ *  input. The slide is a finger's drag to the rendered cancel disc that rests there before lifting,
+ *  as the target turns red. A flick would leave a fling behind, and Chromium swallows the tap that
  *  stops a fling (on Linux), which no tap a reader makes on the toast afterwards would meet. */
-async function holdWithFinger(page: Page, at: { x: number; y: number }, holdMs: number, slideUp = 0) {
+async function holdWithFinger(page: Page, at: { x: number; y: number }, holdMs: number, slideToCancel = false) {
   const cdp = await page.context().newCDPSession(page);
-  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', y: number) => cdp.send('Input.dispatchTouchEvent', {
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', point: { x: number; y: number }) => cdp.send('Input.dispatchTouchEvent', {
     type,
-    touchPoints: type === 'touchEnd' ? [] : [{ x: at.x, y, id: 1 }],
+    touchPoints: type === 'touchEnd' ? [] : [{ x: point.x, y: point.y, id: 1 }],
   });
-  await touch('touchStart', at.y);
+  await touch('touchStart', at);
   await page.waitForTimeout(holdMs);
-  for (let step = 1; step <= 6 && slideUp; step += 1) {
-    await touch('touchMove', at.y - (slideUp * step) / 6);
-    await page.waitForTimeout(50);
+  let end = at;
+  if (slideToCancel) {
+    const cancel = page.locator('[data-voice-target="cancel"]');
+    await expect(cancel).toBeVisible();
+    end = await centerOf(cancel);
+    for (let step = 1; step <= 6; step += 1) {
+      await touch('touchMove', {
+        x: at.x + ((end.x - at.x) * step) / 6,
+        y: at.y + ((end.y - at.y) * step) / 6,
+      });
+      await page.waitForTimeout(50);
+    }
+    await page.waitForTimeout(300);
   }
-  if (slideUp) await page.waitForTimeout(300);
-  await touch('touchEnd', at.y - slideUp);
+  await touch('touchEnd', end);
   await cdp.detach();
 }
 
@@ -46,7 +55,7 @@ test('the composer: a take slid away to cancel leaves a toast whose close a fing
   const box = page.locator('[data-hold-to-talk="ready"]');
   await expect(box).toBeVisible();
   const rect = (await box.boundingBox())!;
-  await holdWithFinger(page, { x: rect.x + rect.width * 0.4, y: rect.y + 22 }, 1_000, 120);
+  await holdWithFinger(page, { x: rect.x + rect.width * 0.4, y: rect.y + 22 }, 1_000, true);
 
   const toast = page.getByRole('status').filter({ hasText: en.voice.cancelled });
   await expect(toast).toBeVisible();
@@ -61,7 +70,7 @@ test('the main Bot: the cancelled toast closes on a tap, and the sent toast open
   const center = page.getByRole('button', { name: 'Open Vibey' });
   await expect(center).toBeVisible();
 
-  await holdWithFinger(page, await centerOf(center), 1_000, 120);
+  await holdWithFinger(page, await centerOf(center), 1_000, true);
   const cancelled = page.getByRole('status').filter({ hasText: en.voice.cancelled });
   await expect(cancelled).toBeVisible();
   await tap(page, cancelled.getByRole('button', { name: en.voice.dismiss }));
