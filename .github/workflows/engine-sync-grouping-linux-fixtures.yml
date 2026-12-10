@@ -31,7 +31,7 @@ jobs:
           mkdir -p "$work/base" "$work/evidence"
           test "$(git -C released-src rev-parse HEAD)" = 643075b3fa441939e4aa476e53cff747703e22a3
           gh release download model-hub-engine-v8.1.12-2 -R "$GITHUB_REPOSITORY" \
-            -p model-hub-engine-manifest.json -p CLIProxyAPI_8.1.12_linux_amd64.tar.gz -D "$work/base"
+            -p model-hub-engine-manifest.json -p 'CLIProxyAPI_8.1.12_*.tar.gz' -p 'CLIProxyAPI_8.1.12_*.tar.gz.sha256' -D "$work/base"
           gh release download v3.2.8 -R "$GITHUB_REPOSITORY" -p avibe_os-3.2.8-py3-none-any.whl -D "$work"
           printf '%s  %s\n' a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92 \
             "$work/base/model-hub-engine-manifest.json" | sha256sum -c -
