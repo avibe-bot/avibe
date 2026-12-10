@@ -78,6 +78,13 @@ const session = (over: Partial<WorkbenchSession> = {}): WorkbenchSession =>
     ...over,
   }) as WorkbenchSession;
 
+const rowSessionProps = (s: WorkbenchSession) => ({
+  sessionWorkdir: s.workdir,
+  sessionAgentDisplayName: s.agent_display_name,
+  sessionAgentName: s.agent_name,
+  sessionAgentBackend: s.agent_backend,
+});
+
 const archivedPm = {
   id: 'agt-pm',
   name: '_pm-8dd7',
@@ -217,7 +224,7 @@ describe('read-only transcript withdraws session writes', () => {
     const live = render(
       <MessageRow
         message={agentWithQuickReplies()}
-        session={session()}
+        {...rowSessionProps(session())}
         messageFontSize={13}
         onQuickReply={() => undefined}
       />,
@@ -228,7 +235,7 @@ describe('read-only transcript withdraws session writes', () => {
     const archived = render(
       <MessageRow
         message={agentWithQuickReplies()}
-        session={session({ status: 'archived' })}
+        {...rowSessionProps(session({ status: 'archived' }))}
         messageFontSize={13}
         onQuickReply={() => undefined}
         readOnly
@@ -259,7 +266,7 @@ describe('archived Agent display names', () => {
     const message = render(
       <MessageRow
         message={agentWithQuickReplies()}
-        session={archivedSession}
+        {...rowSessionProps(archivedSession)}
         agentDisplayName={displayName}
         messageFontSize={13}
       />,
@@ -308,7 +315,7 @@ describe('chat avatars', () => {
     const inherits = session({ agent_id: null, agent_name: null, agent_backend: null });
     const thinking = render(<ThinkingBubble session={inherits} agentDisplayName={null} agentBackend="vibey" />);
     const message = render(
-      <MessageRow message={agentWithQuickReplies()} session={inherits} agentBackend="vibey" messageFontSize={13} />,
+      <MessageRow message={agentWithQuickReplies()} {...rowSessionProps(inherits)} agentBackend="vibey" messageFontSize={13} />,
     );
     expect(thinking).toContain(BACKEND_BRAND_MARKS.vibey.path);
     expect(message).toContain(BACKEND_BRAND_MARKS.vibey.path);
@@ -322,7 +329,7 @@ describe('nonterminal Agent output', () => {
       { ...agentWithQuickReplies(), type: 'result', content: {}, metadata: { detached: true } },
     ] as WorkbenchMessage[]) {
       const markup = render(
-        <MessageRow message={message} session={session()} messageFontSize={13} />,
+        <MessageRow message={message} {...rowSessionProps(session())} messageFontSize={13} />,
       );
 
       expect(markup).toContain('lucide-bot');
@@ -339,7 +346,7 @@ describe('nonterminal Agent output', () => {
       metadata: { detached: true, event: 'backend_failure' },
     } as WorkbenchMessage;
     const markup = render(
-      <MessageRow message={message} session={session()} messageFontSize={13} />,
+      <MessageRow message={message} {...rowSessionProps(session())} messageFontSize={13} />,
     );
 
     expect(markup).toContain('lucide-bell');
@@ -841,7 +848,7 @@ describe('read-only transcript locks the secret-request cards', () => {
     const archived = render(
       <MessageRow
         message={agentWithQuickReplies()}
-        session={session({ status: 'archived' })}
+        {...rowSessionProps(session({ status: 'archived' }))}
         messageFontSize={13}
         onQuickReply={() => undefined}
         vaultRequests={[pending]}
@@ -875,7 +882,7 @@ describe('read-only transcript locks the secret-request cards', () => {
     const archived = render(
       <MessageRow
         message={message}
-        session={session({ status: 'archived' })}
+        {...rowSessionProps(session({ status: 'archived' }))}
         messageFontSize={13}
         onQuickReply={() => undefined}
         readOnly
@@ -907,7 +914,7 @@ describe('read-only transcript locks the secret-request cards', () => {
       const markup = render(
         <MessageRow
           message={userMessage}
-          session={session({ status: readOnly ? 'archived' : 'active' })}
+          {...rowSessionProps(session({ status: readOnly ? 'archived' : 'active' }))}
           messageFontSize={13}
           onQuickReply={() => undefined}
           readOnly={readOnly}
@@ -928,7 +935,7 @@ describe('Agent result metrics tail', () => {
     const markup = render(
       <MessageRow
         message={agentWithQuickReplies({ result_footer: footer })}
-        session={session()}
+        {...rowSessionProps(session())}
         messageFontSize={13}
       />,
     );
@@ -950,7 +957,7 @@ describe('Agent result metrics tail', () => {
       content: {},
     } as WorkbenchMessage;
     const markup = render(
-      <MessageRow message={legacy} session={session()} messageFontSize={13} />,
+      <MessageRow message={legacy} {...rowSessionProps(session())} messageFontSize={13} />,
     );
 
     expect(markup).toContain('Answer body');
@@ -966,7 +973,7 @@ describe('Agent result metrics tail', () => {
       content: {},
     } as WorkbenchMessage;
     const markup = render(
-      <MessageRow message={footerOnly} session={session()} messageFontSize={13} />,
+      <MessageRow message={footerOnly} {...rowSessionProps(session())} messageFontSize={13} />,
     );
 
     expect(markup).not.toContain(footer);
@@ -983,7 +990,7 @@ describe('Agent result metrics tail', () => {
       content: {},
     } as WorkbenchMessage;
     const markup = render(
-      <MessageRow message={legacyError} session={session()} messageFontSize={13} />,
+      <MessageRow message={legacyError} {...rowSessionProps(session())} messageFontSize={13} />,
     );
 
     expect(markup).toContain('Failed to finish');
@@ -1004,7 +1011,7 @@ describe('agent-authored local file links', () => {
 
   it('opts only Agent replies into the Editor link handler', () => {
     const props = {
-      session: session({ workdir: '/workspace/project' }),
+      ...rowSessionProps(session({ workdir: '/workspace/project' })),
       messageFontSize: 13,
       onOpenLocalFile: () => undefined,
     };
@@ -1020,7 +1027,7 @@ describe('agent-authored local file links', () => {
 
   it('preserves absolute Windows destinations through Markdown URL sanitization', () => {
     const props = {
-      session: session({ workdir: 'C:\\workspace' }),
+      ...rowSessionProps(session({ workdir: 'C:\\workspace' })),
       messageFontSize: 13,
       onOpenLocalFile: () => undefined,
     };
@@ -1040,7 +1047,7 @@ describe('agent-authored local file links', () => {
 
   it('opens UNC files locally while leaving Workbench routes as browser links', () => {
     const props = {
-      session: session({ workdir: '\\\\server\\share' }),
+      ...rowSessionProps(session({ workdir: '\\\\server\\share' })),
       messageFontSize: 13,
       onOpenLocalFile: () => undefined,
     };
@@ -1065,7 +1072,7 @@ describe('agent-authored local file links', () => {
 
   it('opens Workbench chat routes in the current document', () => {
     const props = {
-      session: session({ workdir: '/workspace/project' }),
+      ...rowSessionProps(session({ workdir: '/workspace/project' })),
       messageFontSize: 13,
       onOpenLocalFile: () => undefined,
     };
@@ -1087,7 +1094,7 @@ describe('agent-authored local file links', () => {
     const markup = render(
       <MessageRow
         message={linkedImageMessage}
-        session={session({ workdir: '/workspace/project' })}
+        {...rowSessionProps(session({ workdir: '/workspace/project' }))}
         messageFontSize={13}
         onOpenLocalFile={() => undefined}
       />,
@@ -1252,7 +1259,7 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
     const row = render(
       <MessageRow
         message={noSnapshotReply}
-        session={noSnapshotSession}
+        {...rowSessionProps(noSnapshotSession)}
         agentDisplayName={null}
         agentBackend={OTHER_RAW_ID}
         messageFontSize={13}
@@ -1323,7 +1330,7 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
     const snapshotHtml = render(
       <MessageRow
         message={turnWithSnapshot}
-        session={sameSession}
+        {...rowSessionProps(sameSession)}
         agentDisplayName={null}
         agentBackend={RAW_ID}
         messageFontSize={13}
@@ -1332,7 +1339,7 @@ describe('configured-assistant display labels, snapshots, and removed fallback',
     const noSnapshotHtml = render(
       <MessageRow
         message={turnWithoutSnapshot}
-        session={sameSession}
+        {...rowSessionProps(sameSession)}
         agentDisplayName={null}
         agentBackend={RAW_ID}
         messageFontSize={13}

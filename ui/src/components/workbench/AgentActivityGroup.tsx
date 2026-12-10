@@ -32,7 +32,7 @@ import { Dialog, DialogContent } from '../ui/dialog';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { copyTextToClipboard } from '../../lib/utils';
 import { bindCitations } from '../../lib/citations';
-import { ITEM_KEY_ATTRIBUTE, REVEAL_ATTRIBUTE, SUMMARY_FRAME_ATTRIBUTE, SUMMARY_HEAD_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
+import { ITEM_FOR_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, SUMMARY_FRAME_ATTRIBUTE, SUMMARY_HEAD_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
 import { canAnimate, motionTiming, useDisclosure } from '../../lib/motion';
 import {
   filterActivityRows,
@@ -372,13 +372,32 @@ const ActivityRowItem = memo(function ActivityRowItem({ row }: { row: ActivityRo
 // count as a trailing line when narration rows are also present).
 type RowsVariant = 'compact-live' | 'panel';
 
-const ActivityRows: React.FC<{ rows: ActivityRow[]; showToolCalls: boolean; variant: RowsVariant }> = ({
+// Compact running-card viewport is capped at 110px (~3–4 visible rows). Mounting
+// only the trailing 12 visible rows always fills well past the 110px fade cap
+// without mounting 100+ clipped tool/narration rows in the DOM during long turns.
+const COMPACT_VISIBLE_ROWS_LIMIT = 12;
+
+const ActivityRows = memo(function ActivityRows({
   rows,
   showToolCalls,
   variant,
-}) => {
+}: {
+  rows: ActivityRow[];
+  showToolCalls: boolean;
+  variant: RowsVariant;
+}) {
   const { t } = useTranslation();
-  const { visible, hiddenTools } = filterActivityRows(rows, showToolCalls);
+  const { visible, hiddenTools } = useMemo(
+    () => filterActivityRows(rows, showToolCalls),
+    [rows, showToolCalls],
+  );
+  const rendered = useMemo(
+    () =>
+      variant === 'compact-live' && visible.length > COMPACT_VISIBLE_ROWS_LIMIT
+        ? visible.slice(-COMPACT_VISIBLE_ROWS_LIMIT)
+        : visible,
+    [variant, visible],
+  );
 
   if (visible.length === 0) {
     // Everything filtered (all rows were tool calls, no narration).
@@ -394,7 +413,7 @@ const ActivityRows: React.FC<{ rows: ActivityRow[]; showToolCalls: boolean; vari
 
   return (
     <div className="flex flex-col gap-0.5">
-      {visible.map((row) => (
+      {rendered.map((row) => (
         <ActivityRowItem key={row.id} row={row} />
       ))}
       {variant === 'panel' && hiddenTools > 0 && (
@@ -404,7 +423,24 @@ const ActivityRows: React.FC<{ rows: ActivityRow[]; showToolCalls: boolean; vari
       )}
     </div>
   );
-};
+});
+
+// Isolated 1s timer so elapsed ticks re-render only this <span> and never
+// re-render ActivityCard or its mounted ActivityRows.
+const ElapsedClock = memo(function ElapsedClock({ startedAtMs }: { startedAtMs: number | null }) {
+  const { t } = useTranslation();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [mountedAt] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const elapsedMs = Math.max(0, nowMs - (startedAtMs ?? mountedAt));
+  const clock = formatActivityElapsedClock(elapsedMs, t('chat.agentActivity.dayShort'));
+  return <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">{clock}</span>;
+});
 
 // ===== Running card (states A/B): compact fixed-height viewport that never grows,
 // or an expanded ~40vh internal scroller that auto-follows the tail. =====
@@ -433,7 +469,17 @@ function DisableActivityButton({ onClick }: { onClick: () => void }) {
   );
 }
 
-export const ActivityCard: React.FC<{
+export const ActivityCard = memo(function ActivityCard({
+  rows,
+  startedAtMs,
+  expanded,
+  onToggleExpanded,
+  showToolCalls,
+  onToggleTools,
+  onDisableActivity,
+  statusLabel,
+  onDepart,
+}: {
   rows: ActivityRow[];
   startedAtMs: number | null;
   expanded: boolean;
@@ -444,17 +490,7 @@ export const ActivityCard: React.FC<{
   statusLabel?: string | null;
   /** Told when the card leaves the transcript, while it is still in the document (lib/transcriptMotion). */
   onDepart?: (node: HTMLElement, kind: DepartureKind) => void;
-}> = ({
-  rows,
-  startedAtMs,
-  expanded,
-  onToggleExpanded,
-  showToolCalls,
-  onToggleTools,
-  onDisableActivity,
-  statusLabel,
-  onDepart,
-}) => {
+}) {
   const { t } = useTranslation();
   // The full view while it is open, and for the moment it takes to leave once closed.
   const full = useDisclosure(expanded);
@@ -466,10 +502,6 @@ export const ActivityCard: React.FC<{
     if (!node || !onDepart) return undefined;
     return () => onDepart(node, 'working');
   }, [onDepart]);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  // Fallback start if the turn's start time is unknown (defensive — the card only
-  // shows once a live row has set it): the card's mount time.
-  const [mountedAt] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
   const [following, setFollowing] = useState(true);
   // Compact body clipped at its cap → apply the top alpha fade mask so older rows
@@ -478,13 +510,6 @@ export const ActivityCard: React.FC<{
   const compactBodyRef = useRef<HTMLDivElement>(null);
   const compactContentRef = useRef<HTMLDivElement>(null);
   const [compactAtCap, setCompactAtCap] = useState(false);
-
-  // Tick the elapsed clock once a second while mounted (the card only mounts
-  // while a live turn is running).
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   // Auto-follow the tail in the expanded scroller unless the reader scrolled up.
   useEffect(() => {
@@ -497,7 +522,7 @@ export const ActivityCard: React.FC<{
   // the top fade mask. Observing both the viewport and its inner content wrapper catches
   // growth that happens after the viewport is already clamped at `COMPACT_CAP_PX` (and
   // top-direction overflow in `flex-col justify-end`, where `scrollHeight` does not
-  // always exceed `clientHeight` across engines).
+  // always exceed `clientHeight` across engines) without recreating the observer per row.
   useLayoutEffect(() => {
     if (full.present) return;
     const el = compactBodyRef.current;
@@ -518,10 +543,7 @@ export const ActivityCard: React.FC<{
     observer.observe(el);
     if (content) observer.observe(content);
     return () => observer.disconnect();
-  }, [full.present, rows.length, showToolCalls]);
-
-  const elapsedMs = Math.max(0, nowMs - (startedAtMs ?? mountedAt));
-  const clock = formatActivityElapsedClock(elapsedMs, t('chat.agentActivity.dayShort'));
+  }, [full.present]);
 
   return (
     <div
@@ -543,7 +565,7 @@ export const ActivityCard: React.FC<{
             <Loader2 className="size-3.5 shrink-0 animate-spin text-mint-ink" aria-hidden="true" />
             <span className="text-[12px] font-medium text-mint-ink">{statusLabel || t('chat.agentActivity.running')}</span>
             {rows.length > 0 && <span className="text-[12px] text-muted">· {stepLabel(t, rows.length)}</span>}
-            <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">{clock}</span>
+            <ElapsedClock startedAtMs={startedAtMs} />
           </button>
           <ToolsEyePill shown={showToolCalls} onToggle={onToggleTools} />
           {onDisableActivity && <DisableActivityButton onClick={onDisableActivity} />}
@@ -559,6 +581,7 @@ export const ActivityCard: React.FC<{
           // What opening the card shows (lib/transcriptMotion reveals it), and leaves in place once closed.
           // Keyed apart from the compact view, so each opening is a view of its own to show.
           <div
+            ref={registerRevealNode}
             className={clsx('relative', full.closing && 'motion-disclose-leaving')}
             aria-hidden={full.closing || undefined}
             {...{ [REVEAL_ATTRIBUTE]: '' }}
@@ -615,29 +638,51 @@ export const ActivityCard: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 /** The most skeleton rows a panel opens to while its steps load: about its 60vh cap on a phone. */
 const SKELETON_ROWS_MAX = 16;
 
 // ===== Collapsed chip (states C/D/E): a one-line summary that hugs the reply from
 // above; click to expand into a full panel (header + scrollable rows, capped ~60vh). =====
-export const ActivityChip: React.FC<{
+export const ActivityChip = memo(function ActivityChip({
+  group,
+  expanded,
+  loading,
+  error,
+  onToggleGroup,
+  onRetryGroup,
+  showToolCalls,
+  onToggleTools,
+  itemKey,
+  itemFor,
+  onDisableActivity,
+}: {
   group: ActivityGroup;
   expanded: boolean;
   loading: boolean;
   error?: boolean;
-  onToggle: () => void;
-  onRetry?: () => void;
+  onToggleGroup: (group: ActivityGroup) => void;
+  onRetryGroup?: (group: ActivityGroup) => void;
   showToolCalls: boolean;
   onToggleTools: () => void;
-  /** What makes the chip a transcript item (its key, what it hangs on), on its root. */
-  itemAttributes?: Record<string, string>;
+  /** Primitive transcript-item attributes (avoids allocating inline objects in Transcript). */
+  itemKey?: string;
+  itemFor?: string;
   /** Turns Agent Activity off, from the opened panel's header (as the running card offers it). The
    *  closed pill stays one control: a second one beside it would change its shape. */
   onDisableActivity?: () => void;
-}> = ({ group, expanded, loading, error, onToggle, onRetry, showToolCalls, onToggleTools, itemAttributes, onDisableActivity }) => {
+}) {
   const { t } = useTranslation();
+  const handleToggle = () => onToggleGroup(group);
+  const handleRetry = onRetryGroup ? () => onRetryGroup(group) : undefined;
+  const rootItemAttributes = itemKey
+    ? {
+        'data-transcript-row': '',
+        [ITEM_KEY_ATTRIBUTE]: itemKey,
+        ...(itemFor ? { [ITEM_FOR_ATTRIBUTE]: itemFor } : {}),
+      }
+    : undefined;
   const StatusIcon =
     group.status === 'failed' ? AlertTriangle : group.status === 'interrupted' ? CircleSlash : CheckCircle2;
 
@@ -706,10 +751,10 @@ export const ActivityChip: React.FC<{
     // activity", since the summary already counted steps.
     <div className="flex items-center justify-between gap-2 px-1.5 py-2 text-[12px] text-muted">
       <span>{t('chat.agentActivity.loadFailed')}</span>
-      {onRetry && (
+      {handleRetry && (
         <button
           type="button"
-          onClick={onRetry}
+          onClick={handleRetry}
           className="shrink-0 rounded-md border border-edge px-2 py-0.5 text-[11px] font-medium text-cyan-ink transition-colors bg-field hover:bg-field-hover active:bg-field-hover"
         >
           {t('chat.agentActivity.retry')}
@@ -749,12 +794,12 @@ export const ActivityChip: React.FC<{
   };
 
   return (
-    <div {...itemAttributes} className="flex w-full justify-start">
+    <div {...rootItemAttributes} className="flex w-full justify-start">
       <div className="relative flex w-full max-w-[min(92%,860px)] flex-col gap-1">
         {!panel.present ? (
           <button
             type="button"
-            onClick={onToggle}
+            onClick={handleToggle}
             aria-expanded={false}
             title={t('chat.agentActivity.expand')}
             className={pillClassName}
@@ -767,6 +812,7 @@ export const ActivityChip: React.FC<{
           // capped, top-anchored scroller (C).
           // What opening the chip shows (lib/transcriptMotion reveals it).
           <div
+            ref={registerRevealNode}
             {...{ [REVEAL_ATTRIBUTE]: '' }}
             aria-hidden={panel.closing || undefined}
             className={clsx('w-full overflow-hidden rounded-xl rounded-tl-md border border-edge bg-foreground/[0.02] shadow-elevation-0', panel.closing && 'motion-disclose-leaving')}
@@ -774,7 +820,7 @@ export const ActivityChip: React.FC<{
             <div {...{ [SUMMARY_HEAD_ATTRIBUTE]: '' }} className={clsx('flex items-center gap-2 border-b px-3 py-2', statusChipClasses(group.status))}>
               <button
                 type="button"
-                onClick={onToggle}
+                onClick={handleToggle}
                 aria-expanded={expanded}
                 title={t('chat.agentActivity.collapse')}
                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
@@ -784,7 +830,7 @@ export const ActivityChip: React.FC<{
               </button>
               <ToolsEyePill shown={showToolCalls} onToggle={onToggleTools} />
               {onDisableActivity && <DisableActivityButton onClick={onDisableActivity} />}
-              <button type="button" onClick={onToggle} aria-label={t('chat.agentActivity.collapse')}>
+              <button type="button" onClick={handleToggle} aria-label={t('chat.agentActivity.collapse')}>
                 <ChevronDown className="size-3.5 shrink-0 rotate-180 text-muted" aria-hidden="true" />
               </button>
             </div>
@@ -802,4 +848,4 @@ export const ActivityChip: React.FC<{
       </div>
     </div>
   );
-};
+});

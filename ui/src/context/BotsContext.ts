@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect } from 'react';
+import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { Bot, BotLimit } from '../lib/bots';
 
@@ -86,10 +86,192 @@ const EMPTY: BotsState = {
 
 export const BotsContext = createContext<BotsState>(EMPTY);
 
+export interface BotsTrackedStore {
+  getSnapshot: () => BotsState;
+  subscribe: (listener: () => void) => () => void;
+  update: (next: BotsState) => void;
+}
+
+export function createBotsTrackedStore(initial: BotsState): BotsTrackedStore {
+  let current = initial;
+  const listeners = new Set<() => void>();
+
+  return {
+    getSnapshot: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    update: (next) => {
+      if (Object.is(current, next)) return;
+      current = next;
+      for (const listener of Array.from(listeners)) {
+        listener();
+      }
+    },
+  };
+}
+
+export const BotsStoreContext = createContext<BotsTrackedStore | null>(null);
+
+interface TrackedBotsRenderPass {
+  proxy: BotsState;
+  finish: () => { snapshot: BotsState; accessed: ReadonlySet<PropertyKey> };
+}
+
+function createTrackedBotsRenderPass(store: BotsTrackedStore): TrackedBotsRenderPass {
+  const snapshot = store.getSnapshot();
+  const accessed = new Set<PropertyKey>();
+  let recording = true;
+
+  const proxy = new Proxy(snapshot, {
+    get(_target, prop, receiver) {
+      if (recording) {
+        accessed.add(prop);
+        return Reflect.get(snapshot, prop, receiver);
+      }
+      // Post-commit reads (event handlers, effects, test probes) always observe
+      // the live snapshot without mutating the render subscription set.
+      return Reflect.get(store.getSnapshot(), prop, receiver);
+    },
+    has(_target, prop) {
+      return Reflect.has(recording ? snapshot : store.getSnapshot(), prop);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(recording ? snapshot : store.getSnapshot());
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return Reflect.getOwnPropertyDescriptor(recording ? snapshot : store.getSnapshot(), prop);
+    },
+  });
+
+  return {
+    proxy,
+    finish: () => {
+      recording = false;
+      return { snapshot, accessed };
+    },
+  };
+}
+
+interface TrackedBotsReader {
+  store: BotsTrackedStore;
+  subscribe: (onStoreChange: () => void) => () => void;
+  getVersion: () => number;
+  commitRender: (pass: TrackedBotsRenderPass) => void;
+}
+
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ZERO_VERSION = () => 0;
+
+function hasTrackedBotsDiff(
+  fromSnapshot: BotsState,
+  toSnapshot: BotsState,
+  keys: ReadonlySet<PropertyKey>,
+): boolean {
+  if (Object.is(fromSnapshot, toSnapshot)) return false;
+  for (const key of keys) {
+    if (!Object.is(Reflect.get(fromSnapshot, key), Reflect.get(toSnapshot, key))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createTrackedBotsReader(store: BotsTrackedStore): TrackedBotsReader {
+  let committedSnapshot = store.getSnapshot();
+  let committedKeys: ReadonlySet<PropertyKey> = new Set();
+  let lastChecked = committedSnapshot;
+  let version = 0;
+  let notifyStoreChange: (() => void) | null = null;
+
+  const getVersion = (): number => {
+    const latest = store.getSnapshot();
+    if (!Object.is(lastChecked, latest)) {
+      lastChecked = latest;
+      if (hasTrackedBotsDiff(committedSnapshot, latest, committedKeys)) {
+        version += 1;
+      }
+    }
+    return version;
+  };
+
+  const subscribe = (onStoreChange: () => void): (() => void) => {
+    notifyStoreChange = onStoreChange;
+    const unsubscribe = store.subscribe(() => {
+      const before = version;
+      if (getVersion() !== before) {
+        onStoreChange();
+      }
+    });
+    return () => {
+      if (notifyStoreChange === onStoreChange) notifyStoreChange = null;
+      unsubscribe();
+    };
+  };
+
+  const commitRender = (pass: TrackedBotsRenderPass): void => {
+    const { snapshot, accessed } = pass.finish();
+    committedSnapshot = snapshot;
+    committedKeys = accessed;
+    const latest = store.getSnapshot();
+    lastChecked = latest;
+    if (hasTrackedBotsDiff(snapshot, latest, accessed)) {
+      version += 1;
+      notifyStoreChange?.();
+    }
+  };
+
+  return { store, subscribe, getVersion, commitRender };
+}
+
+function useTrackedBotsStore(store: BotsTrackedStore | null): BotsState | null {
+  const [reader, setReader] = useState<TrackedBotsReader | null>(() =>
+    store ? createTrackedBotsReader(store) : null,
+  );
+  const activeReader =
+    store === null
+      ? null
+      : reader && reader.store === store
+        ? reader
+        : createTrackedBotsReader(store);
+  if (activeReader !== reader) {
+    setReader(activeReader);
+  }
+  useSyncExternalStore(
+    activeReader ? activeReader.subscribe : NOOP_SUBSCRIBE,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+  );
+
+  // Per-render tracking pass pinned to this render's snapshot: aborted React 19
+  // concurrent renders are discarded without touching `activeReader`, and keys
+  // no longer read by a conditional branch are dropped on commit.
+  const renderPass = store ? createTrackedBotsRenderPass(store) : null;
+
+  useLayoutEffect(() => {
+    if (!activeReader || !renderPass) return;
+    activeReader.commitRender(renderPass);
+  });
+
+  return renderPass ? renderPass.proxy : null;
+}
+
 /** The instance's visible Bots. Outside a `BotsProvider` (a Show Page, a test harness) this is
  *  the empty state, so a surface that merely decorates with Bot identity — a
- *  mention chip, an Inbox row — degrades to its plain rendering. */
-export const useBots = (): BotsState => useContext(BotsContext);
+ *  mention chip, an Inbox row — degrades to its plain rendering.
+ *
+ *  Inside `BotsProvider`, property reads are tracked so consumers that only read
+ *  roster/metadata (`bots`, `botForSession`, `displayName`, etc.) do not re-render
+ *  when volatile `statusBySession` entries flip between idle and running. */
+export const useBots = (): BotsState => {
+  const store = useContext(BotsStoreContext);
+  const tracked = useTrackedBotsStore(store);
+  if (tracked) return tracked;
+  return use(BotsContext);
+};
 
 /** Keep the Bots' order while `active` is true (`BotsState.holdOrder`). */
 export function useBotOrderHold(active: boolean): void {

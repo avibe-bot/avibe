@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import functools
+import http.client
 import io
 import json
 import logging
@@ -96,6 +97,8 @@ _PRELUDE_MEMORY_BYTES = 256 * 1024
 _BUFFERED_RESPONSE_MAX_BYTES: Mapping[str, int] = {"openai_images": IMAGE_RESPONSE_MAX_BYTES}
 # The machine code of an answer cut at that bound; L1's own, never an upstream's.
 RESPONSE_TOO_LARGE = "response_too_large"
+# Only a complete registry can be negative evidence; an oversized one is unknown.
+_REGISTERED_MODEL_LIST_MAX_BYTES = 4 * 1024 * 1024
 _ERROR_OBSERVATION_BYTES = 256 * 1024
 # Projecting a response body that has already arrived is local work. It has
 # its own budget so the client's connection budget never limits it.
@@ -601,18 +604,26 @@ class EngineClient:
         )
 
     def list_model_ids(self, *, timeout: float | None = None) -> frozenset[str]:
-        payload = self._request_json(
+        payload = self._request_json_projection(
             "GET",
             "/v1/models",
+            _load_json_object,
             headers={"Authorization": f"Bearer {self.connection.gateway_token}"},
             timeout=timeout,
+            complete_body_limit=_REGISTERED_MODEL_LIST_MAX_BYTES,
         )
         entries = payload.get("data")
-        if not isinstance(entries, list):
-            raise EngineClientError("engine API returned an invalid payload", error_type="invalid_json")
-        return frozenset(
-            str(entry["id"]) for entry in entries if isinstance(entry, dict) and isinstance(entry.get("id"), str)
-        )
+        # CPA's non-paginated OpenAI envelope. A new/paginated shape is an
+        # unknown registry, not evidence that the rows it omitted are absent.
+        if set(payload) != {"object", "data"} or payload["object"] != "list" or not isinstance(entries, list):
+            raise EngineClientError("engine API returned an invalid model list", error_type="invalid_json")
+        ids: set[str] = set()
+        for row in entries:
+            model = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(model, str) or not model or model != model.strip():
+                raise EngineClientError("engine API returned an invalid model id", error_type="invalid_json")
+            ids.add(model)
+        return frozenset(ids)
 
     def list_model_names(self, *, timeout: float | None = None) -> dict[str, str]:
         """Routed model ID to registered display name.
@@ -892,18 +903,20 @@ class EngineClient:
                     retry_after = _upstream_reset_advice(
                         payload, observed_payload.error_envelope_paths or (("error",),),
                     )
-                if _is_local_model_registration_failure(
-                    response.status,
-                    payload,
-                    routed_model=routed_model,
-                ):
+                registration_error = (
+                    _local_model_registration_error(response.status, payload, routed_model=routed_model)
+                    if len(payload) == error_body.stored_bytes else None
+                )
+                if registration_error is not None:
+                    model_miss = registration_error == "model_unavailable"
                     outcome = _outcome(
-                        kind=RawOutcomeKind.NETWORK_ERROR,
+                        kind=RawOutcomeKind.HTTP_ERROR if model_miss else RawOutcomeKind.NETWORK_ERROR,
                         source=source,
                         model_id=model_id,
                         http_status=response.status,
-                        error_code="engine_down",
+                        error_code=None if model_miss else "engine_down",
                         message="engine has not registered the routed model",
+                        local_model_unregistered=model_miss,
                     )
                     response.close()
                     await session.close()
@@ -1169,6 +1182,7 @@ class EngineClient:
         content_type: str = "application/json",
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        complete_body_limit: int | None = None,
     ) -> _ProjectedJSON:
         url = self._url(path, query=query)
         request_timeout = timeout or self.timeout
@@ -1186,7 +1200,9 @@ class EngineClient:
             )
             with opener.open(request, timeout=request_timeout) as response:
                 with tempfile.SpooledTemporaryFile(max_size=_PRELUDE_MEMORY_BYTES) as response_body:
-                    _copy_sync_response(response, response_body, deadline=deadline)
+                    if complete_body_limit is not None and (response.status != 200 or "Content-Range" in response.headers):
+                        raise EngineClientError("incomplete engine response")
+                    _copy_sync_response(response, response_body, deadline=deadline, limit=complete_body_limit)
                     response_body.seek(0)
                     try:
                         return _project_before_deadline(
@@ -1200,6 +1216,9 @@ class EngineClient:
                             error_type="invalid_json",
                         ) from None
         except urllib.error.HTTPError as exc:
+            if complete_body_limit is not None:
+                exc.close()
+                raise EngineClientError("engine API refused the read", status_code=exc.code) from None
             try:
                 with tempfile.SpooledTemporaryFile(max_size=_PRELUDE_MEMORY_BYTES) as response_body:
                     _copy_sync_response(exc, response_body, deadline=deadline)
@@ -1224,6 +1243,7 @@ class EngineClient:
             ) from None
         except (
             urllib.error.URLError,
+            http.client.HTTPException,
             asyncio.TimeoutError,
             TimeoutError,
             socket.timeout,
@@ -1735,9 +1755,9 @@ def _project_model_inventory_before_deadline(
 def engine_disowned_call(outcome: RawCallOutcome) -> bool:
     """Whether a call ended on the engine itself showing it may not run Avibe's config.
 
-    It refused Avibe's gateway key (a 401 the client witnessed), did not know
-    the routed model Avibe registered (the local registration failure), or
-    refused the connection on the port Avibe gave it. The owner checks the
+    It refused Avibe's gateway key, returned its local image-handler rejection, or
+    refused the connection on the port Avibe gave it. A missing chat model alone
+    says nothing about the engine's health or ownership. The owner checks the
     engine before the next call instead of trusting its last health check.
     """
 
@@ -1748,12 +1768,12 @@ def engine_disowned_call(outcome: RawCallOutcome) -> bool:
     )
 
 
-def _is_local_model_registration_failure(
+def _local_model_registration_error(
     status: int,
     payload: bytes,
     *,
     routed_model: str,
-) -> bool:
+) -> str | None:
     """Identify CLIProxyAPI's local pre-egress model registry rejection.
 
     CLIProxyAPI (sdk/api/handlers/handlers_routing.go at c404af96 and in v8)
@@ -1767,28 +1787,29 @@ def _is_local_model_registration_failure(
     """
 
     if status != 400:
-        return False
+        return None
     try:
         decoded = json.loads(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return False
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return None
     if not isinstance(decoded, dict) or ("type" in decoded and decoded["type"] != "error"):
-        return False
+        return None
     error = decoded.get("error")
-    error_type, _, _ = _raw_error_fields(payload)
-    message = error.get("message") if isinstance(error, dict) else None
-    return (
-        error_type == "invalid_request_error"
-        and isinstance(message, str)
-        and (
-            message == f"unknown provider for model {routed_model}"
-            # Its images handler refuses, before any upstream, a model it does not route
-            # there (sdk/api/handlers/openai/openai_images_handlers.go at d318bcc3).
-            or message.startswith(
-                f"Model {routed_model} is not supported on /v1/images/generations or /v1/images/edits."
-            )
-        )
-    )
+    error_type, error_code, _ = _raw_error_fields(payload)
+    if not isinstance(error, dict) or error_type != "invalid_request_error":
+        return None
+    message = error.get("message")
+    if message == f"unknown provider for model {routed_model}" and (
+        ("type" in decoded and "code" not in error)
+        or (error_code == "model_not_found" and error.get("param") == "model")
+    ):
+        return "model_unavailable"
+    # The image handler's local endpoint rejection is a distinct, unchanged contract.
+    if isinstance(message, str) and message.startswith(
+        f"Model {routed_model} is not supported on /v1/images/generations or /v1/images/edits."
+    ):
+        return "engine_down"
+    return None
 
 
 def _copy_sync_response(
@@ -1796,15 +1817,30 @@ def _copy_sync_response(
     target: BinaryIO,
     *,
     deadline: float,
+    limit: int | None = None,
 ) -> None:
+    # HTTPResponse.read(size) can quietly return EOF before Content-Length,
+    # even after a syntactically complete JSON prefix. A bounded registry
+    # read checks framing too; read1 rechecks the deadline between receives.
+    expected = getattr(source, "length", None) if limit is not None else None
+    if limit is not None and expected is not None and expected > limit:
+        raise EngineClientError("engine response exceeds read limit")
+    size = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("engine API response exceeded its request deadline")
         _set_sync_response_timeout(source, remaining)
-        chunk = source.read(_STREAM_CHUNK_BYTES)
+        chunk = (source.read(_STREAM_CHUNK_BYTES) if limit is None
+                 else source.read1(min(_STREAM_CHUNK_BYTES, limit + 1 - size)))
         if not chunk:
+            if expected is not None and size != expected:
+                raise EngineClientError("incomplete engine response")
             return
+        if limit is not None:
+            size += len(chunk)
+            if size > limit:
+                raise EngineClientError("engine response exceeds read limit")
         target.write(chunk)
 
 
@@ -2434,6 +2470,7 @@ def _outcome(
     rejection: UpstreamRejection | None = None,
     hosted_tools: frozenset[str] = frozenset(),
     served_tier: ServedTier | None = None,
+    local_model_unregistered: bool = False,
 ) -> RawCallOutcome:
     return RawCallOutcome(
         kind=kind,
@@ -2455,6 +2492,7 @@ def _outcome(
         rejection=rejection,
         hosted_tools=hosted_tools,
         served_tier=served_tier,
+        local_model_unregistered=local_model_unregistered,
     )
 
 

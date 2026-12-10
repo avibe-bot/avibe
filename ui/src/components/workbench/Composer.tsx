@@ -2,6 +2,7 @@ import { desktopVoiceLock } from '../../lib/desktopVoiceLock';
 import type { TranslationKey } from '@/i18n/types';
 import {
   forwardRef,
+  memo,
   Suspense,
   useCallback,
   useEffect,
@@ -606,7 +607,7 @@ const isEditableTarget = (target: EventTarget | null): boolean => (
 // Shared by the chat view (ChatPage) and the Workbench home so both use one input
 // component instead of each hand-rolling its own. Owns its draft value; callers
 // react via onSend / onDraftChange. ui/design: chat/composer/draft.
-export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer({
+export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   onSend,
   busy = false,
   onStop,
@@ -2497,6 +2498,48 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     </div>
   );
 
+  const onDraftChangeRef = useLatestRef(onDraftChange);
+  const attachmentsLengthRef = useLatestRef(attachments.length);
+  const uploadFilesRef = useLatestRef(uploadFiles);
+  const submitRef = useLatestRef(submit);
+
+  const handleMentionChange = useCallback(
+    (
+      text: string,
+      references: MentionReference[],
+      isDraftSeed?: boolean,
+      isVoicePreview?: boolean,
+      isProgrammaticClear?: boolean,
+    ) => {
+      // The editor owns the text; keep the live copy in a ref (no
+      // re-render) so a fast IME isn't interrupted mid-insert, and only
+      // re-render when the empty/non-empty state actually flips (React
+      // bails on an unchanged boolean). Send/draft read valueRef/text.
+      valueRef.current = text;
+      referencesRef.current = references;
+      setHasText(text.trim().length > 0);
+      // A mount-time draft RESTORE is not a user edit: re-persisting it
+      // is at best a redundant write, and under a stale-props remount it
+      // would save the previous session's draft under this session id
+      // (mirrors the plain-textarea path, whose seeding never saves).
+      if (!isDraftSeed && !isProgrammaticClear) draftEditedRef.current = true;
+      if (!isDraftSeed && !isProgrammaticClear && !text.trim() && !attachmentsLengthRef.current) {
+        setInputSurface(undefined);
+      }
+      if (!isDraftSeed && !isVoicePreview && !isProgrammaticClear) onDraftChangeRef.current?.(text);
+    },
+    [attachmentsLengthRef, onDraftChangeRef],
+  );
+  const handleMentionSubmit = useCallback(() => {
+    void submitRef.current();
+  }, [submitRef]);
+  const handleMentionPasteFiles = useCallback(
+    (files: File[]) => {
+      void uploadFilesRef.current(files);
+    },
+    [uploadFilesRef],
+  );
+  const canPasteMentionFiles = mediaEnabled && !disabled && !voiceDraftReadOnly;
   const editorPlaceholder = busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder;
   const inputControl = (
     <>
@@ -2534,28 +2577,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             // editor is also set non-editable while disabled, which should keep
             // the paste event from reaching Lexical at all — this is the
             // explicit gate rather than a reliance on that.
-            onPasteFiles={mediaEnabled && !disabled && !voiceDraftReadOnly
-              ? (files) => void uploadFiles(files)
-              : undefined}
-            onChange={(text, references, isDraftSeed, isVoicePreview, isProgrammaticClear) => {
-              // The editor owns the text; keep the live copy in a ref (no
-              // re-render) so a fast IME isn't interrupted mid-insert, and only
-              // re-render when the empty/non-empty state actually flips (React
-              // bails on an unchanged boolean). Send/draft read valueRef/text.
-              valueRef.current = text;
-              referencesRef.current = references;
-              setHasText(text.trim().length > 0);
-              // A mount-time draft RESTORE is not a user edit: re-persisting it
-              // is at best a redundant write, and under a stale-props remount it
-              // would save the previous session's draft under this session id
-              // (mirrors the plain-textarea path, whose seeding never saves).
-              if (!isDraftSeed && !isProgrammaticClear) draftEditedRef.current = true;
-              if (!isDraftSeed && !isProgrammaticClear && !text.trim() && !attachments.length) {
-                setInputSurface(undefined);
-              }
-              if (!isDraftSeed && !isVoicePreview && !isProgrammaticClear) onDraftChange?.(text);
-            }}
-            onSubmit={submit}
+            onPasteFiles={canPasteMentionFiles ? handleMentionPasteFiles : undefined}
+            onChange={handleMentionChange}
+            onSubmit={handleMentionSubmit}
           />
           </Suspense>
         ) : (
@@ -2845,4 +2869,4 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
     </div>
   );
-});
+}));

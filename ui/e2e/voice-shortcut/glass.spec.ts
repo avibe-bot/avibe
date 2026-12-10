@@ -1,4 +1,4 @@
-import { expect, test } from '../support/browserTest';
+import { expect, stubVoiceWorklet, test } from '../support/browserTest';
 
 // Guards the VoiceArcOverlay frosted-glass contract on both Chromium and WebKit:
 // 1. Structural (Chromium + WebKit):
@@ -155,6 +155,7 @@ test.describe('VoiceArcOverlay frosted glass', () => {
         viewport: { width: 390, height: 844 },
         deviceScaleFactor: dpr,
       });
+      await stubVoiceWorklet(context);
       try {
         const page = await context.newPage();
         await page.goto(`${baseURL}/e2e/voice-shortcut/fixture.html?surface=glass&theme=dark&phase=target&lang=zh`);

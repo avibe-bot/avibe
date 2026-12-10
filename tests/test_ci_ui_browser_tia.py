@@ -281,6 +281,47 @@ def test_hub_pruned_graph_blocks_apicontext_registry_collapse_on_live_repo() -> 
     assert "ui/src/components/ui/button.tsx" not in rev
 
 
+def test_voice_shortcut_scoping_excludes_non_voice_edits_and_keeps_direct_specs() -> None:
+    rev = build_fixture_reverse_map(ROOT)
+    non_voice_paths = (
+        "ui/src/components/workbench/AgentRoutePicker.tsx",
+        "ui/src/lib/localSnapshots.ts",
+        "ui/src/lib/localStore/index.ts",
+        "ui/src/lib/motion.ts",
+        "ui/src/components/workbench/Composer.tsx",
+        "ui/src/assets/cloud-tuanzi-logo-mono.png",
+    )
+    for path in non_voice_paths:
+        voice_graph_specs = {pair for pair in rev.get(path, set()) if pair[0] == "voice-shortcut"}
+        assert voice_graph_specs == set(), f"{path} leaked into voice-shortcut: {voice_graph_specs}"
+        selected = select_ui_browser_specs_for_paths([path], repo_root=ROOT)
+        voice_selected = [(s.suite, s.spec) for s in selected if s.suite == "voice-shortcut"]
+        assert voice_selected == [], f"{path} falsely selected voice-shortcut: {voice_selected}"
+
+    # Combined non-voice PR edit set also never drags in voice-shortcut.
+    combined = select_ui_browser_specs_for_paths(list(non_voice_paths), repo_root=ROOT)
+    assert all(s.suite != "voice-shortcut" for s in combined), combined
+
+    # Voice component and fixture/config edits select only the currently-green Chromium spec,
+    # never auto-running stale `hold.spec.ts` or WPE-hanging `glass.spec.ts`.
+    for voice_path in (
+        "ui/src/components/voice/ComposerHold.tsx",
+        "ui/src/components/voice/VoiceCard.tsx",
+        "ui/e2e/voice-shortcut/fixture.tsx",
+        "ui/playwright.voice-shortcut.config.ts",
+    ):
+        selected = select_ui_browser_specs_for_paths([voice_path], repo_root=ROOT)
+        assert [(s.suite, s.spec) for s in selected] == [("voice-shortcut", "card-header.spec.ts")], voice_path
+
+    # Direct edits to voice-shortcut E2E specs still select those exact specs at Priority 1.
+    for spec_name in ("hold.spec.ts", "glass.spec.ts", "card-header.spec.ts"):
+        direct = select_ui_browser_specs_for_paths(
+            [f"ui/e2e/voice-shortcut/{spec_name}"],
+            repo_root=ROOT,
+        )
+        assert [(s.suite, s.spec, s.priority) for s in direct] == [("voice-shortcut", spec_name, 1)]
+
+
 # ---------------------------------------------------------------------------
 # 3. Runtime import extraction (`import type` exclusion), direct edits, dedup, caps
 # ---------------------------------------------------------------------------
@@ -506,6 +547,7 @@ def test_malicious_or_malformed_selection_rejected_fail_closed(bad_payload: str,
 def test_runner_rejects_symlinked_spec_and_executes_grouped_valid_specs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     ui_dir = tmp_path / "ui"
     _write(ui_dir, "playwright.model-catalog.config.ts", "export default {};\n")
@@ -526,6 +568,17 @@ def test_runner_rejects_symlinked_spec_and_executes_grouped_valid_specs(
     invocations: list[tuple[list[str], str]] = []
 
     def _fake_run(cmd, *, cwd, check):
+        if "--list" in cmd:
+            assert check is True
+            reporter = Path(cmd[-1].removeprefix("--reporter="))
+            projects = [{"name": "desktop", "browserName": "chromium", "matched": True}]
+            if "playwright.model-catalog.config.ts" in cmd:
+                projects.extend([
+                    {"name": "mobile", "defaultBrowserType": "webkit", "browserName": "chromium", "matched": True},
+                    {"name": "phone", "defaultBrowserType": "webkit", "matched": True},
+                ])
+            Path(f"{reporter}.json").write_text(json.dumps(projects))
+            return subprocess.CompletedProcess(cmd, 0)
         assert check is False
         invocations.append((list(cmd), cwd))
         return subprocess.CompletedProcess(cmd, 0)
@@ -548,6 +601,8 @@ def test_runner_rejects_symlinked_spec_and_executes_grouped_valid_specs(
                 "playwright.model-catalog.config.ts",
                 "e2e/model-catalog/gateway-layout.spec.ts",
                 "e2e/model-catalog/catalog.spec.ts",
+                "--project=desktop",
+                "--project=mobile",
             ],
             str(ui_dir.resolve()),
         ),
@@ -564,6 +619,40 @@ def test_runner_rejects_symlinked_spec_and_executes_grouped_valid_specs(
             str(ui_dir.resolve()),
         ),
     ]
+    output = capsys.readouterr().out.splitlines()
+    assert [line for line in output if "excluded projects:" in line] == [
+        f"{suite}: excluded projects: {names} "
+        "(until the selectable suites pass WebKit on the default branch in the nightly browser workflow)"
+        for suite, names in [("model-catalog", "phone"), ("workbench-general", "none")]
+    ]
+
+
+@pytest.mark.parametrize("include_unmatched_chromium", [False, True])
+def test_runner_skips_only_webkit_matches(tmp_path, monkeypatch, capsys, include_unmatched_chromium):
+    projects = [{"name": "phone", "browserName": "webkit", "matched": True}]
+    if include_unmatched_chromium:
+        # Mixed suite whose Chromium project ignores the selected spec.
+        projects.append({"name": "desktop", "matched": False})
+    monkeypatch.setattr("scripts.ci_ui_browser_tia._list_projects", lambda *_: projects)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("should not run any project"))
+    _write(tmp_path, "playwright.model-catalog.config.ts", "export default {};\n")
+    _write(tmp_path, "e2e/model-catalog/catalog.spec.ts", "export {};\n")
+    payload = json.dumps([{"suite": "model-catalog", "spec": "catalog.spec.ts"}])
+    assert run_selected_specs(payload, ui_dir=tmp_path) == 0
+    assert "model-catalog: not run here (WebKit only)" in capsys.readouterr().out
+
+
+def test_runner_propagates_project_failure(monkeypatch):
+    projects = [{"name": "desktop", "matched": True}, {"name": "phone", "defaultBrowserType": "webkit", "matched": True}]
+    monkeypatch.setattr("scripts.ci_ui_browser_tia._list_projects", lambda *_: projects)
+
+    def fail_run(cmd, *, cwd, check):
+        assert cmd[-1] == "--project=desktop"
+        return subprocess.CompletedProcess(cmd, 7)
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    payload = json.dumps([{"suite": "model-catalog", "spec": "catalog.spec.ts"}])
+    assert run_selected_specs(payload, ui_dir=ROOT / "ui") == 7
 
 
 def test_runner_cli_works_in_isolated_python_mode() -> None:

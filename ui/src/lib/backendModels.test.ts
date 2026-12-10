@@ -365,6 +365,57 @@ describe('fetchBackendModels in gateway mode', () => {
     });
   });
 
+  it('excludes retained non-routeable Hub models without falling back to the native catalog', async () => {
+    const claudeModels = vi.fn().mockResolvedValue({ ok: true, models: ['native-fallback'] });
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(
+        hubAgent('claude', {
+          catalog_models: [
+            model('gemini-3.8-flash-high', {
+              display_name: 'Gemini 3.8 Flash High',
+              locked: false,
+              routeable: false,
+              supports_reasoning: true,
+              reasoning_efforts: ['low', 'high'],
+            }),
+            model('gemini-3.8-flash-tiered', {
+              display_name: 'Gemini 3.8 Flash Tiered',
+              locked: false,
+              routeable: true,
+              supports_reasoning: true,
+              reasoning_efforts: ['low', 'high'],
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        hubAgent('claude', {
+          catalog_models: [
+            model('gemini-3.8-flash-high', {
+              display_name: 'Gemini 3.8 Flash High',
+              locked: false,
+              routeable: false,
+            }),
+          ],
+        }),
+      );
+    const api = {
+      readModelHubAgentCatalogForModelPicker: read,
+      claudeModels,
+    } as unknown as ApiContextType;
+
+    const mixed = await fetchBackendModels(api, 'claude');
+    expect(mixed.models).toEqual(['gemini-3.8-flash-tiered']);
+    expect(mixed.modelLabels).toEqual({ 'gemini-3.8-flash-tiered': 'Gemini 3.8 Flash Tiered' });
+    expect(Object.keys(mixed.reasoningOptions ?? {})).toEqual(['gemini-3.8-flash-tiered']);
+
+    const allUnrouteable = await fetchBackendModels(api, 'claude');
+    expect(allUnrouteable.models).toEqual([]);
+    expect(allUnrouteable.modelLabels).toEqual({});
+    expect(claudeModels).not.toHaveBeenCalled();
+  });
+
   it('keeps an emptied catalog empty instead of reopening the backend list', async () => {
     const codexModels = vi.fn().mockResolvedValue({ ok: true, models: ['gpt-old'] });
     const api = {

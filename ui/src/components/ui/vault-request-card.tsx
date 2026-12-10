@@ -70,10 +70,17 @@ export const VaultProvisionDialogProvider: React.FC<{
     [activeRequestId, requests],
   );
 
+  const isDismissed = useCallback(
+    (id: string) => dismissedRequestIds.has(id),
+    [dismissedRequestIds],
+  );
+  const contextValue = useMemo<VaultProvisionDialogContextValue | null>(
+    () => (disabled ? null : { open: openProvisionDialog, isDismissed }),
+    [disabled, openProvisionDialog, isDismissed],
+  );
+
   return (
-    <VaultProvisionDialogContext.Provider
-      value={disabled ? null : { open: openProvisionDialog, isDismissed: (id) => dismissedRequestIds.has(id) }}
-    >
+    <VaultProvisionDialogContext.Provider value={contextValue}>
       {children}
       {activeRequest ? (
         <LazyDialog onFailed={() => setActiveRequestId(null)}>

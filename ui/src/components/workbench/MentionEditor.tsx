@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -1037,6 +1038,8 @@ const MentionChip = forwardRef<HTMLSpanElement, BeautifulMentionComponentProps<R
 );
 MentionChip.displayName = 'MentionChip';
 
+const MENTION_TRIGGERS = ['@', '#'];
+
 // One custom node class per app (the library keeps it as a singleton), so the
 // replacement is built once at module load rather than per editor.
 const MENTION_NODES = createBeautifulMentionNode(MentionChip);
@@ -1044,7 +1047,7 @@ const MENTION_NODES = createBeautifulMentionNode(MentionChip);
 // A Lexical-backed text input with `@` (agent) / `#` (session) inline-chip
 // mentions. Owns only the editor; the surrounding composer shell (send button,
 // attachment chips, voice) stays in Composer.
-export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>(function MentionEditor(
+export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorProps>(function MentionEditor(
   {
     placeholder,
     disabled = false,
@@ -1060,11 +1063,16 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
   ref,
 ) {
   const menuOpenRef = useRef(false);
+  const onChangeRef = useLatestRef(onChange);
+  const onSubmitRef = useLatestRef(onSubmit);
+  const onSearchAgentsRef = useLatestRef(onSearchAgents);
+  const onSearchSessionsRef = useLatestRef(onSearchSessions);
+  const onPasteFilesRef = useLatestRef(onPasteFiles);
 
   const handleChange = useCallback(
     (state: EditorState, _editor: unknown, tags: Set<string>) => {
       const { text, references } = serializeEditorState(state);
-      onChange(
+      onChangeRef.current(
         text,
         references,
         tags.has(DRAFT_SEED_TAG),
@@ -1072,14 +1080,33 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
         tags.has(PROGRAMMATIC_CLEAR_TAG),
       );
     },
-    [onChange],
+    [onChangeRef],
   );
+
+  const handleSubmit = useCallback(() => {
+    onSubmitRef.current();
+  }, [onSubmitRef]);
+
+  const hasPasteFiles = Boolean(onPasteFiles);
+  const handlePasteFiles = useCallback(
+    (files: File[]) => {
+      onPasteFilesRef.current?.(files);
+    },
+    [onPasteFilesRef],
+  );
+
+  const handleMenuOpen = useCallback(() => {
+    menuOpenRef.current = true;
+  }, []);
+  const handleMenuClose = useCallback(() => {
+    menuOpenRef.current = false;
+  }, []);
 
   const onSearch = useCallback(
     async (trigger: string, queryString?: string | null): Promise<BeautifulMentionsItem[]> => {
       const query = (queryString ?? '').trim();
       if (trigger === '@') {
-        const results = await onSearchAgents(query);
+        const results = await onSearchAgentsRef.current(query);
         const hasBots = results.some((result) => result.kind === 'bot');
         let firstAgent = true;
         return results.map((result): BeautifulMentionsItem => {
@@ -1098,7 +1125,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
         });
       }
       if (trigger === '#') {
-        const sessions = await onSearchSessions(query);
+        const sessions = await onSearchSessionsRef.current(query);
         return sessions.map((s) => ({
           value: s.title && s.title.trim() ? s.title : s.session_id,
           sessionId: s.session_id,
@@ -1106,7 +1133,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
       }
       return [];
     },
-    [onSearchAgents, onSearchSessions],
+    [onSearchAgentsRef, onSearchSessionsRef],
   );
 
   // Lexical reads `initialConfig` once, at mount; a fresh object on later
@@ -1146,7 +1173,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
         <HistoryPlugin />
         <OnChangePlugin onChange={handleChange} ignoreSelectionChange />
         <BeautifulMentionsPlugin
-          triggers={['@', '#']}
+          triggers={MENTION_TRIGGERS}
           onSearch={onSearch}
           searchDelay={150}
           menuItemLimit={12}
@@ -1162,16 +1189,12 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
           menuComponent={MentionMenu}
           menuItemComponent={MentionMenuItem}
           menuAnchorClassName="z-50"
-          onMenuOpen={() => {
-            menuOpenRef.current = true;
-          }}
-          onMenuClose={() => {
-            menuOpenRef.current = false;
-          }}
+          onMenuOpen={handleMenuOpen}
+          onMenuClose={handleMenuClose}
         />
-        <EnterSubmitPlugin onSubmit={onSubmit} menuOpenRef={menuOpenRef} />
+        <EnterSubmitPlugin onSubmit={handleSubmit} menuOpenRef={menuOpenRef} />
         <EditablePlugin disabled={disabled} />
-        <PasteFilesPlugin onPasteFiles={onPasteFiles} />
+        <PasteFilesPlugin onPasteFiles={hasPasteFiles ? handlePasteFiles : undefined} />
         <MultilineInsertFixPlugin />
         <KeyboardPinnedPagePlugin />
         <BootstrapPlugin autoFocus={autoFocus} initialText={initialText} bridgeRef={ref} />
@@ -1179,4 +1202,4 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
       </LexicalComposer>
     </div>
   );
-});
+}));

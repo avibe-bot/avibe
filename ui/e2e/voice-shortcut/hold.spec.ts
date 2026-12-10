@@ -35,7 +35,7 @@ test('a mouse hold on the empty composer records, and the release sends the word
   // The ring shows before the microphone opens.
   await expect(page.getByText(en.voice.composer.keepHolding)).toBeVisible();
   await expect(page.getByText('To “Fix the cache”')).toBeVisible();
-  await expect(page.getByText(en.voice.composer.releaseToSend, { exact: true })).toBeVisible();
+  await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintHomeMouse);
   await page.waitForTimeout(1_200);
   await page.mouse.up();
   await expect.poll(() => page.evaluate(() => window.voiceShortcutTest.spoken)).toEqual([
@@ -67,12 +67,13 @@ test('a click only focuses, and a right-click keeps the system menu', async ({ p
 });
 
 test('leaving the box arms cancel, and a release there sends nothing', async ({ page }) => {
-  const { rect, x, y } = await composer(page);
+  const { x, y } = await composer(page);
   await page.mouse.move(x, y);
   await page.mouse.down();
   await page.waitForTimeout(900);
-  await page.mouse.move(x, rect.y - 60, { steps: 4 });
-  await expect(page.getByText(en.voice.composer.mouseArmed)).toBeVisible();
+  // Leave both the composer box and the arc region above it so the pointer enters `away`.
+  await page.mouse.move(10, 10, { steps: 4 });
+  await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
   await page.mouse.up();
   await expect(page.getByText(en.voice.cancelled)).toBeVisible();
   await page.waitForTimeout(600);
@@ -99,6 +100,6 @@ test('a composer with text gives the press back to the system', async ({ page })
   await page.mouse.move(x, y);
   await page.mouse.down();
   await page.waitForTimeout(900);
-  await expect(page.getByText(en.voice.composer.releaseToSend, { exact: true })).toHaveCount(0);
+  await expect(page.locator('[data-voice-hint]')).toHaveCount(0);
   await page.mouse.up();
 });

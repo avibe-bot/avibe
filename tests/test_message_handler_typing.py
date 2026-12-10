@@ -1499,9 +1499,10 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
                         controller = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
                         controller.settings_manager.sessions = SessionsFacade(sessions_store)
                         if backend == "vibey":
-                            async def read_sources(_backend):
+                            async def read_sources(_backend, *, for_picker=True):
+                                # The engine has no current registration; the stored effort still applies.
                                 return {"mode": "hub", "catalog_models": [{
-                                    "id": "hub-model", "routeable": True, "reasoning_efforts": ["low", "high"],
+                                    "id": "hub-model", "routeable": not for_picker, "reasoning_efforts": ["low", "high"],
                                 }]}
                             controller.model_hub_service = types.SimpleNamespace(read_agent_sources=read_sources)
                         agent = controller.resolve_vibe_agent_for_context(None)

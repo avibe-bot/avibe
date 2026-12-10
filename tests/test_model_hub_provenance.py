@@ -48,7 +48,7 @@ def test_failed_passthrough_names_inventory_and_preserves_failure_outcome(tmp_pa
     service, store, adapter = _service(tmp_path, config)
     adapter.outcomes.append(RawCallOutcome(
         kind=RawOutcomeKind.HTTP_ERROR, http_status=status,
-        error_code='model_not_found' if status == 400 else None,
+        error_code='invalid_parameter' if status == 400 else None,
         redacted_message=None, stream_started=False, model_id=target, source_id=source.id,
         upstream_detail=('No available accounts' if status == 503 else 'Model does not exist') if has_detail else None,
     ))
@@ -785,9 +785,9 @@ def test_terminal_diagnostic_schema_uses_the_production_machine_code_authority()
 @pytest.mark.parametrize(
     "error_type,expected_code,expected_error",
     [
-        ("invalid_request_error", "model_not_found", "upstream_request_invalid"),
+        ("invalid_request_error", "model_not_found", None),
         ("permission_error", "permission_error", "request_incompatible"),
-        ("arbitrary credential=secret", "model_not_found", "upstream_request_invalid"),
+        ("arbitrary credential=secret", "model_not_found", None),
     ],
 )
 def test_specific_model_diagnostic_does_not_rerank_classification(tmp_path, error_type, expected_code, expected_error):
@@ -812,7 +812,12 @@ def test_specific_model_diagnostic_does_not_rerank_classification(tmp_path, erro
     assert decision.error_code == expected_error
     registry.finish_attempt(turn_id, outcome=outcome, decision=decision)
     registry.settle("turn-error", settled_by=SETTLED_BY_TERMINAL_RESULT)
-    assert store.get("turn-error")["terminal_error"]["upstream_error_code"] == expected_code
+    record = store.get("turn-error")
+    if expected_error is None:
+        assert decision.reason == "model_unavailable"
+        assert record["failed_attempts"][-1]["upstream_error_code"] == expected_code
+    else:
+        assert record["terminal_error"]["upstream_error_code"] == expected_code
     assert classify_outcome(outcome) == decision
     assert "arbitrary" not in store.path.read_text()
 
