@@ -62,6 +62,50 @@ type MainBot = { name: string; avatar: BotAvatarSpec | null };
 /** A take with nothing heard that could not be transcribed: the design's toast, not the card. */
 const failedQuietly = (hold: Hold) => hold.phase === 'interrupted' && hold.interruptReason === 'failed' && !hold.text.trim();
 
+/** The inline edit card's full-screen container, mounted only while editing so `useIosKeyboardInset`
+ *  never attaches listeners or scrolls unrelated inputs while the overlay is closed. */
+function MainBotEditSurface({
+  hold,
+  bot,
+  settling,
+  sending,
+  editInputRef,
+}: {
+  hold: Hold;
+  bot: MainBot;
+  settling: boolean;
+  sending: boolean;
+  editInputRef?: RefObject<HTMLTextAreaElement | null>;
+}) {
+  const editSurfaceRef = useRef<HTMLDivElement | null>(null);
+  useIosKeyboardInset(editSurfaceRef);
+  return (
+    <div>
+      <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
+      <div
+        ref={editSurfaceRef}
+        className="pointer-events-none fixed inset-0 z-50 flex flex-col justify-end"
+      >
+        <div
+          className="pointer-events-auto mx-auto w-full max-w-[560px] px-5"
+          style={{ paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' }}
+        >
+          <VoiceEditCard
+            to={{ name: bot.name, avatar: bot.avatar }}
+            value={hold.editText ?? hold.text}
+            onChange={(next) => hold.setEditText?.(next)}
+            settling={settling}
+            sending={sending}
+            onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
+            onSend={() => hold.sendEdited?.()}
+            inputRef={editInputRef}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** The card, 3-target arc, or inline edit card while the take runs, locks, edits, settles, or
  *  waits after being cut off. */
 export function MainBotHoldOverlay({
@@ -75,8 +119,6 @@ export function MainBotHoldOverlay({
 }) {
   const { t } = useTranslation();
   const desktop = useIsDesktop();
-  const editSurfaceRef = useRef<HTMLDivElement | null>(null);
-  useIosKeyboardInset(editSurfaceRef);
   const { phase } = hold;
   if (phase === 'idle' || phase === 'pressing' || failedQuietly(hold)) return null;
 
@@ -84,29 +126,13 @@ export function MainBotHoldOverlay({
     const sending = phase === 'settling' && hold.settleFor === 'edit-send';
     const settling = phase === 'settling' && hold.settleFor === 'edit';
     return (
-      <div>
-        <div className="fixed inset-0 z-40 touch-none" aria-hidden="true" />
-        <div
-          ref={editSurfaceRef}
-          className="pointer-events-none fixed inset-0 z-50 flex flex-col justify-end"
-        >
-          <div
-            className="pointer-events-auto mx-auto w-full max-w-[560px] px-5"
-            style={{ paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 12px)' }}
-          >
-            <VoiceEditCard
-              to={{ name: bot.name, avatar: bot.avatar }}
-              value={hold.editText ?? hold.text}
-              onChange={(next) => hold.setEditText?.(next)}
-              settling={settling}
-              sending={sending}
-              onCancel={() => (hold.cancelEdit ? hold.cancelEdit() : hold.discard())}
-              onSend={() => hold.sendEdited?.()}
-              inputRef={editInputRef}
-            />
-          </div>
-        </div>
-      </div>
+      <MainBotEditSurface
+        hold={hold}
+        bot={bot}
+        settling={settling}
+        sending={sending}
+        editInputRef={editInputRef}
+      />
     );
   }
 

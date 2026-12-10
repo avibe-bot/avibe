@@ -43,6 +43,7 @@ export function useIosKeyboardInset(containerRef: RefObject<HTMLDivElement | nul
     const mql = window.matchMedia('(max-width: 767px)');
 
     let settle = 0;
+    let blurTimer = 0;
     let active = false;
 
     // ``afterBlur``: the field just lost focus (the original nudge point). Else
@@ -59,15 +60,16 @@ export function useIosKeyboardInset(containerRef: RefObject<HTMLDivElement | nul
       }
     };
     const correct = ({ backstop }: { backstop: boolean }) => {
+      const el = containerRef.current;
+      if (!el) return;
       const focused = document.activeElement;
-      // No field has focus: no keyboard to keep clear of.
-      if (!isTextField(focused)) {
+      // No field in this surface has focus: no keyboard to keep clear of.
+      if (!isTextField(focused) || !el.contains(focused)) {
         release({ afterBlur: false });
         return;
       }
-      const el = containerRef.current;
       // True bottom of the visible area, in layout coords (see header comment).
-      if (el) el.style.height = `${Math.round(vv.offsetTop + vv.height)}px`;
+      el.style.height = `${Math.round(vv.offsetTop + vv.height)}px`;
       if (backstop && (focused!.tagName === 'TEXTAREA' || focused!.tagName === 'INPUT')) {
         (focused as HTMLElement).scrollIntoView({ block: 'end', behavior: 'smooth' });
       }
@@ -80,12 +82,18 @@ export function useIosKeyboardInset(containerRef: RefObject<HTMLDivElement | nul
       correct({ backstop: false });
       settled();
     };
-    const onFocusOut = () => {
-      window.setTimeout(() => {
-        // Focus moved to ANOTHER field (e.g. title → composer) with the keyboard
+    const onFocusOut = (event: FocusEvent) => {
+      const el = containerRef.current;
+      if (!el) return;
+      if (!(event.target instanceof Node) || !el.contains(event.target)) return;
+      window.clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        // Focus moved to ANOTHER field in this surface (e.g. title → composer) with the keyboard
         // still up — keep the inset; releasing here would expand the surface back
         // behind the keyboard and obscure the composer until the next vv event.
-        if (isTextField(document.activeElement)) return;
+        const current = containerRef.current;
+        const focused = document.activeElement;
+        if (current && isTextField(focused) && current.contains(focused)) return;
         release({ afterBlur: true });
       }, 120);
     };
@@ -101,6 +109,7 @@ export function useIosKeyboardInset(containerRef: RefObject<HTMLDivElement | nul
       if (!active) return;
       active = false;
       window.clearTimeout(settle);
+      window.clearTimeout(blurTimer);
       vv.removeEventListener('resize', onResize);
       vv.removeEventListener('scroll', settled);
       document.removeEventListener('focusout', onFocusOut);

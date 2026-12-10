@@ -515,7 +515,7 @@ test.describe('phone chrome on the safe area', () => {
         const height = window.innerHeight;
         const bar = document.querySelector(barSelector)!;
         const center = bar.querySelector('button[aria-label^="Vibey: "]')!;
-        const tabs = [...bar.querySelectorAll(':scope > div > :is(a, button)')].filter((tab) => tab !== center);
+        const tabs = [...bar.querySelectorAll(':scope > div > :is(a, button), :scope > div > .contents > :is(a, button)')].filter((tab) => tab !== center);
         return {
           header: document.querySelector('header')!.getBoundingClientRect().height,
           bar: height - bar.getBoundingClientRect().top,
