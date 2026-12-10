@@ -9,17 +9,25 @@ system credential verbs deliver runtime values to their local consumer.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import json
 import logging
 import os
 import signal
 import socket
+import struct
 import subprocess
 import stat
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 from config import paths
 from core.process_isolation import KILL_SIGNAL, isolated_subprocess_kwargs, signal_process_tree
@@ -44,6 +52,10 @@ class AvaultAgentError(Exception):
 
 class AvaultAgentAuthorizationRequiredError(AvaultAgentError):
     """The agent could not read the master key until the user authorizes avault."""
+
+
+class AvaultAgentBinaryMismatchError(AvaultAgentError):
+    """The resident agent does not match the current avault binary or store configuration."""
 
 
 class AvaultAgentClient:
@@ -269,16 +281,68 @@ class AvaultAgentManager:
         self.idle_timeout_secs = idle_timeout_secs
         self.start_timeout = start_timeout
         self._lock = threading.RLock()
+        self._file_lock_fd: int | None = None
+        self._file_lock_depth = 0
         self._process: subprocess.Popen | None = None
         self._spawned_binary: str | None = None
+        self._spawned_identity: dict[str, Any] | None = None
+        self._spawned_fingerprint: str | None = None
+
+    @property
+    def lock_path(self) -> Path:
+        return self.socket_path.with_name(f"{self.socket_path.name}.lock")
+
+    @contextmanager
+    def lifecycle_lock(self, *, create_parent: bool = True) -> Iterator[None]:
+        """Serialize resident-agent lifecycle transitions across threads and processes."""
+        with self._lock:
+            if fcntl is None:
+                yield
+                return
+            if self._file_lock_depth > 0:
+                self._file_lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._file_lock_depth -= 1
+                return
+            parent = self.socket_path.parent
+            if create_parent:
+                parent.mkdir(parents=True, exist_ok=True)
+            elif not parent.is_dir():
+                yield
+                return
+            fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._file_lock_fd = fd
+                self._file_lock_depth = 1
+                try:
+                    yield
+                finally:
+                    self._file_lock_depth = 0
+                    self._file_lock_fd = None
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def client(self, *, timeout: float | None = DEFAULT_AGENT_SOCKET_TIMEOUT) -> AvaultAgentClient:
         return AvaultAgentClient(self.socket_path, timeout=timeout, ensure_agent=self.ensure_running)
 
+    def direct_client(self, *, timeout: float | None = DEFAULT_AGENT_SOCKET_TIMEOUT) -> AvaultAgentClient:
+        """Connect directly to the verified socket without spawning behind the caller's guard."""
+        return AvaultAgentClient(self.socket_path, timeout=timeout, ensure_agent=None)
+
     def ensure_running(self) -> None:
         if self._socket_responds():
             return
-        with self._lock:
+        with self.lifecycle_lock(create_parent=True):
             if self._socket_responds():
                 return
             if self._process is not None and self._process.poll() is None:
@@ -287,42 +351,138 @@ class AvaultAgentManager:
                 self._terminate_process_locked()
             else:
                 self._process = None
+            if _socket_is_connectable(self.socket_path):
+                raise AvaultAgentError(
+                    "resident avault agent socket is busy; refusing to spawn over a live listener"
+                )
             self._spawn_locked()
             self._wait_for_socket_locked()
             self._record_binary_identity_locked()
 
     def reset(self) -> None:
-        with self._lock:
+        with self.lifecycle_lock(create_parent=False):
             self._terminate_process_locked()
+            self._spawned_binary = None
+            self._spawned_store_args = None
+            self._spawned_identity = None
+            self._spawned_fingerprint = None
+            self.binary_identity_path.unlink(missing_ok=True)
+
+    def _has_existing_agent_locked(self) -> bool:
+        if self._process is not None and self._process.poll() is None:
+            return True
+        for path in (self.socket_path, self.binary_identity_path):
+            try:
+                path.lstat()
+                return True
+            except FileNotFoundError:
+                continue
+        return False
+
+    def ensure_current_binary(self, *, on_mismatch: Callable[[], None]) -> None:
+        """Ensure a live resident agent runs the current binary and store args.
+
+        When an existing socket or recorded identity does not match the current
+        executable or store flags, invoke ``on_mismatch`` under the cross-process
+        lifecycle lock before spawning a fresh agent so approvals never bind to
+        a stale agent.
+        """
+        with self.lifecycle_lock(create_parent=True):
+            if self.serves_current_binary():
+                self.ensure_running()
+                live_fp = self._socket_fingerprint()
+                if self.serves_current_binary(fingerprint=live_fp):
+                    return
+            for attempt in range(2):
+                if self._has_existing_agent_locked():
+                    on_mismatch()
+                try:
+                    self.ensure_running()
+                except AvaultAgentBinaryMismatchError:
+                    if attempt == 0:
+                        continue
+                    on_mismatch()
+                    raise
+                live_fp = self._socket_fingerprint()
+                if self.serves_current_binary(fingerprint=live_fp):
+                    return
+                if attempt == 0:
+                    continue
+                on_mismatch()
+                raise AvaultAgentBinaryMismatchError(
+                    "resident avault agent predates the installed avault binary; "
+                    "the grant is missing or expired and must be approved again"
+                )
 
     @property
     def binary_identity_path(self) -> Path:
         return self.socket_path.with_name(f"{self.socket_path.name}.binary.json")
 
-    def serves_current_binary(self) -> bool:
+    def recorded_identity(self) -> dict[str, Any] | None:
+        with self.lifecycle_lock(create_parent=False):
+            try:
+                recorded = json.loads(self.binary_identity_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            return recorded if isinstance(recorded, dict) else None
+
+    def serves_current_binary(self, *, fingerprint: str | None = None) -> bool:
         """Whether the resident agent was started here from the binary resolved now.
 
         A resident agent outlives the service and keeps running the executable it
         was started from, so a binary replaced on disk (or an agent this code did
         not start) says nothing about the code behind the socket.
         """
-        try:
-            recorded = json.loads(self.binary_identity_path.read_text(encoding="utf-8"))
-            current = _binary_identity(self._binary_resolver())
-        except (OSError, ValueError, AvaultAgentError):
-            return False
-        # Legacy identity records only ever selected the file store.
-        if isinstance(recorded, dict):
+        with self.lifecycle_lock(create_parent=False):
+            try:
+                recorded = json.loads(self.binary_identity_path.read_text(encoding="utf-8"))
+                current = _binary_identity(self._binary_resolver())
+            except (OSError, ValueError, AvaultAgentError):
+                return False
+            # Legacy identity records only ever selected the file store.
+            if not isinstance(recorded, dict):
+                return False
             if recorded.pop("store_args", ["--store", "file"]) != self._store_args():
                 return False
-        return isinstance(recorded, dict) and current is not None and recorded == current
+            recorded_fp = recorded.pop("fingerprint", None)
+            if fingerprint is not None and recorded_fp != fingerprint:
+                return False
+            return current is not None and recorded == current
 
     def _record_binary_identity_locked(self) -> None:
-        identity = _binary_identity(self._spawned_binary) if self._spawned_binary else None
-        if identity is None:
+        if self._spawned_binary is None:
             return
+        post_identity = _binary_identity(self._spawned_binary)
+        expected_pid = getattr(self._process, "pid", None)
+        if type(expected_pid) is not int:
+            expected_pid = None
+        fp = self._spawned_fingerprint or self._socket_fingerprint(expected_pid=expected_pid)
+        if (
+            self._spawned_identity is None
+            or post_identity != self._spawned_identity
+            or not fp
+            or (self._process is not None and self._process.poll() is not None)
+        ):
+            self._terminate_process_locked()
+            try:
+                mode = self.socket_path.lstat().st_mode
+                if stat.S_ISSOCK(mode):
+                    self.socket_path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            self.binary_identity_path.unlink(missing_ok=True)
+            self._spawned_binary = None
+            self._spawned_store_args = None
+            self._spawned_identity = None
+            self._spawned_fingerprint = None
+            raise AvaultAgentBinaryMismatchError(
+                "avault binary changed or failed verification during resident agent startup; "
+                "the grant is missing or expired and must be approved again"
+            )
+        identity = dict(self._spawned_identity)
         if self._spawned_store_args is not None:
             identity["store_args"] = self._spawned_store_args
+        identity["fingerprint"] = fp
         tmp = self.binary_identity_path.with_name(f"{self.binary_identity_path.name}.tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -336,9 +496,20 @@ class AvaultAgentManager:
         binary = self._binary_resolver()
         _ensure_agent_socket_parent(self.socket_path.parent)
         _remove_stale_agent_socket(self.socket_path)
+        try:
+            self.socket_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AvaultAgentError("resident avault agent socket is already occupied; refusing to spawn")
         self.binary_identity_path.unlink(missing_ok=True)
+        pre_identity = _binary_identity(binary)
+        if pre_identity is None:
+            raise AvaultAgentError("avault binary not found")
         self._spawned_binary = binary
+        self._spawned_identity = pre_identity
         self._spawned_store_args = self._store_args()
+        self._spawned_fingerprint = None
         try:
             self._process = subprocess.Popen(
                 [
@@ -361,24 +532,56 @@ class AvaultAgentManager:
 
     def _wait_for_socket_locked(self) -> None:
         deadline = time.monotonic() + self.start_timeout
+        expected_pid = getattr(self._process, "pid", None)
+        if type(expected_pid) is not int:
+            expected_pid = None
         while time.monotonic() < deadline:
             if self._process is not None and self._process.poll() is not None:
                 code = self._process.returncode
                 self._process = None
                 raise AvaultAgentError(f"avault agent exited during startup with code {code}")
-            if self._socket_responds():
+            fp = self._socket_fingerprint(expected_pid=expected_pid)
+            if fp is not None:
+                if self._process is not None and self._process.poll() is not None:
+                    code = self._process.returncode
+                    self._process = None
+                    raise AvaultAgentError(f"avault agent exited during startup with code {code}")
+                self._spawned_fingerprint = fp
                 return
             time.sleep(0.05)
         self._terminate_process_locked()
         raise AvaultAgentError("timed out waiting for avault agent socket")
 
-    def _socket_responds(self) -> bool:
+    def _socket_fingerprint(self, *, expected_pid: int | None = None) -> str | None:
+        if expected_pid is None:
+            try:
+                client = AvaultAgentClient(self.socket_path, timeout=0.5)
+                payload = client.pubkey()
+                fp = payload.get("fingerprint")
+                return fp if isinstance(fp, str) and fp else None
+            except AvaultAgentError:
+                return None
         try:
-            client = AvaultAgentClient(self.socket_path, timeout=0.5)
-            client.pubkey()
-            return True
-        except AvaultAgentError:
-            return False
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                sock.connect(str(self.socket_path))
+                peer_pid = _socket_peer_pid(sock)
+                if peer_pid != expected_pid:
+                    return None
+                _write_frame(sock, json.dumps({"type": "pubkey"}).encode("utf-8"))
+                response = _read_json_frame(sock)
+        except (OSError, AvaultAgentError):
+            return None
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            return None
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return None
+        fp = result.get("fingerprint")
+        return fp if isinstance(fp, str) and fp else None
+
+    def _socket_responds(self) -> bool:
+        return self._socket_fingerprint() is not None
 
     def _terminate_process_locked(self) -> None:
         proc = self._process
@@ -405,6 +608,38 @@ def _ensure_agent_socket_parent(path: Path) -> None:
     path.chmod(0o700)
 
 
+def _socket_is_connectable(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISSOCK(mode):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            sock.connect(str(path))
+            return True
+    except OSError:
+        return False
+
+
+def _socket_peer_pid(sock: socket.socket) -> int | None:
+    try:
+        if sys.platform == "darwin":
+            # SOL_LOCAL (0), LOCAL_PEERPID (0x002) -> int32 pid
+            return struct.unpack("i", sock.getsockopt(0, 0x002, 4))[0]
+        if sys.platform.startswith("linux"):
+            # SO_PEERCRED -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+            so_peercred = getattr(socket, "SO_PEERCRED", None)
+            if so_peercred is None:
+                return None
+            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12))[0]
+    except OSError:
+        return None
+    return None
+
+
 def _remove_stale_agent_socket(path: Path) -> None:
     try:
         mode = path.lstat().st_mode
@@ -429,7 +664,13 @@ def _binary_identity(binary: str) -> dict[str, Any] | None:
         st = resolved.stat()
     except OSError:
         return None
-    return {"binary": str(resolved), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    return {
+        "binary": str(resolved),
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+    }
 
 
 def _missing_binary_resolver() -> str:

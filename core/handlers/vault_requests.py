@@ -25,14 +25,17 @@ def _arguments(request: ControlRequest) -> Namespace:
         "auth": "", "url": "", "method": "GET", "header": None,
         "body_b64": None, "input_error": None, "session_id": None,
         "caller_pid": None, "approval_wait": None, "no_approval_wait": False,
-        "provision_request_id": None,
+        "provision_request_id": None, "prior_approval_request_id": None,
     }
     if request.operation == "vault.fetch.await":
         defaults = {"request_id": "", "timeout": 0.0, "session_id": None}
     if request.arguments.keys() - defaults.keys():
         raise ValueError("Unknown Vault fetch arguments")
     values = {**defaults, **request.arguments}
-    for key in ("auth", "url", "method", "body_b64", "session_id", "request_id", "provision_request_id"):
+    for key in (
+        "auth", "url", "method", "body_b64", "session_id",
+        "request_id", "provision_request_id", "prior_approval_request_id",
+    ):
         if key in values and values[key] is not None and not isinstance(values[key], str):
             raise ValueError("Invalid Vault fetch arguments")
     for key in ("approval_wait", "timeout"):
@@ -57,6 +60,118 @@ def _arguments(request: ControlRequest) -> Namespace:
         except (ValueError, binascii.Error) as exc:
             raise ValueError("Invalid Vault fetch body") from exc
     return Namespace(**values)
+
+
+def _request_pinned_record_name(request_payload: dict[str, Any]) -> str | None:
+    delivery = request_payload.get("delivery") or {}
+    card = request_payload.get("card") or {}
+    selector = delivery.get("source_selector") or card.get("source_selector")
+    if isinstance(selector, dict):
+        env_items = selector.get("env")
+        if isinstance(env_items, list) and len(env_items) == 1 and isinstance(env_items[0], str) and env_items[0]:
+            return env_items[0]
+    secret_name = request_payload.get("secret_name")
+    return str(secret_name) if isinstance(secret_name, str) and secret_name else None
+
+
+def _request_has_cache_reset_grant(conn, request_payload: dict[str, Any]) -> bool:
+    """Whether the exact grant approving ``request_payload`` was expired by a cache reset."""
+    from sqlalchemy import select
+    from storage import vault_service
+
+    request_id = str(request_payload.get("id") or "")
+    if not request_id:
+        return False
+    secret_name = request_payload.get("secret_name")
+    decided_at = str(request_payload.get("decided_at") or "")
+    reset_events = ("grant-expired-agent-cache-reset", "grant-expired-agent-cache-missing")
+
+    # 1) Grants directly owned by this request (uses ix_vault_grants_request).
+    owned_rows = list(
+        conn.execute(
+            select(vault_service.vault_grants.c.id, vault_service.vault_grants.c.revoked_at).where(
+                vault_service.vault_grants.c.request_id == request_id,
+                vault_service.vault_grants.c.status == "expired",
+            )
+        ).mappings()
+    )
+    candidate_ids = {str(row["id"]) for row in owned_rows}
+    revoked_timestamps = [str(row["revoked_at"]) for row in owned_rows if row.get("revoked_at")]
+
+    # 2) Exact granting row recorded when a sibling non-one-shot grant approved this request
+    #    (uses ix_vault_audit_secret_event_ts_id when secret_name is present, or ix_vault_audit_ts).
+    if not candidate_ids:
+        sibling_query = select(vault_service.vault_audit.c.grant_id).where(
+            vault_service.vault_audit.c.event == "request-approved-by-grant",
+            vault_service.vault_audit.c.request_id == request_id,
+            vault_service.vault_audit.c.grant_id.is_not(None),
+        )
+        if isinstance(secret_name, str) and secret_name:
+            sibling_query = sibling_query.where(vault_service.vault_audit.c.secret_name == secret_name)
+        if decided_at:
+            sibling_query = sibling_query.where(vault_service.vault_audit.c.ts >= decided_at)
+        sibling_grant_ids = {str(row["grant_id"]) for row in conn.execute(sibling_query).mappings()}
+        if sibling_grant_ids:
+            expired_sibling_rows = list(
+                conn.execute(
+                    select(vault_service.vault_grants.c.id, vault_service.vault_grants.c.revoked_at).where(
+                        vault_service.vault_grants.c.id.in_(sibling_grant_ids),
+                        vault_service.vault_grants.c.status == "expired",
+                    )
+                ).mappings()
+            )
+            candidate_ids.update(str(row["id"]) for row in expired_sibling_rows)
+            revoked_timestamps.extend(str(row["revoked_at"]) for row in expired_sibling_rows if row.get("revoked_at"))
+
+    if not candidate_ids:
+        return False
+
+    # 3) Check reset audit event bounded by revoked_at / decided_at (uses ix_vault_audit_ts).
+    audit_query = select(vault_service.vault_audit.c.id).where(
+        vault_service.vault_audit.c.grant_id.in_(candidate_ids),
+        vault_service.vault_audit.c.event.in_(reset_events),
+    )
+    lower_ts = min(revoked_timestamps) if revoked_timestamps else decided_at
+    if lower_ts:
+        audit_query = audit_query.where(vault_service.vault_audit.c.ts >= lower_ts)
+    return conn.execute(audit_query.limit(1)).first() is not None
+
+
+def _is_cache_reset_successor(
+    engine,
+    prior_request_id: str | None,
+    *,
+    record_name: str,
+    session_id: str | None,
+    provision_request_id: str | None,
+    replacement_id: str | None,
+) -> bool:
+    """Whether ``replacement_id`` succeeds an approved fetch whose grant was reset in cache."""
+    from storage import vault_service
+
+    if not prior_request_id or not replacement_id or prior_request_id == replacement_id:
+        return False
+    try:
+        with engine.connect() as conn:
+            prior = vault_service.get_request(conn, prior_request_id, audience=vault_service.REQUEST_AUDIENCE_AGENT)
+            prior_delivery = prior.get("delivery") or {}
+            if (
+                prior.get("request_type") != "access"
+                or prior.get("status") != "approved"
+                or prior_delivery.get("mode") != "fetch"
+                or _request_pinned_record_name(prior) != record_name
+            ):
+                return False
+            prior_session = prior_delivery.get("session_id") or (prior.get("requester") or {}).get("session_id")
+            if prior_session != session_id:
+                return False
+            prior_provisions = prior_delivery.get("temporary_provision_request_ids") or []
+            expected_provisions = [provision_request_id] if provision_request_id is not None else []
+            if list(prior_provisions) != expected_provisions:
+                return False
+            return _request_has_cache_reset_grant(conn, prior)
+    except Exception:
+        return False
 
 
 def _fetch(args: Namespace, engine) -> dict[str, Any]:
@@ -137,10 +252,20 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             if isinstance(exc, api.AvaultPreHandoffError):
                 execution = "not_executed"
             if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
-                cli._expire_agent_grant_after_missing(
+                replacement = cli._expire_agent_grant_after_missing(
                     engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
                 )
-                error = cli.TaskCliError("protected grant expired; approve the request again", code="approval_required", help_command=HELP)
+                replacement_id = (
+                    replacement.get("id")
+                    if isinstance(replacement, dict) and isinstance(replacement.get("id"), str) and replacement.get("id")
+                    else None
+                )
+                error = cli.TaskCliError(
+                    "protected grant expired; approve the request again",
+                    code="approval_required",
+                    details={"request_id": replacement_id, "replacement": True} if replacement_id else None,
+                    help_command=HELP,
+                )
             else:
                 error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
         else:
@@ -163,15 +288,43 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                     text = f"secret '{args.auth}' not found" if code == "secret_not_found" else str(exc)
                     error = cli.TaskCliError(text, code=code, help_command=HELP)
                     break
+        if (
+            not handoff_started
+            and isinstance(error, cli.TaskCliError)
+            and error.code == "approval_required"
+            and isinstance(error.details, dict)
+            and error.details.get("request_id")
+            and _is_cache_reset_successor(
+                engine,
+                getattr(args, "prior_approval_request_id", None),
+                record_name=name,
+                session_id=args.session_id,
+                provision_request_id=provision_request_id,
+                replacement_id=error.details.get("request_id"),
+            )
+        ):
+            error = cli.TaskCliError(
+                str(error),
+                code=error.code,
+                hint=error.hint,
+                help_command=error.help_command,
+                example=error.example,
+                details={**error.details, "replacement": True},
+            )
         payload = cli._task_error_payload(error, help_command=HELP)
         response = result(payload, execution=execution)
-        # Only the explicit pre-handoff approval result permits continuation.
+        # Only an explicit pre-handoff approval result (nothing executed) permits continuation.
         if (
-            not handoff_started and isinstance(exc, cli.TaskCliError)
-            and exc.code == "approval_required" and (exc.details or {}).get("request_id")
+            execution == "not_executed" and isinstance(error, cli.TaskCliError)
+            and error.code == "approval_required" and (error.details or {}).get("request_id")
             and approval_wait > 0
         ):
-            response["approval"] = {"auth": name, "request_id": exc.details["request_id"], "timeout": approval_wait}
+            response["approval"] = {
+                "auth": name,
+                "request_id": error.details["request_id"],
+                "timeout": approval_wait,
+                "supports_prior_approval_request_id": True,
+            }
             if provision_request_id is not None:
                 response["approval"]["provision_request_id"] = provision_request_id
         if execution == "execution_unknown":
@@ -224,6 +377,11 @@ async def _wait_for_approval(args: Namespace, engine, step, *, request: ControlR
             value = api._vault_request_result(conn, request) if request.get("status") == "approved" else None
             if request.get("status") in {"approved", "denied", "expired", "failed", "fulfilled"}:
                 if cli._vault_access_delivery_ready(request, value):
+                    return request
+                # If a concurrent resident-agent rotation expired the exact grant approving
+                # this request before the waiter observed delivery_ready, stop polling so the
+                # caller can enter its bounded replacement-card flow instead of timing out.
+                if request.get("status") == "approved" and _request_has_cache_reset_grant(conn, request):
                     return request
         return None
 

@@ -7966,6 +7966,7 @@ def _approve_sibling_access_requests_for_grant(
     conn: Connection,
     *,
     request_id: str,
+    grant_id: str | None = None,
     members: list[str],
     session_id: str | None,
     purpose: str,
@@ -8023,6 +8024,7 @@ def _approve_sibling_access_requests_for_grant(
             secret_name=row.get("secret_name"),
             delivery={"request_type": "access", "session_id": target_session_id},
             request_id=row["id"],
+            grant_id=grant_id,
         )
         approved += 1
     return approved
@@ -8237,6 +8239,7 @@ def create_grant(
         _approve_sibling_access_requests_for_grant(
             conn,
             request_id=request_id,
+            grant_id=grant_id,
             members=members,
             session_id=session_id,
             purpose=purpose,
@@ -8301,11 +8304,18 @@ def expire_active_grants(
     *,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     reason: str = "grant-expired-agent-cache-reset",
+    resident_agent_only: bool = False,
 ) -> int:
     rows = [
         dict(row)
         for row in conn.execute(select(vault_grants).where(vault_grants.c.status.in_(ACTIVE_GRANT_STATES))).mappings()
     ]
+    if resident_agent_only:
+        rows = [
+            row
+            for row in rows
+            if not _grant_members_are_standard_secrets(conn, _grant_member_names(row))
+        ]
     return _expire_grant_rows(conn, rows, cache=cache, reason=reason)
 
 
