@@ -126,7 +126,7 @@ jobs:
               cd "$work/harness"
               VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$manifest" \
                 bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" "$work/venv/bin/python" -m pytest \
-                "${CASES[@]}" --tb=long -vv -o verbosity_assertions=2 --show-capture=all \
+                -m e2e_model_hub "${CASES[@]}" --tb=long -vv -o verbosity_assertions=2 --show-capture=all \
                 -p no:cacheprovider -ra --basetemp="$work/e2e-tmp" \
                 --junitxml="$work/junit/junit.xml"
             ) 2>&1 | tee "$work/pytest.log"
@@ -160,8 +160,11 @@ jobs:
                   key = f"{cls}::{name}"
                   fail = tc.find("failure")
                   err = tc.find("error")
+                  skip = tc.find("skipped")
                   node = fail if fail is not None else err
-                  if node is None:
+                  if skip is not None:
+                      rows[key] = {"outcome": "skipped", "message": skip.get("message") or ""}
+                  elif node is None:
                       rows[key] = {"outcome": "pass"}
                   else:
                       body = node.text or ""
