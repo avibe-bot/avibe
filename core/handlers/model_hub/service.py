@@ -250,6 +250,7 @@ from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
+from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
     ModelHubTurnResolution,
@@ -4386,10 +4387,16 @@ class ModelHubService:
             source.id, source.vendor, source.credential_ref, identity_digest(source), confirm=confirm,
         )
 
+    async def picker_registrations(self) -> RegisteredModels | None:
+        reader = getattr(self.adapter, "registered_source_models", None)
+        # Unknown is not an empty listing: retain the inventory until the engine
+        # can report its current bindings. Do not start it or cache a snapshot.
+        return await reader() if reader is not None else None
+
     async def read_sources(self) -> list[dict]:
         await self._reconcile_subscription_sign_in()
         self.request_inventory_refresh()
-        return self.list_sources()
+        return await asyncio.to_thread(self.list_sources, registered=await self.picker_registrations())
 
     async def _reconcile_subscription_sign_in(self) -> None:
         reader = getattr(self.adapter, "subscription_sign_in_required", None)
@@ -4432,8 +4439,8 @@ class ModelHubService:
                         raise
                     logger.warning("Could not persist Model Hub subscription warning")
 
-    def list_sources(self) -> list[dict]:
-        config = self.store.load()
+    def list_sources(self, *, registered: RegisteredModels | None = None) -> list[dict]:
+        config = registered_picker_config(self.store.load(), registered)
         return [self._source_payload(source, config) for source in config.sources]
 
     async def _search_free_check(
@@ -6276,7 +6283,7 @@ class ModelHubService:
             fast_catalog=self._load_fast_mode_catalog(),
         )
 
-    async def read_agent_sources(self, backend: str) -> dict:
+    async def read_agent_sources(self, backend: str, *, for_picker: bool = True) -> dict:
         """``get_agent_sources`` for a caller on the controller loop, which owns the recovery state.
 
         Reading that state may wake its waiters, so it is read here; the config read and the payload are
@@ -6285,9 +6292,13 @@ class ModelHubService:
         config = await asyncio.to_thread(self.store.load)
         agent = self._agent(config, backend)
         live_recovery = self.recovery.annotations(config)
+        # A cold engine can answer a turn after lazy start. Its picker snapshot
+        # must not change the effort inherited by an already configured route.
+        registered = await self.picker_registrations() if for_picker and agent.mode == "hub" else None
         return await asyncio.to_thread(
             lambda: self._agent_payload(
                 config, agent, live_recovery=live_recovery, fast_catalog=self._load_fast_mode_catalog(),
+                registered=registered,
             )
         )
 
@@ -6493,16 +6504,29 @@ class ModelHubService:
             and normalized_model_hub_override(agent.routes.get(model.id)) is None
         }
 
-    def backend_catalog_models(self, backend: str) -> list[dict]:
+    @staticmethod
+    def _picker_row_offered(row: dict, route: ModelHubTurnResolution) -> bool:
+        # Typed and models.dev choices are explicit catalog entries, not discovery
+        # claims. A provider or built-in origin alone does not identify its writer.
+        return row["origin"] in {"manual", "models_dev"} or any(hop.supply_eligible for hop in route.inspected_hops)
+
+    def backend_catalog_models(self, backend: str, *, registered: RegisteredModels | None = None) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable", status=404)
         config = self.store.load()
-        return self._catalog_models_payload(config.agents[backend])
+        agent = config.agents[backend]
+        rows = self._catalog_models_payload(agent)
+        if registered is not None and agent.mode == "hub":
+            config = registered_picker_config(config, registered)
+            for row in rows:
+                route = resolve_model_hub_turn(config, cast(BackendName, backend), row["id"])
+                row["routeable"] = self._picker_row_offered(row, route)
+        return rows
 
     def _agent_payload(
         self, config: ModelHubConfig, agent: ModelHubAgentSupplyConfig,
         *, live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
-        fast_catalog: FastModeCatalog | None = None,
+        fast_catalog: FastModeCatalog | None = None, registered: RegisteredModels | None = None,
     ) -> dict:
         """``fast_catalog`` is a freshly read fast-tier index, from a caller off the loop.
 
@@ -6510,6 +6534,8 @@ class ModelHubService:
         mutation responses are built on the controller loop.
         """
         backend = cast(BackendName, agent.backend)
+        if agent.mode == "hub":
+            config = registered_picker_config(config, registered)
         hidden = self._hidden_retired_model_ids(agent)
         builtin_models = (
             [model.id for model in agent.models if model.id not in hidden]
@@ -6664,6 +6690,10 @@ class ModelHubService:
             "catalog_models": [
                 {
                     **model,
+                    "routeable": (
+                        self._picker_row_offered(model, model_resolutions[model["id"]])
+                        if registered is not None and agent.mode == "hub" else model["routeable"]
+                    ),
                     "effort_menu": effort_menus[model["id"]],
                     "fast_mode": fast_hops.get(model["id"]) is not None,
                     "fast_mode_confirmed": (
@@ -6800,10 +6830,12 @@ class ModelHubService:
             return None
         return admitted, suppliers, tuple(enrichment)
 
-    def agent_model_candidates(self, backend: str) -> dict:
+    def agent_model_candidates(self, backend: str, *, registered: RegisteredModels | None = None) -> dict:
         agent_backend = cast(BackendName, backend)
         config = self.store.load()
         agent = self._agent(config, backend)
+        if agent.mode == "hub":
+            config = registered_picker_config(config, registered)
         from vibe.models_dev_catalog import native_protocol_for_model_id
 
         def protocol_payload(model_id: str) -> dict[str, str]:
@@ -6956,12 +6988,13 @@ class ModelHubService:
             ]
         return result
 
-    def list_agents(self) -> list[dict]:
+    def list_agents(self, *, registered: RegisteredModels | None = None) -> list[dict]:
         config = self.store.load()
         live_recovery = self.recovery.annotations(config)
         fast_catalog = self._load_fast_mode_catalog()
         return [
-            self._agent_payload(config, config.agents[backend], live_recovery=live_recovery, fast_catalog=fast_catalog)
+            self._agent_payload(config, config.agents[backend], live_recovery=live_recovery,
+                                fast_catalog=fast_catalog, registered=registered)
             for backend in MODEL_HUB_BACKENDS
         ]
 
@@ -8895,6 +8928,7 @@ class ModelHubService:
         confirmed_remove_hops: object = None,
         confirmed_interruptions: object = None,
     ) -> dict:
+        registered = await self.picker_registrations() if expected_suppliers else None
         async with self._mutation_lock:
             previous = self.store.load()
             config = self._clone_config(previous)
@@ -8992,7 +9026,7 @@ class ModelHubService:
                 if admission_error is not None:
                     raise ModelHubError(admission_error)
             projections = self._project_expected_suppliers(
-                config,
+                registered_picker_config(config, registered) if agent.mode == "hub" else config,
                 agent_backend,
                 parsed_expected_suppliers,
             )
@@ -9168,17 +9202,13 @@ class ModelHubService:
             # must not roll the file back over them; reconcile on next demand.
             await self._commit_synced(previous, config, rollback_on_sync_failure=not moves)
             await self._refresh_backend_catalog(cast(BackendName, backend))
-            committed = self.store.load()
-            result = {
-                "agent": self._agent_payload(
-                    committed,
-                    self._agent(committed, backend),
-                )
-            }
-            if removed_hops or interrupted:
-                result["removed_hops"] = removed_hops
-                result["interrupted"] = interrupted
-            return result
+        # A save reply also refreshes the picker. Use the same post-sync read
+        # as GET, outside the mutation lock, not an unfiltered catalog echo.
+        result = {"agent": await self.read_agent_sources(backend)}
+        if removed_hops or interrupted:
+            result["removed_hops"] = removed_hops
+            result["interrupted"] = interrupted
+        return result
 
     @staticmethod
     def models_dev_matches(
@@ -9903,7 +9933,7 @@ class ModelHubService:
             "protocol": source.protocol,
             "reachable": succeeded,
             "latency_ms": elapsed_ms,
-            "provider_response": provider_response(outcome, elapsed_ms, language),
+            "provider_response": provider_response(outcome, elapsed_ms, language, source.display_name),
             "error": None if succeeded else self._test_call_failure(outcome),
         }
 
@@ -10082,7 +10112,7 @@ class ModelHubService:
         *,
         recovery_managed: bool,
     ) -> tuple[str, Optional[EventReason]]:
-        if decision.reason == "request_refused":
+        if decision.reason in {"request_refused", "model_unavailable"}:
             return "models.probe.request_refused", None
         if decision.action == "surface":
             return "models.source.error.unclassified", None
@@ -11219,7 +11249,7 @@ class ModelHubService:
         if decision.reason is None:
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
-        if decision.reason == "request_refused":
+        if decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
             self.recovery.release(source.id, settlement_generation)
             return event_reason, False
@@ -11472,6 +11502,12 @@ class ModelHubService:
             config=config,
             resolution=resolution,
             last_upstream_failure=last_upstream_failure,
+        )
+
+    @staticmethod
+    def _produce_model_unavailable_outcome(failure: TurnUpstreamFailure) -> TurnOutcomeProjectionInput:
+        return produce_turn_outcome(
+            "turn.model_unavailable", unavailable_model=failure.model_id, last_upstream_failure=failure,
         )
 
     @staticmethod
@@ -12502,6 +12538,10 @@ class ModelHubService:
                     inventory_member=inventory_member,
                 )
             decision = await self._classify_source_outcome(source, outcome, inventory_member=inventory_member)
+            if decision.reason == "model_unavailable" and (exact_replay is not None or getattr(request, "plain_thread_recovery", False)):
+                # This exact resend has no traversal budget; preserve the terminal
+                # request-error behavior without manufacturing a Source settlement.
+                decision = ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
             if getattr(request, "plain_thread_recovery", False):
                 outcome = replace(outcome, upstream_detail=None)
                 if decision.action in {"refresh", "fallback"}:
@@ -12731,11 +12771,15 @@ class ModelHubService:
                     settlement_generation=settlement_generation,
                     outcome=outcome,
                 )
-                if event_reason == "request_refused":
-                    refused_sources[source.id] = source.display_name
+                if event_reason == "model_unavailable":
+                    # Another model on the same Source remains eligible for this request.
+                    unsupported_hops.add((source.id, target_model))
                 else:
-                    only_refusals = False
-                globally_blocked_source_ids.add(source.id)
+                    globally_blocked_source_ids.add(source.id)
+                    if event_reason == "request_refused":
+                        refused_sources[source.id] = source.display_name
+                    else:
+                        only_refusals = False
                 failed_source = source
                 failed_reason = event_reason
                 continue
@@ -12778,6 +12822,12 @@ class ModelHubService:
             backend=cast(BackendName, backend), model_id=model_id,
             refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
         )
+        if only_refusals and failed_reason == "model_unavailable" and not any(not hop.runnable for hop in final_resolution.inspected_hops):
+            assert last_upstream_failure is not None
+            raise ModelHubError(
+                "model_unavailable", status=400,
+                turn_outcome=self._produce_model_unavailable_outcome(last_upstream_failure),
+            )
         if only_refusals and refused_sources and not any(not hop.runnable for hop in final_resolution.inspected_hops):
             raise ModelHubError(
                 "request_refused", status=400,
@@ -12800,7 +12850,7 @@ class ModelHubService:
             # A Models action must point to the actual supply blocker, not to
             # the still-runnable Source that refused only this request. That
             # refusal's exact HTTP diagnostic remains in attempt provenance.
-            last_upstream_failure=None if failed_reason == "request_refused" else last_upstream_failure,
+            last_upstream_failure=None if failed_reason in {"request_refused", "model_unavailable"} else last_upstream_failure,
         )
         final_facts = turn_outcome.supply_facts
         if final_facts is None:

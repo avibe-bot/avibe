@@ -7520,22 +7520,38 @@ def _cpa_unknown_provider(protocol: str, routed_model: str, *, error_type: str =
             "anthropic",
             400,
             _cpa_unknown_provider("anthropic", "source-fixture123/model-a"),
-            RawOutcomeKind.NETWORK_ERROR,
-            "engine_down",
+            RawOutcomeKind.HTTP_ERROR,
             None,
+            "model_unavailable",
         ),
         (
             "openai_chat",
             400,
             _cpa_unknown_provider("openai_chat", "source-fixture123/model-a"),
-            RawOutcomeKind.NETWORK_ERROR,
-            "engine_down",
+            RawOutcomeKind.HTTP_ERROR,
             None,
+            "model_unavailable",
         ),
         (
             "anthropic",
             400,
             _cpa_unknown_provider("anthropic", "source-fixture123/model-b"),
+            RawOutcomeKind.HTTP_ERROR,
+            "upstream_request_invalid",
+            None,
+        ),
+        (
+            "anthropic",
+            400,
+            {"error": "unknown provider for model source-fixture123/model-a"},
+            RawOutcomeKind.HTTP_ERROR,
+            "upstream_request_invalid",
+            None,
+        ),
+        (
+            "anthropic",
+            400,
+            _cpa_unknown_provider("anthropic", "source-fixture123/model-a", error_type="invalid_parameter"),
             RawOutcomeKind.HTTP_ERROR,
             "upstream_request_invalid",
             None,
@@ -7549,7 +7565,7 @@ def _cpa_unknown_provider(protocol: str, routed_model: str, *, error_type: str =
             "server_error",
         ),
     ),
-    ids=("anthropic", "openai_chat", "another_model", "older_engine_502"),
+    ids=("anthropic", "openai_chat", "another_model", "malformed", "unrelated_type", "older_engine_502"),
 )
 def test_engine_client_distinguishes_local_model_registration_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -7616,6 +7632,9 @@ def test_engine_client_distinguishes_local_model_registration_failure(
         assert outcome.kind is expected_kind
         assert decision.error_code == expected_code
         assert decision.reason == expected_reason
+        if expected_reason == "model_unavailable":
+            assert outcome.local_model_unregistered
+            assert not client_module.engine_disowned_call(outcome)
 
     asyncio.run(run())
 

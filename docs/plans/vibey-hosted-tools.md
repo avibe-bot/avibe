@@ -181,7 +181,7 @@ The evidence store, its record and its owner are the capability model's §3. v2 
     written for that (Source, model); any other 404 is a refusal of the endpoint itself (the path is not served, as a
     relay without the vendor's image endpoint answers) and is written for every image model the Source registers
     there, so sibling models do not each fail once. Only an upstream refusal counts: the images path goes through
-    `_is_local_model_registration_failure`, which recognizes the engine's own refusals as local, so they never
+    the exact local registration check, which recognizes the engine's own refusals as local, so they never
     teach: neither "unknown provider for model <routed>" nor its images handler's "Model <routed> is not supported
     on /v1/images/generations or /v1/images/edits". The record
     is stamped and retired by the wire stamp like any negative. The enum drops that pair from the next turn (§7.2), and the refusal shows and

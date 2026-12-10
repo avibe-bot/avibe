@@ -6986,6 +6986,7 @@
         "manual": "手动切换",
         "credential_expired": "凭据已过期",
         "request_refused": "请求被拒绝",
+        "model_unavailable": "该供应商不提供此模型",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账号被封禁",

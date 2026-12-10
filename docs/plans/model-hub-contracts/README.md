@@ -296,6 +296,13 @@ ends that request without fallback or retry; §4.3 defines machine-code and tran
 precedence.
 No underlying engine expansion or OAuth alias substitution is part of this change.
 
+## Model-specific route refusals (2026-12-10)
+
+`model_unavailable` is an attempt/switch reason, not Source health. A failed attempt
+can retain its observed upstream `model_not_found` or `unknown_model`; a pre-egress
+CPA registration miss has no upstream code. The exhaustion projection names the
+attempted model and Source, never a Source inferred from the current route.
+
 ## Request-only provider refusals (2026-11-30)
 
 An unclassified HTTP 403 extends the attempt/switch reason vocabulary (`request_refused`), not

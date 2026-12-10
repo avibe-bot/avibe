@@ -55,6 +55,7 @@ EVENT_REASON_AUTHORITY: dict[str, ReasonClass] = {
     "catalog_tiers": "transition",
     "credential_expired": "non_self_healing",
     "request_refused": "request_scoped",
+    "model_unavailable": "request_scoped",
     "credential_revoked": "non_self_healing",
     "balance_exhausted": "non_self_healing",
     "account_banned": "non_self_healing",

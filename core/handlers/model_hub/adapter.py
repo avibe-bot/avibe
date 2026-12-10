@@ -351,6 +351,8 @@ class RawCallOutcome:
     # Only the exact, typed Responses SSE failure can supply this per-attempt fact.
     responses_transport_failure: bool = False
     probe_text: ProbeText | None = field(default=None, repr=False)
+    # The managed engine's exact pre-egress refusal of the routed model. No upstream code is inferred.
+    local_model_unregistered: bool = False
 
 
 class ObservationOutcome(str, Enum):
@@ -673,6 +675,16 @@ class EngineAdapter(Protocol):
     async def stop(self) -> None: ...
 
     async def status(self) -> EngineStatus: ...
+
+    async def registered_source_models(self) -> dict[str, frozenset[str]] | None:
+        """Current engine registrations by bound Hub inference Source; never starts the engine.
+
+        None means no complete, current listing. An empty set means the engine
+        lists no model under that binding; a missing key is not a binding.
+        These are transport names, not upstream entitlements: API-key routes can
+        add passthrough targets and image registration is endpoint-specific.
+        """
+        ...
 
     # --- gateway ---------------------------------------------------------
     async def gateway_token(self) -> str:
