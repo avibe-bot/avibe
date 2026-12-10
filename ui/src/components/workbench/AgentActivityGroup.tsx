@@ -650,13 +650,10 @@ export const ActivityChip = memo(function ActivityChip({
   expanded,
   loading,
   error,
-  onToggle,
   onToggleGroup,
-  onRetry,
   onRetryGroup,
   showToolCalls,
   onToggleTools,
-  itemAttributes,
   itemKey,
   itemFor,
   onDisableActivity,
@@ -665,14 +662,10 @@ export const ActivityChip = memo(function ActivityChip({
   expanded: boolean;
   loading: boolean;
   error?: boolean;
-  onToggle?: () => void;
-  onToggleGroup?: (group: ActivityGroup) => void;
-  onRetry?: () => void;
+  onToggleGroup: (group: ActivityGroup) => void;
   onRetryGroup?: (group: ActivityGroup) => void;
   showToolCalls: boolean;
   onToggleTools: () => void;
-  /** What makes the chip a transcript item (its key, what it hangs on), on its root. */
-  itemAttributes?: Record<string, string>;
   /** Primitive transcript-item attributes (avoids allocating inline objects in Transcript). */
   itemKey?: string;
   itemFor?: string;
@@ -681,20 +674,15 @@ export const ActivityChip = memo(function ActivityChip({
   onDisableActivity?: () => void;
 }) {
   const { t } = useTranslation();
-  const handleToggle = () => {
-    if (onToggleGroup) onToggleGroup(group);
-    else onToggle?.();
-  };
-  const handleRetry = onRetryGroup
-    ? () => onRetryGroup(group)
-    : onRetry;
-  const rootItemAttributes = itemAttributes ?? (itemKey
+  const handleToggle = () => onToggleGroup(group);
+  const handleRetry = onRetryGroup ? () => onRetryGroup(group) : undefined;
+  const rootItemAttributes = itemKey
     ? {
         'data-transcript-row': '',
         [ITEM_KEY_ATTRIBUTE]: itemKey,
         ...(itemFor ? { [ITEM_FOR_ATTRIBUTE]: itemFor } : {}),
       }
-    : undefined);
+    : undefined;
   const StatusIcon =
     group.status === 'failed' ? AlertTriangle : group.status === 'interrupted' ? CircleSlash : CheckCircle2;
 

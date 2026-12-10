@@ -42,7 +42,7 @@ describe('shell tool-call display', () => {
         }}
         expanded
         loading={false}
-        onToggle={vi.fn()}
+        onToggleGroup={vi.fn()}
         showToolCalls
         onToggleTools={vi.fn()}
       />
@@ -95,7 +95,7 @@ describe('narration citations', () => {
         }}
         expanded
         loading={false}
-        onToggle={vi.fn()}
+        onToggleGroup={vi.fn()}
         showToolCalls
         onToggleTools={vi.fn()}
       />
@@ -169,7 +169,7 @@ describe('ActivityChip close control', () => {
   it("offers the running card's close control on the opened panel, between the eye pill and the chevron", () => {
     const onDisableActivity = vi.fn();
     render(
-      <ActivityChip group={group} expanded loading={false} onToggle={vi.fn()} showToolCalls onToggleTools={vi.fn()} onDisableActivity={onDisableActivity} />,
+      <ActivityChip group={group} expanded loading={false} onToggleGroup={vi.fn()} showToolCalls onToggleTools={vi.fn()} onDisableActivity={onDisableActivity} />,
     );
     const tools = screen.getByTitle('chat.agentActivity.hideTools');
     const close = screen.getByRole('button', { name: 'chat.agentActivity.disable' });
@@ -181,10 +181,10 @@ describe('ActivityChip close control', () => {
 
   it('keeps the closed pill one control, and offers nothing where the switch is not offered', () => {
     const { rerender } = render(
-      <ActivityChip group={group} expanded={false} loading={false} onToggle={vi.fn()} showToolCalls onToggleTools={vi.fn()} onDisableActivity={vi.fn()} />,
+      <ActivityChip group={group} expanded={false} loading={false} onToggleGroup={vi.fn()} showToolCalls onToggleTools={vi.fn()} onDisableActivity={vi.fn()} />,
     );
     expect(screen.queryByRole('button', { name: 'chat.agentActivity.disable' })).toBeNull();
-    rerender(<ActivityChip group={group} expanded loading={false} onToggle={vi.fn()} showToolCalls onToggleTools={vi.fn()} />);
+    rerender(<ActivityChip group={group} expanded loading={false} onToggleGroup={vi.fn()} showToolCalls onToggleTools={vi.fn()} />);
     expect(screen.queryByRole('button', { name: 'chat.agentActivity.disable' })).toBeNull();
   });
 });
@@ -208,7 +208,7 @@ describe('ActivityChip completed duration', () => {
         }}
         expanded={expanded}
         loading={false}
-        onToggle={vi.fn()}
+        onToggleGroup={vi.fn()}
         showToolCalls
         onToggleTools={vi.fn()}
       />,

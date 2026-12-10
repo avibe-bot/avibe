@@ -243,7 +243,7 @@ describe('a stored narration row', () => {
         }}
         expanded
         loading={false}
-        onToggle={vi.fn()}
+        onToggleGroup={vi.fn()}
         showToolCalls
         onToggleTools={vi.fn()}
       />
