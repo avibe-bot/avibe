@@ -88,7 +88,7 @@ describe('binding as a new computer, deleting first, done on the Devices page', 
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'other_account', hint: 'm***@gmail.com' });
     mount();
     await bindAsNewAndFinish('2026-12-25T00:00:00.000Z');
-    expect(screen.getByText(said(`${host} 为原来的账号保留到 12月25日；之后别人可以领取。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 为原来的账号保留到 12月25日；之后这个名字不再为原来的账号保留。`))).toBeTruthy();
     expect(document.body.textContent).not.toContain('在你的账号下');
   });
 
@@ -96,7 +96,7 @@ describe('binding as a new computer, deleting first, done on the Devices page', 
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'other_account', hint: 'm***@gmail.com' });
     mount();
     await bindAsNewAndFinish();
-    expect(screen.getByText(said(`${host} 为原来的账号保留 30 天；之后别人可以领取。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 为原来的账号保留 30 天；之后这个名字不再为原来的账号保留。`))).toBeTruthy();
   });
 
   it('of this account\'s own Avibe, says 「在你的账号下」 as unbinding does', async () => {
@@ -110,7 +110,7 @@ describe('binding as a new computer, deleting first, done on the Devices page', 
     const rebind = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'other_account', hint: 'm***@gmail.com' });
     mount();
     await bindAsNewAndFinish('2026-12-25T00:00:00.000Z');
-    expect(screen.getByText(said(`${host} 为原来的账号保留到 12月25日；之后别人可以领取。`))).toBeTruthy();
+    expect(screen.getByText(said(`${host} 为原来的账号保留到 12月25日；之后这个名字不再为原来的账号保留。`))).toBeTruthy();
 
     // Bound again, and this time it is this account's own Avibe.
     rebind.mockResolvedValue({ state: 'asNewOffered', reason: 'predecessor_unrecoverable' });

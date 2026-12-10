@@ -378,7 +378,7 @@ describe('ConnectionPage · the domain', () => {
     const input = await screen.findByRole('textbox', { name: '新名称' });
     // What renaming does is said before anything is asked: the old address stops at once, and
     // the day it is kept until is the real one.
-    expect(screen.getByText(said(`只有你的账号能拿回 ${host}；之后别人可以领取。`))).toBeTruthy();
+    expect(screen.getByText(said(`只有你的账号能拿回 ${host}；之后这个名字不再为你保留。`))).toBeTruthy();
     expect(document.body.textContent).not.toContain('48');
     expect(document.body.textContent).not.toContain('不会还给你');
     fireEvent.change(input, { target: { value: 'Maxwell' } });
@@ -394,7 +394,7 @@ describe('ConnectionPage · the domain', () => {
     }
     fireEvent.click(screen.getByRole('button', { name: '更改域名' }));
 
-    expect(await screen.findByText(said('已被占用，换一个名称。'))).toBeTruthy();
+    expect(await screen.findByText(said('这个名字不可用，请换一个。'))).toBeTruthy();
     expect(change).toHaveBeenCalledWith('conf-1');
     // Refused: what renaming would do is folded away, and nothing was changed.
     expect(screen.queryByText('改名后')).toBeNull();
@@ -428,7 +428,7 @@ describe('ConnectionPage · the domain', () => {
     expect(await screen.findByText(`域名已改为 ${newHost}`)).toBeTruthy();
     expect(screen.getAllByText(newHost).length).toBeGreaterThan(0);
     // The name given up is kept for this account, until the day the instance reports.
-    expect(screen.getByRole('dialog').textContent).toContain(`12月23日之前只有你的账号能拿回 ${host}；之后别人可以领取。`);
+    expect(screen.getByRole('dialog').textContent).toContain(`12月23日之前只有你的账号能拿回 ${host}；之后这个名字不再为你保留。`);
   });
 
   it('says first, under the title, that the old name is kept, with its day or without one', () => {
@@ -436,7 +436,7 @@ describe('ConnectionPage · the domain', () => {
     const retired = { hostname: host, releaseAt: '2026-12-23T00:00:00.000Z', devices: [] };
     const { unmount } = view({ host: newHost, address: address({ hostname: newHost, retired: [retired] }), rename: { step: 'done', hostname: newHost, previous: host, retired } });
     const dated = screen.getByRole('dialog').textContent ?? '';
-    const kept = dated.indexOf(`12月23日之前只有你的账号能拿回 ${host}；之后别人可以领取。`);
+    const kept = dated.indexOf(`12月23日之前只有你的账号能拿回 ${host}；之后这个名字不再为你保留。`);
     expect(kept).toBeGreaterThan(dated.indexOf(`域名已改为 ${newHost}`));
     expect(kept).toBeLessThan(dated.indexOf('设备再打开旧地址时会自己清理'));
     unmount();
@@ -444,7 +444,7 @@ describe('ConnectionPage · the domain', () => {
     // The instance reports no day (the list could not be read): kept, without a day, in the same place.
     view({ host: newHost, address: address({ hostname: newHost }), rename: { step: 'done', hostname: newHost, previous: host, retired: null } });
     const plain = screen.getByRole('dialog').textContent ?? '';
-    const keptPlain = plain.indexOf('放弃的名字会先为你的账号保留一段时间，之后别人可以领取。');
+    const keptPlain = plain.indexOf('放弃的名字会先为你的账号保留一段时间；之后这个名字不再为你保留。');
     expect(keptPlain).toBeGreaterThan(-1);
     expect(keptPlain).toBeLessThan(plain.indexOf('设备再打开旧地址时会自己清理'));
   });

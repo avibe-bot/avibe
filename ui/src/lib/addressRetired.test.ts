@@ -62,6 +62,7 @@ beforeEach(async () => {
   window.sessionStorage.setItem('scroll', '10');
   await seedDatabase('avibe-local-store');
   await seedDatabase('avibe-local-snapshots');
+  await seedDatabase('avibe-voice-takes');
   await seedDatabase('something-else');
   Object.defineProperty(window, 'location', {
     configurable: true,
@@ -237,6 +238,15 @@ describe('a page on a retired address', () => {
     vi.useRealTimers();
     await address.leaveRetiredAddress(null);
     expect(replaced).toEqual([`${NEW_ORIGIN}/sessions/abc`]);
+  });
+
+  it('deletes all known fallback databases including avibe-voice-takes when indexedDB.databases is unavailable', async () => {
+    const listSpy = vi.spyOn(indexedDB, 'databases').mockRejectedValue(new Error('unsupported'));
+    const address = await load();
+    expect(await address.clearThisOrigin()).toBe(true);
+    listSpy.mockRestore();
+
+    expect(await databaseNames()).toEqual(['something-else']);
   });
 
   it('a suspended tab with no stream clears at once and lands on the old root', async () => {
