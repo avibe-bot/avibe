@@ -1807,7 +1807,8 @@ final class DeviceRequestsTests: XCTestCase {
         await loop.activated()
         XCTAssertTrue(channel.requests.isEmpty, "cached/unconfirmed list sends nothing")
         XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
-        XCTAssertEqual(try results.load().count, 1, "pending receipt stays queued")
+        let queuedReceipts = try results.load()
+        XCTAssertEqual(queuedReceipts.count, 1, "pending receipt stays queued")
 
         // avibe.bot confirms the list: pending manifest, poll, and receipt go out.
         listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
@@ -1817,7 +1818,8 @@ final class DeviceRequestsTests: XCTestCase {
                 && self.channel.requests.contains { $0.path == .claim && $0.origin == self.one }
                 && self.channel.requests.contains { $0.path == .result && $0.origin == self.one }
         }
-        XCTAssertTrue(try results.load().isEmpty, "queued receipt flushed once confirmed")
+        let flushedReceipts = try results.load()
+        XCTAssertTrue(flushedReceipts.isEmpty, "queued receipt flushed once confirmed")
 
         // 3. Address-changed link stays unused until the confirmed list agrees again.
         listedOrigins = ["account-1": ["instance-1": "https://moved-elsewhere.example", "instance-2": two]]
@@ -1890,7 +1892,9 @@ final class DeviceRequestsTests: XCTestCase {
         await loop426.listConfirmed()
         XCTAssertTrue(loop426.isStopped("instance-1"))
         XCTAssertFalse(loop426.isPolling)
-        XCTAssertNil(await loop426.healthDays(link: try use("instance-1"), body: ["grant_id": Self.displayID]))
+        let link426 = try use("instance-1")
+        let response426 = await loop426.healthDays(link: link426, body: ["grant_id": Self.displayID])
+        XCTAssertNil(response426)
 
         // Late unlisted-origin reply/error for a superseded link must never stop its replacement.
         for replyThrows in [false, true] {
@@ -1925,7 +1929,8 @@ final class DeviceRequestsTests: XCTestCase {
             XCTAssertFalse(loop.isStopped("instance-1"), "superseded link must not stop replacement")
             let replacement = try use("instance-1")
             XCTAssertEqual(replacement.origin, movedOrigin)
-            XCTAssertNotNil(await loop.healthDays(link: replacement, body: ["grant_id": Self.displayID]))
+            let replacementResponse = await loop.healthDays(link: replacement, body: ["grant_id": Self.displayID])
+            XCTAssertNotNil(replacementResponse)
         }
         open = "instance-1"
         store.records = [record("instance-1", one, bearerOne), record("instance-2", two, bearerTwo)]
