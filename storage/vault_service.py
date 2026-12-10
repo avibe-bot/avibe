@@ -6655,8 +6655,14 @@ def _normalize_card_command(command: Any) -> str | None:
         parts = [str(item) for item in command if item is not None and str(item) != ""]
         if not parts:
             return None
-        return _normalize_card_text(shlex.join(parts), max_len=500)
-    return _normalize_card_text(command, max_len=500)
+        raw = shlex.join(parts)
+    else:
+        raw = str(command)
+    # Preserve the full command and line breaks so approvers can inspect every argument
+    # or multi-line script before authorizing; strip only unsafe non-whitespace control chars.
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", text).strip()
+    return text or None
 
 
 def format_fetch_egress(method: Any, url_or_host: Any) -> str | None:

@@ -203,3 +203,23 @@ def test_vault_cli_parsers_accept_reason_flag():
     ]:
         parsed = parser.parse_args(argv)
         assert parsed.reason
+
+
+def test_normalize_card_command_preserves_full_length_and_newlines(tmp_path, monkeypatch):
+    engine = _make_engine(tmp_path, monkeypatch)
+    _seed_protected_secret(engine, "SCRIPT_SECRET")
+    long_script = "echo start\n" + ("python -c 'print(" + "x" * 600 + ")'\n") + "echo tail-sentinel"
+    with engine.begin() as conn:
+        created = vault_service.create_access_request(
+            conn,
+            "SCRIPT_SECRET",
+            requester={"session_id": "ses_long_cmd"},
+            delivery={"mode": "run", "command": ["sh", "-c", long_script]},
+        )
+        stored = vault_service.get_request(conn, created["id"], audience=vault_service.REQUEST_AUDIENCE_UI)
+    cmd = stored["card"]["command"]
+    assert isinstance(cmd, str)
+    assert len(cmd) > 600
+    assert "\n" in cmd
+    assert "tail-sentinel" in cmd
+    assert not cmd.endswith("...")

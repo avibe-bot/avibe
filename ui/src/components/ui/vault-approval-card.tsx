@@ -800,8 +800,8 @@ export const VaultApprovalCard: React.FC<{
           </DetailRow>
         ) : null}
         {requestReason ? (
-          <DetailRow label={t('vaults.approval.reason')}>
-            <span className="min-w-0 break-words text-[13px] text-foreground">{requestReason}</span>
+          <DetailRow label={isDelete ? t('vaults.approval.deleteReason') : t('vaults.approval.reason')}>
+            <span className="min-w-0 [overflow-wrap:anywhere] text-[13px] text-foreground">{requestReason}</span>
           </DetailRow>
         ) : showNoReasonNotice ? (
           <DetailRow label={t('vaults.approval.reason')}>
@@ -813,9 +813,9 @@ export const VaultApprovalCard: React.FC<{
         ) : null}
         {!isSign && !isDelete && requestCommand ? (
           <DetailRow label={t('vaults.approval.command')}>
-            {/* Full command in a wrapping code box — wrap at word boundaries first, then
-                anywhere so a long unbroken token (URL, flag) can't push the dialog wide. */}
-            <code className="block w-full whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md bg-surface-2 px-2 py-1.5 font-mono text-xs leading-relaxed">
+            {/* Full command in a wrapping scrollable code box — wrap at word boundaries first,
+                then anywhere so a long unbroken token (URL, flag) can't push the dialog wide. */}
+            <code className="block max-h-40 w-full overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md border border-border/70 bg-surface-2 px-2 py-1.5 font-mono text-xs leading-relaxed">
               {requestCommand}
             </code>
           </DetailRow>
