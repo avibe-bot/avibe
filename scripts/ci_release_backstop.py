@@ -687,6 +687,7 @@ def _parser() -> argparse.ArgumentParser:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--tag", help="Resolve an existing release tag before checking its source")
     source.add_argument("--source-sha", help="Check the source commit before creating a tag")
+    parser.add_argument("--unpublished-tag", help="With --source-sha, require an unused tag ref and no published release")
     parser.add_argument("--token", default=os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
     parser.add_argument(
         "--rc-pull-request-gate",
@@ -710,6 +711,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         api = GitHubApi(args.repository, args.token)
         unverified = _unverified_from(args.unverified_job, args.unverified_reason, args.unverified_go)
+        if args.unpublished_tag is not None:
+            if args.source_sha is None or args.unverified_from_notes or args.rc_pull_request_gate:
+                raise ReleaseBackstopError("--unpublished-tag requires the full --source-sha proof")
+            source_sha = _sha(args.source_sha, context="source")
+            _require_on_master(api, source_sha)
+            tag = urllib.parse.quote(args.unpublished_tag, safe='')
+            # The read-only release-by-tag endpoint proves nothing about drafts.
+            if any(api.get_optional(path) is not None for path in (f"git/ref/tags/{tag}", f"releases/tags/{tag}")):
+                raise ReleaseBackstopError("Dry run requires no git ref of that name and no published release of that name")
         if args.unverified_from_notes:
             if unverified is not None or args.tag is None:
                 raise ReleaseBackstopError("--unverified-from-notes takes a tag and no override inputs")
@@ -736,7 +746,8 @@ def main(argv: list[str] | None = None) -> int:
     except ReleaseBackstopError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
-    is_rc_tag = bool(args.tag and RC_TAG_RE.fullmatch(args.tag))
+    report_tag = args.tag or args.unpublished_tag
+    is_rc_tag = bool(report_tag and RC_TAG_RE.fullmatch(report_tag))
     outputs = [f"source_sha={proof.source_sha}"]
     if isinstance(proof, UnverifiedProof):
         line = proof.unverified.line()

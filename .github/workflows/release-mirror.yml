@@ -30,14 +30,21 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release-mirror
-  cancel-in-progress: false
-
 jobs:
   mirror:
     name: Reconcile the release mirror
-    if: github.repository == 'avibe-bot/avibe'
+    # Skip only a positively identified release rehearsal. Missing webhook
+    # fields, failed real runs, schedules and explicit dispatches still mirror.
+    if: >-
+      github.repository == 'avibe-bot/avibe' &&
+      !(github.event_name == 'workflow_run' &&
+        github.event.workflow.path == '.github/workflows/release_ai.yml' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.display_title == 'Release build (dry run)')
+    # A skipped rehearsal must not displace a pending real reconciliation.
+    concurrency:
+      group: release-mirror
+      cancel-in-progress: false
     environment: release-mirror
     runs-on: ubuntu-latest
     timeout-minutes: 90
