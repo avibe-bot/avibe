@@ -1,0 +1,239 @@
+diff --git a/sdk/api/handlers/openai/openai_responses_native.go b/sdk/api/handlers/openai/openai_responses_native.go
+index 754fd873b1a98a9c481cdc8aca3b0e754a26068d..0f56175afdbfb766dccbe69048eb3fcee0208ac7 100644
+--- a/sdk/api/handlers/openai/openai_responses_native.go
++++ b/sdk/api/handlers/openai/openai_responses_native.go
+@@ -231,12 +231,19 @@ func (h *OpenAIResponsesAPIHandler) nativeResponses(c *gin.Context) {
+ 		}
+ 		cancel()
+ 		sent, missing, observed, n := turn.Result()
+-		if failed || !sent || terminal == "" || observed != terminal {
++		failure := turn.UpstreamError()
++		if failure != nil || failed || !sent || terminal == "" || observed != terminal {
+ 			class := "unknown"
+ 			if !sent {
+ 				class = "not_sent"
+ 			} else if missing && !visible {
+ 				class = "parent_rejected"
++			} else if failure != nil && authorized() && routeUnchanged() {
++				current, ok := h.nativeGrant(prefix, model)
++				if ok && current == grant {
++					_ = conn.WriteJSON(map[string]any{"type": "native.upstream_error", "event_id": event, "status": failure.Status, "code": failure.Code, "message": failure.Message})
++					return
++				}
+ 			}
+ 			reject(class)
+ 			return
+diff --git a/sdk/api/handlers/openai/openai_responses_native_conformance_test.go b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+index f1051c0d4d8a0d05474ad7f782da7bea18f8df02..9c83b088516ec4a4f8713ce10ed39bbaaf0402a1 100644
+--- a/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
++++ b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+@@ -23,7 +23,16 @@ import (
+ )
+ 
+ func TestNativeResponsesRouteConformance(t *testing.T) {
+-	for _, mode := range []string{"bound", "config-reloaded", "executor-replaced", "http-only", "rotate-before-seed", "rotate-before-delta", "account-change", "override", "case", "no-principal", "denied", "rotated-caller", "revoked-at-terminal", "semantic", "close-only"} {
++	failures := map[string]struct {
++		kind, code, message string
++		status              int
++	}{
++		"auth":    {"error", "unauthorized", "Upstream authentication failed.", 401},
++		"quota":   {"error", "rate_limited", "Upstream rate limit exceeded.", 429},
++		"server":  {"response.failed", "server_error", "Upstream service error.", 500},
++		"partial": {"response.incomplete", "incomplete", "Upstream response incomplete.", 0},
++	}
++	for _, mode := range []string{"auth", "quota", "server", "partial", "revoked-error", "wrong-event", "bound", "config-reloaded", "executor-replaced", "http-only", "rotate-before-seed", "rotate-before-delta", "account-change", "override", "case", "no-principal", "denied", "rotated-caller", "revoked-at-terminal", "semantic", "close-only"} {
+ 		t.Run(mode, func(t *testing.T) {
+ 			var posts, sockets, creates, wrong atomic.Int32
+ 			policy := &revocableWebsocketAccessProvider{}
+@@ -61,6 +70,28 @@ func TestNativeResponsesRouteConformance(t *testing.T) {
+ 					if g("model") != "sample" || g("type") != "response.create" || (i == 2 && g("previous_response_id") != "resp-1") {
+ 						wrong.Add(1)
+ 					}
++					if f, ok := failures[mode]; ok || mode == "wrong-event" || mode == "revoked-error" {
++						if mode == "revoked-error" {
++							f = failures["auth"]
++							policy.revoked.Store(true)
++						}
++						errData := map[string]any{"type": "server_error", "message": "Bearer fixture-a; private-request-text", "status_code": f.status}
++						frame := map[string]any{"type": f.kind, "event_id": g("event_id"), "error": errData}
++						if mode == "wrong-event" {
++							frame["type"], frame["event_id"] = "error", uuid.NewString()
++						}
++						if f.kind == "response.failed" || f.kind == "response.incomplete" {
++							_ = c.WriteJSON(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp-current", "status": "in_progress"}})
++							delete(frame, "event_id")
++							delete(frame, "error")
++							frame["response"] = map[string]any{"id": "resp-current", "status": strings.TrimPrefix(f.kind, "response."), "error": errData}
++							if mode == "partial" {
++								delete(errData, "type")
++							}
++						}
++						_ = c.WriteJSON(frame)
++						return
++					}
+ 					if i == 2 && (mode == "semantic" || mode == "close-only") {
+ 						if mode == "semantic" {
+ 							_ = c.WriteJSON(map[string]any{"type": "error", "event_id": g("event_id"), "error": map[string]string{"code": "previous_response_not_found", "type": "invalid_request_error", "param": "previous_response_id"}})
+@@ -199,6 +230,18 @@ func TestNativeResponsesRouteConformance(t *testing.T) {
+ 				m.RegisterExecutor(&alternate)
+ 			}
+ 			seed := turn("")
++			if f, ok := failures[mode]; ok {
++				if get(seed, "type") != "native.upstream_error" || get(seed, "code") != f.code || get(seed, "message") != f.message || get(seed, "status") != fmt.Sprint(f.status) || strings.Contains(string(seed), "fixture-a") || strings.Contains(string(seed), "private-request-text") || creates.Load() != 1 || posts.Load() != 0 {
++					t.Fatal("missing or unsafe upstream error receipt")
++				}
++				return
++			}
++			if mode == "wrong-event" {
++				if get(seed, "disposition") != "unknown" {
++					t.Fatal("uncorrelated refusal")
++				}
++				return
++			}
+ 			if mode == "executor-replaced" {
+ 				alternate.mu.Lock()
+ 				n := len(alternate.payloads)
+@@ -208,7 +251,7 @@ func TestNativeResponsesRouteConformance(t *testing.T) {
+ 				}
+ 				return
+ 			}
+-			if mode == "revoked-at-terminal" {
++			if mode == "revoked-at-terminal" || mode == "revoked-error" {
+ 				if get(seed, "disposition") != "unknown" || creates.Load() != 1 {
+ 					t.Fatal("revoked receipt")
+ 				}
+diff --git a/sdk/cliproxy/executor/native_turn.go b/sdk/cliproxy/executor/native_turn.go
+index 07b9b7e52a629dfa4f8141fa586fd90f0a044290..8f078a47365b3390504103290737e3e075ec9197 100644
+--- a/sdk/cliproxy/executor/native_turn.go
++++ b/sdk/cliproxy/executor/native_turn.go
+@@ -18,7 +18,8 @@ type NativeTurn struct {
+ 	socket                                            any
+ 	identity                                          nativeIdentity
+ 	dispatched, attempted, observed, rejected, sealed bool
+-	terminal                                          string
++	terminal, responseID                              string
++	failure                                           *NativeUpstreamError
+ 	bytes                                             int
+ }
+ type nativeIdentity struct {
+@@ -93,6 +94,16 @@ func (t *NativeTurn) Observe(conn any, raw []byte) {
+ 	}
+ 	get := func(k string) string { return ojson.GetBytesNoCopy(raw, k).String() }
+ 	kind := get("type")
++	event, response := get("event_id"), get("response.id")
++	if kind == "response.created" && !t.observed && len(response) <= 1024 && response != t.Parent && (event == "" || event == t.EventID) {
++		t.responseID = response
++	}
++	if t.failure == nil && t.terminal == "" && get("stream_id") == "" && (event == t.EventID || (event == "" && response != "" && response == t.responseID)) && (response == "" || t.responseID == "" || response == t.responseID) {
++		switch kind {
++		case "error", "response.failed", "response.incomplete":
++			t.failure = nativeUpstreamError(raw, kind)
++		}
++	}
+ 	if !t.observed && t.Parent != "" && kind == "error" && get("error.type") == "invalid_request_error" && get("error.code") == "previous_response_not_found" && get("error.param") == "previous_response_id" && get("event_id") == t.EventID && get("stream_id") == "" {
+ 		t.rejected = true
+ 	}
+@@ -101,6 +112,61 @@ func (t *NativeTurn) Observe(conn any, raw []byte) {
+ 		t.terminal = get("response.id")
+ 	}
+ }
++
++// NativeUpstreamError contains only bounded local renderings, never provider text.
++type NativeUpstreamError struct {
++	Status  int    `json:"status"`
++	Code    string `json:"code"`
++	Message string `json:"message"`
++}
++
++func nativeUpstreamError(raw []byte, kind string) *NativeUpstreamError {
++	e := &NativeUpstreamError{Code: "upstream_error", Message: "Upstream request failed."}
++	for _, path := range []string{"status", "status_code", "error.status", "error.status_code", "response.error.status", "response.error.status_code", "body.status", "body.status_code", "body.error.status", "body.error.status_code"} {
++		v := ojson.GetBytesNoCopy(raw, path)
++		if n := v.Int(); v.Type == ojson.Number && n >= 400 && n <= 599 && v.Float() == float64(n) {
++			e.Status = int(n)
++			break
++		}
++	}
++	prefix := "error."
++	if kind != "error" {
++		prefix = "response.error."
++	}
++	matches := func(a, b string) bool {
++		for _, key := range []string{"code", "type"} {
++			s := ojson.GetBytesNoCopy(raw, prefix+key).String()
++			if s == a || s == b {
++				return true
++			}
++		}
++		return false
++	}
++	switch {
++	case e.Status == 401 || (e.Status == 0 && matches("invalid_api_key", "authentication_error")):
++		e.Code, e.Message = "unauthorized", "Upstream authentication failed."
++	case e.Status == 403 || (e.Status == 0 && matches("permission_denied", "permission_error")):
++		e.Code, e.Message = "forbidden", "Upstream denied the request."
++	case e.Status == 429 || (e.Status == 0 && matches("rate_limit_exceeded", "rate_limit_error")):
++		e.Code, e.Message = "rate_limited", "Upstream rate limit exceeded."
++	case e.Status >= 500 || (e.Status == 0 && matches("server_error", "internal_server_error")):
++		e.Code, e.Message = "server_error", "Upstream service error."
++	case kind == "response.incomplete":
++		e.Code, e.Message = "incomplete", "Upstream response incomplete."
++	}
++	return e
++}
++
++// UpstreamError returns only a sealed turn's immutable upstream witness.
++func (t *NativeTurn) UpstreamError() *NativeUpstreamError {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if !t.sealed {
++		return nil
++	}
++	return t.failure
++}
++
+ func (t *NativeTurn) Result() (attempted, rejected bool, terminal string, size int) {
+ 	t.mu.Lock()
+ 	defer t.mu.Unlock()
+diff --git a/sdk/cliproxy/executor/native_turn_test.go b/sdk/cliproxy/executor/native_turn_test.go
+index 45f4cf6754bf6819bc0aa845b3daa835809e29e0..8982f3cb836c92f2e39553edb4e36cffec7b6aa0 100644
+--- a/sdk/cliproxy/executor/native_turn_test.go
++++ b/sdk/cliproxy/executor/native_turn_test.go
+@@ -29,6 +29,37 @@ func TestNativeTurnRequiresSameSocketIdentityAndOneWrite(t *testing.T) {
+ 		t.Fatal("replacement socket, grant generation, or repeat write accepted; or a bound delta refused")
+ 	}
+ }
++func TestNativeTurnUpstreamErrorCorrelation(t *testing.T) {
++	const created = `{"type":"response.created","response":{"id":"r1"}}`
++	const failure = `{"type":"response.failed","response":{"id":"r1","error":{"code":"unrecognized","message":"private text"}}}`
++	for _, tc := range []struct {
++		name   string
++		frames []string
++		want   bool
++	}{
++		{"created then failed", []string{created, failure}, true},
++		{"no created", []string{failure}, false},
++		{"other response", []string{created, `{"type":"response.failed","response":{"id":"r2"}}`}, false},
++		{"late created", []string{`{"type":"response.output_text.delta"}`, created, failure}, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			conn := new(int)
++			turn := NewNativeTurn("index", "", "event", nil)
++			if !turn.Claim(conn, "a", "index", "model", "account", 1, 1, []byte(`{"event_id":"event"}`)) {
++				t.Fatal("claim refused")
++			}
++			for _, frame := range tc.frames {
++				turn.Observe(conn, []byte(frame))
++			}
++			turn.Result()
++			err := turn.UpstreamError()
++			if (err != nil) != tc.want || (err != nil && (err.Status != 0 || err.Code != "upstream_error" || err.Message != "Upstream request failed.")) {
++				t.Fatal("wrong upstream witness")
++			}
++		})
++	}
++}
++
+ func TestNativeParentRejectionIsNotAPreWriteRefusal(t *testing.T) {
+ 	const refusal = `{"type":"error","event_id":"next","error":{"type":"invalid_request_error","code":"previous_response_not_found","param":"previous_response_id"}}`
+ 	for _, tc := range []struct {

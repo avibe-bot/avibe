@@ -1,0 +1,925 @@
+diff --git a/internal/runtime/executor/codex_websockets_native_reader.go b/internal/runtime/executor/codex_websockets_native_reader.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..83be9f6bfad030819283d368713edc32955d0593
+--- /dev/null
++++ b/internal/runtime/executor/codex_websockets_native_reader.go
+@@ -0,0 +1,75 @@
++package executor
++
++import (
++	"sync"
++
++	"github.com/gorilla/websocket"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++// A v2 reader belongs to one physical connection for its whole lifetime. A read is
++// classified here, before queueing. Its destination is captured with the claim;
++// an event already accepted for one turn cannot be relabelled on dequeue.
++type nativeProviderReader struct {
++	mu   sync.Mutex
++	conn *websocket.Conn
++	dead bool
++	turn *cliproxyexecutor.NativeTurn
++	ch   chan codexWebsocketRead
++	done <-chan struct{}
++}
++
++func (s *codexWebsocketSession) claimNative(conn *websocket.Conn, ch chan codexWebsocketRead, t *cliproxyexecutor.NativeTurn, claim func() bool) bool {
++	s.connMu.Lock()
++	r := s.nativeReader
++	current := s.conn == conn && s.readerConn == conn
++	s.connMu.Unlock()
++	if !current || r == nil || r.conn != conn {
++		return false
++	}
++	active, done := s.activeForConn(conn)
++	if active != ch || ch == nil || done == nil {
++		return false
++	}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if r.dead || (r.turn != nil && !r.turn.ProviderHandoff(t)) || !claim() {
++		return false
++	}
++	r.turn, r.ch, r.done = t, ch, done
++	return true
++}
++
++func (e *CodexWebsocketsExecutor) readNativeProvider(s *codexWebsocketSession, r *nativeProviderReader) {
++	for {
++		extendCodexWebsocketReadDeadline(r.conn)
++		typ, payload, err := r.conn.ReadMessage()
++		r.mu.Lock()
++		t, ch, done := r.turn, r.ch, r.done
++		s.connMu.Lock()
++		current := s.conn == r.conn && s.readerConn == r.conn && s.nativeReader == r
++		s.connMu.Unlock()
++		ok := current && err == nil && typ == websocket.TextMessage && t != nil && t.Observe(r.conn, payload)
++		if !ok {
++			r.dead = true
++			if t != nil && err == nil {
++				t.ProviderViolation()
++			}
++		}
++		r.mu.Unlock()
++		ev := codexWebsocketRead{conn: r.conn, msgType: typ, payload: payload}
++		if !ok {
++			ev = codexWebsocketRead{conn: r.conn, err: &cliproxyexecutor.UpstreamWebsocketTurnError{}}
++			e.invalidateUpstreamConnWithoutDisconnectNotify(s, r.conn, "native_reader_ended", ev.err)
++		}
++		if ch != nil {
++			select {
++			case ch <- ev:
++			case <-done:
++			}
++		}
++		if !ok {
++			return
++		}
++	}
++}
+diff --git a/internal/runtime/executor/codex_websockets_native_reader_test.go b/internal/runtime/executor/codex_websockets_native_reader_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d7fa413418989d1d722174798517f02cf893a58
+--- /dev/null
++++ b/internal/runtime/executor/codex_websockets_native_reader_test.go
+@@ -0,0 +1,131 @@
++package executor
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/gorilla/websocket"
++	native "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++// Keep the physical peer under test control. No sleeps: the old reader must
++// finish deciding the injected frame before a new create can be claimed.
++func nativeTestWire(t *testing.T) (client, peer *websocket.Conn) {
++	t.Helper()
++	accepted := make(chan *websocket.Conn, 1)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
++		if err == nil {
++			accepted <- c
++		}
++	}))
++	t.Cleanup(srv.Close)
++	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := <-accepted
++	t.Cleanup(func() { _ = c.Close(); _ = p.Close() })
++	return c, p
++}
++func nativeQueued(t *testing.T, ch chan codexWebsocketRead) codexWebsocketRead {
++	t.Helper()
++	select {
++	case ev := <-ch:
++		return ev
++	case <-time.After(3 * time.Second):
++		t.Fatal("reader did not deliver")
++		return codexWebsocketRead{}
++	}
++}
++func TestNativePhysicalReaderBoundary(t *testing.T) {
++	for _, mode := range []string{"idle-tail", "old-reader"} {
++		t.Run(mode, func(t *testing.T) {
++			conn, peer := nativeTestWire(t)
++			r := &nativeProviderReader{conn: conn}
++			s := &codexWebsocketSession{conn: conn, readerConn: conn, nativeReader: r}
++			e := &CodexWebsocketsExecutor{}
++			install := func(conn *websocket.Conn, prior *native.NativeTurn, parent string) (*native.NativeTurn, chan codexWebsocketRead) {
++				t.Helper()
++				n := native.NewNativeTurn("idx", parent, "event", prior)
++				n.ProviderScoped = true
++				b := []byte(`{"type":"response.create","event_id":"event"}`)
++				p, ok := n.ProviderCreate(b)
++				if !ok {
++					t.Fatal("projection")
++				}
++				ch := s.activate(conn)
++				if !s.claimNative(conn, ch, n, func() bool { return n.Claim(conn, "auth", "idx", "m", "acct", 1, 1, p) }) {
++					t.Fatal("claim")
++				}
++				return n, ch
++			}
++			n, ch := install(conn, nil, "")
++			stop := make(chan struct{})
++			go func() { e.readNativeProvider(s, r); close(stop) }()
++			send := func(p *websocket.Conn, b string) {
++				t.Helper()
++				if err := p.WriteMessage(websocket.TextMessage, []byte(b)); err != nil {
++					t.Fatal(err)
++				}
++			}
++			send(peer, `{"type":"response.created","response":{"id":"one"}}`)
++			if nativeQueued(t, ch).err != nil {
++				t.Fatal("first created rejected")
++			}
++			if mode == "idle-tail" {
++				send(peer, `{"type":"response.completed","response":{"id":"one","status":"completed"}}`)
++				if nativeQueued(t, ch).err != nil {
++					t.Fatal("terminal rejected")
++				}
++				_, _, term, _ := n.Result()
++				if term != "one" {
++					t.Fatal("missing terminal")
++				}
++				s.clearActive(conn, ch)
++				send(peer, `{"type":"response.output_text.delta","delta":"late"}`)
++				select {
++				case <-stop:
++				case <-time.After(3 * time.Second):
++					t.Fatal("idle tail ignored")
++				}
++				next := native.NewNativeTurn("idx", "one", "next", n)
++				nc := s.activate(conn)
++				if s.claimNative(conn, nc, next, func() bool { t.Fatal("late parent reached write"); return true }) || n.ProviderHandoff(next) {
++					t.Fatal("parent reusable")
++				}
++				return
++			}
++			other, p2 := nativeTestWire(t)
++			r2 := &nativeProviderReader{conn: other}
++			s.connMu.Lock()
++			s.conn, s.readerConn, s.nativeReader = other, other, r2
++			s.connMu.Unlock()
++			_, ch2 := install(other, nil, "")
++			done2 := make(chan struct{})
++			go func() { e.readNativeProvider(s, r2); close(done2) }()
++			defer func() {
++				_ = other.Close()
++				select {
++				case <-done2:
++				case <-time.After(3 * time.Second):
++					t.Error("replacement reader stuck")
++				}
++			}()
++			send(peer, `{"type":"response.output_text.delta","delta":"stale"}`)
++			select {
++			case <-stop:
++			case <-time.After(3 * time.Second):
++				t.Fatal("obsolete reader survived")
++			}
++			send(p2, `{"type":"response.created","response":{"id":"two"}}`)
++			ev := nativeQueued(t, ch2)
++			if ev.conn != other || ev.err != nil || !strings.Contains(string(ev.payload), `"two"`) {
++				t.Fatal("wrong reader reached successor")
++			}
++		})
++	}
++}
+diff --git a/internal/runtime/executor/codex_websockets_session.go b/internal/runtime/executor/codex_websockets_session.go
+index 23a009f54f88f1412624c21b2b9ce4b5f712ea2b..5ab6bd197f05f3ab52ae06621a808d0baad03d32 100644
+--- a/internal/runtime/executor/codex_websockets_session.go
++++ b/internal/runtime/executor/codex_websockets_session.go
+@@ -101,7 +101,8 @@ type codexWebsocketSession struct {
+ 	duplexAcceptedSteers   map[string]codexDuplexAcceptedSteer
+ 	duplexWaitingParent    string
+ 
+-	readerConn *websocket.Conn
++	readerConn   *websocket.Conn
++	nativeReader *nativeProviderReader // installed once with a new v2 physical connection, under connMu
+ 
+ 	upstreamDisconnectOnce    sync.Once
+ 	upstreamDisconnectCh      chan error
+@@ -885,10 +886,19 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConnWithSIWC(ctx context.Context
+ 	sess.proxyURL = dialProxyURL
+ 	sess.useSIWC = useSIWC
+ 	sess.readerConn = conn
++	var nativeReader *nativeProviderReader
++	if turn := cliproxyexecutor.NativeTurnFrom(ctx); turn != nil && turn.ProviderScoped {
++		nativeReader = &nativeProviderReader{conn: conn}
++	}
++	sess.nativeReader = nativeReader
+ 	sess.connMu.Unlock()
+ 
+ 	sess.configureConn(conn)
+-	go e.readUpstreamLoop(sess, conn)
++	if nativeReader != nil {
++		go e.readNativeProvider(sess, nativeReader)
++	} else {
++		go e.readUpstreamLoop(sess, conn)
++	}
+ 	logCodexWebsocketConnectedWithReused(sess, sess.sessionID, authID, wsURL, false)
+ 	return conn, closer, resp, nil
+ }
+diff --git a/internal/runtime/executor/codex_websockets_stream.go b/internal/runtime/executor/codex_websockets_stream.go
+index 496bd082a1f12dea7fedd03f74bdaaec8e548fe1..8924beaf9d67f6459de291199b5e61d5ea910695 100644
+--- a/internal/runtime/executor/codex_websockets_stream.go
++++ b/internal/runtime/executor/codex_websockets_stream.go
+@@ -125,6 +125,14 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 	}
+ 
+ 	wsReqBody := frameCodexWebsocketRequestBody(clientBody)
++	if strict != nil && strict.ProviderScoped {
++		var projected bool
++		wsReqBody, projected = strict.ProviderCreate(wsReqBody)
++		if !projected {
++			unlockStreamSession()
++			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
++		}
++	}
+ 	wsReqLog := helps.UpstreamRequestLog{
+ 		URL:       wsURL,
+ 		Method:    "WEBSOCKET",
+@@ -228,7 +236,16 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 	if strict != nil {
+ 		account, _ := auth.Metadata["account_id"].(string)
+ 		errSend = sess.writeMessageIf(conn, websocket.TextMessage, wsReqBody, func() bool {
+-			if ctx.Err() != nil || !strict.Claim(conn, auth.ID, auth.Index, prepared.upstreamModel, account, auth.RegistrationEpoch, auth.CredentialVersion, wsReqBody) {
++			claim := func() bool {
++				return ctx.Err() == nil && strict.Claim(conn, auth.ID, auth.Index, prepared.upstreamModel, account, auth.RegistrationEpoch, auth.CredentialVersion, wsReqBody)
++			}
++			var admitted bool
++			if strict.ProviderScoped {
++				admitted = sess.claimNative(conn, readCh, strict, claim)
++			} else {
++				admitted = claim()
++			}
++			if !admitted {
+ 				return false
+ 			}
+ 			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
+@@ -350,7 +367,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 		sess.setMultiAgentV2Optimized(conn, optimizeMultiAgentV2 && !multiAgentV2Conflict)
+ 	}
+ 
+-	if input := cliproxyexecutor.WebsocketInputFromContext(ctx); input != nil && e.cfg != nil && (e.cfg.Codex.ResponseSteering || e.cfg.CodexResponseSteering) {
++	if input := cliproxyexecutor.WebsocketInputFromContext(ctx); (strict == nil || !strict.ProviderScoped) && input != nil && e.cfg != nil && (e.cfg.Codex.ResponseSteering || e.cfg.CodexResponseSteering) {
+ 		return e.streamCodexDuplex(ctx, auth, req, opts, sess, conn, readCh, input, prepared, reporter, upstreamHeaders, unlockStreamSession), nil
+ 	}
+ 
+@@ -464,7 +481,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 				}
+ 				continue
+ 			}
+-			if strict != nil {
++			if strict != nil && !strict.ProviderScoped {
+ 				strict.Observe(conn, payload)
+ 			}
+ 			observeCodexTokenEvent(reporter, payload)
+@@ -766,7 +783,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 			if len(payload) == 0 {
+ 				continue
+ 			}
+-			if strict != nil {
++			if strict != nil && !strict.ProviderScoped {
+ 				strict.Observe(conn, payload)
+ 			}
+ 			observeCodexTokenEvent(reporter, payload)
+diff --git a/sdk/api/handlers/openai/openai_responses_native.go b/sdk/api/handlers/openai/openai_responses_native.go
+index 0f56175afdbfb766dccbe69048eb3fcee0208ac7..a9591a7ddcf2033419fafd207a094a9854f14acd 100644
+--- a/sdk/api/handlers/openai/openai_responses_native.go
++++ b/sdk/api/handlers/openai/openai_responses_native.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/google/uuid"
+ 	"github.com/gorilla/websocket"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+@@ -18,6 +19,7 @@ import (
+ )
+ 
+ const nativeResponsesProtocol = "responses.native.v1"
++const nativeResponsesV2 = "responses.native.v2"
+ const nativeModelHeader = "X-Responses-Model"
+ const nativePrefixHeader = "X-Responses-Prefix"
+ 
+@@ -56,7 +58,7 @@ func (h *OpenAIResponsesAPIHandler) nativeGrant(prefix, model string) (nativeGra
+ 
+ func wantsNativeResponses(req *http.Request) bool {
+ 	for _, p := range websocket.Subprotocols(req) {
+-		if p == nativeResponsesProtocol {
++		if p == nativeResponsesProtocol || p == nativeResponsesV2 {
+ 			return true
+ 		}
+ 	}
+@@ -90,7 +92,7 @@ func (h *OpenAIResponsesAPIHandler) nativeResponses(c *gin.Context) {
+ 	}
+ 	idx := grant.index
+ 	up := responsesWebsocketUpgrader
+-	up.Subprotocols = []string{nativeResponsesProtocol}
++	up.Subprotocols = []string{nativeResponsesV2, nativeResponsesProtocol}
+ 	conn, err := up.Upgrade(c.Writer, c.Request, nil)
+ 	if err != nil {
+ 		return
+@@ -124,7 +126,12 @@ func (h *OpenAIResponsesAPIHandler) nativeResponses(c *gin.Context) {
+ 	var prior *executor.NativeTurn
+ 	var parent, lastEvent string
+ 	generation := uuid.NewString()
+-	if err := conn.WriteJSON(map[string]any{"type": "native.ready", "generation": generation, "auth_index": idx, "registration_epoch": grant.epoch, "credential_version": grant.credential, "model": model}); err != nil {
++	ready := map[string]any{"type": "native.ready", "generation": generation, "auth_index": idx, "registration_epoch": grant.epoch, "credential_version": grant.credential, "model": model}
++	v2 := conn.Subprotocol() == nativeResponsesV2
++	if v2 {
++		ready["capability"], ready["engine_version"] = nativeResponsesV2, buildinfo.Version
++	}
++	if err := conn.WriteJSON(ready); err != nil {
+ 		return
+ 	}
+ 	for {
+@@ -165,6 +172,7 @@ func (h *OpenAIResponsesAPIHandler) nativeResponses(c *gin.Context) {
+ 			return
+ 		}
+ 		turn := executor.NewNativeTurn(idx, prev, event, prior)
++		turn.ProviderScoped = v2
+ 		turn.ExpectedModel = strings.TrimPrefix(model, prefix+"/")
+ 		authorized := func() bool {
+ 			got, e := h.authenticateResponsesWebsocketTurn(c, c.Request, raw, requested, false)
+diff --git a/sdk/api/handlers/openai/openai_responses_native_conformance_test.go b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+index 9c83b088516ec4a4f8713ce10ed39bbaaf0402a1..112f2a54c5d045f9fc02e92e49dcbcc64c2da445 100644
+--- a/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
++++ b/sdk/api/handlers/openai/openai_responses_native_conformance_test.go
+@@ -10,6 +10,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/MoeForge/moego/json"
+ 	"github.com/MoeForge/moego/ojson"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/google/uuid"
+@@ -67,6 +68,9 @@ func TestNativeResponsesRouteConformance(t *testing.T) {
+ 					creates.Add(1)
+ 					sizes <- len(b)
+ 					g := func(k string) string { return ojson.GetBytesNoCopy(b, k).String() }
++					if _, err := uuid.Parse(g("event_id")); err != nil {
++						t.Error("v1 peer did not receive the local event_id")
++					}
+ 					if g("model") != "sample" || g("type") != "response.create" || (i == 2 && g("previous_response_id") != "resp-1") {
+ 						wrong.Add(1)
+ 					}
+@@ -177,6 +181,15 @@ func TestNativeResponsesRouteConformance(t *testing.T) {
+ 			}
+ 			get := func(b []byte, k string) string { return ojson.GetBytesNoCopy(b, k).String() }
+ 			ready := next()
++			var fields map[string]json.RawMessage
++			if err := json.Unmarshal(ready, &fields); err != nil || len(fields) != 6 {
++				t.Fatal("unexpected v1 READY shape")
++			}
++			for _, key := range []string{"type", "generation", "auth_index", "registration_epoch", "credential_version", "model"} {
++				if _, exists := fields[key]; !exists {
++					t.Fatalf("missing v1 READY key %s", key)
++				}
++			}
+ 			a, _ := m.GetByID(ids["a"])
+ 			if get(ready, "type") != "native.ready" || get(ready, "auth_index") != a.Index || get(ready, "model") != "a/sample" || sockets.Load() != 0 {
+ 				t.Fatal("invalid admission")
+diff --git a/sdk/api/handlers/openai/openai_responses_native_v2_test.go b/sdk/api/handlers/openai/openai_responses_native_v2_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f597b375bd3aff7df058b3c1572f66db68eccf8
+--- /dev/null
++++ b/sdk/api/handlers/openai/openai_responses_native_v2_test.go
+@@ -0,0 +1,260 @@
++package openai
++
++import (
++	"context"
++	"fmt"
++	"github.com/MoeForge/moego/json"
++	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
++	"github.com/gorilla/websocket"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
++	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestNativeV2Wire(t *testing.T) {
++	for _, mode := range []string{"text", "tool", "before", "wrong-id", "duplicate", "foreign", "peer-close", "transport-lost", "ready-only"} {
++		t.Run(mode, func(t *testing.T) {
++			negative := mode == "foreign"
++			prefix, model, routed := "a", "sample", "a/sample"
++			makeCreate := func() map[string]any {
++				return map[string]any{"type": "response.create", "event_id": uuid.NewString(), "model": routed, "input": []any{map[string]any{"role": "user", "content": "hello"}}, "stream": true}
++			}
++			seed, delta := makeCreate(), makeCreate()
++			delta["previous_response_id"] = "resp_1"
++			if negative {
++				seed["fixture_unknown_parameter"] = true
++			}
++			sizes := make(chan int, 2)
++			byteMatches := 0
++			var writes, posts, sockets, rejects, commits, parents atomic.Int32
++			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.Method != "GET" {
++					posts.Add(1)
++					w.WriteHeader(405)
++					return
++				}
++				if r.Header.Get("Authorization") != "Bearer fixture-a" {
++					t.Error("wrong principal")
++					return
++				}
++				c, e := (&websocket.Upgrader{}).Upgrade(w, r, nil)
++				if e != nil {
++					return
++				}
++				defer c.Close()
++				sockets.Add(1)
++				for {
++					_, b, e := c.ReadMessage()
++					if e != nil {
++						return
++					}
++					i := writes.Add(1)
++					if i > 2 {
++						t.Error("unexpected extra write")
++						return
++					}
++					sizes <- len(b)
++					var frame map[string]any
++					if json.Unmarshal(b, &frame) != nil {
++						t.Error("invalid upstream JSON")
++						return
++					}
++					bad := false
++					for k := range frame {
++						switch k {
++						case "type", "model", "input", "instructions", "tools", "stream", "store", "include", "max_output_tokens", "previous_response_id", "parallel_tool_calls", "reasoning", "text", "prompt_cache_key", "tool_choice", "service_tier":
++						default:
++							bad = true
++						}
++					}
++					if frame["type"] != "response.create" || frame["model"] != model {
++						t.Error("unexpected provider route")
++					}
++					if i == 1 {
++						if _, present := frame["previous_response_id"]; present {
++							t.Error("seed parent")
++						}
++						t.Logf("seed event_present=%t foreign_present=%t", frame["event_id"] != nil, frame["fixture_unknown_parameter"] != nil)
++					} else if frame["previous_response_id"] == "resp_1" {
++						parents.Add(1)
++					} else {
++						t.Error("parent mismatch")
++					}
++					if bad {
++						rejects.Add(1)
++						_ = c.WriteJSON(map[string]any{"type": "error", "error": map[string]string{"type": "invalid_request_error", "code": "unknown_parameter"}})
++						return
++					}
++					id := fmt.Sprintf("resp_%d", i)
++					response := map[string]any{"id": id, "status": "in_progress"}
++					if i > 1 {
++						response["previous_response_id"] = "resp_1"
++					}
++					if mode == "peer-close" {
++						_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1008, "synthetic-private-reason"), time.Now().Add(time.Second))
++						return
++					}
++					if mode == "transport-lost" {
++						return
++					}
++					conflict := map[string]any{"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": "foreign-item", "delta": "out-of-window"}
++					if mode == "before" {
++						_ = c.WriteJSON(conflict)
++					}
++					_ = c.WriteJSON(map[string]any{"type": "response.created", "response": response})
++					if mode == "duplicate" {
++						_ = c.WriteJSON(map[string]any{"type": "response.created", "response": response})
++					}
++					if mode == "wrong-id" {
++						conflict["response_id"] = "other-response"
++						_ = c.WriteJSON(conflict)
++					}
++					response["status"] = "completed"
++					response["output"] = []any{}
++					if mode == "text" {
++						itemID := fmt.Sprintf("msg_%d", i)
++						item := map[string]any{"type": "message", "id": itemID, "status": "in_progress", "role": "assistant", "content": []any{}}
++						_ = c.WriteJSON(map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item, "sequence_number": 1})
++						_ = c.WriteJSON(map[string]any{"type": "response.output_text.delta", "item_id": itemID, "output_index": 0, "content_index": 0, "delta": "ok", "sequence_number": 2})
++						item["status"], item["content"] = "completed", []any{map[string]any{"type": "output_text", "text": "ok", "annotations": []any{}}}
++						response["output"] = []any{item}
++					}
++					if mode == "tool" {
++						itemID := fmt.Sprintf("fc_%d", i)
++						item := map[string]any{"type": "function_call", "id": itemID, "call_id": fmt.Sprintf("call_%d", i), "name": "fixture", "arguments": "", "status": "in_progress"}
++						_ = c.WriteJSON(map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item, "sequence_number": 1})
++						_ = c.WriteJSON(map[string]any{"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": itemID, "delta": "{}", "sequence_number": 2})
++						_ = c.WriteJSON(map[string]any{"type": "response.function_call_arguments.done", "output_index": 0, "item_id": itemID, "arguments": "{}", "name": "fixture", "sequence_number": 3})
++						item["arguments"], item["status"] = "{}", "completed"
++						_ = c.WriteJSON(map[string]any{"type": "response.output_item.done", "output_index": 0, "item": item, "sequence_number": 4})
++						response["output"] = []any{item}
++					}
++					_ = c.WriteJSON(map[string]any{"type": "response.completed", "response": response})
++				}
++			}))
++			defer peer.Close()
++			cfg := &config.Config{}
++			m := coreauth.NewManager(nil, nil, nil)
++			m.SetConfig(cfg)
++			m.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
++			id := t.Name()
++			_, e := m.Register(context.Background(), &coreauth.Auth{ID: id, Prefix: prefix, Provider: "codex", Status: coreauth.StatusActive, Attributes: map[string]string{"api_key": "fixture-a", "base_url": peer.URL, "websockets": "true"}})
++			if e != nil {
++				t.Fatal(e)
++			}
++			reg := registry.GetGlobalRegistry()
++			reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: routed}})
++			defer reg.UnregisterClient(id)
++			h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, m))
++			h.AccessManager = sdkaccess.NewManager()
++			h.AccessManager.SetProviders([]sdkaccess.Provider{&revocableWebsocketAccessProvider{}})
++			router := gin.New()
++			router.GET("/v1/responses", h.ResponsesWebsocket)
++			sv := httptest.NewServer(router)
++			defer sv.Close()
++			protocol := nativeResponsesV2
++			cl, _, e := (&websocket.Dialer{Subprotocols: []string{protocol}}).Dial("ws"+strings.TrimPrefix(sv.URL, "http")+"/v1/responses", http.Header{"Authorization": {"Bearer key-1"}, nativeModelHeader: {routed}, nativePrefixHeader: {prefix}})
++			if e != nil {
++				t.Fatal(e)
++			}
++			defer cl.Close()
++			read := func() map[string]any {
++				_ = cl.SetReadDeadline(time.Now().Add(5 * time.Second))
++				var v map[string]any
++				if e := cl.ReadJSON(&v); e != nil {
++					t.Fatal(e)
++				}
++				return v
++			}
++			ready := read()
++			if cl.Subprotocol() != protocol || ready["type"] != "native.ready" || (protocol == "responses.native.v2" && (ready["capability"] != protocol || ready["engine_version"] != buildinfo.Version || len(ready) != 8)) {
++				t.Fatal("not ready")
++			}
++			if writes.Load() != 0 || sockets.Load() != 0 || posts.Load() != 0 {
++				t.Fatal("upstream activity before create")
++			}
++			if mode == "ready-only" {
++				return
++			}
++			var disposition any
++			visibleDeltas := 0
++			for index, body := range []map[string]any{seed, delta} {
++				if e := cl.WriteJSON(body); e != nil {
++					t.Fatal(e)
++				}
++				for {
++					v := read()
++					if v["event_id"] != body["event_id"] {
++						t.Fatal("wrong internal correlation")
++					}
++					if v["type"] == "native.event" {
++						e, _ := v["event"].(map[string]any)
++						if e["delta"] == "out-of-window" {
++							t.Fatal("foreign output leaked")
++						}
++						if e["type"] == "response.output_text.delta" || e["type"] == "response.function_call_arguments.delta" {
++							expectedKind, value, item := "response.output_text.delta", "ok", fmt.Sprintf("msg_%d", index+1)
++							if mode == "tool" {
++								expectedKind, value, item = "response.function_call_arguments.delta", "{}", fmt.Sprintf("fc_%d", index+1)
++							}
++							if e["type"] != expectedKind || e["item_id"] != item || e["delta"] != value {
++								t.Fatal("wrong downstream delta")
++							}
++							visibleDeltas++
++						}
++						continue
++					}
++					if v["type"] == "native.committed" && v["generation"] == ready["generation"] {
++						if size := <-sizes; v["frame_bytes"] != float64(size) {
++							t.Fatal("receipt size mismatch")
++						}
++						byteMatches++
++						commits.Add(1)
++					} else {
++						if v["type"] != "native.rejected" || len(v) != 3 {
++							t.Fatal("unexpected receipt or exposed diagnostic")
++						}
++						disposition = v["disposition"]
++					}
++					break
++				}
++				if disposition != nil {
++					break
++				}
++			}
++			t.Logf("receipt_byte_matches=%d", byteMatches)
++			t.Logf("sockets=%d physical_writes=%d HTTP=%d rejected=%d commits=%d parent_matches=%d unknown=%t", sockets.Load(), writes.Load(), posts.Load(), rejects.Load(), commits.Load(), parents.Load(), disposition == "unknown")
++			if posts.Load() != 0 || sockets.Load() != 1 {
++				t.Fatal("alternate send")
++			}
++			t.Logf("delivered_deltas=%d", visibleDeltas)
++			if !negative && (mode == "before" || mode == "duplicate" || mode == "wrong-id" || mode == "peer-close" || mode == "transport-lost") {
++				if disposition != "unknown" || writes.Load() != 1 || commits.Load() != 0 || visibleDeltas != 0 {
++					t.Fatal("ambiguous stream accepted")
++				}
++				return
++			}
++			if !negative && (mode == "text" || mode == "tool") && visibleDeltas != 2 {
++				t.Fatal("missing live delta")
++			}
++			if negative {
++				if writes.Load() != 1 || rejects.Load() != 1 || commits.Load() != 0 || disposition != "unknown" {
++					t.Fatal("unknown field accepted or replayed")
++				}
++			} else if commits.Load() != 2 || parents.Load() != 1 || rejects.Load() != 0 || writes.Load() != 2 {
++				t.Fatal("expected seed and continuation commits")
++			}
++		})
++	}
++}
+diff --git a/sdk/cliproxy/executor/native_turn.go b/sdk/cliproxy/executor/native_turn.go
+index 8f078a47365b3390504103290737e3e075ec9197..77a547d9a6b0ea322c544a30d690be41d0c285af 100644
+--- a/sdk/cliproxy/executor/native_turn.go
++++ b/sdk/cliproxy/executor/native_turn.go
+@@ -2,6 +2,7 @@ package executor
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"sync"
+ 
+ 	"github.com/MoeForge/moego/ojson"
+@@ -11,6 +12,11 @@ import (
+ // claim the write. No retry, including a retry in an outer scheduler, gets a second claim.
+ // The concrete socket reference is never serialized. A seed has no prior socket.
+ type NativeTurn struct {
++	ProviderScoped                                    bool // negotiated at the local socket, never read from a model frame
++	prepared                                          bool
++	providerItems                                     map[int64]string
++	providerInvalid                                   bool
++	providerDigest                                    [sha256.Size]byte
+ 	ExpectedIndex, ExpectedModel, Parent, EventID     string
+ 	CheckGrant                                        func(id, index string, epoch, version uint64) bool
+ 	prior                                             *NativeTurn
+@@ -54,6 +60,27 @@ func (t *NativeTurn) BeginDispatch() bool {
+ 	return true
+ }
+ 
++// ProviderCreate projects only the internal correlation field out of the final provider frame.
++// Claim must still validate these exact bytes under the physical writer lock.
++func (t *NativeTurn) ProviderCreate(frame []byte) ([]byte, bool) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if !t.ProviderScoped || t.sealed || t.prepared || t.attempted {
++		return nil, false
++	}
++	d := ojson.NewDoc(frame)
++	id := d.Get("event_id")
++	if id.Type != ojson.String || id.String() != t.EventID || d.Delete("event_id") != nil {
++		return nil, false
++	}
++	projected := d.Bytes()
++	if ojson.GetBytesNoCopy(projected, "event_id").Exists() {
++		return nil, false
++	}
++	t.providerDigest, t.prepared = sha256.Sum256(projected), true
++	return projected, true
++}
++
+ func (t *NativeTurn) Claim(conn any, id, index, model, account string, epoch, version uint64, wire []byte) bool {
+ 	t.mu.Lock()
+ 	defer t.mu.Unlock()
+@@ -61,7 +88,14 @@ func (t *NativeTurn) Claim(conn any, id, index, model, account string, epoch, ve
+ 	if t.sealed || t.attempted || conn == nil || index != t.ExpectedIndex || id == "" || model == "" {
+ 		return false
+ 	}
+-	if ojson.GetBytesNoCopy(wire, "previous_response_id").String() != t.Parent || ojson.GetBytesNoCopy(wire, "event_id").String() != t.EventID {
++	if t.ProviderScoped {
++		if !t.prepared || sha256.Sum256(wire) != t.providerDigest || ojson.GetBytesNoCopy(wire, "event_id").Exists() {
++			return false
++		}
++	} else if ojson.GetBytesNoCopy(wire, "event_id").String() != t.EventID {
++		return false
++	}
++	if ojson.GetBytesNoCopy(wire, "previous_response_id").String() != t.Parent {
+ 		return false
+ 	}
+ 	if t.prior != nil {
+@@ -86,11 +120,14 @@ func (t *NativeTurn) Claim(conn any, id, index, model, account string, epoch, ve
+ }
+ 
+ // Observe reads the actual upstream frames, before translation, buffering, or logging.
+-func (t *NativeTurn) Observe(conn any, raw []byte) {
++func (t *NativeTurn) Observe(conn any, raw []byte) bool {
+ 	t.mu.Lock()
+ 	defer t.mu.Unlock()
+ 	if t.sealed || !t.attempted || t.socket != conn {
+-		return
++		return false
++	}
++	if t.ProviderScoped {
++		return t.observeProviderFrame(raw)
+ 	}
+ 	get := func(k string) string { return ojson.GetBytesNoCopy(raw, k).String() }
+ 	kind := get("type")
+@@ -111,6 +148,91 @@ func (t *NativeTurn) Observe(conn any, raw []byte) {
+ 	if kind == "response.completed" && get("response.status") == "completed" {
+ 		t.terminal = get("response.id")
+ 	}
++	return true
++}
++
++// observeProviderFrame runs under the turn lock, before translation or downstream visibility.
++// A provider event_id names its own event, never our local create. An id-less error (including
++// a missing-parent error) cannot borrow the active turn to authorize replay.
++// ProviderHandoff is checked with the physical reader locked and before the new writer claims.
++func (t *NativeTurn) ProviderHandoff(next *NativeTurn) bool {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	return next.prior == t && t.sealed && !t.providerInvalid && t.terminal != "" && next.Parent == t.terminal
++}
++
++// A late frame revokes reuse, not a receipt already handed to the client.
++func (t *NativeTurn) ProviderViolation() {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.providerInvalid = true
++	if !t.sealed {
++		t.terminal = ""
++		t.failure = nil
++		t.rejected = false
++	}
++}
++
++func (t *NativeTurn) observeProviderFrame(raw []byte) bool {
++	get := func(key string) string { return ojson.GetBytesNoCopy(raw, key).String() }
++	kind, response, outer := get("type"), get("response.id"), get("response_id")
++	if t.providerInvalid || t.terminal != "" || t.failure != nil || get("stream_id") != "" || response != "" && outer != "" && response != outer {
++		return false
++	}
++	if kind == "response.created" {
++		if t.observed || response == "" || len(response) > 1024 || response == t.Parent || (get("response.previous_response_id") != "" && get("response.previous_response_id") != t.Parent) {
++			return false
++		}
++		t.observed, t.responseID = true, response
++		return true
++	}
++	if response == "" {
++		response = outer
++	}
++	if !t.observed || t.responseID == "" || (response != "" && response != t.responseID) {
++		return false
++	}
++	switch kind {
++	case "error", "response.failed", "response.incomplete":
++		if response != t.responseID {
++			return false
++		}
++		t.failure = nativeUpstreamError(raw, kind)
++	case "response.completed":
++		if get("response.status") != "completed" || get("response.id") != t.responseID {
++			return false
++		}
++		t.terminal = t.responseID
++	case "response.in_progress", "response.queued":
++		return response == t.responseID
++	case "response.output_item.added", "response.output_item.done", "response.content_part.added", "response.content_part.done", "response.output_text.delta", "response.output_text.done", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done", "response.refusal.delta", "response.refusal.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done", "response.reasoning_text.delta", "response.reasoning_text.done", "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed", "response.output_text.annotation.added":
++		i := ojson.GetBytesNoCopy(raw, "output_index")
++		item, outerItem := get("item.id"), get("item_id")
++		if item != "" && outerItem != "" && item != outerItem {
++			return false
++		}
++		if item == "" {
++			item = outerItem
++		}
++		if item != "" {
++			if i.Type != ojson.Number || i.Int() < 0 || i.Float() != float64(i.Int()) || len(item) > 1024 {
++				return false
++			}
++			if t.providerItems == nil {
++				t.providerItems = make(map[int64]string)
++			}
++			if prior := t.providerItems[i.Int()]; prior != "" && prior != item {
++				return false
++			}
++			if _, exists := t.providerItems[i.Int()]; !exists && len(t.providerItems) >= 4096 {
++				return false
++			}
++			t.providerItems[i.Int()] = item
++		}
++	default:
++		return false
++	}
++	return true
+ }
+ 
+ // NativeUpstreamError contains only bounded local renderings, never provider text.
+diff --git a/sdk/cliproxy/executor/native_turn_test.go b/sdk/cliproxy/executor/native_turn_test.go
+index 8982f3cb836c92f2e39553edb4e36cffec7b6aa0..3d591b747bdfac4d8c36473c36f8920f889fcac1 100644
+--- a/sdk/cliproxy/executor/native_turn_test.go
++++ b/sdk/cliproxy/executor/native_turn_test.go
+@@ -1,6 +1,61 @@
+ package executor
+ 
+-import "testing"
++import (
++	"bytes"
++	"testing"
++)
++
++func TestNativeProviderCreateChangesOnlyTopLevelID(t *testing.T) {
++	const id = "a57e09c2-72c3-40ee-9270-b2dd9274e722"
++	newTurn := func() *NativeTurn { n := NewNativeTurn("index", "", id, nil); n.ProviderScoped = true; return n }
++	const first = `{"type":"response.create",`
++	const rest = `"input":[{"event_id":"item-id","content":"preserve spacing:  a  b"}], "instructions":"help","tools":[{"type":"function","name":"f"}],"store":false,"unknown":{"n":1.00}}`
++	wire := first + `"event_id":"` + id + `",` + rest
++	n := newTurn()
++	got, ok := n.ProviderCreate([]byte(wire))
++	if !ok || !bytes.Equal(got, []byte(first+rest)) {
++		t.Fatal("projection changed bytes outside the local event_id member")
++	}
++	if _, ok := n.ProviderCreate([]byte(wire)); ok {
++		t.Fatal("repeated projection accepted")
++	}
++	for _, bad := range []string{first + rest, first + `"event_id":12,` + rest, first + `"event_id":"other",` + rest} {
++		if _, ok := newTurn().ProviderCreate([]byte(bad)); ok {
++			t.Fatal("invalid local correlation accepted")
++		}
++	}
++}
++
++func TestNativeOrderedCustomToolAndQueued(t *testing.T) {
++	socket := new(int)
++	n := NewNativeTurn("idx", "", "local", nil)
++	n.ProviderScoped = true
++	p, ok := n.ProviderCreate([]byte(`{"event_id":"local","type":"response.create"}`))
++	if !ok || !n.Claim(socket, "auth", "idx", "model", "account", 1, 1, p) {
++		t.Fatal("claim")
++	}
++	queued := []byte(`{"type":"response.queued","response":{"id":"r"}}`)
++	if n.Observe(socket, queued) {
++		t.Fatal("queued event opened a turn")
++	}
++	if !n.Observe(socket, []byte(`{"type":"response.created","response":{"id":"r"}}`)) {
++		t.Fatal("created")
++	}
++	if !n.Observe(socket, queued) || n.Observe(socket, []byte(`{"type":"response.queued","response":{"id":"other"}}`)) {
++		t.Fatal("queued response identity")
++	}
++	for _, frame := range []string{`{"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ct1"}}`, `{"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ct1","delta":"a"}`, `{"type":"response.custom_tool_call_input.done","output_index":0,"item_id":"ct1","input":"a"}`} {
++		if !n.Observe(socket, []byte(frame)) {
++			t.Fatal("ordered custom tool frame rejected")
++		}
++	}
++	if n.Observe(socket, []byte(`{"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ct2","delta":"x"}`)) {
++		t.Fatal("conflicting custom tool item accepted")
++	}
++	if !n.Observe(socket, []byte(`{"type":"response.completed","response":{"id":"r","status":"completed"}}`)) || n.Observe(socket, queued) {
++		t.Fatal("terminal boundary")
++	}
++}
+ 
+ func TestNativeTurnRefusalClosesWriteGate(t *testing.T) {
+ 	turn := NewNativeTurn("index", "", "event", nil)
