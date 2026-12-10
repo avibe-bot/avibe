@@ -325,10 +325,10 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
     for phase in ("start", "reload"):
         assert evidence[phase]["stored_secret_kind"] in {"bcrypt", "plaintext"}, evidence[phase]
     # The settings Avibe relies on were read, not dropped as unknown keys.
-    assert settings["routing"]["retry"]["request-retry"] == 0
-    assert settings["routing"]["cooldown"]["disable-cooling"] is True
-    assert settings["routing"]["force-model-prefix"] is True
-    assert settings["routing"]["strategy"] == "fill-first"
+    assert _pick(settings, "routing.retry.request-retry", "request-retry") == 0
+    assert _pick(settings, "routing.cooldown.disable-cooling", "disable-cooling") is True
+    assert _pick(settings, "routing.force-model-prefix", "force-model-prefix") is True
+    assert _pick(settings, "routing.strategy") == "fill-first"
 
 
 def _jwt(claims: dict) -> str:
