@@ -25,10 +25,11 @@ import { cn } from '@/lib/utils';
 import { getBackendUiMeta } from '@/lib/agentBackends';
 import { backendModelId, catalogPick, chosenCandidate, EMPTY_PICKER_GROUPS, pickerGroups, typedPick } from './backendCatalog';
 import type { ChosenCandidate, PickerGroups } from './backendCatalog';
+import { FamilyEffortChips } from './FamilyEffortChips';
 import { modelSearchMatches } from './modelSearch';
 import { modelsApi } from './modelsApi';
 import { RadioDot } from './RadioDot';
-import type { AgentBackend, BackendModelCandidates, ModelCandidate, ModelsDevMatch } from './types';
+import type { AgentBackend, BackendModelCandidates, ModelCandidate, ModelCandidateSupplier, ModelsDevMatch } from './types';
 
 type ReadState = 'loading' | 'ready' | 'error';
 
@@ -281,6 +282,25 @@ export const BackendModelPickerDialog: React.FC<{
     </button>
   );
 
+  // Judged on the full inventory (like `providerCount`), so searching never shifts
+  // row layout: Sources that carry at least one declared family use the stacked
+  // identity + untruncated ID layout across their sibling rows, while undeclared
+  // Sources keep the compact one-line layout unchanged.
+  const declaredSourceIds = React.useMemo(() => {
+    const ids = new Set<string>();
+    if (!candidates) return ids;
+    for (const candidate of [...candidates.builtin, ...candidates.providers, ...candidates.in_list]) {
+      if ((candidate.family_efforts?.length ?? 0) === 0) continue;
+      for (const supplier of candidate.suppliers) ids.add(supplier.source_id);
+    }
+    return ids;
+  }, [candidates]);
+
+  const isDeclaredLayout = (candidate: ModelCandidate): boolean => (
+    (candidate.family_efforts?.length ?? 0) > 0
+    || candidate.suppliers.some((supplier) => declaredSourceIds.has(supplier.source_id))
+  );
+
   const group = (key: 'fresh' | 'builtin' | 'providers' | 'listed', label: string, rows: ModelCandidate[]) => (
     rows.length === 0 ? null : (
       <div
@@ -301,6 +321,7 @@ export const BackendModelPickerDialog: React.FC<{
             picked={chosen.has(candidate.id)}
             listed={key === 'listed'}
             single={choose === 'one'}
+            declaredLayout={isDeclaredLayout(candidate)}
             onToggle={() => toggle(candidate)}
           />
         ))}
@@ -370,6 +391,7 @@ export const BackendModelPickerDialog: React.FC<{
                     listed={false}
                     single={choose === 'one'}
                     grouped
+                    declaredLayout={isDeclaredLayout(candidate)}
                     onToggle={() => toggle(candidate)}
                   />
                 );
@@ -416,6 +438,7 @@ export const BackendModelPickerDialog: React.FC<{
             picked={chosen.has(candidate.id)}
             listed={false}
             single={choose === 'one'}
+            declaredLayout={isDeclaredLayout(candidate)}
             onToggle={() => toggle(candidate)}
           />
         ))}
@@ -567,6 +590,19 @@ export const BackendModelPickerDialog: React.FC<{
   );
 };
 
+/** One displayed supplier pill per Source ID; `chosenCandidate` still sends the full
+ *  unmodified member list in `expected_suppliers` on PUT. */
+const uniqueSuppliersBySource = (suppliers: readonly ModelCandidateSupplier[]): ModelCandidateSupplier[] => {
+  const seen = new Set<string>();
+  const unique: ModelCandidateSupplier[] = [];
+  for (const supplier of suppliers) {
+    if (seen.has(supplier.source_id)) continue;
+    seen.add(supplier.source_id);
+    unique.push(supplier);
+  }
+  return unique;
+};
+
 /**
  * One candidate.
  *
@@ -585,11 +621,21 @@ export const PickerRow: React.FC<{
   unlisted?: boolean;
   /** Under its provider's own heading: the heading names the supplier, so the row does not. */
   grouped?: boolean;
+  /** Row belongs to a declared-family Source (or is itself a declared family): stack name/id and keep IDs untruncated. */
+  declaredLayout?: boolean;
   onToggle: () => void;
-}> = ({ candidate, picked, listed, single = false, unlisted = false, grouped = false, onToggle }) => {
+}> = ({ candidate, picked, listed, single = false, unlisted = false, grouped = false, declaredLayout = false, onToggle }) => {
   const { t } = useTranslation();
   const checked = picked || listed;
-  const supplied = !grouped && (candidate.suppliers.length > 0 || unlisted);
+  const visibleSuppliers = uniqueSuppliersBySource(candidate.suppliers);
+  const supplied = !grouped && (visibleSuppliers.length > 0 || unlisted);
+  const displayName = candidate.display_name && candidate.display_name !== candidate.id
+    ? candidate.display_name
+    : null;
+  const familyEfforts = candidate.family_efforts ?? [];
+  const hasFamilyEfforts = familyEfforts.length > 0;
+  const useDeclaredLayout = hasFamilyEfforts || declaredLayout;
+  const stacked = useDeclaredLayout && Boolean(displayName || hasFamilyEfforts);
   return (
     <button
       type="button"
@@ -599,6 +645,7 @@ export const PickerRow: React.FC<{
       onClick={onToggle}
       className={cn(
         'model-hub-picker-row min-w-0',
+        stacked && 'model-hub-picker-row--stacked',
         picked && 'is-picked',
         listed && 'model-hub-picker-row--listed cursor-not-allowed',
         supplied && 'model-hub-picker-row--suppliers',
@@ -618,15 +665,26 @@ export const PickerRow: React.FC<{
           * nothing. From `auto` the two yield in proportion to what they are
           * actually showing, so a wide strip costs the label some of its name
           * rather than all of it, and neither is what overflows. */}
-        <span className="model-hub-picker-line flex-auto">
-          {candidate.display_name ? (
+        {/* ui/design: models/declared-families/picker-declared */}
+        <span
+          className={cn(
+            'model-hub-picker-line flex-auto',
+            useDeclaredLayout && 'model-hub-picker-line--declared',
+            stacked && 'model-hub-picker-line--stacked',
+          )}
+        >
+          {displayName ? (
             <>
-              <span className="model-hub-picker-name truncate">{candidate.display_name}</span>
-              <span className="model-hub-picker-id truncate font-mono">{candidate.id}</span>
+              <span className="model-hub-picker-name truncate">{displayName}</span>
+              <span className={cn('model-hub-picker-id font-mono', !useDeclaredLayout && 'truncate')}>{candidate.id}</span>
+              {hasFamilyEfforts && <FamilyEffortChips efforts={familyEfforts} className="model-hub-picker-efforts" />}
             </>
           ) : (
             // No display name, so the id IS the label and sits where one would.
-            <span className="model-hub-picker-name model-hub-picker-name--id truncate font-mono">{candidate.id}</span>
+            <>
+              <span className={cn('model-hub-picker-name model-hub-picker-name--id font-mono', !useDeclaredLayout && 'truncate')}>{candidate.id}</span>
+              {hasFamilyEfforts && <FamilyEffortChips efforts={familyEfforts} className="model-hub-picker-efforts" />}
+            </>
           )}
         </span>
         {supplied && (
@@ -636,9 +694,9 @@ export const PickerRow: React.FC<{
                 {t('settings.models.gateway.picker.notListed')}
               </span>
             )}
-            {candidate.suppliers.map((supplier) => (
+            {visibleSuppliers.map((supplier) => (
               <span
-                key={`${supplier.source_id}\0${supplier.model_id}`}
+                key={supplier.source_id}
                 className="model-hub-pill model-hub-fill-0a border border-edge text-muted"
               >
                 {supplier.source_name}

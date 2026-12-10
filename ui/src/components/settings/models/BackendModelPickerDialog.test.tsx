@@ -559,4 +559,134 @@ describe('BackendModelPickerDialog', () => {
       expected_suppliers: [{ source_id: 'src_claude', model_id: 'claude-opus-5-5' }],
     }]);
   });
+
+  it('renders declared family_efforts separately, deduplicates supplier pills by source_id while keeping full expected_suppliers, and never groups tiered or Sonar rows', async () => {
+    const user = userEvent.setup();
+    const memberHops = [
+      supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-high'),
+      supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-xhigh'),
+      supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-low'),
+      supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-medium'),
+    ];
+    answers({
+      providers: [
+        candidate('gemini-4-hydrogen', {
+          display_name: 'Gemini 4 Hydrogen',
+          reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+          family_efforts: ['low', 'medium', 'high', 'xhigh'],
+          suppliers: memberHops,
+        }),
+        candidate('gemini-4-carbon', {
+          display_name: null,
+          reasoning_efforts: ['low', 'medium', 'high'],
+          family_efforts: ['low', 'medium', 'high'],
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-carbon-high')],
+        }),
+        candidate('gemini-4-hydrogen-tiered-high', {
+          display_name: 'Gemini 4 Hydrogen',
+          reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-tiered-high')],
+        }),
+        candidate('gemini-4-hydrogen-tiered-xhigh', {
+          display_name: 'Gemini 4 Hydrogen',
+          reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-tiered-xhigh')],
+        }),
+        candidate('gemini-4-hydrogen-sonar', {
+          display_name: null,
+          reasoning_efforts: [],
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-sonar')],
+        }),
+      ],
+      in_list: [
+        candidate('gemini-4-hydrogen-high', {
+          display_name: 'Gemini 4 Hydrogen',
+          origin: 'manual',
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-high')],
+        }),
+      ],
+    });
+    const { onAdd } = renderPicker({ backend: 'vibey', listedIds: new Set(['gemini-4-hydrogen-high']) });
+
+    const rows = await within(await screen.findByRole('group', { name: PROVIDERS })).findAllByRole('checkbox');
+    expect(rows).toHaveLength(5);
+
+    // Declared family row: plain declared ID beneath display_name, four effort chips from family_efforts,
+    // and only one displayed Gemini supplier pill despite four member hops.
+    const familyRow = rows[0];
+    expect(within(familyRow).getByText('Gemini 4 Hydrogen')).toBeTruthy();
+    expect(within(familyRow).getByText('gemini-4-hydrogen')).toBeTruthy();
+    expect([...familyRow.querySelectorAll('.model-hub-effort-chip')].map((chip) => chip.textContent))
+      .toEqual(['Low', 'Medium', 'High', 'Extra High']);
+    expect([...familyRow.querySelectorAll('.model-hub-picker-chips .model-hub-pill')].map((chip) => chip.textContent))
+      .toEqual(['Gemini']);
+
+    // Declared family without display_name falls back to literal ID (no title casing) plus effort chips.
+    const namelessFamilyRow = rows[1];
+    expect(within(namelessFamilyRow).getByText('gemini-4-carbon')).toBeTruthy();
+    expect([...namelessFamilyRow.querySelectorAll('.model-hub-effort-chip')].map((chip) => chip.textContent))
+      .toEqual(['Low', 'Medium', 'High']);
+
+    // Tiered rows have catalog reasoning_efforts but no family_efforts: stay distinct with zero effort chips.
+    for (const [index, id] of [[2, 'gemini-4-hydrogen-tiered-high'], [3, 'gemini-4-hydrogen-tiered-xhigh']] as const) {
+      expect(within(rows[index]).getByText('Gemini 4 Hydrogen')).toBeTruthy();
+      expect(within(rows[index]).getByText(id)).toBeTruthy();
+      expect(rows[index].querySelectorAll('.model-hub-effort-chip')).toHaveLength(0);
+    }
+
+    // Nameless Sonar shows its exact ID as its name and no effort chips.
+    expect(within(rows[4]).getByText('gemini-4-hydrogen-sonar')).toBeTruthy();
+    expect(rows[4].querySelectorAll('.model-hub-effort-chip')).toHaveLength(0);
+
+    // Confirming the declared family preserves every member hop in expected_suppliers verbatim.
+    await user.click(familyRow);
+    await user.click(screen.getByRole('button', { name: 'Add 1 model' }));
+    expect(onAdd).toHaveBeenCalledWith([{
+      candidate: expect.objectContaining({ id: 'gemini-4-hydrogen', family_efforts: ['low', 'medium', 'high', 'xhigh'] }),
+      expected_suppliers: memberHops.map(({ source_id, model_id }) => ({ source_id, model_id })),
+    }]);
+
+    // Saved old rows remain searchable under Already in the list without client filtering.
+    await user.type(search(), 'gemini-4-hydrogen-high');
+    expect(group(LISTED).getByRole('checkbox', { name: /gemini-4-hydrogen-high/ })).toBeTruthy();
+  });
+
+  it('keeps undeclared Sources on the compact one-line picker row even when display_name is present, including alongside a declared Source', async () => {
+    answers({
+      providers: [
+        candidate('gemini-4-hydrogen', {
+          display_name: 'Gemini 4 Hydrogen',
+          family_efforts: ['low', 'medium', 'high', 'xhigh'],
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-high')],
+        }),
+        candidate('gemini-4-hydrogen-tiered-high', {
+          display_name: 'Gemini 4 Hydrogen',
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-tiered-high')],
+        }),
+        candidate('gpt-5.4', {
+          display_name: 'GPT-5.4',
+          suppliers: [supplier('src_openai', 'OpenAI API', 'gpt-5.4')],
+        }),
+      ],
+    });
+    renderPicker({ backend: 'vibey' });
+
+    const geminiRows = await within(await screen.findByRole('group', { name: 'Gemini' })).findAllByRole('checkbox');
+    const openaiRows = within(screen.getByRole('group', { name: 'OpenAI API' })).getAllByRole('checkbox');
+
+    // Declared Source rows stack and keep untruncated IDs.
+    for (const row of geminiRows) {
+      expect(row.className).toContain('model-hub-picker-row--stacked');
+      expect(row.querySelector('.model-hub-picker-line--declared')).not.toBeNull();
+      expect(row.querySelector('.model-hub-picker-line--stacked')).not.toBeNull();
+      expect(row.querySelector('.model-hub-picker-id')?.className).not.toContain('truncate');
+    }
+
+    // Undeclared Source named row stays on the compact one-line layout with truncated ID.
+    expect(openaiRows).toHaveLength(1);
+    expect(openaiRows[0].className).not.toContain('model-hub-picker-row--stacked');
+    expect(openaiRows[0].querySelector('.model-hub-picker-line--declared')).toBeNull();
+    expect(openaiRows[0].querySelector('.model-hub-picker-line--stacked')).toBeNull();
+    expect(openaiRows[0].querySelector('.model-hub-picker-id')?.className).toContain('truncate');
+  });
 });
