@@ -1154,15 +1154,77 @@ def test_candidate_workflow_is_untrusted_and_has_no_authoritative_receipt() -> N
     assert workflow["jobs"]["hosted-wire"]["if"] == "always()"
     released_record = next(step for step in workflow["jobs"]["released-avibe-e2e"]["steps"] if step.get("name") == "Upload the released Avibe record")
     assert released_record["if"] == "always()"
-    baseline_list = next(step for step in hosted_wire_steps if step.get("name") == "List the baseline engines")
-    assert '--bundled "$manifest"' in baseline_list["run"]
-    assert f"--bundled {qualification.PACKAGED_MANIFEST}" in baseline_list["run"]
     baseline_upload = next(step for step in hosted_wire_steps if step.get("name") == "Upload the baseline list")
     assert baseline_upload["if"] == "always()"
     assert all(
         any(step.get("with", {}).get("persist-credentials") is False for step in job["steps"] if "actions/checkout@" in step.get("uses", ""))
         for job in workflow["jobs"].values()
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="hosted-wire runs bash on ubuntu-latest")
+def test_hosted_wire_baseline_step_always_includes_packaged_manifest(tmp_path) -> None:
+    import shlex
+    import subprocess
+    import sys
+    from scripts import model_hub_engine_channel as producer
+
+    workflow = _workflow()
+    step = next(
+        item for item in workflow["jobs"]["hosted-wire"]["steps"] if item.get("name") == "List the baseline engines"
+    )
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    stub_py = tmp_path / "stub_python.py"
+    stub_py.write_text(
+        "import json, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['scripts/model_hub_engine_channel.py', 'commissioned']:\n"
+        "    print('true')\n"
+        "elif args[:1] == ['scripts/ci_avault_verifier.py']:\n"
+        "    print('/stub/avault')\n"
+        "elif args[:2] == ['scripts/model_hub_engine_channel.py', 'baselines']:\n"
+        "    pathlib.Path(os.environ['STUB_CAPTURE']).write_text(json.dumps(args[2:]), encoding='utf-8')\n"
+        "else:\n"
+        "    raise SystemExit(f'unexpected python invocation: {args!r}')\n",
+        encoding="utf-8",
+    )
+    stub_bin = stub_dir / "python"
+    stub_bin.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub_py))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    stub_bin.chmod(0o755)
+
+    for case, wheel_names in (("no-wheels", ()), ("one-wheel", ("bundled-manifest-minimum.json",))):
+        runner_temp = tmp_path / case / "runner-temp"
+        released_dir = runner_temp / "released"
+        released_dir.mkdir(parents=True)
+        expected_wheels = []
+        for name in wheel_names:
+            path = released_dir / name
+            path.write_text("{}", encoding="utf-8")
+            expected_wheels.append(path)
+        capture = tmp_path / case / "captured.json"
+        env = {
+            **os.environ,
+            "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "RUNNER_TEMP": str(runner_temp),
+            "STUB_CAPTURE": str(capture),
+        }
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"{case} failed: {result.stdout}\n{result.stderr}"
+        parsed = producer._build_parser().parse_args(["baselines", *json.loads(capture.read_text(encoding="utf-8"))])
+        assert parsed.output_dir == runner_temp / "baselines"
+        assert parsed.avault == "/stub/avault"
+        assert parsed.bundled == [*expected_wheels, Path(qualification.PACKAGED_MANIFEST)]
 
 
 def test_trusted_channel_prepare_reads_untrusted_artifacts_and_uploads_new_trusted_namespace() -> None:
