@@ -61,13 +61,27 @@ class Peer:
         self.hold = asyncio.Event()
         self.mode = None
         self.connections = 0
+        self.handshakes = 0
+        self.posts = 0
+        self.writes = 0
+        self.other_paths = []
+
+    def counts(self):
+        return {'upgrade_attempts': self.handshakes, 'upgraded': self.connections,
+                'model_writes': self.writes, 'posts': self.posts, 'other_paths': self.other_paths}
+
+    async def unexpected_path(self, request):
+        self.other_paths.append((request.method, request.path, request.headers.get('Upgrade')))
+        return web.Response(status=404)
 
     async def responses(self, request):
         credential = request.headers.get('Authorization')
         if request.method == 'POST':
+            self.posts += 1
             await self.requests.put((None, credential, await request.json(), 0))
             return web.Response(text='data: ' + json.dumps(completed('resp_ordinary')) + '\n\n',
                                 content_type='text/event-stream')
+        self.handshakes += 1
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.connections += 1
@@ -75,6 +89,7 @@ class Peer:
         async for message in ws:
             if message.type != WSMsgType.TEXT:
                 break
+            self.writes += 1
             body = json.loads(message.data)
             await self.requests.put((connection, credential, body, len(message.data.encode())))
             if self.mode != 'v1':
@@ -128,6 +143,7 @@ async def running(binary, work):
     peer = Peer()
     app = web.Application()
     app.router.add_route('*', '/v1/responses', peer.responses)
+    app.router.add_route('*', '/{path:.*}', peer.unexpected_path)
     runner = web.AppRunner(app)
     await runner.setup()
     try:
@@ -161,6 +177,10 @@ async def running(binary, work):
                     else:
                         raise AssertionError('engine did not register the fixture models')
                     yield client, base + '/v1/responses', peer
+            except Exception:
+                print(f'FAILED: provider stage counts: {peer.counts()}', flush=True)
+                print((work / 'engine.log').read_text(errors='replace')[-12000:], flush=True)
+                raise
             finally:
                 peer.hold.set()
                 if process.returncode is None:
@@ -198,10 +218,38 @@ async def ready(ws, protocol, prefix):
     return got
 
 
-async def receipt(ws, submitted, generation, observed_bytes, expected_id):
+async def first_write(ws, peer):
+    provider = asyncio.create_task(peer.next())
+    local = asyncio.create_task(ws.receive_json(timeout=9))
+    try:
+        done, _ = await asyncio.wait({provider, local}, return_when=asyncio.FIRST_COMPLETED)
+        if provider in done and provider.exception() is None:
+            if local in done:
+                # A local nonterminal might arrive along with the provider write.
+                # Do not consume it from the ordinary receipt path here.
+                return provider.result(), local.result()
+            return provider.result(), None
+        if local in done:
+            detail = local.result()
+            if detail.get('type') == 'native.event':
+                return await provider, detail
+        else:
+            detail = 'no local frame by first-write deadline'
+        raise AssertionError(f'no provider write: local={detail!r}; counts={peer.counts()}')
+    finally:
+        for task in (provider, local):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(provider, local, return_exceptions=True)
+
+
+async def receipt(ws, submitted, generation, observed_bytes, expected_id, first=None):
     terminal = None
     while True:
-        msg = await ws.receive_json(timeout=8)
+        if first is not None:
+            msg, first = first, None
+        else:
+            msg = await ws.receive_json(timeout=8)
         assert msg['event_id'] == submitted['event_id']
         if msg['type'] != 'native.event':
             break
@@ -234,7 +282,8 @@ async def strict(client, url, peer):
         assert peer.connections == 0
         seed = frame('a')
         await ws.send_json(seed)
-        conn, credential, body, size = await peer.next()
+        print(f'local negotiated {ws.protocol} and returned READY; counts={peer.counts()}', flush=True)
+        (conn, credential, body, size), first = await first_write(ws, peer)
         assert conn is not None and credential == 'Bearer fixture-a'
         assert body['type'] == 'response.create' and body['model'] == 'sample'
         assert 'event_id' not in body and 'previous_response_id' not in body
@@ -245,7 +294,7 @@ async def strict(client, url, peer):
         await ws.send_json(nxt)
         await peer.quiet()
         peer.hold.set()
-        await receipt(ws, seed, admitted['generation'], size, 'resp_seed')
+        await receipt(ws, seed, admitted['generation'], size, 'resp_seed', first=first)
         conn2, credential, body, size = await peer.next()
         assert conn2 == conn and credential == 'Bearer fixture-a'
         assert body['previous_response_id'] == 'resp_seed' and body['input'] == NEXT_INPUT

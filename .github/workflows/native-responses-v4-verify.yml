@@ -56,6 +56,13 @@ jobs:
           python3 scripts/model_hub_engine_qualification.py evidence-build --candidate-dir "$CANDIDATE" \
             --asset-dir "$RUNNER_TEMP/final-assets" --output "$RUNNER_TEMP/evidence/build.json"
           (cd "$RUNNER_TEMP/final-assets" && sha256sum -c ./*.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-v2-4-verified-linux-archive
+          path: ${{ runner.temp }}/final-assets/CLIProxyAPI_8.1.12_linux_amd64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
