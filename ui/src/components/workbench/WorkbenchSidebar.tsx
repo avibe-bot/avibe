@@ -246,14 +246,14 @@ export const SessionRow: React.FC<{
             setMenuOpen(true);
           }}
           className={clsx(
-            'group/sess relative flex items-center gap-2 rounded-md py-1.5 text-left transition-colors duration-150 ease-out motion-reduce:transition-none',
+            'group/sess relative flex items-center gap-2 rounded-md py-1.5 text-left transition-colors duration-150 ease-out motion-reduce:transition-none has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-ring',
             SESSION_ROW_INDENT_CLASS,
             canManageMetadata ? 'pr-11' : 'pr-2.5',
-            // Only the accent's colour turns on with selection; its width is
-            // already reserved above, so the row's contents do not move.
+            // Selected rows wear the shared half-veil + hairline rim style; the
+            // leading dot keeps its own state colour (idle grey, running mint, failed red).
             active
-              ? 'border-mint bg-mint-soft font-semibold text-foreground'
-              : 'border-transparent hover:bg-wash',
+              ? 'session-row-selected font-semibold text-foreground'
+              : 'hover:bg-wash',
           )}
         >
           <button
