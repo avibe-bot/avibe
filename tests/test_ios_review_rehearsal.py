@@ -930,7 +930,7 @@ def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(cred
     else:
         assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
-    _assert_screens_handoff(env, "none" if password == MARKER else None)
+    _assert_screens_handoff(env, "none unknown" if password == MARKER else None)
 
 
 @pytest.mark.parametrize(("composer", "base"), [
@@ -1581,9 +1581,12 @@ def test_credential_step_only_publishes_verified_bytes_after_cleanup(credential_
     if faults.get("BAD_ENV"):
         Path(env["GITHUB_ENV"]).mkdir()  # A file write fails without relying on uid or chmod.
     if faults.get("ERASE_TIMEOUT"):
-        # Exercise the real timeout/kill path with a shorter clock budget.
-        assert 'wait_for_exit "$pid" 30' in sign_in
-        sign_in = sign_in.replace('wait_for_exit "$pid" 30', 'wait_for_exit "$pid" 1')
+        # Shorten only the injected hung erase, not the healthy cleanup calls.
+        assert 'if ! wait_for_exit "$pid" 30;' in sign_in
+        sign_in = sign_in.replace(
+            'if ! wait_for_exit "$pid" 30;',
+            'local budget=30; if [[ "$1" == erase ]]; then budget=2; fi\n    if ! wait_for_exit "$pid" "$budget";',
+        )
     if faults.get("PAUSE_AT") == "scan":
         sign_in = sign_in.replace('wait_for_exit "$child" 30', 'wait_for_exit "$child" 1')
     if faults.get("STOP_UNCONFIRMED"):
@@ -1592,7 +1595,7 @@ def test_credential_step_only_publishes_verified_bytes_after_cleanup(credential_
         sign_in = sign_in.replace('wait "$pid" || true  # Reap', 'wait "$pid" || true\n  return 1  # Reap')
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
     assert run.stderr == b""
-    _assert_screens_handoff(env, None if reason else "none")
+    _assert_screens_handoff(env, None if reason else "none unknown")
     assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "erase"]
     assert run.returncode == int(bool(reason or cleanup != "ok" or env["XCODE_STATUS"] != "0"))
     if reason:
@@ -1625,7 +1628,7 @@ def test_credential_step_publishes_nonzero_main_ax_count_verbatim(credential_ste
     assert run.stdout == _published_report(frame)
     assert report.splitlines(keepends=True)[1:-1] == [VOICE_PASS, DEFAULT_DEVICE_ROW, *rows]
     assert MARKER.encode() not in run.stdout
-    _assert_screens_handoff(env, "none")
+    _assert_screens_handoff(env, "none unknown")
 
 
 def _continued_rows():
@@ -1976,7 +1979,7 @@ def test_credential_rejection_counts_are_scanned_and_do_not_echo_private_records
         b"[rehearsal] withheld_reason=prefix source=voice count=1",
     ]
     assert secret not in report and b"not_passed" not in report
-    _assert_screens_handoff(env, "none")
+    _assert_screens_handoff(env, "none unknown")
 
 
 @pytest.mark.parametrize("wait", ("128", "exited\n::warning::private", "timeout", "exited=signal", "未知"))
@@ -2010,7 +2013,7 @@ def test_credential_step_scans_lifecycle_only_for_missing_ui_records(credential_
     assert (b"[rehearsal] xctest_lifecycle detail=missing_evidence test_entered=true "
             b"app_launch_returned=true xcresult_readable=unknown xcode_wait=exited\n") in report
     assert MARKER.encode() not in run.stdout and b"private-canary" not in run.stdout
-    _assert_screens_handoff(env, "none")
+    _assert_screens_handoff(env, "none unknown")
 
 
 @pytest.mark.parametrize(("xcode_status", "expected_wait"), [("0", "exited"), ("65", "exited"),
