@@ -1073,12 +1073,14 @@ def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs(tmp_
     run_step, = [step for step in steps if "${{ matrix.suites }}" in step.get("run", "")]
     assert run_step["working-directory"] == "ui"
     assert not run_step.get("if") and not run_step.get("continue-on-error")
+    assert run_step["timeout-minutes"] == 30
     assert steps.index(verify) < steps.index(run_step)
 
     artifact = steps[-1]
     assert artifact["name"] == "Upload browser-nightly failure artifacts"
     assert artifact["if"] == "${{ failure() }}"
-    assert artifact["with"]["path"] == "ui/e2e/.artifacts"
+    assert artifact["with"]["path"].splitlines() == ["ui/e2e/.artifacts", "ui/e2e/.failed-suites"]
+    assert artifact["with"]["include-hidden-files"] is True
     assert "${{ matrix.shard }}" in artifact["with"]["name"]
 
     legs = job["strategy"]["matrix"]["include"]
@@ -1089,21 +1091,28 @@ def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs(tmp_
     npm = binary / "npm"
     npm.write_text(
         f"#!{sys.executable}\nimport json, os, sys\n"
-        "with open(os.environ['NPM_CALLS'], 'a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "sys.exit(17 if sys.argv[1:] == json.loads(os.environ['FAIL_COMMAND']) else 0)\n",
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "with open(os.environ['NPM_CALLS'], 'a') as stream: stream.write(json.dumps(args) + '\\n')\n"
+        "# Reuse one trace path, as successive slices of the same Playwright suite do.\n"
+        "trace = Path('e2e/.artifacts/shared/trace.zip')\n"
+        "trace.parent.mkdir(parents=True, exist_ok=True)\n"
+        "trace.write_text(' '.join(args))\n"
+        "sys.exit(json.loads(os.environ['SUITE_EXITS']).get(' '.join(args), 0))\n",
         encoding="utf-8",
     )
     npm.chmod(0o755)
 
-    def run_script(script: str, failing: tuple = ()):
+    def run_script(script: str, exits: dict[str, int], cwd: Path):
         calls.write_text("", encoding="utf-8")
+        cwd.mkdir()
         result = subprocess.run(
-            ["bash", "-e", "-c", script], cwd=tmp_path,
+            [*_GITHUB_LINUX_SHELLS["bash"], "-c", script], cwd=cwd,
             env={
                 **os.environ,
                 "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}",
                 "NPM_CALLS": str(calls),
-                "FAIL_COMMAND": json.dumps(failing),
+                "SUITE_EXITS": json.dumps(exits),
             },
             capture_output=True, text=True, timeout=10,
         )
@@ -1112,14 +1121,29 @@ def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs(tmp_
     observed_nightly: list[tuple[str, ...]] = []
     for leg in legs:
         rendered = run_step["run"].replace("${{ matrix.suites }}", leg["suites"])
-        ok, commands = run_script(rendered)
-        assert ok.returncode == 0, (leg["shard"], ok.stdout, ok.stderr)
+        commands = [tuple(shlex.split(line)[1:]) for line in leg["suites"].splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")]
         assert commands, f"nightly shard {leg['shard']} must not be empty"
-        observed_nightly.extend(commands)
-        for command in commands:
-            failed, _ = run_script(rendered, command)
-            assert failed.returncode == 17, (leg["shard"], command, failed.stdout, failed.stderr)
-            assert "exit=17 command=npm " + " ".join(command) in failed.stdout
+        names = [" ".join(command) for command in commands]
+        cases = [{}, *({name: 17} for name in names)]
+        if len(names) >= 3:
+            cases.append({names[0]: 137, names[2]: 23})
+        for case, exits in enumerate(cases):
+            cwd = tmp_path / f"{leg['shard']}-{case}"
+            result, calls_seen = run_script(rendered, exits, cwd)
+            assert calls_seen == commands, (leg["shard"], result.stdout, result.stderr)
+            if not exits:
+                observed_nightly.extend(calls_seen)
+            statuses = [f"exit={exits.get(name, 0)} command=npm {name}" for name in names]
+            lines = result.stdout.splitlines()
+            for line, status in zip(lines[:-1], statuses, strict=True):
+                assert re.fullmatch(r"CI_BROWSER_SUITE seconds=\d+ " + re.escape(status), line)
+            assert lines[-1] == "CI_BROWSER_SHARD_SUMMARY | " + " | ".join(statuses)
+            assert result.returncode == next((exits[name] for name in names if name in exits), 0)
+            for index, name in enumerate(names, 1):
+                if name in exits:
+                    trace = cwd / f"e2e/.failed-suites/{index}/shared/trace.zip"
+                    assert trace.read_text() == name
 
     expected_nightly = [tuple(shlex.split(command)) for command in _NIGHTLY_BROWSER_COMMANDS]
     assert Counter(observed_nightly) == Counter(expected_nightly)

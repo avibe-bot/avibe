@@ -248,22 +248,40 @@ jobs:
         timeout-minutes: 30
         working-directory: ui
         run: |
-          # Time the entire npm command (including built-app preparation), not
-          # just Playwright. Preserve its exit status under GitHub's bash -e.
+          first_failure=0
+          statuses=()
+          # A runner timeout/cancellation interrupts the shard, not just one suite.
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           npm() {
             local started=$SECONDS result=0
             command npm "$@" || result=$?
             echo "CI_BROWSER_SUITE seconds=$((SECONDS - started)) exit=$result command=npm $*"
-            return "$result"
+            statuses+=("exit=$result command=npm $*")
+            if (( result != 0 )); then
+              if (( first_failure == 0 )); then first_failure=$result; fi
+              # Later slices can clean the same Playwright outputDir. Move the
+              # tree outside their reach, numbered in summary order.
+              if [[ -d e2e/.artifacts ]]; then
+                mkdir -p e2e/.failed-suites
+                mv e2e/.artifacts "e2e/.failed-suites/${#statuses[@]}"
+              fi
+            fi
           }
           ${{ matrix.suites }}
+          printf 'CI_BROWSER_SHARD_SUMMARY'
+          printf ' | %s' "${statuses[@]}"
+          printf '\n'
+          exit "$first_failure"
 
       - name: Upload browser-nightly failure artifacts
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: browser-nightly-${{ matrix.shard }}-failure-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ui/e2e/.artifacts
+          path: |
+            ui/e2e/.artifacts
+            ui/e2e/.failed-suites
           if-no-files-found: ignore
           retention-days: 14
           include-hidden-files: true

@@ -80,8 +80,11 @@ alongside non-iOS `master-full-backstop`) and `.github/workflows/ios-optional-pr
 (`.github/workflows/model-hub-ui-regression.yml`, `workflow_dispatch`-only with
 optional `nightly_slot` Beijing `YYYY-MM-DD` input; no GitHub `schedule` cron) runs hosted
 Linux browser suites only, serialized across three stages with at most 2 concurrent
-Linux runners. See [iOS method gate](ios-method-gate.md). Desktop remains required
-on affected PRs.
+Linux runners. Each `browser-nightly` shard runs its suite commands in order, prints
+`CI_BROWSER_SHARD_SUMMARY` with every exit status, and exits with the first failure
+(or zero). A runner timeout or cancellation can cut the shard short: the remaining
+commands do not run and there is no final summary. See [iOS method gate](ios-method-gate.md).
+Desktop remains required on affected PRs.
 
 Shared CI scripts/workflows, root manifests/locks, installer entry points,
 unknown roots, and UI build configuration/plugins are conservative full-PR
