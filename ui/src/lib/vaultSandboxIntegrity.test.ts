@@ -7,6 +7,7 @@ import {
   getActiveVaultSandboxClient, getVaultSandboxClient, openVaultAuthorizationWindow,
   resetVaultSandboxClient, verifyVaultSandboxIntegrity,
 } from './vaultSandboxClient';
+import { notifyVaultSandboxAppearance } from './vaultSandboxAppearance';
 import {
   VAULT_SANDBOX_EXPECTED_BUILD_HASH, VAULT_SANDBOX_IFRAME_RESOURCE_PATH, VAULT_SANDBOX_IFRAME_URL, VAULT_SANDBOX_MANIFEST_PATH,
   VAULT_SANDBOX_ORIGIN, VAULT_SANDBOX_PINNED_MANIFEST, VAULT_SANDBOX_VERSION,
@@ -175,6 +176,18 @@ describe('fail-closed local release authority', () => {
     expect(iframe.src).toBe(VAULT_SANDBOX_IFRAME_URL);
     expect(getActiveVaultSandboxClient()).toBe(client);
     expect(post.mock.calls[0][0]).toMatchObject({ op: 'handshake', payload: { expectedBuildHash: build.buildHash } });
+
+    post.mockClear();
+    notifyVaultSandboxAppearance({ locale: 'zh', theme: 'light' });
+    expect(post).toHaveBeenCalledWith(
+      expect.objectContaining({ op: 'set-appearance', payload: { locale: 'zh', theme: 'light' } }),
+      VAULT_SANDBOX_ORIGIN,
+    );
+
+    post.mockClear();
+    resetVaultSandboxClient();
+    notifyVaultSandboxAppearance({ locale: 'en', theme: 'dark' });
+    expect(post).not.toHaveBeenCalled();
   });
 
   it.each([
