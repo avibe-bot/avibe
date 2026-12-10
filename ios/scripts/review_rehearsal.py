@@ -100,6 +100,8 @@ ACCOUNT_DIAGNOSTICS = (
     *((SEND_TRI,) * 9), CONVERSATION_COUNT, CONVERSATION_COUNT, SEND_TRI, SEND_TRI,
     rb"(portrait|landscape|unknown)", rb"(switch_instance|avatar|account_sheet|entry|unknown)",
 )
+ACCOUNT_ORIGIN = rb"(?:known|budget_exhausted|late_issue|query_error|not_attempted)"
+ACCOUNT_ORIGINS = rb"(?: account_unknowns=(" + rb",".join([ACCOUNT_ORIGIN] * len(ACCOUNT_FIELDS)) + rb"))?"
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + STEP_NAME
     + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
@@ -135,7 +137,7 @@ LINE = re.compile(
     + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
     rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
     rb"(?:" + b"".join(b" " + key.encode("ascii") + b"=" + pattern for key, pattern in zip(ACCOUNT_FIELDS, ACCOUNT_DIAGNOSTICS))
-    + rb")?"
+    + ACCOUNT_ORIGINS + rb")?"
     rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
@@ -147,18 +149,30 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
-# Failed open_instance carries the full fingerprint, strict issue and tap evidence.
-STEP_LINE_LIMIT = 850
+# The Account snapshot carries a bounded provenance token per field after the issue metadata.
+STEP_LINE_LIMIT = 940
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
-SCREEN_STATES = ("none", "ready", "secure_field_present", "secure_field_unreadable", "capture_unavailable",
-                 "publication_unverified")
+SCREEN_READY_BUCKETS = ("lt256k", "256k-1m", "1m-2m", "2m-8m")
+SCREEN_BUCKETS_BY_STATE = {
+    "none": ("unknown",),
+    "ready": SCREEN_READY_BUCKETS,
+    "secure_field_present": ("unknown",),
+    "secure_field_unreadable": ("unknown",),
+    "capture_nil": ("unknown",),
+    "png_signature": SCREEN_READY_BUCKETS,
+    "png_too_large": ("gt8m",),
+    "png_empty": ("lt256k",),
+    "publication_unverified": ("unknown",),
+}
+SCREEN_RECEIPTS = tuple(f"{state} {bucket}" for state, buckets in SCREEN_BUCKETS_BY_STATE.items() for bucket in buckets)
 # The post-cleanup upload can still fail. Certify both outcomes for a ready pair.
-SCREEN_DISPOSITIONS = (
-    PREFIX + b"screens=none\n",
-    PREFIX + b"screens=uploaded count=2\n",
-    *(PREFIX + f"screens=withheld reason={state}\n".encode("ascii") for state in SCREEN_STATES[2:]),
+_SCREEN_PUBLIC = {"none": "screens=none", "ready": "screens=uploaded count=2"}
+SCREEN_DISPOSITIONS = tuple(
+    PREFIX + f"{_SCREEN_PUBLIC.get(state, f'screens=withheld reason={state}')} shot_bytes_class={bucket}\n".encode("ascii")
+    for state, buckets in SCREEN_BUCKETS_BY_STATE.items()
+    for bucket in buckets
 )
 SCREEN_ISSUE_PREFIX = b"[rehearsal-screenshot-issue]"
 # The shell emits this fixed sequence after cleanup. No path or diagnostic text
@@ -419,8 +433,9 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         )
         page = tail[:len(PAGE_FIELDS)]
         agent_bubble, *diagnostics = tail[len(PAGE_FIELDS):]
-        empty_by, *account_diag, issues_before = diagnostics[-(len(ACCOUNT_FIELDS) + 2):]
-        diagnostics = diagnostics[:-(len(ACCOUNT_FIELDS) + 2)]
+        account_start = len(diagnostics) - len(ACCOUNT_FIELDS) - 3
+        empty_by, *account_diag, account_origins, issues_before = diagnostics[account_start:]
+        diagnostics = diagnostics[:account_start]
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
         send_start = len(CONVERSATION_FIELDS)
         composer_start = send_start + len(SEND_FIELDS)
@@ -498,6 +513,12 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 "not_found": {"account_sheet", "entry", "unknown"},
                 "test_issue": {"unknown"},
             }.get(detail, set())
+            if account_origins:
+                origins = account_origins.split(",")
+                valid = valid and all((value == "unknown") == (origin != "known")
+                                      for value, origin in zip(account_diag, origins))
+                if detail == "test_issue":
+                    valid = valid and origins[-1] in {"late_issue", "not_attempted"}
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -531,7 +552,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
                 *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
-                ("composer_empty_by", empty_by), *zip(ACCOUNT_FIELDS, account_diag), ("issues_before", issues_before),
+                ("composer_empty_by", empty_by), *zip(ACCOUNT_FIELDS, account_diag),
+                ("account_unknowns", account_origins), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
@@ -843,20 +865,19 @@ def scan_publication(candidate: bytes, password: str) -> str:
     if not password or not 0 < len(candidate) < PUBLIC_REPORT_LIMIT:
         return "unknown"
     spellings = transformed_passwords(password)
-    command_lines = (SIMULATOR_CLEARED, *(f"screens={state}\n".encode("ascii") for state in SCREEN_STATES))
+    command_lines = (SIMULATOR_CLEARED, *(f"screens={value}\n".encode("ascii") for value in SCREEN_RECEIPTS))
     if any(value in line for line in command_lines for value in spellings):
         return "true"
-    # Cleanup and upload run after the scanner. Cover the report and all fixed
-    # screenshot outcomes, including a match spanning the report's final LF.
+    # Cleanup and upload run after the scanner. Cover the report and every fixed
+    # screenshot outcome, including any match spanning the report's final LF.
     clean_verdict, failed_verdict, body = candidate.split(b"\n", 2)
     for size in range(len(CLEANUP_TOKENS) + 1):
         for tokens in combinations(CLEANUP_TOKENS, size):
             cleanup = PREFIX + b"cleanup=" + (",".join(tokens) or "ok").encode("ascii") + b"\n"
             verdict = failed_verdict if tokens else clean_verdict
             public = SCAN_CLEAN_LINE + cleanup + verdict + b"\n" + body
-            for line in SCREEN_DISPOSITIONS:
-                published = public + line
-                if any(value in published for value in spellings):
+            for value in spellings:
+                if value in public or any(value in (public[-len(value):] + line) for line in SCREEN_DISPOSITIONS):
                     return "true"
     return "false"
 
@@ -942,38 +963,55 @@ def configure_test_run(products: Path) -> None:
 
 
 SCREEN_NAMES = ("previous_step.png", "account_step_failed.png")
-SCREEN_LIMIT = 2 * 1024 * 1024
+SCREEN_LIMIT = 8 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-SCREEN_WITHHELD = (b"secure_field_present\n", b"secure_field_unreadable\n", b"capture_unavailable\n")
+SCREEN_UNVERIFIED = "publication_unverified unknown"
 
 
 def stage_failure_screens(source: Path, destination: Path) -> str:
     """Stage an all-or-nothing pair from the private XCTest writer, never read the result bundle."""
     if source.is_symlink() or not source.is_dir():
-        return "capture_unavailable"
+        return SCREEN_UNVERIFIED
     try:
         names = {entry.name for entry in source.iterdir()}
         with open_log(source / "screens.status") as receipt:
-            status = receipt.read(32)
-        if names == {"screens.status"} and status in SCREEN_WITHHELD:
-            return status.decode("ascii").rstrip("\n")
-        if status != b"ready\n" or names != {"screens.status", *SCREEN_NAMES}:
-            return "capture_unavailable"
+            raw = receipt.read(max(map(len, SCREEN_RECEIPTS)) + 2)
+        if not raw.endswith(b"\n"):
+            return SCREEN_UNVERIFIED
+        status = raw[:-1].decode("ascii")
+        if status not in SCREEN_RECEIPTS:
+            return SCREEN_UNVERIFIED
+        state, bucket = status.split(" ")
+        if state != "ready":
+            return status if state != "none" and names == {"screens.status"} else SCREEN_UNVERIFIED
+        if names != {"screens.status", *SCREEN_NAMES}:
+            return SCREEN_UNVERIFIED
         images = []
         for name in SCREEN_NAMES:
             with open_log(source / name) as image:
                 data = image.read(SCREEN_LIMIT + 1)
             if not len(PNG_SIGNATURE) < len(data) <= SCREEN_LIMIT or not data.startswith(PNG_SIGNATURE):
-                return "capture_unavailable"
+                return SCREEN_UNVERIFIED
             images.append(data)
+        size = max(map(len, images))
+        boundaries = (256 * 1024, 1024 * 1024, 2 * 1024 * 1024)
+        if bucket != SCREEN_READY_BUCKETS[sum(size >= limit for limit in boundaries)]:
+            return SCREEN_UNVERIFIED
         destination.mkdir(mode=0o700)
-        for name, data in zip(SCREEN_NAMES, images):
-            with (destination / name).open("xb") as image:
-                if image.write(data) != len(data):
-                    return "capture_unavailable"
-        return "ready"
-    except (OSError, LogTooLarge):
-        return "capture_unavailable"
+        try:
+            for name, data in zip(SCREEN_NAMES, images):
+                with (destination / name).open("xb") as image:
+                    if image.write(data) != len(data):
+                        raise OSError
+        except OSError:
+            # We created this directory; remove only the two exact names we could have written.
+            for name in SCREEN_NAMES:
+                (destination / name).unlink(missing_ok=True)
+            destination.rmdir()
+            return SCREEN_UNVERIFIED
+        return status
+    except (OSError, UnicodeDecodeError, LogTooLarge):
+        return SCREEN_UNVERIFIED
 
 
 def main(args: list[str]) -> int:

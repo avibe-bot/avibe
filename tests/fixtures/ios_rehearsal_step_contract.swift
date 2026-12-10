@@ -1991,7 +1991,9 @@ struct RehearsalStepContractFixture {
             (.notHittable, 16_800, defaultPreSheetAvatarAccountDiag, 1),
             (.notFound, 20_100, defaultAccountSheetClosedDiag, nil),
             (.notFound, 20_200, defaultAccountSheetOpenEntryDiag, 1),
-            // Insufficient independent sheet evidence -> `first_unmet=unknown` (never guesses).
+            // Insufficient independent sheet evidence (`account_sheet_open` timed out, derived
+            // `first_unmet` shares `budget_exhausted`; mixed `query_error` / `budget_exhausted` /
+            // `not_attempted`).
             (.notFound, 20_300, RehearsalAccountAndDataDiagnostic(
                 switchInstanceExists: .unknown,
                 switchInstanceHittable: .unknown,
@@ -2007,7 +2009,24 @@ struct RehearsalStepContractFixture {
                 sheetPresent: .unknown,
                 keyboardUp: .false,
                 orientation: .landscape,
-                firstUnmet: .unknown
+                firstUnmet: .unknown,
+                unknownReasons: RehearsalAccountUnknownReasons(
+                    switchInstanceExists: .queryError,
+                    switchInstanceHittable: .queryError,
+                    avatarExists: .budgetExhausted,
+                    avatarHittable: .budgetExhausted,
+                    accountSheetOpen: .budgetExhausted,
+                    entryExists: .known,
+                    entryHittable: .queryError,
+                    entryEnabled: .lateIssue,
+                    entryInWindow: .queryError,
+                    windowCount: .known,
+                    windowValidCount: .known,
+                    sheetPresent: .budgetExhausted,
+                    keyboardUp: .known,
+                    orientation: .known,
+                    firstUnmet: .budgetExhausted
+                )
             ), nil),
             // Clamped count saturation (`12 -> 9`) + Privacy confirm failure (`first_unmet=entry`).
             (.notFound, 15_050, RehearsalAccountAndDataDiagnostic(
@@ -2027,11 +2046,103 @@ struct RehearsalStepContractFixture {
                 orientation: .portrait,
                 firstUnmet: .entry
             ), nil),
-            // Late `test_issue` promotion with an already-captured known-stage snapshot:
-            // preserves all 14 independently observed fields while forcing `first_unmet=unknown`.
-            (.testIssue, 16_850, defaultPreSheetSwitchAccountDiag, 1),
-            // `test_issue` with nil diagnostic -> `allUnknown` fallback (`first_unmet=unknown`).
+            // Late `test_issue` promotion with an already-captured known-stage snapshot that also
+            // had one `query_error` and one `budget_exhausted` field: preserves all 14 values and
+            // their original reasons while forcing ONLY `first_unmet=unknown` + `late_issue`.
+            (.testIssue, 16_850, RehearsalAccountAndDataDiagnostic(
+                switchInstanceExists: .true,
+                switchInstanceHittable: .false,
+                avatarExists: .true,
+                avatarHittable: .true,
+                accountSheetOpen: .false,
+                entryExists: .true,
+                entryHittable: .false,
+                entryEnabled: .unknown,
+                entryInWindow: .false,
+                windowCount: 1,
+                windowValidCount: 1,
+                sheetPresent: .unknown,
+                keyboardUp: .false,
+                orientation: .portrait,
+                firstUnmet: .switchInstance,
+                unknownReasons: RehearsalAccountUnknownReasons(
+                    switchInstanceExists: .known,
+                    switchInstanceHittable: .known,
+                    avatarExists: .known,
+                    avatarHittable: .known,
+                    accountSheetOpen: .known,
+                    entryExists: .known,
+                    entryHittable: .known,
+                    entryEnabled: .queryError,
+                    entryInWindow: .known,
+                    windowCount: .known,
+                    windowValidCount: .known,
+                    sheetPresent: .budgetExhausted,
+                    keyboardUp: .known,
+                    orientation: .known,
+                    firstUnmet: .known
+                )
+            ), 1),
+            // Action-time `strictIssue` (`test_issue` locked at action time, nothing late
+            // invalidated snapshot reads): fields 1..14 remain `known`, `first_unmet=unknown`
+            // keeps `not_attempted`.
+            (.testIssue, 16_860, RehearsalAccountAndDataDiagnostic(
+                switchInstanceExists: .true,
+                switchInstanceHittable: .false,
+                avatarExists: .true,
+                avatarHittable: .true,
+                accountSheetOpen: .false,
+                entryExists: .true,
+                entryHittable: .false,
+                entryEnabled: .true,
+                entryInWindow: .false,
+                windowCount: 1,
+                windowValidCount: 1,
+                sheetPresent: .false,
+                keyboardUp: .false,
+                orientation: .portrait,
+                firstUnmet: .unknown
+            ), 1),
+            // `test_issue` with nil diagnostic (between-steps strict issue -> body never ran):
+            // `allUnknownBetweenSteps` (`14x not_attempted,late_issue`).
             (.testIssue, RehearsalRecordFormatter.maxMilliseconds, nil, 1),
+            // Maximal reachable `account_and_data` line: `test_issue` + widest `stepIssue` +
+            // 14x `budget_exhausted` + `first_unmet=unknown (not_attempted)` + `issues_before=1`.
+            (.testIssue, RehearsalRecordFormatter.maxMilliseconds, RehearsalAccountAndDataDiagnostic(
+                switchInstanceExists: .unknown,
+                switchInstanceHittable: .unknown,
+                avatarExists: .unknown,
+                avatarHittable: .unknown,
+                accountSheetOpen: .unknown,
+                entryExists: .unknown,
+                entryHittable: .unknown,
+                entryEnabled: .unknown,
+                entryInWindow: .unknown,
+                windowCount: nil,
+                windowValidCount: nil,
+                sheetPresent: .unknown,
+                keyboardUp: .unknown,
+                orientation: .unknown,
+                firstUnmet: .unknown,
+                unknownReasons: RehearsalAccountUnknownReasons(
+                    switchInstanceExists: .budgetExhausted,
+                    switchInstanceHittable: .budgetExhausted,
+                    avatarExists: .budgetExhausted,
+                    avatarHittable: .budgetExhausted,
+                    accountSheetOpen: .budgetExhausted,
+                    entryExists: .budgetExhausted,
+                    entryHittable: .budgetExhausted,
+                    entryEnabled: .budgetExhausted,
+                    entryInWindow: .budgetExhausted,
+                    windowCount: .budgetExhausted,
+                    windowValidCount: .budgetExhausted,
+                    sheetPresent: .budgetExhausted,
+                    keyboardUp: .budgetExhausted,
+                    orientation: .budgetExhausted,
+                    firstUnmet: .notAttempted
+                ),
+                actionTimeStrictIssue: true
+            ), 1),
         ]
         let maxStepIssue = RehearsalStepIssueDiagnostic(
             issueType: .unmatchedExpected,

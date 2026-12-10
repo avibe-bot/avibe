@@ -298,8 +298,15 @@ ACCOUNT_SNAPSHOT = (
 )
 
 
+ACCOUNT_ORIGINS = " account_unknowns=known,budget_exhausted,known,known,known,known,budget_exhausted,late_issue,query_error,known,known,known,known,known,known"
+
+
 @pytest.mark.parametrize(("suffix", "valid"), [
-    (ACCOUNT_SNAPSHOT, True), ("", False),
+    (ACCOUNT_SNAPSHOT, True), (ACCOUNT_SNAPSHOT + ACCOUNT_ORIGINS, True), ("", False),
+    (ACCOUNT_SNAPSHOT + ACCOUNT_ORIGINS.replace("budget_exhausted", "known", 1), False),
+    (ACCOUNT_SNAPSHOT + ACCOUNT_ORIGINS.replace("known", "not_attempted", 1), False),
+    (ACCOUNT_SNAPSHOT + ACCOUNT_ORIGINS.removesuffix(",known"), False),
+    (ACCOUNT_SNAPSHOT + ACCOUNT_ORIGINS.replace("late_issue", "private"), False),
     (ACCOUNT_SNAPSHOT.replace("portrait", "upside_down"), False),
     (ACCOUNT_SNAPSHOT.replace("window_valid_count=1", "window_valid_count=2"), False),
     (ACCOUNT_SNAPSHOT.removesuffix("switch_instance") + "entry", False),
@@ -1134,7 +1141,8 @@ def test_workflow_secret_environment_and_bounded_media():
     assert cleanup["id"] == "final-cleanup" and cleanup["if"] == "${{ always() }}"
     assert upload["id"] == "upload-failure-screens"
     assert upload["if"] == ("${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success'"
-                            " && steps.signin.outputs.screens == 'ready' }}")
+                            " && contains(fromJSON('[\"ready lt256k\",\"ready 256k-1m\",\"ready 1m-2m\",\"ready 2m-8m\"]'),"
+                            " steps.signin.outputs.screens) }}")
     assert upload["with"] == {
         "name": "rehearsal-screens-${{ github.run_id }}", "retention-days": "3", "if-no-files-found": "error",
         "path": "".join("${{ runner.temp }}/review-rehearsal-screens/" + name + "\n" for name in rehearsal.SCREEN_NAMES),
@@ -2262,28 +2270,41 @@ def test_simulator_selection_suppresses_unexpected_tool_diagnostics(tmp_path):
 
 
 @pytest.mark.parametrize(("mode", "expected"), [
-    ("pair", "ready"), ("missing", "capture_unavailable"), ("extra", "capture_unavailable"),
-    ("oversize", "capture_unavailable"), ("symlink", "capture_unavailable"),
-    ("not_png", "capture_unavailable"), ("secure_field_present", "secure_field_present"),
-    ("secure_field_unreadable", "secure_field_unreadable"),
+    ("pair", "ready 2m-8m"), ("pair_256k", "ready 256k-1m"), ("pair_1m", "ready 1m-2m"),
+    ("missing", rehearsal.SCREEN_UNVERIFIED), ("extra", rehearsal.SCREEN_UNVERIFIED),
+    ("oversize", rehearsal.SCREEN_UNVERIFIED), ("symlink", rehearsal.SCREEN_UNVERIFIED),
+    ("not_png", rehearsal.SCREEN_UNVERIFIED), ("wrong_bucket", rehearsal.SCREEN_UNVERIFIED),
+    ("non_ascii", rehearsal.SCREEN_UNVERIFIED), ("two_lines", rehearsal.SCREEN_UNVERIFIED),
+    ("capture_nil unknown", "capture_nil unknown"), ("png_signature 1m-2m", "png_signature 1m-2m"),
+    ("png_empty lt256k", "png_empty lt256k"), ("png_too_large gt8m", "png_too_large gt8m"),
+    ("secure_field_present unknown", "secure_field_present unknown"),
+    ("secure_field_unreadable unknown", "secure_field_unreadable unknown"),
+    ("png_too_large lt256k", rehearsal.SCREEN_UNVERIFIED),
 ])
 def test_failure_screens_stage_only_the_fixed_bounded_pair(tmp_path, mode, expected):
     source, destination = tmp_path / "private", tmp_path / "upload"
     source.mkdir()
-    status = mode if mode.startswith("secure_field_") else "ready"
-    (source / "screens.status").write_text(status + "\n", encoding="ascii")
-    if status == "ready":
+    receipt = source / "screens.status"
+    if " " in mode:
+        receipt.write_text(mode + "\n", encoding="ascii")
+    else:
+        status = expected if mode.startswith("pair") else "ready 2m-8m"
+        if mode == "wrong_bucket":
+            status = "ready lt256k"
+        receipt.write_bytes({"non_ascii": b"\xff\n", "two_lines": b"ready 2m-8m\nready lt256k\n"}
+                            .get(mode, status.encode("ascii") + b"\n"))
         previous, failed = (source / name for name in rehearsal.SCREEN_NAMES)
-        png = rehearsal.PNG_SIGNATURE + b"\0" * (rehearsal.SCREEN_LIMIT - len(rehearsal.PNG_SIGNATURE))
+        size = {"pair_256k": 256 * 1024, "pair_1m": 1024 * 1024}.get(mode, 8 * 1024 * 1024)
+        png = rehearsal.PNG_SIGNATURE + b"\0" * (size - len(rehearsal.PNG_SIGNATURE))
         previous.write_bytes(png)
         if mode == "symlink":
             failed.symlink_to(previous)
         elif mode != "missing":
             failed.write_bytes(b"not_png" if mode == "not_png" else png + (b"\0" if mode == "oversize" else b""))
         if mode == "extra":
-            (source / "extra.png").write_bytes(png)
+            (source / "extra.png").touch()
     assert rehearsal.stage_failure_screens(source, destination) == expected
-    if expected == "ready":
+    if expected.startswith("ready "):
         assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
         assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
     else:
@@ -2300,32 +2321,35 @@ def _assert_screens_handoff(env, expected):
 
 
 @pytest.mark.parametrize(("account_failed", "fault", "expected"), [
-    (True, "", "ready"), (True, "scan", None),
-    (True, "cleanup", "publication_unverified"), (False, "", "publication_unverified"),
+    (True, "", "ready lt256k"), (True, "scan", None), (True, "bucket_scan", None),
+    (True, "cleanup", rehearsal.SCREEN_UNVERIFIED), (False, "", rehearsal.SCREEN_UNVERIFIED),
 ])
 def test_workflow_only_stages_screens_for_verified_account_failure(credential_step, account_failed, fault, expected):
     env, sign_in, sweep = credential_step
     source = Path(env["PRIVATE_DIR"]) / "failure-screens"
     source.mkdir()
-    (source / "screens.status").write_bytes(b"ready\n")
+    (source / "screens.status").write_bytes(b"ready lt256k\n")
     png = rehearsal.PNG_SIGNATURE + b"synthetic PNG bytes"
     for name in rehearsal.SCREEN_NAMES:
         (source / name).write_bytes(png)
     if account_failed:
         index = STEPS.index("account_and_data")
-        failure = _step_row("account_and_data", "failed", "not_hittable", ACCOUNT_SNAPSHOT)
+        failure = _step_row("account_and_data", "failed", "not_hittable", ACCOUNT_SNAPSHOT + ACCOUNT_ORIGINS)
         Path(env["UI_ROWS"]).write_bytes(b"".join(CANDIDATES[:index]) + failure)
         env["XCODE_STATUS"] = "65"
     if fault == "scan":
-        env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "avatar_hittable=false"
+        env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "budget_exhausted"
+    elif fault == "bucket_scan":
+        env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "shot_bytes_class=lt256k"
     elif fault == "cleanup":
         env["FAIL_SIM"] = "erase"
     result = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
     assert (result.returncode, result.stderr) == (int(account_failed), b"")
     _assert_screens_handoff(env, expected)
     destination = Path(env["RUNNER_TEMP"]) / "review-rehearsal-screens"
-    assert destination.exists() is (expected == "ready")
-    if expected == "ready":
+    assert destination.exists() is (expected == "ready lt256k")
+    if expected == "ready lt256k":
+        assert failure in result.stdout
         assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
         assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
         env["SIMULATOR_ID"] = ""
@@ -2335,9 +2359,10 @@ def test_workflow_only_stages_screens_for_verified_account_failure(credential_st
 
 @pytest.mark.parametrize("password", [
     "screens=none", "screens=uploaded count=2", "screens=withheld reason=secure_field_present",
-    "screens=withheld reason=secure_field_unreadable", "screens=withheld reason=capture_unavailable",
-    "screens=withheld reason=publication_unverified", "screens=ready", "screens=publication_unverified",
-    "overall=passed failed_step=none\n[rehearsal] screens=none",
+    "screens=withheld reason=secure_field_unreadable", "screens=withheld reason=capture_nil",
+    "screens=withheld reason=publication_unverified", "screens=ready 2m-8m", "screens=publication_unverified unknown",
+    "screens=png_too_large gt8m", "reason=png_signature shot_bytes_class=1m-2m", "reason=png_empty shot_bytes_class=lt256k",
+    "overall=passed failed_step=none\n[rehearsal] screens=none shot_bytes_class=unknown",
 ])
 def test_failure_screens_disposition_and_handoff_are_covered_by_credential_scan(credential_step, password):
     env, sign_in, _ = credential_step
@@ -2351,6 +2376,26 @@ def test_failure_screens_disposition_and_handoff_are_covered_by_credential_scan(
     disposition = subprocess.run(["/bin/bash", "-c", report], env=dict(env, SCREENS="", UPLOAD="skipped"),
                                  capture_output=True, timeout=8)
     assert (disposition.returncode, disposition.stdout, disposition.stderr) == (0, b"", b"")
+
+
+@pytest.mark.parametrize(("status", "upload", "line"), [
+    ("ready 2m-8m", "success", "screens=uploaded count=2 shot_bytes_class=2m-8m"),
+    ("ready lt256k", "failure", "screens=withheld reason=publication_unverified shot_bytes_class=unknown"),
+    ("png_too_large gt8m", "skipped", "screens=withheld reason=png_too_large shot_bytes_class=gt8m"),
+    ("capture_nil unknown", "skipped", "screens=withheld reason=capture_nil shot_bytes_class=unknown"),
+    ("png_empty lt256k", "skipped", "screens=withheld reason=png_empty shot_bytes_class=lt256k"),
+    ("png_signature 1m-2m", "skipped", "screens=withheld reason=png_signature shot_bytes_class=1m-2m"),
+    ("ready 8388608", "success", ""), ("png_too_large private", "skipped", ""),
+    ("ready lt256k\nsecret", "success", ""),
+])
+def test_failure_screens_disposition_only_prints_closed_pairs(tmp_path, status, upload, line):
+    steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
+    report, = [step["run"] for step in steps if step.get("name", "").startswith("Report the screenshot disposition")]
+    result = subprocess.run(["/bin/bash", "-c", report], capture_output=True, timeout=8,
+                            env={"RUNNER_TEMP": str(tmp_path), "SCREENS": status, "UPLOAD": upload})
+    expected = f"[rehearsal] {line}\n".encode("ascii") if line else b""
+    assert (result.returncode, result.stdout, result.stderr) == (0, expected, b"")
+    assert not expected or expected in rehearsal.SCREEN_DISPOSITIONS
 
 
 @pytest.mark.parametrize(("marker", "receipt", "expected"), [

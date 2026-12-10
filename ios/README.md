@@ -1845,6 +1845,22 @@ build uses it), the deferred removal of fixture stores (it acts only on WebKit's
   `ui_records_withheld`, `reviewer_step_unproven`, `unallowed_issue`,
   `window_unobserved`, or `xctest_unproven`.
 
+On Account failure, `account_unknowns=` lists one provenance token for each
+preceding Account diagnostic field, in order through `first_unmet`. `known`
+means the field has a value. An `unknown` field distinguishes `budget_exhausted`
+(the shared five-second budget), `late_issue` (a strict issue outside the
+isolated query), `query_error` (an invalidated read), or `not_attempted`.
+These post-failure reads do not change the reviewer actions or rescue a failed step.
+
+The optional failure artifact remains exactly two fixed-name PNGs, at most 8 MiB
+per image and 16 MiB of PNG payload per pair, retained for three days. Each
+capture still requires a readable zero secure-field count; the subsequent
+text scan does not inspect pixels. `shot_bytes_class=` reports only a size
+bucket: the larger image for a published pair, the rejected shot for a PNG
+failure, or `unknown` when no usable size was observed. A missing capture,
+empty payload, bad signature and oversized payload have distinct reasons;
+failed staging or upload is `publication_unverified`, not a capture diagnosis.
+
 ## TestFlight
 
 PR builds never sign or upload. `.github/workflows/ios-testflight.yml` is the
