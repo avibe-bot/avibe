@@ -1600,6 +1600,7 @@ class ModelHubRuntimeRouter:
                 "opencode",
                 requested_model,
                 supply_channel="hub",
+                menu_preview=True,
             )
             if resolution.source is None:
                 raise self._no_candidate_error(

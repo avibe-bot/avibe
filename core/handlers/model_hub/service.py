@@ -250,7 +250,7 @@ from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
-from .families import FamilyMenu, source_payload as family_source_payload, record_listing
+from .families import FamilyMenu, accepted_listing, active_rows, source_payload as family_source_payload, record_listing, trial_listing
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
@@ -3396,9 +3396,9 @@ class ModelHubService:
                 discovered,
                 allow_empty=True,
             )
+        proposed = None
         if discovered is not None:
-            # A listing is evidence even when changing retained inventory needs confirmation.
-            await run_owned_in_thread(record_listing, source, discovered)
+            proposed = await run_owned_in_thread(record_listing, source, discovered, observe_only=True)
         listed = next((item for item in previous.sources if item.id == source.id), None)
         if not (
             listed is not None
@@ -3409,15 +3409,18 @@ class ModelHubService:
             # Listing models need not contact the provider. It cannot retire a cooldown,
             # a revoked mark, or a confirmed subscription expiry on the same grant.
             source.state = ModelHubSourceStateConfig(status="standby")
-        removed_hops, interrupted = self._guard_inventory_mutation(
-            previous,
-            updated,
-            source.id,
-            force=force,
-            confirmed_remove_hops=confirmed_remove_hops,
-            confirmed_interruptions=confirmed_interruptions,
-        )
+        with trial_listing(source, proposed if proposed is not None else accepted_listing(source)):
+            removed_hops, interrupted = self._guard_inventory_mutation(
+                previous,
+                updated,
+                source.id,
+                force=force,
+                confirmed_remove_hops=confirmed_remove_hops,
+                confirmed_interruptions=confirmed_interruptions,
+            )
         await self._commit_synced(previous, updated)
+        if proposed is not None:
+            await run_owned_in_thread(record_listing, source, discovered)
         self._record_reasoning_tier_overrides(source, overrides)
         return removed_hops, interrupted
 
@@ -5686,6 +5689,15 @@ class ModelHubService:
                 effective_model_route(previous, backend, menu_model).route_origin,
                 effective_model_route(updated, backend, menu_model).route_origin,
             )
+            if any(
+                source.id == item['source_id']
+                and (member := active_rows(source).get(item['model_id']))
+                and member.family_id == menu_model
+                for source in previous.sources
+            ):
+                # Losing a declared effort is a removal, even if the same Source
+                # still serves another member of the family.
+                return True
             return "manual" in origins or (backend, menu_model, item["source_id"]) not in serving
 
         return [item for item in removed if moved_supply(item)]
@@ -6100,16 +6112,22 @@ class ModelHubService:
                 updated = self._clone_config(previous)
                 source = self._source(updated, source_id)
                 overrides = self._merge_discovered_models(source, discovered)
-                # Registration is a disposable observation even when retained inventory cannot move.
-                await run_owned_in_thread(record_listing, source, discovered)
+                accepted = accepted_listing(current)
+                proposed = await run_owned_in_thread(record_listing, source, discovered, observe_only=True)
                 disowned = (marked or frozenset()) - {
                     canonical_model_id(model.id) for model in discovered
                 }
                 if disowned:
                     _drop_discovered_models(source, disowned)
-                if self._inventory_fingerprint(source) != self._inventory_fingerprint(current):
-                    if not self._moves_supply(previous, updated):
-                        await self._commit_synced(previous, updated)
+                inventory_changed = self._inventory_fingerprint(source) != self._inventory_fingerprint(current)
+                if inventory_changed or (proposed is not None and proposed != accepted):
+                    with trial_listing(source, proposed if proposed is not None else accepted):
+                        moves_supply = self._moves_supply(previous, updated)
+                    if not moves_supply:
+                        if inventory_changed:
+                            await self._commit_synced(previous, updated)
+                        if proposed is not None:
+                            await run_owned_in_thread(record_listing, source, discovered)
                         self._record_reasoning_tier_overrides(source, overrides)
                     else:
                         # A disowned row may leave on its own when the rest of

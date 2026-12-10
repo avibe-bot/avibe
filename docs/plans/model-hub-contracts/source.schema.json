@@ -306,6 +306,10 @@
         }
       }
     },
+    "test_models": {
+      "$ref": "#/properties/models",
+      "description": "Exact transport inventory for Source probes when the displayed models are grouped."
+    },
     "models": {
       "type": "array",
       "items": {

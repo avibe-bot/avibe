@@ -6,6 +6,8 @@ view; invocation consults the exact Source again, never a merged picker ladder.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
@@ -73,8 +75,10 @@ class Member:
 def _load(path, signature):
     doc = json.loads(path.read_text(encoding="utf-8"))
     result = {}
-    for key in ("first_candidate", "latest"):
+    for key in ("first_candidate", "latest", "accepted"):
         item = doc.get(key)
+        if key == "accepted" and key in doc and item is None:
+            result[key] = None
         if item is not None:
             status = item["status"]
             if status not in ("legacy", "unavailable", "complete"):
@@ -83,7 +87,7 @@ def _load(path, signature):
     return result
 
 
-def evidence(source: ModelHubSourceConfig) -> dict:
+def _document(source: ModelHubSourceConfig) -> dict:
     """Read only the active binding's sanitized document; a missing file is pending, not empty."""
     path = _path(source)
     if path is not None:
@@ -95,7 +99,33 @@ def evidence(source: ModelHubSourceConfig) -> dict:
     return {}
 
 
-def record_listing(source: ModelHubSourceConfig, listing) -> None:
+def evidence(source):
+    return {k: v for k, v in _document(source).items() if k != "accepted"}
+
+
+# Only the cloned, proposed Source participates in a mutation's trial inspection.
+# Readers of the previous config (and concurrent launches) keep the committed view.
+_trial = ContextVar("model_hub_family_listing_trial", default=None)
+
+
+def accepted_listing(source):
+    trial = _trial.get()
+    if trial is not None and trial[0] is source:
+        return trial[1]
+    doc = _document(source)
+    return doc.get("accepted", doc.get("latest"))
+
+
+@contextmanager
+def trial_listing(source, proposed):
+    token = _trial.set((source, proposed))
+    try:
+        yield
+    finally:
+        _trial.reset(token)
+
+
+def record_listing(source: ModelHubSourceConfig, listing, *, observe_only=False):
     path = _path(source)
     if path is None:
         return
@@ -110,26 +140,31 @@ def record_listing(source: ModelHubSourceConfig, listing) -> None:
             values["tier_roles"] = getattr(row, "tier_roles", ())
             models.append(Member.parse(values).__dict__)
         latest = {"status": status, "models": models}
-        old = evidence(source)
+        old = _document(source)
         doc = {
             "latest": latest,
             "first_candidate": old.get("first_candidate") or (latest if status != "legacy" else None),
         }
+        if observe_only:
+            accepted = old.get("accepted", old.get("latest"))
+            if accepted != latest:
+                doc["accepted"] = accepted
         if doc != old:
             write_state_document(path, doc)
+        return latest
     except (OSError, ValueError, TypeError):
         logging.getLogger(__name__).warning("Could not retain family listing for %s", source.id)
 
 
 def registration_ids(source):
-    latest = evidence(source).get("latest") or {}
+    latest = accepted_listing(source) or {}
     if latest.get("status") in ("complete", "unavailable"):
         return frozenset(r["id"] for r in latest["models"])
     return None
 
 
 def active_rows(source):
-    latest = evidence(source).get("latest") or {}
+    latest = accepted_listing(source) or {}
     if latest.get("status") not in ("complete", "unavailable"):
         return {}
     ids = {model.id for model in source.models if not model.retired}
@@ -170,6 +205,8 @@ def project_source(source, *, picker=False):
 def source_payload(source):
     payload = project_source(source).to_payload()
     families = {row.family_id for row in active_rows(source).values() if row.family_id and row.family_level}
+    if families:
+        payload["test_models"] = source.to_payload()["models"]
     for row in payload["models"]:
         if row["id"] in families:
             row["family_efforts"] = list(row["reasoning_efforts"])
@@ -195,9 +232,9 @@ class FamilyMenu:
         self.menu_ids = {}
         active = agent.mode == "hub" or admitted_hub
         order = list(agent.sources.order) if active else []
-        # Custom chains can bind Sources outside the automatic supplier order.
-        extra = [h.source_id for r in agent.routes.values() for h in r.hops] if active else []
-        for sid in dict.fromkeys([*order, *extra]):
+        # Only ordered Sources contribute automatic offers. A saved route can still
+        # consult its exact out-of-order owner when translating a legacy selection.
+        for sid in order:
             source = sources.get(sid)
             if source is None or not ModelHubConfig.source_eligible_for_backend(source, backend):
                 continue
@@ -230,12 +267,16 @@ class FamilyMenu:
             # An old exact route (including a manual override or health fallback) is still its owner.
             from .resolver import resolve_model_hub_turn
 
+            owners = dict(self.facts)
+            for source_id in {h.source_id for route in agent.routes.values() for h in route.hops} - set(order):
+                if source_id in sources and config.source_eligible_for_backend(sources[source_id], backend):
+                    owners[source_id] = active_rows(sources[source_id])
             for model in agent.models:
                 if model.id not in self.aliases:
                     continue
                 route = resolve_model_hub_turn(config, backend, model.id, now=now)
                 for sid, target in route.source_model_ids:
-                    member = self.facts.get(sid, {}).get(target)
+                    member = owners.get(sid, {}).get(target)
                     visible = (
                         member.family_id if member and member.family_id and member.selectable != "no" else model.id
                     )
@@ -245,7 +286,7 @@ class FamilyMenu:
                     if route.source
                     else next(iter(route.source_model_ids), (None, None))
                 )
-                actual = self.facts.get(owner[0], {}).get(owner[1])
+                actual = owners.get(owner[0], {}).get(owner[1])
                 if actual and actual.family_id and actual.selectable != "no":
                     self.aliases[model.id] = (actual.family_id, actual.family_level)
                 else:
@@ -329,6 +370,13 @@ class FamilyMenu:
         grouped = {fid for fid in self.levels if fid in base and fid in projected}
         if not grouped:
             return baseline, desired
+
+        if any(base[fid] != projected[fid] for fid in grouped):
+            # A grouped baseline does not carry each member's original metadata.
+            # Never reconstruct it from newer rows and silently win a concurrent edit.
+            from .service import ModelHubError
+
+            raise ModelHubError("backend_model_conflict", status=409)
 
         def expand(seq):
             rows = {}
