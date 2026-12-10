@@ -808,18 +808,71 @@ test('scrolling the strip closes the hover card until the pointer moves onto an 
   expect(denied).toEqual([]);
 });
 
-test('only the Owner sees the Bots strip', async ({ page }) => {
+// #5057: non-owners who can read the instance see the Bots strip and open Bot conversations via
+// roster session_id, while every management surface and owner-only endpoint remains Owner-only.
+test('a member who can read sees the Bots strip and opens a Bot without owner controls or owner-only requests', async ({ page }) => {
   const { denied } = await serveBots(page, 'en', [MAIN, CSO]);
+  const botRequests: string[] = [];
+  const sessionRequests: string[] = [];
+  page.on('request', (request) => {
+    const pathname = new URL(request.url()).pathname;
+    if (pathname === '/api/bots' || pathname.startsWith('/api/bots/')) {
+      botRequests.push(`${request.method()} ${pathname}`);
+    } else if (pathname.startsWith('/api/sessions/')) {
+      sessionRequests.push(`${request.method()} ${pathname}`);
+    }
+  });
+  // Non-owner GET /api/bots rows carry inline agent_status and omit agent_name and owner limit.
+  await page.route('**/api/bots', (route) => route.fulfill({ json: {
+    ok: true,
+    bots: [MAIN, CSO].map((bot) => ({
+      handle: bot.handle,
+      display_name: bot.display_name,
+      avatar: bot.avatar,
+      role: bot.role,
+      session_id: `ses_${bot.handle}`,
+      builtin: bot.handle === 'main',
+      agent_status: bot.running ? 'running' : 'idle',
+    })),
+  } }));
   await page.route('**/api/session', (route) => route.fulfill({ json: {
     remote: true, authenticated: true, authorization_state: 'current', instance_kind: 'organization', instance_role: 'member',
     capabilities: { is_instance_owner: false, can_read_instance: true, can_chat: true, can_use_agents: true },
   } }));
   await page.setViewportSize(DESKTOP);
   await open(page, '/', { lang: 'en' });
+
   const sidebar = sidebarOf(page);
   await expect(sidebar.getByText('Agent OS', { exact: true })).toBeVisible();
-  await expect(sidebar.getByRole('region', { name: 'Bots' })).toHaveCount(0);
-  expect(denied.filter((request) => request.includes('/api/bots'))).toEqual([]);
+  const strip = sidebar.getByRole('region', { name: 'Bots' });
+  await expect(strip).toBeVisible();
+  const slots = strip.locator('[data-bot-handle]');
+  await expect(slots).toHaveCount(2);
+  await expect(slots.nth(0)).toHaveAttribute('data-bot-handle', 'main');
+  await expect(slots.nth(1)).toHaveAttribute('data-bot-handle', 'cso');
+
+  // Management controls stay Owner-only: no Add button, no Edit profile / Remove context menu, no profile dialog.
+  await expect(strip.getByRole('button', { name: 'Add a Bot' })).toHaveCount(0);
+  await expect(strip.getByText('Add', { exact: true })).toHaveCount(0);
+  await strip.getByRole('button', { name: '首席安全官, 2 unread' }).click({ button: 'right' });
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await slots.first().getByRole('button').click({ button: 'right' });
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: /Add a Bot|Edit profile/ })).toHaveCount(0);
+
+  // On /, inline agent_status satisfies the strip without per-session status reads or /api/sessions/main.
+  expect(sessionRequests).toEqual([]);
+
+  // Tapping a Bot opens its conversation via the roster session_id (never GET /api/sessions/main).
+  await slots.first().getByRole('button').click();
+  await expect(page).toHaveURL(/\/chat\/ses_main$/);
+  await expect(page.getByText('The launch checklist is on track.')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: /Add a Bot|Edit profile/ })).toHaveCount(0);
+
+  // Only GET /api/bots is permitted on /api/bots for a non-owner; no owner-only endpoints attempted or denied.
+  expect([...new Set(botRequests)]).toEqual(['GET /api/bots']);
+  expect(sessionRequests.filter((request) => request.endsWith('/api/sessions/main'))).toEqual([]);
+  expect(denied).toEqual([]);
 });
 
 // docs/plans/bots.md D13: the server orders the Bots by when the user last wrote to
