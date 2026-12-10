@@ -71,12 +71,44 @@ def failure_components(node, group):
             'body': digest(body), 'position': position}
 
 
+# Both the paired capture and the released-wheel action use --basetemp. Only
+# the side differs; the per-test directory (including its index) must match.
+_TMP_FIXTURE = re.compile(
+    r"\Atmp_path = PosixPath\('/home/runner/work/_temp/"
+    r"(?:run/(?:baseline|candidate)|released/(?:baseline|run))"
+    r"(?=/e2e-tmp/test_[a-z0-9_]+[0-9]'\)\n)"
+)
+_NESTED_FUNCTION = r'<function test_[a-z0-9_]+\.<locals>\.narrowed at '
+_LOCAL_ADDRESS = re.compile(
+    rf'^(?P<prefix>monkeypatch = <_pytest\.monkeypatch\.MonkeyPatch object at |func = <function _await at |'
+    rf'condition = {_NESTED_FUNCTION}|args = (?P<tuple_open>\(){_NESTED_FUNCTION})'
+    r'(?P<address>0x[0-9a-f]{12})(?=>(?(tuple_open),\))$)', re.MULTILINE,
+)
+
+
+def _exact_body(body):
+    fixture = _TMP_FIXTURE.match(body)
+    if not fixture or not re.search(r'\ntests/(?:\w+/)*test_\w+\.py:[1-9][0-9]*: \w+\s*\Z', body):
+        return body
+    # NUL cannot be literal JUnit XML text. Keep capture vs qualification roots
+    # distinct and preserve whether two traceback locals reference the same object.
+    start = fixture[0].rindex('/') + 1
+    body = body[:start] + '\0pytest-side\0' + body[fixture.end():]
+    addresses = {}
+
+    def local(match):
+        index = addresses.setdefault(match['address'], len(addresses))
+        return f"{match['prefix']}\0repr-address:{index}\0"
+
+    return _LOCAL_ADDRESS.sub(local, body)
+
+
 def failure_signature(node):
-    """Use a complete long traceback or fall back to the exact legacy failure."""
+    """Fingerprint a long traceback; leave unrecognized failure details exact."""
     body = node.text or ''
-    fallback = ('exact', digest([node.get('type'), node.get('message'), body]))
     if not body.strip() or len(body) > 128_000:
-        return fallback
+        return 'exact', digest([node.get('type'), node.get('message'), body])
+    fallback = ('exact', digest([node.get('type'), node.get('message'), _exact_body(body)]))
     lines = body.rstrip().splitlines()
     site = re.fullmatch(r'(tests/[\w./-]+\.py:\d+): AssertionError', lines[-1])
     if not site or node.get('type') not in (None, 'AssertionError'):

@@ -1,6 +1,7 @@
 """The released wheel must not lose a passing case when only its engine changes."""
 
 import json
+from pathlib import Path
 import subprocess
 import sys
 from xml.etree import ElementTree as ET
@@ -118,6 +119,81 @@ def test_wire(case):
     candidate['timeline']['samples'][0]['excluded_status'] = 404
     with pytest.raises(q.QualificationError, match=r'test_wire\[timeline\]'):
         q.compare_released_cases(base, run('status', candidate))
+
+
+_RELEASED_PAIRS = Path(__file__).parent / 'fixtures' / 'released_failure_signatures'
+
+
+def test_released_wheel_failure_pairs_match_without_an_identity_exception(tmp_path):
+    """Run 48651950236. Preserve every differing line; omit only suite metadata and
+    unchanged stdlib source excerpts (blank lines keep the original frame positions).
+    """
+    out = tmp_path / 'signatures.json'
+    delta = q.compare_released_cases(_RELEASED_PAIRS/'baseline.xml', _RELEASED_PAIRS/'candidate.xml', diagnostics=out)
+    assert len(delta['ignored']) == 10 and not delta['fixed']
+    rows = json.loads(out.read_text())
+    assert all(row['baseline'] == row['candidate'] for row in rows)
+    modes = [row['baseline'][1:] for row in rows]
+    assert sum(kind == 'exact' for kind, _ in modes) == 4
+    assert modes.count(['sample-times', 'ed3aceb40d0708dd33c1e82f8383e4b380883c07e0165d8f39531763f1960c7c']) == 2
+    assert modes.count(['extra-generated-call-id', '678d9a0ef3a34ecf5698c72657f72985490341109a367da95682a69628550523']) == 4
+
+
+def exact_failure(side, extra=''):
+    node = ET.Element('failure', message='AssertionError: mismatch', type='AssertionError')
+    node.text = (f"tmp_path = PosixPath('/home/runner/work/_temp/released/{side}/e2e-tmp/test_wire0')\n"
+                 "monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x728f671ddc70>\n"
+                 f"{extra}\n>       assert status == 200\nE       AssertionError: mismatch\n\n"
+                 "tests/e2e/test_wire.py:179: AssertionError")
+    return node
+
+
+def test_released_action_work_dirs_match_not_only_the_capture_work_dirs():
+    assert q.failure_signature(exact_failure('baseline')) == q.failure_signature(exact_failure('run'))
+
+
+@pytest.mark.parametrize(('left', 'right'), [
+    ('assert allowed', 'assert denied'),
+    ('assert 503 == 200', 'assert 504 == 200'),
+    ('assert len(items) == 2', 'assert len(items) == 3'),
+    ('tests/test_first.py:41:\n', ''),
+    ("details = {'count': 5}", "details = {'count': 6}"),
+    ('tests/test_first.py:41:', 'tests/test_other.py:41:'),
+    ('assert color == 0xabcdef012345', 'assert color == 0xabcdef012346'),
+    ("tmp_path = PosixPath('/repo/tmp/test_a0')", "tmp_path = PosixPath('/repo/tmp/test_b0')"),
+    ("assert {'t': 1.04}", "assert {'t': 1.03}"),
+    ("assert {'id': 'weather-1796938301292778744-1'}", "assert {'id': 'weather-1796938367948838946-1'}"),
+    ('E   expected <function _await at 0x728f690942c0>', 'E   expected <function _await at 0x71b33b81be20>'),
+])
+def test_exact_failure_keeps_semantic_and_lookalike_text(left, right):
+    assert q.failure_signature(exact_failure('run', left)) != q.failure_signature(exact_failure('run', right))
+
+
+@pytest.mark.parametrize(('old', 'new'), [
+    (':179:', ':180:'),
+    ('/test_wire0', '/test_wire1'),
+    ('<locals>.narrowed at 0x728f67eaa480>,)', '<locals>.narrowed at 0x728f67eaa490>,)'),
+])
+def test_exact_failure_keeps_site_fixture_leaf_and_repeated_object_identity(old, new):
+    same_object = '<function test_wire.<locals>.narrowed at 0x728f67eaa480>'
+    node = exact_failure('run', f'args = ({same_object},)\ncondition = {same_object}')
+    before = q.failure_signature(node)
+    assert old in node.text
+    node.text = node.text.replace(old, new, 1)
+    assert q.failure_signature(node) != before
+
+
+@pytest.mark.parametrize(('attr', 'value'), [('type', 'KeyError'), ('message', 'AssertionError: different')])
+def test_exact_failure_keeps_junit_attributes(attr, value):
+    node = exact_failure('run')
+    before = q.failure_signature(node)
+    node.set(attr, value)
+    assert q.failure_signature(node) != before
+
+
+def test_oversized_exact_failure_keeps_legacy_digest():
+    node = exact_failure('run', 'x' * 128_000)
+    assert q.failure_signature(node) == ('exact', q.digest([node.get('type'), node.get('message'), node.text]))
 
 
 def test_component_diagnostics_localize_without_disclosing_failure_values(tmp_path):
