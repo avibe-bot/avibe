@@ -94,6 +94,7 @@
         "menu_model": { "type": "string", "minLength": 1 },
         "source_id": { "type": "string", "pattern": "^src_[a-z0-9]{8,}$" },
         "model_id": { "type": "string", "minLength": 1 },
+        "family_effort": { "type": ["string", "null"], "description": "When present, the declared selection losing this hop. Null identifies the omitted/default effort." },
         "position": { "type": "integer", "minimum": 1 }
       }
     },

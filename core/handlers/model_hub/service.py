@@ -3570,9 +3570,16 @@ class ModelHubService:
         observed_at = self.now()
         for model in payload["models"]:
             model.setdefault("retired", False)
+        # Evidence belongs to one transport on this credential, never to its display family.
+        for model in payload.get('test_models', payload['models']):
             refused = self._refused_efforts(source, model["id"], observed_at)
             if refused:
                 model["refused_efforts"] = refused
+        for model in payload['models'] if 'test_models' in payload else ():
+            if 'member_ids' not in model:
+                refused = self._refused_efforts(source, model['id'], observed_at)
+                if refused:
+                    model['refused_efforts'] = refused
         payload["adopted_by"] = self._adopted_by(source.id, config)
         if source.protocol == "search":
             payload["trial_pending"] = self.search_reenable_trial_pending(source.id)
@@ -5703,7 +5710,16 @@ class ModelHubService:
                 return True
             return "manual" in origins or (backend, menu_model, item["source_id"]) not in serving
 
-        return [item for item in removed if moved_supply(item)]
+        guarded = [item for item in removed if moved_supply(item)]
+        if any(s.vendor == 'gemini' and s.kind == 'subscription' for s in previous.sources):
+            structural = {(r['backend'], r['menu_model'], r['source_id'], r['model_id']) for r in guarded}
+            for backend in MODEL_HUB_BACKENDS:
+                before = FamilyMenu(previous, backend, display_aliases=False)
+                if before.levels:
+                    after = FamilyMenu(updated, backend, display_aliases=False)
+                    guarded.extend(r for r in before.lost_dispatch_addresses(after)
+                                   if (backend, r['menu_model'], r['source_id'], r['model_id']) not in structural)
+        return guarded
 
     def _guard_inventory_mutation(
         self,

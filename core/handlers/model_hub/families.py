@@ -204,12 +204,19 @@ def project_source(source, *, picker=False):
 
 def source_payload(source):
     payload = project_source(source).to_payload()
-    families = {row.family_id for row in active_rows(source).values() if row.family_id and row.family_level}
+    facts = active_rows(source)
+    families = {row.family_id for row in facts.values() if row.family_id and row.family_level}
     if families:
         payload["test_models"] = source.to_payload()["models"]
     for row in payload["models"]:
-        if row["id"] in families:
+        if row["id"] in families and not row.get("retired"):
             row["family_efforts"] = list(row["reasoning_efforts"])
+            row["member_ids"] = [
+                m.id
+                for m in source.models
+                if not m.retired
+                and ((fact.family_id if (fact := facts.get(m.id)) and fact.family_id else m.id) == row["id"])
+            ]
     return payload
 
 
@@ -291,6 +298,32 @@ class FamilyMenu:
                     self.aliases[model.id] = (actual.family_id, actual.family_level)
                 else:
                     self.aliases.pop(model.id, None)
+
+    def lost_dispatch_addresses(self, updated):
+        """Membership alone cannot distinguish a retained hop whose level or default changed."""
+        for family, levels in self.levels.items():
+            for effort in [None, *levels]:
+                before = self.route(self.config, self.backend, family, effort)
+                if not before:
+                    continue
+                after = updated.route(updated.config, self.backend, family, effort)
+                if after is None:
+                    # Without a declaration the resolver can still serve a literal/manual route.
+                    from .resolver import resolve_model_hub_turn
+
+                    remaining = set(resolve_model_hub_turn(updated.config, self.backend, family).source_model_ids)
+                else:
+                    remaining = {(h.source_id, h.model_id) for h in after}
+                for position, hop in enumerate(before, 1):
+                    if (hop.source_id, hop.model_id) not in remaining:
+                        yield dict(
+                            backend=self.backend,
+                            menu_model=family,
+                            source_id=hop.source_id,
+                            model_id=hop.model_id,
+                            position=position,
+                            family_effort=effort,
+                        )
 
     def suppliers(self, family):
         sources = {s.id: s for s in self.config.sources}

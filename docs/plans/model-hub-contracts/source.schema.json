@@ -427,6 +427,11 @@
             ],
             "description": "manual = custom model entry (spec §5 frame 08)"
           },
+          "member_ids": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1},
+            "description": "Exact members represented by this display row on this Source; capability evidence and clear operations use these transport identities."
+          },
           "family_efforts": {
             "type": "array", "minItems": 1, "uniqueItems": true,
             "items": {"type": "string", "minLength": 1},

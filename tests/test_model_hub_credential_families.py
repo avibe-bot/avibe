@@ -140,7 +140,13 @@ async def test_turn_selects_on_exact_source_after_refresh_rotation_and_withdrawa
     await attempt(family, "high", None)
     await attempt("opaque-a", None, (first, "opaque-a"))
     rows[sources[0].credential_ref] = Listing([Row("opaque-a")])
-    await service.refresh_source(first)
+    with pytest.raises(ModelHubError) as withdrawal:
+        await service.refresh_source(first)
+    assert withdrawal.value.code == 'source_model_in_route_chain'
+    await attempt(family, 'low', (first, 'opaque-a'))
+    plan = withdrawal.value.data
+    await service.refresh_source(first, force=True, confirmed_remove_hops=plan['would_remove_hops'],
+                                 confirmed_interruptions=plan['would_interrupt'])
     assert [m["id"] for m in service.list_sources()[0]["models"]] == ["opaque-a"]
     await attempt(family, "low", None)
 
