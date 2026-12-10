@@ -250,6 +250,7 @@ from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
+from .member_declarations import annotate_source, display_candidates, member_metadata, record_listing, route_metadata
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
@@ -2796,7 +2797,7 @@ class ModelHubService:
         source: ModelHubSourceConfig,
         *,
         start_engine: bool = True,
-    ) -> list[DiscoveredModel]:
+    ) -> Collection[DiscoveredModel]:
         if source.protocol == "search":
             return []
         if not source.credential_ref:
@@ -2805,17 +2806,9 @@ class ModelHubService:
                 for model in source.models
                 if not model.retired
             ]
-        return list(
-            await self._engine_call(
-                self.adapter.discover_models(
-                    source.vendor,
-                    source.protocol,
-                    source.base_url,
-                    source.credential_ref,
-                    start_engine=start_engine,
-                )
-            )
-        )
+        return await self._engine_call(self.adapter.discover_models(
+            source.vendor, source.protocol, source.base_url, source.credential_ref, start_engine=start_engine,
+        ))
 
     async def _check_api_key_models(
         self, source: ModelHubSourceConfig, *, secret: str | None = None,
@@ -3405,6 +3398,8 @@ class ModelHubService:
             confirmed_interruptions=confirmed_interruptions,
         )
         await self._commit_synced(previous, updated)
+        if discovered is not None:
+            await run_owned_in_thread(record_listing, source, discovered)
         self._record_reasoning_tier_overrides(source, overrides)
         return removed_hops, interrupted
 
@@ -3550,7 +3545,7 @@ class ModelHubService:
         source: ModelHubSourceConfig,
         config: ModelHubConfig | None = None,
     ) -> dict:
-        payload = source.to_payload()
+        payload = annotate_source(source, source.to_payload())
         observed_at = self.now()
         for model in payload["models"]:
             model.setdefault("retired", False)
@@ -3579,6 +3574,8 @@ class ModelHubService:
 
     def _source_creation_result(self, source: dict) -> dict:
         source = dict(source)
+        if source.get('vendor') == 'gemini' and source.get('kind') == 'subscription':
+            annotate_source(ModelHubSourceConfig.from_payload(source), source)
         for model in source["models"]:
             model.setdefault("retired", False)
         source = {
@@ -3668,7 +3665,7 @@ class ModelHubService:
                         )
                 account_label: str | None = None
                 state = ModelHubSourceStateConfig(status="standby")
-                discovered: list[DiscoveredModel] | None
+                discovered: Collection[DiscoveredModel] | None
                 if channel == "hub":
                     rollback_credential_ref = cast(str, flow.credential_ref)
                     observation = await self._observe_provisioned_credential(
@@ -3685,7 +3682,7 @@ class ModelHubService:
                     if protocol is None:
                         raise ModelHubError("discovery_failed")
                     if observation.discovery is ObservationDiscovery.SUCCEEDED:
-                        discovered = list(observation.models)
+                        discovered = observation.models
                     elif observation.discovery is ObservationDiscovery.FAILED:
                         discovered = None
                         state = ModelHubSourceStateConfig(
@@ -3798,6 +3795,8 @@ class ModelHubService:
                     display_name_defaulted=display_name_defaulted,
                 )
                 persisted = True
+                if discovered is not None:
+                    await run_owned_in_thread(record_listing, source, discovered)
                 try:
                     self.oauth_flows.complete(oauth_ref)
                 except (KeyError, OSError):
@@ -4089,6 +4088,7 @@ class ModelHubService:
                     old_revocation_recorded = True
                 await self._commit_synced(previous, config)
                 committed = True
+                await run_owned_in_thread(record_listing, source, discovered)
                 self.quota.forget(source.id)
                 self._record_reasoning_tier_overrides(source, overrides)
                 self._complete_reauth_flow(
@@ -6075,6 +6075,7 @@ class ModelHubService:
                 marked = marks.get(basis[0])
                 updated = self._clone_config(previous)
                 source = self._source(updated, source_id)
+                await run_owned_in_thread(record_listing, source, discovered)
                 overrides = self._merge_discovered_models(source, discovered)
                 disowned = (marked or frozenset()) - {
                     canonical_model_id(model.id) for model in discovered
@@ -6516,11 +6517,15 @@ class ModelHubService:
         config = self.store.load()
         agent = config.agents[backend]
         rows = self._catalog_models_payload(agent)
-        if registered is not None and agent.mode == "hub":
+        if agent.mode == "hub":
             config = registered_picker_config(config, registered)
-            for row in rows:
-                route = resolve_model_hub_turn(config, cast(BackendName, backend), row["id"])
-                row["routeable"] = self._picker_row_offered(row, route)
+            declarations = {s.id: member_metadata(s) for s in config.sources}
+            if registered is not None or any(declarations.values()):
+                for row in rows:
+                    route = resolve_model_hub_turn(config, cast(BackendName, backend), row["id"])
+                    if registered is not None:
+                        row["routeable"] = self._picker_row_offered(row, route)
+                    row.update(route_metadata(route, declarations))
         return rows
 
     def _agent_payload(
@@ -6584,9 +6589,12 @@ class ModelHubService:
             if fast_catalog is not None
         }
         # Only Hub turns reach the evidence; a Direct Agent's menu is the backend's own.
+        declarations = {s.id: member_metadata(s) for s in config.sources if agent.mode == 'hub'}
+        row_facts = {mid: route_metadata(res, declarations) for mid, res in model_resolutions.items()}
         effort_menus = {
             model.id: (
-                self._effort_menu(backend, model, model_resolutions[model.id], now)
+                self._effort_menu(backend, replace(model, reasoning_efforts=row_facts[model.id]['family_efforts'])
+                                  if 'family_efforts' in row_facts[model.id] else model, model_resolutions[model.id], now)
                 if agent.mode == "hub"
                 else {"omitted": [], "not_on": {}}
             )
@@ -6690,6 +6698,7 @@ class ModelHubService:
             "catalog_models": [
                 {
                     **model,
+                    **row_facts[model['id']],
                     "routeable": (
                         self._picker_row_offered(model, model_resolutions[model["id"]])
                         if registered is not None and agent.mode == "hub" else model["routeable"]
@@ -6978,6 +6987,9 @@ class ModelHubService:
                 }
             )
         result = {"builtin": builtin, "providers": providers, "in_list": in_list}
+        if agent.mode == 'hub':
+            display_candidates(result, config, backend)
+            providers = result['providers']
         if backend == "vibey":
             from .new_model_hint import since_first_listing
 
@@ -8531,8 +8543,8 @@ class ModelHubService:
         for item in payload:
             # A caller may echo the candidate projection. Provenance describes
             # the lookup, not the stored backend row (which keeps models_dev_id).
-            if isinstance(item, dict) and "match_kind" in item:
-                item = {key: value for key, value in item.items() if key != "match_kind"}
+            if isinstance(item, dict):
+                item = {k: v for k, v in item.items() if k not in {"match_kind", "family_id", "family_efforts", "family_default", "selectable"}}
             if backend == "claude" and isinstance(item, dict) and item.get("id") == "default":
                 raise ModelHubError("backend_model_id_invalid")
             try:

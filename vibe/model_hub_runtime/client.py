@@ -584,6 +584,10 @@ class EngineClient:
             timeout=timeout,
         )
 
+    def credential_models_v8(self, name: str, *, timeout: float) -> dict[str, Any]:
+        return self._request_json('GET', '/v8/management/credentials/models', query={'name': name},
+                                  headers={'X-Management-Key': self.connection.management_key}, timeout=timeout)
+
     def credential_inventory_v8(self) -> dict[str, Any]:
         """A status read, separate from v0's frozen auth-files and OAuth flow fingerprints."""
         return self._request_json(
@@ -1222,6 +1226,11 @@ class EngineClient:
             try:
                 with tempfile.SpooledTemporaryFile(max_size=_PRELUDE_MEMORY_BYTES) as response_body:
                     _copy_sync_response(exc, response_body, deadline=deadline)
+                    response_body.seek(0)
+                    if (path == '/v8/management/credentials/models' and exc.code == 404
+                            and response_body.read(32).strip() == b'404 page not found'):
+                        # Gin's unregistered route, not a registered handler's missing credential.
+                        raise EngineClientError('unsupported credential models route', status_code=404, error_code='unsupported_route')
                     response_body.seek(0)
                     error_type, error_code, error_candidates = _project_before_deadline(
                         response_body,

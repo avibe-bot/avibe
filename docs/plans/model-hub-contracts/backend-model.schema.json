@@ -91,6 +91,10 @@
       "type": "boolean",
       "description": "Server-derived picker eligibility. A backend-owned selector is not a route key. A retained Hub catalog row whose effective route has no supplying hop is not a model choice; the saved row and any pin remain intact."
     },
+    "family_id": {"type": "string", "minLength": 1, "readOnly": true, "description": "Display identity only. All actions use the exact member id."},
+    "family_default": {"const": true, "readOnly": true},
+    "selectable": {"const": "no", "readOnly": true},
+    "family_efforts": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "uniqueItems": true, "readOnly": true},
     "effort_menu": {
       "type": "object",
       "description": "Server-derived on Agent reads, accepted and dropped on write like locked and routeable. Which of reasoning_efforts routing refuses now, in the values the menu offers (capability model §3.4): omitted when every hop the route would try or wait for has negative evidence for the token the backend sends for it, so a request there would end in effort_unsupported; not_on names the Sources of the hops that refuse a tier the others accept. Empty for an Agent in Direct mode.",

@@ -372,10 +372,15 @@ class ObservationDiscovery(str, Enum):
 
 @dataclass(frozen=True)
 class DiscoveredModel:
-    """One model inventory row and the only upstream metadata v1 retains."""
+    """A registered transport identity and its credential-scoped declarations."""
 
     id: str
     supported_parameters: tuple[str, ...] | None = None
+    family_id: str | None = None
+    family_level: str | None = None
+    family_default: bool = False
+    tier_roles: tuple[str, ...] = ()
+    selectable: str = 'unknown'
 
 
 @dataclass(frozen=True)
@@ -393,9 +398,10 @@ class ApiKeyModelsCheck:
 class ModelInventory(tuple):
     """A sequence with the admitted engine identity retained for later writes."""
 
-    def __new__(cls, models, *, engine_release: str | None = None):
+    def __new__(cls, models, *, engine_release: str | None = None, family_status: str | None = None):
         result = super().__new__(cls, models)
         result.engine_release = engine_release
+        result.family_status = family_status or getattr(models, 'family_status', None)
         return result
 
 
@@ -550,7 +556,7 @@ def make_source_observation(
             authenticated=authenticated,
             protocol=protocol,
             discovery=discovery,
-            models=tuple(models),
+            models=models if isinstance(models, ModelInventory) else tuple(models),
         )
     )
 

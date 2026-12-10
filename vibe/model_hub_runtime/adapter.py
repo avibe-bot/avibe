@@ -3368,18 +3368,19 @@ class CLIProxyEngineAdapter:
             # Owned and bounded: a cancelled listing (Hub shutdown) returns only
             # once its worker has stopped using the engine, within the
             # controller's runtime-work shutdown grace.
-            payload = await run_owned_in_thread(
-                client.management_request,
-                "GET",
-                "/auth-files/models",
-                query={"name": str(metadata["auth_name"])},
-                timeout=_ENGINE_MODEL_LISTING_TIMEOUT_SECONDS,
-            )
-            prefix = metadata.get("prefix")
-            return _discovered_models(
-                payload,
-                str(prefix) if isinstance(prefix, str) and prefix else None,
-            )
+            name, prefix = str(metadata['auth_name']), metadata.get('prefix')
+            prefix = prefix if isinstance(prefix, str) and prefix else None
+            if normalized_vendor == 'gemini':
+                try:
+                    payload = await run_owned_in_thread(client.credential_models_v8, name, timeout=_ENGINE_MODEL_LISTING_TIMEOUT_SECONDS)
+                except EngineClientError as exc:
+                    if exc.status_code != 404 or exc.error_code != 'unsupported_route':
+                        raise
+                else:
+                    return _discovered_models(payload, prefix, declared_families=True)
+            payload = await run_owned_in_thread(client.management_request, 'GET', '/auth-files/models',
+                                                query={'name': name}, timeout=_ENGINE_MODEL_LISTING_TIMEOUT_SECONDS)
+            return _discovered_models(payload, prefix)
         normalized_base_url = await run_owned_in_thread(
             self.state_store.validate_api_key_target,
             credential_ref,
@@ -3662,7 +3663,7 @@ class CLIProxyEngineAdapter:
                 authenticated=True,
                 protocol=proved_protocol,
                 discovery=discovery,
-                models=tuple(models),
+                models=models,
             )
 
         considered_protocols = frozenset(protocol_order)
@@ -3703,7 +3704,7 @@ class CLIProxyEngineAdapter:
                 authenticated=True,
                 protocol=proved_protocol,
                 discovery=discovery,
-                models=tuple(models),
+                models=models,
             )
 
         answered_protocol = _answered_format(protocol_order, answering_protocols, frozenset(ruled_out_protocols))
@@ -4682,8 +4683,11 @@ def _auth_inventory(client: EngineClient) -> dict[str, _AuthRecord]:
 def _discovered_models(
     payload: Mapping[str, Any],
     prefix: str | None = None,
+    *, declared_families: bool = False,
 ) -> tuple[DiscoveredModel, ...]:
     models = payload.get("models")
+    if declared_families and not isinstance(models, list):
+        raise ModelDiscoveryError('invalid credential listing')
     if not isinstance(models, list):
         return ()
     coalesced: dict[str, tuple[str, ...] | None] = {}
@@ -4729,9 +4733,11 @@ def _discovered_models(
             coalesced[value] = supported_parameters
             continue
         coalesced[value] = tuple(dict.fromkeys(held + supported_parameters))
-    return tuple(
-        DiscoveredModel(id=model_id, supported_parameters=parameters) for model_id, parameters in coalesced.items()
-    )
+    rows = tuple(DiscoveredModel(id=model_id, supported_parameters=parameters) for model_id, parameters in coalesced.items())
+    if declared_families:
+        from .family_listing import decode
+        return decode(payload, prefix, rows)
+    return rows
 
 
 _adapter: CLIProxyEngineAdapter | None = None
