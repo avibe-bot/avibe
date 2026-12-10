@@ -6,6 +6,7 @@ import ast
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -271,8 +272,46 @@ def test_submission_verdict_on_historical_public_reports(run_id, expected):
     assert headers["overall"] == "failed"
     assert rehearsal.submission_verdict(
         steps, password_in_public_output=headers.get("password_in_public_output", ""), cleanup=headers.get("cleanup", ""),
-        preflight=headers.get("password_preflight_result", ""),
+        preflight=headers.get("password_preflight_result", ""), device=headers.get("device"),
+        window_size=(int(headers.get("screen_w", 0)), int(headers.get("screen_h", 0))),
     ) == b"[rehearsal] verdict=" + expected + b"\n"
+
+
+@pytest.mark.parametrize(("status", "wait", "device", "window", "result"), [
+    ("passed", "exited", "iphone-17e", b"", b"counts limit=none"),
+    ("failed", "exited", "iphone-17e", b"", b"fails reason=xctest_unproven"),
+    ("timeout", "timeout", "iphone-17e", b"", b"fails reason=xctest_unproven"),
+    ("passed", "exited", "ipad-a16", b"", b"fails reason=window_unobserved"),
+    ("passed", "exited", "ipad-a16", b"[rehearsal-window] screen_w=375 screen_h=667\n", b"counts limit=none"),
+])
+def test_submission_verdict_requires_xctest_and_ipad_evidence(tmp_path, status, wait, device, window, result):
+    (tmp_path / "raw-rehearsal.log").write_bytes(window + b"".join(CANDIDATES))
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    frame = rehearsal.render_report(tmp_path, "success", status, wait, device, submission=True)
+    assert frame.splitlines()[0] == b"[rehearsal] verdict=" + result
+
+
+ACCOUNT_SNAPSHOT = (
+    " switch_instance_exists=false switch_instance_hittable=unknown avatar_exists=true avatar_hittable=false"
+    " account_sheet_open=false entry_exists=false entry_hittable=unknown entry_enabled=unknown entry_in_window=unknown"
+    " window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=switch_instance"
+)
+
+
+@pytest.mark.parametrize(("suffix", "valid"), [
+    (ACCOUNT_SNAPSHOT, True), ("", False),
+    (ACCOUNT_SNAPSHOT.replace("portrait", "upside_down"), False),
+    (ACCOUNT_SNAPSHOT.replace("window_valid_count=1", "window_valid_count=2"), False),
+    (ACCOUNT_SNAPSHOT.removesuffix("switch_instance") + "entry", False),
+    (ACCOUNT_SNAPSHOT.replace("entry_exists=false", "entry_exists=private"), False),
+])
+def test_account_failure_parser_requires_bounded_snapshot(suffix, valid):
+    row = _step_row("account_and_data", "failed", "not_hittable", suffix)
+    records, withheld = rehearsal.read_steps(io.BytesIO(row))
+    assert bool(records) is valid
+    assert bool(withheld) is not valid
+    if valid:
+        assert records["account_and_data"][3] == suffix
 
 
 @pytest.mark.parametrize("detail", ("unavailable", "consent_state_unproven", "consent_granted"))

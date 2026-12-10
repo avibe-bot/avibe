@@ -1410,6 +1410,188 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(RehearsalPortraitWindow.normalize(width: .nan, height: 844.0) == nil)
         precondition(RehearsalPortraitWindow.normalize(width: 390.0, height: .infinity) == nil)
 
+        // 17. Launch portrait window selector (`app.frame` first, then bounded `app.windows`
+        //     enumeration, strict-issue stop, valid-frame preservation) and `account_and_data`
+        //     failure diagnostics (rectangle intersection, orientation, stage-based `first_unmet`,
+        //     wire format, and presence guards).
+        // 17a. `app.frame` valid portrait returns immediately without touching `app.windows`.
+        var loadWindowsCalls = 0
+        var readWindowCalls = 0
+        let fromAppFrame = RehearsalPortraitWindow.selectLaunchWindow(
+            readAppFrame: { .frame(width: 390, height: 844) },
+            loadWindows: { loadWindowsCalls += 1; return .loaded(2) },
+            readWindowAt: { _ in readWindowCalls += 1; return .frame(width: 375, height: 667) },
+            hasTime: { true }
+        )
+        precondition(fromAppFrame == .measured(RehearsalPortraitWindow(width: 390, height: 844)))
+        precondition(loadWindowsCalls == 0 && readWindowCalls == 0)
+
+        // 17b. Strict issue on `app.frame` stops immediately without touching `app.windows`.
+        let strictOnAppFrame = RehearsalPortraitWindow.selectLaunchWindow(
+            readAppFrame: { .strictIssue },
+            loadWindows: { loadWindowsCalls += 1; return .loaded(1) },
+            readWindowAt: { _ in readWindowCalls += 1; return .frame(width: 390, height: 844) },
+            hasTime: { true }
+        )
+        precondition(strictOnAppFrame == .stoppedByStrictIssue)
+        precondition(loadWindowsCalls == 0 && readWindowCalls == 0)
+
+        // 17c. Invalid/landscape `app.frame` falls back to `app.windows`, skips invalid/transient
+        //      window 0, preserves valid portrait window 1 without querying window 2.
+        var visitedIndices: [Int] = []
+        let fallbackWin1 = RehearsalPortraitWindow.selectLaunchWindow(
+            readAppFrame: { .frame(width: 1024, height: 768) },
+            loadWindows: { loadWindowsCalls += 1; return .loaded(3) },
+            readWindowAt: { idx in
+                visitedIndices.append(idx)
+                if idx == 0 { return .frame(width: 0, height: 0) }
+                if idx == 1 { return .frame(width: 375, height: 667) }
+                return .strictIssue
+            },
+            hasTime: { true }
+        )
+        precondition(fallbackWin1 == .measured(RehearsalPortraitWindow(width: 375, height: 667)))
+        precondition(visitedIndices == [0, 1])
+
+        // 17d. Transient AX issue on `app.frame` and window 0 continues to valid window 1.
+        visitedIndices = []
+        let transientThenValid = RehearsalPortraitWindow.selectLaunchWindow(
+            readAppFrame: { .transientAXIssue },
+            loadWindows: { .loaded(2) },
+            readWindowAt: { idx in
+                visitedIndices.append(idx)
+                return idx == 0 ? .transientAXIssue : .frame(width: 440, height: 956)
+            },
+            hasTime: { true }
+        )
+        precondition(transientThenValid == .measured(RehearsalPortraitWindow(width: 440, height: 956)))
+        precondition(visitedIndices == [0, 1])
+
+        // 17e. Strict issue on window 0 stops immediately without reading window 1.
+        visitedIndices = []
+        let strictOnWin0 = RehearsalPortraitWindow.selectLaunchWindow(
+            readAppFrame: { .frame(width: 0, height: 0) },
+            loadWindows: { .loaded(2) },
+            readWindowAt: { idx in
+                visitedIndices.append(idx)
+                return idx == 0 ? .strictIssue : .frame(width: 390, height: 844)
+            },
+            hasTime: { true }
+        )
+        precondition(strictOnWin0 == .stoppedByStrictIssue && visitedIndices == [0])
+
+        // 17f. Bounded window enumeration cap (`maxWindowEnumeration == 8`) never reads index >= 8.
+        visitedIndices = []
+        let capped = RehearsalPortraitWindow.selectLaunchWindow(
+            readAppFrame: { .missing },
+            loadWindows: { .loaded(20) },
+            readWindowAt: { idx in
+                visitedIndices.append(idx)
+                return .frame(width: 800, height: 600)
+            },
+            hasTime: { true }
+        )
+        precondition(capped == .notReady && visitedIndices.count == RehearsalPortraitWindow.maxWindowEnumeration)
+
+        // 17g. Expired deadline stops cleanly as `.notReady`.
+        let expired = RehearsalPortraitWindow.selectLaunchWindow(
+            readAppFrame: { .frame(width: 390, height: 844) },
+            loadWindows: { .loaded(1) },
+            readWindowAt: { _ in .frame(width: 390, height: 844) },
+            hasTime: { false }
+        )
+        precondition(expired == .notReady)
+
+        // 17h. Pure rectangle intersection (`entry_in_window`) and orientation derivation.
+        precondition(RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: 16, elementMinY: 54, elementWidth: 44, elementHeight: 44,
+            windowMinX: 0, windowMinY: 0, windowWidth: 390, windowHeight: 844
+        ) == .true)
+        precondition(RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: 370, elementMinY: 54, elementWidth: 44, elementHeight: 44,
+            windowMinX: 0, windowMinY: 0, windowWidth: 390, windowHeight: 844
+        ) == .true)
+        // Edge-touching zero-area overlap and completely offscreen -> `.false`.
+        precondition(RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: 390, elementMinY: 54, elementWidth: 44, elementHeight: 44,
+            windowMinX: 0, windowMinY: 0, windowWidth: 390, windowHeight: 844
+        ) == .false)
+        precondition(RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: 16, elementMinY: -60, elementWidth: 44, elementHeight: 44,
+            windowMinX: 0, windowMinY: 0, windowWidth: 390, windowHeight: 844
+        ) == .false)
+        // Empty, negative, or non-finite rect -> `.unknown`.
+        precondition(RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: 16, elementMinY: 54, elementWidth: 0, elementHeight: 44,
+            windowMinX: 0, windowMinY: 0, windowWidth: 390, windowHeight: 844
+        ) == .unknown)
+        precondition(RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: 16, elementMinY: 54, elementWidth: 44, elementHeight: 44,
+            windowMinX: 0, windowMinY: 0, windowWidth: 0, windowHeight: 844
+        ) == .unknown)
+        precondition(RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: .nan, elementMinY: 54, elementWidth: 44, elementHeight: 44,
+            windowMinX: 0, windowMinY: 0, windowWidth: 390, windowHeight: 844
+        ) == .unknown)
+
+        precondition(RehearsalScreenOrientation.fromFrame(width: 390, height: 844) == .portrait)
+        precondition(RehearsalScreenOrientation.fromFrame(width: 844, height: 390) == .landscape)
+        precondition(RehearsalScreenOrientation.fromFrame(width: 500, height: 500) == .unknown)
+        precondition(RehearsalScreenOrientation.fromFrame(width: 0, height: 844) == .unknown)
+        precondition(RehearsalScreenOrientation.fromFrame(width: .infinity, height: 844) == .unknown)
+
+        // 17i. Stage-based `resolveFirstUnmet` never misattributes late failures to earlier gates.
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .switchInstance, accountSheetOpen: .false) == .switchInstance)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .avatar, accountSheetOpen: .false) == .avatar)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .accountSheetRow, accountSheetOpen: .false) == .accountSheet)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .accountSheetRow, accountSheetOpen: .true) == .entry)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .accountSheetRow, accountSheetOpen: .unknown) == .unknown)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .privacyConfirm, accountSheetOpen: .true) == .entry)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .strictIssue, accountSheetOpen: .false) == .unknown)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(stage: .unknown, accountSheetOpen: .true) == .unknown)
+
+        // 17j. `account_and_data` wire format, fallback, and presence guards.
+        let acctFailDiag = RehearsalAccountAndDataDiagnostic(
+            switchInstanceExists: .true,
+            switchInstanceHittable: .false,
+            avatarExists: .true,
+            avatarHittable: .true,
+            accountSheetOpen: .false,
+            entryExists: .true,
+            entryHittable: .false,
+            entryEnabled: .true,
+            entryInWindow: .false,
+            windowCount: 1,
+            windowValidCount: 1,
+            sheetPresent: .false,
+            keyboardUp: .false,
+            orientation: .portrait,
+            firstUnmet: .switchInstance
+        )
+        let acctFailLine = RehearsalRecordFormatter.formatRecord(
+            step: .accountAndData, result: .failed, ms: 16_800, detail: .notHittable,
+            accountAndDataDiagnostic: acctFailDiag, issuesBefore: 1
+        )
+        precondition(
+            acctFailLine == "[rehearsal] step=account_and_data result=failed ms=16800 detail=not_hittable switch_instance_exists=true switch_instance_hittable=false avatar_exists=true avatar_hittable=true account_sheet_open=false entry_exists=true entry_hittable=false entry_enabled=true entry_in_window=false window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=switch_instance issues_before=1",
+            acctFailLine
+        )
+        let acctFallbackTestIssue = RehearsalRecordFormatter.formatRecord(
+            step: .accountAndData, result: .failed, ms: 10, detail: .testIssue,
+            accountAndDataDiagnostic: nil, stepIssue: defaultStepDiag, issuesBefore: 1
+        )
+        precondition(
+            acctFallbackTestIssue.contains(" issue_first_phase=step_body switch_instance_exists=unknown switch_instance_hittable=unknown avatar_exists=unknown avatar_hittable=unknown account_sheet_open=unknown entry_exists=unknown entry_hittable=unknown entry_enabled=unknown entry_in_window=unknown window_count=unknown window_valid_count=unknown sheet_present=unknown keyboard_up=unknown orientation=unknown first_unmet=unknown issues_before=1"),
+            acctFallbackTestIssue
+        )
+        for (res, det) in [(RehearsalResult.passed, RehearsalDetail.ok), (.skipped, .afterFailure)] {
+            let cleanLine = RehearsalRecordFormatter.formatRecord(
+                step: .accountAndData, result: res, ms: 10, detail: det,
+                accountAndDataDiagnostic: acctFailDiag, issuesBefore: 1
+            )
+            precondition(!cleanLine.contains("switch_instance_exists=") && !cleanLine.contains("entry_exists=") && !cleanLine.contains("first_unmet="), cleanLine)
+        }
+
         print("bilingual-predicates=ok")
     }
 }

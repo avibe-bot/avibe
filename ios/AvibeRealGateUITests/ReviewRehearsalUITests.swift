@@ -2390,6 +2390,158 @@ struct RehearsalSendMessageDiagnostic: Equatable {
 
 /// Authoritative production `[rehearsal]` step-record formatter called directly by
 /// `ReviewRehearsalUITests.step(...)` and by the standalone Swift fixture generator.
+enum RehearsalScreenOrientation: String, CaseIterable, Equatable {
+    case portrait
+    case landscape
+    case unknown
+
+    /// Derives orientation strictly from a valid finite non-empty App/window AX frame
+    /// (never from `UIScreen`, outer iPad bounds, or `XCUIDevice.orientation`).
+    static func fromFrame(width: Double, height: Double) -> RehearsalScreenOrientation {
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return .unknown }
+        if width < height { return .portrait }
+        if width > height { return .landscape }
+        return .unknown
+    }
+}
+
+/// Real failure stage inside `step(.accountAndData)` so `first_unmet` reflects the actual unmet
+/// gate at failure time rather than inferring an earlier gate from post-failure reads.
+enum RehearsalAccountFailureStage: Equatable {
+    case switchInstance
+    case avatar
+    case accountSheetRow
+    case privacyConfirm
+    case strictIssue
+    case unknown
+}
+
+/// Closed `first_unmet` token for failed `account_and_data` records.
+enum RehearsalAccountEntryFirstUnmet: String, CaseIterable, Equatable {
+    case switchInstance = "switch_instance"
+    case avatar
+    case accountSheet = "account_sheet"
+    case entry
+    case unknown
+}
+
+/// Closed diagnostic group emitted ONLY on `step=account_and_data result=failed`
+/// (`not_hittable`, `not_found`, and `test_issue`, immediately after `detail=...` or
+/// `stepIssue` and before any optional `issues_before=...`). Never prints coordinates or raw text.
+struct RehearsalAccountAndDataDiagnostic: Equatable {
+    let switchInstanceExists: RehearsalTriState
+    let switchInstanceHittable: RehearsalTriState
+    let avatarExists: RehearsalTriState
+    let avatarHittable: RehearsalTriState
+    let accountSheetOpen: RehearsalTriState
+    let entryExists: RehearsalTriState
+    let entryHittable: RehearsalTriState
+    let entryEnabled: RehearsalTriState
+    let entryInWindow: RehearsalTriState
+    let windowCount: Int?
+    let windowValidCount: Int?
+    let sheetPresent: RehearsalTriState
+    let keyboardUp: RehearsalTriState
+    let orientation: RehearsalScreenOrientation
+    let firstUnmet: RehearsalAccountEntryFirstUnmet
+
+    static let allUnknown = RehearsalAccountAndDataDiagnostic(
+        switchInstanceExists: .unknown,
+        switchInstanceHittable: .unknown,
+        avatarExists: .unknown,
+        avatarHittable: .unknown,
+        accountSheetOpen: .unknown,
+        entryExists: .unknown,
+        entryHittable: .unknown,
+        entryEnabled: .unknown,
+        entryInWindow: .unknown,
+        windowCount: nil,
+        windowValidCount: nil,
+        sheetPresent: .unknown,
+        keyboardUp: .unknown,
+        orientation: .unknown,
+        firstUnmet: .unknown
+    )
+
+    static func formatCount(_ count: Int?) -> String {
+        guard let count, count >= 0 else { return "unknown" }
+        return "\(min(9, count))"
+    }
+
+    /// Pure boolean intersection of valid finite non-empty element and reference window frames.
+    /// Returns `.unknown` whenever either rect is missing, non-finite, or empty (`<= 0`).
+    static func frameIntersectsWindow(
+        elementMinX: Double,
+        elementMinY: Double,
+        elementWidth: Double,
+        elementHeight: Double,
+        windowMinX: Double,
+        windowMinY: Double,
+        windowWidth: Double,
+        windowHeight: Double
+    ) -> RehearsalTriState {
+        guard elementMinX.isFinite, elementMinY.isFinite,
+              elementWidth.isFinite, elementHeight.isFinite,
+              elementWidth > 0, elementHeight > 0,
+              windowMinX.isFinite, windowMinY.isFinite,
+              windowWidth.isFinite, windowHeight.isFinite,
+              windowWidth > 0, windowHeight > 0 else {
+            return .unknown
+        }
+        let overlapMinX = max(elementMinX, windowMinX)
+        let overlapMaxX = min(elementMinX + elementWidth, windowMinX + windowWidth)
+        let overlapMinY = max(elementMinY, windowMinY)
+        let overlapMaxY = min(elementMinY + elementHeight, windowMinY + windowHeight)
+        return (overlapMaxX > overlapMinX && overlapMaxY > overlapMinY) ? .true : .false
+    }
+
+    /// Maps the actual failure stage (plus independent `account_sheet_open` evidence when failing
+    /// on the post-tap `"Account and data"` row) to `first_unmet`. Never attributes a later failure
+    /// back to an earlier pre-sheet gate, and returns `.unknown` whenever evidence is insufficient.
+    static func resolveFirstUnmet(
+        stage: RehearsalAccountFailureStage,
+        accountSheetOpen: RehearsalTriState
+    ) -> RehearsalAccountEntryFirstUnmet {
+        switch stage {
+        case .switchInstance:
+            return .switchInstance
+        case .avatar:
+            return .avatar
+        case .accountSheetRow:
+            switch accountSheetOpen {
+            case .false:
+                return .accountSheet
+            case .true:
+                return .entry
+            case .unknown:
+                return .unknown
+            }
+        case .privacyConfirm:
+            return .entry
+        case .strictIssue, .unknown:
+            return .unknown
+        }
+    }
+
+    var suffix: String {
+        " switch_instance_exists=\(switchInstanceExists.rawValue)"
+            + " switch_instance_hittable=\(switchInstanceHittable.rawValue)"
+            + " avatar_exists=\(avatarExists.rawValue)"
+            + " avatar_hittable=\(avatarHittable.rawValue)"
+            + " account_sheet_open=\(accountSheetOpen.rawValue)"
+            + " entry_exists=\(entryExists.rawValue)"
+            + " entry_hittable=\(entryHittable.rawValue)"
+            + " entry_enabled=\(entryEnabled.rawValue)"
+            + " entry_in_window=\(entryInWindow.rawValue)"
+            + " window_count=\(Self.formatCount(windowCount))"
+            + " window_valid_count=\(Self.formatCount(windowValidCount))"
+            + " sheet_present=\(sheetPresent.rawValue)"
+            + " keyboard_up=\(keyboardUp.rawValue)"
+            + " orientation=\(orientation.rawValue)"
+            + " first_unmet=\(firstUnmet.rawValue)"
+    }
+}
+
 enum RehearsalRecordFormatter {
     static let maxMilliseconds = 999_999
     static let maxAXIssues = 99
@@ -2440,6 +2592,7 @@ enum RehearsalRecordFormatter {
         openConversationDiagnostic: RehearsalOpenConversationDiagnostic? = nil,
         sendMessageDiagnostic: RehearsalSendMessageDiagnostic? = nil,
         sendComposerEmptyBy: RehearsalComposerEmptyBy? = nil,
+        accountAndDataDiagnostic: RehearsalAccountAndDataDiagnostic? = nil,
         stepIssue: RehearsalStepIssueDiagnostic? = nil,
         agentBubble: RehearsalAgentBubble? = nil,
         issuesBefore: Int? = nil
@@ -2458,6 +2611,10 @@ enum RehearsalRecordFormatter {
                   detail == .noBubble,
                   let sendMessageDiagnostic {
             suffix = sendMessageDiagnostic.suffix
+        } else if step == .accountAndData, result == .failed {
+            let issueSuffix = (detail == .testIssue ? stepIssue?.suffix : nil) ?? ""
+            let effectiveAccountDiag = accountAndDataDiagnostic ?? .allUnknown
+            suffix = issueSuffix + effectiveAccountDiag.suffix
         } else if step != .openInstance, result == .failed, detail == .testIssue {
             let issueSuffix = stepIssue?.suffix ?? ""
             let bubbleSuffix = (step == .agentReply ? agentBubble.map { " agent_bubble=\($0.rawValue)" } : nil) ?? ""
@@ -2487,11 +2644,31 @@ enum RehearsalRecordFormatter {
 /// window measurement, mirroring `SendProbeUITests.measureScreen`: accepts only finite positive
 /// portrait point dimensions in `1...4096` with `width < height` after `Double.rounded()`.
 struct RehearsalPortraitWindow: Equatable {
+    enum ProbeStepResult: Equatable {
+        case frame(width: Double, height: Double)
+        case missing
+        case transientAXIssue
+        case strictIssue
+    }
+
+    enum WindowListResult: Equatable {
+        case loaded(Int)
+        case transientAXIssue
+        case strictIssue
+    }
+
+    enum SelectionOutcome: Equatable {
+        case measured(RehearsalPortraitWindow)
+        case notReady
+        case stoppedByStrictIssue
+    }
+
     let width: Int
     let height: Int
 
     static let minDimension = 1
     static let maxDimension = 4096
+    static let maxWindowEnumeration = 8
 
     static func normalize(width rawWidth: Double, height rawHeight: Double) -> RehearsalPortraitWindow? {
         guard rawWidth.isFinite, rawHeight.isFinite else { return nil }
@@ -2504,6 +2681,54 @@ struct RehearsalPortraitWindow: Equatable {
             return nil
         }
         return RehearsalPortraitWindow(width: Int(w), height: Int(h))
+    }
+
+    /// Selects the first valid portrait `1...4096` measurement from the App's own AX geometry:
+    /// samples `app.frame` first, then falls back to bounded enumeration (`<= maxWindowEnumeration`)
+    /// of `app.windows`. Preserves the first valid portrait frame without inspecting later windows,
+    /// distinguishes invalid frames / whitelisted transient AX issues (continue) from strict issues
+    /// (stop immediately), and never uses outer iPad bounds, `UIScreen`, or `XCUIDevice`.
+    static func selectLaunchWindow(
+        readAppFrame: () -> ProbeStepResult,
+        loadWindows: () -> WindowListResult,
+        readWindowAt: (Int) -> ProbeStepResult,
+        hasTime: () -> Bool
+    ) -> SelectionOutcome {
+        guard hasTime() else { return .notReady }
+        switch readAppFrame() {
+        case .strictIssue:
+            return .stoppedByStrictIssue
+        case .frame(let w, let h):
+            if let valid = normalize(width: w, height: h) {
+                return .measured(valid)
+            }
+        case .missing, .transientAXIssue:
+            break
+        }
+        guard hasTime() else { return .notReady }
+        let count: Int
+        switch loadWindows() {
+        case .strictIssue:
+            return .stoppedByStrictIssue
+        case .transientAXIssue:
+            return .notReady
+        case .loaded(let n):
+            count = min(max(0, n), maxWindowEnumeration)
+        }
+        for idx in 0..<count {
+            guard hasTime() else { return .notReady }
+            switch readWindowAt(idx) {
+            case .strictIssue:
+                return .stoppedByStrictIssue
+            case .frame(let w, let h):
+                if let valid = normalize(width: w, height: h) {
+                    return .measured(valid)
+                }
+            case .missing, .transientAXIssue:
+                continue
+            }
+        }
+        return .notReady
     }
 
     var logLine: String {
@@ -3550,25 +3775,72 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             return waitForWorkbench(app) && issueCount == baseline ? (.passed, .ok) : (.failed, .wrongLanding)
         }
-        step(.accountAndData) {
+        var accountAndDataDiag: RehearsalAccountAndDataDiagnostic?
+        step(
+            .accountAndData,
+            accountAndDataDiagnostic: { outcome in
+                guard outcome.0 == .failed else { return nil }
+                return accountAndDataDiag ?? .allUnknown
+            }
+        ) {
             let baseline = activeStepIssueBaseline ?? issueCount
-            guard issueCount == baseline else { return (.failed, .testIssue) }
             let avatar = web.buttons.matching(RehearsalInstancePredicates.accountAvatarLabel).firstMatch
+            let accountContext = web.buttons.matching(RehearsalInstancePredicates.switchInstanceLabel).firstMatch
+            func finishFailed(
+                detail: Detail,
+                stage: RehearsalAccountFailureStage,
+                targetKind: AccountDiagTarget
+            ) -> Outcome {
+                let lockedOutcome: Outcome = issueCount == baseline ? (.failed, detail) : (.failed, .testIssue)
+                let effectiveStage: RehearsalAccountFailureStage = lockedOutcome.1 == .testIssue ? .strictIssue : stage
+                accountAndDataDiag = observeFailedAccountAndData(
+                    stage: effectiveStage,
+                    targetKind: targetKind,
+                    avatar: avatar,
+                    accountContext: accountContext,
+                    in: app
+                )
+                return lockedOutcome
+            }
+            guard issueCount == baseline else {
+                return finishFailed(detail: .testIssue, stage: .strictIssue, targetKind: .avatar)
+            }
             let avatarHittable = hittable(avatar)
-            guard issueCount == baseline else { return (.failed, .testIssue) }
+            guard issueCount == baseline else {
+                return finishFailed(detail: .testIssue, stage: .strictIssue, targetKind: .avatar)
+            }
             if !avatarHittable {
                 _ = tap(web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch, within: 10, baseline: baseline)
-                guard issueCount == baseline else { return (.failed, .testIssue) }
+                guard issueCount == baseline else {
+                    return finishFailed(detail: .testIssue, stage: .strictIssue, targetKind: .avatar)
+                }
             }
-            let accountContext = web.buttons.matching(RehearsalInstancePredicates.switchInstanceLabel).firstMatch
-            guard awaitCondition(
+            var lastPreSheetStage: RehearsalAccountFailureStage = .unknown
+            let preSheetReady = awaitCondition(
                 15,
                 abort: { issueCount != baseline },
-                { hittable(accountContext) && issueCount == baseline && hittable(avatar) && issueCount == baseline }
-            ), issueCount == baseline,
-                  tap(avatar, within: 15, baseline: baseline),
-                  issueCount == baseline else {
-                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                {
+                    let contextReady = hittable(accountContext)
+                    guard issueCount == baseline else { return false }
+                    if !contextReady {
+                        lastPreSheetStage = .switchInstance
+                        return false
+                    }
+                    let avatarReady = hittable(avatar)
+                    guard issueCount == baseline else { return false }
+                    if !avatarReady {
+                        lastPreSheetStage = .avatar
+                        return false
+                    }
+                    return true
+                }
+            )
+            guard preSheetReady, issueCount == baseline else {
+                let targetKind: AccountDiagTarget = lastPreSheetStage == .switchInstance ? .switchInstance : .avatar
+                return finishFailed(detail: .notHittable, stage: lastPreSheetStage, targetKind: targetKind)
+            }
+            guard tap(avatar, within: 15, baseline: baseline), issueCount == baseline else {
+                return finishFailed(detail: .notHittable, stage: .avatar, targetKind: .avatar)
             }
             // Scroll the presented `#sheet-account` web view, not the runtime web view behind it.
             let accountSheet = app.webViews.containing(.button, identifier: "Account and data").firstMatch
@@ -3576,12 +3848,16 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             guard issueCount == baseline,
                   tap(row, within: 20, scroll: accountSheet, baseline: baseline),
                   issueCount == baseline else {
-                return issueCount == baseline ? (.failed, .notFound) : (.failed, .testIssue)
+                return finishFailed(detail: .notFound, stage: .accountSheetRow, targetKind: .element(row))
             }
-            return awaitCondition(15, abort: { issueCount != baseline }) {
-                app.buttons["Privacy policy"].firstMatch.exists && issueCount == baseline
-            } && issueCount == baseline
-                ? (.passed, .ok) : (issueCount == baseline ? (.failed, .notFound) : (.failed, .testIssue))
+            let privacyButton = app.buttons["Privacy policy"].firstMatch
+            let privacyConfirmed = awaitCondition(15, abort: { issueCount != baseline }) {
+                privacyButton.exists && issueCount == baseline
+            }
+            guard privacyConfirmed, issueCount == baseline else {
+                return finishFailed(detail: .notFound, stage: .privacyConfirm, targetKind: .element(privacyButton))
+            }
+            return (.passed, .ok)
         }
         step(.privacyPolicy) {
             let baseline = activeStepIssueBaseline ?? issueCount
@@ -3633,6 +3909,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         openConversationDiagnostic: (Outcome) -> OpenConversationDiagnostic? = { _ in nil },
         sendMessageDiagnostic: (Outcome) -> RehearsalSendMessageDiagnostic? = { _ in nil },
         sendComposerEmptyBy: (Outcome) -> RehearsalComposerEmptyBy? = { _ in nil },
+        accountAndDataDiagnostic: (Outcome) -> RehearsalAccountAndDataDiagnostic? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
         acceptedIssueCountForPassedWithIssue: () -> Int? = { nil },
         _ run: () -> Outcome
@@ -3701,6 +3978,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             openConversationDiagnostic: openConversationDiagnostic(outcome),
             sendMessageDiagnostic: sendMessageDiagnostic(outcome),
             sendComposerEmptyBy: sendComposerEmptyBy(outcome),
+            accountAndDataDiagnostic: accountAndDataDiagnostic(outcome),
             stepIssue: stepIssue,
             agentBubble: agentBubble(outcome),
             issuesBefore: recordIssuesBefore
@@ -4324,39 +4602,284 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             && web.buttons["Account and data"].firstMatch.exists
     }
 
-    /// Measures the App's own portrait AX window (`app.windows.firstMatch`, mirroring
-    /// `SendProbeUITests.measureScreen`) right after launch returns and the app reaches foreground,
-    /// before any login interaction or keyboard presentation. Emits at most one
-    /// `[rehearsal-window] screen_w=<1..4096> screen_h=<1..4096>` line to private XCTest stdout and
-    /// omits the line whenever no valid portrait window is observed. Uses the exact whitelisted
-    /// transient AX snapshot/timeout matcher (never a catch-all) so non-whitelisted issues remain
-    /// strict failures.
+    private enum AccountDiagTarget {
+        case switchInstance
+        case avatar
+        case element(XCUIElement)
+    }
+
+    /// Runs bounded, post-failure-only isolated AX reads for a failed `account_and_data` step.
+    /// Every probe runs in its own `runDiagnosticObservation` under a shared 5s monotonic budget
+    /// after the step outcome is already locked, so diagnostic issues never alter `issueCount`,
+    /// `outcome`, or earlier strict issue attribution. Never taps, scrolls, or re-reads
+    /// `exists`/`isHittable` when the blocking target is already `switchInstance` or `avatar`.
+    private func observeFailedAccountAndData(
+        stage: RehearsalAccountFailureStage,
+        targetKind: AccountDiagTarget,
+        avatar: XCUIElement,
+        accountContext: XCUIElement,
+        in app: XCUIApplication
+    ) -> RehearsalAccountAndDataDiagnostic {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        func guardedTriState(reason: String, _ read: () -> Bool) -> RehearsalTriState {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
+            let result = runDiagnosticObservation(reason: reason, fallback: RehearsalTriState.unknown) { flag in
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
+                let value = read()
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
+                return value ? .true : .false
+            }
+            return result.hadIssue ? .unknown : result.value
+        }
+
+        let switchInstanceExists = guardedTriState(reason: "account_and_data failure switch_instance exists probe") {
+            accountContext.exists
+        }
+        let switchInstanceHittable = guardedTriState(reason: "account_and_data failure switch_instance hittable probe") {
+            accountContext.isHittable
+        }
+        let avatarExists = guardedTriState(reason: "account_and_data failure avatar exists probe") {
+            avatar.exists
+        }
+        let avatarHittable = guardedTriState(reason: "account_and_data failure avatar hittable probe") {
+            avatar.isHittable
+        }
+        // Independent bundled Account sheet surface evidence (never equates to `"Account and data"`
+        // button existence or `"Privacy policy"` existence).
+        let accountSheetOpen = guardedTriState(reason: "account_and_data failure account sheet open probe") {
+            if text("Signed in as", in: app).exists && app.buttons["Sign out on this device"].firstMatch.exists {
+                return true
+            }
+            return app.webViews.count > 1
+                && app.staticTexts["Account and data"].firstMatch.exists
+                && app.buttons["Account"].firstMatch.exists
+        }
+
+        let targetElement: XCUIElement
+        let entryExists: RehearsalTriState
+        let entryHittable: RehearsalTriState
+        switch targetKind {
+        case .switchInstance:
+            targetElement = accountContext
+            entryExists = switchInstanceExists
+            entryHittable = switchInstanceHittable
+        case .avatar:
+            targetElement = avatar
+            entryExists = avatarExists
+            entryHittable = avatarHittable
+        case .element(let element):
+            targetElement = element
+            entryExists = guardedTriState(reason: "account_and_data failure target exists probe") {
+                element.exists
+            }
+            entryHittable = guardedTriState(reason: "account_and_data failure target hittable probe") {
+                element.isHittable
+            }
+        }
+        let entryEnabled = guardedTriState(reason: "account_and_data failure target enabled probe") {
+            targetElement.isEnabled
+        }
+
+        let elementFrame: CGRect? = {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            let read = runDiagnosticObservation(
+                reason: "account_and_data failure target frame probe",
+                fallback: Optional<CGRect>.none
+            ) { flag in
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                let rect = targetElement.frame
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return rect
+            }
+            return read.hadIssue ? nil : read.value
+        }()
+
+        var windowCount: Int?
+        var windowValidCount: Int?
+        var referenceFrame: CGRect?
+        if ProcessInfo.processInfo.systemUptime < deadline {
+            let winRead = runDiagnosticObservation(
+                reason: "account_and_data failure window enumeration probe",
+                fallback: Optional<(count: Int, validCount: Int, firstValid: CGRect?)>.none
+            ) { flag in
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                let windows = app.windows.allElementsBoundByIndex
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                var validCount = 0
+                var firstValid: CGRect?
+                for win in windows.prefix(9) {
+                    guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                    let rect = win.frame
+                    guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                    if Double(rect.origin.x).isFinite, Double(rect.origin.y).isFinite,
+                       Double(rect.size.width).isFinite, Double(rect.size.height).isFinite,
+                       rect.size.width > 0, rect.size.height > 0 {
+                        validCount += 1
+                        if firstValid == nil {
+                            firstValid = rect
+                        }
+                    }
+                }
+                return (windows.count, validCount, firstValid)
+            }
+            if !winRead.hadIssue, let parsed = winRead.value {
+                windowCount = parsed.count
+                windowValidCount = parsed.validCount
+                referenceFrame = parsed.firstValid
+            }
+        }
+        if referenceFrame == nil, ProcessInfo.processInfo.systemUptime < deadline {
+            let appFrameRead = runDiagnosticObservation(
+                reason: "account_and_data failure app frame fallback probe",
+                fallback: Optional<CGRect>.none
+            ) { flag in
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                let rect = app.frame
+                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return rect
+            }
+            if !appFrameRead.hadIssue, let rect = appFrameRead.value,
+               Double(rect.origin.x).isFinite, Double(rect.origin.y).isFinite,
+               Double(rect.size.width).isFinite, Double(rect.size.height).isFinite,
+               rect.size.width > 0, rect.size.height > 0 {
+                referenceFrame = rect
+            }
+        }
+
+        let entryInWindow: RehearsalTriState
+        if let el = elementFrame, let ref = referenceFrame {
+            entryInWindow = RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+                elementMinX: Double(el.origin.x),
+                elementMinY: Double(el.origin.y),
+                elementWidth: Double(el.size.width),
+                elementHeight: Double(el.size.height),
+                windowMinX: Double(ref.origin.x),
+                windowMinY: Double(ref.origin.y),
+                windowWidth: Double(ref.size.width),
+                windowHeight: Double(ref.size.height)
+            )
+        } else {
+            entryInWindow = .unknown
+        }
+
+        let orientation: RehearsalScreenOrientation = referenceFrame.map {
+            RehearsalScreenOrientation.fromFrame(width: Double($0.size.width), height: Double($0.size.height))
+        } ?? .unknown
+
+        let sheetPresent = guardedTriState(reason: "account_and_data failure sheet presence probe") {
+            app.sheets.firstMatch.exists || app.webViews.count > 1
+        }
+        let keyboardUp = guardedTriState(reason: "account_and_data failure keyboard presence probe") {
+            app.keyboards.firstMatch.exists
+        }
+        let firstUnmet = RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(
+            stage: stage,
+            accountSheetOpen: accountSheetOpen
+        )
+
+        return RehearsalAccountAndDataDiagnostic(
+            switchInstanceExists: switchInstanceExists,
+            switchInstanceHittable: switchInstanceHittable,
+            avatarExists: avatarExists,
+            avatarHittable: avatarHittable,
+            accountSheetOpen: accountSheetOpen,
+            entryExists: entryExists,
+            entryHittable: entryHittable,
+            entryEnabled: entryEnabled,
+            entryInWindow: entryInWindow,
+            windowCount: windowCount,
+            windowValidCount: windowValidCount,
+            sheetPresent: sheetPresent,
+            keyboardUp: keyboardUp,
+            orientation: orientation,
+            firstUnmet: firstUnmet
+        )
+    }
+
+    /// Measures the App's own portrait AX frame (`app.frame` first, then bounded fallback across
+    /// `app.windows`, never outer iPad bounds, `UIScreen`, or `XCUIDevice`) right after launch
+    /// returns and the app reaches foreground, before any login interaction or keyboard
+    /// presentation. Emits at most one `[rehearsal-window] screen_w=<1..4096> screen_h=<1..4096>`
+    /// line to private XCTest stdout and omits the line whenever no valid portrait frame is
+    /// observed. Uses the exact whitelisted transient AX snapshot/timeout matcher (never a
+    /// catch-all) so non-whitelisted issues immediately stop and remain strict failures.
     private func recordLaunchPortraitWindow(in app: XCUIApplication, baseline: Int) {
         guard issueCount == baseline else { return }
-        let window = app.windows.firstMatch
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         while ProcessInfo.processInfo.systemUptime < deadline, issueCount == baseline {
-            let sample = runWhitelistedLaunchWindowSample { tracker -> RehearsalPortraitWindow? in
-                guard tracker.shouldContinue, window.exists, tracker.shouldContinue else {
-                    return nil
+            var loadedWindows: [XCUIElement] = []
+            let selection = RehearsalPortraitWindow.selectLaunchWindow(
+                readAppFrame: {
+                    let sample = runWhitelistedLaunchWindowSample { tracker -> CGSize? in
+                        guard tracker.shouldContinue else { return nil }
+                        let size = app.frame.size
+                        guard tracker.shouldContinue else { return nil }
+                        return size
+                    }
+                    if sample.hadStrictIssue || issueCount != baseline {
+                        return .strictIssue
+                    }
+                    guard let size = sample.value else {
+                        return .transientAXIssue
+                    }
+                    return .frame(width: Double(size.width), height: Double(size.height))
+                },
+                loadWindows: {
+                    let sample = runWhitelistedLaunchWindowSample { tracker -> [XCUIElement]? in
+                        guard tracker.shouldContinue else { return nil }
+                        let all = app.windows.allElementsBoundByIndex
+                        guard tracker.shouldContinue else { return nil }
+                        return all
+                    }
+                    if sample.hadStrictIssue || issueCount != baseline {
+                        return .strictIssue
+                    }
+                    guard let all = sample.value else {
+                        return .transientAXIssue
+                    }
+                    loadedWindows = all
+                    return .loaded(all.count)
+                },
+                readWindowAt: { idx in
+                    guard loadedWindows.indices.contains(idx) else { return .missing }
+                    let win = loadedWindows[idx]
+                    let sample = runWhitelistedLaunchWindowSample { tracker -> CGSize?? in
+                        guard tracker.shouldContinue else { return nil }
+                        guard win.exists else { return .some(nil) }
+                        guard tracker.shouldContinue else { return nil }
+                        let size = win.frame.size
+                        guard tracker.shouldContinue else { return nil }
+                        return .some(size)
+                    }
+                    if sample.hadStrictIssue || issueCount != baseline {
+                        return .strictIssue
+                    }
+                    guard let maybeSize = sample.value else {
+                        return .transientAXIssue
+                    }
+                    guard let size = maybeSize else {
+                        return .missing
+                    }
+                    return .frame(width: Double(size.width), height: Double(size.height))
+                },
+                hasTime: {
+                    ProcessInfo.processInfo.systemUptime < deadline && issueCount == baseline
                 }
-                let size = window.frame.size
-                guard tracker.shouldContinue else { return nil }
-                return RehearsalPortraitWindow.normalize(
-                    width: Double(size.width),
-                    height: Double(size.height)
-                )
-            }
-            if sample.hadStrictIssue || issueCount != baseline {
+            )
+            switch selection {
+            case .stoppedByStrictIssue:
                 return
-            }
-            if let measured = sample.value, ProcessInfo.processInfo.systemUptime < deadline {
-                print(measured.logLine)
+            case .measured(let measured):
+                if issueCount == baseline, ProcessInfo.processInfo.systemUptime < deadline {
+                    print(measured.logLine)
+                }
                 return
+            case .notReady:
+                guard issueCount == baseline else { return }
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { return }
+                RunLoop.current.run(until: Date().addingTimeInterval(min(0.25, remaining)))
             }
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            guard remaining > 0 else { return }
-            RunLoop.current.run(until: Date().addingTimeInterval(min(0.25, remaining)))
         }
     }
 

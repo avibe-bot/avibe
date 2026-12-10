@@ -91,6 +91,15 @@ CONVERSATION_COUNT = rb"(unknown|[0-9])"
 BOUNDED_GEOMETRY_INTEGER = rb"(?:0|[1-9][0-9]{0,2})"
 GEOMETRY_DIMENSION = rb"(unknown|" + BOUNDED_GEOMETRY_INTEGER + rb")"
 GEOMETRY_FRAME = rb"(unknown|" + rb",".join((BOUNDED_GEOMETRY_INTEGER,) * 4) + rb")"
+ACCOUNT_FIELDS = (
+    "switch_instance_exists", "switch_instance_hittable", "avatar_exists", "avatar_hittable", "account_sheet_open",
+    "entry_exists", "entry_hittable", "entry_enabled", "entry_in_window", "window_count", "window_valid_count",
+    "sheet_present", "keyboard_up", "orientation", "first_unmet",
+)
+ACCOUNT_DIAGNOSTICS = (
+    *((SEND_TRI,) * 9), CONVERSATION_COUNT, CONVERSATION_COUNT, SEND_TRI, SEND_TRI,
+    rb"(portrait|landscape|unknown)", rb"(switch_instance|avatar|account_sheet|entry|unknown)",
+)
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + STEP_NAME
     + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
@@ -125,6 +134,8 @@ LINE = re.compile(
     + rb")?"
     + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
     rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
+    rb"(?:" + b"".join(b" " + key.encode("ascii") + b"=" + pattern for key, pattern in zip(ACCOUNT_FIELDS, ACCOUNT_DIAGNOSTICS))
+    + rb")?"
     rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
@@ -398,7 +409,9 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             (field or b"").decode("ascii") for field in match.groups()
         )
         page = tail[:len(PAGE_FIELDS)]
-        agent_bubble, *diagnostics, empty_by, issues_before = tail[len(PAGE_FIELDS):]
+        agent_bubble, *diagnostics = tail[len(PAGE_FIELDS):]
+        empty_by, *account_diag, issues_before = diagnostics[-(len(ACCOUNT_FIELDS) + 2):]
+        diagnostics = diagnostics[:-(len(ACCOUNT_FIELDS) + 2)]
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
         send_start = len(CONVERSATION_FIELDS)
         composer_start = send_start + len(SEND_FIELDS)
@@ -466,6 +479,16 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 valid = valid and empty_by in {"nil", "empty", "placeholder", "whitespace"}
             elif not needs_send or send[0] == "wait":
                 valid = valid and empty_by == "unknown"
+        valid = valid and bool(account_diag[0]) == (step == "account_and_data" and result == "failed")
+        if account_diag[0]:
+            count_windows, count_valid = account_diag[9:11]
+            if count_windows != "unknown" and count_valid != "unknown":
+                valid = valid and int(count_valid) <= int(count_windows)
+            valid = valid and account_diag[-1] in {
+                "not_hittable": {"switch_instance", "avatar", "unknown"},
+                "not_found": {"account_sheet", "entry", "unknown"},
+                "test_issue": {"unknown"},
+            }.get(detail, set())
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -499,7 +522,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
                 *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
-                ("composer_empty_by", empty_by), ("issues_before", issues_before),
+                ("composer_empty_by", empty_by), *zip(ACCOUNT_FIELDS, account_diag), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
@@ -624,7 +647,9 @@ def step_fields(suffix: str) -> dict[str, str]:
 
 
 def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password_in_public_output: str,
-                       cleanup: str, preflight: str, ui_withheld: bool = False) -> bytes:
+                       cleanup: str, preflight: str, ui_withheld: bool = False, device: str | None = None,
+                       window_size: tuple[int, int] = (0, 0), status: str | None = None,
+                       xcode_wait: str | None = None) -> bytes:
     # `counts` does not mean issue-free: every reviewer step has positive evidence,
     # and the only allowed blemish is the declared raw-102 landing-probe limit.
     # Voice probes and descriptive diagnostics (e.g. severity or agent_bubble) are not gates.
@@ -636,6 +661,8 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
         reason = "cleanup"
     elif preflight != "clean":
         reason = "preflight_not_clean"
+    elif device == "ipad-a16" and not 1 <= window_size[0] < window_size[1] <= 4096:
+        reason = "window_unobserved"
     elif ui_withheld:
         reason = "ui_records_withheld"
     else:
@@ -659,6 +686,8 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
                     or (result == "passed" and (fields.get("issue_type", "none") != "none" or "issue_raw_value" in fields))):
                 reason = "unallowed_issue"
                 break
+    if not reason and (status == "timeout" or (status == "failed" and (limit == "none" or xcode_wait == "unknown"))):
+        reason = "xctest_unproven"
     tokens = f"fails reason={reason}" if reason else f"counts limit={limit}"
     return PREFIX + f"verdict={tokens}\n".encode("ascii")
 
@@ -734,7 +763,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     steps = {step: (row[0], step_fields(row[3])) for step, row in records.items()}
     return b"".join(
         submission_verdict(steps, password_in_public_output="false", cleanup=cleanup,
-                           preflight=preflight_result, ui_withheld=bool(ui_withheld))
+                           preflight=preflight_result, ui_withheld=bool(ui_withheld), device=device,
+                           window_size=(width, height), status=status, xcode_wait=xcode_wait)
         for cleanup in ("ok", "failed")
     ) + body
 
