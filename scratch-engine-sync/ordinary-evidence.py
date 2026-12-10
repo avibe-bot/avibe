@@ -49,6 +49,12 @@ def evidence(junit, rows, status):
             }],
             'inference_requests': int(diag['inference_requests']), 'control_requests': int(diag['control_requests']),
         }
+        python_symbol = re.compile(r'^(?:vibe|core|aiohttp|modules\.agents|tests\.e2e)(?:\.\w+){2,}$')
+        if diag.get('python_symbols'):
+            transport[file.stem]['python_stack_symbols'] = [
+                [s for s in frame if isinstance(s, str) and python_symbol.fullmatch(s)]
+                for frame in diag['python_symbols']
+            ]
         stack = file.with_suffix('.private-stack')
         if stack.is_file():
             # Export only allowlisted Go function symbols, not arguments or full goroutine traces.

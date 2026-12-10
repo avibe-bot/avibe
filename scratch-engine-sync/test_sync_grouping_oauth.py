@@ -58,6 +58,8 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
     stages = []
     gateway_stages = []
     stack_probe = provider == 'claude' and os.environ.get('MATRIX_CLAUDE_STACK') == '1'
+    python_probe = provider == 'claude' and os.environ.get('MATRIX_CLAUDE_STACK') == 'python'
+    python_stacks = []
     stderr_path = tmp_path / 'private-engine-stderr'
     killed = False
     key = f'synthetic-ordinary-{provider}'
@@ -143,10 +145,28 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
                         break
                     await asyncio.sleep(0.1)
                 await asyncio.sleep(5)
-                if gateway_stages == ['1:post'] and len(seen) == 1 and len(spawned) == 1:
-                    if spawned[0].poll() is None:
-                        killed = True
-                        spawned[0].send_signal(signal.SIGQUIT)
+                if gateway_stages != ['1:post'] or len(seen) != 1:
+                    return
+                if python_probe:
+                    for task in asyncio.all_tasks():
+                        if task is asyncio.current_task():
+                            continue
+                        coro = task.get_coro()
+                        stack = []
+                        for _ in range(50):
+                            if coro is None:
+                                break
+                            frame = getattr(coro, 'cr_frame', None) or getattr(coro, 'gi_frame', None)
+                            if frame is not None:
+                                name = frame.f_globals.get('__name__', '')
+                                if name.startswith(('vibe.', 'core.', 'aiohttp.', 'modules.agents.', 'tests.e2e.')):
+                                    stack.append(f'{name}.{frame.f_code.co_name}')
+                            coro = getattr(coro, 'cr_await', None) or getattr(coro, 'gi_yieldfrom', None)
+                        if stack:
+                            python_stacks.append(stack)
+                if stack_probe and len(spawned) == 1 and spawned[0].poll() is None:
+                    killed = True
+                    spawned[0].send_signal(signal.SIGQUIT)
 
             monkeypatch.setattr(adapter.supervisor, '_process_factory', start_with_fixture_environment)
             auth_name = f'{provider}-ordinary-fixture.json'
@@ -162,7 +182,7 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
                 source.credential_ref = adapter.state_store.bind_oauth_credential(source_id, vendor, auth_name)
                 bound = adapter.state_store.credential_metadata(source.credential_ref)
                 adapter.state_store.write_oauth_auth_file(auth_name, {**credentials, 'prefix': bound['prefix']})
-            watchdog = asyncio.create_task(dump_fixture_engine_if_stuck()) if stack_probe else None
+            watchdog = (asyncio.create_task(dump_fixture_engine_if_stuck()) if stack_probe or python_probe else None)
             try:
                 turns = await _exercise(tmp_path, adapter, source, frontend, seen, trace=gateway_stages)
             except TimeoutError:
@@ -173,7 +193,8 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
                     await asyncio.gather(watchdog, return_exceptions=True)
             if turns is None or killed:
                 diagnostic = {'proxy': dial[:8], 'peer_stages': stages[:8], 'inference_requests': len(seen),
-                              'control_requests': len(controls), 'gateway_stages': gateway_stages[:14]}
+                              'control_requests': len(controls), 'gateway_stages': gateway_stages[:14],
+                              'python_symbols': sorted(python_stacks)[:20]}
                 diag_path = Path(os.environ['MATRIX_ROWS']).parent / 'diag' / f'oauth-{vendor}.json'
                 diag_path.parent.mkdir(exist_ok=True)
                 if killed:

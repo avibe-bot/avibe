@@ -47,7 +47,7 @@ jobs:
           PY
       - name: Run baseline fixtures in isolated network using installed wheel
         env:
-          MATRIX_CLAUDE_STACK: '1'
+          MATRIX_CLAUDE_STACK: python
         run: bash scratch-engine-sync/run-real-wheel-fixtures.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/fixture-baseline" "$GITHUB_WORKSPACE/released-src" base
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
