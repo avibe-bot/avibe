@@ -543,6 +543,7 @@ describe('WindowManagerProvider selective geometry subscriptions', () => {
     const handlerRender = vi.fn();
     let driver: ReturnType<typeof useWindowManagerActions> | null = null;
     let readInHandler: (() => number) | null = null;
+    let readFocusedInHandler: (() => string | null) | null = null;
 
     const Driver = () => {
       const actions = useWindowManagerActions();
@@ -563,6 +564,7 @@ describe('WindowManagerProvider selective geometry subscriptions', () => {
       const wm = useWindowManager();
       useEffect(() => {
         readInHandler = () => wm.windows.length;
+        readFocusedInHandler = () => wm.focusedId;
       }, [wm]);
       return null;
     };
@@ -582,6 +584,7 @@ describe('WindowManagerProvider selective geometry subscriptions', () => {
 
     // Post-commit read returns live state without subscribing PostCommitReader to setBounds.
     expect(readInHandler!()).toBe(1);
+    expect(readFocusedInHandler!()).toBe(winId);
     handlerRender.mockClear();
 
     // Stop reading wm.windows in ConditionalReader.
@@ -604,6 +607,14 @@ describe('WindowManagerProvider selective geometry subscriptions', () => {
     expect(branchRender).not.toHaveBeenCalled();
     expect(handlerRender).not.toHaveBeenCalled();
     expect(readInHandler!()).toBe(1);
+
+    // Returning focus to the canvas sets live focusedId to null; post-commit readers must
+    // preserve that null rather than falling back to the previously rendered window id.
+    act(() => {
+      driver!.focusCanvas();
+    });
+    expect(handlerRender).not.toHaveBeenCalled();
+    expect(readFocusedInHandler!()).toBeNull();
 
     view.unmount();
   });

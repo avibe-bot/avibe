@@ -373,21 +373,24 @@ function createRenderAccess(
         renderMask |= MASK_WINDOWS;
         return rendered.windows;
       }
-      return subscription.readLive()?.windows ?? rendered.windows;
+      const live = subscription.readLive();
+      return live ? live.windows : rendered.windows;
     },
     get focusedId() {
       if (inRender) {
         renderMask |= MASK_FOCUSED_ID;
         return rendered.focusedId;
       }
-      return subscription.readLive()?.focusedId ?? rendered.focusedId;
+      const live = subscription.readLive();
+      return live ? live.focusedId : rendered.focusedId;
     },
     get gestureActive() {
       if (inRender) {
         renderMask |= MASK_GESTURE_ACTIVE;
         return rendered.gestureActive;
       }
-      return subscription.readLive()?.gestureActive ?? rendered.gestureActive;
+      const live = subscription.readLive();
+      return live ? live.gestureActive : rendered.gestureActive;
     },
   };
 
