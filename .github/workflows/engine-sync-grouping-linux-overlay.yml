@@ -1,0 +1,72 @@
+name: Claude retry overlay check on exact pre-grouping sync
+on:
+  push:
+    branches: [scratch/engine-sync-grouping-linux-overlay]
+    paths: [.github/workflows/engine-sync-grouping-linux-overlay.yml, patches/model-hub-cpa-v8.1.20/claude-retry-headers-on-error-responses.patch]
+permissions:
+  contents: read
+jobs:
+  overlay:
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Apply exact overlays in order; patch 7 is the only replacement
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/proof"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          from scripts import build_model_hub_engine as builder
+
+          temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          source = '817d80d874e778ed83fabffa8a69574f931796f5'
+          tree = 'f40e4c218fb4043b665eece198aa4fb1afbb0f02'
+          old = pathlib.Path('patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-2/model-hub-engine-manifest.json')
+          old_sha = 'a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92'
+          assert hashlib.sha256(old.read_bytes()).hexdigest() == old_sha
+          build = json.loads(old.read_bytes())['build']
+          patch = pathlib.Path('patches/model-hub-cpa-v8.1.20/claude-retry-headers-on-error-responses.patch')
+          assert len(build['patches']) == 7
+          build['patches'][-1] = {'path': str(patch), 'sha256': hashlib.sha256(patch.read_bytes()).hexdigest()}
+          checked = builder._prepare_source(temp, repository='https://github.com/avibe-bot/CLIProxyAPI.git',
+                                            source_sha=source, patches=builder._pinned_patches(build))
+          observed = subprocess.check_output(['git', '-C', str(checked), 'rev-parse', 'HEAD^{tree}'], text=True).strip()
+          assert observed == tree
+          subprocess.run(['git', '-C', str(checked), 'diff', '--check'], check=True)
+          evidence = {'head': os.environ['GITHUB_SHA'], 'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+                      'fork_sha': source, 'fork_tree': tree, 'baseline_manifest_sha256': old_sha, 'overlays': build['patches']}
+          (temp / 'proof' / 'overlay-inputs.json').write_text(json.dumps(evidence, indent=2) + '\n')
+          PY
+      - name: Verify retry carrier, upstream regression cases and stream/HTTP handler semantics
+        run: |
+          set -euo pipefail
+          export GOTOOLCHAIN=local GOENV=off
+          cd "$RUNNER_TEMP/source"
+          go mod download
+          pattern='TestClaudeExecutorFastHTTPDecodeErrorKeepsRetryHeaders|TestClaudeExecutor_ErrorCarriesRetryHeaders|TestClaudeRateLimitError_HeadersFiltersToRetryAndUnifiedRatelimit|TestClaudeExecutor_AuthManager_429ExposesRatelimitHeaders|TestClaudeMessagesRoute_Ordinary429PassthroughRatelimitHeaders|TestExecutionErrorMessage(FindsUpstreamHeadersThroughWrappers|KeepsCPARetryTimingForEveryConsumer|FiltersUpstreamHeadersLikeSuccess|DirectResponseKeepsPrimaryHeaders)'
+          env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+            bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" go test -mod=readonly -p 2 -count=1 -json \
+              -run "$pattern" ./internal/runtime/executor ./sdk/api/handlers > "$RUNNER_TEMP/overlay-tests.jsonl" || status=$?
+          jq -s '[.[] | select(.Action == "pass" or .Action == "fail" or .Action == "skip") | {Action,Package,Test}]' \
+            "$RUNNER_TEMP/overlay-tests.jsonl" > "$RUNNER_TEMP/proof/overlay-results.json"
+          if [[ ${status:-0} != 0 ]]; then
+            jq -r 'select(.Action == "output") | .Output' "$RUNNER_TEMP/overlay-tests.jsonl" | tail -120
+            exit "$status"
+          fi
+          jq -e '[.[] | select(.Action=="pass" and (.Test // "" | length>0) and (.Test | contains("/") | not))] | length==9' \
+            "$RUNNER_TEMP/proof/overlay-results.json"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: claude-overlay-results
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+          retention-days: 7
