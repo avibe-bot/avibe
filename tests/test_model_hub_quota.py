@@ -1000,7 +1000,7 @@ async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would(mo
         "header": {
             "Content-Type": "application/json",
             "Authorization": "Bearer $TOKEN$",
-            "User-Agent": "antigravity/cli/1.5.25 (aidev_client; os_type=darwin; arch=arm64; cl=1036773067; auth_method=consumer)",
+            "User-Agent": "antigravity/cli/1.5.28 (aidev_client; os_type=darwin; arch=arm64; cl=1040625269; auth_method=consumer)",
         },
         "data": json.dumps({"project": _PROJECT_ID}, separators=(",", ":")),
     }
@@ -1237,6 +1237,6 @@ def test_antigravity_quota_user_agent_uses_the_host_platform(
     monkeypatch.setattr(runtime_adapter_module.platform, "system", lambda: system)
     monkeypatch.setattr(runtime_adapter_module.platform, "machine", lambda: machine)
     assert runtime_adapter_module._antigravity_cli_user_agent() == (
-        f"antigravity/cli/1.5.25 (aidev_client; {expected_platform}; "
-        "cl=1036773067; auth_method=consumer)"
+        f"antigravity/cli/1.5.28 (aidev_client; {expected_platform}; "
+        "cl=1040625269; auth_method=consumer)"
     )
