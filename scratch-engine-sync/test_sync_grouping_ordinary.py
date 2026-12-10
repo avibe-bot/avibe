@@ -190,7 +190,11 @@ def _safe_headers(headers, expected_key):
     }}
 
 
-async def _exercise(tmp_path, adapter, source, client_protocol, seen):
+async def _exercise(tmp_path, adapter, source, client_protocol, seen, *, trace=None):
+    def note(stage):
+        if trace is not None:
+            trace.append(stage)
+
     config = _vibey_service(tmp_path, [source]).store.config
     service = service_for(tmp_path, MemoryModelHubStore(config), adapter)
     await service.runtime_start()
@@ -207,14 +211,18 @@ async def _exercise(tmp_path, adapter, source, client_protocol, seen):
                 assert endpoint.scheme == 'http' and endpoint.hostname == '127.0.0.1'
                 path, body = wire_request(client_protocol, hop['runtime_model'], ordinal)
                 count = len(seen)
+                note(f'{ordinal}:post')
                 async with client.post(base + path, json=body, headers={
                         'Authorization': f'Bearer {hop["token"]}', **hop['request_headers'],
                 }) as r:
+                    note(f'{ordinal}:headers:{r.status}')
                     mime = r.headers.get('Content-Type', '').split(';', 1)[0]
                     path_origin = r.headers.get(SERVED_HOP_HEADER)
+                    response_text = await r.text()
+                    note(f'{ordinal}:body')
                     turns.append({'status': r.status, 'content_type': mime,
                                   'origin': json.loads(path_origin) if path_origin else None,
-                                  'body': _parse(await r.text(), mime), 'requests': seen[count:],
+                                  'body': _parse(response_text, mime), 'requests': seen[count:],
                                   'retry_after': list(r.headers.getall('Retry-After', ())),
                                   'retry_after_ms': list(r.headers.getall('Retry-After-Ms', ()))})
                 completion = router.settle_turn(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT,
@@ -222,6 +230,7 @@ async def _exercise(tmp_path, adapter, source, client_protocol, seen):
                 if completion:
                     await completion
                 record = service.provenance.get(turn_id) or {}
+                note(f'{ordinal}:settled')
                 turns[-1]['outcome'] = record.get('outcome')
                 turns[-1]['attempts'] = [
                     {k: a[k] for k in ('source_id', 'reason', 'http_status', 'stream_started') if k in a}

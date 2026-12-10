@@ -54,6 +54,7 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
     seen = []
     controls = []
     stages = []
+    gateway_stages = []
     key = f'synthetic-ordinary-{provider}'
     if provider == 'claude':
         key = f'sk-ant-oat-{key}'
@@ -81,7 +82,9 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
         if ordinal > 3:
             return web.json_response({'error': 'duplicate fixture call'}, status=409)
         if provider != 'antigravity' or ordinal == 3:
-            return _response(upstream, upstream_model, ordinal, stream=body.get('stream') is True)
+            response = _response(upstream, upstream_model, ordinal, stream=body.get('stream') is True)
+            stages.append('return')
+            return response
         obj = copy.deepcopy(GOOGLE_RESPONSE)
         if ordinal == 1:
             obj['candidates'][0]['content']['parts'] = [{'functionCall': {'id': CALL, 'name': TOOL['name'], 'args': ARGS}}]
@@ -128,10 +131,10 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
                 bound = adapter.state_store.credential_metadata(source.credential_ref)
                 adapter.state_store.write_oauth_auth_file(auth_name, {**credentials, 'prefix': bound['prefix']})
             try:
-                turns = await _exercise(tmp_path, adapter, source, frontend, seen)
+                turns = await _exercise(tmp_path, adapter, source, frontend, seen, trace=gateway_stages)
             except TimeoutError:
                 diagnostic = {'proxy': dial[:8], 'peer_stages': stages[:8], 'inference_requests': len(seen),
-                              'control_requests': len(controls)}
+                              'control_requests': len(controls), 'gateway_stages': gateway_stages[:14]}
                 diag_path = Path(os.environ['MATRIX_ROWS']).parent / 'diag' / f'oauth-{vendor}.json'
                 diag_path.parent.mkdir(exist_ok=True)
                 diag_path.write_text(json.dumps(diagnostic), encoding='utf-8')

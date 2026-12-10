@@ -41,7 +41,11 @@ def evidence(junit, rows, status):
         diag = json.loads(file.read_bytes())
         transport[file.stem] = {
             'proxy': [p for p in diag['proxy'] if p in {'api.anthropic.com:443', 'rejected'}],
-            'peer_stages': [s for s in diag['peer_stages'] if s in {'headers', 'read'}],
+            'peer_stages': [s for s in diag['peer_stages'] if s in {'headers', 'read', 'return'}],
+            'gateway_stages': [s for s in diag.get('gateway_stages', []) if s in {
+                f'{n}:{stage}' for n in (1, 2, 3) for stage in ('post', 'body', 'settled', 'headers:200', 'headers:400',
+                                                               'headers:500', 'headers:502', 'headers:504')
+            }],
             'inference_requests': int(diag['inference_requests']), 'control_requests': int(diag['control_requests']),
         }
     return {'pytest_exit': status, 'cases': cases, 'captured': captured, 'transport': transport}
