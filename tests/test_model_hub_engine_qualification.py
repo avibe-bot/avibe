@@ -1154,6 +1154,9 @@ def test_candidate_workflow_is_untrusted_and_has_no_authoritative_receipt() -> N
     assert workflow["jobs"]["hosted-wire"]["if"] == "always()"
     released_record = next(step for step in workflow["jobs"]["released-avibe-e2e"]["steps"] if step.get("name") == "Upload the released Avibe record")
     assert released_record["if"] == "always()"
+    baseline_list = next(step for step in hosted_wire_steps if step.get("name") == "List the baseline engines")
+    assert '--bundled "$manifest"' in baseline_list["run"]
+    assert f"--bundled {qualification.PACKAGED_MANIFEST}" in baseline_list["run"]
     baseline_upload = next(step for step in hosted_wire_steps if step.get("name") == "Upload the baseline list")
     assert baseline_upload["if"] == "always()"
     assert all(
