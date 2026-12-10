@@ -33,5 +33,7 @@ async def test_registered_subscription_models_are_picker_evidence_not_catalog_ed
         view = await dispatch_model_hub_rpc(service, "get_agent_sources", {"backend": "vibey"})
         assert [row["id"] for row in view["catalog_models"] if row["routeable"]] == expected
         assert [row["model_id"] for row in view["model_supply"] if row["has_runnable_hop"]] == expected
+        materialized = await service.read_agent_sources("vibey", for_picker=False)
+        assert [row["id"] for row in materialized["catalog_models"] if row["routeable"]] == [high, tiered]
         assert service.store.load().to_payload() == original
         live.add(high)

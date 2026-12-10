@@ -6283,7 +6283,7 @@ class ModelHubService:
             fast_catalog=self._load_fast_mode_catalog(),
         )
 
-    async def read_agent_sources(self, backend: str) -> dict:
+    async def read_agent_sources(self, backend: str, *, for_picker: bool = True) -> dict:
         """``get_agent_sources`` for a caller on the controller loop, which owns the recovery state.
 
         Reading that state may wake its waiters, so it is read here; the config read and the payload are
@@ -6292,7 +6292,9 @@ class ModelHubService:
         config = await asyncio.to_thread(self.store.load)
         agent = self._agent(config, backend)
         live_recovery = self.recovery.annotations(config)
-        registered = await self.picker_registrations() if agent.mode == "hub" else None
+        # A cold engine can answer a turn after lazy start. Its picker snapshot
+        # must not change the effort inherited by an already configured route.
+        registered = await self.picker_registrations() if for_picker and agent.mode == "hub" else None
         return await asyncio.to_thread(
             lambda: self._agent_payload(
                 config, agent, live_recovery=live_recovery, fast_catalog=self._load_fast_mode_catalog(),
