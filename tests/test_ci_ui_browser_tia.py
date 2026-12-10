@@ -281,6 +281,47 @@ def test_hub_pruned_graph_blocks_apicontext_registry_collapse_on_live_repo() -> 
     assert "ui/src/components/ui/button.tsx" not in rev
 
 
+def test_voice_shortcut_scoping_excludes_non_voice_edits_and_keeps_direct_specs() -> None:
+    rev = build_fixture_reverse_map(ROOT)
+    non_voice_paths = (
+        "ui/src/components/workbench/AgentRoutePicker.tsx",
+        "ui/src/lib/localSnapshots.ts",
+        "ui/src/lib/localStore/index.ts",
+        "ui/src/lib/motion.ts",
+        "ui/src/components/workbench/Composer.tsx",
+        "ui/src/assets/cloud-tuanzi-logo-mono.png",
+    )
+    for path in non_voice_paths:
+        voice_graph_specs = {pair for pair in rev.get(path, set()) if pair[0] == "voice-shortcut"}
+        assert voice_graph_specs == set(), f"{path} leaked into voice-shortcut: {voice_graph_specs}"
+        selected = select_ui_browser_specs_for_paths([path], repo_root=ROOT)
+        voice_selected = [(s.suite, s.spec) for s in selected if s.suite == "voice-shortcut"]
+        assert voice_selected == [], f"{path} falsely selected voice-shortcut: {voice_selected}"
+
+    # Combined non-voice PR edit set also never drags in voice-shortcut.
+    combined = select_ui_browser_specs_for_paths(list(non_voice_paths), repo_root=ROOT)
+    assert all(s.suite != "voice-shortcut" for s in combined), combined
+
+    # Voice component and fixture/config edits select only the currently-green Chromium spec,
+    # never auto-running stale `hold.spec.ts` or WPE-hanging `glass.spec.ts`.
+    for voice_path in (
+        "ui/src/components/voice/ComposerHold.tsx",
+        "ui/src/components/voice/VoiceCard.tsx",
+        "ui/e2e/voice-shortcut/fixture.tsx",
+        "ui/playwright.voice-shortcut.config.ts",
+    ):
+        selected = select_ui_browser_specs_for_paths([voice_path], repo_root=ROOT)
+        assert [(s.suite, s.spec) for s in selected] == [("voice-shortcut", "card-header.spec.ts")], voice_path
+
+    # Direct edits to voice-shortcut E2E specs still select those exact specs at Priority 1.
+    for spec_name in ("hold.spec.ts", "glass.spec.ts", "card-header.spec.ts"):
+        direct = select_ui_browser_specs_for_paths(
+            [f"ui/e2e/voice-shortcut/{spec_name}"],
+            repo_root=ROOT,
+        )
+        assert [(s.suite, s.spec, s.priority) for s in direct] == [("voice-shortcut", spec_name, 1)]
+
+
 # ---------------------------------------------------------------------------
 # 3. Runtime import extraction (`import type` exclusion), direct edits, dedup, caps
 # ---------------------------------------------------------------------------
