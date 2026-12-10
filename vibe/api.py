@@ -10910,12 +10910,13 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
     with _AVAULT_AGENT_MANAGER_LOCK:
         existing_manager = _AVAULT_AGENT_MANAGER
     socket_path = existing_manager.socket_path if existing_manager is not None else default_agent_socket_path()
-    # Always own the interprocess lock through a single manager instance so
-    # nested serves_current_binary() calls reuse its re-entrant lock instead of
-    # blocking on a second exclusive flock of the same file.
-    manager = (
+    # Always own the interprocess lock through a single AvaultAgentManager instance
+    # so nested serves_current_binary() calls reuse its re-entrant lock instead of
+    # blocking on a second exclusive flock (and plain test doubles without a real
+    # lifecycle lock cannot break the context manager protocol).
+    lock_manager = (
         existing_manager
-        if existing_manager is not None and hasattr(existing_manager, "lifecycle_lock")
+        if isinstance(existing_manager, AvaultAgentManager)
         else AvaultAgentManager(
             socket_path=socket_path,
             binary_resolver=_require_avault_path,
@@ -10924,12 +10925,12 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
         )
     )
     try:
-        with manager.lifecycle_lock(create_parent=False):
+        with lock_manager.lifecycle_lock(create_parent=False):
             # If another process or concurrent pubkey call already rotated the resident
             # agent onto the newly installed binary, do not wipe that fresh generation.
-            if hasattr(manager, "serves_current_binary") and manager.serves_current_binary():
-                live_fp = manager._socket_fingerprint() if hasattr(manager, "_socket_fingerprint") else None
-                if live_fp is not None and _manager_serves_current_binary(manager, fingerprint=live_fp):
+            if lock_manager.serves_current_binary():
+                live_fp = lock_manager._socket_fingerprint()
+                if live_fp is not None and _manager_serves_current_binary(lock_manager, fingerprint=live_fp):
                     return
                 # An inconclusive probe (busy/timeout) against a live listener whose sidecar
                 # already matches the new binary is not evidence of a stale agent; defer cleanup.
@@ -10944,8 +10945,13 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
                     had_agent = True
                 except FileNotFoundError:
                     continue
+            if existing_manager is not None and existing_manager is not lock_manager:
+                try:
+                    existing_manager.reset()
+                except Exception:  # noqa: BLE001
+                    logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
             try:
-                manager.reset()
+                lock_manager.reset()
             except Exception:  # noqa: BLE001
                 logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
             try:
