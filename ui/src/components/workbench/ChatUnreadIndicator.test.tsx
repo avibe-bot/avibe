@@ -11,11 +11,16 @@ afterEach(async () => {
 });
 
 describe('ChatUnreadIndicator', () => {
-  it('renders localized divider copy in zh and en', async () => {
+  it('renders localized divider copy in zh and en without a capsule border or fill', async () => {
     await i18n.changeLanguage('zh');
     const { rerender } = render(<UnreadDivider />);
     const sepZh = screen.getByRole('separator', { name: '未读消息' });
     expect(sepZh.textContent).toContain('未读');
+    const label = sepZh.querySelector('[data-unread-divider-label]');
+    expect(label).not.toBeNull();
+    expect(label?.className).not.toMatch(/\bborder\b|bg-mint-soft|rounded-full/);
+    expect(label?.querySelector('.bg-mint')).not.toBeNull();
+    expect(sepZh.querySelectorAll('span.h-px')).toHaveLength(2);
 
     await i18n.changeLanguage('en');
     rerender(<UnreadDivider />);
