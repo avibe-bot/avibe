@@ -206,6 +206,15 @@ def test_a_source_owned_admission_event_carries_the_decision(engine) -> None:
     }
 
 
+@pytest.mark.parametrize("here", [object(), "\ud800", ""])
+def test_invalid_optional_device_does_not_abort_reservation(engine, here) -> None:
+    """MESSAGE-DELIVERY-343: optional data cannot break serialization of chat input."""
+    envelope = replace(_envelope("web_composer"), provenance=InputProvenance("web_composer", here=here))
+    _admitted, row = _admit(engine, envelope)
+    assert row["state"] == "reserved"
+    assert "input_device_id" not in message_deliveries.initial_delivery_event(row)
+
+
 def test_an_input_that_already_has_a_delivery_gets_it_back(engine) -> None:
     """MESSAGE-DELIVERY-338: a duplicate native id reuses its Delivery, never a second one."""
 
