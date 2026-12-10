@@ -320,6 +320,31 @@ class FamilyMenu:
     def display(self, mid):
         return self.aliases.get(mid, (mid, None))
 
+    def catalog_ids(self, raw_id):
+        return (
+            self.menu_ids.get(raw_id)
+            or dict.fromkeys(
+                m.family_id
+                for facts in self.facts.values()
+                if (m := facts.get(raw_id)) and m.family_id and m.selectable != "no"
+            )
+            or {self.display(raw_id)[0]: None}
+        )
+
+    def rename_projection(self, family):
+        """An ID change is a one-to-one move of a stored menu row and its route."""
+        if family not in self.levels:
+            return {}
+        agent = self.config.agents[self.backend]
+        owners = [m for m in agent.models if family in self.catalog_ids(m.id)]
+        if (
+            len(owners) != 1
+            or len(self.catalog_ids(owners[0].id)) != 1
+            or (owners[0].id != family and family in agent.routes)
+        ):
+            return {"renameable": False}
+        return {}
+
     def project(self, config, backend):
         if not self.levels and not self.filter_sources:
             return config
@@ -333,14 +358,8 @@ class FamilyMenu:
                 and not agent.routes.get(model.id)
             ):
                 continue
-            family, _ = self.display(model.id)
             # A transport id may describe different families on two Sources.
-            families = self.menu_ids.get(model.id) or dict.fromkeys(
-                m.family_id
-                for facts in self.facts.values()
-                if (m := facts.get(model.id)) and m.family_id and m.selectable != "no"
-            )
-            for fid in families or [family]:
+            for fid in self.catalog_ids(model.id):
                 if fid in seen:
                     continue
                 seen.add(fid)
@@ -357,10 +376,10 @@ class FamilyMenu:
             agents={**config.agents, backend: replace(agent, models=rows)},
         )
 
-    def expand_catalog_edit(self, config, backend, baseline, desired):
+    def expand_catalog_edit(self, config, backend, baseline, desired, moves):
         """Translate a grouped catalog diff, not its display values, back to stored rows."""
         if not self.levels:
-            return baseline, desired
+            return baseline, desired, moves
         from dataclasses import fields
 
         stored = config.agents[backend].models
@@ -369,35 +388,45 @@ class FamilyMenu:
         # Ungrouped/old clients still submit the exact catalog they read.
         grouped = {fid for fid in self.levels if fid in base and fid in projected}
         if not grouped:
-            return baseline, desired
+            return baseline, desired, moves
+
+        from .service import ModelHubError
 
         if any(base[fid] != projected[fid] for fid in grouped):
-            # A grouped baseline does not carry each member's original metadata.
-            # Never reconstruct it from newer rows and silently win a concurrent edit.
-            from .service import ModelHubError
-
             raise ModelHubError("backend_model_conflict", status=409)
 
-        def expand(seq):
+        owners = {fid: [raw for raw in stored if fid in self.catalog_ids(raw.id)] for fid in grouped}
+        exact_moves = {}
+        reverse = {new: old for old, new in moves.items() if old in grouped}
+        for old, new in moves.items():
+            if old in grouped and (
+                self.rename_projection(old) or new in projected or new in self.levels or old in {m.id for m in desired}
+            ):
+                raise ModelHubError("backend_model_conflict", status=409)
+            raw_id = owners[old][0].id if old in grouped else old
+            if raw_id in exact_moves:
+                raise ModelHubError("backend_model_conflict", status=409)
+            exact_moves[raw_id] = new
+
+        def expand(seq, *, renamed=False):
             rows = {}
             for model in seq:
-                if model.id not in grouped:
+                fid = reverse.get(model.id, model.id) if renamed else model.id
+                if fid not in grouped:
                     rows[model.id] = model
                     continue
                 changes = {
                     f.name: getattr(model, f.name)
                     for f in fields(model)
                     if f.name not in {"id", "reasoning_efforts", "supports_reasoning"}
-                    and getattr(model, f.name) != getattr(base[model.id], f.name)
+                    and getattr(model, f.name) != getattr(base[fid], f.name)
                 }
-                for raw in stored:
-                    if raw.id == model.id or any(
-                        (m := facts.get(raw.id)) and m.family_id == model.id for facts in self.facts.values()
-                    ):
-                        rows[raw.id] = replace(raw, **changes) if changes else raw
+                for raw in owners[fid]:
+                    target = model.id if fid != model.id else raw.id
+                    rows[target] = replace(raw, id=target, **changes)
             return list(rows.values())
 
-        return expand(baseline), expand(desired)
+        return expand(baseline), expand(desired, renamed=True), exact_moves
 
     def route(self, config, backend, family, effort, *, structural=False, offerings=False):
         """Resolve substitutions only inside the selected route tier. A literal hop stays literal.

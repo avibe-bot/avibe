@@ -65,11 +65,16 @@ def retired_route_succession(
     agent = agents.get(backend) if isinstance(agents, Mapping) else None
     if agent is None or agent.mode != "hub" or agent.menu_kind != "fixed":
         return None
+    from core.handlers.model_hub.families import FamilyMenu
+
     listed = {model.id: model for model in agent.models}
+    families = FamilyMenu(hub_config, backend, display_aliases=False)
 
     def serves(model_id: Optional[str]) -> bool:
         return bool(model_id) and (
-            model_id in listed or normalized_model_hub_override(agent.routes.get(model_id)) is not None
+            model_id in listed
+            or normalized_model_hub_override(agent.routes.get(model_id)) is not None
+            or bool(families.route(hub_config, backend, model_id, None, structural=True))
         )
 
     model_pair = None
@@ -78,7 +83,7 @@ def retired_route_succession(
         model_pair = (stored_model, agent_model)
         target = agent_model
     effort_pair = None
-    offered = list(listed[target].reasoning_efforts) if target in listed else []
+    offered = list(listed[target].reasoning_efforts) if target in listed and target not in families.levels else []
     if stored_reasoning_effort and offered and stored_reasoning_effort not in offered:
         successor = (
             agent_reasoning_effort

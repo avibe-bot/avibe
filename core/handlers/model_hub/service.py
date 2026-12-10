@@ -6567,6 +6567,8 @@ class ModelHubService:
         config = family_menu.project(config, backend)
         agent = config.agents[backend]
         rows = self._catalog_models_payload(agent)
+        for row in rows:
+            row.update(family_menu.rename_projection(row['id']))
         if (registered is not None or family_menu.has_registration) and agent.mode == "hub":
             for row in rows:
                 route = family_menu.inspect(row['id'], catalog=True, now=self.now())
@@ -6732,6 +6734,7 @@ class ModelHubService:
             "catalog_models": [
                 {
                     **model,
+                    **family_menu.rename_projection(model['id']),
                     "routeable": (
                         self._picker_row_offered(model, model_resolutions[model["id"]])
                         if (registered is not None or family_menu.has_registration) and agent.mode == "hub" else model["routeable"]
@@ -8592,7 +8595,7 @@ class ModelHubService:
             # A caller may echo the candidate projection. Provenance describes
             # the lookup, not the stored backend row (which keeps models_dev_id).
             if isinstance(item, dict):
-                item = {key: value for key, value in item.items() if key not in {'match_kind', 'family_efforts'}}
+                item = {key: value for key, value in item.items() if key not in {'match_kind', 'family_efforts', 'renameable'}}
             if backend == "claude" and isinstance(item, dict) and item.get("id") == "default":
                 raise ModelHubError("backend_model_id_invalid")
             try:
@@ -9002,9 +9005,6 @@ class ModelHubService:
                 models,
             )
 
-            baseline_models, desired_models = FamilyMenu(config, backend).expand_catalog_edit(
-                config, backend, baseline_models, desired_models,
-            )
             # Re-key the staged catalog AND optimistic baseline before ordinary list merging.
             # Consequently this identity change is neither an addition nor a guarded removal.
             moves = {} if renames is ... else renames
@@ -9012,6 +9012,10 @@ class ModelHubService:
                 raise ModelHubError("backend_model_conflict", status=409)
             if len(set(moves.values())) != len(moves) or set(moves).intersection(moves.values()):
                 raise ModelHubError("backend_model_conflict", status=409)
+            visible_moves = moves
+            baseline_models, desired_models, moves = FamilyMenu(config, backend).expand_catalog_edit(
+                config, backend, baseline_models, desired_models, moves,
+            )
             if moves:
                 current = {row.id: row for row in agent.models}
                 base = {row.id: row for row in baseline_models}
@@ -9254,7 +9258,7 @@ class ModelHubService:
                     canonical = ModelHubConfig.from_payload(config.to_payload())
                     self._ensure_config_writable()
                     self._permitted_takeover(canonical)
-                    rename_selections(backend, moves, opencode_menu_ids=prior_menu_ids)
+                    rename_selections(backend, {**visible_moves, **moves}, opencode_menu_ids=prior_menu_ids)
 
                 try:
                     await run_owned_in_thread(move_selections)
@@ -9744,6 +9748,8 @@ class ModelHubService:
         backend: str,
         model_id: str,
         *,
+        family_menu: FamilyMenu | None = None,
+        for_probe: bool = False,
         now: Optional[datetime] = None,
         unavailable_source_ids: Optional[frozenset[str]] = None,
         live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
@@ -9760,10 +9766,12 @@ class ModelHubService:
                 cast(BackendName, backend),
             )
         )
+        menu = family_menu or FamilyMenu(config, backend, now=observed_at)
         resolution = resolve_model_hub_turn(
             config,
             cast(BackendName, backend),
             model_id,
+            declared_hops=menu.route(config, backend, model_id, None, structural=not for_probe),
             now=observed_at,
             unavailable_source_ids=unavailable,
             live_recovery=live_recovery if live_recovery is not None else self.recovery_annotations(config),
@@ -9868,18 +9876,23 @@ class ModelHubService:
             cast(BackendName, backend),
         )
         live_recovery = self.recovery.annotations(config)
-        hidden = self._hidden_retired_model_ids(agent) - {requested_model}
+        menu = FamilyMenu(config, backend, now=observed_at)
+        projected = menu.project(config, backend).agents[backend]
+        hidden = self._hidden_retired_model_ids(projected) - {menu.display(requested_model)[0]}
+        model_ids = self._agent_model_ids(projected, menu.display(requested_model)[0])
+        visible_ids = dict.fromkeys(menu.display(mid)[0] if mid not in menu.levels else mid for mid in model_ids)
         return [
             self._agent_chain(
                 config,
                 backend,
                 model_id,
+                family_menu=menu,
                 now=observed_at,
                 unavailable_source_ids=unavailable_source_ids,
                 live_recovery=live_recovery,
             )
             # The overview is a picker surface; routing keeps every persisted row.
-            for model_id in self._agent_model_ids(agent, requested_model)
+            for model_id in visible_ids
             if model_id not in hidden
         ]
 
@@ -10284,7 +10297,7 @@ class ModelHubService:
                 if isinstance(model_id, str) and model_id.strip()
                 else self._requested_model(agent)
             )
-            chain_payload = self._agent_chain(config, backend, requested_model)
+            chain_payload = self._agent_chain(config, backend, requested_model, for_probe=True)
         candidate_payload = next(
             (item for item in chain_payload["chain"] if item["runnable"]),
             None,
