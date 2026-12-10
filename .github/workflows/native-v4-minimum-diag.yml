@@ -1,0 +1,140 @@
+name: Native v4 minimum wheel Linux observation
+on:
+  push:
+    branches: [scratch/native-responses-v8112-v4-minimum-diag]
+    paths: [.github/workflows/native-v4-minimum-diag.yml, scripts/native_v4_minimum_observer.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: bbed47fdb2c3b86991915f2c3348f8223887ad46
+      TESTS_SHA: 643075b3fa441939e4aa476e53cff747703e22a3
+      QUAL_RUN: '48505141806'
+      QUAL_ASSET: '16385415577'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.TESTS_SHA }}
+          path: released-src
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Bind frozen inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/native-v4-minimum"
+          mkdir -p "$work"/{base,candidate,evidence,observer}
+          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          test "$(git -C released-src rev-parse HEAD)" = "$TESTS_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUAL_RUN" | jq -e \
+            --arg h "$SOURCE_SHA" '.head_sha == $h and .run_attempt == 1 and .head_branch == "feature/native-responses-v8112-v4" and .status == "completed" and .conclusion == "failure"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$QUAL_ASSET" | jq -e \
+            --arg h "$SOURCE_SHA" --arg r "$QUAL_RUN" '.name == "model-hub-engine-untrusted-assets" and .expired == false and .workflow_run.head_sha == $h and (.workflow_run.id|tostring) == $r' >/dev/null
+          gh run download "$QUAL_RUN" -R "$GITHUB_REPOSITORY" -n model-hub-engine-untrusted-assets -D "$work/candidate"
+          gh release download model-hub-engine-v8.1.12-2 -R "$GITHUB_REPOSITORY" \
+            -p model-hub-engine-manifest.json -p CLIProxyAPI_8.1.12_linux_amd64.tar.gz -D "$work/base"
+          gh release download v3.2.8 -R "$GITHUB_REPOSITORY" -p avibe_os-3.2.8-py3-none-any.whl -D "$work"
+          cmp "$work/base/model-hub-engine-manifest.json" vibe/model_hub_runtime/cliproxyapi_manifest.json
+          cp patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-4/model-hub-engine-manifest.json "$work/candidate/reviewed-manifest.json"
+          python3 scripts/model_hub_engine_qualification.py bundled-manifest \
+            --wheel "$work/avibe_os-3.2.8-py3-none-any.whl" --output "$work/3.2.8-bundled.json"
+          # The wheel ships an older pin; the strict comparison explicitly overrides it with the repository's released -2.
+          test "$(sha256sum "$work/3.2.8-bundled.json" | cut -d' ' -f1)" = 1c3d8b33c65e99a783a75bdcf88461e87473e3f6f80e4163ad81093da9fab295
+          python3 - "$work" <<'PY'
+          import hashlib, json, os, sys, tarfile
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          ident = {k.lower(): os.environ[k] for k in ('SOURCE_SHA', 'TESTS_SHA', 'QUAL_RUN', 'QUAL_ASSET', 'GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')}
+          def sha(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f, 'sha256').hexdigest()
+          wheel = work / 'avibe_os-3.2.8-py3-none-any.whl'
+          expected_wheel = '71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66'
+          assert sha(wheel) == expected_wheel and wheel.stat().st_size == 15131640
+          ident['wheel'] = {'name': wheel.name, 'bytes': wheel.stat().st_size, 'sha256': expected_wheel,
+                            'original_bundled_manifest_sha256': sha(work / '3.2.8-bundled.json')}
+          for side, file, expected in (
+                ('base', 'model-hub-engine-manifest.json', 'a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92'),
+                ('candidate', 'reviewed-manifest.json', '5b388825b55926cc8b6e4f3790d4d8392377f021b58e4643d8fce2a4ed9d2645')):
+              root = work / side
+              pin = root / file
+              assert sha(pin) == expected
+              manifest = json.loads(pin.read_bytes())
+              asset, = [a for a in manifest['assets'] if a['platform'] == 'linux-amd64']
+              archive = root / asset['url'].rsplit('/', 1)[-1]
+              assert sha(archive) == asset['sha256'] and archive.stat().st_size == asset['size_bytes']
+              with tarfile.open(archive) as tar:
+                  binary, = [member for member in tar.getmembers() if member.isfile() and member.name.removeprefix('./') == asset['bin_path']]
+                  with tar.extractfile(binary) as f:
+                      assert hashlib.file_digest(f, 'sha256').hexdigest() == asset['binary_sha256']
+              ident[side] = {'manifest_sha256': expected, 'archive': archive.name,
+                             **{k: asset[k] for k in ('size_bytes', 'sha256', 'binary_sha256')}}
+              asset['url'] = archive.as_uri()
+              (root / 'local.json').write_text(json.dumps(manifest))
+          (work / 'evidence' / 'provenance.json').write_text(json.dumps(ident, indent=2) + '\n')
+          PY
+      - name: Prepare released tests without a source-tree product import
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/native-v4-minimum"
+          wheel="$work/avibe_os-3.2.8-py3-none-any.whl"
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7 >/dev/null
+          python3 scripts/model_hub_engine_qualification.py prepare-harness --source released-src \
+            --wheel "$wheel" --output "$work/harness"
+          uv venv "$work/venv" --python 3.12
+          uv pip install --python "$work/venv/bin/python" "$wheel" >"$work/install.log" 2>&1
+          uv pip install --python "$work/venv/bin/python" --group "$GITHUB_WORKSPACE/released-src/pyproject.toml:dev" >>"$work/install.log" 2>&1
+          cp scripts/native_v4_minimum_observer.py "$work/observer/"
+          uv pip freeze --python "$work/venv/bin/python" >"$work/dependencies.txt"
+          jq --arg deps "$(sha256sum "$work/dependencies.txt" | cut -d' ' -f1)" \
+             --arg tests "$(python3 scripts/model_hub_engine_qualification.py tree-digest --root "$work/harness/tests")" \
+             --arg python "$("$work/venv/bin/python" --version)" \
+             --arg observer "$(sha256sum "$work/observer/native_v4_minimum_observer.py" | cut -d' ' -f1)" \
+             '. + {dependencies_sha256:$deps, test_tree_sha256:$tests, python:$python, observer_sha256:$observer}' \
+             "$work/evidence/provenance.json" > "$work/provenance.next"
+          mv "$work/provenance.next" "$work/evidence/provenance.json"
+      - name: Observe four unchanged tests per side on loopback only
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/native-v4-minimum"
+          cd "$work/harness"
+          anti='tests/e2e/test_model_hub_engine_contract.py::test_antigravity_source_refresh_right_after_engine_start'
+          chat='tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage'
+          for side in base candidate; do
+            status=0
+            mkdir -p "$work/$side/home" "$work/$side/xdg"
+            env -i PATH="$PATH" HOME="$work/$side/home" XDG_CONFIG_HOME="$work/$side/xdg" \
+              PYTHONPATH="$work/observer" PYTHONDONTWRITEBYTECODE=1 \
+              DIAG_ROWS="$work/$side/rows.json" VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$work/$side/local.json" \
+              bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" "$work/venv/bin/python" -m pytest \
+              -p native_v4_minimum_observer -p no:cacheprovider -m e2e_model_hub \
+              --tb=long --show-capture=no -o verbosity_assertions=2 --basetemp="$work/$side/e2e-tmp" \
+              "$anti" "$chat[MAX_TOKENS-length-length-True]" "$chat[SAFETY-content_filter-content_filter-True]" \
+              "$chat[STOP-stop-stop-True]" >"$work/$side/pytest.log" 2>&1 || status=$?
+            printf '%s scoped pytest exit: %s\n' "$side" "$status"
+            if [[ "$status" != 0 && "$status" != 1 ]] || [[ ! -s "$work/$side/rows.json" ]]; then
+              # No traceback or assertion operands are emitted from runner-private scratch.
+              exit 1
+            fi
+          done
+          "$work/venv/bin/python" "$work/observer/native_v4_minimum_observer.py" \
+            "$work/base/rows.json" "$work/candidate/rows.json" "$work/evidence/observations.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-v4-minimum-redacted
+          path: ${{ runner.temp }}/native-v4-minimum/evidence
+          retention-days: 7
+          if-no-files-found: error
