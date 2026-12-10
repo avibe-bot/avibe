@@ -32,10 +32,16 @@ import { archiveSessionShortcutLabel } from '../workbench/chatShortcuts';
 import { useDesktopPetSettings } from '@/lib/useDesktopPetSettings';
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
+import type { TranslationKey } from '@/i18n/types';
 import { SettingsPageShell } from './SettingsPageShell';
 import { SettingsPanel, SettingsRow } from './SettingsPrimitives';
 
 const SHORTCUT_IDS: readonly ActionShortcutId[] = ACTION_SHORTCUT_IDS;
+const ACTION_SHORTCUT_TITLE_KEYS: Record<ActionShortcutId, TranslationKey> = {
+  voiceInput: 'settings.shortcuts.voiceInput.title',
+  switchModel: 'settings.shortcuts.switchModel.title',
+  showPageAnnotation: 'settings.shortcuts.showPageAnnotation.title',
+};
 type DesktopShortcutId = 'desktopVoice' | 'desktopToggle';
 type CaptureId = ActionShortcutId | DesktopShortcutId;
 
@@ -54,7 +60,7 @@ export const SettingsShortcutsPage: React.FC = () => {
     showPageAnnotation: useActionShortcutLabel(shortcuts.showPageAnnotation),
   };
 
-  const actionLabel = (id: ActionShortcutId): string => t(`settings.shortcuts.${id}.title`);
+  const actionLabel = (id: ActionShortcutId): string => t(ACTION_SHORTCUT_TITLE_KEYS[id]);
   const desktopActionLabel = (id: DesktopShortcutId): string => t(
     id === 'desktopVoice' ? 'settings.shortcuts.desktopMiniVoice.title' : 'settings.shortcuts.desktopMiniToggle.title',
   );

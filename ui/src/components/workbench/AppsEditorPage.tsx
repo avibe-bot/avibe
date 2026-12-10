@@ -9,12 +9,13 @@ import { useStandaloneAppTab } from '../../context/StandaloneAppTabContext';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { MobileAppHeader } from '../apps/MobileAppHeader';
 import { useNativeWindowCloseGuard } from '../../apps/nativeWindowCloseGuard';
+import { withCopy } from '../../i18n/surfaceCopy';
 
 // The Editor app as a full-page route (sibling of /apps/files and /apps/terminal). The same IDE is
 // used on desktop and phones so explorer, search, tabs, recent files, and save-as do not disappear
 // on the smaller surface. The mobile shell starts with the explorer collapsed to leave the editor
 // readable, and the activity bar can reopen it when needed. ui/design: apps/editor/file, apps/editor/welcome, apps/editor/phone.
-const EditorApp = lazy(() => import('./EditorApp').then((m) => ({ default: m.EditorApp })));
+const EditorApp = lazy(() => withCopy('apps', () => import('./EditorApp')).then((m) => ({ default: m.EditorApp })));
 
 // A file handed to the editor when navigating in from the File Browser (mobile) or a direct link.
 // Carried in router state — like the window params `wm.openApp` passes — so absolute paths stay out

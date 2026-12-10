@@ -34,7 +34,7 @@ function loadNamespacePart(part: string): Promise<void> {
 /**
  * Loads the copy one surface draws: the part of the catalog only its lazy pages
  * or dialogs draw (Settings with the Model Hub, Agents, Skills, Harness, Vaults,
- * the setup wizard, the desktop pet), one chunk per language, off the first
+ * the setup wizard, the built-in Apps, the Update panel, the desktop pet), one chunk per language, off the first
  * screen (scripts/localeSurfaces.ts). Each loads with it, through `withCopy`,
  * so opening one, or the idle prefetch that fetches it, fetches its copy too,
  * and the surface draws only once both are here. A later language switch fetches

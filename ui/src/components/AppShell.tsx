@@ -29,6 +29,7 @@ import { ServiceStartButton } from './ServiceStartButton';
 import { formatStartupRefusalMessage } from '../lib/startupRefusal';
 import { WorkbenchSidebar } from './workbench/WorkbenchSidebar';
 import { lazyPage } from '../lib/lazyPage';
+import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
@@ -201,7 +202,7 @@ export type AppShellProps = {
 
 // The Bots add/edit dialog's code loads with the first request to open it; after that it stays
 // mounted, so its close animation and the next opening behave as before.
-const BotProfileDialogHost = lazyPage(() => import('./workbench/bots/BotProfileDialog').then((module) => module.BotProfileDialogHost));
+const BotProfileDialogHost = lazyPage(() => withCopy('agents', () => import('./workbench/bots/BotProfileDialog')).then((module) => module.BotProfileDialogHost));
 
 function BotProfileDialogSlot() {
   const { profileRequest, closeProfile } = useBots();

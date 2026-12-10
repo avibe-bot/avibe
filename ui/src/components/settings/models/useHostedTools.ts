@@ -122,8 +122,17 @@ export function useHostedTools(active: boolean, revision: string | null = null, 
         if (alive.current) {
           const toolInline = t(`settings.models.tools.tool.${tool}.inline`);
           // `engine_down` is inconclusive too: the UI process also says it when the engine's answer never reached it.
-          if (classifyModelHubFailure(apiFailure(error)) === 'inconclusive') showToast(t(`settings.models.tools.${failure}Unconfirmed`, { toolInline }) as string, 'warning');
-          else showToast(t(`settings.models.tools.${failure}Failed`, { toolInline }) as string, 'error');
+          if (classifyModelHubFailure(apiFailure(error)) === 'inconclusive') {
+            showToast(
+              t(failure === 'save' ? 'settings.models.tools.saveUnconfirmed' : 'settings.models.tools.clearUnconfirmed', { toolInline }) as string,
+              'warning',
+            );
+          } else {
+            showToast(
+              t(failure === 'save' ? 'settings.models.tools.saveFailed' : 'settings.models.tools.clearFailed', { toolInline }) as string,
+              'error',
+            );
+          }
         }
       }
     });
