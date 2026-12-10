@@ -83,6 +83,8 @@ jobs:
       ui_test_mode: ${{ steps.scope.outputs.ui_test_mode }}
       ui_test_shards: ${{ steps.scope.outputs.ui_test_shards }}
       ui_test_selected_files: ${{ steps.scope.outputs.ui_test_selected_files }}
+      ui_browser_targeted_mode: ${{ steps.scope.outputs.ui_browser_targeted_mode }}
+      ui_browser_targeted_specs: ${{ steps.scope.outputs.ui_browser_targeted_specs }}
       macos_native_checks: ${{ steps.scope.outputs.macos_native_checks }}
       macos_native_targets: ${{ steps.scope.outputs.macos_native_targets }}
       dispatch_jobs: ${{ steps.scope.outputs.dispatch_jobs }}
@@ -267,7 +269,7 @@ jobs:
         run: python3 -I tests/check_ios_rehearsal_swift_contract.py
 
   fast-gate:
-    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract]
+    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, ui-browser-targeted, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
@@ -620,6 +622,71 @@ jobs:
           # retain-on-failure traces below this ignored directory. Keep the
           # upload scoped to the current lane's runner and only run it after a
           # failure so successful runs do not produce routine artifacts.
+          path: ui/e2e/.artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+          include-hidden-files: true
+
+  ui-browser-targeted:
+    needs: changes
+    if: needs.changes.outputs.ui_browser_targeted_mode == 'run'
+    name: ui-browser-targeted
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    # Match ui-browser-checks: preinstalled Chromium/WebKit and Linux fonts
+    # matching ui/package-lock.json, with zero runtime apt/playwright install.
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Same repository input as ui-browser-checks (BROWSER_CHECKOUT) plus
+          # the self-contained stdlib-only runner script.
+          sparse-checkout: |
+            /ui/
+            /vibe/ui_server.py
+            /vibe/message_types.json
+            /vibe/data/
+            /assets/mascot/cloud-tuanzi-v2.png
+            /Dockerfile
+            /scripts/ci_ui_browser_tia.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Verify preinstalled browsers
+        timeout-minutes: 5
+        working-directory: ui
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium, webkit } from 'playwright';
+          for (const engine of [chromium, webkit]) {
+            const browser = await engine.launch();
+            console.log(`${engine.name()}: ${browser.version()}`);
+            await browser.close();
+          }
+          JS
+      - name: Run targeted Playwright specs
+        env:
+          UI_BROWSER_TARGETED_SPECS: ${{ needs.changes.outputs.ui_browser_targeted_specs }}
+        run: python3 -I scripts/ci_ui_browser_tia.py run --ui-dir ui
+      - name: Upload targeted browser failure artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ui-browser-targeted-failure
           path: ui/e2e/.artifacts
           if-no-files-found: ignore
           retention-days: 7

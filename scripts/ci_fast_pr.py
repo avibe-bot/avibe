@@ -24,6 +24,7 @@ from scripts.ci_targeted_paths import matched_proofs
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
                    'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts',
                    'rehearsal-contract'))
+FAST_GATE_PR_ONLY_JOBS = frozenset(('ui-browser-targeted',))
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
@@ -597,6 +598,7 @@ def _is_verified_docs_only_portfolio(outputs: dict, routed: dict) -> bool:
 def verify(gate: str, needs: dict) -> None:
     import json
     from scripts.ci_scope import validate_macos_native_matrix, validate_ui_test_matrix, validate_unit_matrix
+    from scripts.ci_ui_browser_tia import validate_ui_browser_targeted_outputs
 
     changes = needs['changes']
     if changes['result'] != 'success':
@@ -606,8 +608,9 @@ def verify(gate: str, needs: dict) -> None:
         raise ValueError('Missing portfolio disposition')
     routed = json.loads(outputs['dispatch_jobs'])
     jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub', 'windows-agent'}
+    pr_only = FAST_GATE_PR_ONLY_JOBS if gate == 'fast-gate' else frozenset()
     legacy = {'unit-tests', 'install-upgrade-regression', 'windows-install-smoke'} if gate == 'sensitive-proof' else set()
-    if set(needs) != {'changes', *jobs, *legacy}:
+    if set(needs) != {'changes', *jobs, *pr_only, *legacy}:
         raise ValueError('Missing or unexpected gate dependencies')
     for job in legacy:
         expected = 'skipped' if outputs['portfolio'] == 'true' else 'success'
@@ -621,6 +624,18 @@ def verify(gate: str, needs: dict) -> None:
         expected = {'run': 'success', 'skip': 'skipped'}[routed[job]]
         if needs[job]['result'] != expected:
             raise ValueError(f"{job}: {needs[job]['result']} (expected {expected})")
+    if gate == 'fast-gate':
+        browser_problems = validate_ui_browser_targeted_outputs(
+            outputs,
+            mode=outputs.get('mode', 'PR'),
+            docs_only=outputs.get('docs_only') == 'true',
+        )
+        if browser_problems:
+            raise ValueError('; '.join(browser_problems))
+        expected_browser = {'run': 'success', 'skip': 'skipped'}[outputs['ui_browser_targeted_mode']]
+        actual_browser = needs['ui-browser-targeted']['result']
+        if actual_browser != expected_browser:
+            raise ValueError(f"ui-browser-targeted: {actual_browser} (expected {expected_browser})")
     if gate == 'fast-gate' and routed.get('unit-test-shards') == 'run':
         problems = validate_unit_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
         if problems:
