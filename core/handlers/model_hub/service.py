@@ -9929,7 +9929,7 @@ class ModelHubService:
             "protocol": source.protocol,
             "reachable": succeeded,
             "latency_ms": elapsed_ms,
-            "provider_response": provider_response(outcome, elapsed_ms, language),
+            "provider_response": provider_response(outcome, elapsed_ms, language, source.display_name),
             "error": None if succeeded else self._test_call_failure(outcome),
         }
 
@@ -10108,7 +10108,7 @@ class ModelHubService:
         *,
         recovery_managed: bool,
     ) -> tuple[str, Optional[EventReason]]:
-        if decision.reason == "request_refused":
+        if decision.reason in {"request_refused", "model_unavailable"}:
             return "models.probe.request_refused", None
         if decision.action == "surface":
             return "models.source.error.unclassified", None
@@ -11245,7 +11245,7 @@ class ModelHubService:
         if decision.reason is None:
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
-        if decision.reason == "request_refused":
+        if decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
             self.recovery.release(source.id, settlement_generation)
             return event_reason, False
@@ -12528,6 +12528,10 @@ class ModelHubService:
                     inventory_member=inventory_member,
                 )
             decision = await self._classify_source_outcome(source, outcome, inventory_member=inventory_member)
+            if decision.reason == "model_unavailable" and (exact_replay is not None or getattr(request, "plain_thread_recovery", False)):
+                # This exact resend has no traversal budget; preserve the terminal
+                # request-error behavior without manufacturing a Source settlement.
+                decision = ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
             if getattr(request, "plain_thread_recovery", False):
                 outcome = replace(outcome, upstream_detail=None)
                 if decision.action in {"refresh", "fallback"}:
@@ -12757,11 +12761,15 @@ class ModelHubService:
                     settlement_generation=settlement_generation,
                     outcome=outcome,
                 )
-                if event_reason == "request_refused":
-                    refused_sources[source.id] = source.display_name
+                if event_reason == "model_unavailable":
+                    # Another model on the same Source remains eligible for this request.
+                    unsupported_hops.add((source.id, target_model))
                 else:
-                    only_refusals = False
-                globally_blocked_source_ids.add(source.id)
+                    globally_blocked_source_ids.add(source.id)
+                    if event_reason == "request_refused":
+                        refused_sources[source.id] = source.display_name
+                    else:
+                        only_refusals = False
                 failed_source = source
                 failed_reason = event_reason
                 continue
@@ -12804,6 +12812,15 @@ class ModelHubService:
             backend=cast(BackendName, backend), model_id=model_id,
             refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
         )
+        if only_refusals and failed_reason == "model_unavailable" and not any(not hop.runnable for hop in final_resolution.inspected_hops):
+            assert last_upstream_failure is not None
+            raise ModelHubError(
+                "model_unavailable", status=400,
+                turn_outcome=produce_turn_outcome(
+                    "turn.model_unavailable", unavailable_model=last_upstream_failure.model_id,
+                    last_upstream_failure=last_upstream_failure,
+                ),
+            )
         if only_refusals and refused_sources and not any(not hop.runnable for hop in final_resolution.inspected_hops):
             raise ModelHubError(
                 "request_refused", status=400,
@@ -12826,7 +12843,7 @@ class ModelHubService:
             # A Models action must point to the actual supply blocker, not to
             # the still-runnable Source that refused only this request. That
             # refusal's exact HTTP diagnostic remains in attempt provenance.
-            last_upstream_failure=None if failed_reason == "request_refused" else last_upstream_failure,
+            last_upstream_failure=None if failed_reason in {"request_refused", "model_unavailable"} else last_upstream_failure,
         )
         final_facts = turn_outcome.supply_facts
         if final_facts is None:

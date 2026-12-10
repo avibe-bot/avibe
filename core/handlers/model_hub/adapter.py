@@ -351,6 +351,8 @@ class RawCallOutcome:
     # Only the exact, typed Responses SSE failure can supply this per-attempt fact.
     responses_transport_failure: bool = False
     probe_text: ProbeText | None = field(default=None, repr=False)
+    # The managed engine's exact pre-egress refusal of the routed model. No upstream code is inferred.
+    local_model_unregistered: bool = False
 
 
 class ObservationOutcome(str, Enum):

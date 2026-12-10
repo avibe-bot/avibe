@@ -17,6 +17,7 @@ from core.handlers.model_hub.classification import ResolutionDecision
 from core.handlers.model_hub.provenance import (
     BoundedProvenanceStore,
     TURN_OUTCOME_RENDERING_AUTHORITY,
+    TurnUpstreamFailure,
     TurnCorrelationRegistry,
     produce_turn_outcome,
     project_turn_outcome_copy,
@@ -139,7 +140,11 @@ def _projection_for_copy_variant(
     variant: str,
 ) -> object:
     kwargs: dict[str, object] = {}
-    if variant in {"waiting", "interrupted"}:
+    if decision == "turn.model_unavailable":
+        kwargs["unavailable_model"] = "missing-model"
+        if variant == "attributed":
+            kwargs["last_upstream_failure"] = TurnUpstreamFailure("Source", 400, "", model_id="missing-model")
+    elif variant in {"waiting", "interrupted"}:
         menu_model = fixed_model("claude")
         supplied = source(
             "src_copyvariant",

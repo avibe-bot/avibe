@@ -44,6 +44,7 @@ from .provenance import (
     REQUEST_NONFALLBACK_TURN_OUTCOME,
     TurnOutcomeProjectionInput,
     TurnCorrelationRegistry,
+    produce_turn_outcome,
     project_turn_outcome_copy,
     render_turn_outcome_copy,
 )
@@ -1438,6 +1439,9 @@ class ModelHubTurnGateway:
             turn_outcome = exc.turn_outcome
             if turn_outcome is None and exc.code == "engine_down":
                 turn_outcome = ENGINE_DOWN_TURN_OUTCOME
+            elif turn_outcome is None and exc.code == "model_unavailable":
+                # A typed refusal with no attempt identity: never borrow the launch Source.
+                turn_outcome = produce_turn_outcome("turn.model_unavailable", unavailable_model=resolution_model)
             if turn_outcome is not None and turn_outcome.discriminator == "engine_down":
                 turn_outcome = replace(turn_outcome, local_error_detail=exc.local_error_detail)
                 terminalizer.engine_down(local_error_detail=exc.local_error_detail)

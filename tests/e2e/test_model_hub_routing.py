@@ -534,7 +534,7 @@ def test_mh_routing_013_legacy_empty_inherits_only_matching_inventory_through_re
 
 @pytest.mark.parametrize("protocol", ["openai_responses", "openai_chat", "anthropic"])
 def test_mh_routing_010_model_not_found_stays_request_scoped_through_real_gateway_cpa(tmp_path, monkeypatch, protocol):
-    """MH-ROUTING-010: an unlisted-model error does not poison source health or retry another source."""
+    """MH-ROUTING-010: an unlisted-model error affects only its exact hop; no other hop is configured."""
     async def exercise(adapter, first, second):
         backend = {"openai_responses": "codex", "openai_chat": "opencode", "anthropic": "claude"}[protocol]
         service, menu, target, sources = _real_route_service(tmp_path, adapter, [first, second], protocol, [], backend=backend)
@@ -563,7 +563,9 @@ def test_mh_routing_010_model_not_found_stays_request_scoped_through_real_gatewa
                                        headers={"Authorization": f"Bearer {token}"}) as response:
                     raw = await asyncio.wait_for(response.read(), timeout=10)
                     assert response.status == 400, raw
-                    assert json.loads(raw)["error"]["code"] == "upstream_request_invalid"
+                    # CPA's Claude translation retains only the generic not_found_error type.
+                    expected_code = "upstream_request_invalid" if protocol == "anthropic" else "model_unavailable"
+                    assert json.loads(raw)["error"]["code"] == expected_code
                 assert [item.state.to_payload() for item in service.store.load().sources] == before
                 assert service.agent_chain(backend, menu)["route_origin"] == "manual"
                 gateway.correlation.settle(
@@ -577,14 +579,16 @@ def test_mh_routing_010_model_not_found_stays_request_scoped_through_real_gatewa
                 else:
                     assert failed is not None
                     assert failed["turn_id"] == "turn_model_error"
-                    assert failed["terminal_error"] == {
+                    missing = protocol != "anthropic"
+                    attempt = failed["failed_attempts"][-1] if missing else failed["terminal_error"]
+                    assert attempt == {
                         "source_id": sources[0].id,
                         "configured_model_id": target,
                         "channel": "hub",
-                        "reason": "invalid_parameter",
-                        "stream_started": False,
+                        "reason": "model_unavailable" if missing else "invalid_parameter",
+                        **({} if missing else {"stream_started": False}),
                         "http_status": 404,
-                        "upstream_error_code": "not_found_error" if protocol == "anthropic" else "model_not_found",
+                        "upstream_error_code": "model_not_found" if missing else "not_found_error",
                         # The upstream's own message, persisted since #2376.
                         "upstream_detail": f"model {target} not found",
                     }

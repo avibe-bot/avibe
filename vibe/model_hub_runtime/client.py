@@ -903,18 +903,20 @@ class EngineClient:
                     retry_after = _upstream_reset_advice(
                         payload, observed_payload.error_envelope_paths or (("error",),),
                     )
-                if _is_local_model_registration_failure(
-                    response.status,
-                    payload,
-                    routed_model=routed_model,
-                ):
+                registration_error = (
+                    _local_model_registration_error(response.status, payload, routed_model=routed_model)
+                    if len(payload) == error_body.stored_bytes else None
+                )
+                if registration_error is not None:
+                    model_miss = registration_error == "model_unavailable"
                     outcome = _outcome(
-                        kind=RawOutcomeKind.NETWORK_ERROR,
+                        kind=RawOutcomeKind.HTTP_ERROR if model_miss else RawOutcomeKind.NETWORK_ERROR,
                         source=source,
                         model_id=model_id,
                         http_status=response.status,
-                        error_code="engine_down",
+                        error_code=None if model_miss else "engine_down",
                         message="engine has not registered the routed model",
+                        local_model_unregistered=model_miss,
                     )
                     response.close()
                     await session.close()
@@ -1753,9 +1755,9 @@ def _project_model_inventory_before_deadline(
 def engine_disowned_call(outcome: RawCallOutcome) -> bool:
     """Whether a call ended on the engine itself showing it may not run Avibe's config.
 
-    It refused Avibe's gateway key (a 401 the client witnessed), did not know
-    the routed model Avibe registered (the local registration failure), or
-    refused the connection on the port Avibe gave it. The owner checks the
+    It refused Avibe's gateway key, returned its local image-handler rejection, or
+    refused the connection on the port Avibe gave it. A missing chat model alone
+    says nothing about the engine's health or ownership. The owner checks the
     engine before the next call instead of trusting its last health check.
     """
 
@@ -1766,12 +1768,12 @@ def engine_disowned_call(outcome: RawCallOutcome) -> bool:
     )
 
 
-def _is_local_model_registration_failure(
+def _local_model_registration_error(
     status: int,
     payload: bytes,
     *,
     routed_model: str,
-) -> bool:
+) -> str | None:
     """Identify CLIProxyAPI's local pre-egress model registry rejection.
 
     CLIProxyAPI (sdk/api/handlers/handlers_routing.go at c404af96 and in v8)
@@ -1785,28 +1787,28 @@ def _is_local_model_registration_failure(
     """
 
     if status != 400:
-        return False
+        return None
     try:
         decoded = json.loads(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return False
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return None
     if not isinstance(decoded, dict) or ("type" in decoded and decoded["type"] != "error"):
-        return False
+        return None
     error = decoded.get("error")
-    error_type, _, _ = _raw_error_fields(payload)
-    message = error.get("message") if isinstance(error, dict) else None
-    return (
-        error_type == "invalid_request_error"
-        and isinstance(message, str)
-        and (
-            message == f"unknown provider for model {routed_model}"
-            # Its images handler refuses, before any upstream, a model it does not route
-            # there (sdk/api/handlers/openai/openai_images_handlers.go at d318bcc3).
-            or message.startswith(
-                f"Model {routed_model} is not supported on /v1/images/generations or /v1/images/edits."
-            )
-        )
-    )
+    if not isinstance(error, dict) or error.get("type") != "invalid_request_error":
+        return None
+    message = error.get("message")
+    if message == f"unknown provider for model {routed_model}" and (
+        (decoded.get("type") == "error" and "code" not in error)
+        or (error.get("code") == "model_not_found" and error.get("param") == "model")
+    ):
+        return "model_unavailable"
+    # The image handler's local endpoint rejection is a distinct, unchanged contract.
+    if isinstance(message, str) and message.startswith(
+        f"Model {routed_model} is not supported on /v1/images/generations or /v1/images/edits."
+    ):
+        return "engine_down"
+    return None
 
 
 def _copy_sync_response(
@@ -2467,6 +2469,7 @@ def _outcome(
     rejection: UpstreamRejection | None = None,
     hosted_tools: frozenset[str] = frozenset(),
     served_tier: ServedTier | None = None,
+    local_model_unregistered: bool = False,
 ) -> RawCallOutcome:
     return RawCallOutcome(
         kind=kind,
@@ -2488,6 +2491,7 @@ def _outcome(
         rejection=rejection,
         hosted_tools=hosted_tools,
         served_tier=served_tier,
+        local_model_unregistered=local_model_unregistered,
     )
 
 

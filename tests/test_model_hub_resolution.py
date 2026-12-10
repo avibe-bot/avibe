@@ -816,6 +816,8 @@ def test_a_status_that_clears_the_request_outranks_a_request_family_code(
         )
     )
 
+    if code == "model_not_found":
+        action, reason, cooldown_seconds = "fallback", "model_unavailable", 0
     assert (decision.action, decision.reason, decision.cooldown_seconds) == (action, reason, cooldown_seconds)
     if action == "surface":
         assert decision.error_code == "upstream_request_invalid"
@@ -870,6 +872,54 @@ def test_a_stalled_relay_wrapped_in_a_request_class_code_falls_back_and_cools_it
         ("cooldown", first.id, None, "server_error"),
         ("switch", first.id, second.id, "server_error"),
     ]
+
+
+@pytest.mark.parametrize("code", ["model_not_found", "unknown_model"])
+def test_typed_model_error_after_output_remains_terminal(code):
+    outcome = RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=200, error_code=code,
+        redacted_message=None, stream_started=True, model_id="actual", source_id="src_route041",
+    )
+    decision = classify_outcome(outcome)
+    assert (decision.action, decision.reason, decision.error_code) == ("surface", None, "upstream_request_invalid")
+
+
+@pytest.mark.parametrize("exhausted", [False, True], ids=["handoff", "exhausted"])
+def test_named_model_refusals_walk_mapped_hops_without_changing_health(tmp_path, exhausted):
+    """MH-ROUTING-010: a missing model rules out one exact hop, not the whole Source or request."""
+    first = _source("src_route041", ("stale", "new"))
+    second = _source("src_route042", ("backup",))
+    second.display_name = "Backup Source"
+    config = _config([first, second])
+    hops = [(first.id, "stale"), (first.id, "new"), (second.id, "backup")]
+    config.agents["claude"].routes["claude-opus-4-6"] = ModelHubRouteConfig(
+        hops=tuple(ModelHubRouteHopConfig(*hop) for hop in hops)
+    )
+    adapter = FakeAdapter()
+    for (source_id, model), code in zip(hops, (None, "model_not_found", "unknown_model" if exhausted else None)):
+        local = model == "stale"
+        failed = local or code is not None
+        adapter.outcomes.append(RawCallOutcome(
+            kind=RawOutcomeKind.HTTP_ERROR if failed else RawOutcomeKind.SUCCESS,
+            http_status=400 if local else 404 if failed else 200,
+            error_type="invalid_request_error" if code else None, error_code=code, local_model_unregistered=local,
+            source_id=source_id, model_id=model, stream_started=False, redacted_message=None,
+        ))
+    service, store, _ = _service(tmp_path, config, adapter)
+    before = [s.state.to_payload() for s in store.load().sources]
+    invoke = service.resolve_with_recovery(backend="claude", model_id="claude-opus-4-6", request={})
+    if exhausted:
+        with pytest.raises(ModelHubError) as raised:
+            asyncio.run(invoke)
+        assert (raised.value.code, raised.value.status) == ("model_unavailable", 400)
+        copy = project_turn_outcome_copy(raised.value.turn_outcome)
+        assert (copy.key, copy.params) == ("modelHub.launch.model_unavailable", {"model": "backup", "source": "Backup Source"})
+    else:
+        assert asyncio.run(invoke).source_id == second.id
+    assert adapter.invocations == hops
+    assert [s.state.to_payload() for s in store.load().sources] == before
+    assert not service.recovery_annotations(store.load())
+    assert [(e["kind"], e["reason"]) for e in service.events.list()] == ([] if exhausted else [("switch", "model_unavailable")])
 
 
 @pytest.mark.parametrize("status", [401, 402, 403, 429, 500])
