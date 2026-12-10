@@ -645,10 +645,10 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
      while an Agent works. */
   --composer-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.09), 0 10px 28px -12px rgba(0, 0, 0, 0.7);
   --composer-shadow-focus: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px color-mix(in srgb, var(--mint) 45%, transparent), 0 10px 28px -12px rgba(0, 0, 0, 0.7);
-  /* Selected sidebar session row (owner pick 2026-12-10, step (b) 半透轻纱): half-strength
-     mint veil with a delicate inset hairline rim, no top specular highlight and no outer shadow. */
-  --session-selected-bg: linear-gradient(180deg, color-mix(in srgb, var(--mint) 6%, transparent) 0%, color-mix(in srgb, var(--mint) 2.5%, transparent) 100%);
-  --session-selected-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mint) 15%, transparent);
+  /* Selected sidebar session row (owner pick 2026-12-11, 80% step): mint veil
+     with an inset hairline rim, no top specular highlight and no outer shadow. */
+  --session-selected-bg: linear-gradient(180deg, color-mix(in srgb, var(--mint) 9.6%, transparent) 0%, color-mix(in srgb, var(--mint) 4%, transparent) 100%);
+  --session-selected-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mint) 24%, transparent);
   /* Light that is live (a status dot) keeps its glow in the theme's own accent;
      these are its blur and strength. Brand decoration keeps its glow here; in
      Light it becomes `--glow-soft`, a soft shadow of its own hue, and an unread
@@ -873,8 +873,8 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --elevation-3-up: 0 -1px 0 rgba(8, 8, 18, 0.07), 0 -12px 32px -12px rgba(10, 52, 44, 0.16);
     --composer-shadow: 0 0 0 1px rgba(8, 8, 18, 0.04), 0 1px 2px rgba(10, 52, 44, 0.05), 0 10px 28px -12px rgba(10, 52, 44, 0.18);
     --composer-shadow-focus: 0 0 0 1px color-mix(in srgb, var(--mint) 50%, transparent), 0 1px 2px rgba(10, 52, 44, 0.05), 0 10px 28px -12px color-mix(in srgb, var(--mint) 35%, transparent);
-    --session-selected-bg: linear-gradient(180deg, color-mix(in srgb, var(--mint) 5.5%, var(--surface)) 0%, color-mix(in srgb, var(--mint) 3%, var(--surface)) 100%);
-    --session-selected-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mint) 18%, transparent);
+    --session-selected-bg: linear-gradient(180deg, color-mix(in srgb, var(--mint) 8.8%, var(--surface)) 0%, color-mix(in srgb, var(--mint) 4.8%, var(--surface)) 100%);
+    --session-selected-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mint) 29%, transparent);
     --dot-glow-blur: 6px;
     --dot-glow-alpha: 60%;
     --unread-shadow: 0 10px 26px -12px color-mix(in srgb, var(--mint) 45%, transparent);
@@ -1052,8 +1052,8 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --elevation-3-up: 0 -1px 0 rgba(8, 8, 18, 0.07), 0 -12px 32px -12px rgba(10, 52, 44, 0.16);
   --composer-shadow: 0 0 0 1px rgba(8, 8, 18, 0.04), 0 1px 2px rgba(10, 52, 44, 0.05), 0 10px 28px -12px rgba(10, 52, 44, 0.18);
   --composer-shadow-focus: 0 0 0 1px color-mix(in srgb, var(--mint) 50%, transparent), 0 1px 2px rgba(10, 52, 44, 0.05), 0 10px 28px -12px color-mix(in srgb, var(--mint) 35%, transparent);
-  --session-selected-bg: linear-gradient(180deg, color-mix(in srgb, var(--mint) 5.5%, var(--surface)) 0%, color-mix(in srgb, var(--mint) 3%, var(--surface)) 100%);
-  --session-selected-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mint) 18%, transparent);
+  --session-selected-bg: linear-gradient(180deg, color-mix(in srgb, var(--mint) 8.8%, var(--surface)) 0%, color-mix(in srgb, var(--mint) 4.8%, var(--surface)) 100%);
+  --session-selected-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mint) 29%, transparent);
   --dot-glow-blur: 6px;
   --dot-glow-alpha: 60%;
   --unread-shadow: 0 10px 26px -12px color-mix(in srgb, var(--mint) 45%, transparent);
@@ -2197,15 +2197,7 @@ pre,
   }
 }
 
-/* The composer's edge (ui/design: system/elevation/edges, chat/conversation/default,
-   mobile/bot-conversation/main-running). At rest a gradient hairline (mint, cyan,
-   violet) drawn as its border over a soft edge; focused, a mint ring outside it;
-   while an Agent works (`data-working`), a light sweeps the hairline, one turn in
-   2.8 s, and holds still under reduced motion. The fill is the composer's
-   surface, painted inside the border so the hairline shows around it. The shadow
-   is the caller's: `shadow-composer`, and `shadow-composer-focus` while focused
-   or working. */
-/* Selected sidebar session row (owner pick 2026-12-10, step (b) 半透轻纱).
+/* Selected sidebar session row (owner pick 2026-12-11, 80% step).
    Inset hairline rim keeps row geometry identical to resting/hovered rows; forced-colors
    adds a system Highlight outline because box-shadow is stripped in high-contrast mode. */
 @utility session-row-selected {
@@ -2218,6 +2210,14 @@ pre,
   }
 }
 
+/* The composer's edge (ui/design: system/elevation/edges, chat/conversation/default,
+   mobile/bot-conversation/main-running). At rest a gradient hairline (mint, cyan,
+   violet) drawn as its border over a soft edge; focused, a mint ring outside it;
+   while an Agent works (`data-working`), a light sweeps the hairline, one turn in
+   2.8 s, and holds still under reduced motion. The fill is the composer's
+   surface, painted inside the border so the hairline shows around it. The shadow
+   is the caller's: `shadow-composer`, and `shadow-composer-focus` while focused
+   or working. */
 @property --composer-sweep {
   syntax: "<angle>";
   inherits: false;

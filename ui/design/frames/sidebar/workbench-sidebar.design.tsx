@@ -116,7 +116,7 @@ const designFrames = frames([
   },
   {
     name: 'session-selected',
-    title: '侧边栏 · 选中闲置会话（半透轻纱 + 细边环、灰点保持状态色）+ 悬停邻居',
+    title: '侧边栏 · 选中闲置会话（80% 半透轻纱 + 细边环、灰点保持状态色）+ 悬停邻居',
     width: 248,
     height: 640,
     status: 'shipped',
@@ -137,7 +137,7 @@ const designFrames = frames([
   },
   {
     name: 'session-selected-running',
-    title: '侧边栏 · 选中运行中会话（半透轻纱上薄荷运行点与未读数清晰可读）',
+    title: '侧边栏 · 选中运行中会话（80% 半透轻纱上薄荷运行点与未读数清晰可读）',
     width: 248,
     height: 640,
     status: 'shipped',
