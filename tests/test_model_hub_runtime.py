@@ -11513,6 +11513,7 @@ def test_antigravity_content_profile_is_on_by_default(tmp_path: Path) -> None:
     assert yaml.safe_load(default.read_text())["oauth"]["providers"]["antigravity"] == {
         "client-profile": "cli",
         "content-profile": "agy",
+        "agy-builtin-tools": "client",
         "agy-tool-catalog": "compact",
     }
 
