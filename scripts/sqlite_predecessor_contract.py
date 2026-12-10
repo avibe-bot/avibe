@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 import errno
 import hashlib
 import importlib.metadata
@@ -1038,8 +1038,15 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
                           'ordinary_used_bytes': [before_used, after_used],
                           'ordinary_allowed_allocation_growth_bytes': allowed_growth}), flush=True)
         if after_used - before_used > allowed_growth:
-            print(json.dumps({'ordinary_allocation_changes': allocation_changes(before_files, file_allocations(volume))}),
-                  flush=True)
+            try:
+                changes = allocation_changes(before_files, file_allocations(volume))
+                print(json.dumps({'ordinary_allocation_changes': changes}), flush=True)
+            except OSError as error:
+                path = Path(os.fsdecode(error.filename)) if error.filename is not None else None
+                with suppress(OSError):  # Even an unavailable output stream must not mask the growth failure.
+                    print(json.dumps({'ordinary_allocation_changes': 'could not be taken', 'error': type(error).__name__,
+                                      'path': str(path.relative_to(volume)) if path and path.is_relative_to(volume) else None}),
+                          file=sys.stderr, flush=True)
             raise RuntimeError('Ordinary command grew the bounded volume beyond SQLite side-file and permitted PID stamp allocation')
         _require_same_inodes(home, {'inodes': inodes})
         _require_position(db, profile['parent'], 3)

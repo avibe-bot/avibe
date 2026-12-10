@@ -102,21 +102,26 @@ def check_window(volume: Path, db: Path, floor: int, *, stage: str = 'reserve ba
 
 
 def file_allocations(volume: Path) -> dict[str, int]:
-    """Physical bytes by relative path, without following links or opening files."""
+    """Physical bytes for files, directories and links, without following links or opening files."""
     def walk_error(error):
         # mkfs creates this empty, root-only directory on the fresh proof volume.
-        if not (isinstance(error, PermissionError) and Path(error.filename) == volume / 'lost+found'):
+        if not (isinstance(error, PermissionError) and error.filename is not None
+                and Path(error.filename) == volume / 'lost+found'):
             raise error
 
-    sizes = {}
-    for directory, _, names in os.walk(volume, onerror=walk_error):
-        for name in names:
+    sizes = {'.': volume.lstat().st_blocks * 512}
+    for directory, dirs, names in os.walk(volume, onerror=walk_error, followlinks=False):
+        for name in (*dirs, *names):
             path = Path(directory, name)
             relative = str(path.relative_to(volume))
-            if relative != _RESERVE:
+            if relative == _RESERVE:
+                continue
+            try:
                 entry = path.lstat()
-                if stat.S_ISREG(entry.st_mode):
-                    sizes[relative] = entry.st_blocks * 512
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(entry.st_mode) or stat.S_ISDIR(entry.st_mode) or stat.S_ISLNK(entry.st_mode):
+                sizes[relative] = entry.st_blocks * 512
     return sizes
 
 

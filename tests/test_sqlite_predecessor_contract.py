@@ -642,6 +642,26 @@ def test_constrain_settles_before_sizing_reserve_and_sampling_baseline(tmp_path,
         assert calls == ['sync', 'main', 'volume', 'reserve', 'main', 'volume']
 
 
+@pytest.mark.parametrize('denied', ['lost+found', 'nested/lost+found', 'other', None])
+def test_inventory_only_skips_top_level_lost_found(tmp_path, monkeypatch, denied):
+    from scripts import sqlite_proof_capacity as capacity
+
+    error = PermissionError(13, 'unreadable', str(tmp_path / denied) if denied else None)
+
+    def walk(volume, *, onerror, followlinks):
+        onerror(error)
+        # Entry disappeared after the directory was listed.
+        return [(volume, [], ['gone'])]
+
+    monkeypatch.setattr(os, 'walk', walk)
+    if denied == 'lost+found':
+        assert capacity.file_allocations(tmp_path) == {'.': tmp_path.lstat().st_blocks * 512}
+    else:
+        with pytest.raises(PermissionError) as exc:
+            capacity.file_allocations(tmp_path)
+        assert exc.value is error
+
+
 def test_position_verification_opens_existing_database_read_only(tmp_path, monkeypatch):
     from contextlib import closing
 
@@ -911,7 +931,7 @@ def test_classifications_cannot_overlap_or_name_absent_revisions(monkeypatch, co
     (False, None, None), (True, None, None), (False, 'refuse', None), (True, 'refuse', None),
     (True, 'admit', None), (False, 'unknown', 'unclassified'),
     (True, None, 'after ordinary opener'), (True, None, 'after held position verification'),
-    (True, 'refuse', 'used-bytes'),
+    (True, 'refuse', 'used-bytes'), (True, 'refuse', 'unreadable-inventory'),
 ])
 def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_path, monkeypatch, capsys,
                                                                           strict, later, failure):
@@ -947,16 +967,31 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
             return {**result, 'revision': late if later else cut}
         return result
 
+    excess_growth = failure in ('used-bytes', 'unreadable-inventory')
+    root_before = None
+
     def ordinary(python, home, *, required, block_size, has_pending):
+        nonlocal root_before
         assert has_pending is bool(later)
         assert python == candidate and home == tmp_path
         assert required is expect_refusal and block_size == 4096
         calls.append('ordinary')
-        if failure == 'used-bytes':
+        if excess_growth:
+            root_before = home.lstat().st_blocks * 512
+            (home / 'new-dir').mkdir()
             (home / 'scratch').write_bytes(b'x' * 4096)
             (home / 'empty').touch()
             (home / '.sqlite-proof-reserve').write_bytes(b'x' * 4096)
             (home / 'alias').symlink_to(home / 'scratch')
+            if failure == 'unreadable-inventory':
+                real_scandir = os.scandir
+
+                def scandir(path):
+                    if path == str(home / 'new-dir'):
+                        raise PermissionError(13, 'detail not for the log', path)
+                    return real_scandir(path)
+
+                monkeypatch.setattr(os, 'scandir', scandir)
         return 32768 if later else 0
 
     def position(*args):
@@ -976,7 +1011,7 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
         calls.append(stage)
         if failure == stage:
             raise RuntimeError(f'Actual free space is outside the proof window: {stage}')
-        used = 100 + (32768 if later else 0) + (4096 if failure == 'used-bytes' else 0)
+        used = 100 + (32768 if later else 0) + (4096 if excess_growth else 0)
         return {'available_bytes': 273, 'used_bytes_before': used}
 
     def cross(*args, **kwargs):
@@ -1000,7 +1035,7 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
             contract.verify_predecessor(predecessor, tmp_path, **args)
         assert not calls
         return
-    if failure == 'used-bytes':
+    if excess_growth:
         (tmp_path / 'scratch').touch()
         with pytest.raises(RuntimeError, match='grew the bounded volume beyond SQLite side-file'):
             contract.verify_predecessor(predecessor, tmp_path, **args)
@@ -1012,14 +1047,23 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
     else:
         assert contract.verify_predecessor(predecessor, tmp_path, **args)[0] == 4
         assert calls == ['constrain', 'ordinary', *stages, 'service-start', 'release-constraint']
-    log = capsys.readouterr().out
+    captured = capsys.readouterr()
+    log = captured.out
     if failure == 'used-bytes':
         allocated = (tmp_path / 'scratch').lstat().st_blocks * 512
         assert allocated > 0
-        assert json.loads(log.splitlines()[-1]) == {'ordinary_allocation_changes': [
-            dict(path='scratch', before_bytes=0, after_bytes=allocated, delta_bytes=allocated),
-            dict(path='empty', before_bytes=None, after_bytes=0, delta_bytes=0),
-        ]}
+        expected = [dict(path='scratch', before_bytes=0, after_bytes=allocated, delta_bytes=allocated)]
+        for name in ('empty', 'new-dir', 'alias'):
+            size = (tmp_path / name).lstat().st_blocks * 512
+            expected.append(dict(path=name, before_bytes=None, after_bytes=size, delta_bytes=size))
+        root_after = tmp_path.lstat().st_blocks * 512
+        if root_after != root_before:
+            expected.append(dict(path='.', before_bytes=root_before, after_bytes=root_after, delta_bytes=root_after-root_before))
+        assert json.loads(log.splitlines()[-1]) == {'ordinary_allocation_changes': sorted(
+            expected, key=lambda change: (-abs(change['delta_bytes']), change['path']))}
+    elif failure == 'unreadable-inventory':
+        assert json.loads(captured.err.splitlines()[-1]) == {
+            'ordinary_allocation_changes': 'could not be taken', 'error': 'PermissionError', 'path': 'new-dir'}
     assert ('candidate adds no pending schema: refusal not applicable' in log) is (not later)
     assert ('admitted: later revisions add nothing an opener needs' in log) is (later == 'admit')
     assert ('"free_bytes_after_ordinary_admission": 273' in log) is (not expect_refusal and not failure)
