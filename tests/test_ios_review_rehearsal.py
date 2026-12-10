@@ -458,7 +458,7 @@ def test_unapproved_consent_cannot_pass_on_stable_workbench(tmp_path):
     rc, lines = _run_report(tmp_path, b"".join([*CANDIDATES[:OPEN_INSTANCE], row.encode() + b"\n", *tail]))
     assert rc == 1 and lines[OPEN_INSTANCE] == row
     assert lines[-1] == "[rehearsal] overall=failed failed_step=open_instance"
-    assert all(line.endswith("detail=after_failure") for line in lines[OPEN_INSTANCE + 1:-1])
+    assert lines[OPEN_INSTANCE + 1:-1] == [record.decode().rstrip("\n") for record in tail]
 
 
 def test_landed_after_authorized_consent(tmp_path):
