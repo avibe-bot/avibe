@@ -134,9 +134,15 @@ _PROVIDER_KEY_FAMILIES = {
 }
 
 
-def _assert_migrated_survival(rendered: dict, loaded: dict) -> None:
-    """CPA's documented v7->v8 save migration keeps everything Avibe relies on."""
-    assert loaded.get("config-version") == 8, loaded.get("config-version")
+def _assert_migrated_survival(rendered: dict, loaded: dict) -> bool:
+    """CPA's documented v7->v8 save migration keeps everything Avibe relies on.
+
+    A start reads Avibe's render as written; the migration appears on the
+    management PUT that hot reload uses. Return whether this phase migrated.
+    """
+    if loaded.get("config-version") != 8:
+        assert loaded == rendered
+        return False
     assert loaded["access"]["api-keys"] == rendered["api-keys"]
     assert loaded["server"]["server-id"] == rendered["server"]["server-id"]
     assert loaded["oauth"]["auth-dir"] == rendered["auth-dir"]
@@ -174,6 +180,7 @@ def _assert_migrated_survival(rendered: dict, loaded: dict) -> None:
     assert loaded["oauth"]["providers"]["antigravity"]["antigravity-credits"] == (
         rendered["quota-exceeded"]["antigravity-credits"]
     )
+    return True
 
 
 def _secret_masked_sha(data: bytes) -> str:
@@ -221,14 +228,13 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
             lambda: all(client.list_model_names(timeout=1.0).get(model) == name for model, name in expected.items()),
             what="start projection listed",
         )
-        settings = client.management_request("GET", "/config")
         after_start = config_path.read_bytes()
 
         previous = store.list_sources()
         store.set_models("src_contract000", ("chat-model", "chat-text-only", "chat-added"))
         adapter.supervisor.reload_config_if_running(previous)
         [reload_text] = sent
-        client.management_request("GET", "/config")
+        settings = client.management_request("GET", "/config")
         after_reload = config_path.read_bytes()
 
     evidence = {}
@@ -245,7 +251,7 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
         else:
             assert "server" not in rendered and "server" not in loaded
         server_ids.append(server_id)
-        _assert_migrated_survival(rendered, loaded)
+        migrated = _assert_migrated_survival(rendered, loaded)
         evidence[phase] = {
             "avibe_sha": _sha(avibe_text.encode()),
             "file_sha": _sha(on_disk),
@@ -253,15 +259,16 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
             "file_secret_masked_sha": _secret_masked_sha(on_disk),
             "stored_secret_kind": "bcrypt" if stored.startswith(("$2a$", "$2b$", "$2y$")) else (
                 "plaintext" if stored == plaintext else "other"),
-            "migrated_to_v8": loaded.get("config-version") == 8,
+            "migrated_to_v8": migrated,
             "settings_survived": True,
         }
     evidence["stable_server_id"] = server_ids[0] == server_ids[1]
     evidence["get_config_shape"] = _shape(settings)
     _write_evidence(tmp_path, evidence)
     assert evidence["stable_server_id"], "hot reload changed the engine server identity"
+    assert not evidence["start"]["migrated_to_v8"], evidence["start"]
+    assert evidence["reload"]["migrated_to_v8"], evidence["reload"]
     for phase in ("start", "reload"):
-        assert evidence[phase]["migrated_to_v8"], evidence[phase]
         assert evidence[phase]["stored_secret_kind"] in {"bcrypt", "plaintext"}, evidence[phase]
     # The settings Avibe relies on were read, not dropped as unknown keys.
     assert settings["routing"]["retry"]["request-retry"] == 0
