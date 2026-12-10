@@ -1465,7 +1465,21 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     ],
   );
 
-  const [store] = useState(() => createWorkbenchInboxTrackedStore());
+  const [store] = useState(() =>
+    createWorkbenchInboxTrackedStore({
+      inboxSessions,
+      unreadBySession,
+      unreadLoaded,
+      totalUnread,
+      unreadSessions,
+      unreadByCategory,
+      badgeTotal,
+      nextCursor,
+      feedStatus,
+      loading,
+      loadingMore,
+    }),
+  );
   useLayoutEffect(() => {
     store.update(value);
   }, [store, value]);

@@ -3541,13 +3541,26 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     invalidateInFlightGets((path) => predicate(path));
   };
 
-  const clearSessionReadCache = (sessionId: string, scope: 'session' | 'all' = 'all') => {
+  const clearSessionReadCache = (
+    sessionId: string,
+    scope: 'session' | 'session-and-projects' | 'all' = 'all',
+  ) => {
     const encoded = encodeURIComponent(sessionId);
     const sessionPrefix = `/api/sessions/${encoded}`;
     if (scope === 'session') {
       clearReadCacheMatching((path) =>
         path === sessionPrefix ||
         path.startsWith(`${sessionPrefix}/`),
+      );
+      return;
+    }
+    if (scope === 'session-and-projects') {
+      clearReadCacheMatching((path) =>
+        path === sessionPrefix ||
+        path.startsWith(`${sessionPrefix}/`) ||
+        path.startsWith('/api/sessions?') ||
+        path === '/api/sessions' ||
+        path.startsWith('/api/workbench/projects-bootstrap'),
       );
       return;
     }
@@ -4399,7 +4412,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     source.addEventListener('turn.start', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<{ session_id: string }>(e.data);
       if (!envelope) return;
-      clearSessionReadCache(envelope.data.session_id, 'session');
+      clearSessionReadCache(envelope.data.session_id, 'session-and-projects');
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onTurnStart?.(envelope.data);
@@ -4408,7 +4421,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     source.addEventListener('turn.end', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<{ session_id: string }>(e.data);
       if (!envelope) return;
-      clearSessionReadCache(envelope.data.session_id, 'session');
+      clearSessionReadCache(envelope.data.session_id, 'session-and-projects');
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onTurnEnd?.(envelope.data);
@@ -4420,7 +4433,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         agent_status: 'idle' | 'running' | 'failed';
       }>(e.data);
       if (!envelope) return;
-      clearSessionReadCache(envelope.data.session_id, 'session');
+      clearSessionReadCache(envelope.data.session_id, 'session-and-projects');
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onSessionStatus?.(envelope.data);

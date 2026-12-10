@@ -1,4 +1,4 @@
-import { createContext, use, useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react';
+import { createContext, use, useCallback, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { InboxSession } from './ApiContext';
 import type { UnreadByCategory } from '../lib/notificationPreferences';
@@ -112,9 +112,9 @@ const INITIAL_INBOX_STATE: InboxState = {
 };
 
 export function createWorkbenchInboxTrackedStore(
-  initial: InboxState = INITIAL_INBOX_STATE,
+  initial?: Partial<InboxState>,
 ): WorkbenchInboxTrackedStore {
-  let current = initial;
+  let current: InboxState = initial ? { ...INITIAL_INBOX_STATE, ...initial } : INITIAL_INBOX_STATE;
   const listeners = new Set<() => void>();
   const sessionUnreadListeners = new Map<string, Set<() => void>>();
 
@@ -165,74 +165,132 @@ export function createWorkbenchInboxTrackedStore(
 
 export const WorkbenchInboxStoreContext = createContext<WorkbenchInboxTrackedStore | null>(null);
 
+const ACTION_KEYS = new Set<PropertyKey>(['refresh', 'loadMore', 'markRead', 'activateFeed']);
+
+interface TrackedInboxRenderPass {
+  proxy: InboxState;
+  finish: () => { snapshot: InboxState; accessed: ReadonlySet<PropertyKey> };
+}
+
+function createTrackedInboxRenderPass(
+  store: WorkbenchInboxTrackedStore,
+  actions: WorkbenchInboxActions | undefined,
+): TrackedInboxRenderPass {
+  const snapshot = store.getSnapshot();
+  const accessed = new Set<PropertyKey>();
+  let recording = true;
+
+  const proxy = new Proxy(snapshot, {
+    get(_target, prop, receiver) {
+      // Action callbacks come straight from WorkbenchInboxActionsContext so
+      // Render 1 and child mount effects immediately see the real handlers
+      // rather than initial placeholder stubs.
+      if (actions && ACTION_KEYS.has(prop)) {
+        return Reflect.get(actions, prop, receiver);
+      }
+      if (recording) {
+        accessed.add(prop);
+        return Reflect.get(snapshot, prop, receiver);
+      }
+      // Post-commit reads (event handlers, effects, test probes) always read
+      // the live snapshot without mutating the render subscription set.
+      return Reflect.get(store.getSnapshot(), prop, receiver);
+    },
+    has(_target, prop) {
+      return Reflect.has(recording ? snapshot : store.getSnapshot(), prop);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(recording ? snapshot : store.getSnapshot());
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return Reflect.getOwnPropertyDescriptor(recording ? snapshot : store.getSnapshot(), prop);
+    },
+  });
+
+  return {
+    proxy,
+    finish: () => {
+      recording = false;
+      return { snapshot, accessed };
+    },
+  };
+}
+
 interface TrackedInboxReader {
   store: WorkbenchInboxTrackedStore;
   subscribe: (onStoreChange: () => void) => () => void;
   getVersion: () => number;
-  proxyForVersion: (version: number) => InboxState;
+  commitRender: (pass: TrackedInboxRenderPass) => void;
 }
 
 const NOOP_SUBSCRIBE = () => () => undefined;
 const ZERO_VERSION = () => 0;
 
+function hasTrackedInboxDiff(
+  fromSnapshot: InboxState,
+  toSnapshot: InboxState,
+  keys: ReadonlySet<PropertyKey>,
+): boolean {
+  if (Object.is(fromSnapshot, toSnapshot)) return false;
+  for (const key of keys) {
+    if (!Object.is(Reflect.get(fromSnapshot, key), Reflect.get(toSnapshot, key))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function createTrackedInboxReader(store: WorkbenchInboxTrackedStore): TrackedInboxReader {
-  const accessed = new Map<PropertyKey, unknown>();
-  let lastChecked = store.getSnapshot();
+  let committedSnapshot = store.getSnapshot();
+  let committedKeys: ReadonlySet<PropertyKey> = new Set();
+  let lastChecked = committedSnapshot;
   let version = 0;
-  let cachedVersion = -1;
-  let cachedProxy: InboxState | null = null;
+  let notifyStoreChange: (() => void) | null = null;
 
   const getVersion = (): number => {
     const latest = store.getSnapshot();
     if (!Object.is(lastChecked, latest)) {
       lastChecked = latest;
-      for (const [key, prevVal] of accessed) {
-        if (!Object.is(prevVal, Reflect.get(latest, key))) {
-          version += 1;
-          break;
-        }
+      if (hasTrackedInboxDiff(committedSnapshot, latest, committedKeys)) {
+        version += 1;
       }
     }
     return version;
   };
 
-  const subscribe = (onStoreChange: () => void): (() => void) =>
-    store.subscribe(() => {
+  const subscribe = (onStoreChange: () => void): (() => void) => {
+    notifyStoreChange = onStoreChange;
+    const unsubscribe = store.subscribe(() => {
       const before = version;
       if (getVersion() !== before) {
         onStoreChange();
       }
     });
-
-  const proxyForVersion = (targetVersion: number): InboxState => {
-    if (cachedProxy !== null && cachedVersion === targetVersion) {
-      return cachedProxy;
-    }
-    cachedVersion = targetVersion;
-    cachedProxy = new Proxy(store.getSnapshot(), {
-      get(_target, prop, receiver) {
-        const live = store.getSnapshot();
-        const val = Reflect.get(live, prop, receiver);
-        accessed.set(prop, val);
-        return val;
-      },
-      has(_target, prop) {
-        return Reflect.has(store.getSnapshot(), prop);
-      },
-      ownKeys() {
-        return Reflect.ownKeys(store.getSnapshot());
-      },
-      getOwnPropertyDescriptor(_target, prop) {
-        return Reflect.getOwnPropertyDescriptor(store.getSnapshot(), prop);
-      },
-    });
-    return cachedProxy;
+    return () => {
+      if (notifyStoreChange === onStoreChange) notifyStoreChange = null;
+      unsubscribe();
+    };
   };
 
-  return { store, subscribe, getVersion, proxyForVersion };
+  const commitRender = (pass: TrackedInboxRenderPass): void => {
+    const { snapshot, accessed } = pass.finish();
+    committedSnapshot = snapshot;
+    committedKeys = accessed;
+    const latest = store.getSnapshot();
+    lastChecked = latest;
+    if (hasTrackedInboxDiff(snapshot, latest, accessed)) {
+      version += 1;
+      notifyStoreChange?.();
+    }
+  };
+
+  return { store, subscribe, getVersion, commitRender };
 }
 
-function useTrackedInboxStore(store: WorkbenchInboxTrackedStore | null): InboxState | null {
+function useTrackedInboxStore(
+  store: WorkbenchInboxTrackedStore | null,
+  actions: WorkbenchInboxActions | undefined,
+): InboxState | null {
   const [reader, setReader] = useState<TrackedInboxReader | null>(() =>
     store ? createTrackedInboxReader(store) : null,
   );
@@ -245,12 +303,23 @@ function useTrackedInboxStore(store: WorkbenchInboxTrackedStore | null): InboxSt
   if (activeReader !== reader) {
     setReader(activeReader);
   }
-  const version = useSyncExternalStore(
+  useSyncExternalStore(
     activeReader ? activeReader.subscribe : NOOP_SUBSCRIBE,
     activeReader ? activeReader.getVersion : ZERO_VERSION,
     activeReader ? activeReader.getVersion : ZERO_VERSION,
   );
-  return activeReader ? activeReader.proxyForVersion(version) : null;
+
+  // Per-render tracking pass pinned to this render's snapshot: aborted React 19
+  // concurrent renders cannot pollute subscriptions, and conditional keys that
+  // stop being read are pruned on commit.
+  const renderPass = store ? createTrackedInboxRenderPass(store, actions) : null;
+
+  useLayoutEffect(() => {
+    if (!activeReader || !renderPass) return;
+    activeReader.commitRender(renderPass);
+  });
+
+  return renderPass ? renderPass.proxy : null;
 }
 
 /** Read only the stable Inbox actions without subscribing to unread or feed updates. */
@@ -312,7 +381,7 @@ export const useSessionUnreadCount = (sessionId: string | null | undefined): num
 export const useWorkbenchInbox = (options?: { feed?: boolean }): InboxState => {
   const store = useContext(WorkbenchInboxStoreContext);
   const actions = useContext(WorkbenchInboxActionsContext);
-  const tracked = useTrackedInboxStore(store);
+  const tracked = useTrackedInboxStore(store, actions);
   const fallback = tracked ? undefined : use(WorkbenchInboxContext);
   const feed = options?.feed ?? true;
   const activateFeed = actions?.activateFeed ?? fallback?.activateFeed;

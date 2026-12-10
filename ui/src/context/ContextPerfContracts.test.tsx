@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { act, cleanup, render, screen } from '@testing-library/react';
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -370,6 +370,146 @@ describe('WorkbenchProjectsContext split, reconcile pagination, and agent_activi
     expect(listSessions).toHaveBeenCalledTimes(1);
   });
 
+  it('does not leave an orphaned trailing agent_activity timer when reconcileSessions is already in flight', async () => {
+    vi.useFakeTimers();
+    const project = makeProject('p1');
+    const session = makeSession('ses_1', 'p1');
+    let handlers: WorkbenchEventHandlers | null = null;
+    let resolveFirst!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
+    const firstRead = new Promise<{ sessions: WorkbenchSession[]; next_before_id: null }>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const listSessions = vi
+      .fn()
+      .mockReturnValueOnce(firstRead)
+      .mockResolvedValueOnce({ sessions: [session], next_before_id: null });
+    mockedApiRef.current = {
+      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
+        projects: [project],
+        sessions: { p1: { sessions: [session], next_before_id: null } },
+      }),
+      listSessions,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => {};
+      }),
+    };
+
+    const Reader = () => {
+      useWorkbenchProjectsTree();
+      return null;
+    };
+
+    render(
+      <ToastContext.Provider value={{ showToast: () => undefined }}>
+        <WorkbenchProjectsProvider>
+          <Reader />
+        </WorkbenchProjectsProvider>
+      </ToastContext.Provider>,
+    );
+    await settle();
+
+    // Start an immediate reconcile, then emit agent_activity mid-flight.
+    act(() => {
+      handlers?.onSessionActivity?.({
+        session_id: 'ses_1',
+        scope_id: 'scope_p1',
+        event: 'user_message',
+      });
+    });
+    await settle();
+    expect(listSessions).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      handlers?.onSessionActivity?.({
+        session_id: 'ses_1',
+        scope_id: 'scope_p1',
+        event: 'agent_activity',
+      });
+    });
+
+    await act(async () => {
+      resolveFirst({ sessions: [session], next_before_id: null });
+      await firstRead;
+    });
+    await settle();
+    expect(listSessions).toHaveBeenCalledTimes(2);
+
+    // Advancing past debounce + max-wait must NOT fire an orphaned 3rd request.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(listSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes cache: false on fenced fetchSessions retry so stale idle cache never overwrites live running state', async () => {
+    const project = makeProject('p1');
+    const idleSession = makeSession('ses_1', 'p1');
+    const runningSession: WorkbenchSession = { ...idleSession, agent_status: 'running' };
+    let handlers: WorkbenchEventHandlers | null = null;
+    let resolveInitial!: (val: { sessions: WorkbenchSession[]; next_before_id: null }) => void;
+    const initialRead = new Promise<{ sessions: WorkbenchSession[]; next_before_id: null }>((resolve) => {
+      resolveInitial = resolve;
+    });
+    const listSessions = vi
+      .fn()
+      .mockReturnValueOnce(initialRead)
+      .mockResolvedValueOnce({ sessions: [runningSession], next_before_id: null });
+    mockedApiRef.current = {
+      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
+        projects: [project],
+        sessions: { p1: { sessions: [idleSession], next_before_id: null } },
+      }),
+      listSessions,
+      getSession: vi.fn().mockResolvedValue(runningSession),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => {};
+      }),
+    };
+
+    let treeHandle: WorkbenchProjectsTree | null = null;
+    const Reader = () => {
+      const tree = useWorkbenchProjectsTree();
+      useEffect(() => {
+        treeHandle = tree;
+      }, [tree]);
+      const rows = tree.sessionsOf('p1').sessions ?? [];
+      return <span data-testid="fenced-status">{rows.map((r) => `${r.id}:${r.agent_status}`).join(',')}</span>;
+    };
+
+    render(
+      <ToastContext.Provider value={{ showToast: () => undefined }}>
+        <WorkbenchProjectsProvider>
+          <Reader />
+        </WorkbenchProjectsProvider>
+      </ToastContext.Provider>,
+    );
+    await settle();
+
+    // reloadSessions('p1') starts fetchSessions; while in flight, session.status arrives and fences it.
+    act(() => {
+      treeHandle?.reloadSessions('p1');
+    });
+    await settle();
+    expect(listSessions).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      handlers?.onSessionStatus?.({ session_id: 'ses_1', agent_status: 'running' });
+    });
+    await act(async () => {
+      resolveInitial({ sessions: [idleSession], next_before_id: null });
+      await initialRead;
+    });
+    await settle();
+
+    expect(listSessions).toHaveBeenCalledTimes(2);
+    expect(listSessions).toHaveBeenLastCalledWith(
+      expect.objectContaining({ projectId: 'p1', cache: false }),
+    );
+    expect(screen.getByTestId('fenced-status').textContent).toBe('ses_1:running');
+  });
+
   it('keeps useWorkbenchProjectsActions compatible with direct WorkbenchProjectsContext.Provider mounts', () => {
     const mockRename = vi.fn();
     const mockTree = { renameProject: mockRename } as unknown as WorkbenchProjectsTree;
@@ -508,6 +648,120 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
     expect(actionsRenders).toBe(actionsAfterBoot);
   });
 
+  it('exposes real markRead and refresh handlers on Render 1 mount effects', async () => {
+    const markSessionRead = vi.fn().mockResolvedValue({ ok: true });
+    const listInbox = vi.fn().mockResolvedValue({
+      sessions: [],
+      next_cursor: null,
+      unread_by_session: {},
+    });
+    mockedApiRef.current = {
+      getInboxUnread: vi.fn().mockResolvedValue({ unread_by_session: { ses_mount: 2 } }),
+      listInbox,
+      markSessionRead,
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    };
+
+    const MountMarkRead = () => {
+      const { markRead } = useWorkbenchInbox({ feed: false });
+      useLayoutEffect(() => {
+        void markRead('ses_mount');
+      }, [markRead]);
+      return null;
+    };
+
+    render(
+      <NotificationPreferencesContext.Provider
+        value={{ preferences: DEFAULT_NOTIFICATION_PREFERENCES, loaded: true, setPreference: async () => true }}
+      >
+        <BotRosterContext.Provider value={{ roster: { sessionIds: new Set(), known: true }, publish: () => {} }}>
+          <WorkbenchInboxProvider>
+            <MountMarkRead />
+          </WorkbenchInboxProvider>
+        </BotRosterContext.Provider>
+      </NotificationPreferencesContext.Provider>,
+    );
+    await settle();
+
+    expect(markSessionRead).toHaveBeenCalledTimes(1);
+    expect(markSessionRead).toHaveBeenCalledWith('ses_mount', undefined, { handleError: false });
+  });
+
+  it('prunes conditional property subscriptions and does not track post-commit reads in useWorkbenchInbox', async () => {
+    let handlers: WorkbenchEventHandlers | null = null;
+    mockedApiRef.current = {
+      getInboxUnread: vi.fn().mockResolvedValue({ unread_by_session: { ses_a: 1 } }),
+      listInbox: vi.fn().mockResolvedValue({
+        sessions: [makeInboxRow('ses_a', 'v1', 1)],
+        next_cursor: null,
+        unread_by_session: { ses_a: 1 },
+      }),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => {};
+      }),
+    };
+
+    let renders = 0;
+    let latestProxy: InboxState | null = null;
+    const ConditionalConsumer = ({ showUnread }: { showUnread: boolean }) => {
+      renders += 1;
+      const inbox = useWorkbenchInbox({ feed: false });
+      latestProxy = inbox;
+      return <span data-testid="cond-inbox">{showUnread ? (inbox.unreadBySession.ses_a ?? 0) : 'hidden'}</span>;
+    };
+
+    const FeedActivator = () => {
+      useWorkbenchInbox();
+      return null;
+    };
+
+    const tree = (showUnread: boolean) => (
+      <NotificationPreferencesContext.Provider
+        value={{ preferences: DEFAULT_NOTIFICATION_PREFERENCES, loaded: true, setPreference: async () => true }}
+      >
+        <BotRosterContext.Provider value={{ roster: { sessionIds: new Set(), known: true }, publish: () => {} }}>
+          <WorkbenchInboxProvider>
+            <FeedActivator />
+            <ConditionalConsumer showUnread={showUnread} />
+          </WorkbenchInboxProvider>
+        </BotRosterContext.Provider>
+      </NotificationPreferencesContext.Provider>
+    );
+
+    const { rerender } = render(tree(true));
+    await settle();
+    expect(screen.getByTestId('cond-inbox').textContent).toBe('1');
+
+    // Trigger an update while reading unreadBySession (must update).
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_a', 'v2', 2));
+    });
+    await settle();
+    expect(screen.getByTestId('cond-inbox').textContent).toBe('2');
+
+    // Stop reading unreadBySession in the conditional branch.
+    rerender(tree(false));
+    await settle();
+    expect(screen.getByTestId('cond-inbox').textContent).toBe('hidden');
+    const rendersWhileHidden = renders;
+
+    // Post-commit read returns live data without re-subscribing render tracking.
+    expect(latestProxy?.unreadBySession.ses_a).toBe(2);
+
+    // Subsequent unreadBySession + preview changes must cause ZERO re-renders!
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_a', 'v3', 3));
+    });
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_a', 'v4', 4));
+    });
+    await settle();
+
+    expect(renders).toBe(rendersWhileHidden);
+    expect(latestProxy?.unreadBySession.ses_a).toBe(4);
+  });
+
   it('supports direct WorkbenchInboxContext.Provider fallback for narrow hooks', () => {
     const mockInbox = {
       inboxSessions: [],
@@ -637,6 +891,79 @@ describe('BotsContext volatile status isolation', () => {
     expect(helperDotRenders).toBe(helperAfterBoot);
     expect(stripRenders).toBe(stripAfterBoot + 1);
     expect(mainDotRenders).toBe(mainAfterBoot + 1);
+  });
+
+  it('prunes conditional statusBySession subscription when a consumer stops reading it in useBots', async () => {
+    const mainBot = makeBot('main', 'ses_main', true);
+    let handlers: WorkbenchEventHandlers | null = null;
+    mockedApiRef.current = {
+      listBots: vi.fn().mockResolvedValue({ bots: [mainBot], limit: { count: 1, max: 8 } }),
+      getSession: vi.fn().mockResolvedValue(makeSession('ses_main', 'p1')),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => {};
+      }),
+    };
+
+    let renders = 0;
+    let latestProxy: BotsState | null = null;
+    const ConditionalBotConsumer = ({ showStatus }: { showStatus: boolean }) => {
+      renders += 1;
+      const bots = useBots();
+      latestProxy = bots;
+      return (
+        <span data-testid="cond-bot">
+          {showStatus ? (bots.statusBySession.ses_main ?? 'none') : bots.bots.length}
+        </span>
+      );
+    };
+
+    const tree = (showStatus: boolean) => (
+      <BotRosterContext.Provider value={{ roster: { sessionIds: new Set(), known: false }, publish: () => {} }}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: 'personal',
+            instanceRole: null,
+            capabilities: { is_instance_owner: true, can_read_instance: true, can_chat: true } as never,
+          }}
+        >
+          <BotsProvider>
+            <ConditionalBotConsumer showStatus={showStatus} />
+          </BotsProvider>
+        </InstanceAuthorizationContext.Provider>
+      </BotRosterContext.Provider>
+    );
+
+    const { rerender } = render(tree(true));
+    await settle();
+    expect(screen.getByTestId('cond-bot').textContent).toBe('idle');
+
+    act(() => {
+      handlers?.onSessionStatus?.({ session_id: 'ses_main', agent_status: 'running' });
+    });
+    await settle();
+    expect(screen.getByTestId('cond-bot').textContent).toBe('running');
+
+    // Stop reading statusBySession.
+    rerender(tree(false));
+    await settle();
+    expect(screen.getByTestId('cond-bot').textContent).toBe('1');
+    const rendersAfterHide = renders;
+
+    // Post-commit read sees live value without subscribing future renders.
+    expect(latestProxy?.statusBySession.ses_main).toBe('running');
+
+    act(() => {
+      handlers?.onSessionStatus?.({ session_id: 'ses_main', agent_status: 'idle' });
+    });
+    act(() => {
+      handlers?.onSessionStatus?.({ session_id: 'ses_main', agent_status: 'running' });
+    });
+    await settle();
+
+    expect(renders).toBe(rendersAfterHide);
+    expect(latestProxy?.statusBySession.ses_main).toBe('running');
   });
 
   it('supports direct BotsContext.Provider fallback for useBotStatus and useBotSessionStatus', () => {
@@ -783,7 +1110,7 @@ describe('ApiContext late-subscriber onConnected suppression and scoped cache in
     expect(onConnectedLate).toHaveBeenCalledTimes(1);
   });
 
-  it('scopes message.updated, turn.*, session.status, and queue.updated cache invalidation to the session', async () => {
+  it('scopes message.updated/queue.updated to session and turn.*/session.status to session+projects while keeping inbox warm', async () => {
     vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
     const fetchedUrls: string[] = [];
     vi.stubGlobal(
@@ -796,6 +1123,9 @@ describe('ApiContext late-subscriber onConnected suppression and scoped cache in
         }
         if (url.startsWith('/api/workbench/projects-bootstrap')) {
           return Response.json({ projects: [], sessions: {} });
+        }
+        if (url.startsWith('/api/sessions?')) {
+          return Response.json({ sessions: [], next_before_id: null });
         }
         return Response.json({ id: 'ses_1', agent_status: 'idle' });
       }),
@@ -818,31 +1148,49 @@ describe('ApiContext late-subscriber onConnected suppression and scoped cache in
     );
     await settle();
 
-    // Seed read cache for session, inbox, and projects-bootstrap.
+    // Seed read cache for session, session list, inbox, and projects-bootstrap.
     fetchedUrls.length = 0;
     await apiHandle.getSession('ses_1');
+    await apiHandle.listSessions({ projectId: 'p1', status: 'active', limit: 8 });
     await apiHandle.listInbox({ platform: 'avibe', limit: 30 });
     await apiHandle.getWorkbenchProjectsBootstrap();
-    expect(fetchedUrls).toHaveLength(3);
+    expect(fetchedUrls).toHaveLength(4);
 
-    // Session-scoped events must evict /api/sessions/ses_1 while keeping /api/inbox
-    // and /api/workbench/projects-bootstrap warm in readCache.
+    // message.updated and queue.updated MUST only evict /api/sessions/ses_1,
+    // keeping /api/sessions?*, /api/inbox, and /api/workbench/projects-bootstrap warm.
     const source = FakeEventSource.instances[0];
     act(() => {
       source.emit('message.updated', { type: 'message.updated', data: { id: 'm1', session_id: 'ses_1', text: 'chunk' } });
-      source.emit('turn.start', { type: 'turn.start', data: { session_id: 'ses_1' } });
-      source.emit('turn.end', { type: 'turn.end', data: { session_id: 'ses_1' } });
-      source.emit('session.status', { type: 'session.status', data: { session_id: 'ses_1', agent_status: 'idle' } });
       source.emit('queue.updated', { type: 'queue.updated', data: { session_id: 'ses_1' } });
     });
 
     fetchedUrls.length = 0;
     await apiHandle.getSession('ses_1');
+    await apiHandle.listSessions({ projectId: 'p1', status: 'active', limit: 8 });
     await apiHandle.listInbox({ platform: 'avibe', limit: 30 });
     await apiHandle.getWorkbenchProjectsBootstrap();
     expect(fetchedUrls).toEqual(['/api/sessions/ses_1']);
 
-    // Global events (message.new) MUST still invalidate /api/inbox and projects-bootstrap.
+    // session.status / turn.start / turn.end MUST evict /api/sessions/ses_1, /api/sessions?*,
+    // and /api/workbench/projects-bootstrap while keeping /api/inbox warm.
+    act(() => {
+      source.emit('turn.start', { type: 'turn.start', data: { session_id: 'ses_1' } });
+      source.emit('turn.end', { type: 'turn.end', data: { session_id: 'ses_1' } });
+      source.emit('session.status', { type: 'session.status', data: { session_id: 'ses_1', agent_status: 'running' } });
+    });
+
+    fetchedUrls.length = 0;
+    await apiHandle.getSession('ses_1');
+    await apiHandle.listSessions({ projectId: 'p1', status: 'active', limit: 8 });
+    await apiHandle.listInbox({ platform: 'avibe', limit: 30 });
+    await apiHandle.getWorkbenchProjectsBootstrap();
+    expect(fetchedUrls).toHaveLength(3);
+    expect(fetchedUrls.some((url) => url === '/api/sessions/ses_1')).toBe(true);
+    expect(fetchedUrls.some((url) => url.startsWith('/api/sessions?'))).toBe(true);
+    expect(fetchedUrls.some((url) => url.startsWith('/api/workbench/projects-bootstrap'))).toBe(true);
+    expect(fetchedUrls.some((url) => url.startsWith('/api/inbox'))).toBe(false);
+
+    // Global events (message.new) MUST still invalidate /api/inbox as well.
     act(() => {
       source.emit('message.new', { type: 'message.new', data: { id: 'm2', session_id: 'ses_1', text: 'done' } });
     });

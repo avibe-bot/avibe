@@ -738,7 +738,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     setSessions({});
     setExpanded(new Set());
     setCreating(new Set());
-  }, [commitProjects, setPaintedSnapshot]);
+  }, [clearAgentActivityReconcileTimer, commitProjects, setPaintedSnapshot]);
 
   // ── An outstanding window width is a DEBT, not a queued read ────────────────
   // A foreground restore asks for one row more than is loaded, because the row it
@@ -904,8 +904,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       // mid-read accepts its mutation first (``acceptSessionMutation`` fences
       // ``project:<id>``), so the read in flight is already stale and its own tail
       // re-enters. A second record of that decision would be a second owner.
-      clearAgentActivityReconcileTimer(projectId);
       if (inFlightRef.current.has(projectId)) {
+        clearAgentActivityReconcileTimer(projectId);
         queueReconcile(projectId, opts?.minCount ?? 0);
         return;
       }
@@ -915,6 +915,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       while (true) {
         const targetCount = windowTarget(projectId);
         if (targetCount === 0) return; // nothing loaded to reconcile
+        clearAgentActivityReconcileTimer(projectId);
         inFlightRef.current.add(projectId);
         const read = readOwnershipRef.current.beginRead(`project:${projectId}`);
         let stale = false;
@@ -985,6 +986,14 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
 
   const scheduleAgentActivityReconcile = useCallback(
     (projectId: string) => {
+      // An in-flight reconcile or fetchSessions pass for this project has
+      // already been fenced by `acceptSessionMutation` and will re-enter on
+      // its own; avoid arming an orphaned trailing timer behind it.
+      if (inFlightRef.current.has(projectId)) {
+        clearAgentActivityReconcileTimer(projectId);
+        queueReconcile(projectId, 0);
+        return;
+      }
       const timers = agentActivityReconcileTimersRef.current;
       const now = Date.now();
       const existing = timers.get(projectId);
@@ -998,7 +1007,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       }, delay);
       timers.set(projectId, { timer, firstAt });
     },
-    [reconcileSessions],
+    [clearAgentActivityReconcileTimer, queueReconcile, reconcileSessions],
   );
 
   const reconcileProjectTree = useCallback(async function reconcileProjectTree() {
@@ -1113,7 +1122,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       loadRestoredWindows();
       flushBootstrapReadIntent();
     }
-  }, [api, applyBootstrapSessions, applyProjectsSnapshot, canIssueRead, flushBootstrapReadIntent, loadRestoredWindows, pendingExpansion, queueProjectTreeIntent, queueReconcile, reconcileSessions, settlePendingReconcile, windowTarget]);
+  }, [api, applyBootstrapSessions, applyProjectsSnapshot, canIssueRead, clearAgentActivityReconcileTimer, flushBootstrapReadIntent, loadRestoredWindows, pendingExpansion, queueProjectTreeIntent, queueReconcile, reconcileSessions, settlePendingReconcile, windowTarget]);
 
   fetchProjectsRunnerRef.current = (options) => void fetchProjects(options);
   projectTreeRunnerRef.current = () => void reconcileProjectTree();
@@ -1325,7 +1334,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   // loaded, so that request was paid for and thrown away; asking first is the same
   // question, one round-trip earlier.
   const fetchSessions = useCallback(
-    async function fetchSessions(projectId: string, opts?: { append?: boolean }) {
+    async function fetchSessions(projectId: string, opts?: { append?: boolean; cache?: boolean }) {
       // A painted window is not a page the server answered: paging on from its
       // cursor would merge the next live page into cached rows. Read the first
       // page instead, which replaces them.
@@ -1345,7 +1354,13 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       const read = readOwnershipRef.current.beginRead(`project:${projectId}`);
       let retryAfterInvalidation = false;
       try {
-        const res = await api.listSessions({ projectId, status: 'active', limit: SESSIONS_PAGE_SIZE, beforeId });
+        const res = await api.listSessions({
+          projectId,
+          status: 'active',
+          limit: SESSIONS_PAGE_SIZE,
+          beforeId,
+          ...(opts?.cache === false ? { cache: false } : {}),
+        });
         if (!projectIsInTree(projectId)) return;
         const currentRead = readOwnershipRef.current.isCurrent(read, `project:${projectId}`);
         retryAfterInvalidation = !currentRead && readOwnershipRef.current.isLatestRead(read);
@@ -1402,7 +1417,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
             // because activation re-reads unconditionally. Same asymmetry, and the
             // same place it is spent, as ``flushBootstrapReadIntent``.
             if (!canIssueRead('revalidation', projectId)) return;
-            if (!inFlightRef.current.has(projectId)) void fetchSessions(projectId, opts);
+            if (!inFlightRef.current.has(projectId)) void fetchSessions(projectId, { ...opts, cache: false });
           });
         } else if (pendingReconcileRef.current.has(projectId)) {
           // The debt stays in the map either way; the reconcile reads it back

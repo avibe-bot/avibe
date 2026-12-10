@@ -1,4 +1,4 @@
-import { createContext, use, useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react';
+import { createContext, use, useCallback, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { Bot, BotLimit } from '../lib/bots';
 
@@ -146,71 +146,115 @@ export function createBotsTrackedStore(initial: BotsState): BotsTrackedStore {
 
 export const BotsStoreContext = createContext<BotsTrackedStore | null>(null);
 
+interface TrackedBotsRenderPass {
+  proxy: BotsState;
+  finish: () => { snapshot: BotsState; accessed: ReadonlySet<PropertyKey> };
+}
+
+function createTrackedBotsRenderPass(store: BotsTrackedStore): TrackedBotsRenderPass {
+  const snapshot = store.getSnapshot();
+  const accessed = new Set<PropertyKey>();
+  let recording = true;
+
+  const proxy = new Proxy(snapshot, {
+    get(_target, prop, receiver) {
+      if (recording) {
+        accessed.add(prop);
+        return Reflect.get(snapshot, prop, receiver);
+      }
+      // Post-commit reads (event handlers, effects, test probes) always observe
+      // the live snapshot without mutating the render subscription set.
+      return Reflect.get(store.getSnapshot(), prop, receiver);
+    },
+    has(_target, prop) {
+      return Reflect.has(recording ? snapshot : store.getSnapshot(), prop);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(recording ? snapshot : store.getSnapshot());
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return Reflect.getOwnPropertyDescriptor(recording ? snapshot : store.getSnapshot(), prop);
+    },
+  });
+
+  return {
+    proxy,
+    finish: () => {
+      recording = false;
+      return { snapshot, accessed };
+    },
+  };
+}
+
 interface TrackedBotsReader {
   store: BotsTrackedStore;
   subscribe: (onStoreChange: () => void) => () => void;
   getVersion: () => number;
-  proxyForVersion: (version: number) => BotsState;
+  commitRender: (pass: TrackedBotsRenderPass) => void;
 }
 
 const NOOP_SUBSCRIBE = () => () => undefined;
 const ZERO_VERSION = () => 0;
 
+function hasTrackedBotsDiff(
+  fromSnapshot: BotsState,
+  toSnapshot: BotsState,
+  keys: ReadonlySet<PropertyKey>,
+): boolean {
+  if (Object.is(fromSnapshot, toSnapshot)) return false;
+  for (const key of keys) {
+    if (!Object.is(Reflect.get(fromSnapshot, key), Reflect.get(toSnapshot, key))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function createTrackedBotsReader(store: BotsTrackedStore): TrackedBotsReader {
-  const accessed = new Map<PropertyKey, unknown>();
-  let lastChecked = store.getSnapshot();
+  let committedSnapshot = store.getSnapshot();
+  let committedKeys: ReadonlySet<PropertyKey> = new Set();
+  let lastChecked = committedSnapshot;
   let version = 0;
-  let cachedVersion = -1;
-  let cachedProxy: BotsState | null = null;
+  let notifyStoreChange: (() => void) | null = null;
 
   const getVersion = (): number => {
     const latest = store.getSnapshot();
     if (!Object.is(lastChecked, latest)) {
       lastChecked = latest;
-      for (const [key, prevVal] of accessed) {
-        if (!Object.is(prevVal, Reflect.get(latest, key))) {
-          version += 1;
-          break;
-        }
+      if (hasTrackedBotsDiff(committedSnapshot, latest, committedKeys)) {
+        version += 1;
       }
     }
     return version;
   };
 
-  const subscribe = (onStoreChange: () => void): (() => void) =>
-    store.subscribe(() => {
+  const subscribe = (onStoreChange: () => void): (() => void) => {
+    notifyStoreChange = onStoreChange;
+    const unsubscribe = store.subscribe(() => {
       const before = version;
       if (getVersion() !== before) {
         onStoreChange();
       }
     });
-
-  const proxyForVersion = (targetVersion: number): BotsState => {
-    if (cachedProxy !== null && cachedVersion === targetVersion) {
-      return cachedProxy;
-    }
-    cachedVersion = targetVersion;
-    cachedProxy = new Proxy(store.getSnapshot(), {
-      get(_target, prop, receiver) {
-        const live = store.getSnapshot();
-        const val = Reflect.get(live, prop, receiver);
-        accessed.set(prop, val);
-        return val;
-      },
-      has(_target, prop) {
-        return Reflect.has(store.getSnapshot(), prop);
-      },
-      ownKeys() {
-        return Reflect.ownKeys(store.getSnapshot());
-      },
-      getOwnPropertyDescriptor(_target, prop) {
-        return Reflect.getOwnPropertyDescriptor(store.getSnapshot(), prop);
-      },
-    });
-    return cachedProxy;
+    return () => {
+      if (notifyStoreChange === onStoreChange) notifyStoreChange = null;
+      unsubscribe();
+    };
   };
 
-  return { store, subscribe, getVersion, proxyForVersion };
+  const commitRender = (pass: TrackedBotsRenderPass): void => {
+    const { snapshot, accessed } = pass.finish();
+    committedSnapshot = snapshot;
+    committedKeys = accessed;
+    const latest = store.getSnapshot();
+    lastChecked = latest;
+    if (hasTrackedBotsDiff(snapshot, latest, accessed)) {
+      version += 1;
+      notifyStoreChange?.();
+    }
+  };
+
+  return { store, subscribe, getVersion, commitRender };
 }
 
 function useTrackedBotsStore(store: BotsTrackedStore | null): BotsState | null {
@@ -226,12 +270,23 @@ function useTrackedBotsStore(store: BotsTrackedStore | null): BotsState | null {
   if (activeReader !== reader) {
     setReader(activeReader);
   }
-  const version = useSyncExternalStore(
+  useSyncExternalStore(
     activeReader ? activeReader.subscribe : NOOP_SUBSCRIBE,
     activeReader ? activeReader.getVersion : ZERO_VERSION,
     activeReader ? activeReader.getVersion : ZERO_VERSION,
   );
-  return activeReader ? activeReader.proxyForVersion(version) : null;
+
+  // Per-render tracking pass pinned to this render's snapshot: aborted React 19
+  // concurrent renders are discarded without touching `activeReader`, and keys
+  // no longer read by a conditional branch are dropped on commit.
+  const renderPass = store ? createTrackedBotsRenderPass(store) : null;
+
+  useLayoutEffect(() => {
+    if (!activeReader || !renderPass) return;
+    activeReader.commitRender(renderPass);
+  });
+
+  return renderPass ? renderPass.proxy : null;
 }
 
 /** The instance's visible Bots. Outside a `BotsProvider` (a Show Page, a test harness) this is
