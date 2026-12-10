@@ -1,15 +1,16 @@
-name: Validate ordinary-turn loopback fixtures against published -2
+name: Independent exact-binary local regression
 on:
   push:
     branches: [scratch/engine-sync-grouping-linux-fixtures]
     paths: [.github/workflows/engine-sync-grouping-linux-fixtures.yml, 'scratch-engine-sync/**']
 permissions:
+  actions: read
   contents: read
 jobs:
-  baseline:
+  neutral:
     if: github.repository == 'avibe-bot/avibe'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -22,37 +23,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - name: Bind actual baseline engine and released wheel (no build)
+      - name: Verify frozen published and candidate inputs; no engine build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/fixture-baseline"
-          mkdir -p "$work/base" "$work/evidence"
-          test "$(git -C released-src rev-parse HEAD)" = 643075b3fa441939e4aa476e53cff747703e22a3
-          gh release download model-hub-engine-v8.1.12-2 -R "$GITHUB_REPOSITORY" \
-            -p model-hub-engine-manifest.json -p 'CLIProxyAPI_8.1.12_*.tar.gz' -p 'CLIProxyAPI_8.1.12_*.tar.gz.sha256' -D "$work/base"
-          gh release download v3.2.8 -R "$GITHUB_REPOSITORY" -p avibe_os-3.2.8-py3-none-any.whl -D "$work"
-          printf '%s  %s\n' a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92 \
-            "$work/base/model-hub-engine-manifest.json" | sha256sum -c -
-          printf '%s  %s\n' 71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66 \
-            "$work/avibe_os-3.2.8-py3-none-any.whl" | sha256sum -c -
-          python3 - "$work" <<'PY'
-          import sys
-          from pathlib import Path
-          from scripts.model_hub_engine_qualification import write_local_manifest
-
-          base = Path(sys.argv[1]) / 'base'
-          write_local_manifest(base / 'model-hub-engine-manifest.json', base, 'linux-amd64', base / 'local.json')
-          PY
-      - name: Run baseline fixtures in isolated network using installed wheel
-        env:
-          MATRIX_CLAUDE_STACK: recovery
-        run: bash scratch-engine-sync/run-real-wheel-fixtures.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/fixture-baseline" "$GITHUB_WORKSPACE/released-src" base
+        run: bash scratch-engine-sync/fetch-independent-inputs.sh "$RUNNER_TEMP/independent" "$GITHUB_REPOSITORY"
+      - name: Run isolated exact-binary side-by-side fixtures
+        run: bash scratch-engine-sync/run-independent.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/independent" "$GITHUB_WORKSPACE/released-src"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: actual-minus2-ordinary-fixture-inventory
-          path: ${{ runner.temp }}/fixture-baseline/evidence
+          name: independent-regression-redacted
+          path: ${{ runner.temp }}/independent/evidence
           if-no-files-found: error
           retention-days: 7
