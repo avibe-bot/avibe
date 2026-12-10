@@ -19,6 +19,7 @@ delegating to it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Literal, Mapping, Protocol
 
 from sqlalchemy.engine import Connection
@@ -273,8 +274,12 @@ def reserve_input(
         }
     )
     event["policy"] = decision.record()
-    if envelope.provenance.here is not None and event.get("kind") == "admission":
-        event["input_device_id"] = envelope.provenance.here
+    here = envelope.provenance.here
+    if here is not None and event.get("kind") == "admission":
+        if isinstance(here, str) and here:
+            event["input_device_id"] = here
+        else:
+            logging.getLogger(__name__).warning("input_origin_unavailable error=ValueError")
     return message_deliveries.insert_delivery(
         conn,
         delivery_id=delivery_id,
