@@ -187,12 +187,8 @@ def _send_through_real_engine(
             ).glob("*/config.yaml")
         )
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        entry_key = (
-            "claude-api-key"
-            if upstream_protocol == "anthropic"
-            else "codex-api-key"
-        )
-        [credential] = config[entry_key]
+        entry_key = "claude" if upstream_protocol == "anthropic" else "codex"
+        [credential] = config["api-keys"][entry_key]
         inbound = {
             **frontend_body,
             "model": f"{credential['prefix']}/{stored_model}",
@@ -213,9 +209,9 @@ def _send_through_real_engine(
             else "/v1/responses"
         )
         auth_header = (
-            {"X-Api-Key": config["api-keys"][0]}
+            {"X-Api-Key": config["access"]["api-keys"][0]}
             if frontend_protocol == "anthropic"
-            else {"Authorization": f"Bearer {config['api-keys'][0]}"}
+            else {"Authorization": f"Bearer {config['access']['api-keys'][0]}"}
         )
         status, _, response_body = _request(
             f"http://{listening['host']}:{listening['port']}",

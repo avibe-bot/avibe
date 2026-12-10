@@ -689,7 +689,13 @@ def test_mh_modalities_003_claude_tool_result_image_reaches_a_text_only_model_as
             return json.dumps(received["body"])
 
         def declared_modalities() -> dict[str, object]:
-            [compat] = yaml.safe_load(config_path.read_text(encoding="utf-8"))["openai-compatibility"]
+            document = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            keys = document.get("api-keys")
+            [compat] = (
+                document["openai-compatibility"]
+                if isinstance(keys, list)
+                else keys["openai-compatibility"]
+            )
             return {model["name"]: model.get("input-modalities") for model in compat["models"]}
 
         try:
