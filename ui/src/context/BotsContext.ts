@@ -1,4 +1,4 @@
-import { createContext, use, useCallback, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { Bot, BotLimit } from '../lib/bots';
 
@@ -86,20 +86,15 @@ const EMPTY: BotsState = {
 
 export const BotsContext = createContext<BotsState>(EMPTY);
 
-export const BotStatusContext = createContext<Record<string, BotRuntimeStatus> | null>(null);
-
 export interface BotsTrackedStore {
   getSnapshot: () => BotsState;
   subscribe: (listener: () => void) => () => void;
-  getSessionStatus: (sessionId: string) => BotRuntimeStatus | undefined;
-  subscribeSessionStatus: (sessionId: string, listener: () => void) => () => void;
   update: (next: BotsState) => void;
 }
 
 export function createBotsTrackedStore(initial: BotsState): BotsTrackedStore {
   let current = initial;
   const listeners = new Set<() => void>();
-  const sessionListeners = new Map<string, Set<() => void>>();
 
   return {
     getSnapshot: () => current,
@@ -109,36 +104,11 @@ export function createBotsTrackedStore(initial: BotsState): BotsTrackedStore {
         listeners.delete(listener);
       };
     },
-    getSessionStatus: (sessionId) => current.statusBySession[sessionId],
-    subscribeSessionStatus: (sessionId, listener) => {
-      let set = sessionListeners.get(sessionId);
-      if (!set) {
-        set = new Set();
-        sessionListeners.set(sessionId, set);
-      }
-      set.add(listener);
-      return () => {
-        const currentSet = sessionListeners.get(sessionId);
-        if (!currentSet) return;
-        currentSet.delete(listener);
-        if (currentSet.size === 0) sessionListeners.delete(sessionId);
-      };
-    },
     update: (next) => {
-      const prev = current;
-      if (Object.is(prev, next)) return;
+      if (Object.is(current, next)) return;
       current = next;
       for (const listener of Array.from(listeners)) {
         listener();
-      }
-      if (prev.statusBySession !== next.statusBySession && sessionListeners.size > 0) {
-        for (const [sessionId, set] of Array.from(sessionListeners.entries())) {
-          if (prev.statusBySession[sessionId] !== next.statusBySession[sessionId]) {
-            for (const listener of Array.from(set)) {
-              listener();
-            }
-          }
-        }
       }
     },
   };
@@ -301,33 +271,6 @@ export const useBots = (): BotsState => {
   const tracked = useTrackedBotsStore(store);
   if (tracked) return tracked;
   return use(BotsContext);
-};
-
-/** Volatile Bot runtime statuses keyed by session id (`statusBySession`). */
-export const useBotStatus = (): Record<string, BotRuntimeStatus> => {
-  const statusMap = useContext(BotStatusContext);
-  if (statusMap) return statusMap;
-  return use(BotsContext).statusBySession;
-};
-
-/** Fine-grained subscription to a single Bot Session's runtime status. */
-export const useBotSessionStatus = (sessionId: string | null | undefined): BotRuntimeStatus | undefined => {
-  const store = useContext(BotsStoreContext);
-  const subscribe = useCallback(
-    (onStoreChange: () => void) => {
-      if (!store || !sessionId) return () => undefined;
-      return store.subscribeSessionStatus(sessionId, onStoreChange);
-    },
-    [store, sessionId],
-  );
-  const getSnapshot = useCallback(
-    () => (store && sessionId ? store.getSessionStatus(sessionId) : undefined),
-    [store, sessionId],
-  );
-  const status = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  if (store) return status;
-  const fallback = use(BotsContext);
-  return sessionId ? fallback.statusBySession[sessionId] : undefined;
 };
 
 /** Keep the Bots' order while `active` is true (`BotsState.holdOrder`). */

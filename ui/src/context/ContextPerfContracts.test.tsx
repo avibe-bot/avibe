@@ -16,8 +16,6 @@ import { BotRosterContext } from './BotRosterContext';
 import {
   BotsContext,
   useBots,
-  useBotSessionStatus,
-  useBotStatus,
   type BotsState,
 } from './BotsContext';
 import { BotsProvider } from './BotsProvider';
@@ -28,10 +26,7 @@ import { StatusProvider } from './StatusProvider';
 import { ToastContext } from './ToastContext';
 import {
   WorkbenchInboxContext,
-  useSessionUnreadCount,
   useWorkbenchInbox,
-  useWorkbenchInboxActions,
-  useWorkbenchInboxBadge,
   type InboxState,
 } from './WorkbenchInboxContext';
 import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
@@ -528,8 +523,8 @@ describe('WorkbenchProjectsContext split, reconcile pagination, and agent_activi
   });
 });
 
-describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSessionUnreadCount', () => {
-  it('isolates AppShell totalUnread, badge, actions, and per-session unread consumers from unrelated feed churn', async () => {
+describe('WorkbenchInboxContext tracked useWorkbenchInbox isolation', () => {
+  it('isolates AppShell totalUnread and ProjectsPage unreadBySession consumers from unrelated feed churn', async () => {
     let handlers: WorkbenchEventHandlers | null = null;
     mockedApiRef.current = {
       getInboxUnread: vi.fn().mockResolvedValue({ unread_by_session: { ses_a: 2, ses_b: 1 } }),
@@ -545,10 +540,7 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
     };
 
     let shellRenders = 0;
-    let badgeRenders = 0;
-    let actionsRenders = 0;
-    let sesARenders = 0;
-    let sesBRenders = 0;
+    let unreadMapRenders = 0;
 
     const ShellUnreadConsumer = () => {
       shellRenders += 1;
@@ -556,26 +548,10 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
       return <span data-testid="shell-total">{totalUnread}</span>;
     };
 
-    const BadgeConsumer = () => {
-      badgeRenders += 1;
-      const { badgeTotal } = useWorkbenchInboxBadge();
-      return <span data-testid="badge-total">{badgeTotal}</span>;
-    };
-
-    const ActionsConsumer = () => {
-      actionsRenders += 1;
-      useWorkbenchInboxActions();
-      return null;
-    };
-
-    const SesAUnread = () => {
-      sesARenders += 1;
-      return <span data-testid="ses-a-unread">{useSessionUnreadCount('ses_a')}</span>;
-    };
-
-    const SesBUnread = () => {
-      sesBRenders += 1;
-      return <span data-testid="ses-b-unread">{useSessionUnreadCount('ses_b')}</span>;
+    const UnreadMapConsumer = () => {
+      unreadMapRenders += 1;
+      const { unreadBySession } = useWorkbenchInbox({ feed: false });
+      return <span data-testid="unread-map">{unreadBySession.ses_a ?? 0}:{unreadBySession.ses_b ?? 0}</span>;
     };
 
     const ChatFeedConsumer = () => {
@@ -596,10 +572,7 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
           <WorkbenchInboxProvider>
             <FeedActivator />
             <ShellUnreadConsumer />
-            <BadgeConsumer />
-            <ActionsConsumer />
-            <SesAUnread />
-            <SesBUnread />
+            <UnreadMapConsumer />
             <ChatFeedConsumer />
           </WorkbenchInboxProvider>
         </BotRosterContext.Provider>
@@ -608,17 +581,13 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
     await settle();
 
     expect(screen.getByTestId('shell-total').textContent).toBe('3');
-    expect(screen.getByTestId('ses-a-unread').textContent).toBe('2');
-    expect(screen.getByTestId('ses-b-unread').textContent).toBe('1');
+    expect(screen.getByTestId('unread-map').textContent).toBe('2:1');
 
     const shellAfterBoot = shellRenders;
-    const badgeAfterBoot = badgeRenders;
-    const actionsAfterBoot = actionsRenders;
-    const sesAAfterBoot = sesARenders;
-    const sesBAfterBoot = sesBRenders;
+    const unreadMapAfterBoot = unreadMapRenders;
 
     // Preview-only update on ses_b (same unread_count = 1, same totalUnread = 3):
-    // ChatFeedConsumer updates, while Shell/Badge/Actions/SesA/SesB do NOT re-render!
+    // ChatFeedConsumer updates, while ShellUnreadConsumer and UnreadMapConsumer do NOT re-render!
     act(() => {
       handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_b', 'updated preview', 1));
     });
@@ -626,26 +595,18 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
 
     expect(screen.getByTestId('chat-preview').textContent).toBe('updated preview');
     expect(shellRenders).toBe(shellAfterBoot);
-    expect(badgeRenders).toBe(badgeAfterBoot);
-    expect(actionsRenders).toBe(actionsAfterBoot);
-    expect(sesARenders).toBe(sesAAfterBoot);
-    expect(sesBRenders).toBe(sesBAfterBoot);
+    expect(unreadMapRenders).toBe(unreadMapAfterBoot);
 
-    // Unread count increases ONLY on ses_b (1 -> 2, total 3 -> 4):
-    // Shell, Badge, and SesB update; Actions and SesA do NOT re-render!
+    // Unread count increases on ses_b (1 -> 2, total 3 -> 4): both Shell and UnreadMap update.
     act(() => {
       handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_b', 'second reply', 2));
     });
     await settle();
 
     expect(screen.getByTestId('shell-total').textContent).toBe('4');
-    expect(screen.getByTestId('badge-total').textContent).toBe('4');
-    expect(screen.getByTestId('ses-b-unread').textContent).toBe('2');
+    expect(screen.getByTestId('unread-map').textContent).toBe('2:2');
     expect(shellRenders).toBe(shellAfterBoot + 1);
-    expect(badgeRenders).toBe(badgeAfterBoot + 1);
-    expect(sesBRenders).toBe(sesBAfterBoot + 1);
-    expect(sesARenders).toBe(sesAAfterBoot);
-    expect(actionsRenders).toBe(actionsAfterBoot);
+    expect(unreadMapRenders).toBe(unreadMapAfterBoot + 1);
   });
 
   it('exposes real markRead and refresh handlers on Render 1 mount effects', async () => {
@@ -762,7 +723,7 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
     expect(latestProxy?.unreadBySession.ses_a).toBe(4);
   });
 
-  it('supports direct WorkbenchInboxContext.Provider fallback for narrow hooks', () => {
+  it('supports direct WorkbenchInboxContext.Provider fallback for useWorkbenchInbox', () => {
     const mockInbox = {
       inboxSessions: [],
       unreadBySession: { ses_x: 5 },
@@ -782,12 +743,10 @@ describe('WorkbenchInboxContext split, tracked useWorkbenchInbox, and useSession
     } as InboxState;
 
     const Probe = () => {
-      const badge = useWorkbenchInboxBadge();
-      const count = useSessionUnreadCount('ses_x');
-      const actions = useWorkbenchInboxActions();
+      const { badgeTotal, unreadBySession, markRead } = useWorkbenchInbox({ feed: false });
       return (
         <span data-testid="fallback">
-          {badge.badgeTotal}:{count}:{typeof actions.markRead}
+          {badgeTotal}:{unreadBySession.ses_x ?? 0}:{typeof markRead}
         </span>
       );
     };
@@ -818,8 +777,6 @@ describe('BotsContext volatile status isolation', () => {
 
     let messageRowRenders = 0;
     let stripRenders = 0;
-    let mainDotRenders = 0;
-    let helperDotRenders = 0;
 
     const MessageRowLike = () => {
       messageRowRenders += 1;
@@ -832,21 +789,6 @@ describe('BotsContext volatile status isolation', () => {
       stripRenders += 1;
       const { statusBySession } = useBots();
       return <span data-testid="strip-status">{statusBySession.ses_main ?? 'unknown'}</span>;
-    };
-
-    const StatusMapConsumer = () => {
-      const statusMap = useBotStatus();
-      return <span data-testid="status-map">{statusMap.ses_main ?? 'unknown'}</span>;
-    };
-
-    const MainDot = () => {
-      mainDotRenders += 1;
-      return <span data-testid="main-dot">{useBotSessionStatus('ses_main') ?? 'unknown'}</span>;
-    };
-
-    const HelperDot = () => {
-      helperDotRenders += 1;
-      return <span data-testid="helper-dot">{useBotSessionStatus('ses_helper') ?? 'unknown'}</span>;
     };
 
     render(
@@ -862,9 +804,6 @@ describe('BotsContext volatile status isolation', () => {
           <BotsProvider>
             <MessageRowLike />
             <BotStripLike />
-            <StatusMapConsumer />
-            <MainDot />
-            <HelperDot />
           </BotsProvider>
         </InstanceAuthorizationContext.Provider>
       </BotRosterContext.Provider>,
@@ -876,8 +815,6 @@ describe('BotsContext volatile status isolation', () => {
 
     const msgAfterBoot = messageRowRenders;
     const stripAfterBoot = stripRenders;
-    const mainAfterBoot = mainDotRenders;
-    const helperAfterBoot = helperDotRenders;
 
     act(() => {
       handlers?.onSessionStatus?.({ session_id: 'ses_main', agent_status: 'running' });
@@ -885,12 +822,8 @@ describe('BotsContext volatile status isolation', () => {
     await settle();
 
     expect(screen.getByTestId('strip-status').textContent).toBe('running');
-    expect(screen.getByTestId('status-map').textContent).toBe('running');
-    expect(screen.getByTestId('main-dot').textContent).toBe('running');
     expect(messageRowRenders).toBe(msgAfterBoot);
-    expect(helperDotRenders).toBe(helperAfterBoot);
     expect(stripRenders).toBe(stripAfterBoot + 1);
-    expect(mainDotRenders).toBe(mainAfterBoot + 1);
   });
 
   it('prunes conditional statusBySession subscription when a consumer stops reading it in useBots', async () => {
@@ -966,15 +899,14 @@ describe('BotsContext volatile status isolation', () => {
     expect(latestProxy?.statusBySession.ses_main).toBe('running');
   });
 
-  it('supports direct BotsContext.Provider fallback for useBotStatus and useBotSessionStatus', () => {
+  it('supports direct BotsContext.Provider fallback for useBots', () => {
     const mockBots = {
       statusBySession: { ses_main: 'running' },
     } as unknown as BotsState;
 
     const Probe = () => {
-      const map = useBotStatus();
-      const single = useBotSessionStatus('ses_main');
-      return <span data-testid="bots-fallback">{map.ses_main}:{single}</span>;
+      const { statusBySession } = useBots();
+      return <span data-testid="bots-fallback">{statusBySession.ses_main}</span>;
     };
 
     render(
@@ -983,7 +915,7 @@ describe('BotsContext volatile status isolation', () => {
       </BotsContext.Provider>,
     );
 
-    expect(screen.getByTestId('bots-fallback').textContent).toBe('running:running');
+    expect(screen.getByTestId('bots-fallback').textContent).toBe('running');
   });
 });
 

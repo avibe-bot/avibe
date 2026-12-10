@@ -6,7 +6,6 @@ import { ApiError, useApi } from './ApiContext';
 import {
   BotsContext,
   BotsStoreContext,
-  BotStatusContext,
   createBotsTrackedStore,
   type BotProfileRequest,
   type BotRuntimeStatus,
@@ -364,9 +363,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
 
   return (
     <BotsStoreContext.Provider value={store}>
-      <BotStatusContext.Provider value={statusBySession}>
-        <BotsContext.Provider value={value}>{children}</BotsContext.Provider>
-      </BotStatusContext.Provider>
+      <BotsContext.Provider value={value}>{children}</BotsContext.Provider>
     </BotsStoreContext.Provider>
   );
 };

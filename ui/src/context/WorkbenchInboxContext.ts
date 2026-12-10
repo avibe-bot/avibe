@@ -1,4 +1,4 @@
-import { createContext, use, useCallback, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { InboxSession } from './ApiContext';
 import type { UnreadByCategory } from '../lib/notificationPreferences';
@@ -62,7 +62,9 @@ export interface InboxState {
 export type InboxLoadMoreGoal = 'any' | 'unread';
 
 /** Write / lifecycle callbacks for the Inbox — stable references that do not
- *  change on unread or feed updates. */
+ *  change on unread or feed updates. Provided directly via
+ *  `WorkbenchInboxActionsContext` so Render 1 and mount effects receive real
+ *  callbacks immediately. */
 export interface WorkbenchInboxActions {
   refresh: () => Promise<void>;
   loadMore: (goal?: InboxLoadMoreGoal) => Promise<void>;
@@ -70,26 +72,12 @@ export interface WorkbenchInboxActions {
   activateFeed: () => () => void;
 }
 
-/** Aggregate badge counts + stable actions (excludes `inboxSessions`,
- *  `unreadBySession`, pagination cursors, and loading flags). */
-export interface WorkbenchInboxBadge extends WorkbenchInboxActions {
-  unreadLoaded?: boolean;
-  totalUnread: number;
-  unreadSessions: number;
-  unreadByCategory: UnreadByCategory;
-  badgeTotal: number;
-}
-
 export const WorkbenchInboxContext = createContext<InboxState | undefined>(undefined);
-export const WorkbenchInboxFeedContext = createContext<InboxState | undefined>(undefined);
 export const WorkbenchInboxActionsContext = createContext<WorkbenchInboxActions | undefined>(undefined);
-export const WorkbenchInboxBadgeContext = createContext<WorkbenchInboxBadge | undefined>(undefined);
 
 export interface WorkbenchInboxTrackedStore {
   getSnapshot: () => InboxState;
   subscribe: (listener: () => void) => () => void;
-  getSessionUnread: (sessionId: string) => number;
-  subscribeSessionUnread: (sessionId: string, listener: () => void) => () => void;
   update: (next: InboxState) => void;
 }
 
@@ -116,7 +104,6 @@ export function createWorkbenchInboxTrackedStore(
 ): WorkbenchInboxTrackedStore {
   let current: InboxState = initial ? { ...INITIAL_INBOX_STATE, ...initial } : INITIAL_INBOX_STATE;
   const listeners = new Set<() => void>();
-  const sessionUnreadListeners = new Map<string, Set<() => void>>();
 
   return {
     getSnapshot: () => current,
@@ -126,38 +113,11 @@ export function createWorkbenchInboxTrackedStore(
         listeners.delete(listener);
       };
     },
-    getSessionUnread: (sessionId) => current.unreadBySession[sessionId] ?? 0,
-    subscribeSessionUnread: (sessionId, listener) => {
-      let set = sessionUnreadListeners.get(sessionId);
-      if (!set) {
-        set = new Set();
-        sessionUnreadListeners.set(sessionId, set);
-      }
-      set.add(listener);
-      return () => {
-        const currentSet = sessionUnreadListeners.get(sessionId);
-        if (!currentSet) return;
-        currentSet.delete(listener);
-        if (currentSet.size === 0) sessionUnreadListeners.delete(sessionId);
-      };
-    },
     update: (next) => {
-      const prev = current;
-      if (Object.is(prev, next)) return;
+      if (Object.is(current, next)) return;
       current = next;
       for (const listener of Array.from(listeners)) {
         listener();
-      }
-      if (prev.unreadBySession !== next.unreadBySession && sessionUnreadListeners.size > 0) {
-        for (const [sessionId, set] of Array.from(sessionUnreadListeners.entries())) {
-          const prevCount = prev.unreadBySession[sessionId] ?? 0;
-          const nextCount = next.unreadBySession[sessionId] ?? 0;
-          if (prevCount !== nextCount) {
-            for (const listener of Array.from(set)) {
-              listener();
-            }
-          }
-        }
       }
     },
   };
@@ -321,51 +281,6 @@ function useTrackedInboxStore(
 
   return renderPass ? renderPass.proxy : null;
 }
-
-/** Read only the stable Inbox actions without subscribing to unread or feed updates. */
-export const useWorkbenchInboxActions = (): WorkbenchInboxActions => {
-  const actions = useContext(WorkbenchInboxActionsContext);
-  if (actions) return actions;
-  const fallback = use(WorkbenchInboxContext);
-  if (fallback === undefined) {
-    throw new Error('useWorkbenchInboxActions must be used inside <WorkbenchInboxProvider>');
-  }
-  return fallback;
-};
-
-/** Read only aggregate Inbox badge counts and stable actions without subscribing
- *  to `inboxSessions`, `unreadBySession`, pagination cursors, or loading flags. */
-export const useWorkbenchInboxBadge = (): WorkbenchInboxBadge => {
-  const badge = useContext(WorkbenchInboxBadgeContext);
-  if (badge) return badge;
-  const fallback = use(WorkbenchInboxContext);
-  if (fallback === undefined) {
-    throw new Error('useWorkbenchInboxBadge must be used inside <WorkbenchInboxProvider>');
-  }
-  return fallback;
-};
-
-/** Subscribe to a single session's unread count without re-rendering on other
- *  sessions' unread or feed updates. */
-export const useSessionUnreadCount = (sessionId: string | null | undefined): number => {
-  const store = useContext(WorkbenchInboxStoreContext);
-  const subscribe = useCallback(
-    (onStoreChange: () => void) => {
-      if (!store || !sessionId) return () => undefined;
-      return store.subscribeSessionUnread(sessionId, onStoreChange);
-    },
-    [store, sessionId],
-  );
-  const getSnapshot = useCallback(
-    () => (store && sessionId ? store.getSessionUnread(sessionId) : 0),
-    [store, sessionId],
-  );
-  const count = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-  if (store) return count;
-  const fallback = use(WorkbenchInboxContext);
-  if (!fallback || !sessionId) return 0;
-  return fallback.unreadBySession[sessionId] ?? 0;
-};
 
 /** Read the shared Inbox state.
  *

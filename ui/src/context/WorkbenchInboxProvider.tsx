@@ -5,16 +5,13 @@ import { INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
 import type { InboxSession } from './ApiContext';
 import {
   WorkbenchInboxActionsContext,
-  WorkbenchInboxBadgeContext,
   WorkbenchInboxContext,
-  WorkbenchInboxFeedContext,
   WorkbenchInboxStoreContext,
   createWorkbenchInboxTrackedStore,
   type InboxFeedStatus,
   type InboxLoadMoreGoal,
   type InboxState,
   type WorkbenchInboxActions,
-  type WorkbenchInboxBadge,
 } from './WorkbenchInboxContext';
 import { useNotificationPreferences } from './NotificationPreferencesContext';
 import { useBotRoster } from './BotRosterContext';
@@ -1422,18 +1419,6 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     [activateFeed, loadMore, markRead, refresh],
   );
 
-  const badgeValue = useMemo<WorkbenchInboxBadge>(
-    () => ({
-      unreadLoaded,
-      totalUnread,
-      unreadSessions,
-      unreadByCategory,
-      badgeTotal,
-      ...actionsValue,
-    }),
-    [actionsValue, badgeTotal, totalUnread, unreadByCategory, unreadLoaded, unreadSessions],
-  );
-
   const value = useMemo<InboxState>(
     () => ({
       inboxSessions,
@@ -1487,11 +1472,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   return (
     <WorkbenchInboxStoreContext.Provider value={store}>
       <WorkbenchInboxActionsContext.Provider value={actionsValue}>
-        <WorkbenchInboxBadgeContext.Provider value={badgeValue}>
-          <WorkbenchInboxFeedContext.Provider value={value}>
-            <WorkbenchInboxContext.Provider value={value}>{children}</WorkbenchInboxContext.Provider>
-          </WorkbenchInboxFeedContext.Provider>
-        </WorkbenchInboxBadgeContext.Provider>
+        <WorkbenchInboxContext.Provider value={value}>{children}</WorkbenchInboxContext.Provider>
       </WorkbenchInboxActionsContext.Provider>
     </WorkbenchInboxStoreContext.Provider>
   );
