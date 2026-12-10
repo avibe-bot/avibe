@@ -116,6 +116,20 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 @theme {
   --text-health-metric: 13px;
 }
+/* The Settings › Devices detail's type ramp and geometry, named so drafts draw it from tokens
+   (ui/design: browser-extension/settings/*), and the browser end-reason table's columns
+   (ui/design: browser-extension/chat/end-reasons). */
+:root {
+  --device-detail-columns: 72px minmax(0, 1fr);
+  --device-detail-note-max-w: 250px;
+  --browser-end-reasons-columns: 2rem 1fr 1.5fr;
+}
+@theme {
+  --text-device-title: 15px;
+  --text-device-row: 13px;
+  --text-device-body: 12px;
+  --text-device-meta: 11px;
+}
 /* The Dynamic Island is the hardware's black cut-out in either theme; the iOS Live Activity frames
    draw it and what sits on it (ui/design: ios/live-activity/island). */
 @theme {

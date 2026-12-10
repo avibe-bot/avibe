@@ -1002,13 +1002,13 @@ export function EndReasons() {
   const reasons = endReasonCopy(t);
   return (
     <div className="overflow-hidden rounded-xl border border-edge bg-surface">
-      <div className="grid grid-cols-[2rem_1fr_1.5fr] gap-3 border-b border-border bg-field px-3.5 py-2 text-2xs font-medium uppercase tracking-wide text-muted">
+      <div className="grid grid-cols-(--browser-end-reasons-columns) gap-3 border-b border-border bg-field px-3.5 py-2 text-2xs font-medium uppercase tracking-wide text-muted">
         <span />
         <span>{t('扩展里', 'In the extension')}</span>
         <span>{t('会话记录里（卡片摘要）', 'In the chat record (card summary)')}</span>
       </div>
       {reasons.map((reason, index) => (
-        <div key={index} className="grid grid-cols-[2rem_1fr_1.5fr] items-start gap-3 border-b border-border px-3.5 py-2.5 text-xs leading-5 last:border-b-0">
+        <div key={index} className="grid grid-cols-(--browser-end-reasons-columns) items-start gap-3 border-b border-border px-3.5 py-2.5 text-xs leading-5 last:border-b-0">
           <span className="mt-0.5 text-muted">{reason.icon}</span>
           <span className="text-foreground">{reason.popup}{reason.only && <span className="mt-0.5 block text-2xs text-muted">{t('只用于直接使用', 'Direct use only')}</span>}</span>
           <span className="text-muted">{reason.chat}<span className="mt-0.5 block text-2xs">{t(`卡片：${reason.short}`, `Card: ${reason.short}`)}</span></span>
@@ -1030,38 +1030,38 @@ export function BrowserDeviceDetail({ inUse = true, direct = false }: { inUse?: 
   return (
     <div className="w-full max-w-md overflow-hidden rounded-xl border border-edge bg-background shadow-elevation-2">
       <div className="flex items-center gap-3.5 px-6 pb-4 pt-6">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><Globe size={18} /></span>
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><Globe className="size-4.5" /></span>
         <div className="min-w-0">
-          <div className="truncate text-[15px] font-semibold">{BROWSER}</div>
-          <div className="mt-0.5 truncate text-[12px] text-muted">{t('Avibe 扩展 1.0.0', 'Avibe extension 1.0.0')}</div>
+          <div className="truncate text-device-title font-semibold">{BROWSER}</div>
+          <div className="mt-0.5 truncate text-device-body text-muted">{t('Avibe 扩展 1.0.0', 'Avibe extension 1.0.0')}</div>
         </div>
       </div>
-      <dl className="grid grid-cols-[72px_minmax(0,1fr)] gap-x-4 gap-y-1.5 border-t border-border px-6 py-3.5 text-[12px]">
+      <dl className="grid grid-cols-(--device-detail-columns) gap-x-4 gap-y-1.5 border-t border-border px-6 py-3.5 text-device-body">
         <dt className="text-muted">{t('连接', 'Connection')}</dt><dd>{t('在线 · 经隧道 110 ms', 'Online · via tunnel 110 ms')}</dd>
         <dt className="text-muted">{t('登录于', 'Signed in')}</dt><dd>{t('12 月 8 日', 'Dec 8')}</dd>
       </dl>
       <div className="border-t border-border">
-        <div className="px-6 pb-1 pt-3.5 text-[11px] font-semibold text-muted">{t('功能', 'Functions')}</div>
+        <div className="px-6 pb-1 pt-3.5 text-device-meta font-semibold text-muted">{t('功能', 'Functions')}</div>
         <div className="px-6 py-2.5">
           <div className="flex items-center gap-3">
             <AppWindow className="size-4 shrink-0 text-muted" />
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-foreground">{t('浏览器标签页', 'Browser tabs')}</div>
-              <div className="text-[11px] leading-relaxed text-muted">
+              <div className="text-device-row font-medium text-foreground">{t('浏览器标签页', 'Browser tabs')}</div>
+              <div className="text-device-meta leading-relaxed text-muted">
                 {inUse
                   ? t('「整理 11 月报销」· Vibey 正在使用 · 2 个标签页', '“November expenses” · Vibey is using it · 2 tabs')
                   : t('Agent 请求后，你在 Chrome 里交出标签页才会使用', 'Used only after an Agent asks and you hand over a tab in Chrome')}
               </div>
             </div>
-            {inUse ? <Button size="compact" variant="outline"><Undo2 />{t('收回', 'Take back')}</Button> : <span className="shrink-0 text-[12px] text-muted">{t('空闲', 'Idle')}</span>}
+            {inUse ? <Button size="compact" variant="outline"><Undo2 />{t('收回', 'Take back')}</Button> : <span className="shrink-0 text-device-body text-muted">{t('空闲', 'Idle')}</span>}
           </div>
         </div>
         <div className="px-6 py-2.5">
           <div className="flex items-center gap-3">
             <Zap className={cn('size-4 shrink-0', direct ? 'text-gold-ink' : 'text-muted')} />
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-foreground">{t('允许 Agent 直接使用', 'Let Agents use it directly')}</div>
-              <div className="text-[11px] leading-relaxed text-muted">
+              <div className="text-device-row font-medium text-foreground">{t('允许 Agent 直接使用', 'Let Agents use it directly')}</div>
+              <div className="text-device-meta leading-relaxed text-muted">
                 {direct
                   ? t('Agent 会以你的登录身份，自己新开标签组去做；付款、改密码、两步验证会停下等你。', 'Agents open their own tab group and act with your sign-ins; they stop for payments, password changes, and two-step verification.')
                   : t('关闭：Agent 只能请你交出已打开的标签页。', 'Off: Agents can only ask you to hand over a tab you have open.')}
@@ -1073,7 +1073,7 @@ export function BrowserDeviceDetail({ inUse = true, direct = false }: { inUse?: 
         <div className="h-2" />
       </div>
       <div className="flex flex-col gap-2 border-t border-border px-6 py-4 md:flex-row md:items-center md:justify-between">
-        <p className="text-[11px] leading-relaxed text-muted md:max-w-[250px]">
+        <p className="text-device-meta leading-relaxed text-muted md:max-w-(--device-detail-note-max-w)">
           {t(`只断开这个浏览器和 ${MAX.name} 的连接${inUse ? '，正在进行的交出随即收回' : ''}。它和 CoinSummer 等其他实例的连接不受影响；要全部断开，在扩展里退出账号。`, `Disconnects this browser from ${MAX.name} only${inUse ? ' and takes back the hand-over in progress' : ''}. Its links to CoinSummer and other instances stay; to drop them all, sign out in the extension.`)}
         </p>
         <Button variant="destructive-soft" size="sm" className="shrink-0"><Trash2 />{t('移除', 'Remove')}</Button>
@@ -1087,7 +1087,7 @@ export function BrowserDeviceDetail({ inUse = true, direct = false }: { inUse?: 
 export function ComputerUseBrowserLink({ direct }: { direct: boolean }) {
   const t = useDraft();
   return (
-    <button type="button" className="flex w-full items-center gap-3 rounded-xl border border-edge bg-surface px-5 py-3 text-left text-[13px] text-foreground hover:bg-field/60">
+    <button type="button" className="flex w-full items-center gap-3 rounded-xl border border-edge bg-surface px-5 py-3 text-left text-device-row text-foreground hover:bg-field/60">
       <Globe className="size-4 shrink-0 text-muted" />
       <span className="min-w-0 flex-1">
         {t('这台电脑上的 Chrome：', 'Chrome on this computer: ')}
