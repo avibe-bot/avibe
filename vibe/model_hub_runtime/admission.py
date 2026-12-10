@@ -168,7 +168,7 @@ def engine_operation(function):
             if isinstance(result, (OAuthFlowState, SourceObservation)):
                 result = replace(result, engine_release=result.engine_release or release)
             elif function.__name__ == "discover_models":
-                result = ModelInventory(result, engine_release=release)
+                result = ModelInventory(result, engine_release=release, family_status=getattr(result, 'family_status', None))
             return result
         except asyncio.CancelledError as exc:
             if gate.reason == "engine_withdrawn":

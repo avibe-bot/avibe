@@ -423,6 +423,11 @@
             ],
             "description": "manual = custom model entry (spec §5 frame 08)"
           },
+          "family_efforts": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": {"type": "string", "minLength": 1},
+            "description": "Read-only levels on a projected credential-declared family; absent on literal inventory rows."
+          },
           "reasoning_efforts": {
             "type": "array",
             "description": "Declared reasoning-effort capability values for this exact upstream model. Upstream and catalog declarations are read-only; user declarations are editable. The list may be empty and has no selected or default item.",

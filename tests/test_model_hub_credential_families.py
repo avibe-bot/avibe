@@ -204,20 +204,19 @@ async def test_add_then_gateway_attempt_uses_selected_member_even_without_wire_e
     agent.sources.order = [source.id]
 
     async def listing(*args, **kwargs):
-        return Listing([Row("opaque-a", family_id="gemini-family", family_level="novel")])
+        return Listing([Row("opaque-a", family_id="gemini-family", family_level="novel"),
+                        Row("opaque-b", family_id="gemini-family", family_level="other")])
 
     monkeypatch.setattr(service.adapter, "discover_models", listing, raising=False)
     await service.refresh_source(source.id)
     (candidate,) = service.agent_model_candidates("vibey")["providers"]
-    assert (candidate["id"], candidate["reasoning_efforts"]) == ("gemini-family", ["novel"])
-    (supplier,) = candidate.pop("suppliers")
-    assert supplier["model_id"] == "opaque-a"
-    await service.set_agent_models(
-        "vibey",
-        [],
-        [candidate],
-        expected_suppliers={candidate["id"]: [{"model_id": supplier["model_id"], "source_id": supplier["source_id"]}]},
-    )
+    assert (candidate["id"], candidate["family_efforts"]) == ("gemini-family", ["novel", "other"])
+    suppliers = [{k: s[k] for k in ("source_id", "model_id")} for s in candidate.pop("suppliers")]
+    assert suppliers == [{"source_id": source.id, "model_id": mid} for mid in ("opaque-a", "opaque-b")]
+    with pytest.raises(ModelHubError) as changed:
+        await service.set_agent_models("vibey", [], [candidate], expected_suppliers={candidate['id']: suppliers[:1]})
+    assert changed.value.code == 'candidate_suppliers_changed'
+    await service.set_agent_models("vibey", [], [candidate], expected_suppliers={candidate['id']: suppliers})
     gateway = ModelHubTurnGateway(service)
     try:
         launch = await ModelHubRuntimeRouter(service=service, turn_gateway=gateway).resolve(

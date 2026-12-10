@@ -250,7 +250,7 @@ from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
-from .families import FamilyMenu, project_source, record_listing
+from .families import FamilyMenu, source_payload as family_source_payload, record_listing
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
@@ -3562,7 +3562,7 @@ class ModelHubService:
         source: ModelHubSourceConfig,
         config: ModelHubConfig | None = None,
     ) -> dict:
-        payload = project_source(source).to_payload()
+        payload = family_source_payload(source)
         observed_at = self.now()
         for model in payload["models"]:
             model.setdefault("retired", False)
@@ -3592,7 +3592,7 @@ class ModelHubService:
     def _source_creation_result(self, source: dict) -> dict:
         source = dict(source)
         if source.get('kind') == 'subscription' and source.get('vendor') == 'gemini':
-            source['models'] = project_source(ModelHubSourceConfig.from_payload(source)).to_payload()['models']
+            source['models'] = family_source_payload(ModelHubSourceConfig.from_payload(source))['models']
         for model in source["models"]:
             model.setdefault("retired", False)
         source = {
@@ -6882,6 +6882,8 @@ class ModelHubService:
         builtin = []
         for item in snapshot:
             model_id = item["id"]
+            if model_id in family_menu.hidden:
+                continue
             if model_id in family_menu.aliases and model_id not in family_menu.menu_ids.get(model_id, {}):
                 # A backend catalog's old spelling cannot re-offer a declared member above the family.
                 continue
@@ -7016,6 +7018,7 @@ class ModelHubService:
         for group in result.values():
             for row in group:
                 if row['id'] in family_menu.levels:
+                    row['family_efforts'] = family_menu.levels[row['id']]
                     row['reasoning_efforts'] = family_menu.levels[row['id']]
                     row['suppliers'] = family_menu.suppliers(config, row['id'])
                     if 'supports_reasoning' in row:
@@ -8575,8 +8578,8 @@ class ModelHubService:
         for item in payload:
             # A caller may echo the candidate projection. Provenance describes
             # the lookup, not the stored backend row (which keeps models_dev_id).
-            if isinstance(item, dict) and "match_kind" in item:
-                item = {key: value for key, value in item.items() if key != "match_kind"}
+            if isinstance(item, dict):
+                item = {key: value for key, value in item.items() if key not in {'match_kind', 'family_efforts'}}
             if backend == "claude" and isinstance(item, dict) and item.get("id") == "default":
                 raise ModelHubError("backend_model_id_invalid")
             try:
@@ -9074,7 +9077,7 @@ class ModelHubService:
                     raise ModelHubError(admission_error)
             picker_config = registered_picker_config(config, registered) if agent.mode == 'hub' else config
             family_menu = FamilyMenu(picker_config, backend)
-            projections = self._project_expected_suppliers(picker_config, agent_backend, parsed_expected_suppliers)
+            projections = self._project_expected_suppliers(family_menu.project(picker_config, backend), agent_backend, parsed_expected_suppliers)
             for model_id in parsed_expected_suppliers.keys() & family_menu.levels.keys():
                 projections[model_id] = [{'source_id': item['source_id'], 'model_id': item['model_id']}
                                          for item in family_menu.suppliers(picker_config, model_id)]

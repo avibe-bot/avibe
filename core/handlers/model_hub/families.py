@@ -43,6 +43,7 @@ class Member:
     family_level: str | None
     family_default: bool
     tier_roles: tuple[str, ...]
+    selectable: str = "unknown"
 
     @classmethod
     def parse(cls, row):
@@ -58,7 +59,14 @@ class Member:
             or not all(_safe(role) for role in roles)
         ):
             raise ValueError("invalid listing")
-        return cls(mid, family, level, row.get("family_default") is True, tuple(roles))
+        return cls(
+            mid,
+            family,
+            level,
+            row.get("family_default") is True,
+            tuple(roles),
+            row["selectable"] if row.get("selectable") in ("yes", "no") else "unknown",
+        )
 
 
 @lru_cache(maxsize=128)
@@ -98,6 +106,7 @@ def record_listing(source: ModelHubSourceConfig, listing) -> None:
         models = []
         for row in listing:
             values = {key: getattr(row, key, None) for key in ("id", "family_id", "family_level", "family_default")}
+            values["selectable"] = getattr(row, "selectable", "unknown")
             values["tier_roles"] = getattr(row, "tier_roles", ())
             models.append(Member.parse(values).__dict__)
         latest = {"status": status, "models": models}
@@ -121,24 +130,26 @@ def registration_ids(source):
 
 def active_rows(source):
     latest = evidence(source).get("latest") or {}
-    if latest.get("status") != "complete":
+    if latest.get("status") not in ("complete", "unavailable"):
         return {}
     ids = {model.id for model in source.models if not model.retired}
     return {r["id"]: Member(**r) for r in latest["models"] if r["id"] in ids}
 
 
-def project_source(source):
+def project_source(source, *, picker=False):
     facts = active_rows(source)
     if not facts:
         return source
     levels = {}
     for row in facts.values():
-        if row.family_id and row.family_level:
+        if row.family_id and row.family_level and (not picker or row.selectable != "no"):
             levels.setdefault(row.family_id, []).append(row.family_level)
     rows = []
     seen = set()
     for model in source.models:
         member = facts.get(model.id)
+        if picker and member and member.selectable == "no" and model.provenance == "discovered":
+            continue
         family = member.family_id if member and member.family_id else model.id
         if family not in levels or model.retired:
             rows.append(model)
@@ -156,12 +167,24 @@ def project_source(source):
     return replace(source, models=rows)
 
 
+def source_payload(source):
+    payload = project_source(source).to_payload()
+    families = {row.family_id for row in active_rows(source).values() if row.family_id and row.family_level}
+    for row in payload["models"]:
+        if row["id"] in families:
+            row["family_efforts"] = list(row["reasoning_efforts"])
+    return payload
+
+
 class FamilyMenu:
     """A single read view; aliases describe the first actual supplier of an old selection."""
 
     def __init__(self, config, backend, *, display_aliases=True):
         agent = config.agents[backend]
         sources = {s.id: s for s in config.sources}
+        self.hidden = set()
+        non_offers = set()
+        other_offers = set()
         self.levels = {}
         self.has_registration = False
         self.registered = {}
@@ -179,12 +202,24 @@ class FamilyMenu:
             facts = active_rows(source)
             if facts:
                 self.facts[sid] = facts
+            for model in source.models:
+                if model.retired:
+                    continue
+                fact = facts.get(model.id)
+                if model.provenance == "discovered" and fact and fact.selectable == "no":
+                    non_offers.add(model.id)
+                else:
+                    other_offers.add(model.id)
             for m in facts.values():
+                if display_aliases and m.selectable == "no":
+                    continue
                 if m.family_id and m.family_level:
                     self.aliases.setdefault(m.id, (m.family_id, m.family_level))
                     levels = self.levels.setdefault(m.family_id, [])
                     if m.family_level not in levels:
                         levels.append(m.family_level)
+        self.hidden = non_offers - other_offers
+        self.filter_sources = bool(non_offers)
         if self.levels and display_aliases:
             # An old exact route (including a manual override or health fallback) is still its owner.
             from .resolver import resolve_model_hub_turn
@@ -217,16 +252,24 @@ class FamilyMenu:
         return self.aliases.get(mid, (mid, None))
 
     def project(self, config, backend):
-        if not self.levels:
+        if not self.levels and not self.filter_sources:
             return config
         agent = config.agents[backend]
         rows = []
         seen = set()
         for model in agent.models:
+            if (
+                model.id in self.hidden
+                and model.origin not in ("manual", "models_dev")
+                and not agent.routes.get(model.id)
+            ):
+                continue
             family, _ = self.display(model.id)
             # A transport id may describe different families on two Sources.
             families = self.menu_ids.get(model.id) or dict.fromkeys(
-                m.family_id for facts in self.facts.values() if (m := facts.get(model.id)) and m.family_id
+                m.family_id
+                for facts in self.facts.values()
+                if (m := facts.get(model.id)) and m.family_id and m.selectable != "no"
             )
             for fid in families or [family]:
                 if fid in seen:
@@ -241,7 +284,7 @@ class FamilyMenu:
                 )
         return replace(
             config,
-            sources=[project_source(s) for s in config.sources],
+            sources=[project_source(s, picker=True) for s in config.sources],
             agents={**config.agents, backend: replace(agent, models=rows)},
         )
 
