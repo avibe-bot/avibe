@@ -23,6 +23,7 @@ STEPS = (
     "send_message", "agent_reply", "voice_consent", "account_and_data", "privacy_policy",
     "delete_account_entry",
 )
+REVIEWER_STEPS = tuple(step for step in STEPS if step != "voice_consent")
 FAILURES = {
     "signin_password": "config not_hittable not_signed_in password_field_not_focused",
     "list_instance": "not_found",
@@ -49,7 +50,8 @@ ISSUE_CALLSITES = (
 READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
 ISSUE_KIND = rb"assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type"
 ISSUE_CLASS = rb"snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|keyboard_focus|assertion_text|unrecognized"
-ISSUE_RAW = rb" issue_raw_type=([0-9]|1[0-5]|other) issue_raw_value=(none|0|[1-9][0-9]{0,3})"
+ISSUE_RAW = (rb" issue_raw_type=([0-9]|1[0-5]|other) issue_raw_value=(none|0|[1-9][0-9]{0,3})"
+             rb" issue_severity=([0-9]|unknown) issue_is_failure=(true|false|unknown)")
 STEP_NAME = b"|".join(step.encode("ascii") for step in STEPS)
 FIRST_ISSUE = (rb" issue_first_step=(" + STEP_NAME + rb"|between_steps|unknown)"
                rb" issue_first_phase=(row_lookup|tap|landing_probe|step_finalize|step_body|between_steps|unknown)")
@@ -135,7 +137,7 @@ VOICE_LINE = re.compile(
 )
 LINE_LIMIT = 256
 # Failed open_instance carries the full fingerprint, strict issue and tap evidence.
-STEP_LINE_LIMIT = 802
+STEP_LINE_LIMIT = 850
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
@@ -389,8 +391,9 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             note_withheld(withheld, "alphabet")
             continue
         (step, result, ms, detail, phase, kind, issue_class, issue_line, issue_in_test_file, issue_raw_type,
-         issue_raw_value, issue_callsite, first_step, first_phase, ax_issues, tapped, consent, row_returned, post_tap,
-         reads, other_kind, other_class, other_raw_type, other_raw_value, other_first_step, other_first_phase,
+         issue_raw_value, severity, is_failure, issue_callsite, first_step, first_phase, ax_issues, tapped, consent,
+         row_returned, post_tap, reads, other_kind, other_class, other_raw_type, other_raw_value, other_severity,
+         other_is_failure, other_first_step, other_first_phase,
          landing, account, observation, *tail) = (
             (field or b"").decode("ascii") for field in match.groups()
         )
@@ -484,12 +487,14 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             f" {key}={value}" for key, value in (
                 ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class),
                 ("issue_line", issue_line), ("issue_in_test_file", issue_in_test_file), ("issue_raw_type", issue_raw_type),
-                ("issue_raw_value", issue_raw_value), ("issue_callsite", issue_callsite),
+                ("issue_raw_value", issue_raw_value), ("issue_severity", severity), ("issue_is_failure", is_failure),
+                ("issue_callsite", issue_callsite),
                 ("issue_first_step", first_step), ("issue_first_phase", first_phase), ("ax_issues", ax_issues),
                 ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("row_tap_returned", row_returned), ("post_tap_nav", post_tap), ("landing_reads", reads),
                 ("issue_type", other_kind), ("issue_class", other_class), ("issue_raw_type", other_raw_type),
-                ("issue_raw_value", other_raw_value), ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
+                ("issue_raw_value", other_raw_value), ("issue_severity", other_severity), ("issue_is_failure", other_is_failure),
+                ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
                 ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
@@ -614,8 +619,52 @@ def read_window(stream: BinaryIO) -> tuple[int, int]:
     return size
 
 
+def step_fields(suffix: str) -> dict[str, str]:
+    return dict(token.split("=", 1) for token in suffix.split())
+
+
+def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password_in_public_output: str,
+                       cleanup: str, preflight: str, ui_withheld: bool = False) -> bytes:
+    # `counts` does not mean issue-free: every reviewer step has positive evidence,
+    # and the only allowed blemish is the declared raw-102 landing-probe limit.
+    # Voice probes and descriptive diagnostics (e.g. severity or agent_bubble) are not gates.
+    reason = None
+    limit = "none"
+    if password_in_public_output != "false":
+        reason = "publication_unverified"
+    elif cleanup != "ok":
+        reason = "cleanup"
+    elif preflight != "clean":
+        reason = "preflight_not_clean"
+    elif ui_withheld:
+        reason = "ui_records_withheld"
+    else:
+        for step in REVIEWER_STEPS:
+            result, fields = steps.get(step, ("unknown", {}))
+            if result == "passed_with_issue" and step == "open_instance":
+                allowed = {
+                    "issue_raw_value": "102", "issue_callsite": "page_classify",
+                    "issue_first_step": "open_instance", "issue_first_phase": "landing_probe", "row_tap_returned": "true",
+                    "post_tap_nav": "left_list", "landing": "workbench",
+                }
+                if not all(fields.get(key) == value for key, value in allowed.items()):
+                    reason = "unallowed_issue"
+                    break
+                limit = "issue_102_landing_probe"
+            elif result != "passed":
+                reason = "reviewer_step_unproven"
+                break
+            if (fields.get("ax_issues", "0") != "0"
+                    or fields.get("issues_before", "0") not in ({"0", "1"} if limit != "none" else {"0"})
+                    or (result == "passed" and (fields.get("issue_type", "none") != "none" or "issue_raw_value" in fields))):
+                reason = "unallowed_issue"
+                break
+    tokens = f"fails reason={reason}" if reason else f"counts limit={limit}"
+    return PREFIX + f"verdict={tokens}\n".encode("ascii")
+
+
 def render_report(directory: Path, preflight: str, status: str, xcode_wait: str | None = None,
-                  device: str | None = None) -> bytes:
+                  device: str | None = None, *, submission: bool = False) -> bytes:
     if device is not None and device not in DEVICES:
         raise ValueError
     # Called only by the scanner. Voice can produce evidence even if its
@@ -677,7 +726,17 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
         failed_step = "compatibility_window"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
-    return "".join(rows).encode("ascii")
+    body = "".join(rows).encode("ascii")
+    if not submission:
+        return body
+    # Private staging frame: two verdict lines (cleanup ok / failed), then one
+    # shared report body. Nothing publishes these alternatives together.
+    steps = {step: (row[0], step_fields(row[3])) for step, row in records.items()}
+    return b"".join(
+        submission_verdict(steps, password_in_public_output="false", cleanup=cleanup,
+                           preflight=preflight_result, ui_withheld=bool(ui_withheld))
+        for cleanup in ("ok", "failed")
+    ) + body
 
 
 def transformed_passwords(password: str) -> tuple[bytes, ...]:
@@ -705,10 +764,12 @@ def scan_publication(candidate: bytes, password: str) -> str:
         return "true"
     # Cleanup runs after the scanner. Certify every possible successful-scan
     # publication, including the separators between its fixed lines and report.
+    clean_verdict, failed_verdict, body = candidate.split(b"\n", 2)
     for size in range(len(CLEANUP_TOKENS) + 1):
         for tokens in combinations(CLEANUP_TOKENS, size):
             cleanup = PREFIX + b"cleanup=" + (",".join(tokens) or "ok").encode("ascii") + b"\n"
-            if any(value in SCAN_CLEAN_LINE + cleanup + candidate for value in spellings):
+            verdict = failed_verdict if tokens else clean_verdict
+            if any(value in SCAN_CLEAN_LINE + cleanup + verdict + b"\n" + body for value in spellings):
                 return "true"
     return "false"
 
@@ -847,7 +908,8 @@ def main(args: list[str]) -> int:
             if (password and wait_valid and (device is None or device in DEVICES)
                     and args[2] in {"passed", "failed", "timeout", "voice_gate"}):
                 try:
-                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait, device)
+                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait, device,
+                                              submission=True)
                 except FileNotFoundError:
                     reason = "raw_log_missing"
                 except (OSError, LogTooLarge):

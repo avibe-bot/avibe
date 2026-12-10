@@ -1,0 +1,16 @@
+[rehearsal] password_preflight=clean
+[rehearsal] password_in_public_output=false
+[rehearsal] cleanup=ok
+[rehearsal] password_preflight_result=clean
+[rehearsal] step=voice_transcribe result=failed http=0 chars=0 words_match=false ms=24599 detail=audio_failed
+[rehearsal] step=signin_password result=passed ms=53318 detail=ok
+[rehearsal] step=list_instance result=passed ms=102 detail=ok
+[rehearsal] step=open_instance result=passed_with_issue ms=35560 detail=test_issue issue_phase=landing_probe issue_type=unknown_type issue_class=unrecognized issue_line=absent issue_in_test_file=unknown issue_raw_type=other issue_raw_value=102 issue_callsite=page_classify issue_first_step=open_instance issue_first_phase=landing_probe ax_issues=0 consent_tapped=false consent_outcome=not_shown row_tap_returned=true post_tap_nav=left_list landing=workbench observation=valid
+[rehearsal] step=open_conversation result=passed ms=8218 detail=ok issues_before=1
+[rehearsal] step=send_message result=passed ms=10599 detail=ok composer_empty_by=whitespace issues_before=1
+[rehearsal] step=agent_reply result=passed ms=1465 detail=ok agent_bubble=unknown issues_before=1
+[rehearsal] step=voice_consent result=skipped ms=0 detail=consent_granted issues_before=1
+[rehearsal] step=account_and_data result=passed ms=16406 detail=ok issues_before=1
+[rehearsal] step=privacy_policy result=passed ms=8215 detail=ok issues_before=1
+[rehearsal] step=delete_account_entry result=passed ms=1279 detail=ok issues_before=1
+[rehearsal] overall=failed failed_step=open_instance

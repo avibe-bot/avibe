@@ -555,12 +555,18 @@ jobs:
               reason="$scan_reason"
             fi
             if [[ -n "$reason" ]]; then
-              printf '[rehearsal] password_in_public_output=%s reason=%s\n[rehearsal] cleanup=%s\n' \
+              printf '[rehearsal] password_in_public_output=%s reason=%s\n[rehearsal] cleanup=%s\n[rehearsal] verdict=fails reason=publication_unverified\n' \
                 "$scan" "$reason" "${failures[*]:-ok}"
               exit 1
             fi
-            printf '[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=%s\n%s' \
-              "${failures[*]:-ok}" "$report_bytes"
+            # The verified frame contains two scanned alternatives and a shared body.
+            # Select only by actual cleanup outcome; do not recompute the verdict here.
+            local verdict=${report_bytes%%$'\n'*}
+            report_bytes=${report_bytes#*$'\n'}
+            if [[ -n "${failures[0]:-}" ]]; then verdict=${report_bytes%%$'\n'*}; fi
+            report_bytes=${report_bytes#*$'\n'}
+            printf '[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=%s\n%s\n%s' \
+              "${failures[*]:-ok}" "$verdict" "$report_bytes"
             [[ -z "${failures[0]:-}" && "$report_bytes" == *$'[rehearsal] overall=passed failed_step=none\n' ]] || exit 1
           }
           trap 'cleanup 2>/dev/null' EXIT

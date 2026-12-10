@@ -1014,6 +1014,15 @@ enum RehearsalInstancePredicates {
         RehearsalIssueRawValue(validating: rawValue)
     }
 
+    static func normalizeIssueSeverity(_ rawValue: Int?) -> RehearsalIssueSeverity {
+        RehearsalIssueSeverity(validating: rawValue)
+    }
+
+    static func normalizeIssueIsFailure(_ isFailure: Bool?) -> RehearsalTriState {
+        guard let isFailure else { return .unknown }
+        return isFailure ? .true : .false
+    }
+
     /// Single-pass positive-evidence classifier for `post_tap_nav` (`left_list|still_list|unknown`).
     /// Never infers navigation from Inbox/Workbench tab-bar links. When a WebView exists, checks
     /// BOTH left-list markers and still-list/welcome evidence so a transitional AX snapshot carrying
@@ -1347,6 +1356,30 @@ enum RehearsalIssueRawValue: Equatable {
     }
 }
 
+enum RehearsalIssueSeverity: Equatable {
+    case level(Int)
+    case unknown
+
+    static let validRange = 0...9
+
+    init(validating rawValue: Int?) {
+        if let rawValue, Self.validRange.contains(rawValue) {
+            self = .level(rawValue)
+        } else {
+            self = .unknown
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .level(let code):
+            return Self.validRange.contains(code) ? "\(code)" : "unknown"
+        case .unknown:
+            return "unknown"
+        }
+    }
+}
+
 enum RehearsalFirstIssueStep: String, CaseIterable, Equatable {
     case signinPassword = "signin_password"
     case listInstance = "list_instance"
@@ -1405,6 +1438,28 @@ struct RehearsalRunFirstIssueRecord: Equatable {
     let issueClass: RehearsalOpenIssueClass
     let rawType: RehearsalIssueRawType
     let rawValue: RehearsalIssueRawValue
+    let severity: RehearsalIssueSeverity
+    let isFailure: RehearsalTriState
+
+    init(
+        step: RehearsalFirstIssueStep,
+        phase: RehearsalFirstIssuePhase,
+        type: RehearsalOpenIssueType,
+        issueClass: RehearsalOpenIssueClass,
+        rawType: RehearsalIssueRawType,
+        rawValue: RehearsalIssueRawValue,
+        severity: RehearsalIssueSeverity = .unknown,
+        isFailure: RehearsalTriState = .unknown
+    ) {
+        self.step = step
+        self.phase = phase
+        self.type = type
+        self.issueClass = issueClass
+        self.rawType = rawType
+        self.rawValue = rawValue
+        self.severity = severity
+        self.isFailure = isFailure
+    }
 }
 
 struct RehearsalRunFirstIssueLatch: Equatable {
@@ -1423,14 +1478,36 @@ struct RehearsalRunFirstIssueLatch: Equatable {
 
 /// Closed diagnostic group emitted inline on non-`open_instance` steps ONLY when
 /// `result=failed detail=test_issue`, immediately after `detail=test_issue` and before any
-/// `agent_bubble=...` or `issues_before=...`.
+/// `agent_bubble=...`, `composer_empty_by=...`, or `issues_before=...`.
 struct RehearsalStepIssueDiagnostic: Equatable {
     let issueType: RehearsalOpenIssueType
     let issueClass: RehearsalOpenIssueClass
     let issueRawType: RehearsalIssueRawType
     let issueRawValue: RehearsalIssueRawValue
+    let issueSeverity: RehearsalIssueSeverity
+    let issueIsFailure: RehearsalTriState
     let firstStep: RehearsalFirstIssueStep
     let firstPhase: RehearsalFirstIssuePhase
+
+    init(
+        issueType: RehearsalOpenIssueType,
+        issueClass: RehearsalOpenIssueClass,
+        issueRawType: RehearsalIssueRawType,
+        issueRawValue: RehearsalIssueRawValue,
+        issueSeverity: RehearsalIssueSeverity = .unknown,
+        issueIsFailure: RehearsalTriState = .unknown,
+        firstStep: RehearsalFirstIssueStep,
+        firstPhase: RehearsalFirstIssuePhase
+    ) {
+        self.issueType = issueType
+        self.issueClass = issueClass
+        self.issueRawType = issueRawType
+        self.issueRawValue = issueRawValue
+        self.issueSeverity = issueSeverity
+        self.issueIsFailure = issueIsFailure
+        self.firstStep = firstStep
+        self.firstPhase = firstPhase
+    }
 
     var suffix: String {
         let effectiveType: RehearsalOpenIssueType = issueType == .none ? .unknownType : issueType
@@ -1438,6 +1515,8 @@ struct RehearsalStepIssueDiagnostic: Equatable {
             + " issue_class=\(issueClass.rawValue)"
             + " issue_raw_type=\(issueRawType.rawValue)"
             + " issue_raw_value=\(issueRawValue.rawValue)"
+            + " issue_severity=\(issueSeverity.rawValue)"
+            + " issue_is_failure=\(issueIsFailure.rawValue)"
             + " issue_first_step=\(firstStep.rawValue)"
             + " issue_first_phase=\(firstPhase.rawValue)"
     }
@@ -1486,6 +1565,8 @@ struct RehearsalOpenInstanceObservation: Equatable {
     let issueInTestFile: RehearsalIssueInTestFile?
     let issueRawType: RehearsalIssueRawType?
     let issueRawValue: RehearsalIssueRawValue?
+    let issueSeverity: RehearsalIssueSeverity?
+    let issueIsFailure: RehearsalTriState?
     let issueCallsite: RehearsalOpenIssueCallsite?
     let issueFirstStep: RehearsalFirstIssueStep?
     let issueFirstPhase: RehearsalFirstIssuePhase?
@@ -1508,6 +1589,8 @@ struct RehearsalOpenInstanceObservation: Equatable {
         issueInTestFile: RehearsalIssueInTestFile? = nil,
         issueRawType: RehearsalIssueRawType? = nil,
         issueRawValue: RehearsalIssueRawValue? = nil,
+        issueSeverity: RehearsalIssueSeverity? = nil,
+        issueIsFailure: RehearsalTriState? = nil,
         issueCallsite: RehearsalOpenIssueCallsite? = nil,
         issueFirstStep: RehearsalFirstIssueStep? = nil,
         issueFirstPhase: RehearsalFirstIssuePhase? = nil,
@@ -1529,6 +1612,8 @@ struct RehearsalOpenInstanceObservation: Equatable {
         self.issueInTestFile = issueInTestFile
         self.issueRawType = issueRawType
         self.issueRawValue = issueRawValue
+        self.issueSeverity = issueSeverity
+        self.issueIsFailure = issueIsFailure
         self.issueCallsite = issueCallsite
         self.issueFirstStep = issueFirstStep
         self.issueFirstPhase = issueFirstPhase
@@ -1552,6 +1637,8 @@ struct RehearsalOpenInstanceObservation: Equatable {
                 + " issue_in_test_file=\((issueInTestFile ?? .unknown).rawValue)"
                 + " issue_raw_type=\((issueRawType ?? .other).rawValue)"
                 + " issue_raw_value=\((issueRawValue ?? .absent).rawValue)"
+                + " issue_severity=\((issueSeverity ?? .unknown).rawValue)"
+                + " issue_is_failure=\((issueIsFailure ?? .unknown).rawValue)"
                 + " issue_callsite=\((issueCallsite ?? .other).rawValue)"
                 + " issue_first_step=\((issueFirstStep ?? .unknown).rawValue)"
                 + " issue_first_phase=\((issueFirstPhase ?? .unknown).rawValue)"
@@ -1592,6 +1679,8 @@ struct RehearsalOpenInstanceObservation: Equatable {
         issueInTestFile: RehearsalIssueInTestFile = .unknown,
         issueRawType: RehearsalIssueRawType = .other,
         issueRawValue: RehearsalIssueRawValue = .absent,
+        issueSeverity: RehearsalIssueSeverity = .unknown,
+        issueIsFailure: RehearsalTriState = .unknown,
         issueCallsite: RehearsalOpenIssueCallsite = .other,
         issueFirstStep: RehearsalFirstIssueStep = .unknown,
         issueFirstPhase: RehearsalFirstIssuePhase = .unknown
@@ -1608,6 +1697,8 @@ struct RehearsalOpenInstanceObservation: Equatable {
             issueInTestFile: issueInTestFile,
             issueRawType: issueRawType,
             issueRawValue: issueRawValue,
+            issueSeverity: issueSeverity,
+            issueIsFailure: issueIsFailure,
             issueCallsite: issueCallsite,
             issueFirstStep: issueFirstStep,
             issueFirstPhase: issueFirstPhase,
@@ -2632,6 +2723,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let inTestFile: RehearsalIssueInTestFile
         let rawType: RehearsalIssueRawType
         let rawValue: RehearsalIssueRawValue
+        let severity: RehearsalIssueSeverity
+        let isFailure: RehearsalTriState
         let callsite: RehearsalOpenIssueCallsite
     }
 
@@ -2643,6 +2736,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let inTestFile: RehearsalIssueInTestFile
         let rawType: RehearsalIssueRawType
         let rawValue: RehearsalIssueRawValue
+        let severity: RehearsalIssueSeverity
+        let isFailure: RehearsalTriState
         let callsite: RehearsalOpenIssueCallsite
     }
 
@@ -2752,14 +2847,17 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             detailedDescription: issue.detailedDescription,
             isAssertionFailure: type == .assertion
         )
-        // Read only `sourceCodeContext.location` (`lineNumber` and `fileURL.lastPathComponent`)
-        // and `issue.type.rawValue` in-process; never access `callStack` or emit URL/basename/text.
+        // Read only `sourceCodeContext.location` (`lineNumber` and `fileURL.lastPathComponent`),
+        // `issue.type.rawValue`, and Xcode 26+/27.2 XCTest `issue.severity.rawValue` /
+        // `issue.isFailure` in-process; never access `callStack` or emit URL/basename/text.
         let location = issue.sourceCodeContext.location
         let line = RehearsalInstancePredicates.normalizeIssueLine(location?.lineNumber)
         let inTestFile = RehearsalInstancePredicates.classifyIssueInTestFile(fileURL: location?.fileURL)
         let rawInt = Int(issue.type.rawValue)
         let rawType = RehearsalInstancePredicates.normalizeIssueRawType(rawInt)
         let rawValue = RehearsalInstancePredicates.normalizeIssueRawValue(rawInt)
+        let severity = RehearsalInstancePredicates.normalizeIssueSeverity(Int(issue.severity.rawValue))
+        let isFailure = RehearsalInstancePredicates.normalizeIssueIsFailure(issue.isFailure)
         return StrictIssueSummary(
             type: type,
             issueClass: issueClass,
@@ -2767,6 +2865,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             inTestFile: inTestFile,
             rawType: rawType,
             rawValue: rawValue,
+            severity: severity,
+            isFailure: isFailure,
             callsite: activeOpenIssueCallsite
         )
     }
@@ -2803,7 +2903,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 type: first.type,
                 issueClass: first.issueClass,
                 rawType: first.rawType,
-                rawValue: first.rawValue
+                rawValue: first.rawValue,
+                severity: first.severity,
+                isFailure: first.isFailure
             ))
         }
         if needStepFirst {
@@ -2820,6 +2922,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 inTestFile: first.inTestFile,
                 rawType: first.rawType,
                 rawValue: first.rawValue,
+                severity: first.severity,
+                isFailure: first.isFailure,
                 callsite: first.callsite
             )
         }
@@ -2932,6 +3036,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                         issueInTestFile: firstOpenStrictIssue?.inTestFile ?? fallbackSummary?.inTestFile ?? .unknown,
                         issueRawType: firstOpenStrictIssue?.rawType ?? fallbackSummary?.rawType ?? .other,
                         issueRawValue: firstOpenStrictIssue?.rawValue ?? fallbackSummary?.rawValue ?? .absent,
+                        issueSeverity: firstOpenStrictIssue?.severity ?? fallbackSummary?.severity ?? .unknown,
+                        issueIsFailure: firstOpenStrictIssue?.isFailure ?? fallbackSummary?.isFailure ?? .unknown,
                         issueCallsite: firstOpenStrictIssue?.callsite ?? fallbackSummary?.callsite ?? .other,
                         issueFirstStep: firstStep,
                         issueFirstPhase: firstPhase
@@ -2946,6 +3052,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     issueInTestFile: firstOpenStrictIssue?.inTestFile ?? fallbackSummary?.inTestFile ?? .unknown,
                     issueRawType: firstOpenStrictIssue?.rawType ?? fallbackSummary?.rawType ?? .other,
                     issueRawValue: firstOpenStrictIssue?.rawValue ?? fallbackSummary?.rawValue ?? .absent,
+                    issueSeverity: firstOpenStrictIssue?.severity ?? fallbackSummary?.severity ?? .unknown,
+                    issueIsFailure: firstOpenStrictIssue?.isFailure ?? fallbackSummary?.isFailure ?? .unknown,
                     issueCallsite: firstOpenStrictIssue?.callsite ?? fallbackSummary?.callsite ?? .other,
                     issueFirstStep: firstStep,
                     issueFirstPhase: firstPhase,
@@ -3002,6 +3110,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     issueInTestFile: hadIssue ? (firstOpenStrictIssue?.inTestFile ?? .unknown) : nil,
                     issueRawType: hadIssue ? (firstOpenStrictIssue?.rawType ?? .other) : nil,
                     issueRawValue: hadIssue ? (firstOpenStrictIssue?.rawValue ?? .absent) : nil,
+                    issueSeverity: hadIssue ? (firstOpenStrictIssue?.severity ?? .unknown) : nil,
+                    issueIsFailure: hadIssue ? (firstOpenStrictIssue?.isFailure ?? .unknown) : nil,
                     issueCallsite: hadIssue ? (firstOpenStrictIssue?.callsite ?? .other) : nil,
                     issueFirstStep: hadIssue ? (runFirstIssue.first?.step ?? .unknown) : nil,
                     issueFirstPhase: hadIssue ? (runFirstIssue.first?.phase ?? .unknown) : nil,
@@ -3091,6 +3201,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             let issueInTestFile: RehearsalIssueInTestFile? = hadIssue ? (firstOpenStrictIssue?.inTestFile ?? .unknown) : nil
             let issueRawType: RehearsalIssueRawType? = hadIssue ? (firstOpenStrictIssue?.rawType ?? .other) : nil
             let issueRawValue: RehearsalIssueRawValue? = hadIssue ? (firstOpenStrictIssue?.rawValue ?? .absent) : nil
+            let issueSeverity: RehearsalIssueSeverity? = hadIssue ? (firstOpenStrictIssue?.severity ?? .unknown) : nil
+            let issueIsFailure: RehearsalTriState? = hadIssue ? (firstOpenStrictIssue?.isFailure ?? .unknown) : nil
             let issueCallsite: RehearsalOpenIssueCallsite? = hadIssue ? (firstOpenStrictIssue?.callsite ?? .other) : nil
             let issueFirstStep: RehearsalFirstIssueStep? = hadIssue ? (runFirstIssue.first?.step ?? .unknown) : nil
             let issueFirstPhase: RehearsalFirstIssuePhase? = hadIssue ? (runFirstIssue.first?.phase ?? .unknown) : nil
@@ -3129,6 +3241,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                             issueInTestFile: issueInTestFile,
                             issueRawType: issueRawType,
                             issueRawValue: issueRawValue,
+                            issueSeverity: issueSeverity,
+                            issueIsFailure: issueIsFailure,
                             issueCallsite: issueCallsite,
                             issueFirstStep: issueFirstStep,
                             issueFirstPhase: issueFirstPhase,
@@ -3197,6 +3311,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 issueInTestFile: issueInTestFile,
                 issueRawType: issueRawType,
                 issueRawValue: issueRawValue,
+                issueSeverity: issueSeverity,
+                issueIsFailure: issueIsFailure,
                 issueCallsite: issueCallsite,
                 issueFirstStep: issueFirstStep,
                 issueFirstPhase: issueFirstPhase,
@@ -3568,6 +3684,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 issueClass: local?.issueClass ?? .unrecognized,
                 issueRawType: local?.rawType ?? .other,
                 issueRawValue: local?.rawValue ?? .absent,
+                issueSeverity: local?.severity ?? .unknown,
+                issueIsFailure: local?.isFailure ?? .unknown,
                 firstStep: runFirstIssue.first?.step ?? .unknown,
                 firstPhase: runFirstIssue.first?.phase ?? .unknown
             )

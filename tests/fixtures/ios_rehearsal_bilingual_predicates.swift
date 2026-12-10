@@ -745,6 +745,19 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(RehearsalIssueRawValue.value(-5).rawValue == "none")
         precondition(RehearsalIssueRawValue.value(10_000).rawValue == "none")
 
+        // `issue_severity` (`0...9` / `unknown`) & `issue_is_failure` (`true`/`false`/`unknown`).
+        precondition(P.normalizeIssueSeverity(0) == .level(0) && P.normalizeIssueSeverity(0).rawValue == "0")
+        precondition(P.normalizeIssueSeverity(1) == .level(1) && P.normalizeIssueSeverity(1).rawValue == "1")
+        precondition(P.normalizeIssueSeverity(9) == .level(9) && P.normalizeIssueSeverity(9).rawValue == "9")
+        precondition(P.normalizeIssueSeverity(-1) == .unknown && P.normalizeIssueSeverity(-1).rawValue == "unknown")
+        precondition(P.normalizeIssueSeverity(10) == .unknown && P.normalizeIssueSeverity(10).rawValue == "unknown")
+        precondition(P.normalizeIssueSeverity(nil) == .unknown && P.normalizeIssueSeverity(nil).rawValue == "unknown")
+        precondition(RehearsalIssueSeverity.level(-1).rawValue == "unknown")
+        precondition(RehearsalIssueSeverity.level(10).rawValue == "unknown")
+        precondition(P.normalizeIssueIsFailure(true) == .true && P.normalizeIssueIsFailure(true).rawValue == "true")
+        precondition(P.normalizeIssueIsFailure(false) == .false && P.normalizeIssueIsFailure(false).rawValue == "false")
+        precondition(P.normalizeIssueIsFailure(nil) == .unknown && P.normalizeIssueIsFailure(nil).rawValue == "unknown")
+
         var latch = RehearsalRunFirstIssueLatch()
         precondition(latch.first == nil)
         let firstRec = RehearsalRunFirstIssueRecord(
@@ -753,7 +766,9 @@ struct RehearsalBilingualPredicatesFixture {
             type: .system,
             issueClass: .snapshotTimeout,
             rawType: .code(2),
-            rawValue: .value(2)
+            rawValue: .value(2),
+            severity: .level(9),
+            isFailure: .false
         )
         let secondRec = RehearsalRunFirstIssueRecord(
             step: .openInstance,
@@ -763,6 +778,8 @@ struct RehearsalBilingualPredicatesFixture {
             rawType: .other,
             rawValue: .value(16)
         )
+        precondition(firstRec.severity == .level(9) && firstRec.isFailure == .false)
+        precondition(secondRec.severity == .unknown && secondRec.isFailure == .unknown)
         latch.recordIfFirst(firstRec)
         latch.recordIfFirst(secondRec)
         precondition(latch.first == firstRec, "Run-wide first issue latch must never be overwritten")
@@ -892,6 +909,8 @@ struct RehearsalBilingualPredicatesFixture {
             issueInTestFile: .true,
             issueRawType: .other,
             issueRawValue: .value(16),
+            issueSeverity: .level(9),
+            issueIsFailure: .false,
             issueCallsite: .rowTap,
             issueFirstStep: .openInstance,
             issueFirstPhase: .tap,
@@ -910,7 +929,7 @@ struct RehearsalBilingualPredicatesFixture {
             step: .openInstance, result: .failed, ms: 42, detail: .testIssue, observation: openStrictObs
         )
         precondition(openStrictLine.contains(
-            " issue_raw_type=other issue_raw_value=16 issue_callsite=row_tap issue_first_step=open_instance issue_first_phase=tap ax_issues=0 consent_tapped=false consent_outcome=not_shown row_tap_returned=true post_tap_nav=still_list landing=welcome_or_list"
+            " issue_raw_type=other issue_raw_value=16 issue_severity=9 issue_is_failure=false issue_callsite=row_tap issue_first_step=open_instance issue_first_phase=tap ax_issues=0 consent_tapped=false consent_outcome=not_shown row_tap_returned=true post_tap_nav=still_list landing=welcome_or_list"
         ), openStrictLine)
         precondition(!openStrictLine.contains("issue_text"), openStrictLine)
 
@@ -925,17 +944,31 @@ struct RehearsalBilingualPredicatesFixture {
         )
         precondition(promotedObs.rowTapReturned == true && promotedObs.postTapNav == .stillList)
         precondition(promotedObs.issueRawValue == .value(9_999))
+        precondition(promotedObs.issueSeverity == .unknown && promotedObs.issueIsFailure == .unknown)
         precondition(promotedObs.issueFirstStep == .openInstance && promotedObs.issueFirstPhase == .stepFinalize)
+        let promotedLine = RehearsalRecordFormatter.formatRecord(
+            step: .openInstance, result: .failed, ms: 42, detail: .testIssue, observation: promotedObs
+        )
+        precondition(promotedLine.contains(" issue_raw_value=9999 issue_severity=unknown issue_is_failure=unknown issue_callsite=other "), promotedLine)
 
         let agentStrictDiag = RehearsalStepIssueDiagnostic(
             issueType: .unknownType, issueClass: .unrecognized, issueRawType: .other,
-            issueRawValue: .value(16), firstStep: .openInstance, firstPhase: .landingProbe
+            issueRawValue: .value(16), issueSeverity: .level(9), issueIsFailure: .false,
+            firstStep: .openInstance, firstPhase: .landingProbe
         )
         let agentStrictLine = RehearsalRecordFormatter.formatRecord(
             step: .agentReply, result: .failed, ms: 10, detail: .testIssue,
             stepIssue: agentStrictDiag, agentBubble: .unknown, issuesBefore: 1
         )
-        precondition(agentStrictLine == "[rehearsal] step=agent_reply result=failed ms=10 detail=test_issue issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16 issue_first_step=open_instance issue_first_phase=landing_probe agent_bubble=unknown issues_before=1", agentStrictLine)
+        precondition(agentStrictLine == "[rehearsal] step=agent_reply result=failed ms=10 detail=test_issue issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16 issue_severity=9 issue_is_failure=false issue_first_step=open_instance issue_first_phase=landing_probe agent_bubble=unknown issues_before=1", agentStrictLine)
+        let defaultStepDiag = RehearsalStepIssueDiagnostic(
+            issueType: .system, issueClass: .snapshotTimeout, issueRawType: .code(2),
+            issueRawValue: .value(2), firstStep: .listInstance, firstPhase: .stepBody
+        )
+        let defaultStepLine = RehearsalRecordFormatter.formatRecord(
+            step: .listInstance, result: .failed, ms: 10, detail: .testIssue, stepIssue: defaultStepDiag
+        )
+        precondition(defaultStepLine.contains(" issue_raw_value=2 issue_severity=unknown issue_is_failure=unknown issue_first_step=list_instance "), defaultStepLine)
 
         // 13. `send_message` `failed/no_bubble` closed diagnostics: gate priority (`create_failed >
         //     sheet_open > chat_back > composer_cleared > marker > ready`), prior-`unknown`

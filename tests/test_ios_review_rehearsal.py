@@ -47,13 +47,15 @@ LINE = re.compile(
     r"keyboard_focus|assertion_text|unrecognized) issue_line=(?:absent|[1-9][0-9]{0,4})"
     r" issue_in_test_file=(?:true|false|unknown) issue_raw_type=(?:[0-9]|1[0-5]|other)"
     r" issue_raw_value=(?:none|0|[1-9][0-9]{0,3})"
+    r" issue_severity=(?:[0-9]|unknown) issue_is_failure=(?:true|false|unknown)"
     r" issue_callsite=(?:page_classify|loading|awaiting|consent_recheck|wrapper|row_tap|composer_query|nav_query|other)"
     r" issue_first_step=[a-z_]+ issue_first_phase=[a-z_]+)?"
     r" ax_issues=(?:0|[1-9][0-9]?)"
     r" consent_tapped=(?:true|false) consent_outcome=(?:passed|not_passed|not_shown)"
     r" row_tap_returned=(?:true|false) post_tap_nav=(?:left_list|still_list|unknown)(?: landing_reads=[1-3])?)?"
     r"(?: issue_type=[a-z_]+ issue_class=[a-z_]+ issue_raw_type=(?:[0-9]|1[0-5]|other)"
-    r" issue_raw_value=(?:none|0|[1-9][0-9]{0,3}) issue_first_step=[a-z_]+ issue_first_phase=[a-z_]+)?"
+    r" issue_raw_value=(?:none|0|[1-9][0-9]{0,3})"
+    r" issue_severity=(?:[0-9]|unknown) issue_is_failure=(?:true|false|unknown) issue_first_step=[a-z_]+ issue_first_phase=[a-z_]+)?"
     r"(?: landing=(?:workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     r"(?: account_signed_in=(?:true|false|unknown))?(?: observation=(?:valid|ax_issue)"
     r"(?: bar_kinds=[a-z,-]+ nav_kinds=[a-z,]+ composer_exists=(?:true|false) keyboard_up=(?:true|false)"
@@ -89,6 +91,7 @@ SUMMARY = re.compile(
     r"\[rehearsal\] overall=(?:passed|failed) failed_step=(?:none|voice_transcribe|preflight_not_clean|test_error|lines_withheld|"
     + "|".join(STEPS) + ")"
 )
+UNVERIFIED_VERDICT = b"[rehearsal] verdict=fails reason=publication_unverified\n"
 VOICE_PASS = b"[rehearsal] step=voice_transcribe result=passed http=200 chars=16 words_match=true ms=42 detail=ok\n"
 VOICE_LINE = re.compile(
     r"\[rehearsal\] step=voice_transcribe result=(?:passed|failed|skipped) http=(?:0|[1-5][0-9]{2}) "
@@ -98,9 +101,9 @@ TAP_RETURNED = " row_tap_returned=true post_tap_nav=unknown"
 TAP_LEFT_LIST = " row_tap_returned=true post_tap_nav=left_list"
 FIRST_OPEN_ISSUE = " issue_first_step=open_instance issue_first_phase=landing_probe"
 NO_ISSUE = " issue_phase=none issue_type=none ax_issues=0 consent_tapped=false consent_outcome=not_shown" + TAP_RETURNED
-ISSUE_SOURCE = " issue_line=1500 issue_in_test_file=true issue_raw_type=7 issue_raw_value=7 issue_callsite=page_classify" + FIRST_OPEN_ISSUE
+ISSUE_SOURCE = " issue_line=1500 issue_in_test_file=true issue_raw_type=7 issue_raw_value=7 issue_severity=unknown issue_is_failure=unknown issue_callsite=page_classify" + FIRST_OPEN_ISSUE
 MAX_ISSUE_SOURCE = (
-    " issue_line=absent issue_in_test_file=unknown issue_raw_type=other issue_raw_value=9999 issue_callsite=consent_recheck" + FIRST_OPEN_ISSUE
+    " issue_line=absent issue_in_test_file=unknown issue_raw_type=other issue_raw_value=9999 issue_severity=unknown issue_is_failure=unknown issue_callsite=consent_recheck" + FIRST_OPEN_ISSUE
 )
 PASSED_SUFFIX = {
     "open_instance": NO_ISSUE.replace(TAP_RETURNED, TAP_LEFT_LIST) + " landing=workbench",
@@ -176,6 +179,102 @@ def _run_report(tmp_path, contents, status="passed", *, preflight="success", voi
     return rc, lines[2:]
 
 
+def _submission_line(steps, **overrides):
+    gates = {"password_in_public_output": "false", "cleanup": "ok", "preflight": "clean", **overrides}
+    return rehearsal.submission_verdict(steps, **gates)
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("no_issue", b"counts limit=none"),
+    ("landing_102", b"counts limit=issue_102_landing_probe"),
+    ("tap_102", b"fails reason=unallowed_issue"),
+    ("other_raw", b"fails reason=unallowed_issue"),
+    ("other_callsite", b"fails reason=unallowed_issue"),
+    ("unknown_phase", b"fails reason=unallowed_issue"),
+    ("unknown_first_step", b"fails reason=unallowed_issue"),
+    ("tap_not_returned", b"fails reason=unallowed_issue"),
+    ("unknown_nav", b"fails reason=unallowed_issue"),
+    ("other_landing", b"fails reason=unallowed_issue"),
+    ("extra_ax_issue", b"fails reason=unallowed_issue"),
+    ("second_strict_issue", b"fails reason=unallowed_issue"),
+    ("agent_reply_failed", b"fails reason=reviewer_step_unproven"),
+    ("open_instance_failed", b"fails reason=reviewer_step_unproven"),
+    ("step_skipped", b"fails reason=reviewer_step_unproven"),
+    ("step_unknown", b"fails reason=reviewer_step_unproven"),
+    ("step_missing", b"fails reason=reviewer_step_unproven"),
+    ("scan_missing", b"fails reason=publication_unverified"),
+    ("scan_unknown", b"fails reason=publication_unverified"),
+    ("scan_true", b"fails reason=publication_unverified"),
+    ("cleanup_failed", b"fails reason=cleanup"),
+    ("preflight_not_clean", b"fails reason=preflight_not_clean"),
+    ("ui_withheld", b"fails reason=ui_records_withheld"),
+])
+def test_submission_verdict_truth_table(mode, expected):
+    steps = {step: ("passed", {}) for step in STEPS}
+    steps["voice_consent"] = ("unknown", {})
+    steps["voice_transcribe"] = ("failed", {})
+    open_fields = {
+        "issue_raw_value": "102", "issue_callsite": "page_classify", "issue_first_step": "open_instance",
+        "issue_first_phase": "landing_probe", "row_tap_returned": "true", "post_tap_nav": "left_list",
+        "landing": "workbench", "ax_issues": "0", "issue_severity": "unknown", "issue_is_failure": "unknown",
+    }
+    steps["agent_reply"][1]["agent_bubble"] = "unknown"
+    if mode != "no_issue":
+        steps["open_instance"] = ("passed_with_issue", open_fields)
+    changes = {
+        "tap_102": ("issue_first_phase", "tap"), "other_raw": ("issue_raw_value", "103"),
+        "other_callsite": ("issue_callsite", "nav_query"), "unknown_phase": ("issue_first_phase", "unknown"),
+        "unknown_first_step": ("issue_first_step", "unknown"), "tap_not_returned": ("row_tap_returned", "false"),
+        "unknown_nav": ("post_tap_nav", "unknown"), "other_landing": ("landing", "workbench_member"),
+        "extra_ax_issue": ("ax_issues", "1"),
+    }
+    if mode in changes:
+        key, value = changes[mode]
+        open_fields[key] = value
+    if mode == "second_strict_issue":
+        steps["agent_reply"][1]["issues_before"] = "2"
+    if mode in {"agent_reply_failed", "open_instance_failed"}:
+        steps[mode.removesuffix("_failed")] = ("failed", {})
+    if mode in {"step_skipped", "step_unknown"}:
+        steps["account_and_data"] = (mode.removeprefix("step_"), {})
+    if mode == "step_missing":
+        del steps["account_and_data"]
+    gates = {
+        "scan_missing": {"password_in_public_output": ""}, "scan_unknown": {"password_in_public_output": "unknown"},
+        "scan_true": {"password_in_public_output": "true"}, "cleanup_failed": {"cleanup": "simulator_erase"},
+        "preflight_not_clean": {"preflight": "not_clean"}, "ui_withheld": {"ui_withheld": True},
+    }
+    assert _submission_line(steps, **gates.get(mode, {})) == b"[rehearsal] verdict=" + expected + b"\n"
+
+
+@pytest.mark.parametrize(("run_id", "expected"), [
+    ("48406171638", b"fails reason=reviewer_step_unproven"),  # 15: row tap hard failure (no raw value recorded)
+    ("48421560385", b"fails reason=reviewer_step_unproven"),  # 16: Send failed after landing recovery
+    ("48432574843", b"fails reason=reviewer_step_unproven"),  # 17: Send failed after landing recovery
+    ("48444144981", b"counts limit=issue_102_landing_probe"),  # 18: reviewer evidence positive; audio failed
+    ("48458397544", b"counts limit=issue_102_landing_probe"),  # iPhone 17e
+])
+def test_submission_verdict_on_historical_public_reports(run_id, expected):
+    # These already-scanned public rows predate the current private Swift protocol.
+    # Replay their recorded decisions without filling in values that were never recorded.
+    report = Path(__file__).with_name("fixtures") / "ios_rehearsal_public" / f"{run_id}.txt"
+    steps, headers = {}, {}
+    for line in report.read_text(encoding="ascii").splitlines():
+        assert line.startswith("[rehearsal] ")
+        fields = rehearsal.step_fields(line.removeprefix("[rehearsal] "))
+        if step := fields.get("step"):
+            assert step not in steps
+            steps[step] = fields["result"], fields
+        else:
+            headers.update(fields)
+    assert set(steps) == {*STEPS, "voice_transcribe"}
+    assert headers["overall"] == "failed"
+    assert rehearsal.submission_verdict(
+        steps, password_in_public_output=headers.get("password_in_public_output", ""), cleanup=headers.get("cleanup", ""),
+        preflight=headers.get("password_preflight_result", ""),
+    ) == b"[rehearsal] verdict=" + expected + b"\n"
+
+
 @pytest.mark.parametrize("detail", ("unavailable", "consent_state_unproven", "consent_granted"))
 def test_pass_and_optional_voice_skip(tmp_path, detail):
     rows = CANDIDATES.copy()
@@ -215,6 +314,7 @@ def test_scan_and_publish_closed_instance_landing(tmp_path, detail, phase, landi
 @pytest.mark.parametrize("needle", (
     "issue_phase=landing_probe", "issue_type=system", "issue_class=snapshot_timeout", "ax_issues=2",
     "issue_line=1500", "issue_in_test_file=true", "issue_raw_type=7", "issue_raw_value=7", "issue_callsite=page_classify",
+    "issue_severity=unknown", "issue_is_failure=unknown",
     "consent_tapped=true", "consent_outcome=not_passed", "landing_reads=3", "consent_page account_signed_in=unknown", "observation=ax_issue",
 ))
 def test_password_scan_covers_instance_observation_suffix(tmp_path, needle):
@@ -423,7 +523,7 @@ def test_open_instance_tap_issue_stays_strict_regardless_of_navigation(tmp_path,
     row = (
         "[rehearsal] step=open_instance result=failed ms=10626 detail=test_issue issue_phase=tap"
         " issue_type=unknown_type issue_class=unrecognized issue_line=absent issue_in_test_file=unknown"
-        " issue_raw_type=other issue_raw_value=16 issue_callsite=row_tap"
+        " issue_raw_type=other issue_raw_value=16 issue_severity=unknown issue_is_failure=unknown issue_callsite=row_tap"
         " issue_first_step=open_instance issue_first_phase=tap ax_issues=0 consent_tapped=false consent_outcome=not_shown"
         f" row_tap_returned={returned} post_tap_nav={navigation}"
         " landing=unread account_signed_in=unknown observation=ax_issue"
@@ -679,7 +779,19 @@ def _scanned_candidate(tmp_path, scan):
     digest = hashlib.sha256(candidate).hexdigest().encode()
     assert 0 < len(candidate) < 16384 and candidate.endswith(b"\n") and b"\0" not in candidate
     assert (scan.returncode, scan.stdout, scan.stderr) == (0, b"false " + digest + b"\n", b"")
-    return candidate
+    return _staged_report(candidate)[1]
+
+
+def _staged_report(frame, cleanup="ok"):
+    clean, failed, body = frame.split(b"\n", 2)
+    assert clean.startswith(b"[rehearsal] verdict=")
+    assert failed == b"[rehearsal] verdict=fails reason=cleanup"
+    return (clean if cleanup == "ok" else failed) + b"\n", body
+
+
+def _published_report(frame, cleanup="ok"):
+    verdict, body = _staged_report(frame, cleanup)
+    return f"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup={cleanup}\n".encode() + verdict + body
 
 
 def _step_row(step, result, detail, suffix="", *, ms=42, empty_by=None):
@@ -765,11 +877,12 @@ def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(cred
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
     assert (run.returncode, run.stderr) == (1, b"")
     if password == MARKER:
-        report = Path(env["SCANNED"]).read_bytes()
-        assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+        frame = Path(env["SCANNED"]).read_bytes()
+        report = _staged_report(frame)[1]
+        assert run.stdout == _published_report(frame)
         assert report.splitlines(keepends=True)[1:] == [VOICE_PASS, DEFAULT_DEVICE_ROW, *rows, b"[rehearsal] overall=failed failed_step=open_instance\n"]
     else:
-        assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n"
+        assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
 
@@ -844,7 +957,7 @@ def test_reply_bubble_is_a_secondary_signal_not_a_pass_gate(tmp_path, result, de
     index = STEPS.index("agent_reply")
     suffix = f" agent_bubble={bubble}" if bubble else ""
     if detail == "test_issue":
-        suffix = (" issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16"
+        suffix = (" issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16 issue_severity=unknown issue_is_failure=unknown"
                   " issue_first_step=agent_reply issue_first_phase=step_body" + suffix)
     row = _step_row("agent_reply", result, detail, suffix)
     rc, lines = _run_report(tmp_path, b"".join([*rows[:index], row]))
@@ -1140,7 +1253,9 @@ set -eu
 /bin/mkdir "$PRIVATE_DIR/Rehearsal.xcresult"
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" >&2
 printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD" > "$PRIVATE_DIR/Rehearsal.xcresult/private"
-printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD"
+if [[ "$TEST_RUNNER_REHEARSAL_PASSWORD" != *$'\\n'* ]]; then
+  printf '%s\\n' "$TEST_RUNNER_REHEARSAL_PASSWORD"
+fi
 /bin/cat "$UI_ROWS"
 if [[ "$PAUSE_AT" == xcodebuild ]]; then
   on_term() {
@@ -1421,10 +1536,11 @@ def test_credential_step_only_publishes_verified_bytes_after_cleanup(credential_
     assert run.returncode == int(bool(reason or cleanup != "ok" or env["XCODE_STATUS"] != "0"))
     if reason:
         scan = "true" if reason == "password_found" else "false" if reason == "report_unverified" else "unknown"
-        assert run.stdout == f"[rehearsal] password_in_public_output={scan} reason={reason}\n[rehearsal] cleanup={cleanup}\n".encode()
+        assert run.stdout == f"[rehearsal] password_in_public_output={scan} reason={reason}\n[rehearsal] cleanup={cleanup}\n".encode() + UNVERIFIED_VERDICT
     else:
-        expected = Path(env["SCANNED"]).read_bytes()
-        assert run.stdout == f"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup={cleanup}\n".encode() + expected
+        frame = Path(env["SCANNED"]).read_bytes()
+        expected = _staged_report(frame, cleanup)[1]
+        assert run.stdout == _published_report(frame, cleanup)
         assert VOICE_PASS in expected and all(row in expected for row in CANDIDATES)
     assert MARKER.encode() not in run.stdout and b"private tail" not in run.stdout
     private = Path(env["PRIVATE_DIR"])
@@ -1442,9 +1558,10 @@ def test_credential_step_publishes_nonzero_main_ax_count_verbatim(credential_ste
     )
     Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    report = Path(env["SCANNED"]).read_bytes()
+    frame = Path(env["SCANNED"]).read_bytes()
+    report = _staged_report(frame)[1]
     assert (run.returncode, run.stderr) == (0, b"")
-    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    assert run.stdout == _published_report(frame)
     assert report.splitlines(keepends=True)[1:-1] == [VOICE_PASS, DEFAULT_DEVICE_ROW, *rows]
     assert MARKER.encode() not in run.stdout
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
@@ -1468,6 +1585,8 @@ def _continued_rows():
     (b" issue_raw_value=7", b""), (b"issue_raw_value=7", b"issue_raw_value=07"),
     (b"issue_raw_value=7", b"issue_raw_value=-1"), (b"issue_raw_value=7", b"issue_raw_value=10000"),
     (b"issue_raw_value=7", b"issue_raw_value=8"), (b"issue_raw_value=7", b"issue_raw_value=none"),
+    (b" issue_severity=unknown", b""), (b" issue_is_failure=unknown", b""),
+    (b"issue_severity=unknown", b"issue_severity=10"), (b"issue_is_failure=unknown", b"issue_is_failure=1"),
     (b"issue_in_test_file=true", b"issue_in_test_file=ReviewRehearsalUITests.swift"),
 ])
 def test_invalid_continuation_cannot_publish(tmp_path, old, new):
@@ -1494,7 +1613,7 @@ def test_new_strict_issue_before_next_step_prevents_action(tmp_path):
     rows = _continued_rows()
     index = OPEN_INSTANCE + 1
     failure = (b"[rehearsal] step=open_conversation result=failed ms=0 detail=test_issue"
-               b" issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16"
+               b" issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16 issue_severity=unknown issue_is_failure=unknown"
                + FIRST_OPEN_ISSUE.encode() + b" issues_before=2\n")
     next_step = STEPS[index + 1]
     skip = _step_row(next_step, "skipped", "after_failure", " issues_before=2", ms=0)
@@ -1505,10 +1624,42 @@ def test_new_strict_issue_before_next_step_prevents_action(tmp_path):
     assert lines[-1] == "[rehearsal] overall=failed failed_step=open_instance"
 
 
+@pytest.mark.parametrize(("erase_fails", "password", "verdict"), [
+    (False, MARKER, b"counts limit=issue_102_landing_probe"),
+    (True, MARKER, b"fails reason=cleanup"),
+    (False, "verdict=counts limit=issue_102_landing_probe", b"fails reason=publication_unverified"),
+    (False, "verdict=fails reason=cleanup", b"fails reason=publication_unverified"),
+    (False, "cleanup=ok\n[rehearsal] verdict=counts", b"fails reason=publication_unverified"),
+    (False, "cleanup=simulator_erase\n[rehearsal] verdict=fails reason=cleanup", b"fails reason=publication_unverified"),
+])
+def test_submission_verdict_is_scanned_and_selected_without_changing_overall(credential_step, erase_fails, password, verdict):
+    env, sign_in, _ = credential_step
+    rows = _continued_rows()
+    rows[OPEN_INSTANCE] = (rows[OPEN_INSTANCE]
+                           .replace(b"issue_raw_type=7 issue_raw_value=7", b"issue_raw_type=other issue_raw_value=102")
+                           .replace(b"landing=workbench_member", b"landing=workbench")
+                           .replace(b"ax_issues=2", b"ax_issues=0"))
+    Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
+    env.update(XCODE_STATUS="65", TEST_RUNNER_REHEARSAL_PASSWORD=password)
+    if erase_fails:
+        env["FAIL_SIM"] = "erase"
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    assert (run.returncode, run.stderr) == (1, b"")
+    assert [line for line in run.stdout.splitlines() if line.startswith(b"[rehearsal] verdict=")] == [b"[rehearsal] verdict=" + verdict]
+    if password == MARKER:
+        frame = Path(env["SCANNED"]).read_bytes()
+        assert run.stdout == _published_report(frame, "simulator_erase" if erase_fails else "ok")
+        assert run.stdout.endswith(b"[rehearsal] overall=failed failed_step=open_instance\n")
+    else:
+        assert not Path(env["SCANNED"]).exists()
+        assert b"password_in_public_output=true reason=password_found\n" in run.stdout
+        assert b"overall=" not in run.stdout
+
+
 @pytest.mark.parametrize(("landing", "consent", "source"), [
     (b"workbench_member", b"false consent_outcome=not_shown", ISSUE_SOURCE.encode()),
     (b"workbench", b"true consent_outcome=passed",
-     b" issue_line=absent issue_in_test_file=false issue_raw_type=15 issue_raw_value=15 issue_callsite=nav_query" + FIRST_OPEN_ISSUE.encode()),
+     b" issue_line=absent issue_in_test_file=false issue_raw_type=15 issue_raw_value=15 issue_severity=unknown issue_is_failure=unknown issue_callsite=nav_query" + FIRST_OPEN_ISSUE.encode()),
 ])
 @pytest.mark.parametrize("xcode_status", ("0", "65"))
 def test_credential_continuation_publishes_scanned_rows_but_stays_red(credential_step, xcode_status, landing, consent, source):
@@ -1519,9 +1670,10 @@ def test_credential_continuation_publishes_scanned_rows_but_stays_red(credential
                            .replace(b"false consent_outcome=not_shown", consent).replace(ISSUE_SOURCE.encode(), source))
     Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    report = Path(env["SCANNED"]).read_bytes()
+    frame = Path(env["SCANNED"]).read_bytes()
+    report = _staged_report(frame)[1]
     assert (run.returncode, run.stderr) == (1, b"")
-    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    assert run.stdout == _published_report(frame)
     assert report.splitlines(keepends=True)[1:] == [VOICE_PASS, DEFAULT_DEVICE_ROW, *rows, b"[rehearsal] overall=failed failed_step=open_instance\n"]
 
 
@@ -1536,9 +1688,10 @@ def test_credential_publishes_closed_conversation_failure_and_keeps_run_red(cred
              for step in STEPS[OPEN_CONVERSATION + 1:]]
     Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    report = Path(env["SCANNED"]).read_bytes()
+    frame = Path(env["SCANNED"]).read_bytes()
+    report = _staged_report(frame)[1]
     assert (run.returncode, run.stderr) == (1, b"")
-    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    assert run.stdout == _published_report(frame)
     failed_step = b"open_instance" if continued else b"open_conversation"
     assert report.splitlines(keepends=True)[1:] == [VOICE_PASS, DEFAULT_DEVICE_ROW, *rows, b"[rehearsal] overall=failed failed_step=" + failed_step + b"\n"]
 
@@ -1746,9 +1899,10 @@ def test_credential_rejection_counts_are_scanned_and_do_not_echo_private_records
     ]))
     (Path(env["PRIVATE_DIR"]) / "voice.log").write_bytes(VOICE_PASS + secret + b"\n")
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    report = Path(env["SCANNED"]).read_bytes()
+    frame = Path(env["SCANNED"]).read_bytes()
+    report = _staged_report(frame)[1]
     assert (run.returncode, run.stderr) == (1, b"")
-    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    assert run.stdout == _published_report(frame)
     assert b"[rehearsal] lines_withheld=6\n" in report
     reasons = [row for row in report.splitlines() if b" withheld_reason=" in row]
     assert reasons == [
@@ -1782,11 +1936,12 @@ def test_credential_step_scans_lifecycle_only_for_missing_ui_records(credential_
     assert (run.returncode, run.stderr) == (1, b"")
     if blocked:
         assert run.stdout == (b"[rehearsal] password_in_public_output=true reason=password_found\n"
-                              b"[rehearsal] cleanup=ok\n")
+                              b"[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT)
         assert not Path(env["SCANNED"]).exists()
         return
-    report = Path(env["SCANNED"]).read_bytes()
-    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    frame = Path(env["SCANNED"]).read_bytes()
+    report = _staged_report(frame)[1]
+    assert run.stdout == _published_report(frame)
     assert (b"[rehearsal] xctest_lifecycle detail=missing_evidence test_entered=true "
             b"app_launch_returned=true xcresult_readable=unknown xcode_wait=exited\n") in report
     assert MARKER.encode() not in run.stdout and b"private-canary" not in run.stdout
@@ -1801,8 +1956,9 @@ def test_credential_wait_does_not_guess_signal_or_echo_shell_notice(credential_s
     env["XCODE_STATUS"] = xcode_status
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
     assert (run.returncode, run.stderr) == (1, b"")
-    report = Path(env["SCANNED"]).read_bytes()
-    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    frame = Path(env["SCANNED"]).read_bytes()
+    report = _staged_report(frame)[1]
+    assert run.stdout == _published_report(frame)
     expected = ("[rehearsal] xctest_lifecycle detail=missing_evidence test_entered=unknown "
                 f"app_launch_returned=unknown xcresult_readable=unknown xcode_wait={expected_wait}\n").encode()
     assert expected in report
@@ -1829,8 +1985,9 @@ def test_credential_step_handles_voice_evidence_independently(credential_step, v
         env["VOICE_STATUS"] = "failure"
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
     assert (run.returncode, run.stderr) == (1, b"")
-    report = Path(env["SCANNED"]).read_bytes()
-    assert run.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+    frame = Path(env["SCANNED"]).read_bytes()
+    report = _staged_report(frame)[1]
+    assert run.stdout == _published_report(frame)
     if voice_fault == "command_file":
         assert VOICE_PASS in report and b"voice_delivery=github_output\n" in report
         assert b"ui_not_run=voice_gate\n" in report
@@ -1958,13 +2115,14 @@ def test_workflow_reports_only_scanned_device_and_window(credential_step, device
     assert b"::warning::private" not in result.stdout and b"[rehearsal-window]" not in result.stdout
     if device not in rehearsal.DEVICES or password != MARKER:
         reason = b"unknown reason=other" if password == MARKER else b"true reason=password_found"
-        assert result.stdout == b"[rehearsal] password_in_public_output=" + reason + b"\n[rehearsal] cleanup=ok\n"
+        assert result.stdout == b"[rehearsal] password_in_public_output=" + reason + b"\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
     else:
-        report = Path(env["SCANNED"]).read_bytes()
+        frame = Path(env["SCANNED"]).read_bytes()
+        report = _staged_report(frame)[1]
         geometry = window.removeprefix(b"[rehearsal-window] ") or b"screen_w=0 screen_h=0\n"
         assert report.count(b"[rehearsal] device=" + device.encode() + b" " + geometry) == 1
-        assert result.stdout == b"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=ok\n" + report
+        assert result.stdout == _published_report(frame)
         assert report.endswith(b"failed_step=" + (b"compatibility_window\n" if exit_code else b"none\n"))
 
 

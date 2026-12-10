@@ -688,8 +688,10 @@ struct RehearsalStepContractFixture {
             }
         }
         // `issue_raw_value` boundary sweep (`0`, `16`, `9999`, `-1`, `10000`, `nil`) including
-        // maximal reachable closed-set `landing_probe` line (`raw_value=9999` + widest reachable
-        // tokens + `maxFingerprint`).
+        // maximal reachable closed-set `landing_probe` line (`raw_value=9999` +
+        // `issue_severity=unknown` + `issue_is_failure=unknown` + widest reachable tokens +
+        // `maxFingerprint`), plus `issue_severity` (`0..9`/`unknown`) x `issue_is_failure`
+        // (`true`/`false`/`unknown`) coverage including positive `severity=9` + `is_failure=false`.
         let rawSamples: [Int?] = [0, 16, 9_999, -1, 10_000, nil]
         for raw in rawSamples {
             let obs = RehearsalOpenInstanceObservation(
@@ -700,6 +702,8 @@ struct RehearsalStepContractFixture {
                 issueInTestFile: .unknown,
                 issueRawType: RehearsalIssueRawType(validating: raw),
                 issueRawValue: RehearsalIssueRawValue(validating: raw),
+                issueSeverity: raw == 9_999 ? .unknown : (raw == 16 ? .level(9) : .level(0)),
+                issueIsFailure: raw == 9_999 ? .unknown : (raw == 16 ? .false : .true),
                 issueCallsite: .consentRecheck,
                 issueFirstStep: .openInstance,
                 issueFirstPhase: .landingProbe,
@@ -720,6 +724,62 @@ struct RehearsalStepContractFixture {
                 ms: RehearsalRecordFormatter.maxMilliseconds,
                 detail: .testIssue,
                 observation: obs
+            ))
+        }
+        // Focused `issue_severity` (`0..9` + out-of-range/nil -> `unknown`) x `issue_is_failure`
+        // sweep on both `open_instance` and non-`open_instance` strict issue groups, without
+        // multiplying the full core matrix.
+        let severitySamples: [Int?] = [0, 1, 9, -1, 10, nil]
+        for (idx, sev) in severitySamples.enumerated() {
+            let isFailure = RehearsalTriState.allCases[idx % RehearsalTriState.allCases.count]
+            let severity = RehearsalIssueSeverity(validating: sev)
+            let openSevObs = RehearsalOpenInstanceObservation(
+                issuePhase: .landingProbe,
+                issueType: .unknownType,
+                issueClass: .unrecognized,
+                issueLine: .line(42),
+                issueInTestFile: .true,
+                issueRawType: .other,
+                issueRawValue: .value(16),
+                issueSeverity: severity,
+                issueIsFailure: sev == 9 ? .false : isFailure,
+                issueCallsite: .pageClassify,
+                issueFirstStep: .openInstance,
+                issueFirstPhase: .landingProbe,
+                axIssues: 0,
+                consentTapped: false,
+                consentOutcome: .notShown,
+                rowTapReturned: true,
+                postTapNav: .stillList,
+                landingReads: 1,
+                landing: .welcomeOrList,
+                accountSignedIn: .true,
+                observation: .valid,
+                fingerprint: nil
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .failed,
+                ms: 42,
+                detail: .testIssue,
+                observation: openSevObs
+            ))
+            let stepSevDiag = RehearsalStepIssueDiagnostic(
+                issueType: .unknownType,
+                issueClass: .unrecognized,
+                issueRawType: .other,
+                issueRawValue: .value(16),
+                issueSeverity: severity,
+                issueIsFailure: sev == 9 ? .false : isFailure,
+                firstStep: .signinPassword,
+                firstPhase: .stepBody
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .signinPassword,
+                result: .failed,
+                ms: 42,
+                detail: .testIssue,
+                stepIssue: stepSevDiag
             ))
         }
         // `row_tap_returned` / `post_tap_nav` tri-state coverage on `tap` and `wrong_landing`
