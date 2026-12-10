@@ -199,7 +199,7 @@ def allowed_origin(value: str) -> bool:
 WITHHELD_REASONS = ("alphabet", "consistency", "length", "prefix", "other")
 
 
-def private_records(stream: BinaryIO, limit: int, *, prefix: bytes | None) -> Iterator[tuple[bytes, str]]:
+def private_records(stream: BinaryIO, limit: int, *, prefix: bytes | tuple[bytes, ...] | None) -> Iterator[tuple[bytes, str]]:
     """Read bounded LF records; expose only fixed rejection categories alongside private bytes."""
     total = 0
     while raw := stream.readline(limit + 1):
@@ -651,6 +651,34 @@ def read_window(stream: BinaryIO) -> tuple[int, int]:
     return size
 
 
+COMPLETION_PREFIX = b"[rehearsal-completion]"
+COMPLETION = re.compile(rb"\[rehearsal-completion\] strict_issues=(0|1|multiple)")
+FINAL_STEP_PREFIX = PREFIX + b"step=delete_account_entry "
+
+
+def read_submission_end(stream: BinaryIO) -> tuple[str | None, bool]:
+    """Verify a unique completion receipt after the last step; keep it private."""
+    count = None
+    final_step_seen = receipt_seen = invalid = screenshot_issue = False
+    prefixes = (FINAL_STEP_PREFIX, COMPLETION_PREFIX, SCREEN_ISSUE_PREFIX)
+    for row, problem in private_records(stream, STEP_LINE_LIMIT, prefix=prefixes):
+        if problem:
+            # A rejected reserved row cannot be identified after the bounded reader drains it.
+            invalid = True
+        elif row.startswith(SCREEN_ISSUE_PREFIX):
+            screenshot_issue = True
+        elif row.startswith(FINAL_STEP_PREFIX):
+            invalid |= receipt_seen or final_step_seen
+            final_step_seen = True
+        else:
+            match = COMPLETION.fullmatch(row)
+            invalid |= receipt_seen or not final_step_seen or match is None
+            receipt_seen = True
+            if match:
+                count = match[1].decode("ascii")
+    return (None if invalid else count), screenshot_issue
+
+
 def step_fields(suffix: str) -> dict[str, str]:
     return dict(token.split("=", 1) for token in suffix.split())
 
@@ -658,7 +686,8 @@ def step_fields(suffix: str) -> dict[str, str]:
 def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password_in_public_output: str,
                        cleanup: str, preflight: str, ui_withheld: bool = False, device: str | None = None,
                        window_size: tuple[int, int] = (0, 0), status: str | None = None,
-                       xcode_wait: str | None = None, strict_screenshot_issue: bool = False) -> bytes:
+                       xcode_wait: str | None = None, final_strict_issues: str | None = None,
+                       strict_screenshot_issue: bool = False) -> bytes:
     # `counts` does not mean issue-free: every reviewer step has positive evidence,
     # and the only allowed blemish is the declared raw-102 landing-probe limit.
     # Voice probes and descriptive diagnostics (e.g. severity or agent_bubble) are not gates.
@@ -697,8 +726,15 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
                     or (result == "passed" and (fields.get("issue_type", "none") != "none" or "issue_raw_value" in fields))):
                 reason = "unallowed_issue"
                 break
-    if not reason and (status == "timeout" or (status == "failed" and (limit == "none" or xcode_wait == "unknown"))):
-        reason = "xctest_unproven"
+    # Historical already-scanned rows have no run status/receipt and are replayed only
+    # by the fixture test. A live report always requires independent end evidence.
+    if not reason and status is not None:
+        expected_count = "0" if limit == "none" else "1"
+        if final_strict_issues == "multiple" or final_strict_issues == "1" and expected_count == "0":
+            reason = "unallowed_issue"
+        elif (final_strict_issues != expected_count or xcode_wait != "exited"
+              or status not in ({"passed"} if limit == "none" else {"passed", "failed"})):
+            reason = "xctest_unproven"
     tokens = f"fails reason={reason}" if reason else f"counts limit={limit}"
     return PREFIX + f"verdict={tokens}\n".encode("ascii")
 
@@ -713,13 +749,14 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     ui_withheld: dict[str, int] = {}
     ui_ran = status != "voice_gate"
     width = height = 0
+    final_strict_issues = None
     strict_screenshot_issue = False
     if ui_ran:
         with open_log(directory / "raw-rehearsal.log") as stream:
             records, ui_withheld = read_steps(stream)
-            stream.seek(0)
-            # Even a truncated or malformed reserved marker cannot prove absence of a strict issue.
-            strict_screenshot_issue = any(True for _ in private_records(stream, 64, prefix=SCREEN_ISSUE_PREFIX))
+            if submission:
+                stream.seek(0)
+                final_strict_issues, strict_screenshot_issue = read_submission_end(stream)
             if device is not None:
                 stream.seek(0)
                 width, height = read_window(stream)
@@ -780,7 +817,7 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
         submission_verdict(steps, password_in_public_output="false", cleanup=cleanup,
                            preflight=preflight_result, ui_withheld=bool(ui_withheld), device=device,
                            window_size=(width, height), status=status, xcode_wait=xcode_wait,
-                           strict_screenshot_issue=strict_screenshot_issue)
+                           final_strict_issues=final_strict_issues, strict_screenshot_issue=strict_screenshot_issue)
         for cleanup in ("ok", "failed")
     ) + body
 

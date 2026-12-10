@@ -2647,6 +2647,42 @@ enum RehearsalRecordFormatter {
         return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(sendEmptyBySuffix)\(issuesBeforeSuffix)"
     }
 }
+
+/// Closed saturated strict-issue count emitted on the private `[rehearsal-completion]` receipt
+/// from `XCTestObservation.testCaseDidFinish(_:)` for `testReviewerPath()` (after `defer`
+/// termination, `tearDown`, and all non-expected `didRecord(XCTIssue)` callbacks). Uses the
+/// saturated `max` of ordinary `issueCount` and observed non-expected `didRecord` count (never
+/// summed) and stays independent of screenshot side-effect markers.
+enum RehearsalCompletionStrictIssues: String, CaseIterable, Equatable {
+    case zero = "0"
+    case one = "1"
+    case multiple
+
+    static func combinedCount(ordinaryCount: Int, observedDidRecordCount: Int) -> Int {
+        max(0, max(ordinaryCount, observedDidRecordCount))
+    }
+
+    init(count: Int) {
+        if count <= 0 {
+            self = .zero
+        } else if count == 1 {
+            self = .one
+        } else {
+            self = .multiple
+        }
+    }
+
+    init(ordinaryCount: Int, observedDidRecordCount: Int) {
+        self.init(count: Self.combinedCount(
+            ordinaryCount: ordinaryCount,
+            observedDidRecordCount: observedDidRecordCount
+        ))
+    }
+
+    var logLine: String {
+        "[rehearsal-completion] strict_issues=\(rawValue)"
+    }
+}
 // END REHEARSAL RECORD FORMATTER
 
 /// Pure-Foundation normalizer and stdout formatter for `testReviewerPath()`'s launch portrait
@@ -3136,6 +3172,53 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private var firstStepStrictIssue: StrictIssueSummary?
     private var pendingBetweenStepsStrictIssue: StrictIssueSummary?
     private var firstOpenStrictIssue: FirstOpenStrictIssue?
+    private var completionObserver: ReviewerPathCompletionObserver?
+
+    /// Identity-scoped `XCTestObservation` registered ONLY on entry to `testReviewerPath()` (never
+    /// in `testPasswordPreflight()`). Counts non-expected `testCase(_:didRecord issue: XCTIssue)`
+    /// callbacks without inspecting issue text (ignoring `XCTExpectedFailure`), then on
+    /// `testCaseDidFinish(_:)` unregisters itself and emits the single private
+    /// `[rehearsal-completion] strict_issues=0|1|multiple` receipt using
+    /// `max(owner.issueCount, observedIssueCount)`.
+    private final class ReviewerPathCompletionObserver: NSObject, XCTestObservation, @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var owner: ReviewRehearsalUITests?
+        private var observedIssueCount = 0
+        private var finished = false
+
+        init(owner: ReviewRehearsalUITests) {
+            self.owner = owner
+            super.init()
+        }
+
+        func testCase(_ testCase: XCTestCase, didRecord issue: XCTIssue) {
+            let _ = issue // Never read or print issue text.
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished, let owner, testCase === owner else { return }
+            observedIssueCount += 1
+        }
+
+        func testCaseDidFinish(_ testCase: XCTestCase) {
+            let payload: (owner: ReviewRehearsalUITests, line: String)?
+            lock.lock()
+            if !finished, let owner, testCase === owner {
+                finished = true
+                let receipt = RehearsalCompletionStrictIssues(
+                    ordinaryCount: owner.issueCount,
+                    observedDidRecordCount: observedIssueCount
+                )
+                payload = (owner, receipt.logLine)
+            } else {
+                payload = nil
+            }
+            lock.unlock()
+            guard let payload else { return }
+            XCTestObservationCenter.shared.removeTestObserver(self)
+            payload.owner.completionObserver = nil
+            print(payload.line)
+        }
+    }
 
     private struct StrictIssueSummary {
         let type: OpenIssueType
@@ -3412,6 +3495,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
     func testReviewerPath() {
         print("[rehearsal-lifecycle] event=test_entered")
+        let observer = ReviewerPathCompletionObserver(owner: self)
+        completionObserver = observer
+        XCTestObservationCenter.shared.addTestObserver(observer)
         continueAfterFailure = true // Convert a recorded XCTest issue to a closed step failure.
         runFirstIssue.reset()
         firstStepStrictIssue = nil

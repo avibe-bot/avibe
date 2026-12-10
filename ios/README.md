@@ -1830,8 +1830,10 @@ build uses it), the deferred removal of fixture stores (it acts only on WebKit's
   `post_tap_nav=left_list`, and `landing=workbench`.
 - The public password scan must be verified as `false`, cleanup must be `ok`,
   and password preflight must be `clean`. iPad must also have a valid observed
-  portrait window; `0 × 0` means unobserved. A timeout or an otherwise
-  unexplained XCTest failure cannot count. Any other issue, withheld UI record,
+  portrait window; `0 × 0` means unobserved. A live run needs a private XCTest
+  completion receipt that accounts for exactly zero strict issues, or exactly one
+  for the raw 102 exception. A timeout or an otherwise unexplained XCTest
+  failure cannot count. Any other issue, withheld UI record,
   or failed, skipped, missing, or unknown reviewer evidence fails the verdict.
   `voice_transcribe` and `voice_consent` are not reviewer steps; diagnostic-only
   values such as issue severity and `agent_bubble` do not decide the verdict.

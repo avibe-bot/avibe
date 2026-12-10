@@ -1600,6 +1600,24 @@ struct RehearsalBilingualPredicatesFixture {
             precondition(!cleanLine.contains("switch_instance_exists=") && !cleanLine.contains("entry_exists=") && !cleanLine.contains("first_unmet="), cleanLine)
         }
 
+        // 17k. Private `[rehearsal-completion]` strict-issue saturation receipt (in formatter slice;
+        //      uses saturated `max(ordinaryCount, observedDidRecordCount)` without double-counting).
+        precondition(RehearsalCompletionStrictIssues(count: -1) == .zero)
+        precondition(RehearsalCompletionStrictIssues(count: 0) == .zero)
+        precondition(RehearsalCompletionStrictIssues(count: 1) == .one)
+        precondition(RehearsalCompletionStrictIssues(count: 2) == .multiple)
+        precondition(RehearsalCompletionStrictIssues(count: 99) == .multiple)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 0, observedDidRecordCount: 0) == .zero)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 1, observedDidRecordCount: 1) == .one)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 0, observedDidRecordCount: 1) == .one)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 1, observedDidRecordCount: 0) == .one)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 1, observedDidRecordCount: 2) == .multiple)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 2, observedDidRecordCount: 1) == .multiple)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: -1, observedDidRecordCount: -2) == .zero)
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 0, observedDidRecordCount: 0).logLine == "[rehearsal-completion] strict_issues=0")
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 1, observedDidRecordCount: 1).logLine == "[rehearsal-completion] strict_issues=1")
+        precondition(RehearsalCompletionStrictIssues(ordinaryCount: 1, observedDidRecordCount: 2).logLine == "[rehearsal-completion] strict_issues=multiple")
+
         // 18. Runner-private failure screenshots (`RehearsalFailureScreenshots`): env resolution,
         //     per-shot `secureTextFields.count == 0` gate, PNG header + 2 MiB size cap, mutually
         //     exclusive `screens.status` state machine, stale-PNG cleanup, and atomic write /

@@ -285,7 +285,7 @@ def test_submission_verdict_on_historical_public_reports(run_id, expected):
     ("passed", "exited", "ipad-a16", b"[rehearsal-window] screen_w=375 screen_h=667\n", b"counts limit=none"),
 ])
 def test_submission_verdict_requires_xctest_and_ipad_evidence(tmp_path, status, wait, device, window, result):
-    (tmp_path / "raw-rehearsal.log").write_bytes(window + b"".join(CANDIDATES))
+    (tmp_path / "raw-rehearsal.log").write_bytes(window + b"".join(CANDIDATES) + b"[rehearsal-completion] strict_issues=0\n")
     (tmp_path / "voice.log").write_bytes(VOICE_PASS)
     frame = rehearsal.render_report(tmp_path, "success", status, wait, device, submission=True)
     assert frame.splitlines()[0] == b"[rehearsal] verdict=" + result
@@ -1696,7 +1696,7 @@ def _raw_102_continued_rows():
 ])
 def test_submission_verdict_is_scanned_and_selected_without_changing_overall(credential_step, erase_fails, password, verdict):
     env, sign_in, _ = credential_step
-    Path(env["UI_ROWS"]).write_bytes(b"".join(_raw_102_continued_rows()))
+    Path(env["UI_ROWS"]).write_bytes(b"".join(_raw_102_continued_rows()) + b"[rehearsal-completion] strict_issues=1\n")
     env.update(XCODE_STATUS="65", TEST_RUNNER_REHEARSAL_PASSWORD=password)
     if erase_fails:
         env["FAIL_SIM"] = "erase"
@@ -2353,15 +2353,44 @@ def test_failure_screens_disposition_and_handoff_are_covered_by_credential_scan(
     assert (disposition.returncode, disposition.stdout, disposition.stderr) == (0, b"", b"")
 
 
-@pytest.mark.parametrize("marker", (b"", b"[rehearsal-screenshot-issue] strict=true\n",
-                                    b"[rehearsal-screenshot-issue] strict="))
-def test_failure_screens_strict_issue_prevents_raw_102_exception(tmp_path, marker):
-    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(_raw_102_continued_rows()) + marker)
+@pytest.mark.parametrize(("marker", "receipt", "expected"), [
+    (b"", b"[rehearsal-completion] strict_issues=1\n", b"counts limit=issue_102_landing_probe"),
+    (b"[rehearsal-screenshot-issue] strict=true\n", b"[rehearsal-completion] strict_issues=1\n", b"fails reason=unallowed_issue"),
+    (b"[rehearsal-screenshot-issue] strict=", b"", b"fails reason=xctest_unproven"),
+])
+def test_failure_screens_strict_issue_prevents_raw_102_exception(tmp_path, marker, receipt, expected):
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(_raw_102_continued_rows()) + receipt + marker)
     (tmp_path / "voice.log").write_bytes(VOICE_PASS)
     verdict, body = _staged_report(rehearsal.render_report(tmp_path, "success", "failed", "exited", submission=True))
-    assert verdict == b"[rehearsal] verdict=" + (b"fails reason=unallowed_issue\n" if marker else b"counts limit=issue_102_landing_probe\n")
+    assert verdict == b"[rehearsal] verdict=" + expected + b"\n"
     assert b"[rehearsal] overall=failed failed_step=open_instance\n" in body
     assert b"rehearsal-screenshot-issue" not in body
+
+
+@pytest.mark.parametrize(("raw_102", "receipts", "place_before_last_step", "wait", "expected"), [
+    (False, b"0\n", False, "exited", b"counts limit=none"),
+    (False, b"1\n", False, "exited", b"fails reason=unallowed_issue"),
+    (True, b"1\n", False, "exited", b"counts limit=issue_102_landing_probe"),
+    (True, b"multiple\n", False, "exited", b"fails reason=unallowed_issue"),
+    (True, b"0\n", False, "exited", b"fails reason=xctest_unproven"),
+    (True, b"1\n", False, "signal", b"fails reason=xctest_unproven"),
+    (True, b"", False, "exited", b"fails reason=xctest_unproven"),
+    (True, b"1", False, "exited", b"fails reason=xctest_unproven"),
+    (True, b"2\n", False, "exited", b"fails reason=xctest_unproven"),
+    (True, b"1\n1\n", False, "exited", b"fails reason=xctest_unproven"),
+    (True, b"1\n", True, "exited", b"fails reason=xctest_unproven"),
+])
+def test_submission_verdict_requires_consistent_private_completion(tmp_path, raw_102, receipts, place_before_last_step, wait, expected):
+    rows = _raw_102_continued_rows() if raw_102 else CANDIDATES
+    completion = b"".join(b"[rehearsal-completion] strict_issues=" + value for value in receipts.splitlines(keepends=True))
+    contents = b"".join(rows[:-1]) + completion + rows[-1] if place_before_last_step else b"".join(rows) + completion
+    (tmp_path / "raw-rehearsal.log").write_bytes(contents)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    verdict, body = _staged_report(rehearsal.render_report(tmp_path, "success", "failed" if raw_102 else "passed", wait,
+                                                          submission=True))
+    assert verdict == b"[rehearsal] verdict=" + expected + b"\n"
+    assert b"rehearsal-completion" not in body
+    assert body.endswith(b"overall=failed failed_step=open_instance\n" if raw_102 else b"overall=passed failed_step=none\n")
 
 
 def test_workflow_shell_blocks_parse_and_executable_inputs_are_guarded():
