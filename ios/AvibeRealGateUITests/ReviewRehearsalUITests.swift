@@ -2392,6 +2392,34 @@ enum RehearsalRecordFormatter {
 }
 // END REHEARSAL RECORD FORMATTER
 
+/// Pure-Foundation normalizer and stdout formatter for `testReviewerPath()`'s launch portrait
+/// window measurement, mirroring `SendProbeUITests.measureScreen`: accepts only finite positive
+/// portrait point dimensions in `1...4096` with `width < height` after `Double.rounded()`.
+struct RehearsalPortraitWindow: Equatable {
+    let width: Int
+    let height: Int
+
+    static let minDimension = 1
+    static let maxDimension = 4096
+
+    static func normalize(width rawWidth: Double, height rawHeight: Double) -> RehearsalPortraitWindow? {
+        guard rawWidth.isFinite, rawHeight.isFinite else { return nil }
+        let w = rawWidth.rounded()
+        let h = rawHeight.rounded()
+        guard w.isFinite, h.isFinite,
+              (Double(minDimension)...Double(maxDimension)).contains(w),
+              (Double(minDimension)...Double(maxDimension)).contains(h),
+              w < h else {
+            return nil
+        }
+        return RehearsalPortraitWindow(width: Int(w), height: Int(h))
+    }
+
+    var logLine: String {
+        "[rehearsal-window] screen_w=\(width) screen_h=\(height)"
+    }
+}
+
 /// Pure-Foundation best-effort checkpoint scheduler for `send_message` (`+5`, `+15`, `+30`).
 /// Each nominal checkpoint has a short 2s monotonic window (`[5, 7]`, `[15, 17]`, `[30, 32]`).
 /// In-wait checkpoints (`+5`, `+15`) are derived strictly from clean pending polls of the original
@@ -2862,6 +2890,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         defer { if launched { app.terminate() } }
 
         step(.signinPassword) {
+            let baseline = activeStepIssueBaseline ?? issueCount
             guard let password = env["REHEARSAL_PASSWORD"], !password.isEmpty else {
                 return (.failed, .config)
             }
@@ -2869,6 +2898,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             app.launch() // Do not put credentials in the App's launch environment.
             print("[rehearsal-lifecycle] event=app_launch_returned")
             launched = true
+            guard issueCount == baseline else { return (.failed, .testIssue) }
+            guard app.wait(for: .runningForeground, timeout: 30) else {
+                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+            }
+            guard issueCount == baseline else { return (.failed, .testIssue) }
+            recordLaunchPortraitWindow(in: app, baseline: baseline)
+            guard issueCount == baseline else { return (.failed, .testIssue) }
             return signIn(app, web: web, password: password)
         }
         step(.listInstance) {
@@ -3554,8 +3590,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
-        guard app.wait(for: .runningForeground, timeout: 30),
-              tap(web.buttons["Continue with email"].firstMatch, within: 90),
+        guard tap(web.buttons["Continue with email"].firstMatch, within: 90),
               tap(web.buttons["Sign in with password"].firstMatch, within: 25, scroll: web)
         else { return (.failed, .notHittable) }
         let email = web.textFields["Email"].firstMatch
@@ -4169,6 +4204,88 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         text("Signed in as", in: web).exists
             && web.buttons["Sign out on this device"].firstMatch.exists
             && web.buttons["Account and data"].firstMatch.exists
+    }
+
+    /// Measures the App's own portrait AX window (`app.windows.firstMatch`, mirroring
+    /// `SendProbeUITests.measureScreen`) right after launch returns and the app reaches foreground,
+    /// before any login interaction or keyboard presentation. Emits at most one
+    /// `[rehearsal-window] screen_w=<1..4096> screen_h=<1..4096>` line to private XCTest stdout and
+    /// omits the line whenever no valid portrait window is observed. Uses the exact whitelisted
+    /// transient AX snapshot/timeout matcher (never a catch-all) so non-whitelisted issues remain
+    /// strict failures.
+    private func recordLaunchPortraitWindow(in app: XCUIApplication, baseline: Int) {
+        guard issueCount == baseline else { return }
+        let window = app.windows.firstMatch
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while ProcessInfo.processInfo.systemUptime < deadline, issueCount == baseline {
+            let sample = runWhitelistedLaunchWindowSample { tracker -> RehearsalPortraitWindow? in
+                guard tracker.shouldContinue, window.exists, tracker.shouldContinue else {
+                    return nil
+                }
+                let size = window.frame.size
+                guard tracker.shouldContinue else { return nil }
+                return RehearsalPortraitWindow.normalize(
+                    width: Double(size.width),
+                    height: Double(size.height)
+                )
+            }
+            if sample.hadStrictIssue || issueCount != baseline {
+                return
+            }
+            if let measured = sample.value, ProcessInfo.processInfo.systemUptime < deadline {
+                print(measured.logLine)
+                return
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return }
+            RunLoop.current.run(until: Date().addingTimeInterval(min(0.25, remaining)))
+        }
+    }
+
+    /// Runs a single launch-window read under a narrow non-strict `XCTExpectFailure` scope that
+    /// tolerates ONLY the whitelisted transient AX snapshot / UI-query timeout `.system` issues
+    /// (`Self.isToleratedOpenInstanceAXIssue`), without touching `open_instance`'s `ax_issues` or
+    /// callsite tracking. Any non-whitelisted issue returns `false` from `issueMatcher` and records
+    /// into hard `issueCount` once regardless of `record(_:)` vs `issueMatcher` routing order.
+    private func runWhitelistedLaunchWindowSample<T>(
+        _ body: (MainSampleTracker) -> T?
+    ) -> (value: T?, hadStrictIssue: Bool) {
+        let tracker = MainSampleTracker()
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { issue in
+            if Self.isToleratedOpenInstanceAXIssue(issue) {
+                tracker.markTolerated()
+                return true
+            }
+            tracker.markStrictFromMatcher(self.summarizeStrictIssue(issue))
+            return false
+        }
+        let continuing = continueAfterFailure
+        continueAfterFailure = true
+        defer { continueAfterFailure = continuing }
+        let result = XCTExpectFailure(
+            "rehearsal launch portrait window sample tolerates only whitelisted transient AX snapshot issues",
+            options: options
+        ) {
+            let previousScope = activeObservationScope
+            activeObservationScope = .mainPageSample(tracker)
+            defer { activeObservationScope = previousScope }
+            return body(tracker)
+        }
+        let missedSummary = tracker.missedStrictIssueSummary()
+        if missedSummary.missedCount > 0 {
+            if let first = missedSummary.first {
+                recordStrictIssue(first, count: missedSummary.missedCount)
+            } else {
+                issueCount += missedSummary.missedCount
+            }
+        }
+        let hadStrictIssue = tracker.strictIssueSeen
+        if hadStrictIssue || tracker.toleratedIssueSeen {
+            return (nil, hadStrictIssue)
+        }
+        return (result, false)
     }
 
     /// Runs a single pure page-sampling pass in `open_instance`'s main wait loop under a narrow

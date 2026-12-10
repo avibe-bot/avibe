@@ -1356,6 +1356,27 @@ struct RehearsalBilingualPredicatesFixture {
             precondition(line.hasSuffix(" composer_empty_by=unknown issues_before=1"), line)
         }
 
+        // 16. Launch portrait window normalizer & `[rehearsal-window]` formatter (mirrors
+        //     `SendProbeUITests.measureScreen` portrait bounds `1...4096` with `w < h`).
+        let compatWindow = RehearsalPortraitWindow.normalize(width: 375.0, height: 667.0)
+        precondition(compatWindow == RehearsalPortraitWindow(width: 375, height: 667))
+        precondition(compatWindow?.logLine == "[rehearsal-window] screen_w=375 screen_h=667")
+        precondition(RehearsalPortraitWindow.normalize(width: 440.0, height: 956.0)?.logLine == "[rehearsal-window] screen_w=440 screen_h=956")
+        precondition(RehearsalPortraitWindow.normalize(width: 0.6, height: 1.6) == RehearsalPortraitWindow(width: 1, height: 2))
+        precondition(RehearsalPortraitWindow.normalize(width: 4095.0, height: 4096.0) == RehearsalPortraitWindow(width: 4095, height: 4096))
+        // Reject landscape, square, zero/negative, out-of-range, and non-finite dimensions.
+        precondition(RehearsalPortraitWindow.normalize(width: 1024.0, height: 768.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 844.0, height: 390.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 844.0, height: 844.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 1.0, height: 1.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 0.0, height: 844.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 0.4, height: 844.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: -390.0, height: 844.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 4096.0, height: 4097.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 390.0, height: 4096.6) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: .nan, height: 844.0) == nil)
+        precondition(RehearsalPortraitWindow.normalize(width: 390.0, height: .infinity) == nil)
+
         print("bilingual-predicates=ok")
     }
 }

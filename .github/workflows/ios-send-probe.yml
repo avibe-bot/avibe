@@ -48,6 +48,7 @@ jobs:
           mkdir "$work"
           # Use the workflow revision for the public-output boundary, not the App source SHA.
           git show "$GITHUB_SHA:ios/scripts/send_probe.py" > "$work/send_probe.py"
+          git show "$GITHUB_SHA:ios/scripts/select_simulator.py" > "$work/select_simulator.py"
           # Same origin policy as first-open-rounds. Read dispatch inputs privately
           # rather than exposing unvalidated values in the step's printed env metadata.
           if ! /usr/bin/python3 -I - "$work" >/dev/null 2>&1 <<'VALIDATE'
@@ -269,24 +270,19 @@ jobs:
           xcrun simctl list devicetypes --json > "$work/types.json" 2>/dev/null
           xcrun simctl list devices available --json > "$work/devices.json" 2>/dev/null
           /usr/bin/python3 -I - "$work" >/dev/null 2>&1 <<'PREPARE'
-          import json
           import plistlib
-          import re
+          import runpy
           import sys
           from pathlib import Path
 
           work = Path(sys.argv[1])
-          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
-          types = json.loads((work / "types.json").read_text())["devicetypes"]
-          devices = json.loads((work / "devices.json").read_text())["devices"][runtime]
-          allowlist = {"iphone-17e": "iPhone 17e", "iphone-18-pro-max": "iPhone 18 Pro Max", "ipad-a16": "iPad (A16)"}
-          for token, name in allowlist.items():
-              identifiers = {kind["identifier"] for kind in types if kind["name"] == name}
-              candidates = sorted(d["udid"] for d in devices if d.get("name") == name and d.get("isAvailable")
-                                  and d.get("deviceTypeIdentifier") in identifiers)
-              uuid = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
-              if candidates and re.fullmatch(uuid, candidates[0]):
-                  (work / (token + ".target")).write_text(candidates[0], encoding="ascii")
+          selector = runpy.run_path(str(work / "select_simulator.py"))
+          for token in selector["REHEARSAL_MODELS"]:
+              try:
+                  target = selector["select_rehearsal_simulator"](token, work / "devices.json", work / "types.json")
+              except (KeyError, ValueError):
+                  continue  # No exact destination; the existing per-device setup gate reports it blocked.
+              (work / (token + ".target")).write_text(target, encoding="ascii")
 
           products = work / "Debug/Build/Products"
           app_info = products / "Debug-iphonesimulator/Avibe.app/Info.plist"

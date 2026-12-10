@@ -141,7 +141,7 @@ SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
 # The shell emits this fixed sequence after cleanup. No path or diagnostic text
 # from cleanup is ever appended to the scanned report.
-CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_delete", "github_env",
+CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_erase", "github_env",
                   "evidence_remove", "evidence_remains")
 VOICE_OUTPUT_ERROR = PREFIX + b"voice_delivery=github_output"
 PUBLIC_REPORT_LIMIT = 16 * 1024  # Must match the shell's bounded read, including its overflow sentinel.
@@ -596,15 +596,40 @@ def missing_ui_lifecycle(directory: Path, xcode_wait: str) -> str:
             f" app_launch_returned={launched} xcresult_readable={readable} xcode_wait={xcode_wait}\n")
 
 
-def render_report(directory: Path, preflight: str, status: str, xcode_wait: str | None = None) -> bytes:
+DEVICES = frozenset({"iphone-18-pro-max", "iphone-17e", "ipad-a16"})
+WINDOW_PREFIX = b"[rehearsal-window]"
+WINDOW = re.compile(rb"\[rehearsal-window\] screen_w=([1-9][0-9]{0,3}) screen_h=([1-9][0-9]{0,3})")
+
+
+def read_window(stream: BinaryIO) -> tuple[int, int]:
+    size = (0, 0)
+    seen = False
+    for raw, reason in private_records(stream, 64, prefix=WINDOW_PREFIX):
+        if seen or reason or (match := WINDOW.fullmatch(raw)) is None:
+            return (0, 0)
+        w, h = (int(value) for value in match.groups())
+        if not 1 <= w < h <= 4096:
+            return (0, 0)
+        size, seen = (w, h), True
+    return size
+
+
+def render_report(directory: Path, preflight: str, status: str, xcode_wait: str | None = None,
+                  device: str | None = None) -> bytes:
+    if device is not None and device not in DEVICES:
+        raise ValueError
     # Called only by the scanner. Voice can produce evidence even if its
     # consent gate prevented XCTest from running.
     records = {}
     ui_withheld: dict[str, int] = {}
     ui_ran = status != "voice_gate"
+    width = height = 0
     if ui_ran:
         with open_log(directory / "raw-rehearsal.log") as stream:
             records, ui_withheld = read_steps(stream)
+            if device is not None:
+                stream.seek(0)
+                width, height = read_window(stream)
     voice_data, voice_withheld, voice_output_failed = read_voice(directory / "voice.log")
     withheld = min(99, sum(ui_withheld.values()) + sum(voice_withheld.values()))
     voice, http, chars, words, ms, detail = voice_data
@@ -612,6 +637,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     rows = [f"[rehearsal] password_preflight_result={preflight_result}\n",
             f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
+    if device is not None:
+        rows.append(f"[rehearsal] device={device} screen_w={width} screen_h={height}\n")
     if voice_output_failed:
         rows.append(VOICE_OUTPUT_ERROR.decode("ascii") + "\n")
     if not ui_ran:
@@ -646,6 +673,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
         failed_step = "test_error" if ui_ran else "voice_gate"
     if failed_step == "none" and withheld:
         failed_step = "lines_withheld"
+    if failed_step == "none" and device == "ipad-a16" and not width:
+        failed_step = "compatibility_window"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
     return "".join(rows).encode("ascii")
@@ -801,12 +830,13 @@ def main(args: list[str]) -> int:
             result = preflight(Path(args[1]), marker, args[2], args[3], candidate)
         print(result, flush=True)
         return int(result != "clean")
-    if len(args) in (3, 4) and args[0] == "scan-password":
+    if len(args) in (3, 4, 5) and args[0] == "scan-password":
         password = os.environ.pop("TEST_RUNNER_REHEARSAL_PASSWORD", "")
         directory = Path(args[1])
         result, reason = "unknown", "scanner_crashed"
         attestation = ""
-        xcode_wait = args[3] if len(args) == 4 else None
+        xcode_wait = args[3] if len(args) >= 4 else None
+        device = args[4] if len(args) == 5 else None
         wait_valid = xcode_wait is None or (
             xcode_wait in XCODE_WAIT_STATES
             and (xcode_wait == "timeout") == (args[2] == "timeout")
@@ -814,9 +844,10 @@ def main(args: list[str]) -> int:
             and (args[2] != "voice_gate" or xcode_wait == "unknown")
         )
         try:
-            if password and wait_valid and args[2] in {"passed", "failed", "timeout", "voice_gate"}:
+            if (password and wait_valid and (device is None or device in DEVICES)
+                    and args[2] in {"passed", "failed", "timeout", "voice_gate"}):
                 try:
-                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait)
+                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait, device)
                 except FileNotFoundError:
                     reason = "raw_log_missing"
                 except (OSError, LogTooLarge):
