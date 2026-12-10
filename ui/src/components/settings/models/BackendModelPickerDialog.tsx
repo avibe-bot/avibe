@@ -26,6 +26,12 @@ import { getBackendUiMeta } from '@/lib/agentBackends';
 import { backendModelId, catalogPick, chosenCandidate, EMPTY_PICKER_GROUPS, pickerGroups, typedPick } from './backendCatalog';
 import type { ChosenCandidate, PickerGroups } from './backendCatalog';
 import { FamilyEffortChips } from './FamilyEffortChips';
+import {
+  countByFamilyId,
+  familyRowPresentation,
+  readFamilyEfforts,
+  readFamilyId,
+} from './familyDisplay';
 import { modelSearchMatches } from './modelSearch';
 import { modelsApi } from './modelsApi';
 import { RadioDot } from './RadioDot';
@@ -103,6 +109,7 @@ const seededPicks = (
 const matchesQuery = (candidate: ModelCandidate, needle: string): boolean => modelSearchMatches(needle, [
   candidate.id,
   candidate.display_name,
+  readFamilyId(candidate),
   ...candidate.suppliers.map((supplier) => supplier.source_name),
 ]);
 
@@ -290,19 +297,22 @@ export const BackendModelPickerDialog: React.FC<{
     const ids = new Set<string>();
     if (!candidates) return ids;
     for (const candidate of [...candidates.builtin, ...candidates.providers, ...candidates.in_list]) {
-      if ((candidate.family_efforts?.length ?? 0) === 0) continue;
+      if (readFamilyEfforts(candidate).length === 0 && readFamilyId(candidate) === null) continue;
       for (const supplier of candidate.suppliers) ids.add(supplier.source_id);
     }
     return ids;
   }, [candidates]);
 
   const isDeclaredLayout = (candidate: ModelCandidate): boolean => (
-    (candidate.family_efforts?.length ?? 0) > 0
+    readFamilyEfforts(candidate).length > 0
+    || readFamilyId(candidate) !== null
     || candidate.suppliers.some((supplier) => declaredSourceIds.has(supplier.source_id))
   );
 
-  const group = (key: 'fresh' | 'builtin' | 'providers' | 'listed', label: string, rows: ModelCandidate[]) => (
-    rows.length === 0 ? null : (
+  const group = (key: 'fresh' | 'builtin' | 'providers' | 'listed', label: string, rows: ModelCandidate[]) => {
+    if (rows.length === 0) return null;
+    const familyCounts = countByFamilyId(rows);
+    return (
       <div
         key={key}
         role="group"
@@ -314,7 +324,9 @@ export const BackendModelPickerDialog: React.FC<{
           <span>{label}</span>
           <span>{rows.length}</span>
         </div>
-        {rows.map((candidate) => (
+        {rows.map((candidate) => {
+          const familyId = readFamilyId(candidate);
+          return (
           <PickerRow
             key={candidate.id}
             candidate={candidate}
@@ -322,12 +334,14 @@ export const BackendModelPickerDialog: React.FC<{
             listed={key === 'listed'}
             single={choose === 'one'}
             declaredLayout={isDeclaredLayout(candidate)}
+            familySiblingCount={familyId ? (familyCounts.get(familyId) ?? 1) : 1}
             onToggle={() => toggle(candidate)}
           />
-        ))}
+          );
+        })}
       </div>
-    )
-  );
+    );
+  };
 
   /**
    * 「From your providers」, one fold per provider.
@@ -383,7 +397,10 @@ export const BackendModelPickerDialog: React.FC<{
                 )}
               </button>
               {unfolded && (() => {
-                const row = (candidate: ModelCandidate) => (
+                const sourceFamilyCounts = countByFamilyId(entry.rows);
+                const row = (candidate: ModelCandidate) => {
+                  const familyId = readFamilyId(candidate);
+                  return (
                   <PickerRow
                     key={candidate.id}
                     candidate={candidate}
@@ -392,9 +409,11 @@ export const BackendModelPickerDialog: React.FC<{
                     single={choose === 'one'}
                     grouped
                     declaredLayout={isDeclaredLayout(candidate)}
+                    familySiblingCount={familyId ? (sourceFamilyCounts.get(familyId) ?? 1) : 1}
                     onToggle={() => toggle(candidate)}
                   />
-                );
+                  );
+                };
                 const segments = segmentGroups(entry.rows);
                 if (!segments) return <div className="model-hub-picker-source-rows">{entry.rows.map(row)}</div>;
                 return (
@@ -623,18 +642,22 @@ export const PickerRow: React.FC<{
   grouped?: boolean;
   /** Row belongs to a declared-family Source (or is itself a declared family): stack name/id and keep IDs untruncated. */
   declaredLayout?: boolean;
+  /** Number of rows in this rendered list sharing this row's `family_id`. */
+  familySiblingCount?: number;
   onToggle: () => void;
-}> = ({ candidate, picked, listed, single = false, unlisted = false, grouped = false, declaredLayout = false, onToggle }) => {
+}> = ({ candidate, picked, listed, single = false, unlisted = false, grouped = false, declaredLayout = false, familySiblingCount = 1, onToggle }) => {
   const { t } = useTranslation();
   const checked = picked || listed;
   const visibleSuppliers = uniqueSuppliersBySource(candidate.suppliers);
   const supplied = !grouped && (visibleSuppliers.length > 0 || unlisted);
-  const displayName = candidate.display_name && candidate.display_name !== candidate.id
-    ? candidate.display_name
-    : null;
-  const familyEfforts = candidate.family_efforts ?? [];
+  const presentation = familyRowPresentation(candidate, familySiblingCount);
+  const displayName = presentation
+    ? presentation.displayName
+    : (candidate.display_name && candidate.display_name !== candidate.id ? candidate.display_name : null);
+  const displayedId = presentation ? presentation.displayId : candidate.id;
+  const familyEfforts = readFamilyEfforts(candidate);
   const hasFamilyEfforts = familyEfforts.length > 0;
-  const useDeclaredLayout = hasFamilyEfforts || declaredLayout;
+  const useDeclaredLayout = hasFamilyEfforts || presentation !== null || declaredLayout;
   const stacked = useDeclaredLayout && Boolean(displayName || hasFamilyEfforts);
   return (
     <button
@@ -642,6 +665,7 @@ export const PickerRow: React.FC<{
       role={single ? 'radio' : 'checkbox'}
       aria-checked={checked}
       disabled={listed}
+      data-candidate-id={candidate.id}
       onClick={onToggle}
       className={cn(
         'model-hub-picker-row min-w-0',
@@ -676,13 +700,13 @@ export const PickerRow: React.FC<{
           {displayName ? (
             <>
               <span className="model-hub-picker-name truncate">{displayName}</span>
-              <span className={cn('model-hub-picker-id font-mono', !useDeclaredLayout && 'truncate')}>{candidate.id}</span>
+              <span className={cn('model-hub-picker-id font-mono', !useDeclaredLayout && 'truncate')}>{displayedId}</span>
               {hasFamilyEfforts && <FamilyEffortChips efforts={familyEfforts} className="model-hub-picker-efforts" />}
             </>
           ) : (
             // No display name, so the id IS the label and sits where one would.
             <>
-              <span className={cn('model-hub-picker-name model-hub-picker-name--id font-mono', !useDeclaredLayout && 'truncate')}>{candidate.id}</span>
+              <span className={cn('model-hub-picker-name model-hub-picker-name--id font-mono', !useDeclaredLayout && 'truncate')}>{displayedId}</span>
               {hasFamilyEfforts && <FamilyEffortChips efforts={familyEfforts} className="model-hub-picker-efforts" />}
             </>
           )}

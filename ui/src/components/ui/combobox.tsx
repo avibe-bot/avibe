@@ -21,6 +21,10 @@ import {
 export interface ComboboxOption {
   value: string
   label: string
+  /** Optional secondary mono ID line shown beneath `label` when distinct. */
+  description?: string
+  /** Optional extra searchable terms (e.g. declared plain `family_id`). */
+  searchTerms?: string[]
   /** A mark for this option, shown on its row AND on the trigger once it is the
    *  selection — a picker whose closed state drops the mark is showing less than
    *  the choice already contains. Expected to be a small inline glyph that
@@ -102,7 +106,9 @@ export function Combobox({
     return options.filter(
       (opt) =>
         opt.label.toLowerCase().includes(lower) ||
-        opt.value.toLowerCase().includes(lower)
+        opt.value.toLowerCase().includes(lower) ||
+        (opt.description?.toLowerCase().includes(lower) ?? false) ||
+        (opt.searchTerms?.some((term) => term.toLowerCase().includes(lower)) ?? false)
     )
   }, [options, inputValue])
 
@@ -235,7 +241,14 @@ export function Combobox({
                           {option.icon && (
                             <span className="mr-2 flex shrink-0 items-center">{option.icon}</span>
                           )}
-                          {option.label}
+                          {option.description && option.description !== option.label ? (
+                            <span className="flex min-w-0 flex-1 flex-col">
+                              <span className="truncate">{option.label}</span>
+                              <span className="truncate font-mono text-[10px] leading-snug text-muted">{option.description}</span>
+                            </span>
+                          ) : (
+                            option.label
+                          )}
                         </>
                       )}
                     </CommandItem>

@@ -8,6 +8,7 @@
 import type { TranslationKey } from '@/i18n/types';
 
 import { draftRowFor, readBackendCatalogBaseline, type ChosenCandidate } from './backendCatalog';
+import { persistedBackendModel } from './familyDisplay';
 import { apiFailure, type ModelsApi } from './modelsApi';
 import { catalogSaveFailureKey } from './serverCopy';
 import type { AgentBackend, AgentSupply } from './types';
@@ -41,8 +42,8 @@ export async function addModelsToBackend(
     if (fresh.length === 0) return { ok: true, agent: baseline.agent, ids };
     try {
       const agent = await api.putAgentModels(backend, {
-        baseline: held,
-        models: [...held, ...fresh.map((pick) => draftRowFor(pick, [], held))],
+        baseline: held.map(persistedBackendModel),
+        models: [...held, ...fresh.map((pick) => draftRowFor(pick, [], held))].map(persistedBackendModel),
         // Only what a row showed is promised; a catalog or typed pick showed nothing.
         expected_suppliers: Object.fromEntries(fresh.flatMap((pick) => (
           pick.expected_suppliers ? [[pick.candidate.id, pick.expected_suppliers] as const] : []))),

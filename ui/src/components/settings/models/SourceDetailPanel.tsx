@@ -17,6 +17,12 @@ import { AddApiKeyDialog } from './AddApiKeyDialog';
 import { PROTOCOL_COPY_KEYS } from './addApiKeyState';
 import { classifyModelHubFailure } from './asyncLifetime';
 import { FamilyEffortChips } from './FamilyEffortChips';
+import {
+  collapseSourceModels,
+  familyRowPresentation,
+  readFamilyEfforts,
+  readFamilyId,
+} from './familyDisplay';
 import { Field } from './dialogFields';
 import { GuardDialog } from './GuardDialog';
 import { GuardImpact } from './GuardImpact';
@@ -257,18 +263,6 @@ export const SourceDetailPanel: React.FC<{
   const [reenableFailed, setReenableFailed] = React.useState(false);
   const [removeFailure, setRemoveFailure] = React.useState<{ modelId: string; retryRead: boolean } | null>(null);
   const [query, setQuery] = React.useState('');
-  const models = source.models;
-  const showFamilyEfforts = models.some((model) => (model.family_efforts?.length ?? 0) > 0);
-  const showModelNames = showFamilyEfforts
-    && models.some((model) => Boolean(model.display_name && model.display_name !== model.id));
-  const normalizedQuery = query.trim().toLocaleLowerCase(i18n.language);
-  const filteredModels = normalizedQuery
-    ? models.filter((model) => (
-        model.id.toLocaleLowerCase(i18n.language).includes(normalizedQuery)
-        || (showFamilyEfforts && (model.display_name?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false))
-      ))
-    : models;
-  const visibleModelIds = new Set(filteredModels.map((model) => model.id));
   const capabilityStatus = hostedTools
     ? foldRegionRead<HostedToolsStatus, HostedToolsStatus | null>(hostedTools, {
         loading: () => null,
@@ -277,6 +271,35 @@ export const SourceDetailPanel: React.FC<{
         degraded: (staleData) => staleData,
       })
     : null;
+  const capabilities = new Map(source.models.map((model) => [
+    model.id,
+    capabilityStatus ? modelCapabilities(capabilityStatus, source.id, model.id) : [],
+  ]));
+  const savedModelIds = new Set((source.adopted_by ?? []).map((entry) => entry.menu_model));
+  const { models, exactIdModelIds } = collapseSourceModels(
+    source.models,
+    (model) => (capabilities.get(model.id)?.length ?? 0) > 0 || (model.refused_efforts?.length ?? 0) > 0,
+    (model) => removeFailure?.modelId === model.id,
+    savedModelIds,
+  );
+  const showFamilyEfforts = models.some((model) => readFamilyEfforts(model).length > 0 || readFamilyId(model) !== null);
+  const showModelNames = showFamilyEfforts
+    && models.some((model) => {
+      const presentation = familyRowPresentation(model, exactIdModelIds.has(model.id) ? 2 : 1);
+      return presentation
+        ? Boolean(presentation.displayName)
+        : Boolean(model.display_name && model.display_name !== model.id);
+    });
+  const normalizedQuery = query.trim().toLocaleLowerCase(i18n.language);
+  const filteredModels = normalizedQuery
+    ? models.filter((model) => {
+        const familyId = readFamilyId(model);
+        return model.id.toLocaleLowerCase(i18n.language).includes(normalizedQuery)
+          || (familyId?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false)
+          || (showFamilyEfforts && (model.display_name?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false));
+      })
+    : models;
+  const visibleModelIds = new Set(filteredModels.map((model) => model.id));
   const searchTool = webSearchTool(capabilityStatus);
   const fetchTool = webFetchTool(capabilityStatus);
   const fetchSettings = fetchTool && fetchVendorForSource(fetchTool, source.id) && onSaveFetch && onRetryFetch
@@ -304,13 +327,10 @@ export const SourceDetailPanel: React.FC<{
       ? <ServiceMonthSearchSettings key={source.id} {...settingsProps} />
       : <SearchServiceSettings {...settingsProps} month={undefined} />;
   }
-  const capabilities = new Map(models.map((model) => [
-    model.id,
-    capabilityStatus ? modelCapabilities(capabilityStatus, source.id, model.id) : [],
-  ]));
-  // The column appears only when a model has evidence: an unused model draws nothing.
-  const showCapabilities = [...capabilities.values()].some((list) => list.length > 0)
-    || models.some((model) => (model.refused_efforts?.length ?? 0) > 0);
+  // The column appears only when a visible model has evidence: an unused model draws nothing.
+  const showCapabilities = models.some((model) => (
+    (capabilities.get(model.id)?.length ?? 0) > 0 || (model.refused_efforts?.length ?? 0) > 0
+  ));
   // A failed read is not "nothing checked": say so where chips would be. Only a
   // hub Source can carry hosted-tool evidence.
   const capabilitiesFailed = source.supply_channel === 'hub' && hostedTools !== undefined && regionFailed(hostedTools);
@@ -1006,13 +1026,15 @@ export const SourceDetailPanel: React.FC<{
         <div className="model-hub-source-table-scroll min-h-0 flex-1 overflow-y-auto">
         {filteredModels.length === 0 && !manualDraft && <p className="px-5 py-12 text-center text-[12px] text-muted">{t(normalizedQuery ? 'settings.models.sourceDetail.searchEmpty' : source.last_discovered_at ? 'settings.models.sourceDetail.empty' : 'settings.models.sourceDetail.emptyNeverFetched')}</p>}
         {models.map((model) => {
-          const displayName = showFamilyEfforts && model.display_name && model.display_name !== model.id
-            ? model.display_name
-            : null;
-          const familyEfforts = model.family_efforts ?? [];
+          const presentation = familyRowPresentation(model, exactIdModelIds.has(model.id) ? 2 : 1);
+          const displayName = presentation
+            ? presentation.displayName
+            : (showFamilyEfforts && model.display_name && model.display_name !== model.id ? model.display_name : null);
+          const displayedId = presentation ? presentation.displayId : model.id;
+          const familyEfforts = readFamilyEfforts(model);
           const hasAction = removeFailure?.modelId === model.id || model.origin === 'manual';
           return (
-          <div key={model.id} hidden={!visibleModelIds.has(model.id)} className="model-hub-source-table-row grid gap-3 border-b border-border last:border-b-0 md:items-center md:gap-y-0">
+          <div key={model.id} data-model-id={model.id} hidden={!visibleModelIds.has(model.id)} className="model-hub-source-table-row grid gap-3 border-b border-border last:border-b-0 md:items-center md:gap-y-0">
             {displayName ? (
               <span className="model-hub-source-identity">
                 <span className="flex min-w-0 items-center gap-2">
@@ -1020,11 +1042,11 @@ export const SourceDetailPanel: React.FC<{
                   {model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}
                   {result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}
                 </span>
-                <span className="model-hub-source-id font-mono" title={model.id}>{model.id}</span>
+                <span className="model-hub-source-id font-mono" title={displayedId}>{displayedId}</span>
               </span>
             ) : (
               <span className="flex min-w-0 items-center gap-2">
-                <span className={cn('model-hub-source-model font-mono text-foreground', showFamilyEfforts ? 'model-hub-source-model--full' : 'truncate')} title={model.id}>{model.id}</span>
+                <span className={cn('model-hub-source-model font-mono text-foreground', showFamilyEfforts ? 'model-hub-source-model--full' : 'truncate')} title={displayedId}>{displayedId}</span>
                 {model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}
                 {result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}
               </span>
@@ -1038,6 +1060,7 @@ export const SourceDetailPanel: React.FC<{
             ))}
             {showCapabilities && <span className="model-hub-source-capabilities min-w-0"><HostedCapabilityChips
               modelId={model.id}
+              showMemberId={displayedId !== model.id}
               capabilities={capabilities.get(model.id) ?? []}
               refusedEfforts={model.refused_efforts}
               pendingTools={hostedPending ?? NO_TOOLS}

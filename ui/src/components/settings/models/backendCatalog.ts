@@ -12,6 +12,7 @@
 // mixing the two here is what the contract's 「no Source id, no upstream model
 // id, no priority, no fallback」 rule exists to prevent.
 import { routeableCatalogModelIds } from './backendCatalogIds';
+import { readFamilyEfforts, readFamilyId } from './familyDisplay';
 import type { ModelsApi } from './modelsApi';
 import type {
   AgentBackend,
@@ -141,25 +142,31 @@ export const blankBackendModel = (): BackendModel => ({
  * rendered in: the server names the creation path, and reading it back off the
  * group would be this client re-deriving something it was told.
  */
-export const candidateBackendModel = (candidate: ModelCandidate): BackendModel => ({
-  ...unstatedBackendModel(),
-  id: candidate.id,
-  display_name: candidate.display_name,
-  origin: candidate.origin,
-  reasoning_efforts: [...candidate.reasoning_efforts],
-  ...(candidate.native_protocol ? { native_protocol: candidate.native_protocol } : {}),
-  ...(candidate.models_dev_id
-    ? {
-        models_dev_id: candidate.models_dev_id,
-        context_window: candidate.context_window ?? null,
-        max_output_tokens: candidate.max_output_tokens ?? null,
-        input_modalities: [...(candidate.input_modalities ?? [])],
-        output_modalities: [...(candidate.output_modalities ?? [])],
-        supports_tools: candidate.supports_tools ?? null,
-        supports_reasoning: candidate.supports_reasoning ?? null,
-      }
-    : {}),
-});
+export const candidateBackendModel = (candidate: ModelCandidate): BackendModel => {
+  const familyId = readFamilyId(candidate);
+  const familyEfforts = readFamilyEfforts(candidate);
+  return {
+    ...unstatedBackendModel(),
+    id: candidate.id,
+    display_name: candidate.display_name,
+    origin: candidate.origin,
+    reasoning_efforts: [...candidate.reasoning_efforts],
+    ...(candidate.native_protocol ? { native_protocol: candidate.native_protocol } : {}),
+    ...(familyId ? { family_id: familyId } : {}),
+    ...(familyEfforts.length > 0 ? { family_efforts: familyEfforts } : {}),
+    ...(candidate.models_dev_id
+      ? {
+          models_dev_id: candidate.models_dev_id,
+          context_window: candidate.context_window ?? null,
+          max_output_tokens: candidate.max_output_tokens ?? null,
+          input_modalities: [...(candidate.input_modalities ?? [])],
+          output_modalities: [...(candidate.output_modalities ?? [])],
+          supports_tools: candidate.supports_tools ?? null,
+          supports_reasoning: candidate.supports_reasoning ?? null,
+        }
+      : {}),
+  };
+};
 
 /**
  * Which row an id already names — the single place that decides it.

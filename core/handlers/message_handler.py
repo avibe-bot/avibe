@@ -2020,15 +2020,19 @@ class MessageHandler(BaseHandler):
         from core.session_route_succession import retired_route_succession
 
         session_id = str(row.get("id") or row.get("agent_session_id") or "")
-        store = getattr(getattr(self.controller, "model_hub_service", None), "store", None)
+        hub = getattr(self.controller, "model_hub_service", None)
+        store = getattr(hub, "store", None)
+        read_efforts = getattr(hub, "declared_route_efforts", None)
         succeed = getattr(self.sessions, "succeed_retired_session_route", None)
         if not session_id or vibe_agent is None or store is None or not callable(succeed):
             return None
 
         def move():
+            config = store.load()
             succession = retired_route_succession(
-                store.load(),
+                config,
                 backend,
+                declared_efforts=(lambda model: read_efforts(config, backend, model)) if callable(read_efforts) else None,
                 stored_model=row.get("model"),
                 stored_reasoning_effort=row.get("reasoning_effort"),
                 agent_model=getattr(vibe_agent, "model", None),

@@ -442,6 +442,9 @@
             ],
             "description": "First applicable provenance rung for reasoning_efforts. upstream is live supported_parameters metadata; catalog is the exact bundled model row; user is a typed declaration; null accompanies an empty undeclared list. Older persisted shapes without this field are interpreted by the config loader as user for a non-empty list and null for an empty list."
           },
+          "family_id": {"type": "string", "minLength": 1, "readOnly": true, "description": "Display identity only. All actions use the exact member id."},
+          "family_default": {"const": true, "readOnly": true},
+          "selectable": {"const": "no", "readOnly": true},
           "family_efforts": {
             "type": "array",
             "minItems": 1,
