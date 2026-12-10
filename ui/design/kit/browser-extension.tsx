@@ -503,7 +503,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct }: { state
               </div>
             </div>
           ))}
-          <p className="text-2xs leading-4 text-muted">{t('交出后 Agent 能做什么，和单个请求时一样；付款、改两步验证设置等之前先在会话里问你。', 'What the Agent can do is the same as for one request; it asks in the chat before paying, changing two-step settings, and the like.')}</p>
+          <p className="text-2xs leading-4 text-muted">{t('交出后 Agent 能做什么，和单个请求时一样：发送、删除先在会话里问你；付款、改密码、两步验证停下等你来完成。', 'What the Agent can do is the same as for one request: it asks in the chat before sending or deleting, and stops at a payment, a password change, or two-step verification for you to finish.')}</p>
         </Popup>
       );
     }

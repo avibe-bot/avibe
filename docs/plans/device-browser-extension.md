@@ -206,7 +206,7 @@ For #4510: its §2 table still lists downloads to the device after the first sli
 
 ## First version
 
-In: the Chrome extension from the store; account sign-in and per-instance links; requests, hand-over, the lease and its ends; reading a page, clicking, typing, scrolling, screenshots and navigating inside the group; downloads to the user's computer; the chat card, records and marks; the row in Settings › Devices; the command, the Skill rules (ask before irreversible actions, stop at sign-ins).
+In: the Chrome extension from the store; account sign-in and per-instance links; requests, hand-over, the lease and its ends; reading a page, clicking, typing, scrolling, screenshots and navigating inside the group; downloads to the user's computer; the chat card, records and marks; the row in Settings › Devices; the command, the Skill rules (ask before sending or deleting; stop for the user at payments, password changes, two-step verification, sign-ins and CAPTCHAs).
 
 In as well (2026-12-10 15:12): direct use, a standing per-browser switch, off by default, limited to the new group the Agent opens.
 
