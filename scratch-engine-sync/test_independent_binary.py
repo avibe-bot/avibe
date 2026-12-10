@@ -66,7 +66,7 @@ async def test_binary_picker_isolated_reads(tmp_path, monkeypatch):
             prefixes = {}
             for label in accounts:
                 name = names[label] = f'fixture-{label}.json'
-                ref = adapter.state_store.bind_oauth_credential(f'src_fixture_{label}', 'gemini', name)
+                ref = adapter.state_store.bind_oauth_credential(f'src_fixture{label}', 'gemini', name)
                 bound = adapter.state_store.credential_metadata(ref)
                 prefixes[label] = bound['prefix']
                 adapter.state_store.write_oauth_auth_file(name, {

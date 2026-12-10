@@ -24,7 +24,8 @@ def evidence(junit, rows, status):
             item['failure_class'] = summary if summary.replace(' ', '').isidentifier() else None
             # Only explicitly authored fixture paths, not host/process paths or assertion operands.
             lines = [line.split(':', 2)[:2] for line in (fault.text or '').splitlines()
-                     if line.startswith(('tests/e2e/test_sync_grouping_', 'tests/e2e/sync_grouping_tls_peer.py:'))]
+                     if line.startswith(('tests/e2e/test_sync_grouping_', 'tests/e2e/sync_grouping_tls_peer.py:',
+                                         'tests/e2e/test_independent_'))]
             item['fixture_locations'] = [':'.join(pair) for pair in lines if len(pair) == 2 and pair[1].strip().isdigit()]
         cases[name] = item
     captured = {}

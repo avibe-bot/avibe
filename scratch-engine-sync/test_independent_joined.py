@@ -62,7 +62,7 @@ async def test_joined_tool_and_ordinary_turn(tmp_path, monkeypatch, name):
 
     async with _server(peer) as endpoint:
         with _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
-            source = _source('src_local_joined', 'Local fixture', vendor='custom', protocol='anthropic', model_id=model)
+            source = _source('src_localjoined', 'Local fixture', vendor='custom', protocol='anthropic', model_id=model)
             source.base_url = endpoint
             source.credential_ref = adapter.state_store.store_api_key(
                 synthetic_key, vendor='custom', protocol='anthropic', base_url=endpoint,
