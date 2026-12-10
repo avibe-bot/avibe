@@ -5870,8 +5870,9 @@ def model_hub_agent_models_get(backend):
             "backend": agent["backend"],
             "mode": agent["mode"],
         }
-        if "catalog_models" in agent:
-            picker_agent["catalog_models"] = agent["catalog_models"]
+        for key in ("catalog_models", "family_selections"):
+            if key in agent:
+                picker_agent[key] = agent[key]
         return _model_hub_success(agent=picker_agent)
     except ModelHubError as exc:
         return _model_hub_error(exc)

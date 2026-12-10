@@ -5002,13 +5002,15 @@ def test_agents_route_requests_deep_presence_only_when_explicit(monkeypatch):
     assert calls == [False, True]
 
 
-def test_agent_models_route_returns_only_picker_catalog_fields(monkeypatch):
+@pytest.mark.parametrize("aliases", [None, {}, {"opaque-member": ["catalog-model", "high"]}])
+def test_agent_models_route_returns_only_picker_catalog_fields(monkeypatch, aliases):
     class AgentService:
         def get_agent_sources(self, backend):
             return {
                 "backend": backend,
                 "mode": "hub",
                 "catalog_models": [{"id": "catalog-model", "routeable": True}],
+                **({"family_selections": aliases} if aliases is not None else {}),
                 "routes": {"catalog-model": {"hops": [{"source_id": "secret-source"}]}},
                 "sources": {"order": ["secret-source"]},
             }
@@ -5025,6 +5027,7 @@ def test_agent_models_route_returns_only_picker_catalog_fields(monkeypatch):
             "backend": "codex",
             "mode": "hub",
             "catalog_models": [{"id": "catalog-model", "routeable": True}],
+            **({"family_selections": aliases} if aliases is not None else {}),
         },
     }
 
