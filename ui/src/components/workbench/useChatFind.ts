@@ -234,6 +234,7 @@ export interface ChatFindController {
 
 const FIND_SERVER_DEBOUNCE_MS = 120;
 const EMPTY_MATCHED_IDS: ReadonlySet<string> = new Set();
+const EMPTY_FIND_MATCHES: FindMessageMatch[] = [];
 
 function captureVisibleRowAnchor(el: HTMLDivElement | null): { messageId: string | null; offsetTop: number } {
   if (!el) return { messageId: null, offsetTop: 0 };
@@ -304,6 +305,11 @@ export function useChatFind({
     sessionId: string;
     query: string;
     anchor: FindAnchor | null;
+    localSeed?: {
+      messages: readonly WorkbenchMessage[];
+      showHarnessMessages: boolean;
+      matches: FindMessageMatch[];
+    } | null;
   } | null>(null);
   const [focusNonce, setFocusNonce] = useState(0);
   const [scrollNonce, setScrollNonce] = useState(0);
@@ -428,10 +434,26 @@ export function useChatFind({
   const query = open ? (findSession?.query ?? '') : '';
 
   const loadedMessageIds = useMemo(() => new Set(messages.map((m) => m.id)), [messages]);
-  const localMatches = useMemo(
-    () => (open && query.trim() ? buildLocalFindMatches(messages, query, showHarnessMessages) : []),
-    [open, query, messages, showHarnessMessages],
-  );
+  const localMatches = useMemo(() => {
+    if (!open || !query.trim()) return EMPTY_FIND_MATCHES;
+    const seed = findSession?.localSeed;
+    if (seed && seed.messages === messages && seed.showHarnessMessages === showHarnessMessages) {
+      return seed.matches;
+    }
+    return buildLocalFindMatches(messages, query, showHarnessMessages);
+  }, [open, query, messages, showHarnessMessages, findSession?.localSeed]);
+  const latestLocalMatchesRef = useRef<{
+    messages: readonly WorkbenchMessage[];
+    query: string;
+    showHarnessMessages: boolean;
+    matches: FindMessageMatch[];
+  } | null>(null);
+  useEffect(() => {
+    latestLocalMatchesRef.current =
+      open && query.trim()
+        ? { messages, query, showHarnessMessages, matches: localMatches }
+        : null;
+  }, [open, query, messages, showHarnessMessages, localMatches]);
   const serverSettledForQuery =
     serverState !== null &&
     serverState.sessionId === sessionId &&
@@ -599,8 +621,9 @@ export function useChatFind({
         setServerState(null);
         return;
       }
-      const liveLoadedIds = new Set(messagesRef.current.map((m) => m.id));
-      const immediateLocal = buildLocalFindMatches(messagesRef.current, next, showHarnessMessages);
+      const currentMessages = messagesRef.current;
+      const liveLoadedIds = new Set(currentMessages.map((m) => m.id));
+      const immediateLocal = buildLocalFindMatches(currentMessages, next, showHarnessMessages);
       const initialIndex = pickInitialFlatIndex(immediateLocal, liveLoadedIds);
       const initialMatch = resolveMatchAtIndex(immediateLocal, initialIndex);
       setFindSession({
@@ -609,6 +632,11 @@ export function useChatFind({
         anchor: initialMatch
           ? { messageId: initialMatch.messageId, occurrenceInMessage: initialMatch.occurrenceInMessage }
           : null,
+        localSeed: {
+          messages: currentMessages,
+          showHarnessMessages,
+          matches: immediateLocal,
+        },
       });
       if (initialMatch) setScrollNonce((n) => n + 1);
     },
@@ -687,8 +715,16 @@ export function useChatFind({
             matches: serverMatches,
           });
           // If no local hit existed when the user typed, anchor onto the newest server hit.
-          const liveIds = new Set(messagesRef.current.map((m) => m.id));
-          const liveLocal = buildLocalFindMatches(messagesRef.current, requestQuery, requestIncludeHarness);
+          const currentMessages = messagesRef.current;
+          const liveIds = new Set(currentMessages.map((m) => m.id));
+          const cachedLocal = latestLocalMatchesRef.current;
+          const liveLocal =
+            cachedLocal &&
+            cachedLocal.messages === currentMessages &&
+            cachedLocal.query === requestQuery &&
+            cachedLocal.showHarnessMessages === requestIncludeHarness
+              ? cachedLocal.matches
+              : buildLocalFindMatches(currentMessages, requestQuery, requestIncludeHarness);
           const nextMerged = mergeFindMatches(serverMatches, liveLocal, liveIds);
           setFindSession((prev) => {
             if (!prev || prev.sessionId !== requestSessionId || prev.query !== requestQuery) return prev;

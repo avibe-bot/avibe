@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest';
+import { createRef } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { I18nextProvider } from 'react-i18next';
@@ -8,7 +9,8 @@ import i18n from '@/i18n';
 import type { WorkbenchMessage, WorkbenchSession } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { ToastProvider } from '@/context/ToastProvider';
-import { MessageRow } from '@/components/workbench/ChatPage';
+import { WindowManagerProvider } from '@/context/WindowManagerProvider';
+import { Transcript } from '@/components/workbench/ChatPage';
 import { clearLiveSessionTitles, setLiveSessionTitle } from '@/lib/liveSessionTitles';
 import type { MentionReference } from '@/lib/mentions';
 import { AgentMentionChip } from './agent-mention-chip';
@@ -67,6 +69,7 @@ const mockBotsState: BotsState = {
 afterEach(() => {
   cleanup();
   clearLiveSessionTitles();
+  vi.unstubAllGlobals();
 });
 
 describe('Agent reply Session & Bot mentions in Markdown', () => {
@@ -456,6 +459,13 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
   });
 
   it('renders Harness bubble header, collapsed preview, and expanded body with Session & Bot chips and without SecretRequestCard', () => {
+    if (typeof globalThis.ResizeObserver === 'undefined') {
+      vi.stubGlobal('ResizeObserver', class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      });
+    }
     const mockSession = {
       id: 'sesmain00001',
       scope_id: 'avibe::project::p1',
@@ -509,52 +519,70 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
       read_at: '2026-11-29T00:00:00Z',
     } as unknown as WorkbenchMessage;
 
-    // Collapsed: header uses SessionMentionChip with Bot display name (no bare id suffix)
+    // Collapsed: header uses SessionMentionChip with Bot display name resolved
+    // through the real Transcript -> MessageRow boundary (no bare id suffix)
     // and collapsed preview resolves mentions to plain-text titles.
-    const { container: collapsedContainer } = render(
+    const followingTailRef = createRef<boolean>() as React.MutableRefObject<boolean>;
+    followingTailRef.current = true;
+    const { container } = render(
       <I18nextProvider i18n={i18n}>
         <ToastProvider>
           <MemoryRouter>
-            <BotsContext.Provider value={mockBotsState}>
-              <MessageRow message={harnessMsg} session={mockSession} harnessOpen={false} />
-            </BotsContext.Provider>
+            <WindowManagerProvider>
+              <BotsContext.Provider value={mockBotsState}>
+                <Transcript
+                messages={[harnessMsg]}
+                session={mockSession}
+                agentDisplayName={null}
+                working={false}
+                hasOlder={false}
+                loadingOlder={false}
+                onLoadOlder={async () => true}
+                needsLatestReload={false}
+                onReloadLatest={async () => true}
+                jumpTarget={null}
+                onJumpHandled={() => {}}
+                highlightedId={null}
+                messageFontSize={14}
+                onQuickReply={() => {}}
+                provisionRequestsByMessage={new Map()}
+                onVaultRequestResolved={() => {}}
+                onQuoteSelection={() => {}}
+                onAskInNewSession={() => {}}
+                readOnly={false}
+                followingTailRef={followingTailRef}
+                showHarnessMessages
+              />
+              </BotsContext.Provider>
+            </WindowManagerProvider>
           </MemoryRouter>
         </ToastProvider>
       </I18nextProvider>,
     );
-    const headerChip = collapsedContainer.querySelector('a[data-session-mention="ses_product"]');
+    const headerChip = container.querySelector('a[data-session-mention="ses_product"]');
     expect(headerChip?.getAttribute('href')).toBe('/chat/ses_product');
     expect(headerChip?.textContent).toBe('#产品伙伴');
     // Header row constrains width so long Session chips truncate inside the bubble column at 320px.
     const headerRow = headerChip?.closest('div');
     expect(headerRow?.className).toContain('max-w-full');
     expect(headerRow?.className).toContain('min-w-0');
-    const toggleBtn = collapsedContainer.querySelector('button[aria-expanded="false"]');
+    const toggleBtn = container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement | null;
     expect(toggleBtn?.textContent).toContain('登录跳转修复');
     expect(toggleBtn?.textContent).toContain('@产品伙伴');
     expect(toggleBtn?.textContent).not.toContain('#<sesw34zgzgcvp>');
 
-    // Expanded: body renders clickable Session chips (for both bracketed receipt pointer
-    // and bare #ses...), Bot chip, verbatim unresolved id, and never a SecretRequestCard.
-    const { container: expandedContainer } = render(
-      <I18nextProvider i18n={i18n}>
-        <ToastProvider>
-          <MemoryRouter>
-            <BotsContext.Provider value={mockBotsState}>
-              <MessageRow message={harnessMsg} session={mockSession} harnessOpen />
-            </BotsContext.Provider>
-          </MemoryRouter>
-        </ToastProvider>
-      </I18nextProvider>,
-    );
-    const bodySessionChips = expandedContainer.querySelectorAll('a[data-session-mention="sesw34zgzgcvp"]');
+    // Expanded: click the real toggle button and verify clickable Session chips
+    // (for both bracketed receipt pointer and bare #ses...), Bot chip, verbatim
+    // unresolved id, and never a SecretRequestCard.
+    fireEvent.click(toggleBtn!);
+    const bodySessionChips = container.querySelectorAll('a[data-session-mention="sesw34zgzgcvp"]');
     expect(bodySessionChips).toHaveLength(2);
     expect(bodySessionChips[0].getAttribute('href')).toBe('/chat/sesw34zgzgcvp');
     expect(bodySessionChips[0].textContent).toBe('#登录跳转修复');
-    const bodyBotChip = expandedContainer.querySelector('a[data-bot-mention="product"]');
+    const bodyBotChip = container.querySelector('a[data-bot-mention="product"]');
     expect(bodyBotChip?.getAttribute('href')).toBe('/chat/ses_product');
     expect(bodyBotChip?.textContent).toContain('@产品伙伴');
-    expect(expandedContainer.textContent).toContain('#<sesmissing99>');
-    expect(expandedContainer.querySelector('[data-secret-name]')).toBeNull();
+    expect(container.textContent).toContain('#<sesmissing99>');
+    expect(container.querySelector('[data-secret-name]')).toBeNull();
   });
 });

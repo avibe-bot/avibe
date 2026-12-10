@@ -174,11 +174,21 @@ function inferReplyFromSourceMessage(
  * during a turn that is still running has no owner yet; it waits at the
  * transcript tail until its reply arrives or another input starts a new turn.
  */
+const EMPTY_BY_MESSAGE_ID = new Map<string, VaultRequest[]>();
+const EMPTY_AWAITING_REPLY: VaultRequest[] = [];
+const EMPTY_PLACEMENT: VaultProvisionPlacement = {
+  byMessageId: EMPTY_BY_MESSAGE_ID,
+  awaitingReply: EMPTY_AWAITING_REPLY,
+};
+
 export function placeVaultProvisionRequests(
   messages: WorkbenchMessage[],
   requests: VaultRequest[],
   sourceMessageIds: ReadonlyMap<string, string> = new Map(),
 ): VaultProvisionPlacement {
+  if (requests.length === 0 || !requests.some((request) => vaultRequestType(request) === 'provision')) {
+    return EMPTY_PLACEMENT;
+  }
   const byMessageId = new Map<string, VaultRequest[]>();
   const awaitingReply: VaultRequest[] = [];
   const messagesById = new Map(messages.map((message) => [message.id, message]));

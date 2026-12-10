@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 
 // Lightweight in-memory overlay of Session titles learned from the live SSE
 // stream (`session.activity` with `event: 'updated'` and `inbox.session.updated`).
@@ -49,11 +49,13 @@ export function clearLiveSessionTitles(): void {
   for (const id of affected) notify(id);
 }
 
+const getServerSnapshot = () => undefined;
+
 /** Subscribe to live title updates for one Session id.
  *  Returns `undefined` when no live update has been observed yet. */
 export function useLiveSessionTitle(sessionId: string): string | null | undefined {
-  return useSyncExternalStore(
-    (onStoreChange) => {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
       let set = listenersBySession.get(sessionId);
       if (!set) {
         set = new Set();
@@ -65,7 +67,11 @@ export function useLiveSessionTitle(sessionId: string): string | null | undefine
         if (set?.size === 0) listenersBySession.delete(sessionId);
       };
     },
-    () => (titles.has(sessionId) ? titles.get(sessionId) : undefined),
-    () => undefined,
+    [sessionId],
   );
+  const getSnapshot = useCallback(
+    () => (titles.has(sessionId) ? titles.get(sessionId) : undefined),
+    [sessionId],
+  );
+  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }

@@ -31,10 +31,68 @@ export function atOneMoment<T>(clocks: Element[], read: () => T): T {
   return value;
 }
 
+/** Active WAAPI animations (glide, enter) and disclose-shifted rows per column.
+ *  When neither is active on `within`, no transcript element inside `within` has
+ *  a running transform/translate, so `layoutBoxIn` can read rects directly
+ *  without the WebKit `atOneMoment` (`getComputedStyle` + `DOMMatrixReadOnly`)
+ *  retry loop. */
+const activeAnimationCounts = new WeakMap<Element, number>();
+const activeDiscloseRows = new WeakMap<Element, Set<Element>>();
+
+/** Track a running transform/translate animation on `column` until it finishes or cancels. */
+export function trackActiveMotion(column: Element, animation: Animation): void {
+  activeAnimationCounts.set(column, (activeAnimationCounts.get(column) ?? 0) + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const next = (activeAnimationCounts.get(column) ?? 1) - 1;
+    if (next <= 0) activeAnimationCounts.delete(column);
+    else activeAnimationCounts.set(column, next);
+  };
+  void animation.finished.then(release, release);
+}
+
+/** Mark whether `row` currently carries an active disclosure `translate` inside `column`. */
+export function setActiveDiscloseMotion(column: Element, row: Element, active: boolean): void {
+  if (active) {
+    let set = activeDiscloseRows.get(column);
+    if (!set) {
+      set = new Set<Element>();
+      activeDiscloseRows.set(column, set);
+    }
+    set.add(row);
+  } else {
+    const set = activeDiscloseRows.get(column);
+    if (!set) return;
+    set.delete(row);
+    if (set.size === 0) activeDiscloseRows.delete(column);
+  }
+}
+
+/** True while any transcript glide, entrance, or disclosure motion is active inside `column`. */
+export function hasActiveMotion(column: Element | null | undefined): boolean {
+  if (!column) return false;
+  if ((activeAnimationCounts.get(column) ?? 0) > 0) return true;
+  const rows = activeDiscloseRows.get(column);
+  if (!rows || rows.size === 0) return false;
+  for (const row of rows) {
+    if (row.isConnected) return true;
+    rows.delete(row);
+  }
+  if (rows.size === 0) activeDiscloseRows.delete(column);
+  return false;
+}
+
 /** Where the layout puts `el` inside `within`, one of its ancestors (px from `within`'s top): without what
  *  `within` is drawn at (a glide), nor what `el` or anything between them is drawn at by an animation of its
  *  own, all read at one moment. */
 export function layoutBoxIn(within: Element, el: Element): { top: number; bottom: number } {
+  if (!hasActiveMotion(within)) {
+    const origin = within.getBoundingClientRect().top;
+    const box = el.getBoundingClientRect();
+    return { top: box.top - origin, bottom: box.bottom - origin };
+  }
   const chain: Element[] = [];
   for (let node: Element | null = el; node && node !== within; node = node.parentElement) chain.push(node);
   return atOneMoment([within, ...chain], () => {

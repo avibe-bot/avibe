@@ -7,7 +7,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
 
 import en from '../../i18n/en.json';
-import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { WorkbenchMessage } from '../../context/ApiContext';
 import { ToastProvider } from '../../context/ToastProvider';
 import { VOICE_MESSAGE_METADATA } from '../../lib/voiceMessage';
 import { MessageRow } from './ChatPage';
@@ -19,8 +19,6 @@ void i18n.use(initReactI18next).init({
   resources: { en: { translation: en } },
   interpolation: { escapeValue: false },
 });
-
-const session = { id: 'ses_main', scope_id: null, status: 'active', metadata: {} } as unknown as WorkbenchSession;
 
 const message = (author: 'user' | 'agent', metadata: Record<string, unknown>): WorkbenchMessage =>
   ({
@@ -41,7 +39,7 @@ const row = (each: WorkbenchMessage) =>
     <I18nextProvider i18n={i18n}>
       <ToastProvider>
         <MemoryRouter>
-          <MessageRow message={each} session={session} messageFontSize={13} />
+          <MessageRow message={each} messageFontSize={13} />
         </MemoryRouter>
       </ToastProvider>
     </I18nextProvider>,

@@ -237,6 +237,10 @@ export function linkifyMentions(
   options?: LinkifyMentionsOptions,
 ): EditedText {
   const agentReply = Boolean(options?.agentReply);
+  const edits: TextEdit[] = [];
+  if (!text.includes('@<') && !text.includes('#<') && !(agentReply && text.includes('#ses'))) {
+    return { text, edits };
+  }
   const sessionRefs = new Map<string, SessionReference>();
   const botNames = new Map<string, string>();
   const botRefHandles = new Set<string>();
@@ -255,7 +259,6 @@ export function linkifyMentions(
   }
   const resolveAgentName = (raw: string): string | undefined =>
     agentRefNames.get(raw) ?? agentRefNames.get(normalizeAgentKey(raw));
-  const edits: TextEdit[] = [];
 
   const formatLegacyBracketed = (trigger: '@' | '#', inner: string): string => {
     let kind: MentionTarget = 'session';
@@ -555,6 +558,7 @@ export function formatMentionsPlainText(
   untitledLabel?: string,
 ): string {
   if (!text || !references?.length) return text;
+  if (!text.includes('@<') && !text.includes('#<') && !text.includes('#ses')) return text;
   const sessionRefs = new Map<string, SessionReference>();
   const botNames = new Map<string, string>();
   const botHandles = new Set<string>();

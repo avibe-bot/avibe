@@ -42,7 +42,7 @@ const renderGroup = (payloads: (Payload | Record<string, unknown>)[], lng: 'en' 
   render(
     <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: null, instanceRole: role, capabilities: capabilitiesFor(role) }}>
       <I18nextProvider i18n={translator(lng)}>
-        <ActivityChip group={group} expanded loading={false} onToggle={() => {}} showToolCalls onToggleTools={() => {}} />
+        <ActivityChip group={group} expanded loading={false} onToggleGroup={() => {}} showToolCalls onToggleTools={() => {}} />
       </I18nextProvider>
     </InstanceAuthorizationContext.Provider>,
   );
