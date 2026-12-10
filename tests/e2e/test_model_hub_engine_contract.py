@@ -153,6 +153,21 @@ def _pick(document: dict, *paths: str):
     raise AssertionError(f"none of {paths!r} present")
 
 
+def _assert_source_entry(expected: dict, actual: dict) -> None:
+    """v8 wraps a family's single api-key into keys[] and may add a name; the rest is identity."""
+    for key in ("prefix", "base-url", "models"):
+        assert actual.get(key) == expected.get(key), key
+    if "api-key" in expected:
+        loaded_key = (
+            actual["keys"][0].get("api-key")
+            if isinstance(actual.get("keys"), list) and actual["keys"]
+            else actual.get("api-key")
+        )
+        assert loaded_key == expected["api-key"]
+    if "api-key-entries" in expected:
+        assert actual.get("api-key-entries") == expected["api-key-entries"]
+
+
 def _assert_migrated_survival(rendered: dict, loaded: dict) -> bool:
     """Every Avibe setting and source key survives start or CPA's v7->v8 migration.
 
@@ -173,7 +188,9 @@ def _assert_migrated_survival(rendered: dict, loaded: dict) -> bool:
         if old not in rendered:
             continue
         value = families.get(new) if new in families else loaded.get(old)
-        assert value == rendered[old], old
+        assert isinstance(value, list) and len(value) == len(rendered[old]), old
+        for expected, actual in zip(rendered[old], value):
+            _assert_source_entry(expected, actual)
 
     management = loaded.get("management") or loaded.get("remote-management")
     for key, value in rendered["remote-management"].items():
