@@ -554,6 +554,25 @@ jobs:
             elif [[ "$scan" != false ]]; then
               reason="$scan_reason"
             fi
+            # Stage only after the text report is attested. Its scan covers every
+            # fixed screenshot disposition and the closed workflow handoff, not pixels.
+            if [[ -z "$reason" ]]; then
+              local screen_status=none
+              if [[ -d "$PRIVATE_DIR/failure-screens" ]]; then
+                screen_status=publication_unverified
+                if [[ -z "${failures[0]:-}" && "$xcode_wait" == exited ]] &&
+                    /usr/bin/grep -Eq '^\[rehearsal\] step=account_and_data result=failed ms=[0-9]+ detail=(not_hittable|not_found|test_issue) ' <<< "$report_bytes"; then
+                  screen_status=$(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
+                    /usr/bin/python3 -I "$PRIVATE_DIR/report.py" stage-failure-screens \
+                    "$PRIVATE_DIR/failure-screens" "$RUNNER_TEMP/review-rehearsal-screens" 2>/dev/null) || screen_status=capture_unavailable
+                fi
+              fi
+              (( ! interrupted )) || exit 1
+              case "$screen_status" in
+                none|ready|secure_field_present|secure_field_unreadable|capture_unavailable|publication_unverified)
+                  printf 'screens=%s\n' "$screen_status" >> "$GITHUB_OUTPUT" || true ;;
+              esac
+            fi
             if [[ -n "$reason" ]]; then
               printf '[rehearsal] password_in_public_output=%s reason=%s\n[rehearsal] cleanup=%s\n[rehearsal] verdict=fails reason=publication_unverified\n' \
                 "$scan" "$reason" "${failures[*]:-ok}"
@@ -577,7 +596,7 @@ jobs:
             # The shell can print its own child-signal notice, even if the child
             # has private stdout and stderr. Keep the launch and both waits quiet.
             {
-              TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
+              TEST_RUNNER_REHEARSAL_PASSWORD="$password" TEST_RUNNER_REHEARSAL_SCREENS_DIR="$PRIVATE_DIR/failure-screens" \
                 env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
                 -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
                 -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
@@ -647,6 +666,7 @@ jobs:
           [[ "$scan" == false ]]
 
       - name: Erase the signed-in simulator and remove private evidence
+        id: final-cleanup
         if: ${{ always() }}
         timeout-minutes: 4
         run: |
@@ -674,3 +694,31 @@ jobs:
             bounded_sweep /usr/bin/xcrun simctl erase "$SIMULATOR_ID" || failed=1
           fi
           exit "$failed"
+
+      - name: Upload the approved Account failure screenshot pair
+        id: upload-failure-screens
+        if: ${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success' && steps.signin.outputs.screens == 'ready' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rehearsal-screens-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/review-rehearsal-screens/previous_step.png
+            ${{ runner.temp }}/review-rehearsal-screens/account_step_failed.png
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Report the screenshot disposition and discard staging
+        if: ${{ always() && inputs.credential_run && steps.signin.outcome != '' && steps.signin.outcome != 'skipped' }}
+        env:
+          SCREENS: ${{ steps.signin.outputs.screens }}
+          UPLOAD: ${{ steps.upload-failure-screens.outcome }}
+        run: |
+          set -euo pipefail
+          /bin/rm -rf -- "$RUNNER_TEMP/review-rehearsal-screens"
+          case "$UPLOAD:$SCREENS" in
+            success:ready) printf '[rehearsal] screens=uploaded count=2\n' ;;
+            *:ready) printf '[rehearsal] screens=withheld reason=publication_unverified\n' ;;
+            *:secure_field_present|*:secure_field_unreadable|*:capture_unavailable|*:publication_unverified)
+              printf '[rehearsal] screens=withheld reason=%s\n' "$SCREENS" ;;
+            *:none) printf '[rehearsal] screens=none\n' ;;
+          esac

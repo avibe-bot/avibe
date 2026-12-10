@@ -923,7 +923,7 @@ def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(cred
     else:
         assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
-    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
+    _assert_screens_handoff(env, "none" if password == MARKER else None)
 
 
 @pytest.mark.parametrize(("composer", "base"), [
@@ -1101,9 +1101,9 @@ def test_scan_blocked_reason_stays_closed(tmp_path, fault, reason):
     assert MARKER.encode() not in scan.stdout
 
 
-def test_workflow_secret_environment_and_no_media_or_upload():
+def test_workflow_secret_environment_and_bounded_media():
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert not re.search(r"upload-artifact|screenshot|attach|recordVideo|\$\{?GITHUB_STEP_SUMMARY", text, re.I)
+    assert not re.search(r"recordVideo|\$\{?GITHUB_STEP_SUMMARY", text, re.I)
     assert not re.search(r"APP_STORE_CONNECT|\bASC_|SIGNING_CERT|\.p12\b|FASTLANE|\bMATCH_", text, re.I)
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
     assert list(workflow["on"]) == ["workflow_dispatch"]
@@ -1130,10 +1130,20 @@ def test_workflow_secret_environment_and_no_media_or_upload():
         "PREFLIGHT": "${{ steps.password-preflight.outcome }}",
         "VOICE_STATUS": "${{ steps.voice-transcribe.outcome }}",
     }
-    assert len(steps) == sign_in + 2  # No later publisher or uploader.
+    cleanup, upload, disposition = steps[sign_in + 1:]
+    assert cleanup["id"] == "final-cleanup" and cleanup["if"] == "${{ always() }}"
+    assert upload["id"] == "upload-failure-screens"
+    assert upload["if"] == ("${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success'"
+                            " && steps.signin.outputs.screens == 'ready' }}")
+    assert upload["with"] == {
+        "name": "rehearsal-screens-${{ github.run_id }}", "retention-days": "3", "if-no-files-found": "error",
+        "path": "".join("${{ runner.temp }}/review-rehearsal-screens/" + name + "\n" for name in rehearsal.SCREEN_NAMES),
+    }
+    assert disposition["if"] == ("${{ always() && inputs.credential_run && steps.signin.outcome != ''"
+                                 " && steps.signin.outcome != 'skipped' }}")
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert inputs["credential_run"]["type"] == "boolean" and inputs["credential_run"]["default"] == "false"
-    assert "destination" not in inputs
+    assert "destination" not in inputs and "capture_screens" not in inputs
     assert inputs["device"] == {
         "description": "Pinned iOS 27.2 rehearsal simulator", "type": "choice", "required": "true",
         "default": "iphone-18-pro-max", "options": ["iphone-18-pro-max", "iphone-17e", "ipad-a16"],
@@ -1146,9 +1156,8 @@ def test_workflow_secret_environment_and_no_media_or_upload():
     assert steps[sign_in]["if"] == ("${{ inputs.credential_run && !cancelled() && (steps.voice-transcribe.outcome == 'success'"
                                      " || steps.voice-transcribe.outcome == 'failure') && runner.debug != '1' }}")
     assert '"$PRIVATE_DIR/voice.log" 2>/dev/null' in steps[transcribe]["run"]
-    assert steps[-1]["if"] == "${{ always() }}"
     assert [step["uses"].split("@", 1)[0] for step in steps if "uses" in step] == [
-        "actions/checkout", "actions/setup-node",
+        "actions/checkout", "actions/setup-node", "actions/upload-artifact",
     ]
     assert all(not re.search(r"\$\{\{[^}]*secrets\b", step.get("run", "")) for step in steps)
     for i in (transcribe, sign_in):
@@ -1315,6 +1324,9 @@ exit "$XCODE_STATUS"
 """,
         "scan": """#!/bin/bash
 set -eu
+if [[ "$1" == -I && "$3" == stage-failure-screens ]]; then
+  exec "$TEST_PYTHON" "$@"
+fi
 [[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}${GITHUB_PATH+x}${GITHUB_STATE+x}" ]] || exit 2
 if [[ "$5" != voice_gate ]]; then
   "$TEST_PYTHON" -c 'import os, stat, sys; sys.exit(stat.S_IMODE(os.stat(sys.argv[1]).st_mode) != 0o600)' "$PRIVATE_DIR/raw-rehearsal.log"
@@ -1396,6 +1408,7 @@ fi
         tool.chmod(0o700)
     env = {
         "PATH": f"{tools}:/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
+        "RUNNER_TEMP": str(tmp_path),
         "TEST_RUNNER_REHEARSAL_PASSWORD": MARKER, "TEST_PYTHON": sys.executable,
         **{key: str(tmp_path / key) for key in COMMAND_FILES},
         "SIM_CALLS": str(tmp_path / "sim-calls"), "READY": str(tmp_path / "ready"), "STOPPED": str(tmp_path / "stopped"),
@@ -1410,7 +1423,8 @@ fi
     for name in ("xcodebuild", "xcrun"):
         sign_in = sign_in.replace(f"/usr/bin/{name}", shlex.quote(str(tools / name)))
     sign_in = sign_in.replace("/usr/bin/python3", shlex.quote(str(tools / "scan")))
-    return env, sign_in, steps[-1]["run"].replace("/usr/bin/xcrun", shlex.quote(str(tools / "xcrun")))
+    sweep = next(step["run"] for step in steps if step.get("id") == "final-cleanup")
+    return env, sign_in, sweep.replace("/usr/bin/xcrun", shlex.quote(str(tools / "xcrun")))
 
 
 @pytest.mark.parametrize(("credential_run", "fault", "diagnostic", "exit_code", "inherited"), [
@@ -1570,7 +1584,7 @@ def test_credential_step_only_publishes_verified_bytes_after_cleanup(credential_
         sign_in = sign_in.replace('wait "$pid" || true  # Reap', 'wait "$pid" || true\n  return 1  # Reap')
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
     assert run.stderr == b""
-    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
+    _assert_screens_handoff(env, None if reason else "none")
     assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "erase"]
     assert run.returncode == int(bool(reason or cleanup != "ok" or env["XCODE_STATUS"] != "0"))
     if reason:
@@ -1603,7 +1617,7 @@ def test_credential_step_publishes_nonzero_main_ax_count_verbatim(credential_ste
     assert run.stdout == _published_report(frame)
     assert report.splitlines(keepends=True)[1:-1] == [VOICE_PASS, DEFAULT_DEVICE_ROW, *rows]
     assert MARKER.encode() not in run.stdout
-    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
+    _assert_screens_handoff(env, "none")
 
 
 def _continued_rows():
@@ -1954,7 +1968,7 @@ def test_credential_rejection_counts_are_scanned_and_do_not_echo_private_records
         b"[rehearsal] withheld_reason=prefix source=voice count=1",
     ]
     assert secret not in report and b"not_passed" not in report
-    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
+    _assert_screens_handoff(env, "none")
 
 
 @pytest.mark.parametrize("wait", ("128", "exited\n::warning::private", "timeout", "exited=signal", "未知"))
@@ -1988,7 +2002,7 @@ def test_credential_step_scans_lifecycle_only_for_missing_ui_records(credential_
     assert (b"[rehearsal] xctest_lifecycle detail=missing_evidence test_entered=true "
             b"app_launch_returned=true xcresult_readable=unknown xcode_wait=exited\n") in report
     assert MARKER.encode() not in run.stdout and b"private-canary" not in run.stdout
-    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
+    _assert_screens_handoff(env, "none")
 
 
 @pytest.mark.parametrize(("xcode_status", "expected_wait"), [("0", "exited"), ("65", "exited"),
@@ -2245,6 +2259,112 @@ def test_simulator_selection_suppresses_unexpected_tool_diagnostics(tmp_path):
     })
     assert (run.returncode, run.stdout, run.stderr) == (1, b"[rehearsal] simulator=unavailable\n", b"")
     assert not (tmp_path / "env").exists()
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("pair", "ready"), ("missing", "capture_unavailable"), ("extra", "capture_unavailable"),
+    ("oversize", "capture_unavailable"), ("symlink", "capture_unavailable"),
+    ("not_png", "capture_unavailable"), ("secure_field_present", "secure_field_present"),
+    ("secure_field_unreadable", "secure_field_unreadable"),
+])
+def test_failure_screens_stage_only_the_fixed_bounded_pair(tmp_path, mode, expected):
+    source, destination = tmp_path / "private", tmp_path / "upload"
+    source.mkdir()
+    status = mode if mode.startswith("secure_field_") else "ready"
+    (source / "screens.status").write_text(status + "\n", encoding="ascii")
+    if status == "ready":
+        previous, failed = (source / name for name in rehearsal.SCREEN_NAMES)
+        png = rehearsal.PNG_SIGNATURE + b"\0" * (rehearsal.SCREEN_LIMIT - len(rehearsal.PNG_SIGNATURE))
+        previous.write_bytes(png)
+        if mode == "symlink":
+            failed.symlink_to(previous)
+        elif mode != "missing":
+            failed.write_bytes(b"not_png" if mode == "not_png" else png + (b"\0" if mode == "oversize" else b""))
+        if mode == "extra":
+            (source / "extra.png").write_bytes(png)
+    assert rehearsal.stage_failure_screens(source, destination) == expected
+    if expected == "ready":
+        assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
+        assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
+    else:
+        assert not destination.exists()
+
+
+def _assert_screens_handoff(env, expected):
+    output = Path(env["GITHUB_OUTPUT"])
+    if expected is None:
+        assert not output.exists()
+    else:
+        assert output.read_text() == f"screens={expected}\n"
+    assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key not in {"GITHUB_ENV", "GITHUB_OUTPUT"})
+
+
+@pytest.mark.parametrize(("account_failed", "fault", "expected"), [
+    (True, "", "ready"), (True, "scan", None),
+    (True, "cleanup", "publication_unverified"), (False, "", "publication_unverified"),
+])
+def test_workflow_only_stages_screens_for_verified_account_failure(credential_step, account_failed, fault, expected):
+    env, sign_in, sweep = credential_step
+    source = Path(env["PRIVATE_DIR"]) / "failure-screens"
+    source.mkdir()
+    (source / "screens.status").write_bytes(b"ready\n")
+    png = rehearsal.PNG_SIGNATURE + b"synthetic PNG bytes"
+    for name in rehearsal.SCREEN_NAMES:
+        (source / name).write_bytes(png)
+    if account_failed:
+        index = STEPS.index("account_and_data")
+        failure = _step_row("account_and_data", "failed", "not_hittable", ACCOUNT_SNAPSHOT)
+        Path(env["UI_ROWS"]).write_bytes(b"".join(CANDIDATES[:index]) + failure)
+        env["XCODE_STATUS"] = "65"
+    if fault == "scan":
+        env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "avatar_hittable=false"
+    elif fault == "cleanup":
+        env["FAIL_SIM"] = "erase"
+    result = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    assert (result.returncode, result.stderr) == (int(account_failed), b"")
+    _assert_screens_handoff(env, expected)
+    destination = Path(env["RUNNER_TEMP"]) / "review-rehearsal-screens"
+    assert destination.exists() is (expected == "ready")
+    if expected == "ready":
+        assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
+        assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
+        env["SIMULATOR_ID"] = ""
+        assert subprocess.run(["/bin/bash", "-c", sweep], env=env, capture_output=True, timeout=8).returncode == 0
+        assert not source.exists() and destination.is_dir()
+
+
+@pytest.mark.parametrize("password", [
+    "screens=none", "screens=uploaded count=2", "screens=withheld reason=secure_field_present",
+    "screens=withheld reason=secure_field_unreadable", "screens=withheld reason=capture_unavailable",
+    "screens=withheld reason=publication_unverified", "screens=ready", "screens=publication_unverified",
+    "overall=passed failed_step=none\n[rehearsal] screens=none",
+])
+def test_failure_screens_disposition_and_handoff_are_covered_by_credential_scan(credential_step, password):
+    env, sign_in, _ = credential_step
+    env["TEST_RUNNER_REHEARSAL_PASSWORD"] = password
+    credential = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    assert (credential.returncode, credential.stderr) == (1, b"")
+    assert b"password_in_public_output=true reason=password_found\n" in credential.stdout
+    _assert_screens_handoff(env, None)
+    steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
+    report, = [step["run"] for step in steps if step.get("name", "").startswith("Report the screenshot disposition")]
+    disposition = subprocess.run(["/bin/bash", "-c", report], env=dict(env, SCREENS="", UPLOAD="skipped"),
+                                 capture_output=True, timeout=8)
+    assert (disposition.returncode, disposition.stdout, disposition.stderr) == (0, b"", b"")
+
+
+@pytest.mark.parametrize(("marker", "receipt", "expected"), [
+    (b"", b"[rehearsal-completion] strict_issues=1\n", b"counts limit=issue_102_landing_probe"),
+    (b"[rehearsal-screenshot-issue] strict=true\n", b"[rehearsal-completion] strict_issues=1\n", b"fails reason=unallowed_issue"),
+    (b"[rehearsal-screenshot-issue] strict=", b"", b"fails reason=xctest_unproven"),
+])
+def test_failure_screens_strict_issue_prevents_raw_102_exception(tmp_path, marker, receipt, expected):
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(_raw_102_continued_rows()) + receipt + marker)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    verdict, body = _staged_report(rehearsal.render_report(tmp_path, "success", "failed", "exited", submission=True))
+    assert verdict == b"[rehearsal] verdict=" + expected + b"\n"
+    assert b"[rehearsal] overall=failed failed_step=open_instance\n" in body
+    assert b"rehearsal-screenshot-issue" not in body
 
 
 @pytest.mark.parametrize(("raw_102", "receipts", "place_before_last_step", "wait", "expected"), [
