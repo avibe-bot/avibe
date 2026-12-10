@@ -1919,9 +1919,12 @@ def _setup_exiting_connector(monkeypatch, tmp_path) -> tuple[V2Config, Path]:
     def process_command(pid: int) -> str | None:
         # The macOS fallback runs setuid ``ps``, which a sandboxed test cannot exec.
         try:
-            return " ".join(psutil.Process(pid).cmdline()) or None
-        except psutil.Error:
+            cmdline = psutil.Process(pid).cmdline()
+        except psutil.Error as exc:
+            print(f"pid={pid} cmdline error: {exc!r}")
             return None
+        print(f"pid={pid} cmdline={cmdline!r}")
+        return " ".join(cmdline) or None
 
     monkeypatch.setattr(runtime, "get_process_command", process_command)
     return config, network_up
@@ -2048,6 +2051,10 @@ def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypat
     clock = {"now": 1000.0}
 
     def sleep(seconds: float) -> None:
+        if seconds < interval:
+            # The connector is a real process: keep its post-spawn settle real too.
+            time.sleep(seconds)
+            return
         clock["now"] += seconds
         if clock["now"] >= 1000.0 + 2 * interval:
             raise _StopMonitor  # end of the second tick
@@ -2069,11 +2076,30 @@ def test_ra_tq_034_restart_tick_does_not_evaluate_the_exited_connector(monkeypat
         network_up.touch()
         remote_access._quality_state_path().parent.mkdir(parents=True, exist_ok=True)
 
+        # Observe the actual reads: a diagnostic re-read can already see a different cmdline.
+        classify = remote_access._cloudflared_pid_state
+
+        def observed_state(pid):
+            state = classify(pid)
+            print(f"pid={pid} pid_state={state}")
+            return state
+
+        real_start = remote_access._start
+        restarts = []
+
+        def record_restart(*args, **kwargs):
+            result = real_start(*args, **kwargs)
+            restarts.append((result.get("ok"), result.get("started"), result.get("error")))
+            return result
+
+        monkeypatch.setattr(remote_access, "_cloudflared_pid_state", observed_state)
+        monkeypatch.setattr(remote_access, "_start", record_restart)
         # Tick 1 sees the exit and schedules the restart; tick 2 restarts.
         with pytest.raises(_StopMonitor):
             remote_access._quality_monitor_loop(interval, remote_access._quality_state_path())
 
         assert remote_access._is_cloudflared_pid(remote_access._read_pid())
+        assert restarts == [(True, True, None)]
     finally:
         remote_access.stop()
 
