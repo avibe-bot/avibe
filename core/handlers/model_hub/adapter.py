@@ -674,6 +674,16 @@ class EngineAdapter(Protocol):
 
     async def status(self) -> EngineStatus: ...
 
+    async def registered_source_models(self) -> dict[str, frozenset[str]] | None:
+        """Current engine registrations by bound Hub inference Source; never starts the engine.
+
+        None means no complete, current listing. An empty set means the engine
+        lists no model under that binding; a missing key is not a binding.
+        These are transport names, not upstream entitlements: API-key routes can
+        add passthrough targets and image registration is endpoint-specific.
+        """
+        ...
+
     # --- gateway ---------------------------------------------------------
     async def gateway_token(self) -> str:
         """Local gateway token for Hub-channel backend injection.
