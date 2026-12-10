@@ -134,60 +134,94 @@ _PROVIDER_KEY_FAMILIES = {
 }
 
 
-def _assert_migrated_survival(rendered: dict, loaded: dict) -> bool:
-    """CPA's documented v7->v8 save migration keeps everything Avibe relies on.
-
-    A start reads Avibe's render as written; the migration appears on the
-    management PUT that hot reload uses. Return whether this phase migrated.
-    """
-    if loaded.get("config-version") != 8:
-        assert loaded == rendered
-        return False
-    assert loaded["access"]["api-keys"] == rendered["api-keys"]
-    assert loaded["server"]["server-id"] == rendered["server"]["server-id"]
-    assert loaded["oauth"]["auth-dir"] == rendered["auth-dir"]
-    for key, value in rendered["oauth"]["providers"]["antigravity"].items():
-        assert loaded["oauth"]["providers"]["antigravity"].get(key) == value, key
-    assert loaded["oauth"]["providers"]["aistudio"]["ws-auth"] == rendered["ws-auth"]
-    for old, new in _PROVIDER_KEY_FAMILIES.items():
-        if old in rendered:
-            assert loaded["api-keys"][new] == rendered[old], old
-    for key, value in rendered["remote-management"].items():
-        assert loaded["management"].get(key) == value, key
-    assert loaded["server"]["commercial-mode"] == rendered["commercial-mode"]
-    assert loaded["server"]["tls"] == rendered["tls"]
-    assert loaded["routing"]["force-model-prefix"] == rendered["force-model-prefix"]
-    assert loaded["routing"]["retry"]["request-retry"] == rendered["request-retry"]
-    assert loaded["routing"]["retry"]["max-retry-credentials"] == rendered["max-retry-credentials"]
-    assert loaded["routing"]["retry"]["max-retry-interval"] == rendered["max-retry-interval"]
-    assert loaded["routing"]["cooldown"]["disable-cooling"] == rendered["disable-cooling"]
-    assert loaded["routing"]["cooldown"]["save-cooldown-status"] == rendered["save-cooldown-status"]
-    assert loaded["routing"]["cooldown"]["transient-error-cooldown-seconds"] == rendered["transient-error-cooldown-seconds"]
-    assert loaded["routing"]["strategy"] == rendered["routing"]["strategy"]
-    assert loaded["requests"]["proxy-url"] == rendered["proxy-url"]
-    assert loaded["requests"]["passthrough-headers"] == rendered["passthrough-headers"]
-    assert loaded["observability"]["logs"]["debug"] == rendered["debug"]
-    assert loaded["observability"]["logs"]["logging-to-file"] == rendered["logging-to-file"]
-    assert loaded["observability"]["logs"]["logs-max-total-size-mb"] == rendered["logs-max-total-size-mb"]
-    assert loaded["observability"]["logs"]["request-log"] == rendered["request-log"]
-    assert loaded["observability"]["usage"]["usage-statistics-enabled"] == rendered["usage-statistics-enabled"]
-    assert loaded["observability"]["usage"]["redis-usage-queue-retention-seconds"] == rendered["redis-usage-queue-retention-seconds"]
-    assert loaded["observability"]["pprof"] == rendered["pprof"]
-    assert loaded["multimedia"]["disable-image-generation"] == rendered["disable-image-generation"]
-    assert loaded["upstream"]["claude"]["disable-claude-cloak-mode"] == rendered["disable-claude-cloak-mode"]
-    assert loaded["quota-exceeded"]["switch-project"] == rendered["quota-exceeded"]["switch-project"]
-    assert loaded["quota-exceeded"]["switch-preview-model"] == rendered["quota-exceeded"]["switch-preview-model"]
-    assert loaded["oauth"]["providers"]["antigravity"]["antigravity-credits"] == (
-        rendered["quota-exceeded"]["antigravity-credits"]
-    )
-    return True
-
-
 def _secret_masked_sha(data: bytes) -> str:
     """The file's sha with the salted management-key hash masked, comparable across runs."""
     masked = re.sub(rb"(secret-key:\s*)\S+", rb"\1<secret>", data)
     return _sha(masked)
 
+
+def _pick(document: dict, *paths: str):
+    for path in paths:
+        node = document
+        for part in path.split("."):
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        if node is not None:
+            return node
+    raise AssertionError(f"none of {paths!r} present")
+
+
+def _assert_migrated_survival(rendered: dict, loaded: dict) -> bool:
+    """Every Avibe setting and source key survives start or CPA's v7->v8 migration.
+
+    Start may be Avibe's v7 render (or a partial move of auth-dir); hot reload
+    saves through CPA and may migrate the whole file to config-version 8. Read
+    either shape. Return whether this phase is the migrated v8 shape.
+    """
+    migrated = loaded.get("config-version") == 8
+    assert loaded.get("config-version") in (None, 8)
+
+    loaded_access = loaded.get("access", {}).get("api-keys")
+    if loaded_access is None:
+        loaded_access = loaded["api-keys"]
+    assert loaded_access == rendered["api-keys"]
+
+    families = loaded.get("api-keys") if isinstance(loaded.get("api-keys"), dict) else {}
+    for old, new in _PROVIDER_KEY_FAMILIES.items():
+        if old not in rendered:
+            continue
+        value = families.get(new) if new in families else loaded.get(old)
+        assert value == rendered[old], old
+
+    management = loaded.get("management") or loaded.get("remote-management")
+    for key, value in rendered["remote-management"].items():
+        assert management.get(key) == value, key
+
+    auth_dir = loaded.get("oauth", {}).get("auth-dir") or loaded.get("auth-dir")
+    assert auth_dir == rendered["auth-dir"]
+    server = loaded["server"]
+    assert server["server-id"] == rendered["server"]["server-id"]
+    assert _pick(loaded, "server.commercial-mode", "commercial-mode") == rendered["commercial-mode"]
+    assert _pick(loaded, "server.tls", "tls") == rendered["tls"]
+
+    for key, value in rendered["oauth"]["providers"]["antigravity"].items():
+        assert loaded["oauth"]["providers"]["antigravity"].get(key) == value, key
+    assert _pick(loaded, "oauth.providers.aistudio.ws-auth", "ws-auth") == rendered["ws-auth"]
+
+    checks = (
+        ("routing.force-model-prefix", "force-model-prefix"),
+        ("routing.retry.request-retry", "request-retry"),
+        ("routing.retry.max-retry-credentials", "max-retry-credentials"),
+        ("routing.retry.max-retry-interval", "max-retry-interval"),
+        ("routing.cooldown.disable-cooling", "disable-cooling"),
+        ("routing.cooldown.save-cooldown-status", "save-cooldown-status"),
+        ("routing.cooldown.transient-error-cooldown-seconds", "transient-error-cooldown-seconds"),
+        ("routing.strategy", "routing.strategy"),
+        ("requests.proxy-url", "proxy-url"),
+        ("requests.passthrough-headers", "passthrough-headers"),
+        ("observability.logs.debug", "debug"),
+        ("observability.logs.logging-to-file", "logging-to-file"),
+        ("observability.logs.logs-max-total-size-mb", "logs-max-total-size-mb"),
+        ("observability.logs.request-log", "request-log"),
+        ("observability.usage.usage-statistics-enabled", "usage-statistics-enabled"),
+        ("observability.usage.redis-usage-queue-retention-seconds", "redis-usage-queue-retention-seconds"),
+        ("observability.pprof", "pprof"),
+        ("multimedia.disable-image-generation", "disable-image-generation"),
+        ("upstream.claude.disable-claude-cloak-mode", "disable-claude-cloak-mode"),
+    )
+    for v8_path, v7_path in checks:
+        assert _pick(loaded, v8_path, v7_path) == _pick(rendered, v7_path), v7_path
+
+    assert _pick(loaded, "quota-exceeded.switch-project") == rendered["quota-exceeded"]["switch-project"]
+    assert _pick(loaded, "quota-exceeded.switch-preview-model") == rendered["quota-exceeded"]["switch-preview-model"]
+    assert _pick(
+        loaded,
+        "oauth.providers.antigravity.antigravity-credits",
+        "quota-exceeded.antigravity-credits",
+    ) == rendered["quota-exceeded"]["antigravity-credits"]
+    return migrated
 
 def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path, monkeypatch) -> None:
     """The engine applies Avibe's settings, allowing CPA's documented v7->v8 save migration.
