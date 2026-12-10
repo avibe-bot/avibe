@@ -166,7 +166,7 @@ LINK_REFUSALS = [
     ("expired", "expired before it was approved", "vibe remote rebind"),
     ("fresh_claim_required", "lost after you accepted", "approve once more"),
     ("claim_in_progress", "already open", "Finish or cancel that one first."),
-    ("name_taken", "taken before the binding finished", "choose another"),
+    ("name_taken", "became unavailable before the binding finished", "choose another"),
     ("binding_unavailable", "gave no reason", "vibe remote rebind"),
     ("some_new_code", "did not complete this request", "(code: some_new_code)"),
     ("Not A Code!", "did not complete this request", "(code: unknown)"),
