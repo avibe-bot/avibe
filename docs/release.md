@@ -207,6 +207,22 @@ recorded, validated candidate. Require the owner's release authorization
 in either case. The stable-release E2E below and asset-complete publication gates
 remain mandatory.
 
+- **Predecessor compatibility:** A revision that the previous release's service
+  cannot run on is never shipped as an ordinary additive revision; the pre-tag
+  predecessor proof on the cut SHA decides this via the `OPENER_NEEDS_NOTHING`
+  vs `OPENER_REQUIRES_REFUSAL` classification in
+  `scripts/sqlite_predecessor_contract.py`.
+- **Pre-tag release-job rehearsal:** Whenever `.github/workflows/release_ai.yml`
+  or any release script or release-lane test (`scripts/sqlite_predecessor_contract.py`,
+  `scripts/sqlite_proof_capacity.py`, or the lane tests under `tests/` that the
+  release job runs) changed since the last published tag, the pre-tag rehearsal
+  on the cut SHA must run the release build job itself in no-publish mode (same
+  steps and same cleanup, no upload, no tag) before the tag is pushed, because
+  the workflow and its tests come from the tagged commit and a tag cannot be
+  moved. The dry-run input for this mode is introduced by the release-workflow
+  fix PR; until it exists, check this rule by hand by running the same lanes in
+  a scratch run and confirming the cleanup step.
+
 ## Tags and notifications
 
 - Tags advance the latest version number, for example `v1.0.1` to `v1.0.2`.
@@ -249,6 +265,10 @@ remain mandatory.
   silent release.
 - Push the tag and let the official workflows create the release. Do not
   pre-create or manually edit a GitHub Release.
+- Keep the previous published release's tag and wheel: the predecessor proof
+  downloads them (`gh-v3.2.12rc9` and its wheel must stay; in general, never
+  delete a release tag or wheel that a later release proof names as a
+  predecessor or middle release).
 - The workflow emits both current and legacy `vibe-remote` update markers for
   installed-client compatibility.
 
@@ -379,7 +399,17 @@ predecessor compatibility. All distribution assertions remain: the three fresh
 full-dependency installation checks run concurrently in separate processes,
 temporary homes and virtual environments, not shared installed environments.
 
-The RC publisher starts only after `build-assets` has finished successfully; queued builds do not occupy a publishing runner or start an artifact-wait timer. It then prepares notes, verifies the producer and immutable artifact in the **same workflow run and attempt**, and rechecks the remote tag. A failed, cancelled, missing or inherited build cannot publish. To retry, rerun all jobs, not just the publisher. Stable notes still run when the RC-only build is skipped. Only the publisher has write permissions; Stage 2 already waits for its desktop build and signing jobs by dependency.
+The RC publisher starts only after `build-assets` has finished successfully; queued builds do not occupy a publishing runner or start an artifact-wait timer. It then prepares notes, verifies the producer and immutable artifact in the **same workflow run and attempt**, and rechecks the remote tag. A failed, cancelled, missing or inherited build cannot publish. Stable notes still run when the RC-only build is skipped. Only the publisher has write permissions; Stage 2 already waits for its desktop build and signing jobs by dependency.
+
+When retrying a failed release run, always re-run the whole run, never "failed
+jobs only": Show Runtime artifacts are named per run attempt, so a partial
+rerun leaves the build job unable to find them (`Expected exactly one Show Runtime ref`).
+An unauthenticated GitHub API 403 rate-limit error in the build job is
+transient: one full re-run is sufficient.
+
+Stage 2 environment approvals (`desktop-updater`, and `windows-signing` twice)
+are for the release lead's own run only. Poll the run's pending deployments
+until the run completes; a gate can appear an hour after the previous one.
 
 GitHub-only pre-releases use the `gh-vX.Y.ZrcN` format, such as
 `gh-v2.2.8rc2`, so they remain distinct from PyPI-triggering `v*` tags. They
