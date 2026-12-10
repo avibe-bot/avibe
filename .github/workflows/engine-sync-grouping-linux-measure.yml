@@ -1,0 +1,102 @@
+name: Measure and independently rebuild frozen engine on Linux
+run-name: Pre-replay-fix Linux comparison only (not qualification)
+on:
+  push:
+    branches: [scratch/engine-sync-grouping-linux-measure]
+    paths: [.github/workflows/engine-sync-grouping-linux-measure.yml, scratch-engine-sync/build-input.json]
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    outputs:
+      manifest_sha: ${{ steps.build.outputs.manifest_sha }}
+      toolchain: ${{ steps.pin.outputs.toolchain }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate frozen input before requesting a toolchain
+        id: pin
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scratch-engine-sync/check-measurement-input.py scratch-engine-sync/build-input.json
+          jq -e --arg fork "$(jq -r .source_sha scratch-engine-sync/build-input.json)" \
+            '.purpose=="pre-replay-fix-comparison-only" and .fork_sha==$fork and (.fork_tree|test("^[0-9a-f]{40}$")) and .qualification_authorized==false and .publication_authorized==false' \
+            scratch-engine-sync/measurement-scope.json
+          toolchain=$(python3 scripts/model_hub_engine_release_guard.py --manifest scratch-engine-sync/build-input.json go-version)
+          printf 'toolchain=%s\n' "${toolchain#go}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ steps.pin.outputs.toolchain }}
+          cache: false
+      - name: Cross-build all six target archives once on Linux
+        id: build
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/measured"
+          python3 -m scripts.build_model_hub_engine --manifest scratch-engine-sync/build-input.json \
+            --source-repository https://github.com/avibe-bot/CLIProxyAPI.git --candidate "$dir"
+          cp scratch-engine-sync/measurement-scope.json "$dir/measurement-scope.json"
+          manifest_sha=$(sha256sum "$dir/model-hub-engine-manifest.json" | cut -d' ' -f1)
+          printf 'manifest_sha=%s\n' "$manifest_sha" >> "$GITHUB_OUTPUT"
+          jq -n --arg head "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg manifest "$manifest_sha" --arg input "$(sha256sum scratch-engine-sync/build-input.json | cut -d' ' -f1)" \
+            '{head:$head,run:$run,attempt:$attempt,manifest_sha256:$manifest,build_input_sha256:$input}' > "$dir/measurement.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-sync-measured
+          path: ${{ runner.temp }}/measured
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+  independent-rebuild:
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ needs.measure.outputs.toolchain }}
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: engine-sync-measured
+          path: ${{ runner.temp }}/measured
+      - name: Independently rebuild from the frozen record and compare byte-for-byte
+        env:
+          MANIFEST_SHA: ${{ needs.measure.outputs.manifest_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          measured="$RUNNER_TEMP/measured"
+          out="$RUNNER_TEMP/rebuilt"
+          verified="$RUNNER_TEMP/verified"
+          pin="$measured/model-hub-engine-manifest.json"
+          printf '%s  %s\n' "$MANIFEST_SHA" "$pin" | sha256sum -c -
+          python3 scratch-engine-sync/check-measurement-input.py scratch-engine-sync/build-input.json "$pin"
+          python3 -m scripts.build_model_hub_engine --manifest "$pin" \
+            --source-repository https://github.com/avibe-bot/CLIProxyAPI.git "$out"
+          cmp "$pin" "$out/model-hub-engine-manifest.json"
+          for sums in "$out"/*.sha256; do
+            name=$(basename "$sums" .sha256)
+            cmp "$measured/$name" "$out/$name"
+          done
+          mkdir "$verified"
+          cmp scratch-engine-sync/measurement-scope.json "$measured/measurement-scope.json"
+          cp "$pin" "$measured/measurement.json" "$measured/measurement-scope.json" "$out"/*.sha256 "$verified/"
+          jq -n --arg head "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg manifest "$MANIFEST_SHA" \
+            '{head:$head,run:$run,attempt:$attempt,manifest_sha256:$manifest,matching_archives:6}' > "$verified/independent-rebuild.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-sync-rebuilt-record
+          path: ${{ runner.temp }}/verified
+          if-no-files-found: error
+          retention-days: 7
