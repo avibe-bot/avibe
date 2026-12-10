@@ -60,7 +60,7 @@ jobs:
           assert record['source_sha'] == '184455302a699af2f3cf8a7ce1087c7be8f1fff4'
           patches = b._pinned_patches(record['build'])
           assert len(patches) == 10
-          b._prepare_source(pathlib.Path(os.environ['RUNNER_TEMP']), repository=record['source'], source_sha=record['source_sha'], patches=patches)
+          b._prepare_source(pathlib.Path(os.environ['RUNNER_TEMP']), repository=b._source_repository(record['source']), source_sha=record['source_sha'], patches=patches)
           PY
           export HOME="$RUNNER_TEMP/conformance-home" GOTOOLCHAIN=local
           mkdir -m 700 "$HOME"
