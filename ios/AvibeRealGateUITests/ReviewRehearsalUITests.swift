@@ -2523,8 +2523,13 @@ struct RehearsalAccountAndDataDiagnostic: Equatable {
         }
     }
 
-    var suffix: String {
-        " switch_instance_exists=\(switchInstanceExists.rawValue)"
+    /// Formats the 15-field diagnostic suffix. When a late out-of-band XCTest issue promotes the
+    /// final `account_and_data` failure detail to `test_issue`, `forcingUnknownFirstUnmet` resets
+    /// ONLY `first_unmet` to `unknown` while preserving all 14 independently observed fields.
+    func suffix(forcingUnknownFirstUnmet: Bool) -> String {
+        let effectiveFirstUnmet: RehearsalAccountEntryFirstUnmet =
+            forcingUnknownFirstUnmet ? .unknown : firstUnmet
+        return " switch_instance_exists=\(switchInstanceExists.rawValue)"
             + " switch_instance_hittable=\(switchInstanceHittable.rawValue)"
             + " avatar_exists=\(avatarExists.rawValue)"
             + " avatar_hittable=\(avatarHittable.rawValue)"
@@ -2538,7 +2543,11 @@ struct RehearsalAccountAndDataDiagnostic: Equatable {
             + " sheet_present=\(sheetPresent.rawValue)"
             + " keyboard_up=\(keyboardUp.rawValue)"
             + " orientation=\(orientation.rawValue)"
-            + " first_unmet=\(firstUnmet.rawValue)"
+            + " first_unmet=\(effectiveFirstUnmet.rawValue)"
+    }
+
+    var suffix: String {
+        suffix(forcingUnknownFirstUnmet: false)
     }
 }
 
@@ -2614,7 +2623,7 @@ enum RehearsalRecordFormatter {
         } else if step == .accountAndData, result == .failed {
             let issueSuffix = (detail == .testIssue ? stepIssue?.suffix : nil) ?? ""
             let effectiveAccountDiag = accountAndDataDiagnostic ?? .allUnknown
-            suffix = issueSuffix + effectiveAccountDiag.suffix
+            suffix = issueSuffix + effectiveAccountDiag.suffix(forcingUnknownFirstUnmet: detail == .testIssue)
         } else if step != .openInstance, result == .failed, detail == .testIssue {
             let issueSuffix = stepIssue?.suffix ?? ""
             let bubbleSuffix = (step == .agentReply ? agentBubble.map { " agent_bubble=\($0.rawValue)" } : nil) ?? ""

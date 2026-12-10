@@ -2027,6 +2027,9 @@ struct RehearsalStepContractFixture {
                 orientation: .portrait,
                 firstUnmet: .entry
             ), nil),
+            // Late `test_issue` promotion with an already-captured known-stage snapshot:
+            // preserves all 14 independently observed fields while forcing `first_unmet=unknown`.
+            (.testIssue, 16_850, defaultPreSheetSwitchAccountDiag, 1),
             // `test_issue` with nil diagnostic -> `allUnknown` fallback (`first_unmet=unknown`).
             (.testIssue, RehearsalRecordFormatter.maxMilliseconds, nil, 1),
         ]

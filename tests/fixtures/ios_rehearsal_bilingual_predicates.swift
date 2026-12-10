@@ -1576,6 +1576,14 @@ struct RehearsalBilingualPredicatesFixture {
             acctFailLine == "[rehearsal] step=account_and_data result=failed ms=16800 detail=not_hittable switch_instance_exists=true switch_instance_hittable=false avatar_exists=true avatar_hittable=true account_sheet_open=false entry_exists=true entry_hittable=false entry_enabled=true entry_in_window=false window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=switch_instance issues_before=1",
             acctFailLine
         )
+        let acctPromotedTestIssue = RehearsalRecordFormatter.formatRecord(
+            step: .accountAndData, result: .failed, ms: 16_850, detail: .testIssue,
+            accountAndDataDiagnostic: acctFailDiag, stepIssue: defaultStepDiag, issuesBefore: 1
+        )
+        precondition(
+            acctPromotedTestIssue.contains(" issue_first_phase=step_body switch_instance_exists=true switch_instance_hittable=false avatar_exists=true avatar_hittable=true account_sheet_open=false entry_exists=true entry_hittable=false entry_enabled=true entry_in_window=false window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=unknown issues_before=1"),
+            acctPromotedTestIssue
+        )
         let acctFallbackTestIssue = RehearsalRecordFormatter.formatRecord(
             step: .accountAndData, result: .failed, ms: 10, detail: .testIssue,
             accountAndDataDiagnostic: nil, stepIssue: defaultStepDiag, issuesBefore: 1
