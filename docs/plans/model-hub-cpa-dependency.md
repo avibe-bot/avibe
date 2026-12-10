@@ -71,9 +71,10 @@ plus the Content Profile fork commits and scoped aggregate tool-replay fix),
 built with Go 1.26.10 for macOS, Linux and Windows on x64 and arm64. The
 packaged manifest is an exact copy of the
 [candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.20-2/model-hub-engine-manifest.json).
-The seven-patch build series reuses six patches from
-`patches/model-hub-cpa-v8.1.12/` and ports the Claude retry-header patch under
-`patches/model-hub-cpa-v8.1.20/claude-retry-headers-on-error-responses.patch`;
+The seven-patch build series reuses the first six patches of the previous pin
+(five from `patches/model-hub-cpa-v8.1.2/` and the OAuth callback forwarder
+from `patches/model-hub-cpa-v8.1.12/`) and ports the Claude retry-header patch
+under `patches/model-hub-cpa-v8.1.20/claude-retry-headers-on-error-responses.patch`;
 the Gemini Antigravity tool schema and CLI/AGY content-profile changes live in
 the fork source. Reverting the pin and its frozen contract restores the
 previous engine target in subsequent Avibe builds; it does not alter already
