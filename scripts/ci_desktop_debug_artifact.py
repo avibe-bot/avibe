@@ -25,7 +25,7 @@ REUSABLE_WORKFLOW_RELPATH = '.github/workflows/desktop-shell.yml'
 MASTER_BRANCH = 'master'
 MASTER_REF = 'refs/heads/master'
 UPLOAD_STEP_NAME = 'Upload trusted desktop debug dependency artifact'
-ARCHIVE_MEMBER_NAME = 'desktop-debug-deps.tar.gz'
+ARCHIVE_MEMBER_NAME = 'desktop-debug-deps.tar.xz'
 
 PRODUCER_JOBS: dict[str, tuple[str, str]] = {
     'macOS-ARM64': ('desktop-shell / macos-26', 'macos-26'),
@@ -55,13 +55,14 @@ FRESH_SECONDS = 86400
 MIN_EXPIRY_MARGIN_SECONDS = 3600
 CLOCK_SKEW_SECONDS = 60
 STEP_TIMESTAMP_SKEW_SECONDS = 10
-# Measured 171-crate macOS (~108 MB) and 157-crate Windows (~118 MB) bundles
-# exceed the original 100 MB cap; keep upload slightly under ARTIFACT_MAX_BYTES
-# so actions/upload-artifact's ZIP_STORED wrapper never pushes an admitted upload
-# past the download verification cap.
+# Full macOS and Windows debug dependency closures (~1.0-1.4 GB uncompressed)
+# compress via `.tar.xz` to ~130-170 MB; keep upload slightly under
+# ARTIFACT_MAX_BYTES so actions/upload-artifact's ZIP_STORED wrapper never
+# pushes an admitted upload past the download verification cap while enforcing
+# a strict 10x tar-bomb expansion ceiling.
 ARCHIVE_MAX_BYTES = 199_000_000
 ARTIFACT_MAX_BYTES = 200_000_000
-ARCHIVE_MAX_UNCOMPRESSED_BYTES = 1_200_000_000
+ARCHIVE_MAX_UNCOMPRESSED_BYTES = 2_000_000_000
 ARTIFACT_LIST_PER_PAGE = 100
 MAX_RUN_CHECKS = 5
 MAX_JOB_PAGES = 5
@@ -577,31 +578,57 @@ def _normalize_debug_member_path(name: str) -> str:
     return pure.as_posix()
 
 
-def _validate_tar_gz(archive: Path) -> int:
-    """Validate that archive is a safe gzip tar under debug/ (regular files, dirs, and in-tree hard links)."""
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _validate_and_extract_tar_xz(archive: Path, *, stage_dir: Path | None = None) -> int:
+    """Validate that archive is a safe xz tar under debug/ (and optionally stage in one pass)."""
     total_uncompressed = 0
     regular_files = 0
     seen_regular_paths: set[str] = set()
-    with tarfile.open(archive, 'r:gz') as tar:
-        for member in tar.getmembers():
-            if not (member.isreg() or member.isdir() or member.islnk()):
-                raise ValueError(f'Unsafe tar member type for {member.name!r}')
-            member_path = _normalize_debug_member_path(member.name)
-            if member.isreg():
-                if member.size < 0:
-                    raise ValueError(f'Negative tar member size: {member.name!r}')
-                total_uncompressed += member.size
-                if total_uncompressed > ARCHIVE_MAX_UNCOMPRESSED_BYTES:
-                    raise ValueError('Uncompressed tar payload exceeds safety limit')
-                seen_regular_paths.add(member_path)
-                regular_files += 1
-            elif member.islnk():
-                target_path = _normalize_debug_member_path(member.linkname)
-                if target_path == member_path or target_path not in seen_regular_paths:
-                    raise ValueError(f'Unsafe tar hard link {member.name!r} -> {member.linkname!r}')
-                regular_files += 1
-    if regular_files == 0:
-        raise ValueError('Archive contains no regular files under debug/')
+    stage_tmp: Path | None = None
+    if stage_dir is not None:
+        stage_dir.parent.mkdir(parents=True, exist_ok=True)
+        stage_tmp = Path(tempfile.mkdtemp(prefix='desktop-debug-stage-', dir=stage_dir.parent))
+    try:
+        with tarfile.open(archive, 'r:xz') as tar:
+            for member in tar:
+                if not (member.isreg() or member.isdir() or member.islnk()):
+                    raise ValueError(f'Unsafe tar member type for {member.name!r}')
+                member_path = _normalize_debug_member_path(member.name)
+                if member.isreg():
+                    if member.size < 0:
+                        raise ValueError(f'Negative tar member size: {member.name!r}')
+                    total_uncompressed += member.size
+                    if total_uncompressed > ARCHIVE_MAX_UNCOMPRESSED_BYTES:
+                        raise ValueError('Uncompressed tar payload exceeds safety limit')
+                    seen_regular_paths.add(member_path)
+                    regular_files += 1
+                elif member.islnk():
+                    target_path = _normalize_debug_member_path(member.linkname)
+                    if target_path == member_path or target_path not in seen_regular_paths:
+                        raise ValueError(f'Unsafe tar hard link {member.name!r} -> {member.linkname!r}')
+                    regular_files += 1
+                if stage_tmp is not None:
+                    tar.extract(member, path=stage_tmp, filter='data')
+                    if member.isdir() and os.name != 'nt':
+                        os.chmod(stage_tmp / member_path, (member.mode | 0o700) & 0o755)
+        if regular_files == 0:
+            raise ValueError('Archive contains no regular files under debug/')
+        if stage_tmp is not None:
+            if not (stage_tmp / 'debug').is_dir():
+                raise ValueError('Archive did not produce debug/ directory')
+            assert stage_dir is not None
+            _remove_path(stage_dir)
+            stage_tmp.replace(stage_dir)
+            stage_tmp = None
+    finally:
+        if stage_tmp is not None:
+            shutil.rmtree(stage_tmp, ignore_errors=True)
     return regular_files
 
 
@@ -611,13 +638,19 @@ def unpack_verified_artifact(
     output_archive: Path,
     expected_digest: str,
     expected_size: int,
+    stage_dir: Path | None = None,
 ) -> tuple[int, int]:
-    """Verify downloaded artifact zip digest & layout, then atomically place output_archive.
+    """Verify downloaded artifact zip digest & layout, then place output_archive or stage_dir.
+
+    When `stage_dir` is provided, the verified `.tar.xz` stream is validated and
+    extracted in a single pass into `stage_dir` (and the temporary `.tar.xz` is
+    removed), avoiding a second full decompression during staging.
 
     Returns (archive_bytes, tar_file_count).
     """
-    if output_archive.exists() or output_archive.is_symlink():
-        output_archive.unlink()
+    _remove_path(output_archive)
+    if stage_dir is not None:
+        _remove_path(stage_dir)
 
     if not _DIGEST_RE.fullmatch(expected_digest):
         raise ValueError(f'Invalid expected digest: {expected_digest!r}')
@@ -641,7 +674,7 @@ def unpack_verified_artifact(
         raise ValueError(f'Downloaded zip digest mismatch: actual={actual_digest} expected={expected_digest}')
 
     output_archive.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix='desktop-debug-deps-', suffix='.tar.gz', dir=output_archive.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix='desktop-debug-deps-', suffix='.tar.xz', dir=output_archive.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, 'wb') as dst, zipfile.ZipFile(zip_path, 'r') as zf:
@@ -667,15 +700,21 @@ def unpack_verified_artifact(
             if written != info.file_size:
                 raise ValueError(f'Truncated zip member: wrote={written} expected={info.file_size}')
 
-        file_count = _validate_tar_gz(tmp_path)
-        tmp_path.replace(output_archive)
+        archive_bytes = tmp_path.stat().st_size
+        file_count = _validate_and_extract_tar_xz(tmp_path, stage_dir=stage_dir)
+        if stage_dir is None:
+            tmp_path.replace(output_archive)
+        else:
+            tmp_path.unlink(missing_ok=True)
     except Exception:
         tmp_path.unlink(missing_ok=True)
+        if stage_dir is not None:
+            _remove_path(stage_dir)
         raise
     finally:
         shutil.rmtree(download_dir, ignore_errors=True)
 
-    return output_archive.stat().st_size, file_count
+    return archive_bytes, file_count
 
 
 def _write_outputs(path: str | None, pairs: dict[str, str]) -> None:
@@ -758,11 +797,14 @@ def _cmd_unpack() -> int:
     size_raw = os.environ['EXPECTED_SIZE']
     if not _RUN_ID_RE.fullmatch(size_raw):
         raise SystemExit(f'Invalid EXPECTED_SIZE: {size_raw!r}')
+    raw_stage_dir = os.environ.get('STAGE_DIR', '').strip()
+    stage_dir = Path(raw_stage_dir) if raw_stage_dir else None
     archive_bytes, file_count = unpack_verified_artifact(
         download_dir=Path(os.environ['DOWNLOAD_DIR']),
         output_archive=Path(os.environ['OUTPUT_ARCHIVE']),
         expected_digest=os.environ['EXPECTED_DIGEST'],
         expected_size=int(size_raw),
+        stage_dir=stage_dir,
     )
     _write_outputs(os.environ.get('GITHUB_OUTPUT'), {
         'ready': 'true',

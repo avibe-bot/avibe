@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import lzma
 import os
 from pathlib import Path
 import re
@@ -212,7 +213,7 @@ def test_desktop_shell_artifact_wiring_and_permissions_contract():
     assert upload['uses'] == 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
     assert upload['with'] == {
         'name': '${{ steps.cargo-key.outputs.key }}',
-        'path': '${{ runner.temp }}/desktop-debug-deps.tar.gz',
+        'path': '${{ runner.temp }}/desktop-debug-deps.tar.xz',
         'retention-days': mod.ARTIFACT_RETENTION_DAYS,
         'compression-level': 0,
         'if-no-files-found': 'error',
@@ -602,13 +603,13 @@ def test_pull_request_cli_reads_verified_master_xcode27_artifact_and_refuses_cac
 
     # CLI pull_request unpack succeeds for verified download.
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+    with tarfile.open(fileobj=buf, mode='w:xz') as tar:
         info = tarfile.TarInfo('debug/deps/liba.rlib')
         info.size = 8
         tar.addfile(info, io.BytesIO(b'!<arch>\n'))
     dl_dir, digest, size = _build_real_zip(tmp_path, buf.getvalue())
     unpack_out = tmp_path / 'unpack-output'
-    staged = tmp_path / 'staged.tar.gz'
+    staged = tmp_path / 'staged.tar.xz'
     monkeypatch.setenv('DOWNLOAD_DIR', str(dl_dir))
     monkeypatch.setenv('OUTPUT_ARCHIVE', str(staged))
     monkeypatch.setenv('EXPECTED_DIGEST', digest)
@@ -658,8 +659,9 @@ def _build_real_zip(tmp_path: Path, tar_bytes: bytes, *, zip_members: dict[str, 
     return dl_dir, 'sha256:' + hashlib.sha256(raw).hexdigest(), len(raw)
 
 
+@pytest.mark.parametrize('stage_mode', ['single_pass_stage', 'archive'])
 @pytest.mark.parametrize('layout', ['unit', 'legacy_hardlink'])
-def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, monkeypatch, layout):
+def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, monkeypatch, layout, stage_mode):
     workflow = yaml.safe_load((ROOT / '.github/workflows/desktop-shell.yml').read_text(encoding='utf-8'))
     job = workflow['jobs']['shell']
     steps = {s['id']: s for s in job['steps'] if 'id' in s}
@@ -752,9 +754,9 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
     assert res.returncode == 0, res.stderr
     assert out_file.read_text(encoding='utf-8').splitlines() == ['artifact_fits=true']
 
-    produced_path = tmp_path / 'desktop-debug-deps.tar.gz'
+    produced_path = tmp_path / 'desktop-debug-deps.tar.xz'
     if layout == 'legacy_hardlink':
-        with tarfile.open(produced_path, 'r:gz') as tar:
+        with tarfile.open(produced_path, 'r:xz') as tar:
             assert any(member.islnk() for member in tar.getmembers()), 'Expected tar to encode Cargo hardlink as LNKTYPE'
     produced_tar = produced_path.read_bytes()
 
@@ -775,16 +777,23 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
 
     dl_dir, expected_digest, expected_size = _build_real_zip(tmp_path, produced_tar)
 
-    staged_archive = tmp_path / 'verified/desktop-debug-deps.tar.gz'
+    staged_archive = tmp_path / 'verified/desktop-debug-deps.tar.xz'
+    stage_dir = (tmp_path / 'verified/desktop-debug-staged') if stage_mode == 'single_pass_stage' else None
     archive_bytes, file_count = mod.unpack_verified_artifact(
         download_dir=dl_dir,
         output_archive=staged_archive,
         expected_digest=expected_digest,
         expected_size=expected_size,
+        stage_dir=stage_dir,
     )
     assert archive_bytes == len(produced_tar)
     assert file_count == len(expected)
     assert not dl_dir.exists()
+    if stage_mode == 'single_pass_stage':
+        assert stage_dir is not None and (stage_dir / 'debug').is_dir()
+        assert not staged_archive.exists()
+    else:
+        assert staged_archive.is_file()
 
     monkeypatch.chdir(consumer / cwd)
     monkeypatch.setenv('RUNNER_TEMP', str(staged_archive.parent))
@@ -816,9 +825,9 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
 def test_unpack_rejects_tampered_or_unsafe_downloads_and_clears_stale_archive(tmp_path, mode):
     buf = io.BytesIO()
     if mode == 'tar_corrupt':
-        buf.write(b'not-a-valid-gzip-tar')
+        buf.write(b'not-a-valid-xz-tar')
     else:
-        with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        with tarfile.open(fileobj=buf, mode='w:xz') as tar:
             if mode == 'tar_escape_parent':
                 info = tarfile.TarInfo('debug/../../evil.txt')
                 info.size = 1
@@ -874,7 +883,7 @@ def test_unpack_rejects_tampered_or_unsafe_downloads_and_clears_stale_archive(tm
     if mode == 'extra_zip_entry':
         zip_members = {mod.ARCHIVE_MEMBER_NAME: tar_bytes, 'extra.txt': b'nope'}
     elif mode == 'wrong_zip_member_name':
-        zip_members = {'other.tar.gz': tar_bytes}
+        zip_members = {'other.tar.xz': tar_bytes}
     elif mode == 'zip_symlink':
         symlink_member = True
 
@@ -884,17 +893,22 @@ def test_unpack_rejects_tampered_or_unsafe_downloads_and_clears_stale_archive(tm
     elif mode == 'size_mismatch':
         size += 1
 
-    output_archive = tmp_path / 'desktop-debug-deps.tar.gz'
+    output_archive = tmp_path / 'desktop-debug-deps.tar.xz'
     output_archive.write_bytes(b'stale-previous-archive')
+    stale_stage = tmp_path / 'desktop-debug-staged'
+    (stale_stage / 'debug').mkdir(parents=True)
+    (stale_stage / 'debug/stale.rlib').write_bytes(b'stale')
 
-    with pytest.raises((ValueError, tarfile.TarError, zipfile.BadZipFile, EOFError)):
+    with pytest.raises((ValueError, tarfile.TarError, zipfile.BadZipFile, EOFError, lzma.LZMAError)):
         mod.unpack_verified_artifact(
             download_dir=dl_dir,
             output_archive=output_archive,
             expected_digest=digest,
             expected_size=size,
+            stage_dir=stale_stage,
         )
     assert not output_archive.exists()
+    assert not stale_stage.exists()
 
 
 def test_gh_api_json_forces_utf8_and_wraps_decode_errors(monkeypatch):
@@ -1090,7 +1104,7 @@ def _run_cargo_size_branch(
         'cargo_calls': cargo_log.read_text(encoding='utf-8').splitlines() if cargo_log.exists() else [],
         'outputs': out_file.read_text(encoding='utf-8').splitlines() if out_file.exists() else [],
         'summary': summary.read_text(encoding='utf-8') if summary.exists() else '',
-        'archive_exists': (tmp_path / 'desktop-debug-deps.tar.gz').exists(),
+        'archive_exists': (tmp_path / 'desktop-debug-deps.tar.xz').exists(),
     }
 
 
