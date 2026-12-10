@@ -632,7 +632,7 @@ jobs:
     if: needs.changes.outputs.ui_browser_targeted_mode == 'run'
     name: ui-browser-targeted
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     # Match ui-browser-checks: preinstalled Chromium/WebKit and Linux fonts
     # matching ui/package-lock.json, with zero runtime apt/playwright install.
     container:

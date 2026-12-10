@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 MAX_SELECTED_SPECS = 6
 MAX_EST_SPEC_BUDGET_SEC = 420
+MAX_P1_EST_SPEC_BUDGET_SEC = 540
 MAX_FIXTURE_GROUP_FANOUT = 3
 
 SAFE_SPEC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.spec\.ts$")
@@ -866,16 +867,6 @@ def _build_runtime_forward_graph(ui_root: Path, all_files: set[str]) -> dict[str
                 resolved = _resolve_specifier(rel, spec, all_files, aliases)
                 if resolved:
                     deps.add(resolved)
-                elif spec.endswith(".css"):
-                    clean = spec.split("?", 1)[0]
-                    if clean.startswith("."):
-                        cand = posixpath.normpath(posixpath.join(posixpath.dirname(rel), clean))
-                        if cand in all_files:
-                            deps.add(cand)
-                    elif clean.startswith("@/"):
-                        cand = posixpath.normpath("src/" + clean[2:])
-                        if cand in all_files:
-                            deps.add(cand)
             fwd[rel] = deps
     return fwd
 
@@ -948,19 +939,65 @@ def _prefix_matches(path: str, prefix: str) -> bool:
     return False
 
 
-def _fixture_file_specs(path: str) -> list[tuple[str, str]]:
+def _fixture_file_specs(path: str, repo_root: Path) -> list[tuple[str, str]]:
     specs: list[tuple[str, str]] = []
     for group in FIXTURE_GROUPS:
         if path in group.fixture_files:
             specs.extend(group.specs)
-    return specs
+    if specs:
+        return specs
+    match = re.fullmatch(r"ui/e2e/([^/]+)/([^/]+)", path)
+    if not match:
+        return []
+    suite, filename = match.group(1), match.group(2)
+    if suite not in SUITE_CONFIGS or filename.endswith(".spec.ts"):
+        return []
+    if filename.endswith((".tsx", ".ts", ".html", ".css")):
+        return _suite_config_specs(suite, repo_root)
+    return []
 
 
-def _suite_config_specs(suite: str) -> list[tuple[str, str]]:
+def _suite_config_specs(suite: str, repo_root: Path) -> list[tuple[str, str]]:
+    if suite not in SUITE_CONFIGS:
+        return []
+    seen: set[tuple[str, str]] = set()
     specs: list[tuple[str, str]] = []
+
+    def append(pair: tuple[str, str]) -> None:
+        if pair not in seen:
+            seen.add(pair)
+            specs.append(pair)
+
     for group in FIXTURE_GROUPS:
         if group.suite == suite:
-            specs.extend(group.specs)
+            for pair in group.specs:
+                append(pair)
+
+    for rule_specs, _ in EXPLICIT_COMPONENT_RULES:
+        for pair in rule_specs:
+            if pair[0] == suite:
+                append(pair)
+
+    if suite == "workbench-general-build":
+        for spec_name in sorted(WORKBENCH_BUILD_SPECS):
+            append((suite, spec_name))
+
+    if not specs:
+        cfg = SUITE_CONFIGS[suite]
+        suite_dir = repo_root / "ui" / "e2e" / cfg.spec_dir
+        if suite_dir.is_dir():
+            for entry in sorted(suite_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                name = entry.name
+                if not is_safe_spec_filename(name):
+                    continue
+                if suite == "workbench-general" and (
+                    name in WORKBENCH_BUILD_SPECS or name in WORKBENCH_IGNORED_DIRECT_SPECS
+                ):
+                    continue
+                append((suite, name))
+
     return specs
 
 
@@ -1029,8 +1066,8 @@ def select_ui_browser_specs_for_paths(
             add(suite, spec_name, 1, f"direct-spec:{path}")
             continue
 
-        # Layer 1b: Direct E2E fixture file edit.
-        fixture_specs = _fixture_file_specs(path)
+        # Layer 1b: Direct E2E fixture/helper file edit.
+        fixture_specs = _fixture_file_specs(path, repo_root)
         if fixture_specs:
             for suite, spec_name in fixture_specs:
                 add(suite, spec_name, 1, f"direct-fixture:{path}")
@@ -1040,7 +1077,7 @@ def select_ui_browser_specs_for_paths(
         cfg_match = re.fullmatch(r"ui/playwright\.([^./]+)\.config\.ts", path)
         if cfg_match:
             suite = cfg_match.group(1)
-            for s, spec_name in _suite_config_specs(suite):
+            for s, spec_name in _suite_config_specs(suite, repo_root):
                 add(s, spec_name, 1, f"direct-config:{path}")
             continue
 
@@ -1070,9 +1107,11 @@ def select_ui_browser_specs_for_paths(
         if len(selected) >= MAX_SELECTED_SPECS:
             break
         est = SPEC_EST_SEC.get((suite, spec), DEFAULT_SPEC_SEC)
-        # Always include priority 1 (direct edits) and the very first selected spec;
-        # enforce time budget cap for additional lower-priority specs.
-        if selected and priority > 1 and (used_sec + est > MAX_EST_SPEC_BUDGET_SEC):
+        # Always include the very first selected spec; enforce time budget caps
+        # on additional specs (including multi-spec P1 direct edits) so a single
+        # runner never deterministically self-timeouts fast-gate.
+        budget = MAX_P1_EST_SPEC_BUDGET_SEC if priority == 1 else MAX_EST_SPEC_BUDGET_SEC
+        if selected and (used_sec + est > budget):
             continue
         selected.append(
             SelectedBrowserSpec(
@@ -1103,7 +1142,7 @@ def select_ui_browser_tests(
     if scope is None:
         return UiBrowserTiaPlan(mode="skip", reason="no PR scope")
     paths = scope.verified_paths or (scope.paths if scope.routable else ())
-    if not scope.routable or not paths:
+    if not paths:
         return UiBrowserTiaPlan(mode="skip", reason="unroutable or empty PR scope")
 
     selected = select_ui_browser_specs_for_paths(
@@ -1162,7 +1201,8 @@ def run_selected_specs(
 
     for suite, specs in grouped.items():
         cfg = SUITE_CONFIGS[suite]
-        cmd = ["npx", "--no-install", "playwright", "test", "--config", cfg.config, *specs]
+        spec_args = [f"e2e/{cfg.spec_dir}/{spec}" for spec in specs]
+        cmd = ["npx", "--no-install", "playwright", "test", "--config", cfg.config, *spec_args]
         print(f"Running targeted browser suite={suite} config={cfg.config} specs={','.join(specs)}", flush=True)
         if dry_run:
             print("DRY_RUN:", " ".join(cmd), flush=True)

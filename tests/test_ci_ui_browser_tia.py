@@ -16,6 +16,7 @@ from scripts.ci_ui_browser_tia import (
     EXPLICIT_COMPONENT_RULES,
     FIXTURE_GROUPS,
     MAX_EST_SPEC_BUDGET_SEC,
+    MAX_P1_EST_SPEC_BUDGET_SEC,
     MAX_SELECTED_SPECS,
     SPEC_EST_SEC,
     SUITE_CONFIGS,
@@ -375,6 +376,50 @@ def test_direct_edits_dedup_and_non_pr_modes() -> None:
     assert select_ui_browser_tests(mode="MG_THIN", docs_only=False, scope=ui_scope, repo_root=ROOT).mode == "skip"
     assert select_ui_browser_tests(mode="PR", docs_only=True, scope=_scope("docs/a.md", docs_only=True), repo_root=ROOT).mode == "skip"
 
+    # Unroutable PR (e.g. executable mode change 100755) WITH verified_paths still runs targeted UI specs.
+    unroutable_with_verified = Scope(
+        docs_only=False,
+        reason="mode change",
+        windows_control_ipc=False,
+        browser="run",
+        browser_reason="",
+        platform="run",
+        platform_reason="",
+        paths=("scripts/helper.sh", "ui/src/components/VersionBadge.tsx"),
+        routable=False,
+        verified_paths=("scripts/helper.sh", "ui/src/components/VersionBadge.tsx"),
+        verified_checkout="b" * 40,
+    )
+    plan_verified = select_ui_browser_tests(
+        mode="PR",
+        docs_only=False,
+        scope=unroutable_with_verified,
+        repo_root=ROOT,
+    )
+    assert plan_verified.mode == "run"
+    assert ("workbench-general", "sidebar-floating.spec.ts") in {(s.suite, s.spec) for s in plan_verified.selected}
+
+    # Unroutable PR with empty verified_paths safely skips.
+    unroutable_empty = _scope("ui/src/components/VersionBadge.tsx", routable=False)
+    assert select_ui_browser_tests(mode="PR", docs_only=False, scope=unroutable_empty, repo_root=ROOT).mode == "skip"
+
+
+def test_every_allowlisted_playwright_config_and_session_dot_fixture_selects_at_least_one_spec() -> None:
+    for suite in SUITE_CONFIGS:
+        config_path = f"ui/playwright.{suite}.config.ts"
+        for checks_route in ("skip", "run"):
+            selected = select_ui_browser_specs_for_paths(
+                [config_path],
+                repo_root=ROOT,
+                ui_browser_checks_route=checks_route,
+            )
+            assert selected, f"{config_path} (ui-browser-checks={checks_route}) selected 0 specs"
+            assert all(item.suite == suite for item in selected), (suite, selected)
+
+    # Editing session-dot fixture directly also selects session-dot:dot.spec.ts.
+    sd = select_ui_browser_specs_for_paths(["ui/e2e/session-dot/fixture.tsx"], repo_root=ROOT)
+    assert [(s.suite, s.spec) for s in sd] == [("session-dot", "dot.spec.ts")]
+
 
 def test_priority_ordering_and_budget_caps() -> None:
     # Mix direct edit (priority 1) with many explicit/graph triggers; direct edit comes first and caps apply.
@@ -395,6 +440,20 @@ def test_priority_ordering_and_budget_caps() -> None:
     assert selected[0].priority == 1
     # Lower-priority additions respect MAX_EST_SPEC_BUDGET_SEC.
     assert sum(item.est_sec for item in selected) <= MAX_EST_SPEC_BUDGET_SEC
+
+    # Multi-spec P1 direct edits are also bounded by MAX_P1_EST_SPEC_BUDGET_SEC so they never self-timeout.
+    heavy_p1_paths = [
+        "ui/e2e/chat-scroll/motion.spec.ts",  # 310s
+        "ui/e2e/pdf-preview/preview.spec.ts",  # 157s
+        "ui/e2e/workbench-general/bots.spec.ts",  # 115s
+        "ui/e2e/workbench-general/geometry.spec.ts",  # 90s
+        "ui/e2e/chat-scroll/scroll.spec.ts",  # 95s
+        "ui/e2e/chat-scroll/unread.spec.ts",  # 75s
+    ]
+    p1_selected = select_ui_browser_specs_for_paths(heavy_p1_paths, repo_root=ROOT)
+    assert len(p1_selected) >= 2
+    assert len(p1_selected) <= MAX_SELECTED_SPECS
+    assert sum(item.est_sec for item in p1_selected) <= MAX_P1_EST_SPEC_BUDGET_SEC
 
 
 # ---------------------------------------------------------------------------
@@ -487,8 +546,8 @@ def test_runner_rejects_symlinked_spec_and_executes_grouped_valid_specs(
                 "test",
                 "--config",
                 "playwright.model-catalog.config.ts",
-                "gateway-layout.spec.ts",
-                "catalog.spec.ts",
+                "e2e/model-catalog/gateway-layout.spec.ts",
+                "e2e/model-catalog/catalog.spec.ts",
             ],
             str(ui_dir.resolve()),
         ),
@@ -500,7 +559,7 @@ def test_runner_rejects_symlinked_spec_and_executes_grouped_valid_specs(
                 "test",
                 "--config",
                 "playwright.workbench-general.config.ts",
-                "bots.spec.ts",
+                "e2e/workbench-general/bots.spec.ts",
             ],
             str(ui_dir.resolve()),
         ),
@@ -518,7 +577,10 @@ def test_runner_cli_works_in_isolated_python_mode() -> None:
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "DRY_RUN: npx --no-install playwright test --config playwright.model-catalog.config.ts gateway-layout.spec.ts" in res.stdout
+    assert (
+        "DRY_RUN: npx --no-install playwright test --config playwright.model-catalog.config.ts "
+        "e2e/model-catalog/gateway-layout.spec.ts"
+    ) in res.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +599,7 @@ def test_lint_workflow_ui_browser_targeted_contract_and_fast_gate_enforcement() 
     assert job["needs"] == "changes"
     assert job["if"] == "needs.changes.outputs.ui_browser_targeted_mode == 'run'"
     assert job["runs-on"] == "ubuntu-latest"
-    assert job["timeout-minutes"] <= 15
+    assert job["timeout-minutes"] == 15
     assert not job.get("continue-on-error")
     assert all(not step.get("continue-on-error") for step in job["steps"])
 
