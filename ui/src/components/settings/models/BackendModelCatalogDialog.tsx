@@ -604,8 +604,17 @@ export const BackendModelCatalogDialog: React.FC<{
    * sent, so `confirmed` is only ever a plan the server wrote about this exact
    * write — never one this dialog composed.
    */
+  const writableModel = (model: BackendModel): BackendModel => {
+    if (model.renameable === undefined) return model;
+    const { renameable: _readOnly, ...rest } = model;
+    return rest;
+  };
+
   const putBody = (baselineModels: BackendModel[], requested: BackendModel[], confirmed?: GuardPlan): BackendModelsPut => {
-    const body: BackendModelsPut = { baseline: baselineModels, models: requested };
+    const body: BackendModelsPut = {
+      baseline: baselineModels.map(writableModel),
+      models: requested.map(writableModel),
+    };
     if (confirmed) {
       body.force = true;
       body.would_remove_hops = [...confirmed.hops];

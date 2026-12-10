@@ -1802,4 +1802,88 @@ describe('BackendModelCatalogDialog', () => {
       expect.objectContaining({ id: 'gemini-3.8-flash-tiered', display_name: 'Tiered Updated', routeable: true }),
     ]);
   });
+
+  it('submits a fresh grouped family rename with the projected baseline and renames map keyed by family ID', async () => {
+    const user = userEvent.setup();
+    const groupedRow = model('gemini-4-hydrogen', {
+      display_name: null,
+      origin: 'provider',
+      supports_reasoning: true,
+      reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+      locked: false,
+      routeable: true,
+    });
+    const catalog = [groupedRow];
+    const renamedRow = { ...groupedRow, id: 'gemini-4-hydrogen-custom' };
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(agent(catalog));
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue(offered());
+    const putAgentModels = vi.spyOn(modelsApi, 'putAgentModels').mockResolvedValue(agent([renamedRow]));
+    const { onSaved } = renderDialog();
+
+    await user.click(await screen.findByRole('button', { name: 'Edit gemini-4-hydrogen' }));
+    const editor = within(await screen.findByRole('dialog', { name: 'Edit model' }));
+    await user.clear(editor.getByLabelText('Model ID'));
+    await user.type(editor.getByLabelText('Model ID'), 'gemini-4-hydrogen-custom');
+    await user.click(editor.getByRole('button', { name: 'Save model' }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(putAgentModels).toHaveBeenCalledWith('claude', {
+      baseline: catalog,
+      models: [renamedRow],
+      renames: { 'gemini-4-hydrogen': 'gemini-4-hydrogen-custom' },
+    });
+  });
+
+  it('keeps Model ID immutable when renameable is false while allowing other edits and removal, without echoing read-only renameable on PUT', async () => {
+    const user = userEvent.setup();
+    const baseRow = model('gemini-4-hydrogen', {
+      display_name: null,
+      origin: 'provider',
+      supports_reasoning: true,
+      reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+      locked: false,
+      routeable: true,
+    });
+    const ambiguousRow = { ...baseRow, renameable: false };
+    const updatedRow = { ...baseRow, display_name: 'Hydrogen Custom' };
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(agent([ambiguousRow]));
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue(offered());
+    const putAgentModels = vi.spyOn(modelsApi, 'putAgentModels')
+      .mockResolvedValueOnce(agent([{ ...updatedRow, renameable: false }]))
+      .mockResolvedValueOnce(agent([]));
+    const { onSaved } = renderDialog();
+
+    await user.click(await screen.findByRole('button', { name: 'Edit gemini-4-hydrogen' }));
+    const editor = within(await screen.findByRole('dialog', { name: 'Edit model' }));
+    const idInput = editor.getByLabelText('Model ID') as HTMLInputElement;
+    expect(idInput.disabled).toBe(true);
+    expect(idInput.readOnly).toBe(true);
+
+    // Other metadata remains editable and saves cleanly without renames or read-only renameable.
+    await user.type(editor.getByLabelText('Display name'), 'Hydrogen Custom');
+    await user.click(editor.getByRole('button', { name: 'Save model' }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(putAgentModels.mock.calls[0]).toEqual([
+      'claude',
+      {
+        baseline: [baseRow],
+        models: [updatedRow],
+      },
+    ]);
+
+    // Removal of the ambiguous grouped row remains available as before (and also omits read-only renameable).
+    await user.click(screen.getByRole('button', { name: 'Remove Hydrogen Custom' }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(2));
+    expect(putAgentModels.mock.calls[1]).toEqual([
+      'claude',
+      {
+        baseline: [baseRow],
+        models: [],
+      },
+    ]);
+  });
 });

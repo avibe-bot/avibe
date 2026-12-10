@@ -118,4 +118,43 @@ describe("routeChainDraft", () => {
       { source_id: "missing", model_id: "stale-2" },
     ]);
   });
+
+  it("uses explicit test_models transport inventory for grouped subscription Sources, rejects display-only family IDs, and honors empty test_models", () => {
+    const groupedSub: Source = {
+      ...source("src_a", ["gemini-4-hydrogen"]),
+      kind: "subscription",
+      vendor: "gemini",
+      protocol: "openai_chat",
+      test_models: [
+        { id: "opaque-member-x7", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null },
+        { id: "opaque-member-y9", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null },
+        { id: "opaque-member-retired", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null, retired: true },
+      ],
+    };
+
+    // Offers only active exact transport targets, never the grouped display row or retired members.
+    expect(routeCandidates(agent, [groupedSub], []).map(({ hop }) => hop)).toEqual([
+      { source_id: "src_a", model_id: "opaque-member-x7" },
+      { source_id: "src_a", model_id: "opaque-member-y9" },
+    ]);
+
+    // Excludes already-drafted exact targets while keeping remaining exact targets selectable.
+    const savedExact: RouteHop = { source_id: "src_a", model_id: "opaque-member-x7" };
+    expect(routeCandidates(agent, [groupedSub], [savedExact]).map(({ hop }) => hop)).toEqual([
+      { source_id: "src_a", model_id: "opaque-member-y9" },
+    ]);
+
+    // Validates new/changed hops strictly against exact transport inventory (no display-only authorization).
+    expect(validateRouteDraft(agent, [groupedSub], [], [savedExact]).valid).toBe(true);
+    expect(validateRouteDraft(agent, [groupedSub], [], [{ source_id: "src_a", model_id: "gemini-4-hydrogen" }]).valid).toBe(false);
+    expect(validateRouteDraft(agent, [groupedSub], [], [{ source_id: "src_a", model_id: "opaque-member-retired" }]).valid).toBe(false);
+
+    // Explicit empty test_models means no selectable or admissible new targets (never falls back to grouped source.models),
+    // while an unchanged saved exact target remains editable/preserved.
+    const emptyTransportSub: Source = { ...groupedSub, test_models: [] };
+    expect(routeCandidates(agent, [emptyTransportSub], [])).toEqual([]);
+    expect(validateRouteDraft(agent, [emptyTransportSub], [], [{ source_id: "src_a", model_id: "gemini-4-hydrogen" }]).valid).toBe(false);
+    expect(validateRouteDraft(agent, [emptyTransportSub], [], [savedExact]).valid).toBe(false);
+    expect(validateRouteDraft(agent, [emptyTransportSub], [savedExact], [savedExact]).valid).toBe(true);
+  });
 });

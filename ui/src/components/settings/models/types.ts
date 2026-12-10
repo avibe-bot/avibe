@@ -239,6 +239,10 @@ export type BackendModel = {
   /** Server-derived: false only for a backend-owned selector such as Claude
    *  Code's `Default`, which never names a Route key. */
   routeable: boolean;
+  /** Server-derived, read-only: `false` only when multiple distinct stored
+   *  catalog identities collapsed into this projected row, making its ID
+   *  immutable while other edits and removal remain allowed. Never written back. */
+  renameable?: boolean;
 };
 
 /**

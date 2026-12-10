@@ -172,6 +172,7 @@ export const BackendModelEditorDialog: React.FC<{
 }> = ({ open, backend, model, seedId, draftSeed, takenIds, reservedIds, effortSuggestions, busy = false, ownRoute = false, readListedIds, savedId, onCancel, onCommit }) => {
   const { t } = useTranslation();
   const creating = model === null;
+  const idImmutable = !creating && model.renameable === false;
   const [draft, setDraft] = React.useState<BackendModel>(() => model ?? blankBackendModel());
   /** Held as text, like the token fields: the schema's name is a non-empty
    *  string or null, and only `commit` gets to decide which an empty box is. */
@@ -434,6 +435,7 @@ export const BackendModelEditorDialog: React.FC<{
     if (!valid) return;
     onCommit({
       ...resolved,
+      id: idImmutable && model ? model.id : resolved.id,
       // An empty box is 「no name」, not an empty name: the schema takes null and
       // the list falls back to the id.
       display_name: nameText.trim() || null,
@@ -483,10 +485,15 @@ export const BackendModelEditorDialog: React.FC<{
                 <Input
                   id={id}
                   value={draft.id}
+                  readOnly={idImmutable}
+                  disabled={idImmutable}
                   aria-invalid={Boolean(idHint)}
                   spellCheck={false}
                   autoComplete="off"
-                  onChange={(event) => patch({ id: event.target.value })}
+                  onChange={(event) => {
+                    if (idImmutable) return;
+                    patch({ id: event.target.value });
+                  }}
                   placeholder={t('settings.models.gateway.modelEditor.id.placeholder') as string}
                   className="model-hub-model-control w-full font-mono text-[12.5px]"
                 />

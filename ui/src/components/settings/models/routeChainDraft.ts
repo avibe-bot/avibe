@@ -6,7 +6,15 @@ import type {
   RouteHop,
   ManualRouteOverride,
   Source,
+  SuppliedModel,
 } from "./types";
+
+/** Exact registered transport rows for routing and probing. Falls back to
+ *  `source.models` only when `test_models` is absent; an explicit empty array
+ *  means no transport targets are available. */
+export const sourceTransportModels = (source: Source): readonly SuppliedModel[] => (
+  Array.isArray(source.test_models) ? source.test_models : source.models
+);
 
 export type RouteCandidate = {
   hop: RouteHop;
@@ -34,7 +42,7 @@ export function routeCandidates(
   );
   return eligibleSources(sources, agent)
     .flatMap((source) =>
-      source.models
+      sourceTransportModels(source)
         .filter((model) => model.retired !== true)
         .map((model) => ({
           source,
@@ -73,11 +81,12 @@ export function validateRouteDraft(
   const allInvalidIndexes = draft.flatMap((hop, index) => {
     const key = identity(hop);
     const source = available.get(hop.source_id);
+    const transportModels = source ? sourceTransportModels(source) : [];
     const admitted = source && hop.model_id.trim().length > 0
       && hop.model_id === hop.model_id.trim()
       && source.protocol !== 'search'
-      && (source.kind === 'api_key' || source.models.some((model) => model.id === hop.model_id))
-      && !source.models.some((model) => model.id === hop.model_id && model.retired === true);
+      && (source.kind === 'api_key' || transportModels.some((model) => model.id === hop.model_id))
+      && !transportModels.some((model) => model.id === hop.model_id && model.retired === true);
     return counts.get(key)! > 1 || (!unchanged.has(key) && !admitted)
       ? [index]
       : [];

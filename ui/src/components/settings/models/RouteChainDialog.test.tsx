@@ -1528,4 +1528,172 @@ describe("RouteChainDialog", () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("offers and saves exact transport members from test_models instead of grouped source.models display rows", async () => {
+    const user = userEvent.setup();
+    const groupedSource: Source = {
+      ...sources[0],
+      id: "src_gemini",
+      kind: "subscription",
+      vendor: "gemini",
+      display_name: "Gemini",
+      protocol: "openai_chat",
+      models: [
+        {
+          id: "gemini-4-hydrogen",
+          display_name: "Gemini 4 Hydrogen",
+          origin: "discovered",
+          reasoning_efforts: ["low", "medium", "high", "xhigh"],
+          reasoning_efforts_source: "upstream",
+        },
+      ],
+      test_models: [
+        { id: "opaque-member-x7", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null },
+        { id: "opaque-member-y9", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null },
+        { id: "opaque-member-retired", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null, retired: true },
+      ],
+    };
+    const geminiAgent: AgentSupply = {
+      ...agent,
+      sources: {
+        order: ["src_gemini"],
+        eligibility: [{ source_id: "src_gemini", eligible: true }],
+      },
+    };
+    const savedExactChain: AgentChain = {
+      ...chain,
+      model_id: "gemini-4-hydrogen",
+      route_origin: "manual",
+      manual_override: { hops: [{ source_id: "src_gemini", model_id: "opaque-member-x7" }] },
+      chain: [
+        {
+          ...chain.chain[0],
+          source_id: "src_gemini",
+          model_id: "opaque-member-x7",
+        },
+      ],
+      current: { source_id: "src_gemini", model_id: "opaque-member-x7" },
+    };
+    const updatedChain: AgentChain = {
+      ...savedExactChain,
+      manual_override: {
+        hops: [
+          { source_id: "src_gemini", model_id: "opaque-member-x7" },
+          { source_id: "src_gemini", model_id: "opaque-member-y9" },
+        ],
+      },
+      chain: [
+        savedExactChain.chain[0],
+        { ...savedExactChain.chain[0], model_id: "opaque-member-y9" },
+      ],
+    };
+    vi.spyOn(modelsApi, "getAgentChain").mockResolvedValue(savedExactChain);
+    const save = vi.spyOn(modelsApi, "putAgentChain").mockResolvedValue({
+      chain: updatedChain,
+      removed_hops: [],
+      interrupted: [],
+    });
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <RouteChainDialog
+          selection={{ agent: geminiAgent, modelId: "gemini-4-hydrogen", read: readyRegion(savedExactChain) }}
+          sources={[groupedSource]}
+          onClose={vi.fn()}
+          readAgents={vi.fn().mockResolvedValue(observation([geminiAgent]))}
+          readSources={vi.fn().mockResolvedValue(observation([groupedSource]))}
+        />
+      </I18nextProvider>,
+    );
+
+    await screen.findAllByRole("button", { name: "Remove hop" });
+    await user.click(screen.getByRole("button", { name: "Add a hop" }));
+
+    // Picker offers the exact transport member, never the grouped display row or retired member.
+    expect(screen.getByRole("option", { name: "opaque-member-y9" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "gemini-4-hydrogen" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "opaque-member-retired" })).toBeNull();
+
+    await user.click(screen.getByRole("option", { name: "opaque-member-y9" }));
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save).toHaveBeenCalledWith(
+      "claude",
+      "gemini-4-hydrogen",
+      {
+        hops: [
+          { source_id: "src_gemini", model_id: "opaque-member-x7" },
+          { source_id: "src_gemini", model_id: "opaque-member-y9" },
+        ],
+      },
+    );
+  });
+
+  it("offers no selectable targets when a grouped subscription Source has empty test_models", async () => {
+    const user = userEvent.setup();
+    const emptyTransportSource: Source = {
+      ...sources[0],
+      id: "src_gemini",
+      kind: "subscription",
+      vendor: "gemini",
+      display_name: "Gemini",
+      protocol: "openai_chat",
+      models: [
+        {
+          id: "gemini-4-hydrogen",
+          display_name: "Gemini 4 Hydrogen",
+          origin: "discovered",
+          reasoning_efforts: ["low", "medium", "high", "xhigh"],
+          reasoning_efforts_source: "upstream",
+        },
+      ],
+      test_models: [],
+    };
+    const geminiAgent: AgentSupply = {
+      ...agent,
+      sources: {
+        order: ["src_gemini"],
+        eligibility: [{ source_id: "src_gemini", eligible: true }],
+      },
+    };
+    const savedExactChain: AgentChain = {
+      ...chain,
+      model_id: "gemini-4-hydrogen",
+      route_origin: "manual",
+      manual_override: { hops: [{ source_id: "src_gemini", model_id: "opaque-member-x7" }] },
+      chain: [
+        {
+          ...chain.chain[0],
+          source_id: "src_gemini",
+          model_id: "opaque-member-x7",
+        },
+      ],
+      current: { source_id: "src_gemini", model_id: "opaque-member-x7" },
+    };
+    vi.spyOn(modelsApi, "getAgentChain").mockResolvedValue(savedExactChain);
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <RouteChainDialog
+          selection={{ agent: geminiAgent, modelId: "gemini-4-hydrogen", read: readyRegion(savedExactChain) }}
+          sources={[emptyTransportSource]}
+          onClose={vi.fn()}
+          readAgents={vi.fn().mockResolvedValue(observation([geminiAgent]))}
+          readSources={vi.fn().mockResolvedValue(observation([emptyTransportSource]))}
+        />
+      </I18nextProvider>,
+    );
+
+    await screen.findAllByRole("button", { name: "Remove hop" });
+    const addButton = screen.getByRole("button", { name: "Add a hop" });
+    expect(addButton.getAttribute("aria-describedby")).toBe("model-hub-route-add-none");
+    expect(document.getElementById("model-hub-route-add-none")?.textContent).toBeTruthy();
+
+    await user.click(addButton);
+    expect(screen.queryAllByRole("option")).toEqual([]);
+    expect(screen.queryByRole("option", { name: "gemini-4-hydrogen" })).toBeNull();
+    expect((screen.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });

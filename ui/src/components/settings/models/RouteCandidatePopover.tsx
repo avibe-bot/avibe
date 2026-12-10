@@ -20,7 +20,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import type { RouteCandidate } from "./routeChainDraft";
+import { sourceTransportModels, type RouteCandidate } from "./routeChainDraft";
 import type { RouteHop, Source } from "./types";
 
 const candidateKey = (hop: RouteHop): string =>
@@ -96,7 +96,7 @@ export const RouteCandidatePopover: React.FC<{
   const typedSource = typedSources.find((source) => source.id === customSource);
   const typedCandidate: RouteCandidate | null = customModel && typedSource
     && customModel === customModel.trim()
-    && !typedSource.models.some((model) => model.id === customModel && model.retired)
+    && !sourceTransportModels(typedSource).some((model) => model.id === customModel && model.retired)
     ? { source: typedSource, hop: { source_id: typedSource.id, model_id: customModel } } : null;
   const selected = customModel ? typedCandidate : candidate;
   const unchanged =
