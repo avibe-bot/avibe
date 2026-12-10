@@ -19,8 +19,13 @@ import type { AgentSupply, BackendModel, ModelCandidate, PickerAgentCatalog } fr
 import { AgentRoutePicker } from './AgentRoutePicker';
 import type { AgentRoutePatch, AgentRouteValue } from './AgentRoutePicker';
 
-// The Add model dialog loads on demand (lib/useAddModelDialog); have its code here before a case opens it.
-beforeAll(async () => { await import('../settings/models/AddModelsDialog'); });
+// The Add model dialog and Vibey hint helpers load on demand; have their code here before a case opens them.
+beforeAll(async () => {
+  await Promise.all([
+    import('../settings/models/AddModelsDialog'),
+    import('../settings/models/vibeyModelHint'),
+  ]);
+});
 
 vi.mock('react-i18next', () => ({
   // The key, plus the Source names a hint interpolates, so a test can read both.
@@ -1062,8 +1067,10 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     expect(row.textContent).toContain('chat.picker.newModelAdd');
 
     // View is recorded once on open, and the row stays visible until the menu closes.
-    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
-    expect(updateHomePreferences).toHaveBeenCalledWith({ vibey_hint_viewed: ['claude-opus-5-5'] });
+    await vi.waitFor(() => {
+      expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+      expect(updateHomePreferences).toHaveBeenCalledWith({ vibey_hint_viewed: ['claude-opus-5-5'] });
+    });
     expect(screen.getByRole('button', { name: /Claude Opus 5\.5/ })).toBeTruthy();
 
     // Closing and reopening after the server suppresses the hint shows nothing and writes no view.
@@ -1101,8 +1108,10 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     await user.click(screen.getByRole('button', { name: /vibey/i }));
     const countButton = await screen.findByRole('button', { name: /chat\.picker\.newModelsAvailable/ });
     expect(countButton.getAttribute('aria-expanded')).toBe('false');
-    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
-    expect(updateHomePreferences).toHaveBeenCalledWith({ vibey_hint_viewed: ['claude-opus-5-5', 'gpt-6.1-terra'] });
+    await vi.waitFor(() => {
+      expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+      expect(updateHomePreferences).toHaveBeenCalledWith({ vibey_hint_viewed: ['claude-opus-5-5', 'gpt-6.1-terra'] });
+    });
 
     // Opening the count row reveals both models without recording a second view.
     await user.click(countButton);
@@ -1192,7 +1201,9 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
 
     await user.click(screen.getByRole('button', { name: /vibey/i }));
     await screen.findByRole('button', { name: /Claude Opus 5\.5/ });
-    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+    });
 
     // Switch to Claude and back to Vibey without closing the popover.
     await user.click(screen.getByRole('button', { name: /^claude/i }));
