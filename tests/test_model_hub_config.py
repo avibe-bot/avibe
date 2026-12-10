@@ -2136,6 +2136,37 @@ def test_config_reload_recovers_backend_ineligible_legacy_custom_source_order(
     assert config_path.read_text(encoding="utf-8") == original
 
 
+@pytest.mark.asyncio
+async def test_native_cli_import_appends_after_legacy_follow_order(monkeypatch, tmp_path):
+    from tests.scenarios.model_hub.test_model_hub_migration_scenarios import (
+        _isolate_native_home, _service, _write_claude_oauth,
+    )
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    home = tmp_path / "native-home"
+    _isolate_native_home(monkeypatch, home)
+    _write_claude_oauth(home)
+    current = api.config_to_payload(default_config(), include_secrets=True, include_internal=True)
+    legacy = _legacy_model_hub_payload(current["model_hub"])
+    key = copy.deepcopy(_schema("source.schema.json")["examples"][1])
+    # The old follow policy orders keys by age, not by their inventory position.
+    key["models"] = []
+    newer = {**key, "id": "src_follownew", "created_at": "2026-02-01T00:00:00Z"}
+    older = {**key, "id": "src_followold", "created_at": "2026-01-01T00:00:00Z"}
+    legacy["sources"] = [newer, older]
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({**current, "model_hub": legacy}))
+    service, store, _ = _service(tmp_path)
+    store.config = V2Config.load(config_path=config_path).model_hub
+    assert store.config.effective_source_order("claude") == [older["id"], newer["id"]]
+
+    item, = service.migration_scan()["items"]
+    result = await service.migration_apply([item["id"]])
+    assert result["applied"] == 1
+    subscription, = (source for source in store.config.sources if source.kind == "subscription")
+    assert store.config.effective_source_order("claude") == [older["id"], newer["id"], subscription.id]
+
+
 def test_config_reload_keeps_legacy_hub_subscription_backend_specific(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     source = copy.deepcopy(_schema("source.schema.json")["examples"][0])
