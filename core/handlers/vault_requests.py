@@ -62,16 +62,96 @@ def _arguments(request: ControlRequest) -> Namespace:
     return Namespace(**values)
 
 
+def _request_pinned_record_name(request_payload: dict[str, Any]) -> str | None:
+    delivery = request_payload.get("delivery") or {}
+    card = request_payload.get("card") or {}
+    selector = delivery.get("source_selector") or card.get("source_selector")
+    if isinstance(selector, dict):
+        env_items = selector.get("env")
+        if isinstance(env_items, list) and len(env_items) == 1 and isinstance(env_items[0], str) and env_items[0]:
+            return env_items[0]
+    secret_name = request_payload.get("secret_name")
+    return str(secret_name) if isinstance(secret_name, str) and secret_name else None
+
+
+def _request_has_cache_reset_grant(
+    conn,
+    request_payload: dict[str, Any],
+    *,
+    record_name: str,
+    session_id: str | None,
+) -> bool:
+    """Whether a grant covering ``request_payload`` was expired by a resident-agent cache reset."""
+    import json
+    from sqlalchemy import select
+    from storage import vault_service
+
+    request_id = str(request_payload.get("id") or "")
+    decided_at = str(request_payload.get("decided_at") or "")
+    reset_events = ("grant-expired-agent-cache-reset", "grant-expired-agent-cache-missing")
+
+    # Check both grants owned directly by this request AND sibling grants covering the same
+    # fetch record/session (a single non-one-shot grant can satisfy multiple pending cards).
+    owned_ids = [
+        str(row["id"])
+        for row in conn.execute(
+            select(vault_service.vault_grants.c.id).where(
+                vault_service.vault_grants.c.request_id == request_id,
+                vault_service.vault_grants.c.status == "expired",
+            )
+        ).mappings()
+    ]
+    candidate_ids = set(owned_ids)
+
+    covering_rows = conn.execute(
+        select(
+            vault_service.vault_grants.c.id,
+            vault_service.vault_grants.c.member_snapshot,
+            vault_service.vault_grants.c.session_id,
+            vault_service.vault_grants.c.revoked_at,
+        ).where(
+            vault_service.vault_grants.c.purpose == "fetch",
+            vault_service.vault_grants.c.status == "expired",
+        )
+    ).mappings()
+    for row in covering_rows:
+        grant_session = row.get("session_id")
+        if grant_session is not None and session_id is not None and grant_session != session_id:
+            continue
+        if grant_session is not None and session_id is None:
+            continue
+        revoked_at = str(row.get("revoked_at") or "")
+        if decided_at and revoked_at and revoked_at < decided_at:
+            continue
+        try:
+            members = json.loads(row.get("member_snapshot") or "[]")
+        except (TypeError, ValueError):
+            members = []
+        if record_name in members:
+            candidate_ids.add(str(row["id"]))
+
+    if not candidate_ids:
+        return False
+
+    audit_query = select(vault_service.vault_audit.c.id).where(
+        vault_service.vault_audit.c.grant_id.in_(candidate_ids),
+        vault_service.vault_audit.c.event.in_(reset_events),
+    )
+    if decided_at:
+        audit_query = audit_query.where(vault_service.vault_audit.c.ts >= decided_at)
+    return conn.execute(audit_query.limit(1)).first() is not None
+
+
 def _is_cache_reset_successor(
     engine,
     prior_request_id: str | None,
     *,
-    secret_name: str,
+    record_name: str,
     session_id: str | None,
+    provision_request_id: str | None,
     replacement_id: str | None,
 ) -> bool:
     """Whether ``replacement_id`` succeeds an approved fetch whose grant was reset in cache."""
-    from sqlalchemy import select
     from storage import vault_service
 
     if not prior_request_id or not replacement_id or prior_request_id == replacement_id:
@@ -79,36 +159,27 @@ def _is_cache_reset_successor(
     try:
         with engine.connect() as conn:
             prior = vault_service.get_request(conn, prior_request_id, audience=vault_service.REQUEST_AUDIENCE_AGENT)
+            prior_delivery = prior.get("delivery") or {}
             if (
                 prior.get("request_type") != "access"
                 or prior.get("status") != "approved"
-                or (prior.get("delivery") or {}).get("mode") != "fetch"
-                or prior.get("secret_name") != secret_name
+                or prior_delivery.get("mode") != "fetch"
+                or _request_pinned_record_name(prior) != record_name
             ):
                 return False
-            prior_session = (prior.get("delivery") or {}).get("session_id") or (prior.get("requester") or {}).get("session_id")
-            if session_id and prior_session and prior_session != session_id:
+            prior_session = prior_delivery.get("session_id") or (prior.get("requester") or {}).get("session_id")
+            if prior_session != session_id:
                 return False
-            expired_grant_ids = [
-                str(row["id"])
-                for row in conn.execute(
-                    select(vault_service.vault_grants.c.id).where(
-                        vault_service.vault_grants.c.request_id == prior_request_id,
-                        vault_service.vault_grants.c.status == "expired",
-                    )
-                ).mappings()
-            ]
-            if not expired_grant_ids:
+            prior_provisions = prior_delivery.get("temporary_provision_request_ids") or []
+            expected_provisions = [provision_request_id] if provision_request_id is not None else []
+            if list(prior_provisions) != expected_provisions:
                 return False
-            reset_event = conn.execute(
-                select(vault_service.vault_audit.c.id).where(
-                    vault_service.vault_audit.c.grant_id.in_(expired_grant_ids),
-                    vault_service.vault_audit.c.event.in_(
-                        ("grant-expired-agent-cache-reset", "grant-expired-agent-cache-missing")
-                    ),
-                ).limit(1)
-            ).first()
-            return reset_event is not None
+            return _request_has_cache_reset_grant(
+                conn,
+                prior,
+                record_name=record_name,
+                session_id=session_id,
+            )
     except Exception:
         return False
 
@@ -236,8 +307,9 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             and _is_cache_reset_successor(
                 engine,
                 getattr(args, "prior_approval_request_id", None),
-                secret_name=name,
+                record_name=name,
                 session_id=args.session_id,
+                provision_request_id=provision_request_id,
                 replacement_id=error.details.get("request_id"),
             )
         ):
@@ -257,7 +329,12 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             and error.code == "approval_required" and (error.details or {}).get("request_id")
             and approval_wait > 0
         ):
-            response["approval"] = {"auth": name, "request_id": error.details["request_id"], "timeout": approval_wait}
+            response["approval"] = {
+                "auth": name,
+                "request_id": error.details["request_id"],
+                "timeout": approval_wait,
+                "supports_prior_approval_request_id": True,
+            }
             if provision_request_id is not None:
                 response["approval"]["provision_request_id"] = provision_request_id
         if execution == "execution_unknown":
@@ -311,6 +388,19 @@ async def _wait_for_approval(args: Namespace, engine, step, *, request: ControlR
             if request.get("status") in {"approved", "denied", "expired", "failed", "fulfilled"}:
                 if cli._vault_access_delivery_ready(request, value):
                     return request
+                # If a concurrent resident-agent rotation expired the newly approved grant
+                # before the waiter observed delivery_ready, stop polling so the caller can
+                # enter its bounded replacement-card flow instead of timing out.
+                if request.get("status") == "approved":
+                    pinned = _request_pinned_record_name(request)
+                    req_session = (request.get("delivery") or {}).get("session_id") or (request.get("requester") or {}).get("session_id")
+                    if pinned and _request_has_cache_reset_grant(
+                        conn,
+                        request,
+                        record_name=pinned,
+                        session_id=req_session,
+                    ):
+                        return request
         return None
 
     def finish(*, timeout=False):

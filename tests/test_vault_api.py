@@ -3665,11 +3665,166 @@ def test_delayed_release_failure_does_not_wipe_rotated_agent_generation(tmp_path
             return {"binary": "/bin/avault", "fingerprint": "fp-new-gen"}
 
     monkeypatch.setattr(api, "_avault_agent_manager", lambda: RotatedManager())
+    # Case 1: old generation had a recorded identity, now replaced by fp-new-gen.
     api._fail_closed_resident_agent_after_release_failure(
         expected_identity={"binary": "/bin/avault", "fingerprint": "fp-old-gen"}
     )
+    # Case 2: old inherited agent had NO recorded sidecar (observed None), now replaced by fp-new-gen.
+    api._fail_closed_resident_agent_after_release_failure(expected_identity=None)
 
     reset_mock.assert_not_called()
+
+
+def test_install_reset_leaves_already_rotated_current_agent_intact(tmp_path, monkeypatch):
+    """If another process rotates the resident agent to the newly installed binary before
+    install_avault reaches _reset_avault_agent_after_binary_change, keep the fresh agent and grant."""
+    import tempfile
+    from vibe.avault_agent import AvaultAgentManager, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16-installed", encoding="utf-8")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-inst-", dir="/tmp")) / "avault.sock"
+    other_mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    # Another manager already rotated onto the newly installed binary and recorded its identity + fingerprint.
+    ident = _binary_identity(str(binary))
+    assert ident is not None
+    ident["store_args"] = []
+    ident["fingerprint"] = "fp-already-current"
+    other_mgr.binary_identity_path.write_text(json.dumps(ident), encoding="utf-8")
+
+    # Seed an active protected grant belonging to that fresh generation.
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="FRESH_GEN_KEY",
+            protection="protected",
+            sealed=_sealed("fresh"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+        req = vault_service.create_access_request(
+            conn, "FRESH_GEN_KEY", purpose="fetch", requester={"session_id": "ses_inst"}, delivery={"session_id": "ses_inst", "mode": "fetch"}
+        )
+        fresh_grant = vault_service.create_grant(
+            conn,
+            member_names=["FRESH_GEN_KEY"],
+            source_selector={"env": ["FRESH_GEN_KEY"]},
+            purpose="fetch",
+            session_id="ses_inst",
+            request_id=req["id"],
+        )
+
+    reset_calls: list[bool] = []
+    monkeypatch.setattr(other_mgr, "reset", lambda: reset_calls.append(True))
+    monkeypatch.setattr(other_mgr, "_socket_fingerprint", lambda *, expected_pid=None: "fp-already-current")
+    monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", other_mgr)
+
+    api._reset_avault_agent_after_binary_change(reason="install_avault")
+
+    assert reset_calls == []
+    assert other_mgr.binary_identity_path.exists()
+    with api._vault_engine().connect() as conn:
+        status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == fresh_grant["id"])
+        ).scalar_one()
+    assert status == "active"
+
+
+def test_reset_holds_lifecycle_lock_until_old_grants_expire_so_new_generation_survives(tmp_path, monkeypatch):
+    """A concurrent manager attempting to rotate and hydrate a new grant must wait until
+    the old generation's grant expiration commits, so the new grant is never wiped."""
+    import tempfile
+    import threading
+    from vibe.avault_agent import AvaultAgentManager, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16", encoding="utf-8")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-bar-", dir="/tmp")) / "avault.sock"
+    mgr1 = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+    mgr2 = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="BARRIER_KEY",
+            protection="protected",
+            sealed=_sealed("bar"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+        req1 = vault_service.create_access_request(
+            conn, "BARRIER_KEY", purpose="fetch", requester={"session_id": "ses_bar"}, delivery={"session_id": "ses_bar", "mode": "fetch"}
+        )
+        old_grant = vault_service.create_grant(
+            conn,
+            member_names=["BARRIER_KEY"],
+            source_selector={"env": ["BARRIER_KEY"]},
+            purpose="fetch",
+            session_id="ses_bar",
+            request_id=req1["id"],
+        )
+
+    entered_expire = threading.Event()
+    release_expire = threading.Event()
+    real_expire = vault_service.expire_active_grants
+
+    def slow_expire(conn, **kwargs):
+        entered_expire.set()
+        assert release_expire.wait(2.0)
+        return real_expire(conn, **kwargs)
+
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: mgr1)
+    monkeypatch.setattr(vault_service, "expire_active_grants", slow_expire)
+
+    t_reset = threading.Thread(target=api._fail_closed_resident_agent_after_release_failure)
+    t_reset.start()
+    assert entered_expire.wait(2.0)
+
+    # Manager 2 (representing another process) tries to acquire the cross-process lock to
+    # rotate & hydrate a new grant while mgr1 is right before committing old grant expiry.
+    new_grant_id: list[str] = []
+    mgr2_acquired = threading.Event()
+
+    def hydrate_new_generation():
+        with mgr2.lifecycle_lock(create_parent=True):
+            mgr2_acquired.set()
+            ident = _binary_identity(str(binary))
+            assert ident is not None
+            ident["store_args"] = []
+            ident["fingerprint"] = "fp-new"
+            mgr2.binary_identity_path.write_text(json.dumps(ident), encoding="utf-8")
+            with api._vault_engine().begin() as conn:
+                req2 = vault_service.create_access_request(
+                    conn, "BARRIER_KEY", purpose="fetch", requester={"session_id": "ses_bar"}, delivery={"session_id": "ses_bar", "mode": "fetch"}
+                )
+                g2 = vault_service.create_grant(
+                    conn,
+                    member_names=["BARRIER_KEY"],
+                    source_selector={"env": ["BARRIER_KEY"]},
+                    purpose="fetch",
+                    session_id="ses_bar",
+                    request_id=req2["id"],
+                )
+                new_grant_id.append(g2["id"])
+
+    t_new = threading.Thread(target=hydrate_new_generation)
+    t_new.start()
+    # mgr2 MUST stay blocked on the cross-process lock until mgr1 finishes expiring old grants.
+    assert not mgr2_acquired.wait(0.1)
+    release_expire.set()
+    t_reset.join(2.0)
+    t_new.join(2.0)
+
+    assert not t_reset.is_alive() and not t_new.is_alive()
+    assert len(new_grant_id) == 1
+    with api._vault_engine().connect() as conn:
+        old_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == old_grant["id"])
+        ).scalar_one()
+        new_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == new_grant_id[0])
+        ).scalar_one()
+    assert old_status == "expired"
+    assert new_status == "active"
 
 
 def test_agent_deliver_run_reuses_resident_agent_socket(monkeypatch):

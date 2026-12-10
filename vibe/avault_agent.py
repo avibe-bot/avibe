@@ -15,8 +15,10 @@ import logging
 import os
 import signal
 import socket
+import struct
 import subprocess
 import stat
+import sys
 import threading
 import time
 from pathlib import Path
@@ -349,6 +351,10 @@ class AvaultAgentManager:
                 self._terminate_process_locked()
             else:
                 self._process = None
+            if _socket_is_connectable(self.socket_path):
+                raise AvaultAgentError(
+                    "resident avault agent socket is busy; refusing to spawn over a live listener"
+                )
             self._spawn_locked()
             self._wait_for_socket_locked()
             self._record_binary_identity_locked()
@@ -439,40 +445,44 @@ class AvaultAgentManager:
             if recorded.pop("store_args", ["--store", "file"]) != self._store_args():
                 return False
             recorded_fp = recorded.pop("fingerprint", None)
-            if fingerprint is not None and recorded_fp is not None and recorded_fp != fingerprint:
+            if fingerprint is not None and recorded_fp != fingerprint:
                 return False
             return current is not None and recorded == current
 
     def _record_binary_identity_locked(self) -> None:
-        post_identity = _binary_identity(self._spawned_binary) if self._spawned_binary else None
-        if self._spawned_identity is not None:
-            if post_identity != self._spawned_identity:
-                self._terminate_process_locked()
-                try:
-                    mode = self.socket_path.lstat().st_mode
-                    if stat.S_ISSOCK(mode):
-                        self.socket_path.unlink(missing_ok=True)
-                except FileNotFoundError:
-                    pass
-                self.binary_identity_path.unlink(missing_ok=True)
-                self._spawned_binary = None
-                self._spawned_store_args = None
-                self._spawned_identity = None
-                self._spawned_fingerprint = None
-                raise AvaultAgentBinaryMismatchError(
-                    "avault binary changed during resident agent startup; "
-                    "the grant is missing or expired and must be approved again"
-                )
-            identity = dict(self._spawned_identity)
-        else:
-            identity = post_identity
-        if identity is None:
+        if self._spawned_binary is None:
             return
+        post_identity = _binary_identity(self._spawned_binary)
+        expected_pid = getattr(self._process, "pid", None)
+        if type(expected_pid) is not int:
+            expected_pid = None
+        fp = self._spawned_fingerprint or self._socket_fingerprint(expected_pid=expected_pid)
+        if (
+            self._spawned_identity is None
+            or post_identity != self._spawned_identity
+            or not fp
+            or (self._process is not None and self._process.poll() is not None)
+        ):
+            self._terminate_process_locked()
+            try:
+                mode = self.socket_path.lstat().st_mode
+                if stat.S_ISSOCK(mode):
+                    self.socket_path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            self.binary_identity_path.unlink(missing_ok=True)
+            self._spawned_binary = None
+            self._spawned_store_args = None
+            self._spawned_identity = None
+            self._spawned_fingerprint = None
+            raise AvaultAgentBinaryMismatchError(
+                "avault binary changed or failed verification during resident agent startup; "
+                "the grant is missing or expired and must be approved again"
+            )
+        identity = dict(self._spawned_identity)
         if self._spawned_store_args is not None:
             identity["store_args"] = self._spawned_store_args
-        fp = self._spawned_fingerprint or self._socket_fingerprint()
-        if fp:
-            identity["fingerprint"] = fp
+        identity["fingerprint"] = fp
         tmp = self.binary_identity_path.with_name(f"{self.binary_identity_path.name}.tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -486,9 +496,18 @@ class AvaultAgentManager:
         binary = self._binary_resolver()
         _ensure_agent_socket_parent(self.socket_path.parent)
         _remove_stale_agent_socket(self.socket_path)
+        try:
+            self.socket_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AvaultAgentError("resident avault agent socket is already occupied; refusing to spawn")
         self.binary_identity_path.unlink(missing_ok=True)
+        pre_identity = _binary_identity(binary)
+        if pre_identity is None:
+            raise AvaultAgentError("avault binary not found")
         self._spawned_binary = binary
-        self._spawned_identity = _binary_identity(binary)
+        self._spawned_identity = pre_identity
         self._spawned_store_args = self._store_args()
         self._spawned_fingerprint = None
         try:
@@ -513,29 +532,53 @@ class AvaultAgentManager:
 
     def _wait_for_socket_locked(self) -> None:
         deadline = time.monotonic() + self.start_timeout
+        expected_pid = getattr(self._process, "pid", None)
+        if type(expected_pid) is not int:
+            expected_pid = None
         while time.monotonic() < deadline:
             if self._process is not None and self._process.poll() is not None:
                 code = self._process.returncode
                 self._process = None
                 raise AvaultAgentError(f"avault agent exited during startup with code {code}")
-            fp = self._socket_fingerprint()
+            fp = self._socket_fingerprint(expected_pid=expected_pid)
             if fp is not None:
+                if self._process is not None and self._process.poll() is not None:
+                    code = self._process.returncode
+                    self._process = None
+                    raise AvaultAgentError(f"avault agent exited during startup with code {code}")
                 self._spawned_fingerprint = fp
-                return
-            if self._socket_responds():
                 return
             time.sleep(0.05)
         self._terminate_process_locked()
         raise AvaultAgentError("timed out waiting for avault agent socket")
 
-    def _socket_fingerprint(self) -> str | None:
+    def _socket_fingerprint(self, *, expected_pid: int | None = None) -> str | None:
+        if expected_pid is None:
+            try:
+                client = AvaultAgentClient(self.socket_path, timeout=0.5)
+                payload = client.pubkey()
+                fp = payload.get("fingerprint")
+                return fp if isinstance(fp, str) and fp else None
+            except AvaultAgentError:
+                return None
         try:
-            client = AvaultAgentClient(self.socket_path, timeout=0.5)
-            payload = client.pubkey()
-            fp = payload.get("fingerprint")
-            return fp if isinstance(fp, str) and fp else None
-        except AvaultAgentError:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                sock.connect(str(self.socket_path))
+                peer_pid = _socket_peer_pid(sock)
+                if peer_pid is not None and peer_pid != expected_pid:
+                    return None
+                _write_frame(sock, json.dumps({"type": "pubkey"}).encode("utf-8"))
+                response = _read_json_frame(sock)
+        except (OSError, AvaultAgentError):
             return None
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            return None
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return None
+        fp = result.get("fingerprint")
+        return fp if isinstance(fp, str) and fp else None
 
     def _socket_responds(self) -> bool:
         return self._socket_fingerprint() is not None
@@ -563,6 +606,35 @@ def _ensure_agent_socket_parent(path: Path) -> None:
     avibe_home.chmod(0o700)
     path.mkdir(parents=True, exist_ok=True)
     path.chmod(0o700)
+
+
+def _socket_is_connectable(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISSOCK(mode):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            sock.connect(str(path))
+            return True
+    except OSError:
+        return False
+
+
+def _socket_peer_pid(sock: socket.socket) -> int | None:
+    try:
+        if sys.platform == "darwin":
+            # SOL_LOCAL (0), LOCAL_PEERPID (0x002) -> int32 pid
+            return struct.unpack("i", sock.getsockopt(0, 0x002, 4))[0]
+        if sys.platform.startswith("linux"):
+            # SO_PEERCRED (17) -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, 17, 12))[0]
+    except OSError:
+        return None
+    return None
 
 
 def _remove_stale_agent_socket(path: Path) -> None:

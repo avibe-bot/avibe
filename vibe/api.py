@@ -10905,7 +10905,7 @@ def _managed_avault_release_satisfies_ready_minimum() -> bool:
 
 
 def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
-    from vibe.avault_agent import avault_agent_socket_lock, default_agent_socket_path
+    from vibe.avault_agent import AvaultAgentManager, avault_agent_socket_lock, default_agent_socket_path
 
     with _AVAULT_AGENT_MANAGER_LOCK:
         manager = _AVAULT_AGENT_MANAGER
@@ -10915,10 +10915,26 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
         if manager is not None and hasattr(manager, "lifecycle_lock")
         else avault_agent_socket_lock(socket_path, create_parent=False)
     )
-    had_agent = False
     try:
         with lock_cm:
+            # If another process or concurrent pubkey call already rotated the resident
+            # agent onto the newly installed binary, do not wipe that fresh generation.
+            probe = (
+                manager
+                if manager is not None and hasattr(manager, "serves_current_binary")
+                else AvaultAgentManager(
+                    socket_path=socket_path,
+                    binary_resolver=_require_avault_path,
+                    store_args=_avault_store_args,
+                    command_env=_command_env_for,
+                )
+            )
+            live_fp = probe._socket_fingerprint() if hasattr(probe, "_socket_fingerprint") else None
+            if live_fp is not None and _manager_serves_current_binary(probe, fingerprint=live_fp):
+                return
+
             identity_path = socket_path.with_name(f"{socket_path.name}.binary.json")
+            had_agent = False
             for candidate in (socket_path, identity_path):
                 try:
                     candidate.lstat()
@@ -10936,20 +10952,22 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
                 _quarantine_resident_agent_socket(socket_path)
             except Exception:  # noqa: BLE001
                 logger.warning("%s: failed to quarantine resident avault agent socket after binary change", reason, exc_info=True)
+            # Expire resident-agent grants while still holding the cross-process lock
+            # so a newly rotated generation cannot hydrate a grant before this cleanup commits.
+            if had_agent:
+                try:
+                    from storage import vault_service
+
+                    with _vault_engine().begin() as conn:
+                        vault_service.expire_active_grants(
+                            conn,
+                            reason="grant-expired-agent-cache-reset",
+                            resident_agent_only=True,
+                        )
+                except Exception:  # noqa: BLE001
+                    logger.warning("%s: failed to expire resident grants after binary change", reason, exc_info=True)
     except Exception:  # noqa: BLE001
         logger.warning("%s: failed to lock resident avault agent during binary change", reason, exc_info=True)
-    if had_agent:
-        try:
-            from storage import vault_service
-
-            with _vault_engine().begin() as conn:
-                vault_service.expire_active_grants(
-                    conn,
-                    reason="grant-expired-agent-cache-reset",
-                    resident_agent_only=True,
-                )
-        except Exception:  # noqa: BLE001
-            logger.warning("%s: failed to expire resident grants after binary change", reason, exc_info=True)
 
 
 def _askill_platform() -> str | None:
@@ -12360,23 +12378,26 @@ def _quarantine_resident_agent_socket(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _fail_closed_resident_agent_after_release_failure(*, expected_identity: dict | None = None) -> None:
+_UNCONDITIONAL_RESET = object()
+
+
+def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
     from storage import vault_service
 
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
-        if expected_identity is not None and hasattr(manager, "recorded_identity"):
+        if expected_identity is not _UNCONDITIONAL_RESET and hasattr(manager, "recorded_identity"):
             if manager.recorded_identity() != expected_identity:
                 return
         manager.reset()
         _quarantine_resident_agent_socket(manager.socket_path)
-    engine = _vault_engine()
-    with engine.begin() as conn:
-        vault_service.expire_active_grants(
-            conn,
-            reason="grant-expired-agent-cache-reset",
-            resident_agent_only=True,
-        )
+        engine = _vault_engine()
+        with engine.begin() as conn:
+            vault_service.expire_active_grants(
+                conn,
+                reason="grant-expired-agent-cache-reset",
+                resident_agent_only=True,
+            )
 
 
 def _release_failed_grant_scope(grant_id: str, *, reason: str) -> None:

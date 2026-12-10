@@ -13219,8 +13219,11 @@ def cmd_vault_fetch(args):
                 auth=approval["auth"],
                 no_approval_wait=True,
                 approval_wait=None,
-                prior_approval_request_id=approval["request_id"],
             )
+            if approval.get("supports_prior_approval_request_id") is True:
+                arguments["prior_approval_request_id"] = approval["request_id"]
+            else:
+                arguments.pop("prior_approval_request_id", None)
             if "provision_request_id" in approval:
                 arguments["provision_request_id"] = approval["provision_request_id"]
             response = _vault_control_request("vault.fetch", arguments, timeout=125.0)

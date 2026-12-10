@@ -1244,3 +1244,221 @@ def test_fetch_recovers_when_another_request_resets_cache_before_retry_resolves_
     assert captured.out == '{"race_recovered":true}'
     assert wait_count["n"] == 2
     assert len(delivered) == 1
+
+
+def test_fetch_omits_prior_approval_request_id_for_older_controller(capfd, monkeypatch):
+    """A newer CLI talking to an older controller (which does not advertise
+    supports_prior_approval_request_id and rejects unknown keys) omits the key."""
+    from core.control_requests import result
+
+    seen_calls: list[tuple[str, dict]] = []
+    legacy_allowed_keys = {
+        "auth", "url", "method", "header", "body_b64", "input_error", "session_id",
+        "caller_pid", "approval_wait", "no_approval_wait", "provision_request_id",
+    }
+
+    def fake_control_request(operation: str, arguments: dict, *, timeout: float) -> dict:
+        seen_calls.append((operation, dict(arguments)))
+        if operation == "vault.fetch" and len(seen_calls) == 1:
+            resp = result(
+                {"ok": False, "kind": "error", "code": "approval_required", "error": "approve", "details": {"request_id": "vrq_legacy"}},
+                execution="not_executed",
+            )
+            resp["approval"] = {"auth": "LEGACY_KEY", "request_id": "vrq_legacy", "timeout": 30}
+            return resp
+        if operation == "vault.fetch.await":
+            return result({"schema_version": 1, "ok": True, "kind": "vault_fetch_approved"}, execution="not_executed")
+        assert set(arguments).issubset(legacy_allowed_keys), f"older controller would reject {set(arguments) - legacy_allowed_keys}"
+        return result({"schema_version": 1, "ok": True, "kind": "vault_fetch", "status": 200, "headers": {}, "body": "ok"})
+
+    monkeypatch.setattr(cli, "_vault_control_request", fake_control_request)
+    code = cli.cmd_vault_fetch(
+        _ns(auth="LEGACY_KEY", url="https://api.example.com/v1/ok", method="POST", session_id="ses_old", approval_wait=30)
+    )
+    captured = capfd.readouterr()
+
+    assert code == 0, captured.err
+    assert captured.out == "ok"
+    assert [op for op, _ in seen_calls] == ["vault.fetch", "vault.fetch.await", "vault.fetch"]
+    assert "prior_approval_request_id" not in seen_calls[2][1]
+
+
+def test_fetch_successor_handles_nondefault_field_sibling_grant_and_reset_during_poll(capfd, monkeypatch):
+    """Covers three successor-classification edge cases:
+    1) non-default qualified protected field (ACCOUNT.token) after cache reset,
+    2) sibling request approved by another request's covering grant that resets before retry,
+    3) grant reset occurring while vault.fetch.await is still polling before observing readiness."""
+    from vibe import api
+
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="ACCOUNT",
+            protection="protected",
+            sealed=_sealed("acct_pw"),
+            default_field="password",
+            fields=[{"name": "token", "sealed": _sealed("acct_tok")}],
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+
+    # --- Case 1 + Case 3: non-default field ACCOUNT.token + reset while await is polling ---
+    seen_ids: set[str] = set()
+    delivered: list[dict] = []
+
+    def approve_then_reset_during_poll():
+        # Round 1: approve ACCOUNT.token as cache_ready=False, then immediately expire via
+        # grant-expired-agent-cache-reset BEFORE the waiter ever sees delivery_ready=True!
+        deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+        while time.monotonic() < deadline:
+            with cli._open_vault_engine().begin() as conn:
+                pending = [
+                    req
+                    for req in vault_service.list_requests(conn, status="pending")
+                    if req.get("request_type") == "access" and req["id"] not in seen_ids
+                ]
+                if pending:
+                    req = pending[0]
+                    seen_ids.add(req["id"])
+                    option = req["card"]["grant_options"][0]
+                    vault_service.create_grant(
+                        conn,
+                        member_names=option["member_snapshot"],
+                        source_selector=option["source_selector"],
+                        purpose=option["purpose"],
+                        session_id="ses_field",
+                        request_id=req["id"],
+                        cache_ready=False,
+                    )
+                    vault_service.expire_active_grants(
+                        conn,
+                        reason="grant-expired-agent-cache-reset",
+                        resident_agent_only=True,
+                    )
+                    break
+            time.sleep(0.01)
+
+        # Round 2: approve the successor card normally and mark ready.
+        deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+        while time.monotonic() < deadline:
+            with cli._open_vault_engine().begin() as conn:
+                pending = [
+                    req
+                    for req in vault_service.list_requests(conn, status="pending")
+                    if req.get("request_type") == "access" and req["id"] not in seen_ids
+                ]
+                if pending:
+                    req = pending[0]
+                    seen_ids.add(req["id"])
+                    _grant_from_request(conn, req, session_id="ses_field")
+                    return
+            time.sleep(0.01)
+
+    monkeypatch.setattr(
+        api,
+        "avault_agent_deliver_fetch",
+        lambda **kw: (delivered.append(kw) or {"status": 200, "headers": {}, "body": '{"field_ok":true}'}),
+    )
+
+    t_field = threading.Thread(target=approve_then_reset_during_poll)
+    t_field.start()
+    code_field = cli.cmd_vault_fetch(
+        _ns(
+            auth="ACCOUNT.token",
+            url="https://api.example.com/v1/field",
+            method="POST",
+            session_id="ses_field",
+            approval_wait=APPROVAL_POLL_TIMEOUT,
+        )
+    )
+    t_field.join(timeout=APPROVAL_POLL_TIMEOUT)
+    out_field = capfd.readouterr()
+
+    assert code_field == 0, out_field.err
+    assert out_field.out == '{"field_ok":true}'
+    assert len(delivered) == 1
+    assert delivered[0]["name"] == "ACCOUNT.token"
+
+    # --- Case 2: sibling request satisfied by another request's covering grant that resets ---
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="SIBLING_KEY",
+            protection="protected",
+            sealed=_sealed("sib"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+        owner_req = vault_service.create_access_request(
+            conn,
+            "SIBLING_KEY",
+            purpose="fetch",
+            requester={"source": "cli", "session_id": "ses_sib"},
+            delivery={"mode": "fetch", "host": "api.example.com", "method": "POST", "session_id": "ses_sib"},
+        )
+
+    sib_seen: set[str] = {owner_req["id"]}
+    sib_delivered: list[str] = []
+
+    def approve_via_owner_grant_then_reset():
+        # Wait for sibling request created by cmd_vault_fetch, approve via owner_req's covering grant
+        # (so vault_grants.request_id == owner_req["id"], NOT sibling_req["id"]!), then reset cache!
+        deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+        while time.monotonic() < deadline:
+            with cli._open_vault_engine().begin() as conn:
+                pending = [
+                    req
+                    for req in vault_service.list_requests(conn, status="pending")
+                    if req.get("request_type") == "access"
+                    and req.get("secret_name") == "SIBLING_KEY"
+                    and req["id"] not in sib_seen
+                ]
+                if pending:
+                    sib_seen.add(pending[0]["id"])
+                    _grant_from_request(conn, owner_req, session_id="ses_sib")
+                    vault_service.expire_active_grants(
+                        conn,
+                        reason="grant-expired-agent-cache-reset",
+                        resident_agent_only=True,
+                    )
+                    break
+            time.sleep(0.01)
+
+        # Approve the sibling's replacement card.
+        deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+        while time.monotonic() < deadline:
+            with cli._open_vault_engine().begin() as conn:
+                pending = [
+                    req
+                    for req in vault_service.list_requests(conn, status="pending")
+                    if req.get("request_type") == "access"
+                    and req.get("secret_name") == "SIBLING_KEY"
+                    and req["id"] not in sib_seen
+                ]
+                if pending:
+                    sib_seen.add(pending[0]["id"])
+                    _grant_from_request(conn, pending[0], session_id="ses_sib")
+                    return
+            time.sleep(0.01)
+
+    monkeypatch.setattr(
+        api,
+        "avault_agent_deliver_fetch",
+        lambda **kw: (sib_delivered.append(kw["grant_id"]) or {"status": 200, "headers": {}, "body": '{"sibling_ok":true}'}),
+    )
+
+    t_sib = threading.Thread(target=approve_via_owner_grant_then_reset)
+    t_sib.start()
+    code_sib = cli.cmd_vault_fetch(
+        _ns(
+            auth="SIBLING_KEY",
+            url="https://api.example.com/v1/sib",
+            method="POST",
+            session_id="ses_sib",
+            approval_wait=APPROVAL_POLL_TIMEOUT,
+        )
+    )
+    t_sib.join(timeout=APPROVAL_POLL_TIMEOUT)
+    out_sib = capfd.readouterr()
+
+    assert code_sib == 0, out_sib.err
+    assert out_sib.out == '{"sibling_ok":true}'
+    assert len(sib_delivered) == 1
