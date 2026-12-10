@@ -23,7 +23,7 @@ from vibe.connection_settings import suspend_elapsed
 
 
 @contextmanager
-def admitted(ctx):
+def admitted(ctx, *, existing_work=False):
     devices._enabled()
     active = current_invocation_authority()
     if not isinstance(ctx, schedule.Invocation) or active is not None and active != ctx.authority:
@@ -31,6 +31,8 @@ def admitted(ctx):
     with ExitStack() as admission:
         with config_file_lock() if ctx.authority.is_remote else nullcontext():
             admission.enter_context(admitted_health_command(ctx.authority))
+            if not existing_work:
+                devices.require_health_instance()
             expected = devices._scope(V2Config.load()) if ctx.authority.is_remote else None
             if expected and expected[0] != ctx.authority.instance_id:
                 raise MobileError(HEALTH_AUTHORITY_REQUIRED, 403)
@@ -66,7 +68,9 @@ def _preflight(ctx, *, connect=False, device=None, expected=None, open_source=No
             scope = devices._scope(V2Config.load())
             if ctx.authority.is_remote and ctx.authority.instance_id != scope[0]:
                 raise MobileError(HEALTH_AUTHORITY_REQUIRED, 403)
-            rows = schedule._local_links(reg,*scope,int(time.time()))
+            observed = None if ctx.authority.is_remote else retire.observed_owner(reg, scope)
+            subject = ctx.authority.subject if ctx.authority.is_remote else observed.subject if observed else None
+            rows = schedule._local_links(reg, *scope, int(time.time()), subject=subject) if subject else []
             selected = [r for r in rows if device is None or r['device_id'] == device]
             if not selected and device is not None and ctx.authority.is_remote and ctx.authority.is_instance_owner:
                 from core.handlers.device_discovery import refuse_unlinked
@@ -151,6 +155,7 @@ class LiveRead:
 
     def check_external(self):
         with config_file_lock(), devices._preflight_read() as reg:
+            devices.require_health_instance()
             o = self.owner
             if devices._scope(V2Config.load()) != (o.instance,o.binding,o.pairing_epoch):
                 raise MobileError('instance_eligibility_unavailable', 503)
@@ -216,6 +221,7 @@ def _read(ctx, operation, expected, *, status=False, open_source=None):
 
 def _live_read(ctx, operation, expected, *, status, open_source):
     with devices._live_transaction() as (reg,owner,now,started):
+        devices.require_health_instance()
         _check_scope(expected, (owner.instance,owner.binding,owner.pairing_epoch))
         _session(reg,ctx)
         source = retire.paired(reg, open_source)
@@ -257,6 +263,7 @@ def _paired_status(ctx, expected, opener):
     # Sampling the controller may block on IPC. It is not a grant to read Health.
     sampled = DeviceStorageState.from_health(health_identity_sync())
     with config_file_lock(), devices._preflight_read() as reg:
+        devices.require_health_instance()
         _session(reg, ctx)
         scope = devices._scope(V2Config.load())
         _check_scope(expected, scope)
@@ -352,7 +359,7 @@ def read(ctx,names,*,period=None,start=None,end=None,by=None,max_age=None,open_s
 
 
 def disconnect(ctx, *, device=None, open_source=None):
-    with admitted(ctx) as expected:
+    with admitted(ctx, existing_work=True) as expected:
         with retire.writer() as reg:
             _session(reg,ctx)
             scope = devices._scope(V2Config.load())
@@ -368,7 +375,7 @@ def disconnect(ctx, *, device=None, open_source=None):
 
 
 def erase(ctx, *, device=None, open_source=None):
-    with admitted(ctx) as expected:
+    with admitted(ctx, existing_work=True) as expected:
         if device is not None:
             raise MobileError('invalid_payload')
         with retire.writer() as reg:

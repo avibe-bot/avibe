@@ -775,7 +775,10 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
             )
             assert manifest_b.status_code == 200, manifest_b.text
 
-            devices.create_request(ctx, "health.connect", {}, device=phone_b.device_id)
+            from core.handlers.device_schedule import Invocation
+
+            devices.create_request(Invocation(ctx.session_id, phone_b.ctx, ctx.open_source), "health.connect", {},
+                                   device=phone_b.device_id)
             claim_replaces_resp = native.post(routes.CLAIM_PATH, headers=auth_b, json=poll_body)
             assert claim_replaces_resp.status_code == 200, claim_replaces_resp.text
             fixtures["claim_health_connect_replaces.json"] = _http_fixture(

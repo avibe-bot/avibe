@@ -7,7 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from core.handlers.device_schedule_admission import TargetVeto
 from core.handlers.device_schedule import _incarnation
-from core.handlers.devices import _existing_store, _live_transaction
+from core.handlers.devices import _existing_store, _live_transaction, require_health_instance
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_health_source as sources, device_request_store as queue
 from storage.device_cutover_admission import CutoverNotReady
@@ -59,16 +59,21 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
 
 
 @contextmanager
-def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None, open_source=None):
+def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None,
+                open_source=None, new_health_work=False):
     """Caller preflights credentials locally. Only a committed change may wake consumers."""
     open_source = serving_resolver(open_source)
     try:
+        if new_health_work:
+            require_health_instance()
         if observation is None:
             transaction = _live_transaction(callback=True) if callback else _live_transaction()
         else:
             from core.handlers.devices import _observed_transaction
             transaction = _observed_transaction(observation, callback=callback)
         with transaction as (reg, owner, now, started):
+            if new_health_work:
+                require_health_instance()
             if token is not None:
                 row = registry.known_device(reg, token, now)
                 registry.require_pairing(row, owner)

@@ -755,6 +755,7 @@ ERROR_NEXT = {
         "nothing changed. Try again in a minute; if it fails again, tell the user. It does not mean no device "
         "can do it."
     ),
+    "health_unavailable_on_organization": "Health is only available on a personal Avibe instance for now.",
     "registry_unavailable": _UNAVAILABLE,
     "private_storage_unavailable": _UNAVAILABLE,
     "service_unavailable": "Avibe is not running, so this command did nothing. Tell the user.",
@@ -1292,6 +1293,8 @@ def present_devices(body: dict) -> dict:
         shown["next"] = RESTART_TO_LINK_NEXT if storage.get("quiet") else DEVICE_STORAGE_WAITING_NEXT
     elif body.get("restart_to_link"):
         shown["next"] = RESTART_TO_LINK_NEXT
+    elif (body.get("phones") or {}).get("state") == "unavailable":
+        shown["next"] = "Avibe could not check iPhones just now. Try again in a minute; this does not mean no iPhone is linked."
     elif not any(device.get("kind") == "iphone" for device in devices):
         shown["next"] = NO_PHONE_NEXT
     return shown
