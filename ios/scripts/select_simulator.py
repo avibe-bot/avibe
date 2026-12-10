@@ -18,11 +18,13 @@ UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 def select_rehearsal_simulator(token: str, inventory: Path, types: Path) -> str:
     """Mirror the Send probe's exact runtime/name/type inventory selection."""
     name = REHEARSAL_MODELS[token]
-    identifiers = {row["identifier"] for row in json.loads(types.read_bytes())["devicetypes"] if row["name"] == name}
+    type_rows = json.loads(types.read_bytes())["devicetypes"]
+    identifiers = {row["identifier"] for row in type_rows if isinstance(row, dict) and row.get("name") == name}
     devices = json.loads(inventory.read_bytes())["devices"][PINNED_RUNTIME]
     candidates = sorted(
-        row["udid"] for row in devices if row.get("name") == name and row.get("isAvailable") is True
-        and row.get("deviceTypeIdentifier") in identifiers and isinstance(row.get("udid"), str)
+        row["udid"] for row in devices if isinstance(row, dict) and row.get("name") == name
+        and row.get("isAvailable") is True and row.get("deviceTypeIdentifier") in identifiers
+        and isinstance(row.get("udid"), str)
     )
     if not candidates or not UUID.fullmatch(candidates[0]):
         raise ValueError

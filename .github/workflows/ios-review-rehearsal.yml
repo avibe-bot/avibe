@@ -140,7 +140,7 @@ jobs:
           bounded_simctl list devicetypes --json > "$PRIVATE_DIR/types.json" 2>/dev/null
           bounded_simctl list devices available --json > "$PRIVATE_DIR/devices.json" 2>/dev/null
           if ! simulator_id="$(/usr/bin/python3 -I "$PRIVATE_DIR/select-simulator.py" rehearsal "$REHEARSAL_DEVICE" \
-            "$PRIVATE_DIR/devices.json" "$PRIVATE_DIR/types.json")"; then
+            "$PRIVATE_DIR/devices.json" "$PRIVATE_DIR/types.json" 2>/dev/null)"; then
             echo '[rehearsal] simulator=unavailable'
             exit 1
           fi

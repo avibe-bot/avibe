@@ -2905,7 +2905,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             guard issueCount == baseline else { return (.failed, .testIssue) }
             recordLaunchPortraitWindow(in: app, baseline: baseline)
             guard issueCount == baseline else { return (.failed, .testIssue) }
-            return signIn(web: web, password: password)
+            return signIn(app, web: web, password: password)
         }
         step(.listInstance) {
             awaitCondition(30) { text("Where shall we begin?", in: web).exists && instanceRow(in: web) != nil }
@@ -3589,7 +3589,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         ))
     }
 
-    private func signIn(web: XCUIElement, password: String) -> Outcome {
+    private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
         guard tap(web.buttons["Continue with email"].firstMatch, within: 90),
               tap(web.buttons["Sign in with password"].firstMatch, within: 25, scroll: web)
         else { return (.failed, .notHittable) }

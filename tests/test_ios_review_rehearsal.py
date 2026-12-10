@@ -1988,14 +1988,14 @@ def test_workflow_prepares_only_the_exact_inventory_device(tmp_path, token, name
     device_id = "00000002-0000-0000-0000-000000000000"
     other = device_id.replace("00000002", "00000001")
     good = {"name": name, "isAvailable": True, "deviceTypeIdentifier": "exact-type", "udid": device_id}
-    pinned = [dict(good, udid=other, name="iPhone 18 Pro"), dict(good, udid=other, isAvailable=False),
-              dict(good, udid=other, deviceTypeIdentifier="wrong-type")]
+    pinned = [None, "private malformed row", dict(good, udid=other, name="iPhone 18 Pro"),
+              dict(good, udid=other, isAvailable=False), dict(good, udid=other, deviceTypeIdentifier="wrong-type")]
     if mode == "selected":
         pinned.extend((dict(good, udid="ffffffff" + device_id[8:]), good))  # Inventory order is not a tiebreaker.
     if mode == "malformed":
         pinned.extend((dict(good, udid="\n::warning::private"), good))
     runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
-    types = json.dumps({"devicetypes": [{"name": name, "identifier": "exact-type"}]})
+    types = json.dumps({"devicetypes": [None, {}, {"name": name, "identifier": "exact-type"}]})
     inventory = json.dumps({"devices": {runtime: pinned, runtime.replace("27-2", "27-1"): [dict(good, udid=other)]}})
     simctl = tmp_path / "xcrun"
     simctl.write_text(f'''#!/bin/bash
@@ -2029,6 +2029,21 @@ esac
     else:
         assert (run.returncode, run.stdout, run.stderr) == (1, prefix + b"[rehearsal] simulator=unavailable\n", b"")
         assert not calls.exists() and not envfile.exists()
+
+
+def test_simulator_selection_suppresses_unexpected_tool_diagnostics(tmp_path):
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "select-simulator.py").write_text("raise RuntimeError('private inventory diagnostic')\n")
+    steps = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["jobs"]["rehearsal"]["steps"]
+    setup, = [step["run"] for step in steps if step.get("name", "").startswith("Select and prepare")]
+    setup = setup.replace("/usr/bin/xcrun", "/usr/bin/true")
+    run = subprocess.run(["/bin/bash", "-c", setup], capture_output=True, timeout=8, env={
+        "PATH": "/usr/bin:/bin", "PRIVATE_DIR": str(private), "GITHUB_ENV": str(tmp_path / "env"),
+        "REHEARSAL_DEVICE": "ipad-a16", "CREDENTIAL_RUN": "true",
+    })
+    assert (run.returncode, run.stdout, run.stderr) == (1, b"[rehearsal] simulator=unavailable\n", b"")
+    assert not (tmp_path / "env").exists()
 
 
 def test_workflow_shell_blocks_parse_and_executable_inputs_are_guarded():
