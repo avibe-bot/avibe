@@ -1317,6 +1317,8 @@
       "last_upstream_failure_without_status": "供应商最后一次报错（{source}）：{detail}",
       "last_connection_failure": "最后一次连接错误（{source}）：{detail}",
       "passthrough_model_unlisted": "供应商的模型列表里没有 {model}，换一个模型试试。",
+      "model_unavailable": "{source} 现在不提供 {model}，请换一个模型。",
+      "model_unavailable_no_source": "现在没有来源提供 {model}，请换一个模型。",
       "model_unlisted": "模型 {model} 不在 {backend} 的模型列表中。请选择其他模型后继续。",
       "request_refused": "{source} 拒绝了这次请求。可以重试，或换一个模型。",
       "request_incompatible": "此请求不兼容；切换模型供应商也无法解决。",

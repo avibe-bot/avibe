@@ -1317,6 +1317,8 @@
       "last_upstream_failure_without_status": "Last provider error ({source}): {detail}",
       "last_connection_failure": "Last connection error ({source}): {detail}",
       "passthrough_model_unlisted": "The provider doesn't list {model}; try another model.",
+      "model_unavailable": "{source} does not offer {model} right now. Choose another model.",
+      "model_unavailable_no_source": "No source offers {model} right now. Choose another model.",
       "model_unlisted": "Model {model} is not in the {backend} model list. Choose another model to continue.",
       "request_refused": "{source} refused this request. Try again, or choose another model.",
       "request_incompatible": "This request is incompatible; switching providers will not help.",

@@ -250,6 +250,7 @@ from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
+from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
     ModelHubTurnResolution,
@@ -4404,10 +4405,16 @@ class ModelHubService:
             source.id, source.vendor, source.credential_ref, identity_digest(source), confirm=confirm,
         )
 
+    async def picker_registrations(self) -> RegisteredModels | None:
+        reader = getattr(self.adapter, "registered_source_models", None)
+        # An engine that cannot report its registry supplies no positive registrations
+        # for a picker. Do not infer an empty inventory or write Source state from it.
+        return (await reader() or {}) if reader is not None else None
+
     async def read_sources(self) -> list[dict]:
         await self._reconcile_subscription_sign_in()
         self.request_inventory_refresh()
-        return self.list_sources()
+        return await asyncio.to_thread(self.list_sources, registered=await self.picker_registrations())
 
     async def _reconcile_subscription_sign_in(self) -> None:
         reader = getattr(self.adapter, "subscription_sign_in_required", None)
@@ -4450,8 +4457,8 @@ class ModelHubService:
                         raise
                     logger.warning("Could not persist Model Hub subscription warning")
 
-    def list_sources(self) -> list[dict]:
-        config = self.store.load()
+    def list_sources(self, *, registered: RegisteredModels | None = None) -> list[dict]:
+        config = registered_picker_config(self.store.load(), registered)
         return [self._source_payload(source, config) for source in config.sources]
 
     async def _search_free_check(
@@ -6303,9 +6310,11 @@ class ModelHubService:
         config = await asyncio.to_thread(self.store.load)
         agent = self._agent(config, backend)
         live_recovery = self.recovery.annotations(config)
+        registered = await self.picker_registrations() if agent.mode == "hub" else None
         return await asyncio.to_thread(
             lambda: self._agent_payload(
                 config, agent, live_recovery=live_recovery, fast_catalog=self._load_fast_mode_catalog(),
+                registered=registered,
             )
         )
 
@@ -6511,16 +6520,23 @@ class ModelHubService:
             and normalized_model_hub_override(agent.routes.get(model.id)) is None
         }
 
-    def backend_catalog_models(self, backend: str) -> list[dict]:
+    def backend_catalog_models(self, backend: str, *, registered: RegisteredModels | None = None) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable", status=404)
         config = self.store.load()
-        return self._catalog_models_payload(config.agents[backend])
+        agent = config.agents[backend]
+        rows = self._catalog_models_payload(agent)
+        if registered is not None and agent.mode == "hub":
+            config = registered_picker_config(config, registered)
+            for row in rows:
+                route = resolve_model_hub_turn(config, cast(BackendName, backend), row["id"])
+                row["routeable"] = any(hop.supply_eligible for hop in route.inspected_hops)
+        return rows
 
     def _agent_payload(
         self, config: ModelHubConfig, agent: ModelHubAgentSupplyConfig,
         *, live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
-        fast_catalog: FastModeCatalog | None = None,
+        fast_catalog: FastModeCatalog | None = None, registered: RegisteredModels | None = None,
     ) -> dict:
         """``fast_catalog`` is a freshly read fast-tier index, from a caller off the loop.
 
@@ -6528,6 +6544,8 @@ class ModelHubService:
         mutation responses are built on the controller loop.
         """
         backend = cast(BackendName, agent.backend)
+        if agent.mode == "hub":
+            config = registered_picker_config(config, registered)
         hidden = self._hidden_retired_model_ids(agent)
         builtin_models = (
             [model.id for model in agent.models if model.id not in hidden]
@@ -6682,6 +6700,10 @@ class ModelHubService:
             "catalog_models": [
                 {
                     **model,
+                    "routeable": (
+                        any(hop.supply_eligible for hop in model_resolutions[model["id"]].inspected_hops)
+                        if registered is not None and agent.mode == "hub" else model["routeable"]
+                    ),
                     "effort_menu": effort_menus[model["id"]],
                     "fast_mode": fast_hops.get(model["id"]) is not None,
                     "fast_mode_confirmed": (
@@ -6818,10 +6840,12 @@ class ModelHubService:
             return None
         return admitted, suppliers, tuple(enrichment)
 
-    def agent_model_candidates(self, backend: str) -> dict:
+    def agent_model_candidates(self, backend: str, *, registered: RegisteredModels | None = None) -> dict:
         agent_backend = cast(BackendName, backend)
         config = self.store.load()
         agent = self._agent(config, backend)
+        if agent.mode == "hub":
+            config = registered_picker_config(config, registered)
         from vibe.models_dev_catalog import native_protocol_for_model_id
 
         def protocol_payload(model_id: str) -> dict[str, str]:
@@ -6974,12 +6998,13 @@ class ModelHubService:
             ]
         return result
 
-    def list_agents(self) -> list[dict]:
+    def list_agents(self, *, registered: RegisteredModels | None = None) -> list[dict]:
         config = self.store.load()
         live_recovery = self.recovery.annotations(config)
         fast_catalog = self._load_fast_mode_catalog()
         return [
-            self._agent_payload(config, config.agents[backend], live_recovery=live_recovery, fast_catalog=fast_catalog)
+            self._agent_payload(config, config.agents[backend], live_recovery=live_recovery,
+                                fast_catalog=fast_catalog, registered=registered)
             for backend in MODEL_HUB_BACKENDS
         ]
 
@@ -8913,6 +8938,7 @@ class ModelHubService:
         confirmed_remove_hops: object = None,
         confirmed_interruptions: object = None,
     ) -> dict:
+        registered = await self.picker_registrations() if expected_suppliers else None
         async with self._mutation_lock:
             previous = self.store.load()
             config = self._clone_config(previous)
@@ -9010,7 +9036,7 @@ class ModelHubService:
                 if admission_error is not None:
                     raise ModelHubError(admission_error)
             projections = self._project_expected_suppliers(
-                config,
+                registered_picker_config(config, registered) if agent.mode == "hub" else config,
                 agent_backend,
                 parsed_expected_suppliers,
             )

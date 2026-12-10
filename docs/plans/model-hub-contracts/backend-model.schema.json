@@ -89,7 +89,7 @@
     },
     "routeable": {
       "type": "boolean",
-      "description": "Server-derived. False only for a backend-owned selector such as Claude Code Default that never names a Route key."
+      "description": "Server-derived picker eligibility. A backend-owned selector is not a route key. A retained Hub catalog row whose effective route has no supplying hop is not a model choice; the saved row and any pin remain intact."
     },
     "effort_menu": {
       "type": "object",
