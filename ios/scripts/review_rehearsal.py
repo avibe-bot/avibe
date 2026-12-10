@@ -23,6 +23,7 @@ STEPS = (
     "send_message", "agent_reply", "voice_consent", "account_and_data", "privacy_policy",
     "delete_account_entry",
 )
+REVIEWER_STEPS = tuple(step for step in STEPS if step != "voice_consent")
 FAILURES = {
     "signin_password": "config not_hittable not_signed_in password_field_not_focused",
     "list_instance": "not_found",
@@ -49,7 +50,8 @@ ISSUE_CALLSITES = (
 READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
 ISSUE_KIND = rb"assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type"
 ISSUE_CLASS = rb"snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|keyboard_focus|assertion_text|unrecognized"
-ISSUE_RAW = rb" issue_raw_type=([0-9]|1[0-5]|other) issue_raw_value=(none|0|[1-9][0-9]{0,3})"
+ISSUE_RAW = (rb" issue_raw_type=([0-9]|1[0-5]|other) issue_raw_value=(none|0|[1-9][0-9]{0,3})"
+             rb" issue_severity=([0-9]|unknown) issue_is_failure=(true|false|unknown)")
 STEP_NAME = b"|".join(step.encode("ascii") for step in STEPS)
 FIRST_ISSUE = (rb" issue_first_step=(" + STEP_NAME + rb"|between_steps|unknown)"
                rb" issue_first_phase=(row_lookup|tap|landing_probe|step_finalize|step_body|between_steps|unknown)")
@@ -89,6 +91,15 @@ CONVERSATION_COUNT = rb"(unknown|[0-9])"
 BOUNDED_GEOMETRY_INTEGER = rb"(?:0|[1-9][0-9]{0,2})"
 GEOMETRY_DIMENSION = rb"(unknown|" + BOUNDED_GEOMETRY_INTEGER + rb")"
 GEOMETRY_FRAME = rb"(unknown|" + rb",".join((BOUNDED_GEOMETRY_INTEGER,) * 4) + rb")"
+ACCOUNT_FIELDS = (
+    "switch_instance_exists", "switch_instance_hittable", "avatar_exists", "avatar_hittable", "account_sheet_open",
+    "entry_exists", "entry_hittable", "entry_enabled", "entry_in_window", "window_count", "window_valid_count",
+    "sheet_present", "keyboard_up", "orientation", "first_unmet",
+)
+ACCOUNT_DIAGNOSTICS = (
+    *((SEND_TRI,) * 9), CONVERSATION_COUNT, CONVERSATION_COUNT, SEND_TRI, SEND_TRI,
+    rb"(portrait|landscape|unknown)", rb"(switch_instance|avatar|account_sheet|entry|unknown)",
+)
 LINE = re.compile(
     rb"\[rehearsal\] step=(" + STEP_NAME
     + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
@@ -123,6 +134,8 @@ LINE = re.compile(
     + rb")?"
     + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
     rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
+    rb"(?:" + b"".join(b" " + key.encode("ascii") + b"=" + pattern for key, pattern in zip(ACCOUNT_FIELDS, ACCOUNT_DIAGNOSTICS))
+    + rb")?"
     rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
@@ -135,10 +148,19 @@ VOICE_LINE = re.compile(
 )
 LINE_LIMIT = 256
 # Failed open_instance carries the full fingerprint, strict issue and tap evidence.
-STEP_LINE_LIMIT = 802
+STEP_LINE_LIMIT = 850
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
+SCREEN_STATES = ("none", "ready", "secure_field_present", "secure_field_unreadable", "capture_unavailable",
+                 "publication_unverified")
+# The post-cleanup upload can still fail. Certify both outcomes for a ready pair.
+SCREEN_DISPOSITIONS = (
+    PREFIX + b"screens=none\n",
+    PREFIX + b"screens=uploaded count=2\n",
+    *(PREFIX + f"screens=withheld reason={state}\n".encode("ascii") for state in SCREEN_STATES[2:]),
+)
+SCREEN_ISSUE_PREFIX = b"[rehearsal-screenshot-issue]"
 # The shell emits this fixed sequence after cleanup. No path or diagnostic text
 # from cleanup is ever appended to the scanned report.
 CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_erase", "github_env",
@@ -177,7 +199,7 @@ def allowed_origin(value: str) -> bool:
 WITHHELD_REASONS = ("alphabet", "consistency", "length", "prefix", "other")
 
 
-def private_records(stream: BinaryIO, limit: int, *, prefix: bytes | None) -> Iterator[tuple[bytes, str]]:
+def private_records(stream: BinaryIO, limit: int, *, prefix: bytes | tuple[bytes, ...] | None) -> Iterator[tuple[bytes, str]]:
     """Read bounded LF records; expose only fixed rejection categories alongside private bytes."""
     total = 0
     while raw := stream.readline(limit + 1):
@@ -389,13 +411,16 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             note_withheld(withheld, "alphabet")
             continue
         (step, result, ms, detail, phase, kind, issue_class, issue_line, issue_in_test_file, issue_raw_type,
-         issue_raw_value, issue_callsite, first_step, first_phase, ax_issues, tapped, consent, row_returned, post_tap,
-         reads, other_kind, other_class, other_raw_type, other_raw_value, other_first_step, other_first_phase,
+         issue_raw_value, severity, is_failure, issue_callsite, first_step, first_phase, ax_issues, tapped, consent,
+         row_returned, post_tap, reads, other_kind, other_class, other_raw_type, other_raw_value, other_severity,
+         other_is_failure, other_first_step, other_first_phase,
          landing, account, observation, *tail) = (
             (field or b"").decode("ascii") for field in match.groups()
         )
         page = tail[:len(PAGE_FIELDS)]
-        agent_bubble, *diagnostics, empty_by, issues_before = tail[len(PAGE_FIELDS):]
+        agent_bubble, *diagnostics = tail[len(PAGE_FIELDS):]
+        empty_by, *account_diag, issues_before = diagnostics[-(len(ACCOUNT_FIELDS) + 2):]
+        diagnostics = diagnostics[:-(len(ACCOUNT_FIELDS) + 2)]
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
         send_start = len(CONVERSATION_FIELDS)
         composer_start = send_start + len(SEND_FIELDS)
@@ -463,6 +488,16 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 valid = valid and empty_by in {"nil", "empty", "placeholder", "whitespace"}
             elif not needs_send or send[0] == "wait":
                 valid = valid and empty_by == "unknown"
+        valid = valid and bool(account_diag[0]) == (step == "account_and_data" and result == "failed")
+        if account_diag[0]:
+            count_windows, count_valid = account_diag[9:11]
+            if count_windows != "unknown" and count_valid != "unknown":
+                valid = valid and int(count_valid) <= int(count_windows)
+            valid = valid and account_diag[-1] in {
+                "not_hittable": {"switch_instance", "avatar", "unknown"},
+                "not_found": {"account_sheet", "entry", "unknown"},
+                "test_issue": {"unknown"},
+            }.get(detail, set())
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -484,17 +519,19 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             f" {key}={value}" for key, value in (
                 ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class),
                 ("issue_line", issue_line), ("issue_in_test_file", issue_in_test_file), ("issue_raw_type", issue_raw_type),
-                ("issue_raw_value", issue_raw_value), ("issue_callsite", issue_callsite),
+                ("issue_raw_value", issue_raw_value), ("issue_severity", severity), ("issue_is_failure", is_failure),
+                ("issue_callsite", issue_callsite),
                 ("issue_first_step", first_step), ("issue_first_phase", first_phase), ("ax_issues", ax_issues),
                 ("consent_tapped", tapped), ("consent_outcome", consent),
                 ("row_tap_returned", row_returned), ("post_tap_nav", post_tap), ("landing_reads", reads),
                 ("issue_type", other_kind), ("issue_class", other_class), ("issue_raw_type", other_raw_type),
-                ("issue_raw_value", other_raw_value), ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
+                ("issue_raw_value", other_raw_value), ("issue_severity", other_severity), ("issue_is_failure", other_is_failure),
+                ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
                 ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
                 *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
-                ("composer_empty_by", empty_by), ("issues_before", issues_before),
+                ("composer_empty_by", empty_by), *zip(ACCOUNT_FIELDS, account_diag), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
@@ -614,8 +651,96 @@ def read_window(stream: BinaryIO) -> tuple[int, int]:
     return size
 
 
+COMPLETION_PREFIX = b"[rehearsal-completion]"
+COMPLETION = re.compile(rb"\[rehearsal-completion\] strict_issues=(0|1|multiple)")
+FINAL_STEP_PREFIX = PREFIX + b"step=delete_account_entry "
+
+
+def read_submission_end(stream: BinaryIO) -> tuple[str | None, bool]:
+    """Verify a unique completion receipt after the last step; keep it private."""
+    count = None
+    final_step_seen = receipt_seen = invalid = screenshot_issue = False
+    prefixes = (FINAL_STEP_PREFIX, COMPLETION_PREFIX, SCREEN_ISSUE_PREFIX)
+    for row, problem in private_records(stream, STEP_LINE_LIMIT, prefix=prefixes):
+        if problem:
+            # A rejected reserved row cannot be identified after the bounded reader drains it.
+            invalid = True
+        elif row.startswith(SCREEN_ISSUE_PREFIX):
+            screenshot_issue = True
+        elif row.startswith(FINAL_STEP_PREFIX):
+            invalid |= receipt_seen or final_step_seen
+            final_step_seen = True
+        else:
+            match = COMPLETION.fullmatch(row)
+            invalid |= receipt_seen or not final_step_seen or match is None
+            receipt_seen = True
+            if match:
+                count = match[1].decode("ascii")
+    return (None if invalid else count), screenshot_issue
+
+
+def step_fields(suffix: str) -> dict[str, str]:
+    return dict(token.split("=", 1) for token in suffix.split())
+
+
+def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password_in_public_output: str,
+                       cleanup: str, preflight: str, ui_withheld: bool = False, device: str | None = None,
+                       window_size: tuple[int, int] = (0, 0), status: str | None = None,
+                       xcode_wait: str | None = None, final_strict_issues: str | None = None,
+                       strict_screenshot_issue: bool = False) -> bytes:
+    # `counts` does not mean issue-free: every reviewer step has positive evidence,
+    # and the only allowed blemish is the declared raw-102 landing-probe limit.
+    # Voice probes and descriptive diagnostics (e.g. severity or agent_bubble) are not gates.
+    reason = None
+    limit = "none"
+    if password_in_public_output != "false":
+        reason = "publication_unverified"
+    elif cleanup != "ok":
+        reason = "cleanup"
+    elif preflight != "clean":
+        reason = "preflight_not_clean"
+    elif device == "ipad-a16" and not 1 <= window_size[0] < window_size[1] <= 4096:
+        reason = "window_unobserved"
+    elif strict_screenshot_issue:
+        reason = "unallowed_issue"
+    elif ui_withheld:
+        reason = "ui_records_withheld"
+    else:
+        for step in REVIEWER_STEPS:
+            result, fields = steps.get(step, ("unknown", {}))
+            if result == "passed_with_issue" and step == "open_instance":
+                allowed = {
+                    "issue_raw_value": "102", "issue_callsite": "page_classify",
+                    "issue_first_step": "open_instance", "issue_first_phase": "landing_probe", "row_tap_returned": "true",
+                    "post_tap_nav": "left_list", "landing": "workbench",
+                }
+                if not all(fields.get(key) == value for key, value in allowed.items()):
+                    reason = "unallowed_issue"
+                    break
+                limit = "issue_102_landing_probe"
+            elif result != "passed":
+                reason = "reviewer_step_unproven"
+                break
+            if (fields.get("ax_issues", "0") != "0"
+                    or fields.get("issues_before", "0") not in ({"0", "1"} if limit != "none" else {"0"})
+                    or (result == "passed" and (fields.get("issue_type", "none") != "none" or "issue_raw_value" in fields))):
+                reason = "unallowed_issue"
+                break
+    # Historical already-scanned rows have no run status/receipt and are replayed only
+    # by the fixture test. A live report always requires independent end evidence.
+    if not reason and status is not None:
+        expected_count = "0" if limit == "none" else "1"
+        if final_strict_issues == "multiple" or final_strict_issues == "1" and expected_count == "0":
+            reason = "unallowed_issue"
+        elif (final_strict_issues != expected_count or xcode_wait != "exited"
+              or status not in ({"passed"} if limit == "none" else {"passed", "failed"})):
+            reason = "xctest_unproven"
+    tokens = f"fails reason={reason}" if reason else f"counts limit={limit}"
+    return PREFIX + f"verdict={tokens}\n".encode("ascii")
+
+
 def render_report(directory: Path, preflight: str, status: str, xcode_wait: str | None = None,
-                  device: str | None = None) -> bytes:
+                  device: str | None = None, *, submission: bool = False) -> bytes:
     if device is not None and device not in DEVICES:
         raise ValueError
     # Called only by the scanner. Voice can produce evidence even if its
@@ -624,9 +749,14 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     ui_withheld: dict[str, int] = {}
     ui_ran = status != "voice_gate"
     width = height = 0
+    final_strict_issues = None
+    strict_screenshot_issue = False
     if ui_ran:
         with open_log(directory / "raw-rehearsal.log") as stream:
             records, ui_withheld = read_steps(stream)
+            if submission:
+                stream.seek(0)
+                final_strict_issues, strict_screenshot_issue = read_submission_end(stream)
             if device is not None:
                 stream.seek(0)
                 width, height = read_window(stream)
@@ -677,7 +807,19 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
         failed_step = "compatibility_window"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
-    return "".join(rows).encode("ascii")
+    body = "".join(rows).encode("ascii")
+    if not submission:
+        return body
+    # Private staging frame: two verdict lines (cleanup ok / failed), then one
+    # shared report body. Nothing publishes these alternatives together.
+    steps = {step: (row[0], step_fields(row[3])) for step, row in records.items()}
+    return b"".join(
+        submission_verdict(steps, password_in_public_output="false", cleanup=cleanup,
+                           preflight=preflight_result, ui_withheld=bool(ui_withheld), device=device,
+                           window_size=(width, height), status=status, xcode_wait=xcode_wait,
+                           final_strict_issues=final_strict_issues, strict_screenshot_issue=strict_screenshot_issue)
+        for cleanup in ("ok", "failed")
+    ) + body
 
 
 def transformed_passwords(password: str) -> tuple[bytes, ...]:
@@ -701,15 +843,21 @@ def scan_publication(candidate: bytes, password: str) -> str:
     if not password or not 0 < len(candidate) < PUBLIC_REPORT_LIMIT:
         return "unknown"
     spellings = transformed_passwords(password)
-    if any(value in SIMULATOR_CLEARED for value in spellings):
+    command_lines = (SIMULATOR_CLEARED, *(f"screens={state}\n".encode("ascii") for state in SCREEN_STATES))
+    if any(value in line for line in command_lines for value in spellings):
         return "true"
-    # Cleanup runs after the scanner. Certify every possible successful-scan
-    # publication, including the separators between its fixed lines and report.
+    # Cleanup and upload run after the scanner. Cover the report and all fixed
+    # screenshot outcomes, including a match spanning the report's final LF.
+    clean_verdict, failed_verdict, body = candidate.split(b"\n", 2)
     for size in range(len(CLEANUP_TOKENS) + 1):
         for tokens in combinations(CLEANUP_TOKENS, size):
             cleanup = PREFIX + b"cleanup=" + (",".join(tokens) or "ok").encode("ascii") + b"\n"
-            if any(value in SCAN_CLEAN_LINE + cleanup + candidate for value in spellings):
-                return "true"
+            verdict = failed_verdict if tokens else clean_verdict
+            public = SCAN_CLEAN_LINE + cleanup + verdict + b"\n" + body
+            for line in SCREEN_DISPOSITIONS:
+                published = public + line
+                if any(value in published for value in spellings):
+                    return "true"
     return "false"
 
 
@@ -793,7 +941,45 @@ def configure_test_run(products: Path) -> None:
         plistlib.dump(spec, stream)
 
 
+SCREEN_NAMES = ("previous_step.png", "account_step_failed.png")
+SCREEN_LIMIT = 2 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SCREEN_WITHHELD = (b"secure_field_present\n", b"secure_field_unreadable\n", b"capture_unavailable\n")
+
+
+def stage_failure_screens(source: Path, destination: Path) -> str:
+    """Stage an all-or-nothing pair from the private XCTest writer, never read the result bundle."""
+    if source.is_symlink() or not source.is_dir():
+        return "capture_unavailable"
+    try:
+        names = {entry.name for entry in source.iterdir()}
+        with open_log(source / "screens.status") as receipt:
+            status = receipt.read(32)
+        if names == {"screens.status"} and status in SCREEN_WITHHELD:
+            return status.decode("ascii").rstrip("\n")
+        if status != b"ready\n" or names != {"screens.status", *SCREEN_NAMES}:
+            return "capture_unavailable"
+        images = []
+        for name in SCREEN_NAMES:
+            with open_log(source / name) as image:
+                data = image.read(SCREEN_LIMIT + 1)
+            if not len(PNG_SIGNATURE) < len(data) <= SCREEN_LIMIT or not data.startswith(PNG_SIGNATURE):
+                return "capture_unavailable"
+            images.append(data)
+        destination.mkdir(mode=0o700)
+        for name, data in zip(SCREEN_NAMES, images):
+            with (destination / name).open("xb") as image:
+                if image.write(data) != len(data):
+                    return "capture_unavailable"
+        return "ready"
+    except (OSError, LogTooLarge):
+        return "capture_unavailable"
+
+
 def main(args: list[str]) -> int:
+    if len(args) == 3 and args[0] == "stage-failure-screens":
+        print(stage_failure_screens(Path(args[1]), Path(args[2])))
+        return 0
     if len(args) == 2 and args[0] == "configure-test-run":
         try:
             configure_test_run(Path(args[1]))
@@ -847,7 +1033,8 @@ def main(args: list[str]) -> int:
             if (password and wait_valid and (device is None or device in DEVICES)
                     and args[2] in {"passed", "failed", "timeout", "voice_gate"}):
                 try:
-                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait, device)
+                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait, device,
+                                              submission=True)
                 except FileNotFoundError:
                     reason = "raw_log_missing"
                 except (OSError, LogTooLarge):

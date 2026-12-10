@@ -28,6 +28,7 @@ struct RehearsalStepContractFixture {
         case continued
         case openConversationDiagnostics = "open_conversation_diagnostics"
         case sendDiagnostics = "send_diagnostics"
+        case accountAndDataDiagnostics = "account_and_data_diagnostics"
         case fingerprintBars = "fingerprint_bars"
         case fingerprintNavBools = "fingerprint_nav_bools"
         case lateTestIssuePromotions = "late_test_issue_promotions"
@@ -145,6 +146,7 @@ struct RehearsalStepContractFixture {
             emitContinued()
             emitOpenConversationDiagnostics()
             emitSendDiagnostics()
+            emitAccountAndDataDiagnostics()
             emitFingerprintBars()
             emitFingerprintNavBools()
             emitLateTestIssuePromotions()
@@ -164,6 +166,8 @@ struct RehearsalStepContractFixture {
             emitOpenConversationDiagnostics()
         case .sendDiagnostics:
             emitSendDiagnostics()
+        case .accountAndDataDiagnostics:
+            emitAccountAndDataDiagnostics()
         case .fingerprintBars:
             emitFingerprintBars()
         case .fingerprintNavBools:
@@ -269,6 +273,10 @@ struct RehearsalStepContractFixture {
                     (step == .sendMessage && result == .failed && detail == .noBubble)
                     ? defaultSendMessageDiag
                     : nil
+                let accountDiag: RehearsalAccountAndDataDiagnostic? =
+                    (step == .accountAndData && result == .failed)
+                    ? (detail == .notHittable ? defaultPreSheetSwitchAccountDiag : (detail == .notFound ? defaultAccountSheetOpenEntryDiag : .allUnknown))
+                    : nil
                 let stepIssue: RehearsalStepIssueDiagnostic? =
                     (result == .failed && detail == .testIssue)
                     ? RehearsalStepIssueDiagnostic(
@@ -293,6 +301,7 @@ struct RehearsalStepContractFixture {
                         openConversationDiagnostic: openConvDiag,
                         sendMessageDiagnostic: sendDiag,
                         sendComposerEmptyBy: sendEmptyBy,
+                        accountAndDataDiagnostic: accountDiag,
                         stepIssue: stepIssue
                     ))
                 }
@@ -688,8 +697,10 @@ struct RehearsalStepContractFixture {
             }
         }
         // `issue_raw_value` boundary sweep (`0`, `16`, `9999`, `-1`, `10000`, `nil`) including
-        // maximal reachable closed-set `landing_probe` line (`raw_value=9999` + widest reachable
-        // tokens + `maxFingerprint`).
+        // maximal reachable closed-set `landing_probe` line (`raw_value=9999` +
+        // `issue_severity=unknown` + `issue_is_failure=unknown` + widest reachable tokens +
+        // `maxFingerprint`), plus `issue_severity` (`0..9`/`unknown`) x `issue_is_failure`
+        // (`true`/`false`/`unknown`) coverage including positive `severity=9` + `is_failure=false`.
         let rawSamples: [Int?] = [0, 16, 9_999, -1, 10_000, nil]
         for raw in rawSamples {
             let obs = RehearsalOpenInstanceObservation(
@@ -700,6 +711,8 @@ struct RehearsalStepContractFixture {
                 issueInTestFile: .unknown,
                 issueRawType: RehearsalIssueRawType(validating: raw),
                 issueRawValue: RehearsalIssueRawValue(validating: raw),
+                issueSeverity: raw == 9_999 ? .unknown : (raw == 16 ? .level(9) : .level(0)),
+                issueIsFailure: raw == 9_999 ? .unknown : (raw == 16 ? .false : .true),
                 issueCallsite: .consentRecheck,
                 issueFirstStep: .openInstance,
                 issueFirstPhase: .landingProbe,
@@ -720,6 +733,62 @@ struct RehearsalStepContractFixture {
                 ms: RehearsalRecordFormatter.maxMilliseconds,
                 detail: .testIssue,
                 observation: obs
+            ))
+        }
+        // Focused `issue_severity` (`0..9` + out-of-range/nil -> `unknown`) x `issue_is_failure`
+        // sweep on both `open_instance` and non-`open_instance` strict issue groups, without
+        // multiplying the full core matrix.
+        let severitySamples: [Int?] = [0, 1, 9, -1, 10, nil]
+        for (idx, sev) in severitySamples.enumerated() {
+            let isFailure = RehearsalTriState.allCases[idx % RehearsalTriState.allCases.count]
+            let severity = RehearsalIssueSeverity(validating: sev)
+            let openSevObs = RehearsalOpenInstanceObservation(
+                issuePhase: .landingProbe,
+                issueType: .unknownType,
+                issueClass: .unrecognized,
+                issueLine: .line(42),
+                issueInTestFile: .true,
+                issueRawType: .other,
+                issueRawValue: .value(16),
+                issueSeverity: severity,
+                issueIsFailure: sev == 9 ? .false : isFailure,
+                issueCallsite: .pageClassify,
+                issueFirstStep: .openInstance,
+                issueFirstPhase: .landingProbe,
+                axIssues: 0,
+                consentTapped: false,
+                consentOutcome: .notShown,
+                rowTapReturned: true,
+                postTapNav: .stillList,
+                landingReads: 1,
+                landing: .welcomeOrList,
+                accountSignedIn: .true,
+                observation: .valid,
+                fingerprint: nil
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openInstance,
+                result: .failed,
+                ms: 42,
+                detail: .testIssue,
+                observation: openSevObs
+            ))
+            let stepSevDiag = RehearsalStepIssueDiagnostic(
+                issueType: .unknownType,
+                issueClass: .unrecognized,
+                issueRawType: .other,
+                issueRawValue: .value(16),
+                issueSeverity: severity,
+                issueIsFailure: sev == 9 ? .false : isFailure,
+                firstStep: .signinPassword,
+                firstPhase: .stepBody
+            )
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .signinPassword,
+                result: .failed,
+                ms: 42,
+                detail: .testIssue,
+                stepIssue: stepSevDiag
             ))
         }
         // `row_tap_returned` / `post_tap_nav` tri-state coverage on `tap` and `wrong_landing`
@@ -943,6 +1012,10 @@ struct RehearsalStepContractFixture {
                     (step == .sendMessage && result == .failed && detail == .noBubble)
                     ? defaultSendMessageDiag
                     : nil
+                let accountDiag: RehearsalAccountAndDataDiagnostic? =
+                    (step == .accountAndData && result == .failed)
+                    ? (detail == .notHittable ? defaultPreSheetAvatarAccountDiag : (detail == .notFound ? defaultAccountSheetClosedDiag : .allUnknown))
+                    : nil
                 let stepIssue: RehearsalStepIssueDiagnostic? =
                     (result == .failed && detail == .testIssue) ? continuedStepIssue : nil
                 let sendEmptyBy: RehearsalComposerEmptyBy? =
@@ -957,6 +1030,7 @@ struct RehearsalStepContractFixture {
                     openConversationDiagnostic: openConvDiag,
                     sendMessageDiagnostic: sendDiag,
                     sendComposerEmptyBy: sendEmptyBy,
+                    accountAndDataDiagnostic: accountDiag,
                     stepIssue: stepIssue,
                     issuesBefore: 1
                 ))
@@ -1831,6 +1905,168 @@ struct RehearsalStepContractFixture {
                 sendComposerEmptyBy: .whitespace,
                 stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
+            ))
+        }
+    }
+
+    private static let defaultPreSheetSwitchAccountDiag = RehearsalAccountAndDataDiagnostic(
+        switchInstanceExists: .true,
+        switchInstanceHittable: .false,
+        avatarExists: .true,
+        avatarHittable: .true,
+        accountSheetOpen: .false,
+        entryExists: .true,
+        entryHittable: .false,
+        entryEnabled: .true,
+        entryInWindow: .false,
+        windowCount: 1,
+        windowValidCount: 1,
+        sheetPresent: .false,
+        keyboardUp: .false,
+        orientation: .portrait,
+        firstUnmet: .switchInstance
+    )
+
+    private static let defaultPreSheetAvatarAccountDiag = RehearsalAccountAndDataDiagnostic(
+        switchInstanceExists: .true,
+        switchInstanceHittable: .true,
+        avatarExists: .true,
+        avatarHittable: .false,
+        accountSheetOpen: .false,
+        entryExists: .true,
+        entryHittable: .false,
+        entryEnabled: .false,
+        entryInWindow: .true,
+        windowCount: 2,
+        windowValidCount: 1,
+        sheetPresent: .false,
+        keyboardUp: .true,
+        orientation: .portrait,
+        firstUnmet: .avatar
+    )
+
+    private static let defaultAccountSheetClosedDiag = RehearsalAccountAndDataDiagnostic(
+        switchInstanceExists: .true,
+        switchInstanceHittable: .true,
+        avatarExists: .true,
+        avatarHittable: .true,
+        accountSheetOpen: .false,
+        entryExists: .false,
+        entryHittable: .false,
+        entryEnabled: .false,
+        entryInWindow: .unknown,
+        windowCount: 1,
+        windowValidCount: 1,
+        sheetPresent: .false,
+        keyboardUp: .false,
+        orientation: .portrait,
+        firstUnmet: .accountSheet
+    )
+
+    private static let defaultAccountSheetOpenEntryDiag = RehearsalAccountAndDataDiagnostic(
+        switchInstanceExists: .true,
+        switchInstanceHittable: .false,
+        avatarExists: .true,
+        avatarHittable: .false,
+        accountSheetOpen: .true,
+        entryExists: .true,
+        entryHittable: .false,
+        entryEnabled: .true,
+        entryInWindow: .true,
+        windowCount: 1,
+        windowValidCount: 1,
+        sheetPresent: .true,
+        keyboardUp: .false,
+        orientation: .portrait,
+        firstUnmet: .entry
+    )
+
+    /// Emits closed-set `account_and_data` failure diagnostic rows covering all failure stages
+    /// (`switch_instance`, `avatar`, `account_sheet`, `entry`, `unknown`), count clamping (`0..9`/
+    /// `unknown`), all orientations (`portrait`/`landscape`/`unknown`), `test_issue` + fallback,
+    /// and presence guards proving `passed/ok` and `skipped/after_failure` omit the group.
+    private static func emitAccountAndDataDiagnostics() {
+        let samples: [(RehearsalDetail, Int, RehearsalAccountAndDataDiagnostic?, Int?)] = [
+            (.notHittable, 16_800, defaultPreSheetSwitchAccountDiag, nil),
+            (.notHittable, 16_800, defaultPreSheetAvatarAccountDiag, 1),
+            (.notFound, 20_100, defaultAccountSheetClosedDiag, nil),
+            (.notFound, 20_200, defaultAccountSheetOpenEntryDiag, 1),
+            // Insufficient independent sheet evidence -> `first_unmet=unknown` (never guesses).
+            (.notFound, 20_300, RehearsalAccountAndDataDiagnostic(
+                switchInstanceExists: .unknown,
+                switchInstanceHittable: .unknown,
+                avatarExists: .unknown,
+                avatarHittable: .unknown,
+                accountSheetOpen: .unknown,
+                entryExists: .false,
+                entryHittable: .unknown,
+                entryEnabled: .unknown,
+                entryInWindow: .unknown,
+                windowCount: 0,
+                windowValidCount: 0,
+                sheetPresent: .unknown,
+                keyboardUp: .false,
+                orientation: .landscape,
+                firstUnmet: .unknown
+            ), nil),
+            // Clamped count saturation (`12 -> 9`) + Privacy confirm failure (`first_unmet=entry`).
+            (.notFound, 15_050, RehearsalAccountAndDataDiagnostic(
+                switchInstanceExists: .false,
+                switchInstanceHittable: .false,
+                avatarExists: .false,
+                avatarHittable: .false,
+                accountSheetOpen: .true,
+                entryExists: .false,
+                entryHittable: .false,
+                entryEnabled: .false,
+                entryInWindow: .false,
+                windowCount: 12,
+                windowValidCount: 10,
+                sheetPresent: .true,
+                keyboardUp: .false,
+                orientation: .portrait,
+                firstUnmet: .entry
+            ), nil),
+            // Late `test_issue` promotion with an already-captured known-stage snapshot:
+            // preserves all 14 independently observed fields while forcing `first_unmet=unknown`.
+            (.testIssue, 16_850, defaultPreSheetSwitchAccountDiag, 1),
+            // `test_issue` with nil diagnostic -> `allUnknown` fallback (`first_unmet=unknown`).
+            (.testIssue, RehearsalRecordFormatter.maxMilliseconds, nil, 1),
+        ]
+        let maxStepIssue = RehearsalStepIssueDiagnostic(
+            issueType: .unmatchedExpected,
+            issueClass: .axCannotComplete,
+            issueRawType: .other,
+            issueRawValue: .value(9_999),
+            issueSeverity: .unknown,
+            issueIsFailure: .unknown,
+            firstStep: .accountAndData,
+            firstPhase: .stepBody
+        )
+        for (detail, ms, diag, issuesBefore) in samples {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .accountAndData,
+                result: .failed,
+                ms: ms,
+                detail: detail,
+                accountAndDataDiagnostic: diag,
+                stepIssue: detail == .testIssue ? maxStepIssue : nil,
+                issuesBefore: issuesBefore
+            ))
+        }
+        // Presence guards: `passed/ok` and `skipped/after_failure` NEVER emit the diagnostic group
+        // even when a non-nil struct is passed.
+        for (result, detail) in [
+            (RehearsalResult.passed, RehearsalDetail.ok),
+            (.skipped, .afterFailure),
+        ] {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .accountAndData,
+                result: result,
+                ms: 42,
+                detail: detail,
+                accountAndDataDiagnostic: defaultPreSheetSwitchAccountDiag,
+                issuesBefore: 1
             ))
         }
     }

@@ -20,6 +20,7 @@ END = "// END REHEARSAL RECORD FORMATTER\n"
 FIRST_FAILURE = (
     b"[rehearsal] step=signin_password result=failed ms=0 detail=test_issue issue_type=unknown_type"
     b" issue_class=unrecognized issue_raw_type=other issue_raw_value=none"
+    b" issue_severity=unknown issue_is_failure=unknown"
     b" issue_first_step=signin_password issue_first_phase=step_body\n"
 )
 SIGNIN_PREFIX = (
@@ -47,6 +48,7 @@ def verify(executable: Path) -> tuple[int, int]:
     count = longest = 0
     longest_row = b""
     continued_prefixes = {}
+    known_issue_metadata = set()
     with subprocess.Popen([str(executable)], stdout=subprocess.PIPE) as producer:
         assert producer.stdout is not None
         try:
@@ -75,6 +77,8 @@ def verify(executable: Path) -> tuple[int, int]:
                 if raw != f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode("ascii"):
                     raise ValueError(f"Swift record {count} did not round-trip byte for byte")
                 seen_steps.add(step)
+                if b" issue_severity=9 issue_is_failure=false " in raw:
+                    known_issue_metadata.add(step == "open_instance")
                 if (step, result, detail) == ("send_message", "failed", "no_bubble") and len(raw) > len(longest_send_row):
                     longest_send_row, longest_send_prefix = raw, prefix
                 if (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable"):
@@ -102,7 +106,9 @@ def verify(executable: Path) -> tuple[int, int]:
     rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
     if rows or withheld != {"length": 1}:
         raise ValueError("A Swift row grown one byte beyond the bound must be rejected before parsing")
-    verify_publication(reader, SIGNIN_PREFIX, longest_row, "post_tap_nav=still_list")
+    if known_issue_metadata != {True, False}:
+        raise ValueError("Known severity and failure flag must round-trip in both issue field groups")
+    verify_publication(reader, SIGNIN_PREFIX, longest_row, "issue_severity=unknown issue_is_failure=unknown")
     if len(longest_send_row) != SEND_LINE_BUDGET:
         raise ValueError(f"The widest Swift Send diagnostic must exercise {SEND_LINE_BUDGET} bytes, got {len(longest_send_row)}")
     verify_publication(reader, longest_send_prefix, longest_send_row, "matches_known_chat_placeholder=unknown")

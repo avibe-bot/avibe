@@ -1815,6 +1815,36 @@ build uses it), the deferred removal of fixture stores (it acts only on WebKit's
 "in use (by network process)" refusal), the cold-first-tap expected failure
 (only on an iOS 27 simulator) and the dispatch-only `ios-sdk-comparison`.
 
+### App Review rehearsal submission verdict
+
+`ios-review-rehearsal` keeps `overall=` and the job status unchanged:
+`passed_with_issue` still makes `overall=failed`. Use the separate
+`[rehearsal] verdict=` line to decide whether the run counts for submission.
+
+- All nine reviewer steps must have positive evidence: `signin_password`,
+  `list_instance`, `open_instance`, `open_conversation`, `send_message`,
+  `agent_reply`, `account_and_data`, `privacy_policy`, and `delete_account_entry`.
+  They must be `passed`, except that `open_instance` may be `passed_with_issue`
+  only with `issue_raw_value=102`, `issue_callsite=page_classify`, first issue
+  in `open_instance` / `landing_probe`, `row_tap_returned=true`,
+  `post_tap_nav=left_list`, and `landing=workbench`.
+- The public password scan must be verified as `false`, cleanup must be `ok`,
+  and password preflight must be `clean`. iPad must also have a valid observed
+  portrait window; `0 × 0` means unobserved. A live run needs a private XCTest
+  completion receipt that accounts for exactly zero strict issues, or exactly one
+  for the raw 102 exception. A timeout or an otherwise unexplained XCTest
+  failure cannot count. Any other issue, withheld UI record,
+  or failed, skipped, missing, or unknown reviewer evidence fails the verdict.
+  `voice_transcribe` and `voice_consent` are not reviewer steps; diagnostic-only
+  values such as issue severity and `agent_bubble` do not decide the verdict.
+- `verdict=counts limit=none` means all required evidence passed without an
+  issue. `verdict=counts limit=issue_102_landing_probe` means all required
+  evidence is positive with only the declared limit: 「观察到未分类的 XCTest issue（raw 102）；这些回合里重新观察到稳定的 Workbench 并继续」.
+  Otherwise the report uses `verdict=fails reason=` with a closed reason:
+  `publication_unverified`, `cleanup`, `preflight_not_clean`,
+  `ui_records_withheld`, `reviewer_step_unproven`, `unallowed_issue`,
+  `window_unobserved`, or `xctest_unproven`.
+
 ## TestFlight
 
 PR builds never sign or upload. `.github/workflows/ios-testflight.yml` is the
