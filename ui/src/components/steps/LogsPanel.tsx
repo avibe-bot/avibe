@@ -1,5 +1,5 @@
 import type { TranslationKey } from '@/i18n/types';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   FileText,
@@ -12,11 +12,23 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
 import { useApi, type LogEntry, type LogSource } from '../../context/ApiContext';
+import { startVisibleTicker } from '../../lib/useVisibleNow';
 import { Button } from '../ui/button';
 import { SearchBox } from '../ui/search-box';
 import { Select } from '../ui/select';
 
 type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'ALL';
+
+const LOG_PAGE_SIZE = 200;
+const LOG_AUTO_REFRESH_MS = 5000;
+
+interface ParsedLogEntry {
+  log: LogEntry;
+  location?: string;
+  content: string;
+  searchMessage: string;
+  searchLogger: string;
+}
 
 const LEVEL_PILL: Record<string, string> = {
   DEBUG: 'border-edge bg-field text-muted',
@@ -43,21 +55,27 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   const { t } = useTranslation();
   const api = useApi();
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logsBatch, setLogsBatch] = useState(0);
   const [sources, setSources] = useState<LogSource[]>([]);
   const [selectedSource, setSelectedSource] = useState('all');
   const [loading, setLoading] = useState(false);
   const [logsTotal, setLogsTotal] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [levelFilter, setLevelFilter] = useState<LogLevel>('ALL');
+  const [pageWindow, setPageWindow] = useState<{ key: string; count: number }>({
+    key: '',
+    count: LOG_PAGE_SIZE,
+  });
   const [autoRefresh, setAutoRefresh] = useState(false);
   const logsContainerRef = useRef<HTMLDivElement>(null);
-  const autoRefreshRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadLogs = async (source = selectedSource) => {
     setLoading(true);
     try {
       const res = await api.getLogs(2000, source);
       setLogs(res.logs);
+      setLogsBatch((n) => n + 1);
       setLogsTotal(res.total);
       setSources(res.sources);
       setSelectedSource(res.source);
@@ -72,19 +90,14 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    if (autoRefresh) {
-      autoRefreshRef.current = setInterval(() => {
-        void loadLogs(selectedSource);
-      }, 5000);
-    } else if (autoRefreshRef.current) {
-      clearInterval(autoRefreshRef.current);
-      autoRefreshRef.current = null;
-    }
-    return () => {
-      if (autoRefreshRef.current) {
-        clearInterval(autoRefreshRef.current);
-      }
-    };
+    if (!autoRefresh) return undefined;
+    let skipInitial = true;
+    const stop = startVisibleTicker(() => {
+      if (skipInitial) return;
+      void loadLogs(selectedSource);
+    }, LOG_AUTO_REFRESH_MS);
+    skipInitial = false;
+    return stop;
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
   }, [autoRefresh, selectedSource]);
 
@@ -94,19 +107,61 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
     }
   }, [logs]);
 
-  const filteredLogs = useMemo(
-    () =>
-      logs.filter((log) => {
-        const matchesLevel = levelFilter === 'ALL' || log.level === levelFilter;
-        const matchesSearch =
-          !searchQuery ||
-          log.message.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          log.logger.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          log.timestamp.includes(searchQuery);
-        return matchesLevel && matchesSearch;
-      }),
-    [logs, levelFilter, searchQuery]
+  const filterKey = `${logsBatch}:${levelFilter}:${deferredSearchQuery}`;
+  const visibleCount = pageWindow.key === filterKey ? pageWindow.count : LOG_PAGE_SIZE;
+
+  // Pre-parse message locations and lowercase search keys once per fetched batch
+  // in newest-first order so keystrokes never re-run 2,000 regexes or re-reverse.
+  const parsedLogs = useMemo<ParsedLogEntry[]>(() => {
+    const newestFirst: ParsedLogEntry[] = new Array(logs.length);
+    for (let i = 0; i < logs.length; i++) {
+      const log = logs[logs.length - 1 - i];
+      const { location, content } = parseLogMessage(log.message);
+      newestFirst[i] = {
+        log,
+        location,
+        content,
+        searchMessage: log.message.toLowerCase(),
+        searchLogger: log.logger.toLowerCase(),
+      };
+    }
+    return newestFirst;
+  }, [logs]);
+
+  const filteredLogs = useMemo(() => {
+    const queryLower = deferredSearchQuery.toLowerCase();
+    return parsedLogs.filter(({ log, searchMessage, searchLogger }) => {
+      const matchesLevel = levelFilter === 'ALL' || log.level === levelFilter;
+      if (!matchesLevel) return false;
+      if (!deferredSearchQuery) return true;
+      return (
+        searchMessage.includes(queryLower) ||
+        searchLogger.includes(queryLower) ||
+        log.timestamp.includes(deferredSearchQuery)
+      );
+    });
+  }, [parsedLogs, levelFilter, deferredSearchQuery]);
+
+  const visibleLogs = useMemo(
+    () => filteredLogs.slice(0, visibleCount),
+    [filteredLogs, visibleCount],
   );
+  const hasMoreVisible = visibleCount < filteredLogs.length;
+
+  const showMoreLogs = useCallback(() => {
+    setPageWindow((prev) => {
+      const current = prev.key === filterKey ? prev.count : LOG_PAGE_SIZE;
+      return { key: filterKey, count: Math.min(filteredLogs.length, current + LOG_PAGE_SIZE) };
+    });
+  }, [filterKey, filteredLogs.length]);
+
+  const handleLogsScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    if (!hasMoreVisible) return;
+    const el = event.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 300) {
+      showMoreLogs();
+    }
+  }, [hasMoreVisible, showMoreLogs]);
 
   const levelCounts = useMemo(() => {
     const counts: Record<string, number> = { DEBUG: 0, INFO: 0, WARNING: 0, ERROR: 0 };
@@ -283,61 +338,68 @@ export const LogsPanel: React.FC<LogsPanelProps> = ({
         ) : (
           <div
             ref={logsContainerRef}
+            onScroll={handleLogsScroll}
             className="flex-1 divide-y divide-border overflow-y-auto"
             style={{ minHeight: '500px', maxHeight: 'calc(100vh - 380px)' }}
           >
-            {filteredLogs
-              .slice()
-              .reverse()
-              .map((log, i) => {
-                const { location, content } = parseLogMessage(log.message);
-                return (
-                  <div
-                    key={i}
+            {visibleLogs.map(({ log, location, content }, i) => (
+              <div
+                key={i}
+                className={clsx(
+                  'px-4 py-2.5 transition-colors hover:bg-wash',
+                  log.level === 'ERROR' && 'bg-destructive/[0.04]',
+                  log.level === 'WARNING' && 'bg-gold/[0.04]'
+                )}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[10px] text-muted">{log.timestamp}</span>
+                  <span
                     className={clsx(
-                      'px-4 py-2.5 transition-colors hover:bg-wash',
-                      log.level === 'ERROR' && 'bg-destructive/[0.04]',
-                      log.level === 'WARNING' && 'bg-gold/[0.04]'
+                      'inline-block min-w-[60px] rounded border px-1.5 py-0.5 text-center font-mono text-[10px] font-bold',
+                      LEVEL_PILL[log.level] || LEVEL_PILL.INFO
                     )}
                   >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[10px] text-muted">{log.timestamp}</span>
-                      <span
-                        className={clsx(
-                          'inline-block min-w-[60px] rounded border px-1.5 py-0.5 text-center font-mono text-[10px] font-bold',
-                          LEVEL_PILL[log.level] || LEVEL_PILL.INFO
-                        )}
-                      >
-                        {log.level}
-                      </span>
-                      <span
-                        className="max-w-[220px] truncate font-mono text-[10px] text-muted"
-                        title={log.logger}
-                      >
-                        {log.logger}
-                      </span>
-                      <span className="font-mono text-[10px] text-muted/70">
-                        {getSourceLabel(log.source)}
-                      </span>
-                      {location && (
-                        <span className="font-mono text-[10px] text-muted/70">[{location}]</span>
-                      )}
-                    </div>
-                    <div
-                      className={clsx(
-                        'mt-1.5 whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed',
-                        log.level === 'ERROR'
-                          ? 'text-destructive-ink'
-                          : log.level === 'WARNING'
-                            ? 'text-gold-ink'
-                            : 'text-foreground'
-                      )}
-                    >
-                      {content}
-                    </div>
-                  </div>
-                );
-              })}
+                    {log.level}
+                  </span>
+                  <span
+                    className="max-w-[220px] truncate font-mono text-[10px] text-muted"
+                    title={log.logger}
+                  >
+                    {log.logger}
+                  </span>
+                  <span className="font-mono text-[10px] text-muted/70">
+                    {getSourceLabel(log.source)}
+                  </span>
+                  {location && (
+                    <span className="font-mono text-[10px] text-muted/70">[{location}]</span>
+                  )}
+                </div>
+                <div
+                  className={clsx(
+                    'mt-1.5 whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed',
+                    log.level === 'ERROR'
+                      ? 'text-destructive-ink'
+                      : log.level === 'WARNING'
+                        ? 'text-gold-ink'
+                        : 'text-foreground'
+                  )}
+                >
+                  {content}
+                </div>
+              </div>
+            ))}
+            {hasMoreVisible && (
+              <div className="flex justify-center px-4 py-3">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  onClick={showMoreLogs}
+                >
+                  {t('projects.loadMore')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>

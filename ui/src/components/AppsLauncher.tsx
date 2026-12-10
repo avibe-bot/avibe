@@ -1,15 +1,37 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronUp, LayoutGrid, Pin } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
-import { Dock } from './apps/Dock';
 import { ContextMenu, ContextMenuItem } from './ui/context-menu';
+import { ErrorBoundary } from './ui/error-boundary';
 import { useAppLaunch } from '../apps/useAppLaunch';
 import { useOptionalDock } from '../context/DockContext';
+import { ToastContext } from '../context/ToastContext';
 import { useShowPageDrag } from '../context/showPageDrag';
+import { isChunkLoadError } from '../lib/chunkLoadError';
+import { lazyPage } from '../lib/lazyPage';
 import { useRouteSurfaceActive } from '../lib/routeSurfaceActivity';
+import { useLatestRef } from '../lib/useLatestRef';
+
+const LazyDock = lazyPage(() => import('./apps/Dock').then((module) => module.Dock));
+
+function DockLoadFailed({ error, onFailed }: { error: unknown; onFailed: () => void }) {
+  const { t } = useTranslation();
+  const toast = useContext(ToastContext);
+  const messageKey = isChunkLoadError(error) ? 'errorBoundary.chunkLoadBody' as const : 'errorBoundary.body' as const;
+  const latest = useLatestRef({ onFailed, toast, t, messageKey });
+
+  useEffect(() => {
+    LazyDock.reset();
+    const { onFailed: close, toast: toastCtx, t: translate, messageKey: key } = latest.current;
+    toastCtx?.showToast(translate(key), 'error');
+    close();
+  }, [latest]);
+
+  return null;
+}
 
 // The sidebar bottom-left "Apps" button that reveals the Dock (ui/design: apps/dock/hover, apps/dock/open).
 //   - hover        → the Dock floats up ABOVE the button (transient preview; the
@@ -74,11 +96,9 @@ const LauncherPresentation = ({ pinned, setPinned }: {
     // The optional hostname/version rows can move the slot without resizing it.
     if (slot.parentElement?.parentElement) observer.observe(slot.parentElement.parentElement);
     window.addEventListener('resize', measure);
-    window.addEventListener('scroll', measure, true);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', measure);
-      window.removeEventListener('scroll', measure, true);
     };
   }, []);
 
@@ -88,7 +108,21 @@ const LauncherPresentation = ({ pinned, setPinned }: {
     return () => window.removeEventListener('dragend', resetDragHover);
   }, []);
 
+  const preloadDock = useCallback(() => {
+    void LazyDock.preload().catch(() => {
+      // Load failures are caught and recovered inside the Dock ErrorBoundary when opened.
+    });
+  }, []);
+
+  const handleDockLoadFailed = useCallback(() => {
+    setPinned(false);
+    setHovering(false);
+    setDragHovering(false);
+    suppressHover.current = true;
+  }, [setPinned]);
+
   const openHover = () => {
+    preloadDock();
     if (suppressHover.current) return;
     if (closeTimer.current !== null) {
       window.clearTimeout(closeTimer.current);
@@ -166,6 +200,7 @@ const LauncherPresentation = ({ pinned, setPinned }: {
       <button
         type="button"
         onClick={onClick}
+        onFocus={preloadDock}
         onContextMenu={(e) => {
           e.preventDefault();
           setMenu({ x: e.clientX, y: e.clientY });
@@ -197,7 +232,14 @@ const LauncherPresentation = ({ pinned, setPinned }: {
           onMouseLeave={queueClose}
           className="absolute bottom-full left-0 z-50 mb-2"
         >
-          <Dock />
+          <ErrorBoundary
+            variant="inline"
+            fallback={({ error }) => <DockLoadFailed error={error} onFailed={handleDockLoadFailed} />}
+          >
+            <Suspense fallback={null}>
+              <LazyDock />
+            </Suspense>
+          </ErrorBoundary>
         </div>
       )}
 

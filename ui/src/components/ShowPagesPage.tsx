@@ -23,6 +23,7 @@ import { useDock } from '../context/DockContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useWindowManager } from '../context/WindowManagerContext';
 import { copyTextToClipboard } from '../lib/utils';
+import { startVisibleTicker } from '../lib/useVisibleNow';
 import { isConfiguredAssistantId } from '../lib/agentBackends';
 import { internalPwaLinkTarget, openLinkInNewContext } from '../lib/pwaNavigation';
 import { copyHref, displayLink } from '../lib/showPageLinks';
@@ -512,8 +513,13 @@ export function ShowPagesView({
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
+    let skipInitial = true;
+    const stop = startVisibleTicker(() => {
+      if (skipInitial) return;
+      setNow(Date.now());
+    }, 60_000);
+    skipInitial = false;
+    return stop;
   }, []);
 
   const copy = async (page: ShowPage) => {

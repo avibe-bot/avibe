@@ -14,10 +14,16 @@ import {
 import { useLatestRef } from '@/lib/useLatestRef';
 import { DESKTOP_MEDIA_QUERY, isDesktopViewport } from '../lib/useIsDesktop';
 import {
+  WindowManagerActionsContext,
   WindowManagerContext,
+  WindowManagerFilterContext,
+  WindowManagerStoreContext,
   WindowLaunchLifetimeContext,
+  createWindowManagerStore,
+  filterWindowManagerSnapshot,
   type WindowBounds,
   type WindowInstance,
+  type WindowManagerActions,
   type WindowManagerValue,
 } from './WindowManagerContext';
 
@@ -329,7 +335,20 @@ export const WindowManagerProvider: React.FC<{
   }, [focus]);
 
   const setBounds = useCallback((id: string, patch: Partial<WindowBounds>) => {
-    setWindows((prev) => prev.map((w) => (w.id === id ? { ...w, bounds: { ...w.bounds, ...patch } } : w)));
+    setWindows((prev) => {
+      const target = prev.find((w) => w.id === id);
+      if (!target) return prev;
+      const nextBounds = { ...target.bounds, ...patch };
+      if (
+        nextBounds.x === target.bounds.x &&
+        nextBounds.y === target.bounds.y &&
+        nextBounds.width === target.bounds.width &&
+        nextBounds.height === target.bounds.height
+      ) {
+        return prev;
+      }
+      return prev.map((w) => (w.id === id ? { ...w, bounds: nextBounds } : w));
+    });
   }, []);
 
   const setTitle = useCallback((id: string, title: string | undefined) => {
@@ -433,10 +452,8 @@ export const WindowManagerProvider: React.FC<{
     );
   }, [isAppAllowed, windows, windowsRef]);
 
-  const value = useMemo<WindowManagerValue>(
+  const actions = useMemo<WindowManagerActions>(
     () => ({
-      windows: visibleWindows,
-      focusedId: visibleFocusedId,
       announceForeground,
       openApp,
       close,
@@ -452,11 +469,60 @@ export const WindowManagerProvider: React.FC<{
       setStateProvider,
       markClosing,
       confirmClose,
-      gestureActive,
       setGestureActive,
     }),
-    [visibleWindows, visibleFocusedId, announceForeground, openApp, close, focus, focusCanvas, minimize, restore, toggleMaximize, setBounds, setTitle, setParams, setCloseGuard, setStateProvider, markClosing, confirmClose, gestureActive],
+    [announceForeground, openApp, close, focus, focusCanvas, minimize, restore, toggleMaximize, setBounds, setTitle, setParams, setCloseGuard, setStateProvider, markClosing, confirmClose],
   );
 
-  return <WindowLaunchLifetimeContext.Provider value={launchLifetime}><WindowManagerContext.Provider value={value}>{children}</WindowManagerContext.Provider></WindowLaunchLifetimeContext.Provider>;
+  // Volatile state lives behind a subscribable snapshot store so high-frequency
+  // geometry updates (60–120 Hz drag/resize) only re-render consumers that actually
+  // read `windows`, while action-only and focus-only readers stay untouched.
+  const [store] = useState(() =>
+    createWindowManagerStore({
+      windows: visibleWindows,
+      focusedId: visibleFocusedId,
+      gestureActive,
+    }),
+  );
+
+  useLayoutEffect(() => {
+    store.publish({
+      windows: visibleWindows,
+      focusedId: visibleFocusedId,
+      gestureActive,
+    });
+  }, [store, visibleWindows, visibleFocusedId, gestureActive]);
+
+  // Keep WindowManagerContext referentially stable during high-frequency drags
+  // (only recomposing when actions or capability filter change) while exposing
+  // live capability-filtered getters for backwards compatibility.
+  const value = useMemo<WindowManagerValue>(
+    () => ({
+      ...actions,
+      get windows() {
+        return filterWindowManagerSnapshot(store.getSnapshot(), isAppAllowed).windows;
+      },
+      get focusedId() {
+        return filterWindowManagerSnapshot(store.getSnapshot(), isAppAllowed).focusedId;
+      },
+      get gestureActive() {
+        return store.getSnapshot().gestureActive;
+      },
+    }),
+    [actions, store, isAppAllowed],
+  );
+
+  return (
+    <WindowLaunchLifetimeContext.Provider value={launchLifetime}>
+      <WindowManagerActionsContext.Provider value={actions}>
+        <WindowManagerStoreContext.Provider value={store}>
+          <WindowManagerFilterContext.Provider value={isAppAllowed}>
+            <WindowManagerContext.Provider value={value}>
+              {children}
+            </WindowManagerContext.Provider>
+          </WindowManagerFilterContext.Provider>
+        </WindowManagerStoreContext.Provider>
+      </WindowManagerActionsContext.Provider>
+    </WindowLaunchLifetimeContext.Provider>
+  );
 };

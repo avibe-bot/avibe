@@ -293,4 +293,39 @@ describe('FlipList', () => {
     frame();
     expect(ghosts().filter((ghost) => ghost.textContent === 'n')).toEqual([]);
   });
+
+  it('skips DOM measurement and rAF scheduling on unrelated re-renders with identical ids', () => {
+    const rectSpy = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+    const rafSpy = vi.mocked(window.requestAnimationFrame);
+
+    const UnrelatedList = ({ ids, tick }: { ids: string[]; tick: number }) => (
+      <MotionPreferenceContext.Provider value={null}>
+        <FlipList ids={ids} className="flex flex-col">
+          {ids.map((id) => (
+            <article key={id} data-flip-id={id}>
+              {id}-{tick}
+            </article>
+          ))}
+        </FlipList>
+      </MotionPreferenceContext.Provider>
+    );
+
+    const view = render(<UnrelatedList ids={['a', 'b', 'c', 'd']} tick={0} />);
+    rectSpy.mockClear();
+    rafSpy.mockClear();
+
+    // Multiple unrelated re-renders with identical order must not thrash layout or queue rAF.
+    view.rerender(<UnrelatedList ids={['a', 'b', 'c', 'd']} tick={1} />);
+    view.rerender(<UnrelatedList ids={['a', 'b', 'c', 'd']} tick={2} />);
+    expect(rectSpy).not.toHaveBeenCalled();
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(frames).toHaveLength(0);
+
+    // Real reorder still measures and animates identically.
+    view.rerender(<UnrelatedList ids={['c', 'a', 'b', 'd']} tick={3} />);
+    expect(rectSpy).toHaveBeenCalled();
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+    frame();
+    expect(moves(on('a'))[0].keyframes[0]).toEqual({ transform: 'translate(0px, -48px)' });
+  });
 });

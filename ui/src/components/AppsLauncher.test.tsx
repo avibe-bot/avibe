@@ -2,19 +2,28 @@
 
 import { createInstance } from 'i18next';
 import { MemoryRouter } from 'react-router-dom';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../i18n/en.json';
+import { ToastContext } from '../context/ToastContext';
 import { RouteSurfaceActiveContext } from '../lib/routeSurfaceActivity';
 import { AppsLauncher } from './AppsLauncher';
 
 const windowManager = vi.hoisted(() => ({ openApp: vi.fn() }));
 const drag = vi.hoisted(() => ({ active: false, dropToDock: vi.fn() }));
+const dockState = vi.hoisted(() => ({ shouldThrow: false }));
 
 vi.mock('../lib/useIsDesktop', () => ({ isDesktopViewport: () => true }));
-vi.mock('./apps/Dock', () => ({ Dock: () => <div data-testid="dock-content">Dock content</div> }));
+vi.mock('./apps/Dock', () => ({
+  Dock: () => {
+    if (dockState.shouldThrow) {
+      throw new TypeError('Failed to fetch dynamically imported module: Dock.js');
+    }
+    return <div data-testid="dock-content">Dock content</div>;
+  },
+}));
 vi.mock('../context/WindowManagerContext', async (importOriginal) => ({ ...await importOriginal<typeof import('../context/WindowManagerContext')>(), useWindowManager: () => windowManager }));
 vi.mock('../context/showPageDrag', () => ({
   useShowPageDrag: () => drag,
@@ -47,6 +56,7 @@ beforeEach(() => {
   windowManager.openApp.mockReset();
   drag.active = false;
   drag.dropToDock.mockReset();
+  dockState.shouldThrow = false;
 });
 
 afterEach(() => {
@@ -55,7 +65,7 @@ afterEach(() => {
 });
 
 describe('AppsLauncher foreground affordance', () => {
-  it('keeps pin, hover Dock and context-menu launch behavior on the blue treatment', () => {
+  it('keeps pin, hover Dock and context-menu launch behavior on the blue treatment', async () => {
     renderLauncher();
     const button = screen.getByRole('button', { name: 'Apps' });
     const trigger = button.parentElement;
@@ -65,8 +75,10 @@ describe('AppsLauncher foreground affordance', () => {
     expect(button.className).toContain('shadow-mark-sm-cyan');
     expect(button.querySelector('svg')?.className.baseVal).toContain('text-cyan-ink');
 
-    fireEvent.mouseEnter(trigger!);
-    expect(screen.getByTestId('dock-content')).toBeTruthy();
+    await act(async () => {
+      fireEvent.mouseEnter(trigger!);
+    });
+    expect(await screen.findByTestId('dock-content')).toBeTruthy();
 
     fireEvent.click(button);
     expect(button.getAttribute('aria-pressed')).toBe('true');
@@ -77,6 +89,52 @@ describe('AppsLauncher foreground affordance', () => {
     const openLibrary = screen.getByRole('menuitem', { name: 'Open App Library' });
     fireEvent.click(openLibrary);
     expect(windowManager.openApp).toHaveBeenCalledWith('library', expect.objectContaining({ reuse: true, params: expect.objectContaining({ launchRequestId: expect.any(String) }) }));
+  });
+
+  it('does not attach a global capture-phase scroll listener on window', () => {
+    const add = vi.spyOn(window, 'addEventListener');
+    const view = renderLauncher();
+    const scrollListeners = add.mock.calls.filter(([type]) => type === 'scroll');
+    expect(scrollListeners).toEqual([]);
+    view.unmount();
+    add.mockRestore();
+  });
+
+  it('contains Dock load failures inside AppsLauncher and recovers on the next open', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const showToast = vi.fn();
+    dockState.shouldThrow = true;
+
+    try {
+      render(
+        <MemoryRouter>
+          <I18nextProvider i18n={i18n}>
+            <ToastContext.Provider value={{ showToast }}>
+              <RouteSurfaceActiveContext.Provider value={true}>
+                <div data-testid="shell-sibling">Shell alive</div>
+                <AppsLauncher />
+              </RouteSurfaceActiveContext.Provider>
+            </ToastContext.Provider>
+          </I18nextProvider>
+        </MemoryRouter>,
+      );
+
+      const button = screen.getByRole('button', { name: 'Apps' });
+      fireEvent.click(button);
+
+      // The launcher stays mounted, the sibling shell stays intact, and an error toast fires.
+      expect(await screen.findByTestId('shell-sibling')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Apps' }).getAttribute('aria-pressed')).toBe('false');
+      expect(showToast).toHaveBeenCalledWith(expect.any(String), 'error');
+
+      // Once the transient failure clears, clicking Apps again loads the Dock cleanly.
+      dockState.shouldThrow = false;
+      fireEvent.click(screen.getByRole('button', { name: 'Apps' }));
+      expect(await screen.findByTestId('dock-content')).toBeTruthy();
+    } finally {
+      dockState.shouldThrow = false;
+      consoleError.mockRestore();
+    }
   });
 
   it('removes its body portal on final unmount', () => {
@@ -95,7 +153,7 @@ describe('AppsLauncher foreground affordance', () => {
 
 
 describe('AppsLauncher Settings suspension', () => {
-  it('keeps pin while retiring Dock/menu/listeners and recomputing placement on return', () => {
+  it('keeps pin while retiring Dock/menu/listeners and recomputing placement on return', async () => {
     const add = vi.spyOn(window, 'addEventListener');
     const remove = vi.spyOn(window, 'removeEventListener');
     const rendered = render(launcher());
@@ -110,7 +168,7 @@ describe('AppsLauncher Settings suspension', () => {
       for (const args of listeners) expect(remove.mock.calls).toContainEqual(args);
       rendered.rerender(launcher());
       expect(screen.getByRole('button', { name: 'Apps' }).getAttribute('aria-pressed')).toBe('true');
-      expect(screen.getByTestId('dock-content')).toBeTruthy();
+      expect(await screen.findByTestId('dock-content')).toBeTruthy();
       expect(screen.queryByRole('menuitem')).toBeNull();
     }
     fireEvent.click(screen.getByRole('button', { name: 'Apps' }));

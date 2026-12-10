@@ -35,6 +35,9 @@ import { AgentGraphSearch } from './AgentGraphSearch';
 // RunningAgentsTab). SSE covers lifecycle writes when connected.
 const POLL_INTERVAL_MS = 4000;
 const LIVENESS_POLL_INTERVAL_MS = 30000;
+// Coalesce bursts of SSE lifecycle events from concurrent agents into one
+// trailing refresh window so 8+ active agents do not hammer /api/agents-graph.
+const SSE_REFRESH_COALESCE_MS = 600;
 
 type GraphPayload = AgentGraphResult & { live_unreachable?: boolean };
 
@@ -304,24 +307,58 @@ export const AgentGraphTab: React.FC = () => {
   }, [fetchGraph]);
 
   // Realtime: reuse the workbench SSE bus (runs/turn/session events) — no new
-  // transport (contract). Refetch in the background on any signal.
+  // transport (contract). Coalesce bursts into one trailing refresh window, and
+  // defer refreshes while the tab is hidden until it becomes visible again.
   useEffect(() => {
-    return api.connectWorkbenchEvents({
+    let coalesceTimer: number | null = null;
+    let dirtyWhileHidden = false;
+    const scheduleBackgroundRefresh = () => {
+      if (document.visibilityState !== 'visible') {
+        dirtyWhileHidden = true;
+        return;
+      }
+      if (coalesceTimer !== null) return;
+      coalesceTimer = window.setTimeout(() => {
+        coalesceTimer = null;
+        if (document.visibilityState !== 'visible') {
+          dirtyWhileHidden = true;
+          return;
+        }
+        void fetchGraph(true);
+      }, SSE_REFRESH_COALESCE_MS);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && dirtyWhileHidden) {
+        dirtyWhileHidden = false;
+        if (coalesceTimer !== null) {
+          window.clearTimeout(coalesceTimer);
+          coalesceTimer = null;
+        }
+        void fetchGraph(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const disconnect = api.connectWorkbenchEvents({
       // Every gap ends here, whichever leg it was on, so this is the catch-up.
       // The bridge report is only the indicator's level: it comes with its own
       // `onConnected`, and refetching from both would pay twice for one gap.
-      onConnected: () => void fetchGraph(true),
+      onConnected: scheduleBackgroundRefresh,
       onEventBridgeStatus: ({ connected }) => setEventBridgeConnected(connected),
       onError: () => setEventBridgeConnected(false),
-      onRunsUpdated: () => void fetchGraph(true),
-      onTurnStart: () => void fetchGraph(true),
-      onTurnEnd: () => void fetchGraph(true),
-      onSessionStatus: () => void fetchGraph(true),
+      onRunsUpdated: scheduleBackgroundRefresh,
+      onTurnStart: scheduleBackgroundRefresh,
+      onTurnEnd: scheduleBackgroundRefresh,
+      onSessionStatus: scheduleBackgroundRefresh,
       // Visibility/scope/project moves arrive as session.activity — refetch so a
       // session leaves/enters its bucket immediately instead of waiting for the
       // 30s liveness poll.
-      onSessionActivity: () => void fetchGraph(true),
+      onSessionActivity: scheduleBackgroundRefresh,
     });
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
+      disconnect();
+    };
   }, [api, fetchGraph]);
 
   // Low-rate reconciliation poll (orphan/liveness is a sampled snapshot).
