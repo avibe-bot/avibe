@@ -1,0 +1,89 @@
+"""Redact ordinary-turn captures and record blocking leaf-level differences."""
+import hashlib
+import json
+import sys
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def evidence(junit, rows, status):
+    testcases = ET.parse(junit).getroot().iter('testcase') if junit.is_file() else ()
+    cases = {}
+    for case in testcases:
+        name = case.attrib['name']
+        fault = next((child for child in case if child.tag in {'failure', 'error', 'skipped'}), None)
+        state = fault.tag if fault is not None else 'pass'
+        item = {'result': state}
+        if fault is not None:
+            summary = (fault.attrib.get('message') or '').split(':', 1)[0].split('\n', 1)[0]
+            item['failure_class'] = summary if summary.replace(' ', '').isidentifier() else None
+            # Only explicitly authored fixture paths, not host/process paths or assertion operands.
+            lines = [line.split(':', 2)[:2] for line in (fault.text or '').splitlines()
+                     if line.startswith(('tests/e2e/test_sync_grouping_', 'tests/e2e/sync_grouping_tls_peer.py:'))]
+            item['fixture_locations'] = [':'.join(pair) for pair in lines if len(pair) == 2 and pair[1].strip().isdigit()]
+        cases[name] = item
+    captured = {}
+    for file in sorted(rows.glob('*.json')):
+        data = json.loads(file.read_bytes())
+        assert file.stem == data['route'] and data['schema'] == 1
+        captured[data['route']] = {'sha256': digest(data), 'turns': [
+            {'status': item['status'], 'outcome': item['outcome'], 'upstream_requests': len(item['requests']),
+             'stream': item['content_type'] == 'text/event-stream'} for item in data['turns']
+        ]}
+    return {'pytest_exit': status, 'cases': cases, 'captured': captured}
+
+
+ABSENT = object()
+
+
+def difference(left, right, p=''):
+    if left is ABSENT or right is ABSENT or type(left) is not type(right):
+        yield p, 'missing/type changed', left, right
+    elif isinstance(left, dict):
+        for k in sorted(left.keys() | right.keys()):
+            yield from difference(left.get(k, ABSENT), right.get(k, ABSENT), f'{p}/{k}')
+    elif isinstance(left, list):
+        for i in range(max(len(left), len(right))):
+            yield from difference(left[i] if i < len(left) else ABSENT, right[i] if i < len(right) else ABSENT, f'{p}/{i}')
+    elif left != right:
+        yield p, 'value changed', left, right
+
+
+def qualified_pair(left, right):
+    return left['pytest_exit'] == right['pytest_exit'] == 0 and len(left['cases']) == len(right['cases']) == 27 and \
+        set(left['cases']) == set(right['cases']) and all(x['result'] == 'pass' for side in (left, right)
+                                                        for x in side['cases'].values()) and \
+        len(left['captured']) == len(right['captured']) == 25 and set(left['captured']) == set(right['captured'])
+
+
+def compare(base, new, output):
+    base_report, new_report = (json.loads((folder.parent.parent / 'evidence' / f'{folder.parent.name}-ordinary.json')
+                                         .read_bytes()) for folder in (base, new))
+    diffs = {}
+    # Equality is typed and explicit across missing, null and values. No -4 ledger is imported.
+    for name in sorted({f.name for folder in (base, new) for f in folder.glob('*.json')}):
+        one, two = (json.loads((folder / name).read_bytes()) if (folder / name).is_file() else ABSENT
+                    for folder in (base, new))
+        changed = [{
+            'path': p or '/', 'reason': reason,
+            'baseline': 'missing' if a is ABSENT else ('null' if a is None else digest(a)),
+            'candidate': 'missing' if b is ABSENT else ('null' if b is None else digest(b)),
+        } for p, reason, a, b in difference(one, two)]
+        if changed:
+            diffs[name.removesuffix('.json')] = changed
+    accepted = qualified_pair(base_report, new_report) and not diffs
+    result = {'complete_match': accepted, 'differences': diffs,
+              'ordinary_matrix_complete': qualified_pair(base_report, new_report)}
+    output.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
+    return int(not accepted)
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'compare':
+        raise SystemExit(compare(*map(Path, sys.argv[2:])))
+    junit, rows, output = map(Path, sys.argv[1:4])
+    output.write_text(json.dumps(evidence(junit, rows, int(sys.argv[4])), indent=2, sort_keys=True) + '\n')

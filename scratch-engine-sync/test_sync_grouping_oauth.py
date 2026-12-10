@@ -1,0 +1,117 @@
+"""Ordinary 3.2.8 Hub-managed OAuth routes using only file fixtures and loopback."""
+
+import copy
+import gzip
+import json
+from contextlib import AsyncExitStack
+
+import pytest
+from aiohttp import web
+
+from tests.e2e.sync_grouping_tls_peer import tls_grant_peer
+from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
+from tests.e2e.test_sync_grouping_ordinary import (
+    ARGS,
+    TOOL,
+    _check,
+    _exercise,
+    _response,
+    _safe_headers,
+    _write_row,
+)
+from tests.test_model_hub_google import GOOGLE_RESPONSE, _server, _sse
+from tests.test_model_hub_l3 import _source
+
+pytestmark = pytest.mark.e2e_model_hub
+
+# Vendor, grant provider, frontend, upstream response protocol, route model,
+# and optional official-shaped TLS target for grants without an override.
+OAUTH_ROUTES = (
+    ('anthropic', 'claude', 'anthropic', 'anthropic', 'claude-sonnet-4-6', ('api.anthropic.com',)),
+    ('openai', 'codex', 'openai_responses', 'openai_responses', 'gpt-6-sol', ('chatgpt.com',)),
+    ('gemini', 'antigravity', 'openai_chat', 'google', 'gemini-3-flash', ()),
+    ('kimi', 'kimi', 'openai_chat', 'openai_chat', 'kimi-k2.6', ()),
+    ('xai', 'xai', 'openai_chat', 'openai_responses', 'grok-4.7-build-fast', ()),
+)
+
+
+def test_oauth_inventory_matches_installed_wheel():
+    from vibe.model_hub_runtime.adapter import _HUB_SUBSCRIPTION_PROTOCOLS, _OAUTH_ENDPOINTS
+
+    observed = {key: val[2] for key, val in _OAUTH_ENDPOINTS.items()}
+    assert observed.pop('codex') == observed['openai']  # Same grant provider and start flow; not a second executor.
+    assert observed == {vendor: provider for vendor, provider, *_ in OAUTH_ROUTES}
+    assert _HUB_SUBSCRIPTION_PROTOCOLS == {vendor: client for vendor, _, client, *_ in OAUTH_ROUTES
+                                          if vendor in {'gemini', 'kimi', 'xai'}}
+
+
+@pytest.mark.parametrize(('vendor', 'provider', 'frontend', 'upstream', 'model', 'authorities'), OAUTH_ROUTES,
+                         ids=[spec[0] for spec in OAUTH_ROUTES])
+async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, frontend, upstream, model, authorities):
+    seen = []
+    controls = []
+    key = f'synthetic-ordinary-{provider}'
+    if provider == 'claude':
+        key = f'sk-ant-oat-{key}'
+    if provider == 'antigravity':
+        key = f'ya29.{key}'
+    upstream_model = model
+
+    async def peer(request):
+        raw = await request.read()
+        if request.headers.get('Content-Encoding', '').lower() == 'gzip' and raw.startswith(b'\x1f\x8b'):
+            raw = gzip.decompress(raw)
+        body = json.loads(raw) if raw else {}
+        if request.path.endswith(':fetchAvailableModels') and provider == 'antigravity':
+            controls.append(request.path)
+            return web.json_response({'models': {model: {}}})
+        if request.path.endswith((':loadCodeAssist', ':fetchQuotaStatus')) and provider == 'antigravity':
+            controls.append(request.path)
+            return web.json_response({'cloudaicompanionProject': 'fixture-project'})
+        seen.append({'method': request.method, 'path': request.path, 'query': dict(request.query),
+                     'headers': _safe_headers(request.headers, key), 'body': body})
+        ordinal = len(seen)
+        if ordinal > 3:
+            return web.json_response({'error': 'duplicate fixture call'}, status=409)
+        if provider != 'antigravity' or ordinal == 3:
+            return _response(upstream, upstream_model, ordinal, stream=body.get('stream') is True)
+        obj = copy.deepcopy(GOOGLE_RESPONSE)
+        if ordinal == 1:
+            obj['candidates'][0]['content']['parts'] = [{'functionCall': {'name': TOOL['name'], 'args': ARGS}}]
+        if 'streamGenerateContent' in request.path:
+            return web.Response(body=_sse({'response': obj}), content_type='text/event-stream')
+        return web.json_response({'response': obj})
+
+    async with AsyncExitStack() as peers:
+        root = await peers.enter_async_context(_server(peer))
+        env = {}
+        dial = []
+        credentials = {
+            'type': provider, 'email': 'ordinary-fixture@example.invalid', 'access_token': key,
+            'refresh_token': '', 'expired': '2099-01-01T00:00:00Z', 'expires_at': '2099-01-01T00:00:00Z',
+            'account_id': 'ordinary-fixture-account', 'plan_type': 'pro',
+        }
+        if authorities:
+            proxy, ca, dial = await peers.enter_async_context(tls_grant_peer(tmp_path, authorities, peer))
+            credentials['proxy_url'] = proxy
+            env['SSL_CERT_FILE'] = ca
+        else:
+            credentials['base_url'] = root
+        if provider == 'antigravity':
+            credentials['project_id'] = 'fixture-project'
+            env['ANTIGRAVITY_MODEL_ENDPOINT_URL'] = root
+        with _isolated_engine_adapter(tmp_path, monkeypatch, extra_engine_env=env) as adapter:
+            auth_name = f'{provider}-ordinary-fixture.json'
+            adapter.state_store.write_oauth_auth_file(auth_name, credentials)
+            source_id = 'src_ordinary001'
+            source = _source(source_id, 'Synthetic subscription', vendor=vendor, protocol=frontend, model_id=model)
+            source.kind = 'subscription'
+            source.billing = 'monthly'
+            source.credential_ref = adapter.state_store.bind_oauth_credential(source_id, vendor, auth_name)
+            turns = await _exercise(tmp_path, adapter, source, frontend, seen)
+    _write_row(f'oauth-{vendor}-{frontend}', turns)
+    assert 'rejected' not in dial, 'unexpected authority, refused locally'
+    if authorities:
+        assert dial, 'OAuth route did not dial the synthetic provider peer'
+    _check(turns, source, upstream_model, frontend,
+           expected_text='Answer: 上海' if provider == 'antigravity' else 'mock response')
