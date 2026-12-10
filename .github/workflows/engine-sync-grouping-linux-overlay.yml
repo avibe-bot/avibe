@@ -53,8 +53,9 @@ jobs:
           go mod download
           pattern='TestClaudeExecutorFastHTTPDecodeErrorKeepsRetryHeaders|TestClaudeExecutor_ErrorCarriesRetryHeaders|TestClaudeRateLimitError_HeadersFiltersToRetryAndUnifiedRatelimit|TestClaudeExecutor_AuthManager_429ExposesRatelimitHeaders|TestClaudeMessagesRoute_Ordinary429PassthroughRatelimitHeaders|TestExecutionErrorMessage(FindsUpstreamHeadersThroughWrappers|KeepsCPARetryTimingForEveryConsumer|FiltersUpstreamHeadersLikeSuccess|DirectResponseKeepsPrimaryHeaders)'
           env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
-            bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" go test -mod=readonly -p 2 -count=1 -json \
-              -run "$pattern" ./internal/runtime/executor ./sdk/api/handlers > "$RUNNER_TEMP/overlay-tests.jsonl" || status=$?
+            bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" bash -c 'out=$1; shift; exec "$@" > "$out"' _ \
+              "$RUNNER_TEMP/overlay-tests.jsonl" go test -mod=readonly -p 2 -count=1 -json \
+              -run "$pattern" ./internal/runtime/executor ./sdk/api/handlers || status=$?
           jq -s '[.[] | select(.Action == "pass" or .Action == "fail" or .Action == "skip") | {Action,Package,Test}]' \
             "$RUNNER_TEMP/overlay-tests.jsonl" > "$RUNNER_TEMP/proof/overlay-results.json"
           if [[ ${status:-0} != 0 ]]; then
