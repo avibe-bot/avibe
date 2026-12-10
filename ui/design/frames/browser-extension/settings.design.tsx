@@ -1,13 +1,15 @@
 // Settings › Devices with a browser connected through the Avibe extension (#4862, second round). The
 // page is the shipped DevicesPageView; only the data is proposed: the browser is one row per instance
 // link, named after the browser and computer, online while the extension holds its connection.
-// What the shipped row cannot say yet (the "Browser tabs" capability, an active hand-over, "Remove"
-// for an extension link) is listed in docs/plans/device-browser-extension.md.
+// What the shipped detail cannot say yet (the "Browser tabs" capability with Take back, and Remove
+// scoped to one instance) is drawn as a kit draft in `detail-additions`.
 import { DESIGN_NOW } from '../../shell/clock';
 import { frames, type FrameSpec } from '../../frame';
 import { DevicesPageView, type DevicesPageViewProps } from '@/components/devices/DevicesPageView';
 import type { Device, DeviceActivity, Reach } from '@/components/devices/types';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
+import { BrowserDeviceDetail } from '../../kit/browser-extension';
+import { workbenchFixtures } from '../workbench/fixtures';
 
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
 const tx = (zh: string, en: string) => (isEn ? en : zh);
@@ -50,7 +52,21 @@ const frame = (name: string, title: string, height: number, props: DevicesPageVi
 const designFrames = frames([
   frame('list', '设置 › 设备 · 浏览器一行：在线、扩展版本', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity }),
   frame('list-offline', '设置 › 设备 · 浏览器不在线：显示最后一次在线', 900, { reach, devices: [{ ...macbook, self: true }, iphone, offline], activity }),
-  frame('detail', '设置 › 设备 · 浏览器详情：移除（结束这个实例的连接和正在进行的交出）', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity, detail: 'chrome-ext' }),
+  frame('detail', '设置 › 设备 · 浏览器详情（已上线的详情页，只换数据）', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity, detail: 'chrome-ext' }),
+  {
+    name: 'detail-additions',
+    title: '设置 › 设备 · 浏览器详情要补的两处（草稿）：「浏览器标签页」能力与收回；「移除」只断开这个实例',
+    width: 960,
+    height: 480,
+    status: 'proposed',
+    fixtures: workbenchFixtures(),
+    render: () => (
+      <div className="flex items-start gap-6 p-6">
+        <BrowserDeviceDetail />
+        <BrowserDeviceDetail inUse={false} />
+      </div>
+    ),
+  },
 ]);
 
 export default designFrames;
