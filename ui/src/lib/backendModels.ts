@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 
 import { routeableCatalogModelIds } from '../components/settings/models/backendCatalogIds';
+import { countByFamilyId, readFamilyEfforts, readFamilyId } from '../components/settings/models/familyDisplay';
+import type { ComboboxOption } from '../components/ui/combobox';
 import type {
   DirectTrialCatalogModel,
   EffortMenu,
@@ -17,6 +19,12 @@ export interface BackendModels {
   models: string[];
   /** Optional display labels keyed by model identifier; values remain raw ids. */
   modelLabels?: Record<string, string>;
+  /** Optional line-2 display IDs keyed by exact model identifier: plain `family_id`
+   *  when a single routeable member represents the family, or exact `id` when
+   *  multiple saved siblings share a `family_id`. Absent on undeclared rows. */
+  modelDisplayIds?: Record<string, string>;
+  /** Optional declared plain `family_id` keyed by exact model identifier (search/display only). */
+  modelFamilyIds?: Record<string, string>;
   /** Per-model reasoning-effort option sets; undefined when a backend has none.
    *  A Hub catalog leaves out every effort routing would refuse on every hop. */
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
@@ -50,6 +58,26 @@ export function modelOptionLabel(model: string, labels?: Record<string, string>)
     : model;
 }
 
+export function backendModelComboboxOptions(
+  catalog: Pick<BackendModels, 'models' | 'modelLabels' | 'modelDisplayIds' | 'modelFamilyIds'>,
+): ComboboxOption[] {
+  return catalog.models.map((model) => {
+    const label = modelOptionLabel(model, catalog.modelLabels);
+    const displayId = catalog.modelDisplayIds && Object.prototype.hasOwnProperty.call(catalog.modelDisplayIds, model)
+      ? catalog.modelDisplayIds[model]
+      : undefined;
+    const familyId = catalog.modelFamilyIds && Object.prototype.hasOwnProperty.call(catalog.modelFamilyIds, model)
+      ? catalog.modelFamilyIds[model]
+      : undefined;
+    return {
+      value: model,
+      label,
+      ...(displayId && displayId !== label ? { description: displayId } : {}),
+      ...(familyId ? { searchTerms: [familyId] } : {}),
+    };
+  });
+}
+
 // In Hub mode the persisted catalog is authoritative. A missing catalog uses
 // the native fallback; an explicitly empty catalog remains an empty menu.
 const isHubAgent = (agent: PickerAgentCatalog | null, backend: string): agent is PickerAgentCatalog =>
@@ -76,24 +104,39 @@ export const hubCatalogModels = (agent: PickerAgentCatalog | null, backend: stri
   // Model ids are user-controlled map keys. A null prototype keeps ids such as
   // "constructor" and "__proto__" from colliding with Object properties.
   const modelLabels = Object.create(null) as Record<string, string>;
+  const modelDisplayIds = Object.create(null) as Record<string, string>;
+  const modelFamilyIds = Object.create(null) as Record<string, string>;
   const reasoningOptions = Object.create(null) as Record<string, { value: string; label: string }[]>;
   const effortMenus = Object.create(null) as Record<string, EffortMenu>;
   const fastModels: string[] = [];
   const fastUnconfirmed: string[] = [];
+  const familyRows = models.flatMap((id) => {
+    const row = rows.get(id);
+    return row && 'family_id' in row ? [row] : [];
+  });
+  const familyCounts = countByFamilyId(familyRows);
   for (const id of models) {
     const row = rows.get(id);
     if (!row) continue;
+    const familyId = 'family_id' in row ? readFamilyId(row) : null;
+    const familyEfforts = 'family_efforts' in row ? readFamilyEfforts(row) : [];
     if (row.display_name) modelLabels[id] = row.display_name;
+    else if (familyId) modelLabels[id] = familyId;
+    if (familyId) {
+      modelFamilyIds[id] = familyId;
+      modelDisplayIds[id] = (familyCounts.get(familyId) ?? 0) > 1 ? id : familyId;
+    }
     // Model Hub states what routing would do with each effort now (`effort_menu`):
     // one every hop refuses would only fail, so it is not offered.
     const effortMenu = 'effort_menu' in row ? row.effort_menu : undefined;
     const omitted = new Set(effortMenu?.omitted ?? []);
+    const declaredEfforts = familyEfforts.length > 0 ? familyEfforts : (row.reasoning_efforts ?? []);
     // Every routeable model gets a key, including an empty one: the catalog is
     // authoritative here, so "this model does not reason" must be sayable and
     // must not read as "nobody answered" and fall back to the generic ladder.
     reasoningOptions[id] = row.supports_reasoning === false
       ? []
-      : (row.reasoning_efforts ?? [])
+      : declaredEfforts
         .filter((effort) => !omitted.has(effort))
         .map((effort) => ({ value: effort, label: effort }));
     if (effortMenu) effortMenus[id] = effortMenu;
@@ -101,7 +144,16 @@ export const hubCatalogModels = (agent: PickerAgentCatalog | null, backend: stri
       (row.fast_mode_confirmed === false ? fastUnconfirmed : fastModels).push(id);
     }
   }
-  return { models, modelLabels, reasoningOptions, effortMenus, fastModels, fastUnconfirmed };
+  return {
+    models,
+    modelLabels,
+    ...(Object.keys(modelDisplayIds).length > 0 ? { modelDisplayIds } : {}),
+    ...(Object.keys(modelFamilyIds).length > 0 ? { modelFamilyIds } : {}),
+    reasoningOptions,
+    effortMenus,
+    fastModels,
+    fastUnconfirmed,
+  };
 };
 
 /**

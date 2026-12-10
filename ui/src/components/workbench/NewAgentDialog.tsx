@@ -6,7 +6,7 @@ import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import type { VibeAgentFull } from '../../context/ApiContext';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
-import { loadBackendModelsWithRefresh, modelOptionLabel, readHubBackendModels, supersedesHubAnswer } from '../../lib/backendModels';
+import { backendModelComboboxOptions, loadBackendModelsWithRefresh, readHubBackendModels, supersedesHubAnswer } from '../../lib/backendModels';
 import { resolveEffortOptions } from '../../lib/effortOptions';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
@@ -76,7 +76,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
   // model's own efforts before Create is pressed.
   const addModel = useAddModelDialog(backend, open, (modelId, catalog) => {
     if (catalog) {
-      setModelOptions(catalog.models.map((m) => ({ value: m, label: modelOptionLabel(m, catalog.modelLabels) })));
+      setModelOptions(backendModelComboboxOptions(catalog));
       setReasoningOptions(catalog.reasoningOptions ?? {});
       setHubAnswered(catalog.effortMenus !== undefined);
     }
@@ -110,10 +110,10 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
     const cancel = loadBackendModelsWithRefresh(
       api,
       backend,
-      ({ models, modelLabels, reasoningOptions: opts, effortMenus }) => {
-        setModelOptions(models.map((m) => ({ value: m, label: modelOptionLabel(m, modelLabels) })));
-        setReasoningOptions(opts ?? {});
-        setHubAnswered(effortMenus !== undefined);
+      (catalog) => {
+        setModelOptions(backendModelComboboxOptions(catalog));
+        setReasoningOptions(catalog.reasoningOptions ?? {});
+        setHubAnswered(catalog.effortMenus !== undefined);
         setCatalogAnswered(true);
       },
       () => {
@@ -143,7 +143,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
       backend,
       (result) => {
         if (!supersedesHubAnswer(result, true)) return;
-        setModelOptions(result.models.map((m) => ({ value: m, label: modelOptionLabel(m, result.modelLabels) })));
+        setModelOptions(backendModelComboboxOptions(result));
         setReasoningOptions(result.reasoningOptions ?? {});
         setHubAnswered(result.effortMenus !== undefined);
       },
@@ -188,7 +188,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
           return;
         }
         if (fresh) {
-          setModelOptions(fresh.models.map((m) => ({ value: m, label: modelOptionLabel(m, fresh.modelLabels) })));
+          setModelOptions(backendModelComboboxOptions(fresh));
         }
         if (fresh && effort !== null && !resolveEffortOptions(backend, model, fresh.reasoningOptions).includes(effort)) {
           // The menu follows the answer, which moves the effort to one it offers.

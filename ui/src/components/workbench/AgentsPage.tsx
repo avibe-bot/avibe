@@ -51,7 +51,7 @@ import { onPageReactivated } from '../../lib/pageActivity';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
-import { loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
+import { backendModelComboboxOptions, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
 import { compatibleEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
@@ -1872,13 +1872,13 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // backend doesn't know about yet (e.g. a freshly-released preview). Read
   // again when Settings uncovers the page: the Model Hub there edits the list,
   // so the rows read before the visit go when Settings covers it.
-  const applyModelCatalog = useCallback((backend: string, { models, modelLabels, reasoningOptions: opts, effortMenus }: BackendModels) => {
+  const applyModelCatalog = useCallback((backend: string, catalog: BackendModels) => {
     setModelCatalogs((current) => ({
       ...current,
       [backend]: {
-        modelOptions: models.map((m) => ({ value: m, label: modelOptionLabel(m, modelLabels) })),
-        reasoningOptions: opts ?? {},
-        effortMenus,
+        modelOptions: backendModelComboboxOptions(catalog),
+        reasoningOptions: catalog.reasoningOptions ?? {},
+        effortMenus: catalog.effortMenus,
       },
     }));
   }, []);
