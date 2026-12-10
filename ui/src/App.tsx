@@ -97,19 +97,19 @@ import { onPageReactivated } from './lib/pageActivity';
 // the file browser / xterm code loads only when an app actually opens.
 const HealthLandingPage = lazy(() => import('./components/health/HealthRequest'));
 const AppsFileBrowserPage = lazy(() =>
-  import('./components/workbench/AppsFileBrowserPage').then((m) => ({ default: m.AppsFileBrowserPage })),
+  withCopy('apps', () => import('./components/workbench/AppsFileBrowserPage')).then((m) => ({ default: m.AppsFileBrowserPage })),
 );
 const AppsTerminalPage = lazy(() =>
-  import('./components/workbench/AppsTerminalPage').then((m) => ({ default: m.AppsTerminalPage })),
+  withCopy('apps', () => import('./components/workbench/AppsTerminalPage')).then((m) => ({ default: m.AppsTerminalPage })),
 );
 const AppsEditorPage = lazy(() =>
-  import('./components/workbench/AppsEditorPage').then((m) => ({ default: m.AppsEditorPage })),
+  withCopy('apps', () => import('./components/workbench/AppsEditorPage')).then((m) => ({ default: m.AppsEditorPage })),
 );
 // The desktop pet window's page: its own small surface, outside the Workbench
 // shell. It sits behind AuthGuard's login and authorization gates, and is
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
 const PetPage = lazy(() => withCopy('pet', () => import('./pet/PetPage')).then((m) => ({ default: m.PetPage })));
-const LibraryAppBody = lazy(() => import('./apps/LibraryApp').then((m) => ({ default: m.LibraryApp })));
+const LibraryAppBody = lazy(() => withCopy('apps', () => import('./apps/LibraryApp')).then((m) => ({ default: m.LibraryApp })));
 const ModelHubAppBody = lazy(() => import('./apps/ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
 // The mobile full-screen Show Page route body. Lazy so the iframe frame + session
 // lookup load only when a pinned page is opened, not into the main entry.

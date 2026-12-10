@@ -45,7 +45,8 @@ behave as before. A CI budget keeps it that way.
   tests keep the synchronous two-language instance (`src/i18n/index.ts`).
   Each language is split by surface (`ui/scripts/localeSurfaces.ts`): copy
   only one surface's lazy pages or dialogs draw (Settings with the Model Hub,
-  Agents, Skills, Harness, Vaults, the setup wizard, the desktop pet), copy
+  Agents, Skills, Harness, Vaults, the setup wizard, the built-in Apps, the
+  Update panel, the desktop pet), copy
   shared solely by Settings and the setup wizard (`settingsSetup`), and
   standalone non-Web-UI roots (`otherApps`: mobile onboarding, desktop
   bootstrap, sign-in) each live in their own chunk, loaded together with their

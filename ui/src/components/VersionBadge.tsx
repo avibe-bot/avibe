@@ -27,6 +27,7 @@ import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import type { PanelModels, UpdatePanelActions } from './update/UpdatePanel';
 import { lazyPage } from '../lib/lazyPage';
+import { withCopy } from '../i18n/surfaceCopy';
 import type { UpdatePanelModel } from './update/updatePanelModel';
 import { activeSelfUpdateBlock, installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled, selfUpdateBlockFromUpgradeResult } from './update/versions';
 import { useAcceptedInstall } from './update/useAcceptedInstall';
@@ -42,7 +43,7 @@ import { InstanceVersionChip } from '../desktop/InstanceVersionChip';
 
 
 // Its own chunk: the first screen draws only the badge (scripts/check-first-load-budget.mjs).
-const UpdatePanel = lazyPage(() => import('./update/UpdatePanel').then((module) => module.UpdatePanelFor));
+const UpdatePanel = lazyPage(() => withCopy('update', () => import('./update/UpdatePanel')).then((module) => module.UpdatePanelFor));
 
 // Dev / regression builds carry long versions like
 // `3.0.1.dev33+g1df6865a1.d20260608`. Collapse to the release core

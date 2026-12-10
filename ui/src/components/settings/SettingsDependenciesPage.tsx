@@ -235,7 +235,7 @@ export const SettingsDependenciesPage: React.FC = () => {
             const check = checks[id];
             const d = check.data;
             const checkFailure = check.error
-              ? t(`settings.dependencies.${check.error === 'timeout' ? 'checkTimeout' : 'checkFailed'}`)
+              ? t(check.error === 'timeout' ? 'settings.dependencies.checkTimeout' : 'settings.dependencies.checkFailed')
               : null;
             const retryCheck = check.error && !check.checking ? (
               <Button

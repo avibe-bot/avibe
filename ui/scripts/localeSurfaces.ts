@@ -7,7 +7,8 @@
 //   everything not listed below. index.html preloads it, and the first render
 //   waits for it (src/i18n/app.ts).
 // - one per surface (SURFACES: Settings with the Model Hub, Agents, Skills,
-//   Harness, the setup wizard): the copy of the routed pages' keys
+//   Harness, Vaults, the setup wizard, the built-in Apps, the Update panel, the
+//   desktop pet): the copy of the routed pages' keys
 //   (SURFACE_ROOTS) that only that surface's pages draw. Each page's loader
 //   fetches it with the page (`withCopy`, src/i18n/surfaceCopy.ts), so no page
 //   draws before its copy is here. Copy more than one surface draws stays in
@@ -55,7 +56,10 @@ export const SURFACES: Record<string, string[]> = {
     'src/components/settings/models/SettingsModelsPage.tsx',
     'src/components/settings/models/AddModelsDialog.tsx',
   ],
-  agents: ['src/components/workbench/AgentsPage.tsx'],
+  agents: [
+    'src/components/workbench/AgentsPage.tsx',
+    'src/components/workbench/bots/BotProfileDialog.tsx',
+  ],
   skills: ['src/components/workbench/SkillsPage.tsx'],
   harness: ['src/components/workbench/HarnessPage.tsx'],
   vaults: [
@@ -64,6 +68,15 @@ export const SURFACES: Record<string, string[]> = {
     'src/components/ui/vault-approval-dialog.tsx',
   ],
   setup: ['src/components/Wizard.tsx', 'src/components/onboarding/SetupRemoteAccess.tsx'],
+  apps: [
+    'src/components/workbench/AppsFileBrowserPage.tsx',
+    'src/components/workbench/AppsTerminalPage.tsx',
+    'src/components/workbench/AppsEditorPage.tsx',
+    'src/components/workbench/EditorApp.tsx',
+    'src/components/workbench/AppsPreviewPage.tsx',
+    'src/apps/LibraryApp.tsx',
+  ],
+  update: ['src/components/update/UpdatePanel.tsx'],
   pet: ['src/pet/PetPage.tsx'],
 };
 /**
@@ -85,7 +98,11 @@ const OTHER_APP_ROOTS = ['mobileApp', 'desktopBootstrap', 'signIn'];
 const PAGE_LOADERS = [
   'src/routePages.ts',
   'src/App.tsx',
+  'src/components/AppShell.tsx',
+  'src/components/VersionBadge.tsx',
+  'src/apps/registry.tsx',
   'src/apps/ModelHubApp.tsx',
+  'src/components/workbench/AppsEditorPage.tsx',
   'src/lib/useAddModelDialog.tsx',
   'src/components/ui/vault-secret-dialog-lazy.ts',
   'src/components/ui/vault-approval-dialog-lazy.tsx',
@@ -100,6 +117,7 @@ const SURFACE_ROOTS = [
   'channelList', 'larkConfig', 'telegramConfig', 'discordConfig', 'slackConfig', 'wechatConfig',
   'permissions', 'userList', 'logs', 'bindCode', 'globalPrompts', 'projectSettings', 'agentsMd',
   'agentDetection', 'remoteAccess', 'pet', 'domainField', 'wechat', 'doctor',
+  'dashboard', 'apps', 'update', 'showPages',
 ];
 
 type ModuleGraph = { getModuleInfo: (id: string) => { importedIds: readonly string[]; dynamicallyImportedIds: readonly string[] } | null };

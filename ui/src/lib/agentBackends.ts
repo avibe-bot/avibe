@@ -245,7 +245,7 @@ export function getBackendUiMeta(id: string): BackendUiMeta {
       defaultEnabled: false,
       builtin: false,
       settingsRoute: `/settings/backends/${id}`,
-      descriptionKey: `settings.backends.${id}Description`,
+      descriptionKey: '',
       capabilities: {
         supports_cli: false,
         supports_native_sessions: false,

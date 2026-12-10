@@ -883,7 +883,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
         {Object.entries(agents).map(([name, agent]) => {
           const meta = getBackendUiMeta(name);
           const ready = agent.status === 'ok';
-          const description = t(`settings.backends.${name}Description`, { defaultValue: '' });
+          const description = meta.descriptionKey ? t(meta.descriptionKey, { defaultValue: '' }) : '';
           // Supported backends can open the provider config regardless of
           // detection status — the modal's runtime card lets the user point at a
           // custom CLI path when auto-detection missed an installed binary.
