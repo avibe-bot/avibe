@@ -36,6 +36,18 @@ const labelOf = (button: Locator, title: string) => button.getByText(title, { ex
 const rowOf = (page: Page, title: string) =>
   surface(page).locator('div:has(> button > span[title])').filter({ hasText: title }).first();
 
+const expectSelectedRow = async (row: Locator) => {
+  await expect(row).toHaveClass(/\bsession-row-selected\b/);
+  await expect(row).not.toHaveCSS('background-image', 'none');
+  await expect(row).not.toHaveCSS('box-shadow', 'none');
+};
+
+const expectUnselectedRow = async (row: Locator) => {
+  await expect(row).not.toHaveClass(/\bsession-row-selected\b/);
+  await expect(row).toHaveCSS('background-image', 'none');
+  await expect(row).toHaveCSS('box-shadow', 'none');
+};
+
 const expand = async (page: Page, project: string) => {
   await surface(page).getByText(project, { exact: true }).click();
 };
@@ -187,9 +199,8 @@ test.describe('desktop row alignment', () => {
     expect(before.nameLeft).toBeCloseTo(sibling.nameLeft, 1);
 
     await rowButton(page, RUNNING).click();
-    // The row really is selected: the accent it reserves space for is now lit.
-    await expect(rowOf(page, RUNNING)).not.toHaveCSS('border-left-color', 'rgba(0, 0, 0, 0)');
-    await expect(rowOf(page, RUNNING)).toHaveCSS('border-left-width', '2px');
+    // The row really is selected: the mint veil gradient and inset hairline rim are active.
+    await expectSelectedRow(rowOf(page, RUNNING));
 
     const selected = await geometry(page, RUNNING);
     expect(selected.dotCentreX, 'the selected dot must not shift right').toBeCloseTo(before.dotCentreX, 1);
@@ -205,8 +216,8 @@ test.describe('desktop row alignment', () => {
     const firstUnselected = await geometry(page, IDLE);
 
     await rowButton(page, IDLE).click();
-    await expect(rowOf(page, IDLE)).not.toHaveCSS('border-left-color', 'rgba(0, 0, 0, 0)');
-    await expect(rowOf(page, RUNNING)).toHaveCSS('border-left-color', 'rgba(0, 0, 0, 0)');
+    await expectSelectedRow(rowOf(page, IDLE));
+    await expectUnselectedRow(rowOf(page, RUNNING));
 
     // Each row's geometry is the same as it was in the opposite selection state.
     expect((await geometry(page, RUNNING)).dotCentreX).toBeCloseTo(firstSelected.dotCentreX, 1);
@@ -232,7 +243,7 @@ test.describe('desktop row alignment', () => {
     // Selecting a read-only row has to hold the indent too — it has no action
     // rail, so it is the row where a right-hand compensation would show up.
     await rowButton(page, READONLY_RUNNING).click();
-    await expect(rowOf(page, READONLY_RUNNING)).not.toHaveCSS('border-left-color', 'rgba(0, 0, 0, 0)');
+    await expectSelectedRow(rowOf(page, READONLY_RUNNING));
     const readOnlySelected = await geometry(page, READONLY_RUNNING);
     expect(readOnlySelected.dotCentreX, 'a selected read-only dot must not shift').toBeCloseTo(readOnly.dotCentreX, 1);
     expect(readOnlySelected.nameLeft).toBeCloseTo(readOnly.nameLeft, 1);
@@ -241,7 +252,7 @@ test.describe('desktop row alignment', () => {
     // Inline rename replaces the row, accent and all, so the strict case is a
     // SELECTED row: the dot has to stay put while the user types.
     await rowButton(page, RUNNING).click();
-    await expect(rowOf(page, RUNNING)).not.toHaveCSS('border-left-color', 'rgba(0, 0, 0, 0)');
+    await expectSelectedRow(rowOf(page, RUNNING));
     const dotBefore = await boxOf(dotOf(rowButton(page, RUNNING)), 'dot before rename');
     await rowOf(page, RUNNING).click({ button: 'right' });
     await page.getByRole('group', { name: 'Session actions' }).getByRole('button', { name: 'Rename' }).click();

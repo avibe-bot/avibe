@@ -27,6 +27,7 @@ test('the base stubs the voice worklet before the first page script', async ({ p
 });
 
 test('a context a spec makes takes the stub through stubVoiceWorklet', async ({ browser, baseURL }) => {
+  // voice-worklet-opt-out: intentionally bare context proving unstubbed contexts keep the native worklet
   const bare = await browser.newContext();
   const made = await browser.newContext();
   await stubVoiceWorklet(made);

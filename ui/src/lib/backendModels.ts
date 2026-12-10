@@ -66,9 +66,13 @@ export const hubCatalogModels = (agent: PickerAgentCatalog | null, backend: stri
   if (!isHubAgent(agent, backend)) return null;
   const catalog = agent.catalog_models ?? null;
   if (!catalog) return null;
-  // A backend-owned selector such as Claude Code's Default is not routeable.
+  // A backend-owned selector (such as Claude Code's Default) or a retained
+  // model with no currently registered supplying route is not routeable.
   const models = routeableCatalogModelIds(catalog);
-  const rows = new Map(catalog.map((model) => [model.id, model]));
+  const rows = new Map<string, PickerCatalogModel | DirectTrialCatalogModel>();
+  for (const row of catalog) {
+    if (row.routeable && row.id && !rows.has(row.id)) rows.set(row.id, row);
+  }
   // Model ids are user-controlled map keys. A null prototype keeps ids such as
   // "constructor" and "__proto__" from colliding with Object properties.
   const modelLabels = Object.create(null) as Record<string, string>;

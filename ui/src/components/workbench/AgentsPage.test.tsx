@@ -2158,6 +2158,53 @@ describe('AgentsPage reconnect reconciliation', () => {
     expect(api.updateVibeAgent).not.toHaveBeenCalled();
   });
 
+  it('keeps an already selected stale model on the trigger and refreshes Hub routeable options on combobox open', async () => {
+    modelCatalog = {
+      models: ['gemini-3.8-flash-high', 'gemini-3.8-flash-tiered'],
+      reasoningOptions: {
+        'gemini-3.8-flash-high': [{ value: 'high', label: 'High' }],
+        'gemini-3.8-flash-tiered': [{ value: 'high', label: 'High' }],
+      },
+      effortMenus: {
+        'gemini-3.8-flash-high': { omitted: [], not_on: {} },
+        'gemini-3.8-flash-tiered': { omitted: [], not_on: {} },
+      },
+    };
+    const initial = {
+      ...brief('agent-a', 'description'),
+      model: 'gemini-3.8-flash-high',
+      reasoning_effort: 'high' as const,
+    };
+    const updateVibeAgent = vi.fn().mockResolvedValue({ ok: true });
+    const api = makeApi(
+      vi.fn().mockResolvedValue(listResult(initial)),
+      vi.fn().mockResolvedValue(fullAgent(initial, 'prompt')),
+      undefined,
+      undefined,
+      updateVibeAgent,
+    );
+    renderPage(api, { canManageAgents: true });
+    await waitFor(() => expect(screen.getByRole('combobox').textContent).toContain('gemini-3.8-flash-high'));
+
+    // The engine drops gemini-3.8-flash-high (routeable=false) while the page stays open.
+    modelCatalog = {
+      models: ['gemini-3.8-flash-tiered'],
+      reasoningOptions: { 'gemini-3.8-flash-tiered': [{ value: 'high', label: 'High' }] },
+      effortMenus: { 'gemini-3.8-flash-tiered': { omitted: [], not_on: {} } },
+    };
+    const trigger = screen.getByRole('combobox');
+    fireEvent.click(trigger);
+
+    // Trigger keeps the stale choice without silently replacing it; dropdown offers only routeable models.
+    expect(trigger.textContent).toContain('gemini-3.8-flash-high');
+    expect(screen.queryByRole('option', { name: 'gemini-3.8-flash-high' })).toBeNull();
+    const routeable = screen.getByRole('option', { name: 'gemini-3.8-flash-tiered' });
+    expect(updateVibeAgent).not.toHaveBeenCalled();
+
+    fireEvent.click(routeable);
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { model: 'gemini-3.8-flash-tiered' }));
+  });
+
   it('keeps a still-valid effort untouched when the model changes', async () => {
     modelCatalog = {
       models: [],

@@ -611,4 +611,47 @@ describe('AgentRoutePicker keyboard model switching', () => {
     fireEvent.keyDown(surface, { key: 'h' });
     expect(status.textContent).toContain('Filter h');
   });
+
+  it('never silently replaces a stale unrouteable model when clicking an effort chip after shortcut open', async () => {
+    catalogModels = ['gemini-3.8-flash-tiered'];
+    catalogLabels = { 'gemini-3.8-flash-tiered': 'Gemini 3.8 Flash Tiered' };
+    catalogReasoning = {
+      'gemini-3.8-flash-tiered': [
+        { value: 'low', label: 'Low' },
+        { value: 'high', label: 'High' },
+      ],
+    };
+    const onPatch = vi.fn();
+    render(
+      <ConversationHarness
+        initialRoute={{
+          agent_name: 'claude',
+          agent_id: 'agt-claude',
+          agent_backend: 'claude',
+          agent_variant: 'claude',
+          model: 'gemini-3.8-flash-high',
+          reasoning_effort: 'low',
+        }}
+        onPatch={onPatch}
+      />,
+    );
+
+    fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+    await waitFor(() => expect(pickerSurface()).not.toBeNull());
+    const surface = pickerSurface()!;
+
+    // The stale current model stays visible as active, while keyboard highlight lands only on routeable options.
+    expect(within(surface).getByRole('button', { name: 'gemini-3.8-flash-high' })).toBeTruthy();
+    expect(highlightedModel()).toBe('gemini-3.8-flash-tiered');
+
+    // Clicking an effort chip without staging a model switch updates only reasoning_effort.
+    fireEvent.click(within(surface).getByRole('radio', { name: 'High' }));
+    expect(onPatch).toHaveBeenCalledTimes(1);
+    expect(onPatch).toHaveBeenCalledWith({ reasoning_effort: 'high' });
+
+    // Escape closes without replacing the stale model.
+    fireEvent.keyDown(surface, { code: 'Escape', key: 'Escape' });
+    await waitFor(() => expect(pickerSurface()).toBeNull());
+    expect(pickerTrigger().textContent).toContain('gemini-3.8-flash-high');
+  });
 });

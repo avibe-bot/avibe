@@ -9,7 +9,7 @@
 // What it must not do: act as the reader. The read is the bootstrap GET, which
 // marks nothing read (mark-read is a separate POST only an open chat makes), and
 // it is declared a prefetch, so it does not renew the session either. It runs
-// only while the page is visible, in idle time, at most three at a time, and
+// only while the page is visible, in idle time, at most two at a time, and
 // never on a connection the Network Information API reports as metered or
 // data-saving. Every failure is silent; a 403 or 404 deletes that record.
 
@@ -19,12 +19,13 @@ import { chatChromeFromBootstrap, readChatSnapshot } from './chatSnapshots';
 import { getLocalSnapshotPrincipal } from './localSnapshots';
 import { beginLocalStoreRead, forgetLocalStoreSession, recordLocalStorePage } from './localStore';
 
-/** How many of the most recent Inbox Sessions are considered: the Inbox's
- *  first page. Only the bootstrap read is declared a prefetch (it does not
- *  renew the session), so warming one is a bootstrap too. */
-export const CHAT_PREFETCH_CANDIDATES = 30;
+/** How many of the most recent Inbox Sessions are considered. Bounded so cold
+ *  boot warms the top conversations without firing a post-boot bootstrap storm.
+ *  Only the bootstrap read is declared a prefetch (it does not renew the
+ *  session), so warming one is a bootstrap too. */
+export const CHAT_PREFETCH_CANDIDATES = 8;
 /** Bootstraps in flight at once. */
-const CHAT_PREFETCH_CONCURRENCY = 3;
+const CHAT_PREFETCH_CONCURRENCY = 2;
 const IDLE_TIMEOUT_MS = 4000;
 const IDLE_FALLBACK_MS = 1500;
 

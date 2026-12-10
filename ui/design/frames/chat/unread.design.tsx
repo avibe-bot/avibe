@@ -1,4 +1,4 @@
-// Unread divider and top-right "N new messages" jump chip in ChatPage.
+// Unread divider (plain mint dot + label between hairlines, no capsule) and top-right "N new messages" jump chip in ChatPage.
 // Shipped frames rendered from ChatPage (phone 390×844 & desktop 1192×900, light & dark):
 // - 3 unread: divider visible in place above the unread stretch, no chip
 // - 40 unread: opened at latest message, frosted-glass chip at top-right ("40 条新消息"),

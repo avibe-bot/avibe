@@ -28,6 +28,7 @@ ResolutionReason = Literal[
     "network",
     "credential_expired",
     "request_refused",
+    "model_unavailable",
     "credential_revoked",
     "balance_exhausted",
     "account_banned",
@@ -93,6 +94,7 @@ _MODEL_SURFACE_PATTERNS = re.compile(
     r"unknown[_ -]?model|no[_ -]?such[_ -]?model)",
     re.IGNORECASE,
 )
+MODEL_UNAVAILABLE_CODES = frozenset({"model_not_found", "unknown_model"})
 _MODEL_NOT_FOUND_ERROR_CODES = frozenset({"not_found_error"})
 
 
@@ -133,7 +135,10 @@ _MACHINE_ERROR_TAXONOMY: Final[Mapping[str, _MachineErrorRule]] = {
     "context_length_exceeded": _MachineErrorRule(
         "request", True, 80, "surface", None, "upstream_request_invalid", 0, 400
     ),
-    "model_not_found": _MachineErrorRule("request", True, 80, "surface", None, "upstream_request_invalid", 0, 400),
+    **dict.fromkeys(
+        MODEL_UNAVAILABLE_CODES,
+        _MachineErrorRule("request", True, 81, "surface", None, "upstream_request_invalid", 0, 400),
+    ),
     "not_found_error": _MachineErrorRule("request", True, 80, "surface", None, "upstream_request_invalid", 0, 400),
     "rate_limit_error": _MachineErrorRule("transient", True, 80, "fallback", "rate_limited", None, 60, None),
     "rate_limit_exceeded": _MachineErrorRule("transient", True, 80, "fallback", "rate_limited", None, 60, None),
@@ -340,17 +345,26 @@ def _classify_unstreamed(
         and dict(outcome.thread_error_fields).get("error_code") == THREAD_UNSUPPORTED
     ):
         return ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
+    if outcome.local_model_unregistered:
+        return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
     credit_402 = _classify_credit_402(outcome)
     clears_request = _status_clears_request(outcome.http_status) or credit_402 is not None
     # Signed machine-code rows precede every transport and status heuristic,
     # except that a status clearing the request outranks the request family.
-    machine_rows = (
-        (_MACHINE_ERROR_TAXONOMY[code], code)
-        for code in machine_error_codes(outcome)
-        if code in _MACHINE_ERROR_TAXONOMY
-        and not (clears_request and _MACHINE_ERROR_TAXONOMY[code].family == "request")
-    )
-    for machine_row, _machine_code in machine_rows:
+    before_output = outcome.kind is RawOutcomeKind.HTTP_ERROR and not outcome.stream_started
+    for code in machine_error_codes(outcome):
+        machine_row = _MACHINE_ERROR_TAXONOMY.get(code)
+        if machine_row is None:
+            continue
+        # A typed refusal names this model on this hop even behind a relay's
+        # generic status/type. Prose and a generic not_found_error do not.
+        if before_output and code in MODEL_UNAVAILABLE_CODES:
+            return ResolutionDecision("fallback", reason="model_unavailable", downstream_status=400)
+        if code == "unknown_model" and outcome.stream_started:
+            # This spelling previously used the model-pattern terminal path.
+            continue
+        if clears_request and machine_row.family == "request":
+            continue
         if machine_row.action is not None:
             if machine_row.action == "refresh" and refresh_attempted:
                 return ResolutionDecision(

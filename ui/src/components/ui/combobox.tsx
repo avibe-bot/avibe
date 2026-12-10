@@ -61,6 +61,9 @@ interface ComboboxProps {
    *  scrolls, that leads somewhere else rather than choosing a value; the menu
    *  closes before `onSelect` runs. */
   footerAction?: { label: string; onSelect: () => void }
+  /** Notifies callers when the dropdown opens or closes (e.g. to refresh live
+   *  Model Hub availability on open without disabling the field). */
+  onOpenChange?: (open: boolean) => void
 }
 
 // cmdk keys rows by value; a reserved one keeps the action apart from options.
@@ -84,6 +87,7 @@ export function Combobox({
   withFolderIcon = false,
   createButtonLabel,
   footerAction,
+  onOpenChange,
 }: ComboboxProps) {
   const [open, setOpen] = React.useState(false)
   const [inputValue, setInputValue] = React.useState("")
@@ -148,6 +152,7 @@ export function Combobox({
           setInputValue("")
         }
         setOpen(next)
+        onOpenChange?.(next)
       }}
     >
       <PopoverTrigger asChild>

@@ -63,6 +63,7 @@ from core.handlers.model_hub.provenance import (
     ENGINE_DOWN_TURN_OUTCOME,
     ExactHopBlocker,
     TURN_OUTCOME_RENDERING_AUTHORITY,
+    TurnUpstreamFailure,
     TurnOutcomeProductionError,
     TurnCorrelationRegistry,
     exact_hop_blockers,
@@ -477,7 +478,11 @@ def test_every_turn_outcome_matrix_variant_projects_or_stays_silent(
     expected_key: str | None,
 ) -> None:
     producer_kwargs = {}
-    if variant in {"waiting", "interrupted"}:
+    if decision == "turn.model_unavailable":
+        producer_kwargs = {"unavailable_model": "actual-target"}
+        if variant == "attributed":
+            producer_kwargs["last_upstream_failure"] = TurnUpstreamFailure("Actual Source", 404, "", model_id="actual-target")
+    elif variant in {"waiting", "interrupted"}:
         if decision == "turn.no_candidate.unconfigured":
             config = _config([])
         else:
@@ -1404,6 +1409,7 @@ def test_admitted_retry_supersedes_earlier_supply_failure(tmp_path, previous_dec
     config = _config([] if previous_decision == "turn.no_candidate.unconfigured" else [source])
     projection = produce_turn_outcome(
         previous_decision,
+        unavailable_model="shared-model" if previous_decision == "turn.model_unavailable" else None,
         config=config,
         resolution=_terminal_resolution_facts(
             config,

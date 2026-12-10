@@ -7,7 +7,7 @@ import {
 } from '@dnd-kit/core';
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { useReducedMotion } from 'framer-motion';
+import { useReducedMotion } from '../../lib/motion';
 import { Folder } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { WorkbenchProject } from '../../context/ApiContext';

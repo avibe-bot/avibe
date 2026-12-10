@@ -1582,6 +1582,10 @@ describe('ChatPage transcript hydration', () => {
 
       const expected = [...rows.map((row) => row.text), 'activity step 300'];
       const renderedRows = () => screen.getAllByText(/^activity step \d+$/).map((el) => el.textContent);
+      // Compact mode renders only the trailing visible slice (12 rows) instead of
+      // mounting hundreds of clipped rows; expanding reveals all 301 retained rows.
+      await waitFor(() => expect(renderedRows()).toEqual(expected.slice(-12)));
+      act(() => screen.getByRole('button', { name: /chat\.agentActivity\.running/ }).click());
       await waitFor(() => expect(renderedRows()).toEqual(expected));
       act(() => emit(rows[298].id, rows[298].text));
       expect(renderedRows()).toEqual(expected);
@@ -1593,6 +1597,37 @@ describe('ChatPage transcript hydration', () => {
       expect(renderedRows()).toEqual(expected);
     },
   );
+
+  it('keeps one stable workbench event stream subscription across session switches', async () => {
+    mocks.api.getSession.mockImplementation((id: string) => Promise.resolve({ id }));
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) => Promise.resolve(bootstrapPayload(id)));
+
+    render(
+      <MemoryRouter initialEntries={['/chat/session-old']}>
+        <SessionSwitcher />
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-old'));
+    expect(mocks.api.connectWorkbenchEvents).toHaveBeenCalledTimes(1);
+
+    act(() => screen.getByRole('button', { name: 'switch chat' }).click());
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-running'));
+
+    // Switching sessions must reuse the live SSE subscription rather than tearing it
+    // down and re-subscribing (which would trigger redundant gap-catchup fetches).
+    expect(mocks.api.connectWorkbenchEvents).toHaveBeenCalledTimes(1);
+    act(() => {
+      mocks.events?.onMessageNew({
+        ...projectedMessage('msg-new-session', 'hello in switched session'),
+        session_id: 'session-running',
+      });
+    });
+    await waitFor(() => expect(screen.getByText('hello in switched session')).toBeTruthy());
+  });
 
   it.each(['next turn', 'other session', 'same session again'] as const)(
     'rejects old running history after entering the %s',

@@ -6986,6 +6986,7 @@
         "manual": "Switched manually",
         "credential_expired": "Credential expired",
         "request_refused": "Request refused",
+        "model_unavailable": "Model not offered by this provider",
         "credential_revoked": "Credential invalid or lacks permission",
         "balance_exhausted": "Balance exhausted",
         "account_banned": "Account suspended",

@@ -1761,4 +1761,45 @@ describe('BackendModelCatalogDialog', () => {
     expect(screen.getAllByRole('button', { name: /^Reorder / }).map((button) => button.getAttribute('aria-label')))
       .toEqual(['Reorder beta', 'Reorder alpha']);
   });
+
+  it('preserves a retained non-routeable model in baseline and saved models when editing another model', async () => {
+    const user = userEvent.setup();
+    const retainedUnrouteable = model('gemini-3.8-flash-high', {
+      display_name: 'Gemini 3.8 Flash High',
+      locked: false,
+      routeable: false,
+    });
+    const routeableSibling = model('gemini-3.8-flash-tiered', {
+      display_name: 'Gemini 3.8 Flash Tiered',
+      locked: false,
+      routeable: true,
+    });
+    const catalog = [retainedUnrouteable, routeableSibling];
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(agent(catalog));
+    const write = vi.spyOn(modelsApi, 'putAgentModels').mockResolvedValue(
+      agent([retainedUnrouteable, { ...routeableSibling, display_name: 'Tiered Updated' }]),
+    );
+    const { onSaved } = renderDialog();
+
+    // Retained non-routeable row is present and starts clean (not dirty).
+    expect(await screen.findByText('Gemini 3.8 Flash High')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Edit only the routeable sibling and save: both baseline and models preserve the retained row intact.
+    await user.click(screen.getByRole('button', { name: 'Edit Gemini 3.8 Flash Tiered' }));
+    const editor = within(await screen.findByRole('dialog', { name: 'Edit model' }));
+    const nameInput = editor.getByLabelText('Display name');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Tiered Updated');
+    await user.click(editor.getByRole('button', { name: 'Save model' }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    const [, body] = write.mock.calls[0];
+    expect(body.baseline).toEqual(catalog);
+    expect(body.models).toEqual([
+      retainedUnrouteable,
+      expect.objectContaining({ id: 'gemini-3.8-flash-tiered', display_name: 'Tiered Updated', routeable: true }),
+    ]);
+  });
 });

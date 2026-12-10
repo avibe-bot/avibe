@@ -178,7 +178,17 @@ function hasLiteralAuthorityBrackets(url: string): boolean {
 // written, and the mark is consumed by `mentionUrlTransform` rather than
 // rendered: `a` and `img` below take the props they name, not a spread.
 function remarkLiteralAuthority() {
-  return (tree: unknown) => {
+  return (tree: unknown, file?: { value?: unknown }) => {
+    const source = typeof file?.value === 'string' ? file.value : '';
+    if (
+      source
+      && (
+        (!source.includes('://') && !source.includes('\\:') && !source.includes('&'))
+        || (!source.includes('[') && !source.includes('&'))
+      )
+    ) {
+      return;
+    }
     const definitions = new Map<string, string>();
     eachMdastNode(tree as MdastNode, (node) => {
       if (node.type !== 'definition') return;
@@ -290,6 +300,7 @@ function splitAutolinkRun(run: string): AutolinkNode[] | null {
 function remarkCjkAutolinkBoundary() {
   return (tree: unknown, file: { value?: unknown }) => {
     const source = typeof file.value === 'string' ? file.value : '';
+    if (source && !/https?:\/\/|www\./i.test(source)) return;
     const visit = (parent: AutolinkNode) => {
       const children = parent.children;
       if (!children) return;
@@ -494,6 +505,7 @@ const MarkdownImage: React.FC<{
           <mark
             key={i}
             data-chat-find-mark={seg.kind}
+            data-chat-find-occ={seg.occ !== undefined ? String(seg.occ) : undefined}
             className={seg.kind === 'active' ? CHAT_FIND_ACTIVE_MARK_CLASS : CHAT_FIND_PASSIVE_MARK_CLASS}
           >
             {seg.text}
@@ -534,7 +546,203 @@ const MarkdownImage: React.FC<{
   return <LinkedImageContent linked={<span>{labelNode}</span>} unlinked={unlinked} />;
 };
 
-export const Markdown: React.FC<{
+const EMPTY_SESSION_REF_MAP = new Map<string, SessionReference>();
+const EMPTY_AGENT_REF_MAP = new Map<string, AgentReference>();
+
+type MarkdownRenderContextValue = {
+  interactive: boolean;
+  secretRequests: boolean;
+  binding: CitationBinding | null;
+  readOnly: boolean;
+  localFileWorkdir?: string | null;
+  onOpenLocalFile?: (target: LocalFileLinkTarget) => void | Promise<void>;
+  sessionRefMap: Map<string, SessionReference>;
+  agentRefMap: Map<string, AgentReference>;
+};
+
+const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
+  interactive: true,
+  secretRequests: false,
+  binding: null,
+  readOnly: false,
+  localFileWorkdir: undefined,
+  onOpenLocalFile: undefined,
+  sessionRefMap: EMPTY_SESSION_REF_MAP,
+  agentRefMap: EMPTY_AGENT_REF_MAP,
+};
+
+const MarkdownRenderContext = React.createContext<MarkdownRenderContextValue>(
+  DEFAULT_MARKDOWN_RENDER_CONTEXT,
+);
+
+// Module-level custom component wrappers read per-render props from
+// `MarkdownRenderContext` so ReactMarkdown's `components` map keeps a fixed
+// function identity per `interactive` mode and never unmounts/remounts
+// `<img>`, `<a>`, or `<CodeBlock>` when metadata props change.
+const MarkdownImgNode = withSourceSpan<{ src?: string; alt?: string; node?: unknown }>(
+  function MarkdownImgNodeInner({ src, alt, node }) {
+    const ctx = React.useContext(MarkdownRenderContext);
+    return (
+      <MarkdownImage
+        src={src ? String(src) : undefined}
+        alt={alt || undefined}
+        interactive={ctx.interactive}
+        localFileWorkdir={ctx.localFileWorkdir}
+        onOpenLocalFile={ctx.onOpenLocalFile}
+        findRanges={parseFindRangesAttr((node as { properties?: Record<string, unknown> } | undefined)?.properties?.dataFindRanges)}
+      />
+    );
+  },
+);
+
+const MarkdownAnchorNode = withSourceSpan<{ href?: string; children?: React.ReactNode; node?: unknown }>(
+  function MarkdownAnchorNodeInner({ href, children, node }) {
+    const ctx = React.useContext(MarkdownRenderContext);
+    const {
+      interactive,
+      secretRequests,
+      binding,
+      readOnly,
+      localFileWorkdir,
+      onOpenLocalFile,
+      sessionRefMap,
+      agentRefMap,
+    } = ctx;
+    const url = href ? String(href) : '';
+    const mention = parseMentionHref(url);
+    if (mention?.target === 'bot') {
+      return (
+        <BotMentionChip
+          handle={mention.value}
+          fallback={children}
+          interactive={interactive}
+        />
+      );
+    }
+    if (mention?.target === 'session') {
+      const ref = sessionRefMap.get(mention.value);
+      const canOpen = interactive && (ref ? ref.openable !== false : false);
+      return (
+        <SessionMentionChip
+          sessionId={mention.value}
+          title={ref ? (ref.title ?? null) : undefined}
+          fallback={children}
+          interactive={canOpen}
+        />
+      );
+    }
+    if (mention?.target === 'agent') {
+      const ref = agentRefMap.get(mention.value) ?? agentRefMap.get(normalizeAgentKey(mention.value));
+      const canOpen = interactive && (ref ? ref.openable !== false : false);
+      return (
+        <AgentMentionChip
+          name={ref?.name ?? mention.value}
+          fallback={children}
+          interactive={canOpen}
+        />
+      );
+    }
+    if (url.startsWith(`${SECRET_LINK_SCHEME}:`)) {
+      const name = url.slice(SECRET_LINK_SCHEME.length + 1);
+      return secretRequests ? <SecretRequestCard name={name} readOnly={readOnly} /> : <span>{children}</span>;
+    }
+    const citation = interactive
+      ? findCitation(binding, node, url, linkText(children))
+      : null;
+    if (citation) return <CitationBadge citation={citation} />;
+    if (interactive && url && isProxyMediaUrl(url)) {
+      return <FileCard href={url}>{children}</FileCard>;
+    }
+    const localFile = interactive && onOpenLocalFile
+      ? resolveLocalFileLink(url, localFileWorkdir)
+      : null;
+    if (localFile) {
+      return (
+        <a
+          href={url}
+          data-local-file-link="true"
+          onClick={(event) => {
+            event.preventDefault();
+            void onOpenLocalFile?.(localFile);
+          }}
+          onAuxClick={(event) => event.preventDefault()}
+        >
+          <LinkedImageProvider>{children}</LinkedImageProvider>
+        </a>
+      );
+    }
+    if (!interactive) return <span>{children}</span>;
+    const chatPath = inAppChatPath(
+      url,
+      typeof window === 'undefined' ? null : window.location.href,
+    );
+    if (chatPath) {
+      return (
+        <Link to={chatPath}>
+          <LinkedImageProvider>{children}</LinkedImageProvider>
+        </Link>
+      );
+    }
+    return (
+      <a href={url} target="_blank" rel="noopener noreferrer nofollow">
+        <LinkedImageProvider>{children}</LinkedImageProvider>
+      </a>
+    );
+  },
+);
+
+const MarkdownTableNode: NonNullable<Components['table']> = ({ children, node }) => (
+  <div className="vr-table-scroll" {...sourceSpanProps(node)}>
+    <table>{children}</table>
+  </div>
+);
+
+const MarkdownInteractivePreNode: NonNullable<Components['pre']> = ({ children, node }) => (
+  <CodeBlock
+    sourceSpan={sourceSpanProps(node)}
+    defaultWrapped={shouldWrapCodeBlockByDefault(node)}
+  >
+    {children}
+  </CodeBlock>
+);
+
+const MarkdownStaticPreNode: NonNullable<Components['pre']> = ({ children, node }) => {
+  const wrapped = shouldWrapCodeBlockByDefault(node);
+  return (
+    <pre
+      className={cn(wrapped && 'is-wrapped')}
+      data-code-wrap={wrapped ? 'true' : 'false'}
+      {...sourceSpanProps(node)}
+    >
+      {children}
+    </pre>
+  );
+};
+
+const MarkdownStaticInputNode: NonNullable<Components['input']> = ({ checked }) => (
+  <span aria-hidden="true">{checked ? '☑ ' : '☐ '}</span>
+);
+
+const INTERACTIVE_COMPONENTS: Components = {
+  img: MarkdownImgNode,
+  a: MarkdownAnchorNode,
+  table: MarkdownTableNode,
+  pre: MarkdownInteractivePreNode,
+};
+
+const STATIC_COMPONENTS: Components = {
+  img: MarkdownImgNode,
+  a: MarkdownAnchorNode,
+  table: MarkdownTableNode,
+  pre: MarkdownStaticPreNode,
+  input: MarkdownStaticInputNode,
+};
+
+// Memoized so stepping `findActiveOccurrence` updates `<mark>` classes in-place
+// via `useLayoutEffect` without triggering a full ReactMarkdown AST re-parse.
+const MemoReactMarkdown = React.memo(ReactMarkdown);
+
+export type MarkdownProps = {
   content: string;
   className?: string;
   interactive?: boolean;
@@ -573,7 +781,9 @@ export const Markdown: React.FC<{
   findQuery?: string;
   /** Zero-based match index inside this message to emphasize as the current match. */
   findActiveOccurrence?: number | null;
-}> = ({
+};
+
+export const Markdown = React.memo(function Markdown({
   content,
   className,
   interactive = true,
@@ -587,39 +797,27 @@ export const Markdown: React.FC<{
   readOnly = false,
   findQuery,
   findActiveOccurrence = null,
-}) => {
+}: MarkdownProps) {
   const sessionRefMap = React.useMemo(() => {
+    if (!references?.length) return EMPTY_SESSION_REF_MAP;
     const map = new Map<string, SessionReference>();
-    for (const ref of references ?? []) {
+    for (const ref of references) {
       if (ref.kind === 'session') map.set(ref.session_id, ref);
     }
-    return map;
+    return map.size > 0 ? map : EMPTY_SESSION_REF_MAP;
   }, [references]);
   const agentRefMap = React.useMemo(() => {
+    if (!references?.length) return EMPTY_AGENT_REF_MAP;
     const map = new Map<string, AgentReference>();
-    for (const ref of references ?? []) {
+    for (const ref of references) {
       if (ref.kind === 'agent') {
         map.set(ref.name, ref);
         const norm = normalizeAgentKey(ref.name);
         if (norm && !map.has(norm)) map.set(norm, ref);
       }
     }
-    return map;
+    return map.size > 0 ? map : EMPTY_AGENT_REF_MAP;
   }, [references]);
-  // Mention markers are rewritten to `avibe-mention:` links BEFORE markdown sees
-  // them, either when a sidecar is present or on Agent replies (`agentMentions`,
-  // which only turns resolved Sessions and Bots into chips and escapes unresolved
-  // `<…>` markers so CommonMark renders them as literal plain text). The links
-  // render as chips via the `a` map. Secret `$<NAME>` markers are rewritten too,
-  // but only on the agent-reply surface (secretRequests) — user bubbles / previews
-  // / docs keep them as plain text.
-  //
-  // Both are replacements, so both move the text after them. The caller measured
-  // its citations against `content`; each pass hands back what it changed, and the
-  // binding is carried through in the same order the passes ran, so what finally
-  // reaches ReactMarkdown is a binding stated in the coordinates of the text
-  // ReactMarkdown is parsing. A pass that edited into a citation's own link drops
-  // that citation rather than letting the badge land on rewritten characters.
   const prepared = React.useMemo(() => {
     let text = content;
     let binding = citations ?? null;
@@ -645,8 +843,11 @@ export const Markdown: React.FC<{
     }
     return { text, binding, passes };
   }, [content, references, agentMentions, secretRequests, citations]);
+  const rootElRef = React.useRef<HTMLDivElement | null>(null);
+  const activeMarksRef = React.useRef<HTMLElement[]>([]);
   const sourceRef = React.useCallback(
     (root: HTMLDivElement | null) => {
+      rootElRef.current = root;
       if (root) bindMarkdownSource(root, { content, text: prepared.text, passes: prepared.passes });
     },
     [content, prepared],
@@ -658,17 +859,6 @@ export const Markdown: React.FC<{
   // annotation: it is matched on the link's own spelling, not on where it sits.
   const annotateCitations = interactive && !!prepared.binding?.bound.length;
 
-  // Stable ``remarkPlugins`` + ``components`` identities across re-renders.
-  // ReactMarkdown keys its rendered tree on the component functions it is handed;
-  // the old inline object minted fresh functions every render, so ReactMarkdown
-  // treated each custom <img>/<a> as a NEW component type and REMOUNTED the whole
-  // subtree. A remounted <img> is re-fetched / re-decoded — which is exactly what
-  // makes a chat bubble's image FLICKER on every scroll-triggered re-render in iOS
-  // Safari (the box is already reserved, so it isn't a layout shift; the bitmap
-  // itself blinks). Memoizing lets ReactMarkdown reconcile the existing nodes in
-  // place. (MessageRow is also React.memo'd so a scroll re-render of the transcript
-  // never reaches here to begin with — this is defence in depth + correctness for
-  // the editor-preview caller that lacks that wrapper.)
   const remarkPlugins = React.useMemo(
     // CJK punctuation can touch emphasis markers without spaces between words.
     () => [
@@ -685,193 +875,74 @@ export const Markdown: React.FC<{
     ],
     [softBreaks, annotateCitations],
   );
-  const components = React.useMemo<Components>(
+
+  const renderContextValue = React.useMemo<MarkdownRenderContextValue>(
     () => ({
-      // Markdown here is untrusted (agent replies, user-authored prompts) and
-      // can embed images. The default <img> renderer would auto-fetch any URL
-      // the moment the view opens (``![](http://attacker/x)``), leaking the
-      // viewer's IP / network metadata to an attacker-chosen host. So we only
-      // render a real inline <img> for our OWN same-origin media proxy; every
-      // other URL stays a click-through link (or plain text when
-      // non-interactive) so nothing is fetched without an explicit action.
-      img: withSourceSpan(({ src, alt, node }) => (
-        <MarkdownImage
-          src={src ? String(src) : undefined}
-          alt={alt || undefined}
-          interactive={interactive}
-          localFileWorkdir={localFileWorkdir}
-          onOpenLocalFile={onOpenLocalFile}
-          findRanges={parseFindRangesAttr((node as { properties?: Record<string, unknown> } | undefined)?.properties?.dataFindRanges)}
-        />
-      )),
-      // Links to our media proxy are agent-produced files → render the
-      // download card (filename + type + download / preview). Other links keep
-      // the normal anchor (interactive) or collapse to plain text inside a
-      // clickable row (non-interactive).
-      a: withSourceSpan(({ href, children, node }) => {
-        const url = href ? String(href) : '';
-        // @-bot / @-agent / #-session mention chips (see lib/mentions). Interactive
-        // contexts link live targets to their conversation or Agent page;
-        // non-interactive contexts (previews) and missing targets render a plain span.
-        const mention = parseMentionHref(url);
-        if (mention?.target === 'bot') {
-          return (
-            <BotMentionChip
-              handle={mention.value}
-              fallback={children}
-              interactive={interactive}
-            />
-          );
-        }
-        if (mention?.target === 'session') {
-          const ref = sessionRefMap.get(mention.value);
-          const canOpen = interactive && (ref ? ref.openable !== false : false);
-          return (
-            <SessionMentionChip
-              sessionId={mention.value}
-              title={ref ? (ref.title ?? null) : undefined}
-              fallback={children}
-              interactive={canOpen}
-            />
-          );
-        }
-        if (mention?.target === 'agent') {
-          const ref = agentRefMap.get(mention.value) ?? agentRefMap.get(normalizeAgentKey(mention.value));
-          const canOpen = interactive && (ref ? ref.openable !== false : false);
-          return (
-            <AgentMentionChip
-              name={ref?.name ?? mention.value}
-              fallback={children}
-              interactive={canOpen}
-            />
-          );
-        }
-        // Vault `$<NAME>` dynamic-ask marker → inline secure-input card. Gated on
-        // ``secretRequests`` (agent-reply surface only), NOT just ``interactive`` — otherwise a
-        // user who literally typed `[x](avibe-secret:FOO)` in their own bubble could mint a card.
-        // ``readOnly`` keeps the card (it records what the agent asked for) but locks it:
-        // archiving expired the session's provision requests, so an enabled Provide button
-        // would claim an agent is waiting when none is.
-        if (url.startsWith(`${SECRET_LINK_SCHEME}:`)) {
-          const name = url.slice(SECRET_LINK_SCHEME.length + 1);
-          return secretRequests ? <SecretRequestCard name={name} readOnly={readOnly} /> : <span>{children}</span>;
-        }
-        // A backend-resolved source citation → compact numbered badge with a
-        // title/domain preview. Only on the interactive surface: the badge is an
-        // anchor, which would be invalid interactive content inside a clickable
-        // row — the ``!interactive`` branch below already renders the plain
-        // domain text, which still attributes the source.
-        const citation = interactive
-          ? findCitation(prepared.binding, node, url, linkText(children))
-          : null;
-        if (citation) return <CitationBadge citation={citation} />;
-        if (interactive && url && isProxyMediaUrl(url)) {
-          return <FileCard href={url}>{children}</FileCard>;
-        }
-        const localFile = interactive && onOpenLocalFile
-          ? resolveLocalFileLink(url, localFileWorkdir)
-          : null;
-        if (localFile) {
-          return (
-            <a
-              href={url}
-              data-local-file-link="true"
-              onClick={(event) => {
-                event.preventDefault();
-                void onOpenLocalFile?.(localFile);
-              }}
-              onAuxClick={(event) => event.preventDefault()}
-            >
-              <LinkedImageProvider>{children}</LinkedImageProvider>
-            </a>
-          );
-        }
-        if (!interactive) return <span>{children}</span>;
-        const chatPath = inAppChatPath(
-          url,
-          typeof window === 'undefined' ? null : window.location.href,
-        );
-        if (chatPath) {
-          return (
-            <Link to={chatPath}>
-              <LinkedImageProvider>{children}</LinkedImageProvider>
-            </Link>
-          );
-        }
-        // Wrap children so a nested ChatImage (``[![](media)](href)``) renders
-        // bare — without its own download anchor inside this one.
-        return (
-          <a href={url} target="_blank" rel="noopener noreferrer nofollow">
-            <LinkedImageProvider>{children}</LinkedImageProvider>
-          </a>
-        );
-      }),
-      // Wrap tables in a horizontal-scroll viewport so a wide table scrolls within
-      // the bubble instead of squeezing its columns to fit (see index.css). A plain
-      // <div> is valid in both interactive and preview (clickable-row) surfaces.
-      table: ({ children, node }) => (
-        <div className="vr-table-scroll" {...sourceSpanProps(node)}>
-          <table>{children}</table>
-        </div>
-      ),
-      ...(interactive
-        ? {
-            // Fenced code blocks get hover/tap wrap-toggle and copy buttons. Only on
-            // the interactive surface — a <button> nested in a clickable preview row
-            // would be invalid interactive content.
-            pre: ({ children, node }) => (
-              <CodeBlock
-                sourceSpan={sourceSpanProps(node)}
-                defaultWrapped={shouldWrapCodeBlockByDefault(node)}
-              >
-                {children}
-              </CodeBlock>
-            ),
-          }
-        : {
-            pre: ({ children, node }) => {
-              const wrapped = shouldWrapCodeBlockByDefault(node);
-              return (
-                <pre
-                  className={cn(wrapped && 'is-wrapped')}
-                  data-code-wrap={wrapped ? 'true' : 'false'}
-                  {...sourceSpanProps(node)}
-                >
-                  {children}
-                </pre>
-              );
-            },
-            // GFM task lists render a checkbox <input>; even disabled, an
-            // <input> nested in the sidebar row <button> is invalid interactive
-            // content, so show the state as a plain glyph instead.
-            input: ({ checked }: { checked?: boolean }) => (
-              <span aria-hidden="true">{checked ? '☑ ' : '☐ '}</span>
-            ),
-          }),
+      interactive,
+      secretRequests,
+      binding: prepared.binding,
+      readOnly,
+      localFileWorkdir,
+      onOpenLocalFile,
+      sessionRefMap,
+      agentRefMap,
     }),
     [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
   );
+  const components = interactive ? INTERACTIVE_COMPONENTS : STATIC_COMPONENTS;
 
+  // Decouple `findActiveOccurrence` from `effectiveRehypePlugins`: emit
+  // `data-chat-find-occ` on every `<mark>` once per `findQuery`, and toggle
+  // the active class in-place via `useLayoutEffect` so Next/Prev does zero
+  // Markdown AST re-parses.
+  const trimmedFindQuery = findQuery?.trim() ?? '';
   const effectiveRehypePlugins = React.useMemo(
     () =>
-      findQuery?.trim()
-        ? [...rehypePlugins, rehypeFindHighlights(findQuery, findActiveOccurrence, interactive ? prepared.binding : null)]
+      trimmedFindQuery
+        ? [...rehypePlugins, rehypeFindHighlights(findQuery!, null, interactive ? prepared.binding : null)]
         : rehypePlugins,
-    [findQuery, findActiveOccurrence, interactive, prepared.binding],
+    [trimmedFindQuery, findQuery, interactive, prepared.binding],
   );
 
-  const urlTransform = (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
-    mentionUrlTransform(url, Boolean(onOpenLocalFile), node);
+  const hasOpenLocalFile = Boolean(onOpenLocalFile);
+  const urlTransform = React.useCallback(
+    (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
+      mentionUrlTransform(url, hasOpenLocalFile, node),
+    [hasOpenLocalFile],
+  );
+
+  React.useLayoutEffect(() => {
+    for (const prev of activeMarksRef.current) {
+      if (prev.isConnected) {
+        prev.setAttribute('data-chat-find-mark', 'match');
+        prev.className = CHAT_FIND_PASSIVE_MARK_CLASS;
+      }
+    }
+    activeMarksRef.current = [];
+    const root = rootElRef.current;
+    if (!root || !trimmedFindQuery || findActiveOccurrence === null) return;
+    const nextActive = Array.from(
+      root.querySelectorAll<HTMLElement>(`mark[data-chat-find-occ="${findActiveOccurrence}"]`),
+    );
+    for (const mark of nextActive) {
+      mark.setAttribute('data-chat-find-mark', 'active');
+      mark.className = CHAT_FIND_ACTIVE_MARK_CLASS;
+    }
+    activeMarksRef.current = nextActive;
+  }, [findActiveOccurrence, trimmedFindQuery, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
+
   return (
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={effectiveRehypePlugins}
-        components={components}
-        urlTransform={urlTransform}
-      >
-        {prepared.text}
-      </ReactMarkdown>
+      <MarkdownRenderContext.Provider value={renderContextValue}>
+        <MemoReactMarkdown
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={effectiveRehypePlugins}
+          components={components}
+          urlTransform={urlTransform}
+        >
+          {prepared.text}
+        </MemoReactMarkdown>
+      </MarkdownRenderContext.Provider>
     </div>
   );
-};
+});

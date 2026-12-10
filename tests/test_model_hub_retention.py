@@ -79,7 +79,7 @@ def test_loopback_first_error_then_success_retained_on_reused_credentials(tmp_pa
         try:
             await gateway._handle_request(first)
             await _settle(runtime, "first-error")
-            assert service.provenance.get("first-error")["terminal_error"]["upstream_error_code"] == "model_not_found"
+            assert service.provenance.get("first-error")["failed_attempts"][-1]["upstream_error_code"] == "model_not_found"
             service.adapter.live_handles.append(handle)
             base, token = await gateway.endpoint(
                 "codex", process_scope="/repo", turn_id="second-success", requested_model_id=model,

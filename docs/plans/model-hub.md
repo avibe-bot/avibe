@@ -731,10 +731,12 @@ the separate engine boundary and remaining compatibility limitations are recorde
 Parameter, protocol, and tool-compatibility failures are terminal without fallthrough.
 A local Gateway start, listener, or process loss at **any** request phase is terminal
 `engine_down`: it mutates no Source, does not replay output, and does not walk another
-hop. CLIProxyAPI's pre-egress rejection of a routed model it has not registered (yet), a
-400 `unknown provider for model <prefix>/<model>` naming the request's own routed model,
-is this local `engine_down` too: the engine has not registered the routed model, which is
-not an upstream rejection. Credential failures follow the authoritative matrix below. The
+hop. In contrast, CLIProxyAPI's exact 400 `unknown provider for model <prefix>/<model>`
+naming the request's routed model is a local registration miss, not an outage. Like
+an upstream `model_not_found` or `unknown_model` (including a pre-output 2xx error
+event), it skips just that Source/model hop, without changing health or retry timers.
+When this refusal exhausts the route, return `model_unavailable`, naming the last
+attempt's actual model and Source; never infer an upstream machine code for a local miss. Credential failures follow the authoritative matrix below. The
 network-failure matrix owns every upstream transport branch. While `stream_started` is false, shaped
 quota/429/authentication/5xx results retain their existing classifier while an
 unclassified connection failure creates only live short backoff. The fact flips only at
@@ -1461,6 +1463,7 @@ switch, remedy, or message branch absent from it.
 | --- | --- | --- | --- | --- |
 | `turn.served` | `served` | any, including a transparent fallback | the turn completed; any switch is only a pull-surface record | silent: no Error, warning, info notice, or appended action tail |
 | `turn.exhausted` | `exhausted` | final model `supply_state` from the §4.5 taxonomy | fallback walked to the end; no attempt completed | `waiting` renders `models.launch.waiting`; `interrupted` renders `models.launch.interrupted` with the classified blockers |
+| `turn.model_unavailable` | `exhausted` | a model-specific refusal exhausted the route before output | no Source health change | name the actual rejected model and its Source when attributable, otherwise the model alone |
 | `turn.refused` | `exhausted` | every attempted Source refused this request (unclassified 403), before output | no Source changed state | name the refusing Sources in attempt order; retry or choose another model |
 | `turn.streamed_refusal` | `failed_terminal` | a Source refused the request after output | no replay or Source change | name the refusing Source |
 | `turn.request_nonfallback` | `failed_terminal` | any non-fallback request-level failure, plus optional `upstream_detail`: the upstream error envelope's `message`, credential-redacted, whitespace-collapsed, and bounded to 400 characters by L1 | the attempted Source remains runnable and no switch occurred | without `upstream_detail`: `models.launch.request_incompatible`: this request is incompatible; switching Sources will not help. With it: `models.launch.request_incompatible_detail`, the same claim followed by the upstream text verbatim so the user can act on the real cause (for example a client-version floor) |
@@ -2090,6 +2093,14 @@ and retained resolver-selectable route keys, including dormant OpenCode override
 independent of health and backend mode; the compiler registers their union for transport.
 Targets never enter Source.models, discovery, matching evidence or reasoning capabilities.
 Load and config synchronization use the existing owner and preserve active requests.
+
+For picker and Models-page reads, only a complete current listing can narrow a
+bound Hub Source's discovered inventory. Manual Source rows stay visible. An
+empty set hides its discovered choices; a missing binding or unavailable listing
+leaves its inventory unchanged. Reads neither start the engine nor cache listings.
+A catalog save returns the same picker projection as a read. Typed and models.dev
+catalog entries remain choices. Provider and built-in origins can also be written
+by a seed or sync, so they remain saved but are selected only if offered.
 
 The owner scope decision `c1d398d5f` limits unknown-target transport registration to
 Hub API-key Sources. Subscription OAuth/native admission and registration remain unchanged;
