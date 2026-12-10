@@ -38,7 +38,7 @@ test('an explicit Desktop retry reaches capture after refusal and delivers frame
 
   for (let index = 0; index < 2; index += 1) {
     await page.mouse.down();
-    await expect(page.getByText(en.voice.composer.releaseToSend, { exact: true })).toBeVisible();
+    await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintHomeMouse);
     await page.waitForTimeout(1_300);
     await page.mouse.up();
     await expect.poll(() => page.evaluate(() => window.voiceShortcutTest.spoken.length)).toBe(index + 1);
