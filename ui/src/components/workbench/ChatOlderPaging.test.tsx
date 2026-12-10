@@ -847,4 +847,42 @@ describe('transcript older-page loading', () => {
     expect(onLoadOlder).toHaveBeenCalledTimes(2);
     await act(async () => current.land(true));
   });
+
+  it('does not repeat no-op scrollTop writes when integer scrollHeight/clientHeight round 1 px above max scrollTop', () => {
+    const { scroller, geometry, rerender, props } = renderTranscript();
+    // Simulate 2x/3x WebKit where rounded integer scrollHeight - clientHeight
+    // exceeds the real clamped fractional maximum scrollTop by up to 1 px.
+    let currentTop = 0;
+    const writes: { from: number; to: number }[] = [];
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => currentTop,
+      set: (value: number) => {
+        const from = currentTop;
+        const clamped = Math.max(0, Math.min(value, scroller.scrollHeight - scroller.clientHeight - 1));
+        currentTop = clamped;
+        writes.push({ from, to: clamped });
+      },
+    });
+
+    // Opening a new session pins to the clamped bottom with one real write.
+    rerender({ session: { ...props.session, id: 'session-2' }, messages: messages(401, 50) });
+    const clampedBottom = scroller.scrollHeight - scroller.clientHeight - 1;
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toEqual({ from: 0, to: clampedBottom });
+    writes.length = 0;
+
+    // Queued scroll events and resize callbacks at the already-clamped bottom
+    // (bottomGap === 1) must not trigger redundant no-op writes.
+    fireEvent.scroll(scroller);
+    fireEvent.scroll(scroller);
+    act(TestResizeObserver.resize);
+    expect(writes).toEqual([]);
+
+    // Real content growth (> 1 px) still pins immediately to the new bottom.
+    geometry.extraAbove += 24;
+    act(TestResizeObserver.resize);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toEqual({ from: clampedBottom, to: clampedBottom + 24 });
+  });
 });

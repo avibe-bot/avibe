@@ -6561,7 +6561,7 @@ export const Transcript = memo(function Transcript({
       captureAnchor();
     }
     if (pinnedRef.current) {
-      if (bottomGap > 0.5) {
+      if (bottomGap > 1) {
         if (bottomBounceRef.current && !isAtRest()) {
           // The rubber band at the bottom takes a write back (iOS 27): pin
           // the new bottom once it has come to rest.
@@ -6572,7 +6572,7 @@ export const Transcript = memo(function Transcript({
               bottomBounceRef.current = false;
               const now = scrollRef.current;
               if (!now || !pinnedRef.current || suppressAnchorRef.current) return;
-              if (now.scrollHeight - now.clientHeight - now.scrollTop > 0.5) {
+              if (now.scrollHeight - now.clientHeight - now.scrollTop > 1) {
                 now.scrollTop = now.scrollHeight;
                 lastWriteAtRef.current = performance.now();
                 pendingWriteScrollEndRef.current = true;
@@ -6658,7 +6658,7 @@ export const Transcript = memo(function Transcript({
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    if (el.scrollHeight - el.clientHeight - el.scrollTop > 0.5) {
+    if (el.scrollHeight - el.clientHeight - el.scrollTop > 1) {
       el.scrollTop = el.scrollHeight;
       lastWriteAtRef.current = performance.now();
       pendingWriteScrollEndRef.current = true;
