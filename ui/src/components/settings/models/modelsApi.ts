@@ -403,6 +403,13 @@ const candidateModelsDev = (row: Record<string, unknown>): ModelCandidateModelsD
  * server omits `origin`. It is not a guess about the model: the group a
  * candidate arrives in IS its creation path, so the two can never disagree.
  */
+/** Verified effort levels for an explicitly declared model family row. */
+const familyEfforts = (raw: unknown): { family_efforts: string[] } | Record<string, never> => {
+  if (!Array.isArray(raw)) return {};
+  const efforts = [...new Set(raw.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0))];
+  return efforts.length > 0 ? { family_efforts: efforts } : {};
+};
+
 const modelCandidates = (raw: unknown, fallbackOrigin: CandidateOrigin): ModelCandidate[] =>
   Array.isArray(raw)
     ? raw.flatMap((entry) => {
@@ -415,6 +422,7 @@ const modelCandidates = (raw: unknown, fallbackOrigin: CandidateOrigin): ModelCa
           reasoning_efforts: Array.isArray(row.reasoning_efforts)
             ? row.reasoning_efforts.filter((effort): effort is string => typeof effort === 'string')
             : [],
+          ...familyEfforts(row.family_efforts),
           suppliers: candidateSuppliers(row.suppliers),
           origin: CANDIDATE_ORIGINS.includes(row.origin as CandidateOrigin)
             ? row.origin as CandidateOrigin

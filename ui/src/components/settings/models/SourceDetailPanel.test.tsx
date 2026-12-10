@@ -1677,3 +1677,98 @@ describe('SourceDetailPanel hosted-tool capability chips', () => {
     expect(document.querySelector('[data-capability]')).toBeNull();
   });
 });
+
+describe('SourceDetailPanel declared model families', () => {
+  const renderPanel = (models: Source['models']) => render(
+    <I18nextProvider i18n={i18n}>
+      <CommittedPanel
+        source={{ ...source, kind: 'subscription', vendor: 'gemini', protocol: 'openai_chat', display_name: 'Gemini', models }}
+        trackMutation={immediateTrack}
+        onReauth={noReauth}
+      />
+    </I18nextProvider>,
+  );
+
+  it('shows separate effort chips only from family_efforts, displays declared ID beneath display_name, and falls back to literal ID when display_name is absent', async () => {
+    const user = userEvent.setup();
+    renderPanel([
+      {
+        id: 'gemini-4-hydrogen',
+        display_name: 'Gemini 4 Hydrogen',
+        origin: 'discovered',
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+        reasoning_efforts_source: 'upstream',
+        family_efforts: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        id: 'gemini-4-carbon',
+        display_name: null,
+        origin: 'discovered',
+        reasoning_efforts: ['low', 'medium', 'high'],
+        reasoning_efforts_source: 'upstream',
+        family_efforts: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'gemini-4-hydrogen-tiered-high',
+        display_name: 'Gemini 4 Hydrogen',
+        origin: 'discovered',
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+        reasoning_efforts_source: 'catalog',
+      },
+      {
+        id: 'gemini-4-hydrogen-sonar',
+        display_name: null,
+        origin: 'discovered',
+        reasoning_efforts: [],
+        reasoning_efforts_source: null,
+      },
+    ]);
+
+    expect(document.querySelector('.model-hub-source-table--efforts')).not.toBeNull();
+    expect(screen.getByText('Model')).toBeTruthy();
+    expect(screen.getByText('Reasoning tiers')).toBeTruthy();
+
+    const rows = [...document.querySelectorAll('.model-hub-source-table-row')];
+    expect(rows).toHaveLength(4);
+
+    // Declared family with display_name: name + plain declared ID + 4 effort chips.
+    expect(within(rows[0] as HTMLElement).getByText('Gemini 4 Hydrogen')).toBeTruthy();
+    expect(within(rows[0] as HTMLElement).getByText('gemini-4-hydrogen')).toBeTruthy();
+    expect([...rows[0].querySelectorAll('.model-hub-effort-chip')].map((chip) => chip.textContent))
+      .toEqual(['Low', 'Medium', 'High', 'Extra High']);
+
+    // Declared family without display_name: literal ID as name (no fabricated title) + 3 effort chips.
+    expect(within(rows[1] as HTMLElement).getByText('gemini-4-carbon')).toBeTruthy();
+    expect([...rows[1].querySelectorAll('.model-hub-effort-chip')].map((chip) => chip.textContent))
+      .toEqual(['Low', 'Medium', 'High']);
+
+    // Tiered row carries catalog reasoning_efforts but no family_efforts: zero effort chips.
+    expect(within(rows[2] as HTMLElement).getByText('gemini-4-hydrogen-tiered-high')).toBeTruthy();
+    expect(rows[2].querySelectorAll('.model-hub-effort-chip')).toHaveLength(0);
+
+    // Nameless Sonar: literal ID only, zero effort chips.
+    expect(within(rows[3] as HTMLElement).getByText('gemini-4-hydrogen-sonar')).toBeTruthy();
+    expect(rows[3].querySelectorAll('.model-hub-effort-chip')).toHaveLength(0);
+
+    // Filtering matches display_name as well as ID.
+    await user.type(screen.getByRole('textbox', { name: /Search model IDs|搜索模型 ID/i }), 'Hydrogen');
+    expect((rows[0] as HTMLElement).hidden).toBe(false);
+    expect((rows[1] as HTMLElement).hidden).toBe(true);
+    expect((rows[2] as HTMLElement).hidden).toBe(false);
+    expect((rows[3] as HTMLElement).hidden).toBe(false);
+  });
+
+  it('keeps absent-declaration Sources on the raw Model ID table without an effort column or client grouping', () => {
+    renderPanel([
+      { id: 'gemini-4-hydrogen-high', display_name: null, origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'catalog' },
+      { id: 'gemini-4-hydrogen-low', display_name: null, origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'catalog' },
+      { id: 'gemini-4-hydrogen-sonar', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null },
+    ]);
+
+    expect(document.querySelector('.model-hub-source-table--efforts')).toBeNull();
+    expect(screen.getByText('Model ID')).toBeTruthy();
+    expect(screen.queryByText('Reasoning tiers')).toBeNull();
+    expect(document.querySelectorAll('.model-hub-effort-chip')).toHaveLength(0);
+    expect(document.querySelectorAll('.model-hub-source-table-row')).toHaveLength(3);
+  });
+});

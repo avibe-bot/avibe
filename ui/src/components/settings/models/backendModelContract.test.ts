@@ -85,6 +85,7 @@ const CANDIDATE: Required<ModelCandidate> = {
   id: 'glm-5.2',
   display_name: 'GLM 5.2',
   reasoning_efforts: ['low', 'high'],
+  family_efforts: ['low', 'high'],
   suppliers: [{ source_id: 'src_relay0001', source_name: 'relay.example', model_id: 'glm-5.2-air' }],
   origin: 'provider',
   group_if_removed: 'providers',
@@ -188,7 +189,7 @@ describe('backend model catalog contract', () => {
     // `required`, rather than a second opinion about the same field.
     expect(new Set(candidate.required))
       .toEqual(new Set(Object.keys(CANDIDATE).filter(
-        (field) => !['group_if_removed', 'native_protocol', ...MODELS_DEV_FIELDS].includes(field),
+        (field) => !['family_efforts', 'group_if_removed', 'native_protocol', ...MODELS_DEV_FIELDS].includes(field),
       )));
 
     // The re-entry vocabulary, and the reason it is a separate field: the schema

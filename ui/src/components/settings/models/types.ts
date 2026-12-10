@@ -113,6 +113,10 @@ export type SuppliedModel = {
   origin: ModelOrigin;
   reasoning_efforts: string[];
   reasoning_efforts_source: ReasoningEffortsSource | null;
+  /** Server-derived, read-only: verified reasoning efforts for an explicitly
+   *  declared model family row. Present only on a projected declared family;
+   *  never inferred from spelling and never written back. */
+  family_efforts?: string[];
   /** Persistent retirement tombstone; retired entries stay readable but are not callable. */
   retired?: boolean;
   discovered_at?: string | null;
@@ -319,6 +323,10 @@ export type ModelCandidate = {
   native_protocol?: NativeProtocol;
   display_name: string | null;
   reasoning_efforts: string[];
+  /** Server-derived, read-only: verified reasoning efforts for an explicitly
+   *  declared model family candidate. Present only on a projected declared
+   *  family; rendered as separate effort chips without grouping or parsing. */
+  family_efforts?: string[];
   /** In the backend's Source order. Empty is meaningful: nothing supplies this
    *  id yet, so adding it starts with an empty route. */
   suppliers: ModelCandidateSupplier[];

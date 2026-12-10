@@ -1661,6 +1661,49 @@
   font-size: var(--model-hub-source-model-size);
   line-height: 16px;
 }
+.model-hub-source-identity {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.model-hub-source-name {
+  font-size: var(--model-hub-picker-name-size);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--foreground);
+}
+.model-hub-source-id {
+  font-size: var(--model-hub-source-tier-size);
+  line-height: 1.35;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.model-hub-source-model--full {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.model-hub-effort-chips {
+  display: inline-flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.model-hub-effort-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  padding: 2px 6px;
+  font-size: var(--model-hub-source-tier-size);
+  font-weight: 500;
+  line-height: 14px;
+  color: var(--muted);
+  white-space: nowrap;
+}
 .model-hub-source-manual-id {
   --model-hub-source-manual-input-radius: 7px;
   border-radius: var(--model-hub-source-manual-input-radius);
@@ -4058,6 +4101,58 @@ a.model-hub-order-price:hover { text-decoration: underline; }
     gap: var(--model-hub-picker-stack-gap);
   }
 }
+/* Declared family Source rows (`ui/design: models/declared-families/source-declared`):
+ * keep the Model / Reasoning tiers columns visible from sm (640px, matching the 720px
+ * desktop SourceDetailPanel dialog and its metadata grid), stacking cleanly on phones. */
+.model-hub-source-table--efforts .model-hub-source-table-row {
+  min-height: 44px;
+  padding-block: 10px;
+  row-gap: 6px;
+}
+@media (min-width: 640px) {
+  .model-hub-source-table--efforts {
+    --model-hub-source-table-columns: minmax(0, 1fr) minmax(0, 0.65fr) auto;
+  }
+  .model-hub-source-table--efforts.model-hub-source-table--capabilities {
+    --model-hub-source-table-columns: minmax(0, 0.9fr) minmax(0, 0.7fr) minmax(0, 1.1fr) auto;
+  }
+  .model-hub-source-table--efforts .model-hub-source-table-head {
+    display: grid;
+  }
+  .model-hub-source-table--efforts .model-hub-source-table-row {
+    grid-template-columns: var(--model-hub-source-table-columns);
+    align-items: center;
+    row-gap: 0;
+  }
+}
+
+.model-hub-picker-row--stacked {
+  --model-hub-picker-stacked-row-height: 52px;
+  min-height: var(--model-hub-picker-stacked-row-height);
+  padding-block: 8px;
+}
+.model-hub-picker-line--stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.model-hub-picker-line--stacked .model-hub-picker-name {
+  max-width: 100%;
+  line-height: 1.3;
+}
+.model-hub-picker-line .model-hub-picker-id,
+.model-hub-picker-line .model-hub-picker-name--id {
+  max-width: 100%;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+.model-hub-picker-efforts {
+  margin-top: 2px;
+}
+
 .model-hub-add-key-more {
   display: flex;
   width: 100%;

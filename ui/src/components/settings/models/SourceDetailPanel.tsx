@@ -16,6 +16,7 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 import { AddApiKeyDialog } from './AddApiKeyDialog';
 import { PROTOCOL_COPY_KEYS } from './addApiKeyState';
 import { classifyModelHubFailure } from './asyncLifetime';
+import { FamilyEffortChips } from './FamilyEffortChips';
 import { Field } from './dialogFields';
 import { GuardDialog } from './GuardDialog';
 import { GuardImpact } from './GuardImpact';
@@ -259,9 +260,14 @@ export const SourceDetailPanel: React.FC<{
   const models = source.models;
   const normalizedQuery = query.trim().toLocaleLowerCase(i18n.language);
   const filteredModels = normalizedQuery
-    ? models.filter((model) => model.id.toLocaleLowerCase(i18n.language).includes(normalizedQuery))
+    ? models.filter((model) => (
+        model.id.toLocaleLowerCase(i18n.language).includes(normalizedQuery)
+        || (model.display_name?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false)
+      ))
     : models;
   const visibleModelIds = new Set(filteredModels.map((model) => model.id));
+  const showFamilyEfforts = models.some((model) => (model.family_efforts?.length ?? 0) > 0);
+  const showModelNames = models.some((model) => Boolean(model.display_name && model.display_name !== model.id));
   const capabilityStatus = hostedTools
     ? foldRegionRead<HostedToolsStatus, HostedToolsStatus | null>(hostedTools, {
         loading: () => null,
@@ -980,15 +986,53 @@ export const SourceDetailPanel: React.FC<{
         </div>
       </section>
       {capabilityFailure}
-      <section className={cn('model-hub-source-table flex min-h-0 flex-1 flex-col overflow-hidden bg-surface', showCapabilities && 'model-hub-source-table--capabilities')}>
+      <section
+        className={cn(
+          'model-hub-source-table flex min-h-0 flex-1 flex-col overflow-hidden bg-surface',
+          showCapabilities && 'model-hub-source-table--capabilities',
+          showFamilyEfforts && 'model-hub-source-table--efforts',
+        )}
+      >
+        {/* ui/design: models/declared-families/source-declared */}
         <div className="model-hub-source-table-head hidden border-b border-border font-semibold md:grid">
-          <span className="truncate">{t('settings.models.sourceDetail.col.id')}</span>{showCapabilities && <span className="truncate">{t('settings.models.capability.col')}</span>}<span />
+          <span className="truncate">
+            {t(showFamilyEfforts && showModelNames ? 'settings.models.gateway.catalog.columnModel' : 'settings.models.sourceDetail.col.id')}
+          </span>
+          {showFamilyEfforts && <span className="truncate">{t('settings.models.sourceDetail.col.tiers')}</span>}
+          {showCapabilities && <span className="truncate">{t('settings.models.capability.col')}</span>}
+          <span />
         </div>
         <div className="model-hub-source-table-scroll min-h-0 flex-1 overflow-y-auto">
         {filteredModels.length === 0 && !manualDraft && <p className="px-5 py-12 text-center text-[12px] text-muted">{t(normalizedQuery ? 'settings.models.sourceDetail.searchEmpty' : source.last_discovered_at ? 'settings.models.sourceDetail.empty' : 'settings.models.sourceDetail.emptyNeverFetched')}</p>}
-        {models.map((model) => (
+        {models.map((model) => {
+          const displayName = model.display_name && model.display_name !== model.id ? model.display_name : null;
+          const familyEfforts = model.family_efforts ?? [];
+          const hasAction = removeFailure?.modelId === model.id || model.origin === 'manual';
+          return (
           <div key={model.id} hidden={!visibleModelIds.has(model.id)} className="model-hub-source-table-row grid gap-3 border-b border-border last:border-b-0 md:items-center md:gap-y-0">
-            <span className="flex min-w-0 items-center gap-2"><span className="model-hub-source-model truncate font-mono text-foreground" title={model.id}>{model.id}</span>{model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}{result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}</span>
+            {displayName ? (
+              <span className="model-hub-source-identity">
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="model-hub-source-name">{displayName}</span>
+                  {model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}
+                  {result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}
+                </span>
+                <span className="model-hub-source-id font-mono" title={model.id}>{model.id}</span>
+              </span>
+            ) : (
+              <span className="flex min-w-0 items-center gap-2">
+                <span className={cn('model-hub-source-model font-mono text-foreground', showFamilyEfforts ? 'model-hub-source-model--full' : 'truncate')} title={model.id}>{model.id}</span>
+                {model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}
+                {result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}
+              </span>
+            )}
+            {showFamilyEfforts && (familyEfforts.length > 0 ? (
+              <span className="model-hub-source-efforts min-w-0">
+                <FamilyEffortChips efforts={familyEfforts} />
+              </span>
+            ) : (
+              <span className="hidden sm:block" aria-hidden="true" />
+            ))}
             {showCapabilities && <span className="model-hub-source-capabilities min-w-0"><HostedCapabilityChips
               modelId={model.id}
               capabilities={capabilities.get(model.id) ?? []}
@@ -998,7 +1042,7 @@ export const SourceDetailPanel: React.FC<{
               onClearTool={onClearHostedRefusal && ((tool) => onClearHostedRefusal(tool, model.id))}
               onClearEffort={(effort) => void clearEffort(model.id, effort)}
             /></span>}
-            <div className="model-hub-source-row-actions flex items-center justify-end gap-1">
+            <div className={cn('model-hub-source-row-actions flex items-center justify-end gap-1', !hasAction && 'hidden sm:flex')}>
               {removeFailure?.modelId === model.id && <span className="model-hub-source-tier text-right text-destructive-ink">{t('settings.models.sourceDetail.fail.removeModel')} <button type="button" disabled={busy} onClick={() => {
                 if (!removeFailure.retryRead) void remove(model);
                 else {
@@ -1010,7 +1054,8 @@ export const SourceDetailPanel: React.FC<{
               {model.origin === 'manual' && <ManualModelMenu model={model} busy={busy} onRemove={() => void remove(model)} />}
             </div>
           </div>
-        ))}
+          );
+        })}
         {manualDraft && (
           <div
             data-manual-model-draft
