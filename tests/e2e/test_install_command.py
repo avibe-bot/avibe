@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -59,11 +61,12 @@ def test_install_command_starts_vibe_for_new_user_without_local_bin_on_path():
     if not _docker_available():
         pytest.skip("Docker is not available")
 
-    with tempfile.TemporaryDirectory(prefix="vibe-install-fixtures-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="vibe-install-fixtures-") as tmpdir, ExitStack() as restore_modes:
         fixtures_dir = Path(tmpdir)
         wheel_path = _resolve_install_wheel(fixtures_dir)
-        fixtures_dir.chmod(0o755)
-        wheel_path.chmod(0o644)
+        for path, mode in ((fixtures_dir, 0o755), (wheel_path, 0o644)):
+            restore_modes.callback(path.chmod, stat.S_IMODE(path.stat().st_mode))
+            path.chmod(mode)
 
         container_name = f"vibe-install-smoke-{os.getpid()}"
         local_install_command = PUBLIC_INSTALL_COMMAND.replace(
