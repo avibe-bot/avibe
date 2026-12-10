@@ -1,0 +1,125 @@
+name: Native v4 exact minus-2 hosted-wire parity
+on:
+  push:
+    branches: [scratch/native-responses-v8112-v4-hosted-parity]
+    paths: [.github/workflows/native-v4-hosted-parity.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  linux-loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      REVIEWED: bbed47fdb2c3b86991915f2c3348f8223887ad46
+      QUAL_RUN: '48505141806'
+      QUAL_ASSET: '16385415577'
+      BASE_SHA: a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92
+      HEAD_SHA: 5b388825b55926cc8b6e4f3790d4d8392377f021b58e4643d8fce2a4ed9d2645
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Bind the comparison to the actual published minus-2 and the official minus-4 build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wire-parity"
+          mkdir -p "$work"/{published,candidate,evidence}
+          test "$(git rev-parse HEAD^)" = "$REVIEWED"
+          test "$(git diff --name-only "$REVIEWED" HEAD)" = .github/workflows/native-v4-hosted-parity.yml
+          test "$(uname -sm)" = 'Linux x86_64'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUAL_RUN" | jq -e --arg h "$REVIEWED" \
+            '.head_sha == $h and .head_branch == "feature/native-responses-v8112-v4" and .run_attempt == 1 and .status == "completed" and .conclusion == "failure"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUAL_RUN/jobs" | jq -e \
+            '[.jobs[] | select(.name == "build") | .conclusion] == ["success"]' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$QUAL_ASSET" | jq -e --arg h "$REVIEWED" --arg r "$QUAL_RUN" \
+            '.name == "model-hub-engine-untrusted-assets" and .expired == false and .workflow_run.head_sha == $h and (.workflow_run.id|tostring) == $r' >/dev/null
+          gh release download model-hub-engine-v8.1.12-2 -R "$GITHUB_REPOSITORY" -p model-hub-engine-manifest.json -D "$work/published"
+          gh run download "$QUAL_RUN" -R "$GITHUB_REPOSITORY" -n model-hub-engine-untrusted-assets -D "$work/candidate"
+          base="$work/published/model-hub-engine-manifest.json"
+          head=patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-4/model-hub-engine-manifest.json
+          cmp "$base" vibe/model_hub_runtime/cliproxyapi_manifest.json
+          cmp "$head" "$work/candidate/model-hub-engine-manifest.json"
+          printf '%s  %s\n' "$BASE_SHA" "$base" "$HEAD_SHA" "$head" | sha256sum -c
+          jq -e '.asset_release_tag == "model-hub-engine-v8.1.12-2"' "$base" >/dev/null
+          jq -e '.asset_release_tag == "model-hub-engine-v8.1.12-4"' "$head" >/dev/null
+          jq -n --arg source "$REVIEWED" --arg diag "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
+            --arg attempt "$GITHUB_RUN_ATTEMPT" --arg qual "$QUAL_RUN" --arg asset "$QUAL_ASSET" \
+            --arg base_sha "$BASE_SHA" --arg head_sha "$HEAD_SHA" --slurpfile base "$base" --slurpfile head "$head" \
+            'def linux($m): $m[0].assets[] | select(.platform == "linux-amd64") | {platform, size_bytes, sha256, binary_sha256};
+             $ARGS.named | del(.base,.head) | . + {base_linux:linux($base), head_linux:linux($head)}' > "$work/evidence/provenance.json"
+      - name: Set up the exact reviewed hosted-wire test environment
+        run: |
+          set -euo pipefail
+          mkdir -p ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
+      - name: Compare loopback bytes and assert all seven expected profiles on both sides
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wire-parity"
+          mkdir -p "$work/home" "$work/xdg"
+          base="$work/published/model-hub-engine-manifest.json"
+          head=patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-4/model-hub-engine-manifest.json
+          status=0
+          env -i PATH="$PATH" HOME="$work/home" XDG_CONFIG_HOME="$work/xdg" \
+            python scripts/model_hub_hosted_wire_gate.py --base-manifest "$base" --head-manifest "$head" \
+            --head-assets "$work/candidate" --evidence-output "$work/evidence/hosted-wire.json" \
+            --work-dir "$work/trace" --loopback-only >"$work/private.log" 2>&1 || status=$?
+          python - "$work" "$status" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          work, exitcode = Path(sys.argv[1]), int(sys.argv[2])
+          expected = sorted([
+              'test_anthropic_hosted_history_replays_verbatim',
+              'test_anthropic_web_search_and_its_results_pass_through',
+              'test_image_generation_is_never_injected_or_answered_by_the_engine',
+              'test_responses_hosted_declarations_and_items_pass_through',
+              'test_responses_hosted_history_replays_verbatim',
+              'test_responses_xai_history_replays_in_real_shapes',
+              'test_responses_xai_over_limit_ids_replay_verbatim',
+          ])
+          inventory = {}
+          for side in ('base', 'head'):
+              root = work / 'trace' / side
+              names = sorted(p.stem for p in (root / 'evidence').glob('*.json'))
+              junit = root / 'cases.xml'
+              rows = list(ElementTree.parse(junit).getroot().iter('testcase')) if junit.is_file() else []
+              inventory[side] = {'captured_exact_inventory': names == expected,
+                                 'junit_exact_inventory': sorted(row.get('name', '') for row in rows) == expected,
+                                 'captured_count': len(names), 'junit_count': len(rows),
+                                 'failed_or_error': sum(row.find('failure') is not None or row.find('error') is not None for row in rows),
+                                 'skipped_or_xfailed': sum(row.find('skipped') is not None for row in rows)}
+          path = work / 'evidence' / 'hosted-wire.json'
+          result = json.loads(path.read_bytes()) if path.is_file() else {}
+          bound = (result.get('class') == 'hosted_wire' and result.get('baseline_tag') == 'model-hub-engine-v8.1.12-2'
+                   and result.get('baseline_manifest_sha256') == os.environ['BASE_SHA']
+                   and result.get('manifest_sha256') == os.environ['HEAD_SHA'])
+          differences = result.get('differences')
+          cases = result.get('cases')
+          first = next(iter(differences.items()), None) if isinstance(differences, dict) else None
+          verdict = {'runner_exit': exitcode, 'bound_manifest_pair': bound,
+                     'expected_case_inventory': cases == expected, 'both_recorded_inventories': inventory,
+                     'empty_differences': differences == {}, 'first_difference': first}
+          (work / 'evidence' / 'verdict.json').write_text(json.dumps(verdict, indent=2) + '\n')
+          print(json.dumps(verdict, sort_keys=True))
+          assert (exitcode == 0 and bound and cases == expected and differences == {}
+                  and all(v['captured_exact_inventory'] and v['junit_exact_inventory'] for v in inventory.values())), 'exact hosted-wire parity not established'
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-v4-hosted-parity-redacted
+          path: ${{ runner.temp }}/wire-parity/evidence
+          retention-days: 7
+          if-no-files-found: error
