@@ -52,6 +52,7 @@ from core.handlers.model_hub.provenance import (
     TurnSupplyBlocker,
     produce_turn_outcome,
     project_turn_outcome_copy,
+    render_turn_outcome_copy,
 )
 from core.handlers.model_hub.request import ModelHubRequest
 from core.handlers.model_hub.resolver import (
@@ -914,6 +915,10 @@ def test_named_model_refusals_walk_mapped_hops_without_changing_health(tmp_path,
         assert (raised.value.code, raised.value.status) == ("model_unavailable", 400)
         copy = project_turn_outcome_copy(raised.value.turn_outcome)
         assert (copy.key, copy.params) == ("modelHub.launch.model_unavailable", {"model": "backup", "source": "Backup Source"})
+        assert render_turn_outcome_copy(raised.value.turn_outcome, "en") == (
+            "Backup Source does not offer backup right now. Choose another model."
+        )
+        assert render_turn_outcome_copy(raised.value.turn_outcome, "zh") == "Backup Source 现在不提供 backup，请换一个模型。"
     else:
         assert asyncio.run(invoke).source_id == second.id
     assert adapter.invocations == hops

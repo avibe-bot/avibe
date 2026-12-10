@@ -1287,6 +1287,7 @@
         "catalog_tiers": "Avibe's built-in model catalog",
         "credential_expired": "credential expired",
         "request_refused": "request refused",
+        "model_unavailable": "the configured provider no longer supplies this model",
         "credential_revoked": "credential invalid or lacks permission",
         "balance_exhausted": "balance exhausted",
         "account_banned": "account unavailable",
