@@ -650,4 +650,43 @@ describe('BackendModelPickerDialog', () => {
     await user.type(search(), 'gemini-4-hydrogen-high');
     expect(group(LISTED).getByRole('checkbox', { name: /gemini-4-hydrogen-high/ })).toBeTruthy();
   });
+
+  it('keeps undeclared Sources on the compact one-line picker row even when display_name is present, including alongside a declared Source', async () => {
+    answers({
+      providers: [
+        candidate('gemini-4-hydrogen', {
+          display_name: 'Gemini 4 Hydrogen',
+          family_efforts: ['low', 'medium', 'high', 'xhigh'],
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-high')],
+        }),
+        candidate('gemini-4-hydrogen-tiered-high', {
+          display_name: 'Gemini 4 Hydrogen',
+          suppliers: [supplier('src_gemini', 'Gemini', 'gemini-4-hydrogen-tiered-high')],
+        }),
+        candidate('gpt-5.4', {
+          display_name: 'GPT-5.4',
+          suppliers: [supplier('src_openai', 'OpenAI API', 'gpt-5.4')],
+        }),
+      ],
+    });
+    renderPicker({ backend: 'vibey' });
+
+    const geminiRows = await within(await screen.findByRole('group', { name: 'Gemini' })).findAllByRole('checkbox');
+    const openaiRows = within(screen.getByRole('group', { name: 'OpenAI API' })).getAllByRole('checkbox');
+
+    // Declared Source rows stack and keep untruncated IDs.
+    for (const row of geminiRows) {
+      expect(row.className).toContain('model-hub-picker-row--stacked');
+      expect(row.querySelector('.model-hub-picker-line--declared')).not.toBeNull();
+      expect(row.querySelector('.model-hub-picker-line--stacked')).not.toBeNull();
+      expect(row.querySelector('.model-hub-picker-id')?.className).not.toContain('truncate');
+    }
+
+    // Undeclared Source named row stays on the compact one-line layout with truncated ID.
+    expect(openaiRows).toHaveLength(1);
+    expect(openaiRows[0].className).not.toContain('model-hub-picker-row--stacked');
+    expect(openaiRows[0].querySelector('.model-hub-picker-line--declared')).toBeNull();
+    expect(openaiRows[0].querySelector('.model-hub-picker-line--stacked')).toBeNull();
+    expect(openaiRows[0].querySelector('.model-hub-picker-id')?.className).toContain('truncate');
+  });
 });

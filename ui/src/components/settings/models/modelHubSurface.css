@@ -4124,6 +4124,13 @@ a.model-hub-order-price:hover { text-decoration: underline; }
     align-items: center;
     row-gap: 0;
   }
+  /* Efforts tables switch to multi-column at 640px rather than 768px, so keep
+   * capability chips in their column instead of letting the <=767px stacking rule
+   * push them below the row. */
+  .model-hub-source-table--efforts.model-hub-source-table--capabilities .model-hub-source-capabilities {
+    grid-column: auto;
+    order: 0;
+  }
 }
 
 .model-hub-picker-row--stacked {
@@ -4140,8 +4147,8 @@ a.model-hub-order-price:hover { text-decoration: underline; }
   max-width: 100%;
   line-height: 1.3;
 }
-.model-hub-picker-line .model-hub-picker-id,
-.model-hub-picker-line .model-hub-picker-name--id {
+.model-hub-picker-line--declared .model-hub-picker-id,
+.model-hub-picker-line--declared .model-hub-picker-name--id {
   max-width: 100%;
   white-space: normal;
   overflow: visible;

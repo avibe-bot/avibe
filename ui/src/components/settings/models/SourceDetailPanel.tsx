@@ -258,16 +258,17 @@ export const SourceDetailPanel: React.FC<{
   const [removeFailure, setRemoveFailure] = React.useState<{ modelId: string; retryRead: boolean } | null>(null);
   const [query, setQuery] = React.useState('');
   const models = source.models;
+  const showFamilyEfforts = models.some((model) => (model.family_efforts?.length ?? 0) > 0);
+  const showModelNames = showFamilyEfforts
+    && models.some((model) => Boolean(model.display_name && model.display_name !== model.id));
   const normalizedQuery = query.trim().toLocaleLowerCase(i18n.language);
   const filteredModels = normalizedQuery
     ? models.filter((model) => (
         model.id.toLocaleLowerCase(i18n.language).includes(normalizedQuery)
-        || (model.display_name?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false)
+        || (showFamilyEfforts && (model.display_name?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false))
       ))
     : models;
   const visibleModelIds = new Set(filteredModels.map((model) => model.id));
-  const showFamilyEfforts = models.some((model) => (model.family_efforts?.length ?? 0) > 0);
-  const showModelNames = models.some((model) => Boolean(model.display_name && model.display_name !== model.id));
   const capabilityStatus = hostedTools
     ? foldRegionRead<HostedToolsStatus, HostedToolsStatus | null>(hostedTools, {
         loading: () => null,
@@ -1005,7 +1006,9 @@ export const SourceDetailPanel: React.FC<{
         <div className="model-hub-source-table-scroll min-h-0 flex-1 overflow-y-auto">
         {filteredModels.length === 0 && !manualDraft && <p className="px-5 py-12 text-center text-[12px] text-muted">{t(normalizedQuery ? 'settings.models.sourceDetail.searchEmpty' : source.last_discovered_at ? 'settings.models.sourceDetail.empty' : 'settings.models.sourceDetail.emptyNeverFetched')}</p>}
         {models.map((model) => {
-          const displayName = model.display_name && model.display_name !== model.id ? model.display_name : null;
+          const displayName = showFamilyEfforts && model.display_name && model.display_name !== model.id
+            ? model.display_name
+            : null;
           const familyEfforts = model.family_efforts ?? [];
           const hasAction = removeFailure?.modelId === model.id || model.origin === 'manual';
           return (
@@ -1042,7 +1045,7 @@ export const SourceDetailPanel: React.FC<{
               onClearTool={onClearHostedRefusal && ((tool) => onClearHostedRefusal(tool, model.id))}
               onClearEffort={(effort) => void clearEffort(model.id, effort)}
             /></span>}
-            <div className={cn('model-hub-source-row-actions flex items-center justify-end gap-1', !hasAction && 'hidden sm:flex')}>
+            <div className={cn('model-hub-source-row-actions flex items-center justify-end gap-1', showFamilyEfforts && !hasAction && 'hidden sm:flex')}>
               {removeFailure?.modelId === model.id && <span className="model-hub-source-tier text-right text-destructive-ink">{t('settings.models.sourceDetail.fail.removeModel')} <button type="button" disabled={busy} onClick={() => {
                 if (!removeFailure.retryRead) void remove(model);
                 else {

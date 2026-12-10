@@ -1758,17 +1758,94 @@ describe('SourceDetailPanel declared model families', () => {
     expect((rows[3] as HTMLElement).hidden).toBe(false);
   });
 
-  it('keeps absent-declaration Sources on the raw Model ID table without an effort column or client grouping', () => {
+  it('keeps absent-declaration Sources on the raw Model ID table even when models carry display_name', async () => {
+    const user = userEvent.setup();
     renderPanel([
-      { id: 'gemini-4-hydrogen-high', display_name: null, origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'catalog' },
-      { id: 'gemini-4-hydrogen-low', display_name: null, origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'catalog' },
+      { id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen', origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'catalog' },
+      { id: 'gemini-4-hydrogen-low', display_name: 'Gemini 4 Hydrogen', origin: 'discovered', reasoning_efforts: ['low', 'medium', 'high', 'xhigh'], reasoning_efforts_source: 'catalog' },
       { id: 'gemini-4-hydrogen-sonar', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null },
     ]);
 
     expect(document.querySelector('.model-hub-source-table--efforts')).toBeNull();
     expect(screen.getByText('Model ID')).toBeTruthy();
     expect(screen.queryByText('Reasoning tiers')).toBeNull();
+    expect(screen.queryByText('Gemini 4 Hydrogen')).toBeNull();
+    expect(document.querySelector('.model-hub-source-identity')).toBeNull();
     expect(document.querySelectorAll('.model-hub-effort-chip')).toHaveLength(0);
-    expect(document.querySelectorAll('.model-hub-source-table-row')).toHaveLength(3);
+    const rows = [...document.querySelectorAll('.model-hub-source-table-row')];
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.querySelector('.model-hub-source-row-actions')?.className).not.toContain('hidden');
+    }
+
+    // Absent-declaration search stays ID-only so undeclared Sources keep exact existing behavior.
+    await user.type(screen.getByRole('textbox', { name: /Search model IDs|搜索模型 ID/i }), 'Gemini 4 Hydrogen');
+    expect(screen.getByText(/No models match|没有匹配的模型/i)).toBeTruthy();
+  });
+
+  it('renders declared family efforts alongside hosted-tool capability columns in one four-column table', () => {
+    const at = '2026-10-13T10:20:00Z';
+    const hostedTools: HostedToolsStatus = {
+      tools: [
+        {
+          name: 'web_search',
+          prefer_native: true,
+          services: {},
+          service_order: [],
+          enabled: true,
+          status: {
+            latest_ok: null,
+            verified: [{ source_id: source.id, model_id: 'gemini-4-hydrogen', mode: 'native', at }],
+            refused: [],
+          },
+          executor_order: null,
+          effective_order: [],
+          executor_candidates: [],
+        },
+      ],
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <CommittedPanel
+          source={{
+            ...source,
+            models: [
+              {
+                id: 'gemini-4-hydrogen',
+                display_name: 'Gemini 4 Hydrogen',
+                origin: 'discovered',
+                reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+                reasoning_efforts_source: 'upstream',
+                family_efforts: ['low', 'medium', 'high', 'xhigh'],
+              },
+              {
+                id: 'gemini-4-hydrogen-tiered-high',
+                display_name: 'Gemini 4 Hydrogen',
+                origin: 'discovered',
+                reasoning_efforts: [],
+                reasoning_efforts_source: null,
+              },
+            ],
+          }}
+          hostedTools={readyRegion(hostedTools)}
+          trackMutation={immediateTrack}
+          onReauth={noReauth}
+        />
+      </I18nextProvider>,
+    );
+
+    const table = document.querySelector('.model-hub-source-table--efforts.model-hub-source-table--capabilities');
+    expect(table).not.toBeNull();
+    expect(screen.getByText('Model')).toBeTruthy();
+    expect(screen.getByText('Reasoning tiers')).toBeTruthy();
+    expect(screen.getByText('Capabilities')).toBeTruthy();
+    const rows = [...document.querySelectorAll('.model-hub-source-table-row')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0].querySelectorAll('.model-hub-effort-chip')).toHaveLength(4);
+    expect(rows[0].querySelector('[data-capability="web_search:ok"]')).not.toBeNull();
+    // Sibling row without family_efforts keeps an empty sm+ placeholder before the capabilities cell.
+    expect(rows[1].querySelectorAll('.model-hub-effort-chip')).toHaveLength(0);
+    expect(rows[1].querySelector('span[aria-hidden="true"].hidden.sm\\:block')).not.toBeNull();
+    expect(rows[1].querySelector('.model-hub-source-capabilities')).not.toBeNull();
   });
 });

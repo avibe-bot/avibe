@@ -498,4 +498,33 @@ describe('Model Hub visual token policy', () => {
     const line = surfaceCssBody.match(/\.model-hub-source-draft-line \{([^}]*)\}/)?.[1] ?? '';
     expect(line).toContain('grid-column: 1 / -1');
   });
+
+  it('aligns efforts+capabilities breakpoint at 640px and scopes untruncated picker IDs to declared rows', () => {
+    const root = postcss.parse(surfaceCss);
+    const effortsCapabilitiesAt640: Record<string, string> = {};
+    const barePickerIdDecls: string[] = [];
+
+    root.walkAtRules('media', (atRule) => {
+      if (atRule.params.replace(/\s+/g, ' ').trim() !== '(min-width: 640px)') return;
+      atRule.walkRules((rule) => {
+        if (rule.selectors.includes('.model-hub-source-table--efforts.model-hub-source-table--capabilities .model-hub-source-capabilities')) {
+          rule.walkDecls((decl) => { effortsCapabilitiesAt640[decl.prop] = decl.value; });
+        }
+      });
+    });
+
+    root.walkRules((rule) => {
+      for (const selector of rule.selectors) {
+        if (/^\.model-hub-picker-line\s+\.model-hub-picker-(?:id|name--id)$/.test(selector.trim())) {
+          barePickerIdDecls.push(selector);
+        }
+      }
+    });
+
+    expect(effortsCapabilitiesAt640).toMatchObject({
+      'grid-column': 'auto',
+      order: '0',
+    });
+    expect(barePickerIdDecls).toEqual([]);
+  });
 });

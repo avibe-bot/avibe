@@ -282,6 +282,25 @@ export const BackendModelPickerDialog: React.FC<{
     </button>
   );
 
+  // Judged on the full inventory (like `providerCount`), so searching never shifts
+  // row layout: Sources that carry at least one declared family use the stacked
+  // identity + untruncated ID layout across their sibling rows, while undeclared
+  // Sources keep the compact one-line layout unchanged.
+  const declaredSourceIds = React.useMemo(() => {
+    const ids = new Set<string>();
+    if (!candidates) return ids;
+    for (const candidate of [...candidates.builtin, ...candidates.providers, ...candidates.in_list]) {
+      if ((candidate.family_efforts?.length ?? 0) === 0) continue;
+      for (const supplier of candidate.suppliers) ids.add(supplier.source_id);
+    }
+    return ids;
+  }, [candidates]);
+
+  const isDeclaredLayout = (candidate: ModelCandidate): boolean => (
+    (candidate.family_efforts?.length ?? 0) > 0
+    || candidate.suppliers.some((supplier) => declaredSourceIds.has(supplier.source_id))
+  );
+
   const group = (key: 'fresh' | 'builtin' | 'providers' | 'listed', label: string, rows: ModelCandidate[]) => (
     rows.length === 0 ? null : (
       <div
@@ -302,6 +321,7 @@ export const BackendModelPickerDialog: React.FC<{
             picked={chosen.has(candidate.id)}
             listed={key === 'listed'}
             single={choose === 'one'}
+            declaredLayout={isDeclaredLayout(candidate)}
             onToggle={() => toggle(candidate)}
           />
         ))}
@@ -371,6 +391,7 @@ export const BackendModelPickerDialog: React.FC<{
                     listed={false}
                     single={choose === 'one'}
                     grouped
+                    declaredLayout={isDeclaredLayout(candidate)}
                     onToggle={() => toggle(candidate)}
                   />
                 );
@@ -417,6 +438,7 @@ export const BackendModelPickerDialog: React.FC<{
             picked={chosen.has(candidate.id)}
             listed={false}
             single={choose === 'one'}
+            declaredLayout={isDeclaredLayout(candidate)}
             onToggle={() => toggle(candidate)}
           />
         ))}
@@ -599,8 +621,10 @@ export const PickerRow: React.FC<{
   unlisted?: boolean;
   /** Under its provider's own heading: the heading names the supplier, so the row does not. */
   grouped?: boolean;
+  /** Row belongs to a declared-family Source (or is itself a declared family): stack name/id and keep IDs untruncated. */
+  declaredLayout?: boolean;
   onToggle: () => void;
-}> = ({ candidate, picked, listed, single = false, unlisted = false, grouped = false, onToggle }) => {
+}> = ({ candidate, picked, listed, single = false, unlisted = false, grouped = false, declaredLayout = false, onToggle }) => {
   const { t } = useTranslation();
   const checked = picked || listed;
   const visibleSuppliers = uniqueSuppliersBySource(candidate.suppliers);
@@ -610,7 +634,8 @@ export const PickerRow: React.FC<{
     : null;
   const familyEfforts = candidate.family_efforts ?? [];
   const hasFamilyEfforts = familyEfforts.length > 0;
-  const stacked = Boolean(displayName || hasFamilyEfforts);
+  const useDeclaredLayout = hasFamilyEfforts || declaredLayout;
+  const stacked = useDeclaredLayout && Boolean(displayName || hasFamilyEfforts);
   return (
     <button
       type="button"
@@ -641,17 +666,23 @@ export const PickerRow: React.FC<{
           * actually showing, so a wide strip costs the label some of its name
           * rather than all of it, and neither is what overflows. */}
         {/* ui/design: models/declared-families/picker-declared */}
-        <span className={cn('model-hub-picker-line flex-auto', stacked && 'model-hub-picker-line--stacked')}>
+        <span
+          className={cn(
+            'model-hub-picker-line flex-auto',
+            useDeclaredLayout && 'model-hub-picker-line--declared',
+            stacked && 'model-hub-picker-line--stacked',
+          )}
+        >
           {displayName ? (
             <>
               <span className="model-hub-picker-name truncate">{displayName}</span>
-              <span className="model-hub-picker-id font-mono">{candidate.id}</span>
+              <span className={cn('model-hub-picker-id font-mono', !useDeclaredLayout && 'truncate')}>{candidate.id}</span>
               {hasFamilyEfforts && <FamilyEffortChips efforts={familyEfforts} className="model-hub-picker-efforts" />}
             </>
           ) : (
             // No display name, so the id IS the label and sits where one would.
             <>
-              <span className="model-hub-picker-name model-hub-picker-name--id font-mono">{candidate.id}</span>
+              <span className={cn('model-hub-picker-name model-hub-picker-name--id font-mono', !useDeclaredLayout && 'truncate')}>{candidate.id}</span>
               {hasFamilyEfforts && <FamilyEffortChips efforts={familyEfforts} className="model-hub-picker-efforts" />}
             </>
           )}
