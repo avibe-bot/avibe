@@ -1,0 +1,446 @@
+diff --git a/internal/runtime/executor/claude_executor_fast_error_test.go b/internal/runtime/executor/claude_executor_fast_error_test.go
+index 7024147..9fd6078 100644
+--- a/internal/runtime/executor/claude_executor_fast_error_test.go
++++ b/internal/runtime/executor/claude_executor_fast_error_test.go
+@@ -5,8 +5,10 @@ import (
+ 	"compress/gzip"
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net/http"
++	"reflect"
+ 	"strings"
+ 	"sync/atomic"
+ 	"testing"
+@@ -281,3 +283,53 @@ func TestClaudeExecutorNonFastErrorKeepsCredentialScopedBehavior(t *testing.T) {
+ 		t.Fatalf("upstream attempts = %d, want 1", got)
+ 	}
+ }
++
++func TestClaudeExecutorFastHTTPDecodeErrorKeepsRetryHeaders(t *testing.T) {
++	for _, stream := range []bool{false, true} {
++		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
++			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
++				return &http.Response{
++					StatusCode: http.StatusTooManyRequests,
++					Header: http.Header{
++						"Content-Type":                       []string{"application/json"},
++						"Content-Encoding":                   []string{"gzip"},
++						"Retry-After":                        []string{"30"},
++						"Anthropic-Ratelimit-Unified-Status": []string{"rejected"},
++						"Anthropic-Organization-Id":          []string{"org-1"},
++					},
++					Body:    io.NopCloser(strings.NewReader("not-a-gzip-stream")),
++					Request: req,
++				}, nil
++			})
++			ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", http.RoundTripper(transport))
++			auth := &cliproxyauth.Auth{
++				ID:         "fast-decode-error-headers",
++				Attributes: map[string]string{"api_key": "sk-ant-oat-fast-decode-error-headers"},
++				Metadata:   claudeOAuthTestMetadata(),
++			}
++			request := cliproxyexecutor.Request{
++				Model:   "claude-opus-5",
++				Payload: []byte(`{"model":"claude-opus-5","max_tokens":16,"speed":"fast","messages":[{"role":"user","content":"reply OK"}]}`),
++			}
++			opts := cliproxyexecutor.Options{Stream: stream, SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude}
++			executor := NewClaudeExecutor(&config.Config{})
++			var errRun error
++			if stream {
++				_, errRun = executor.ExecuteStream(ctx, auth, request, opts)
++			} else {
++				_, errRun = executor.Execute(ctx, auth, request, opts)
++			}
++			var carrier interface{ Headers() http.Header }
++			if !errors.As(errRun, &carrier) {
++				t.Fatalf("Fast decode error %T does not carry headers", errRun)
++			}
++			want := http.Header{
++				"Retry-After":                        {"30"},
++				"Anthropic-Ratelimit-Unified-Status": {"rejected"},
++			}
++			if got := carrier.Headers(); !reflect.DeepEqual(got, want) {
++				t.Fatalf("Headers() = %v, want %v", got, want)
++			}
++		})
++	}
++}
+diff --git a/internal/runtime/executor/claude_executor_ratelimit_headers_test.go b/internal/runtime/executor/claude_executor_ratelimit_headers_test.go
+index 3000fdf..618bb0a 100644
+--- a/internal/runtime/executor/claude_executor_ratelimit_headers_test.go
++++ b/internal/runtime/executor/claude_executor_ratelimit_headers_test.go
+@@ -22,8 +22,8 @@ import (
+ 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+ )
+ 
+-func TestClaudeRateLimitError_HeadersFiltersToAnthropicRatelimit(t *testing.T) {
+-	t.Run("credential-scoped unified 429 exposes only anthropic-ratelimit headers", func(t *testing.T) {
++func TestClaudeRateLimitError_HeadersFiltersToRetryAndUnifiedRatelimit(t *testing.T) {
++	t.Run("credential-scoped unified 429 exposes only retry and unified ratelimit headers", func(t *testing.T) {
+ 		headers := http.Header{
+ 			"Anthropic-Ratelimit-Unified-Status":         []string{"rejected"},
+ 			"anthropic-ratelimit-unified-5h-status":      []string{"rejected"},
+@@ -33,6 +33,7 @@ func TestClaudeRateLimitError_HeadersFiltersToAnthropicRatelimit(t *testing.T) {
+ 			"Retry-After":                                []string{"120"},
+ 			"Set-Cookie":                                 []string{"session=secret"},
+ 			"X-Request-Id":                               []string{"req-123"},
++			"Anthropic-Ratelimit-Requests-Limit":         []string{"100"},
+ 		}
+ 
+ 		errClassified := classifyClaudeUpstreamError(
+@@ -47,6 +48,7 @@ func TestClaudeRateLimitError_HeadersFiltersToAnthropicRatelimit(t *testing.T) {
+ 		}
+ 		got := carrier.Headers()
+ 		want := http.Header{
++			"Retry-After":                                {"120"},
+ 			"Anthropic-Ratelimit-Unified-Status":         []string{"rejected"},
+ 			"Anthropic-Ratelimit-Unified-5h-Status":      []string{"rejected"},
+ 			"Anthropic-Ratelimit-Unified-5h-Utilization": []string{"1.00"},
+@@ -82,21 +84,21 @@ func TestClaudeRateLimitError_HeadersFiltersToAnthropicRatelimit(t *testing.T) {
+ 			t.Fatalf("expected %T to implement Headers() http.Header", errClassified)
+ 		}
+ 		got := carrier.Headers()
+-		if len(got) != 2 {
+-			t.Fatalf("Headers() = %#v, want 2 anthropic-ratelimit-* entries", got)
++		if len(got) != 3 {
++			t.Fatalf("Headers() = %#v, want two unified ratelimit entries and retry timing", got)
+ 		}
+ 		if v := got.Get("Anthropic-Ratelimit-Unified-5h-Utilization"); v != "0.42" {
+ 			t.Fatalf("Anthropic-Ratelimit-Unified-5h-Utilization = %q, want 0.42", v)
+ 		}
+-		if v := got.Get("Retry-After"); v != "" {
+-			t.Fatalf("Retry-After leaked via Headers(): %q", v)
++		if v := got.Get("Retry-After"); v != "30" {
++			t.Fatalf("Retry-After = %q, want 30", v)
+ 		}
+ 	})
+ 
+-	t.Run("nil headers when no anthropic-ratelimit headers exist", func(t *testing.T) {
++	t.Run("nil headers when no allowlisted headers exist", func(t *testing.T) {
+ 		headers := http.Header{
+-			"Retry-After":                       []string{"30"},
+-			"Anthropic-Ratelimit-Unified-Empty": []string{},
++			"Anthropic-Ratelimit-Requests-Limit": []string{"100"},
++			"Anthropic-Ratelimit-Unified-Empty":  []string{},
+ 		}
+ 
+ 		errClassified := classifyClaudeUpstreamError(
+@@ -211,8 +213,8 @@ func TestClaudeExecutor_AuthManager_429ExposesRatelimitHeaders(t *testing.T) {
+ 			if v := got.Get("Set-Cookie"); v != "" {
+ 				t.Fatalf("Set-Cookie leaked through Headers(): %q", v)
+ 			}
+-			if v := got.Get("Retry-After"); v != "" {
+-				t.Fatalf("Retry-After leaked through Headers(): %q", v)
++			if v := got.Get("Retry-After"); v != "120" {
++				t.Fatalf("Retry-After = %q, want 120", v)
+ 			}
+ 		})
+ 	}
+diff --git a/internal/runtime/executor/claude_executor_ratelimit_test.go b/internal/runtime/executor/claude_executor_ratelimit_test.go
+index 444a826..6f36887 100644
+--- a/internal/runtime/executor/claude_executor_ratelimit_test.go
++++ b/internal/runtime/executor/claude_executor_ratelimit_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
++	"reflect"
+ 	"strconv"
+ 	"strings"
+ 	"sync/atomic"
+@@ -792,3 +793,67 @@ func TestClaudeExecutor_AuthManager_MultiModelPoolStreamStopsProbingOn429(t *tes
+ 		t.Fatalf("attempts on cred2 = %d, want 1", got)
+ 	}
+ }
++
++func TestClaudeExecutor_ErrorCarriesRetryHeaders(t *testing.T) {
++	cases := []struct {
++		name   string
++		status int
++		stream bool
++	}{
++		{name: "execute 429", status: http.StatusTooManyRequests},
++		{name: "stream 429", status: http.StatusTooManyRequests, stream: true},
++		{name: "execute 529", status: 529},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "application/json")
++				w.Header().Set("Retry-After", "30")
++				w.Header().Set("Retry-After-Ms", "30000")
++				w.Header().Set("Anthropic-Ratelimit-Unified-Status", "rejected")
++				w.Header().Set("Anthropic-Ratelimit-Unified-5h-Status", "rejected")
++				w.Header().Set("Anthropic-Organization-Id", "org-1")
++				w.Header().Set("Request-Id", "req-1")
++				w.Header().Set("Set-Cookie", "session=1")
++				w.WriteHeader(tc.status)
++				_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"limited"}}`))
++			}))
++			defer server.Close()
++
++			executor := NewClaudeExecutor(&config.Config{})
++			auth := &cliproxyauth.Auth{
++				ID:         "claude-auth-1",
++				Provider:   "claude",
++				Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL},
++			}
++			req := cliproxyexecutor.Request{
++				Model:   "claude-3-5-sonnet-20241022",
++				Payload: []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`),
++			}
++			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
++			var err error
++			if tc.stream {
++				_, err = executor.ExecuteStream(context.Background(), auth, req, opts)
++			} else {
++				_, err = executor.Execute(context.Background(), auth, req, opts)
++			}
++			if err == nil {
++				t.Fatal("expected an error")
++			}
++
++			var carrier interface{ Headers() http.Header }
++			if !errors.As(err, &carrier) {
++				t.Fatalf("error %T does not carry headers", err)
++			}
++			want := http.Header{
++				"Retry-After":                           {"30"},
++				"Retry-After-Ms":                        {"30000"},
++				"Anthropic-Ratelimit-Unified-Status":    {"rejected"},
++				"Anthropic-Ratelimit-Unified-5h-Status": {"rejected"},
++			}
++			if got := carrier.Headers(); !reflect.DeepEqual(got, want) {
++				t.Fatalf("Headers() = %v, want %v", got, want)
++			}
++		})
++	}
++}
+diff --git a/internal/runtime/executor/claude_executor_request.go b/internal/runtime/executor/claude_executor_request.go
+index 134d5c8..c35090b 100644
+--- a/internal/runtime/executor/claude_executor_request.go
++++ b/internal/runtime/executor/claude_executor_request.go
+@@ -1084,9 +1084,8 @@ type claudeRateLimitError struct {
+ 	headers          http.Header
+ }
+ 
+-// Headers returns a copy of the upstream anthropic-ratelimit-* response headers
+-// so header passthrough can forward them on a 429. Other upstream headers are
+-// omitted; Retry-After remains governed by the trusted-deadline pipeline.
++// Headers returns an isolated copy of the allowlisted Claude retry headers.
++// The execution boundary gives CPA's trusted cooldown priority over upstream timing.
+ func (e *claudeRateLimitError) Headers() http.Header {
+ 	if e == nil || len(e.headers) == 0 {
+ 		return nil
+@@ -1105,20 +1104,29 @@ func (e *claudeRateLimitError) IsRequestScoped() bool {
+ 	return false
+ }
+ 
+-// extractClaudeRateLimitHeaders copies only headers whose name starts
+-// case-insensitively with "anthropic-ratelimit-" and carry at least one value.
+-// It returns nil when no matching headers are present.
++// claudeUpstreamRetryError carries retry headers for non-429 upstream errors
++// without expanding the shared statusErr or changing entitlement classification.
++type claudeUpstreamRetryError struct {
++	statusErr
++	headers http.Header
++}
++
++func (e *claudeUpstreamRetryError) Headers() http.Header { return e.headers.Clone() }
++
++// extractClaudeRateLimitHeaders copies only the two timing headers and the
++// Anthropic unified rate-limit family. It never forwards arbitrary headers.
+ func extractClaudeRateLimitHeaders(headers http.Header) http.Header {
+ 	var out http.Header
+ 	for name, values := range headers {
+ 		trimmed := strings.TrimSpace(name)
+-		if len(values) == 0 || !strings.HasPrefix(strings.ToLower(trimmed), "anthropic-ratelimit-") {
++		canonical := http.CanonicalHeaderKey(trimmed)
++		if len(values) == 0 || (canonical != "Retry-After" && canonical != "Retry-After-Ms" &&
++			!strings.HasPrefix(canonical, "Anthropic-Ratelimit-Unified-")) {
+ 			continue
+ 		}
+ 		if out == nil {
+ 			out = make(http.Header)
+ 		}
+-		canonical := http.CanonicalHeaderKey(trimmed)
+ 		for _, value := range values {
+ 			out.Add(canonical, value)
+ 		}
+@@ -1164,6 +1172,9 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
+ 			headers:          extractClaudeRateLimitHeaders(headers),
+ 		}
+ 	}
++	if forward := extractClaudeRateLimitHeaders(headers); forward != nil {
++		return &claudeUpstreamRetryError{statusErr: err, headers: forward}
++	}
+ 	return err
+ }
+ 
+diff --git a/sdk/api/handlers/handlers_error_response_test.go b/sdk/api/handlers/handlers_error_response_test.go
+index ff46017..f823f4c 100644
+--- a/sdk/api/handlers/handlers_error_response_test.go
++++ b/sdk/api/handlers/handlers_error_response_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/url"
+@@ -1156,3 +1157,106 @@ func TestBuildErrorResponseBodyWithError_TOSViolationNonJSONPreservesCodeAndAppe
+ 		}
+ 	})
+ }
++
++type upstreamHeaderError struct{ headers http.Header }
++
++func (e upstreamHeaderError) Error() string        { return "upstream rate limit" }
++func (e upstreamHeaderError) Headers() http.Header { return e.headers }
++
++func TestExecutionErrorMessageFindsUpstreamHeadersThroughWrappers(t *testing.T) {
++	upstream := upstreamHeaderError{headers: http.Header{"Retry-After": {"30"}}}
++	msg := executionErrorMessage(fmt.Errorf("retry round exhausted: %w", upstream))
++	if got := msg.Addon.Get("Retry-After"); got != "30" {
++		t.Fatalf("Addon Retry-After = %q, want 30 from the wrapped upstream error", got)
++	}
++}
++
++func TestExecutionErrorMessageKeepsCPARetryTimingForEveryConsumer(t *testing.T) {
++	// A CPA error with its own retry timing around an upstream error with its own.
++	upstream := upstreamHeaderError{headers: http.Header{
++		"Retry-After":                        {"30"},
++		"Retry-After-Ms":                     {"30000"},
++		"Anthropic-Ratelimit-Unified-Status": {"rejected"},
++	}}
++	msg := executionErrorMessage(errors.Join(coreauth.NewHomeConcurrencyBusyError("busy", 750*time.Millisecond), upstream))
++	msg.StatusCode = http.StatusTooManyRequests
++
++	check := func(consumer string, headers http.Header) {
++		t.Helper()
++		if got := headers.Values("Retry-After"); !reflect.DeepEqual(got, []string{"1"}) {
++			t.Fatalf("%s Retry-After = %#v, want CPA's own [1]", consumer, got)
++		}
++		if got := headers.Get("Retry-After-Ms"); got != "" {
++			t.Fatalf("%s Retry-After-Ms = %q, want none next to CPA's own Retry-After", consumer, got)
++		}
++		if got := headers.Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
++			t.Fatalf("%s Anthropic-Ratelimit-Unified-Status = %q, want rejected", consumer, got)
++		}
++	}
++	// The Responses WebSocket error event serializes Addon as is.
++	check("Addon", msg.Addon)
++	check("plugin stream error", modelExecutionStreamErrorFromMessage(msg).Headers)
++
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
++	NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true}, nil).WriteErrorResponse(c, msg)
++	check("HTTP response", recorder.Header())
++}
++
++func TestExecutionErrorMessageFiltersUpstreamHeadersLikeSuccess(t *testing.T) {
++	// A stream that fails before its first payload carries the upstream's raw headers.
++	upstream := upstreamHeaderError{headers: http.Header{
++		"Retry-After":       {"30"},
++		"Set-Cookie":        {"session=1"},
++		"Transfer-Encoding": {"chunked"},
++		"Content-Encoding":  {"gzip"},
++	}}
++	msg := executionErrorMessage(fmt.Errorf("retry round exhausted: %w", upstream))
++
++	if got := msg.Addon.Get("Retry-After"); got != "30" {
++		t.Fatalf("Addon Retry-After = %q, want 30", got)
++	}
++	for _, name := range []string{"Set-Cookie", "Transfer-Encoding", "Content-Encoding"} {
++		if got := msg.Addon.Get(name); got != "" {
++			t.Fatalf("Addon %s = %q, want it filtered as on success responses", name, got)
++		}
++	}
++}
++
++func TestExecutionErrorMessageDirectResponseKeepsPrimaryHeaders(t *testing.T) {
++	upstream := upstreamHeaderError{headers: http.Header{
++		"retry-after":                        {"30"},
++		"Content-Type":                       {"text/plain"},
++		"Anthropic-Ratelimit-Unified-Status": {"rejected"},
++		"Set-Cookie":                         {"session=1"},
++	}}
++	terminated := &coreexecutor.RequestTerminatedError{
++		HTTPStatus: http.StatusTooManyRequests,
++		Header: http.Header{
++			"Retry-After":  {"5"},
++			"Content-Type": {"application/json"},
++		},
++		Body: []byte(`{"detail":"terminated"}`),
++	}
++	err := errors.Join(terminated, upstream)
++	msg := executionErrorMessage(err)
++	if !msg.DirectResponse || msg.StatusCode != http.StatusTooManyRequests || string(msg.Body) != string(terminated.Body) {
++		t.Fatalf("direct response changed: %#v", msg)
++	}
++	if want := (http.Header{"Anthropic-Ratelimit-Unified-Status": {"rejected"}}); !reflect.DeepEqual(msg.Addon, want) {
++		t.Fatalf("direct response addon = %#v, want %#v", msg.Addon, want)
++	}
++
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
++	NewBaseAPIHandlers(&sdkconfig.SDKConfig{PassthroughHeaders: true}, nil).WriteErrorResponse(c, msg)
++	if got := recorder.Header().Values("Retry-After"); !reflect.DeepEqual(got, []string{"5"}) {
++		t.Fatalf("direct response Retry-After = %v, want [5]", got)
++	}
++	if got := recorder.Header().Values("Content-Type"); !reflect.DeepEqual(got, []string{"application/json"}) {
++		t.Fatalf("direct response Content-Type = %v, want [application/json]", got)
++	}
++}
+diff --git a/sdk/api/handlers/handlers_execution.go b/sdk/api/handlers/handlers_execution.go
+index 9cbdbf6..beb36fb 100644
+--- a/sdk/api/handlers/handlers_execution.go
++++ b/sdk/api/handlers/handlers_execution.go
+@@ -476,8 +476,17 @@ func executionErrorMessage(err error) *interfaces.ErrorMessage {
+ 	var addon http.Header
+ 	var he interface{ Headers() http.Header }
+ 	if errors.As(err, &he) && he != nil {
+-		if hdr := he.Headers(); hdr != nil {
+-			addon = hdr.Clone()
++		addon = FilterUpstreamHeaders(he.Headers())
++	}
++	if addon != nil {
++		if own := coreauth.SafeResponseHeaders(err).Values("Retry-After"); len(own) > 0 {
++			// The cooldown actually enforced by CPA wins over upstream retry timing.
++			for key := range addon {
++				if IsRetryTimingHeader(key) {
++					delete(addon, key)
++				}
++			}
++			addon["Retry-After"] = append([]string(nil), own...)
+ 		}
+ 	}
+ 	var terminated *coreexecutor.RequestTerminatedError
+diff --git a/sdk/api/handlers/header_filter.go b/sdk/api/handlers/header_filter.go
+index e724674..e6e17ad 100644
+--- a/sdk/api/handlers/header_filter.go
++++ b/sdk/api/handlers/header_filter.go
+@@ -52,6 +52,17 @@ func IsCPAReservedResponseHeader(name string) bool {
+ 	return reserved
+ }
+ 
++// IsRetryTimingHeader reports whether a response header tells the client when to retry.
++// CPA's own retry timing (a Home round delay or a local cooldown) takes precedence over
++// the upstream's.
++func IsRetryTimingHeader(name string) bool {
++	switch http.CanonicalHeaderKey(name) {
++	case "Retry-After", "Retry-After-Ms":
++		return true
++	}
++	return false
++}
++
+ // FilterUpstreamHeaders returns a copy of src with hop-by-hop and security-sensitive
+ // headers removed. Returns nil if src is nil or empty after filtering.
+ func FilterUpstreamHeaders(src http.Header) http.Header {
