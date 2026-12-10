@@ -21832,14 +21832,13 @@ def build_parser():
         "sign",
         help="Sign a digest or a Solana message (protected and ask-first standard keys need approval)",
         description=(
-            "HD needs --chain. secp256k1 takes --digest; Solana takes exact --message-hex, not a hash. "
-            "Protected/ask-first keys need approval (Solana: use a durable nonce; the caller creates and funds the nonce account). "
-            'Protected contexts include {"kind":"solana-transaction-v1","messageHex":"HEX"} matching --message-hex; '
-            "bitcoin-taproot-keypath-v1 with schnorr-secp256k1-bip341-keypath; bitcoin-p2wpkh-v1/bitcoin-p2pkh-v1 "
-            "with ecdsa-secp256k1-der (p2pkh holds its parent tx: use --signing-context-file)."
+            "HD needs --chain. secp256k1 takes --digest; Solana takes exact --message-hex (not a hash). "
+            "Protected/ask-first keys need approval (Solana: caller creates/funds a durable nonce). "
+            'Protected contexts: {"kind":"solana-transaction-v1","messageHex":"HEX"}, '
+            "bitcoin-taproot-keypath-v1 (bip341-keypath), bitcoin-p2wpkh-v1/p2pkh-v1 (ecdsa-der; p2pkh uses --signing-context-file)."
         ),
         epilog=(
-            "Example ($MESSAGE_HEX: unsigned serialized message):\n"
+            "Example:\n"
             '  vibe vault sign SOLANA_KEY --scheme ed25519 --message-hex "$MESSAGE_HEX"'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -21849,10 +21848,10 @@ def build_parser():
     vault_sign_parser.add_argument("--chain", choices=["evm", "bitcoin", "solana"], help="HD only; selects chain and scheme")
     vault_sign_parser.add_argument("--account", type=int, help="HD index 0..19 (default: 0)")
     vault_sign_parser.add_argument("--address-type", choices=["p2pkh", "p2wpkh", "p2tr"], help="HD only, default p2tr; one of bitcoin_address_types")
-    vault_sign_parser.add_argument("--digest", help="32-byte digest as hex (secp256k1 schemes)")
+    vault_sign_parser.add_argument("--digest", help="32-byte digest hex (secp256k1)")
     vault_sign_parser.add_argument(
         "--message-hex",
-        help="Exact message bytes as hex, up to 1 MiB (ed25519 only)",
+        help="Exact message bytes hex, <=1 MiB (ed25519)",
     )
     vault_sign_parser.add_argument(
         "--scheme",
@@ -21864,13 +21863,13 @@ def build_parser():
             "schnorr-secp256k1-bip341-keypath",
             "ed25519",
         ],
-        help="Ordinary key scheme; HD chain/type fixes it",
+        help="Key scheme (HD chain/type fixes it)",
     )
-    vault_sign_parser.add_argument("--session-id", help="Session ID (Agent default: AVIBE_SESSION_ID)")
+    vault_sign_parser.add_argument("--session-id", help="Session ID (default: AVIBE_SESSION_ID)")
     vault_sign_parser.add_argument("--skill", help="Requesting Skill")
-    vault_sign_parser.add_argument("--command", dest="operation_command", help="Operation shown to the user")
-    vault_sign_parser.add_argument("--egress", help="Egress description shown to the user")
-    vault_sign_parser.add_argument("--reason", metavar="TEXT", help="Why this signature is needed — one plain sentence shown on the approval card")
+    vault_sign_parser.add_argument("--command", dest="operation_command", help="Operation shown on approval card")
+    vault_sign_parser.add_argument("--egress", help="Egress shown on approval card")
+    vault_sign_parser.add_argument("--reason", metavar="TEXT", help="Plain-language reason shown on approval card")
     vault_signing_context_input = vault_sign_parser.add_mutually_exclusive_group()
     vault_signing_context_input.add_argument(
         "--signing-context-json", metavar="JSON",
@@ -21878,12 +21877,12 @@ def build_parser():
     )
     vault_signing_context_input.add_argument(
         "--signing-context-file", metavar="PATH",
-        help="Same, as a regular UTF-8 file (max 2,162,688 bytes)",
+        help="Same, as UTF-8 file (max 2,162,688 bytes)",
     )
     vault_sign_parser.add_argument(
         "--no-callback",
         action="store_true",
-        help="Don't auto-resume; check later with 'vault await'",
+        help="No auto-resume; poll with 'vault await'",
     )
     _add_json_noop(vault_sign_parser)
 
