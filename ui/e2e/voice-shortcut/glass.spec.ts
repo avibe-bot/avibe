@@ -26,10 +26,54 @@ test.describe('VoiceArcOverlay frosted glass', () => {
         const cancelTarget = page.locator('[data-voice-target="cancel"]');
         await expect(cancelTarget).toBeVisible();
         await page.evaluate(async () => {
+          const describe = (anim: Animation) => {
+            const timing = anim.effect?.getTiming();
+            const computed = anim.effect?.getComputedTiming();
+            const target = (anim.effect as KeyframeEffect | null)?.target as Element | null;
+            return {
+              kind: anim.constructor?.name ?? 'Animation',
+              animationName: 'animationName' in anim ? (anim as CSSAnimation).animationName : undefined,
+              transitionProperty: 'transitionProperty' in anim ? (anim as CSSTransition).transitionProperty : undefined,
+              target: target ? `${target.tagName.toLowerCase()}.${String(target.className)}` : null,
+              playState: anim.playState,
+              pending: anim.pending,
+              currentTime: anim.currentTime,
+              startTime: anim.startTime,
+              duration: timing?.duration,
+              iterations: timing?.iterations,
+              iterationsIsInfinity: timing?.iterations === Infinity,
+              computedIterations: computed?.iterations,
+              delay: timing?.delay,
+            };
+          };
+          const allBefore = document.getAnimations().map(describe);
           const finite = document.getAnimations().filter(
             (anim) => anim.effect?.getTiming().iterations !== Infinity,
           );
-          await Promise.allSettled(finite.map((anim) => anim.finished));
+          const settled = await Promise.race([
+            Promise.allSettled(finite.map((anim) => anim.finished)).then(() => 'finished' as const),
+            new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 5000)),
+          ]);
+          const rafFrames = await new Promise<number>((resolve) => {
+            let count = 0;
+            let active = true;
+            const tick = () => {
+              if (!active) return;
+              count += 1;
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+            setTimeout(() => {
+              active = false;
+              resolve(count);
+            }, 500);
+          });
+          if (settled === 'timeout' || rafFrames === 0) {
+            const allAfter = document.getAnimations().map(describe);
+            throw new Error(
+              `GLASS_WEBKIT_DIAG query=${location.search} dpr=${window.devicePixelRatio} settled=${settled} visibility=${document.visibilityState} hidden=${document.hidden} rafFrames500ms=${rafFrames} finiteCount=${finite.length} before=${JSON.stringify(allBefore)} after=${JSON.stringify(allAfter)}`,
+            );
+          }
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         });
 
@@ -160,10 +204,54 @@ test.describe('VoiceArcOverlay frosted glass', () => {
         await page.goto(`${baseURL}/e2e/voice-shortcut/fixture.html?surface=glass&theme=dark&phase=target&lang=zh`);
         await expect(page.locator('[data-voice-target="cancel"]')).toBeVisible();
         await page.evaluate(async () => {
+          const describe = (anim: Animation) => {
+            const timing = anim.effect?.getTiming();
+            const computed = anim.effect?.getComputedTiming();
+            const target = (anim.effect as KeyframeEffect | null)?.target as Element | null;
+            return {
+              kind: anim.constructor?.name ?? 'Animation',
+              animationName: 'animationName' in anim ? (anim as CSSAnimation).animationName : undefined,
+              transitionProperty: 'transitionProperty' in anim ? (anim as CSSTransition).transitionProperty : undefined,
+              target: target ? `${target.tagName.toLowerCase()}.${String(target.className)}` : null,
+              playState: anim.playState,
+              pending: anim.pending,
+              currentTime: anim.currentTime,
+              startTime: anim.startTime,
+              duration: timing?.duration,
+              iterations: timing?.iterations,
+              iterationsIsInfinity: timing?.iterations === Infinity,
+              computedIterations: computed?.iterations,
+              delay: timing?.delay,
+            };
+          };
+          const allBefore = document.getAnimations().map(describe);
           const finite = document.getAnimations().filter(
             (anim) => anim.effect?.getTiming().iterations !== Infinity,
           );
-          await Promise.allSettled(finite.map((anim) => anim.finished));
+          const settled = await Promise.race([
+            Promise.allSettled(finite.map((anim) => anim.finished)).then(() => 'finished' as const),
+            new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 5000)),
+          ]);
+          const rafFrames = await new Promise<number>((resolve) => {
+            let count = 0;
+            let active = true;
+            const tick = () => {
+              if (!active) return;
+              count += 1;
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+            setTimeout(() => {
+              active = false;
+              resolve(count);
+            }, 500);
+          });
+          if (settled === 'timeout' || rafFrames === 0) {
+            const allAfter = document.getAnimations().map(describe);
+            throw new Error(
+              `GLASS_WEBKIT_DIAG query=${location.search} dpr=${window.devicePixelRatio} settled=${settled} visibility=${document.visibilityState} hidden=${document.hidden} rafFrames500ms=${rafFrames} finiteCount=${finite.length} before=${JSON.stringify(allBefore)} after=${JSON.stringify(allAfter)}`,
+            );
+          }
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         });
 

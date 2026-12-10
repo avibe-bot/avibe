@@ -1180,10 +1180,8 @@ def select_ui_browser_tests(
     )
 
 
-# Temporary: the selectable suites have no green WebKit baseline. Remove this
-# exclusion after a green WebKit run of those suites on the default branch in
-# the nightly browser workflow.
-TARGETED_EXCLUDED_BROWSERS = frozenset({"webkit"})
+# DIAGNOSTIC ONLY (DO NOT MERGE): temporarily re-enable webkit so this draft PR prints glass.spec.ts WebKit animation state.
+TARGETED_EXCLUDED_BROWSERS = frozenset()
 
 # Playwright's JSON reporter omits project.use. Ask a list-mode reporter for
 # just the resolved options we need, without mixing config/test logs into JSON.
