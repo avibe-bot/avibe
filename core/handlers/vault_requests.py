@@ -25,7 +25,7 @@ def _arguments(request: ControlRequest) -> Namespace:
         "auth": "", "url": "", "method": "GET", "header": None,
         "body_b64": None, "input_error": None, "session_id": None,
         "caller_pid": None, "approval_wait": None, "no_approval_wait": False,
-        "provision_request_id": None, "prior_approval_request_id": None,
+        "provision_request_id": None, "prior_approval_request_id": None, "reason": None,
     }
     if request.operation == "vault.fetch.await":
         defaults = {"request_id": "", "timeout": 0.0, "session_id": None}
@@ -34,7 +34,7 @@ def _arguments(request: ControlRequest) -> Namespace:
     values = {**defaults, **request.arguments}
     for key in (
         "auth", "url", "method", "body_b64", "session_id",
-        "request_id", "provision_request_id", "prior_approval_request_id",
+        "request_id", "provision_request_id", "prior_approval_request_id", "reason",
     ):
         if key in values and values[key] is not None and not isinstance(values[key], str):
             raise ValueError("Invalid Vault fetch arguments")
@@ -205,7 +205,14 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             engine, name=name, url=args.url, host=host, method=method,
             headers=headers, body=args.body, help_command=HELP, record_meta=record_meta,
         )
+        reason = str(getattr(args, "reason", None) or "").strip() or None
         delivery = {"mode": "fetch", "host": host, "method": method}
+        egress = vault_service.format_fetch_egress(method, args.url)
+        if egress:
+            delivery["egress"] = egress
+        if reason:
+            delivery["reason"] = reason
+            requester["reason"] = reason
         if provision_request_id is not None:
             delivery["temporary_provision_request_ids"] = [provision_request_id]
         if args.session_id:

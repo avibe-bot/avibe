@@ -86,7 +86,7 @@ type ApprovalCard = {
   description?: string | null;
   tags?: string[];
   reason?: string | null;
-  command?: string | null;
+  command?: string | string[] | null;
   default_field?: string;
   fields?: string[];
   fields_state?: 'corrupt';
@@ -298,6 +298,24 @@ const SignMessage: React.FC<{ messageHex: string; scheme: string; address?: stri
   );
 };
 
+function formatFallbackInjectCommand(delivery: { mode?: string; path?: string; format?: string }): string | null {
+  if (delivery.mode !== 'inject' || typeof delivery.path !== 'string' || !delivery.path.trim()) {
+    return null;
+  }
+  const fmt = typeof delivery.format === 'string' && delivery.format.trim() ? ` (${delivery.format.trim()})` : '';
+  return `inject${fmt} -> ${delivery.path.trim()}`;
+}
+
+function formatFallbackFetchEgress(delivery: { mode?: string; host?: string; method?: string }): string | null {
+  if (delivery.mode !== 'fetch' || typeof delivery.host !== 'string' || !delivery.host.trim()) {
+    return null;
+  }
+  const method = typeof delivery.method === 'string' && delivery.method.trim()
+    ? delivery.method.trim().toUpperCase()
+    : 'GET';
+  return `${method} ${delivery.host.trim()}`;
+}
+
 /**
  * Full approval surface for a single pending vault request (access or sign), rendering
  * the daemon's approval card (ui/design: vault/approval/*). Standard and protected tiers are
@@ -335,6 +353,11 @@ export const VaultApprovalCard: React.FC<{
     derivation?: { chain: 'evm' | 'bitcoin' | 'solana'; account: number; address_type?: BitcoinAddressType };
     field?: string;
     reason?: string;
+    mode?: string;
+    host?: string;
+    method?: string;
+    path?: string;
+    format?: string;
   };
   // A seed-phrase wallet's request carries the account as it was when the Agent asked: the card
   // shows that snapshot, never the wallet's current row (docs/plans/vault-hd-wallets.md).
@@ -354,7 +377,26 @@ export const VaultApprovalCard: React.FC<{
         ? card.source_selector.env[0].split('.')[1]
         : undefined))
     : undefined;
-  const totpReason = isTotp ? (delivery.reason || card?.reason || null) : null;
+  const rawReason = typeof card?.reason === 'string'
+    ? card.reason
+    : typeof delivery.reason === 'string'
+      ? delivery.reason
+      : '';
+  const requestReason = rawReason.trim() || null;
+  let requestCommand: string | null = null;
+  if (typeof card?.command === 'string') {
+    const trimmed = card.command.trim();
+    if (trimmed) requestCommand = trimmed;
+  } else if (Array.isArray(card?.command)) {
+    const joined = card.command.map((part) => String(part ?? '').trim()).filter(Boolean).join(' ');
+    if (joined) requestCommand = joined;
+  }
+  if (!requestCommand && !isSign && !isDelete) {
+    requestCommand = formatFallbackInjectCommand(delivery);
+  }
+  const rawEgress = typeof card?.egress === 'string' ? card.egress.trim() : '';
+  const requestEgress = rawEgress || (!isSign && !isDelete ? formatFallbackFetchEgress(delivery) : null);
+  const showNoReasonNotice = !isDelete && !isSign && !requestReason && !requestCommand && !requestEgress;
   const isKeypair = card?.kind === 'keypair';
 
   // A grant covers a fixed protected set — there is no scope picker.
@@ -749,8 +791,43 @@ export const VaultApprovalCard: React.FC<{
 
       <div className="h-px bg-border" />
 
-      {/* Details — borderless list, sentence-case labels. */}
+      {/* Details — fixed human-review order: who asks (Session), what for (Reason / explicit silence),
+          what will run or where it goes (Command / Egress), which secret and field. */}
       <div className="flex flex-col gap-3.5">
+        {requestSession ? (
+          <DetailRow label={t('vaults.approval.session')}>
+            <VaultRequestSessionLink session={requestSession} textClassName="text-[13px]" />
+          </DetailRow>
+        ) : null}
+        {requestReason ? (
+          <DetailRow label={isDelete ? t('vaults.approval.deleteReason') : t('vaults.approval.reason')}>
+            <span className="min-w-0 [overflow-wrap:anywhere] text-[13px] text-foreground">{requestReason}</span>
+          </DetailRow>
+        ) : showNoReasonNotice ? (
+          <DetailRow label={t('vaults.approval.reason')}>
+            <span role="note" className="flex min-w-0 items-start gap-1.5 text-[13px] text-gold-ink">
+              <Info className="mt-0.5 size-3.5 shrink-0" />
+              <span>{t('vaults.approval.noReason')}</span>
+            </span>
+          </DetailRow>
+        ) : null}
+        {!isSign && !isDelete && requestCommand ? (
+          <DetailRow label={t('vaults.approval.command')}>
+            {/* Full command in a wrapping scrollable code box — wrap at word boundaries first,
+                then anywhere so a long unbroken token (URL, flag) can't push the dialog wide. */}
+            <code className="block max-h-40 w-full overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md border border-border/70 bg-surface-2 px-2 py-1.5 font-mono text-xs leading-relaxed">
+              {requestCommand}
+            </code>
+          </DetailRow>
+        ) : null}
+        {!isSign && !isDelete && requestEgress ? (
+          <DetailRow label={t('vaults.approval.egress')}>
+            <span className="flex min-w-0 items-start gap-1.5 [overflow-wrap:anywhere] font-mono text-xs leading-relaxed text-foreground">
+              <Globe className="mt-0.5 size-3.5 shrink-0 text-muted" />
+              <code className="font-mono">{requestEgress}</code>
+            </span>
+          </DetailRow>
+        ) : null}
         <DetailRow label={isSign ? t('vaults.approval.key') : t('vaults.approval.secret')}>
           {memberNames.length > 1 ? (
             memberNames.map((name) => (
@@ -787,9 +864,6 @@ export const VaultApprovalCard: React.FC<{
         {isDelete && card.description ? (
           <DetailRow label={t('vaults.approval.description')}><span className="text-[13px] text-foreground">{card.description}</span></DetailRow>
         ) : null}
-        {isDelete && (card.reason || (request.delivery as { reason?: string } | null)?.reason) ? (
-          <DetailRow label={t('vaults.approval.reason')}><span className="text-[13px] text-foreground">{card.reason || (request.delivery as { reason?: string }).reason}</span></DetailRow>
-        ) : null}
         {isDelete && card.tags?.length ? (
           <DetailRow label={t('vaults.approval.tags')}>{card.tags.map((tag) => <Badge key={tag} variant="outline">{tag}</Badge>)}</DetailRow>
         ) : null}
@@ -798,11 +872,6 @@ export const VaultApprovalCard: React.FC<{
             <span className="font-mono text-[13px] font-semibold text-foreground">
               {totpTargetLabel}
             </span>
-          </DetailRow>
-        ) : null}
-        {isTotp && totpReason ? (
-          <DetailRow label={t('vaults.totp.approvalReasonLabel')}>
-            <span className="text-[13px] text-foreground">{totpReason}</span>
           </DetailRow>
         ) : null}
         {!isSign && !isDelete && !isTotp && memberNames.map((name) => {
@@ -861,28 +930,6 @@ export const VaultApprovalCard: React.FC<{
             addresses={signingAddresses}
             protectedKey={isProtected && isKeypair}
           />
-        ) : null}
-        {requestSession ? (
-          <DetailRow label={t('vaults.approval.session')}>
-            <VaultRequestSessionLink session={requestSession} textClassName="text-[13px]" />
-          </DetailRow>
-        ) : null}
-        {!isSign && !isDelete && card.command ? (
-          <DetailRow label={t('vaults.approval.command')}>
-            {/* Full command in a wrapping code box — break-all so a long unbroken token
-                (URL, flag) can't push the dialog wide. */}
-            <code className="block w-full whitespace-pre-wrap break-all rounded-md bg-surface-2 px-2 py-1.5 font-mono text-xs leading-relaxed">
-              {card.command}
-            </code>
-          </DetailRow>
-        ) : null}
-        {!isSign && !isDelete && card.egress ? (
-          <DetailRow label={t('vaults.approval.egress')}>
-            <span className="flex items-center gap-1.5 text-[13px] text-foreground">
-              <Globe className="size-3.5 shrink-0 text-muted" />
-              {card.egress}
-            </span>
-          </DetailRow>
         ) : null}
         {isSign && signsMessage && typeof signInput === 'string' ? (
           <SignMessage messageHex={signInput} scheme={delivery.scheme ?? 'ed25519'} address={signingAddresses?.solana} />

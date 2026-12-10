@@ -7393,7 +7393,9 @@
       "deleteFields": "删除会移除全部字段：{{fields}}",
       "secret": "密钥",
       "description": "说明",
-      "reason": "原因",
+      "reason": "用途说明",
+      "deleteReason": "删除原因",
+      "noReason": "发起方没有说明用途",
       "tags": "标签",
       "key": "密钥",
       "session": "会话",
@@ -7527,7 +7529,6 @@
       "approvalNoticeTimed": "批准后允许该会话在授权时段内获取短期有效的 2FA 动态码，原始密钥始终留在保险库内。",
       "approvalDurationHint": "2FA 默认仅批准本次取码；选择限时授权不会改变其他密钥的默认时长。",
       "approvalFieldLabel": "目标字段",
-      "approvalReasonLabel": "用途说明",
       "approveButton": "批准并签发动态码",
       "approveProtectedButton": "用 Passkey 批准并签发动态码"
     },

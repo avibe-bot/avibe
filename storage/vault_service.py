@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import secrets
+import shlex
 import threading
 import uuid
 from contextlib import nullcontext
@@ -6635,6 +6636,66 @@ def _grant_option(
     return option
 
 
+def _normalize_card_text(value: Any, *, max_len: int = 500) -> str | None:
+    if value is None:
+        return None
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value))
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        return f"{text[: max_len - 3].rstrip()}..."
+    return text
+
+
+def _normalize_card_command(command: Any) -> str | None:
+    if command is None:
+        return None
+    if isinstance(command, (list, tuple)):
+        parts = [str(item) for item in command if item is not None and str(item) != ""]
+        if not parts:
+            return None
+        raw = shlex.join(parts)
+    else:
+        raw = str(command)
+    # Preserve the full command and line breaks so approvers can inspect every argument
+    # or multi-line script before authorizing; strip only unsafe non-whitespace control chars.
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", text).strip()
+    return text or None
+
+
+def format_fetch_egress(method: Any, url_or_host: Any) -> str | None:
+    """Format a human-readable fetch target (`METHOD host/path`, omitting query/fragment)."""
+    raw = str(url_or_host or "").strip()
+    if not raw:
+        return None
+    verb = re.sub(r"[^A-Za-z]", "", str(method or "GET")).upper() or "GET"
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        host = parsed.hostname or ""
+        if not host:
+            return None
+        port = f":{parsed.port}" if parsed.port else ""
+        path = parsed.path or ""
+        if path == "/":
+            path = ""
+        target = f"{host}{port}{path}"
+    else:
+        target = raw.split("?", 1)[0].split("#", 1)[0].strip()
+    return _normalize_card_text(f"{verb} {target}", max_len=300)
+
+
+def format_inject_command(path: Any, fmt: Any = None) -> str | None:
+    """Format a human-readable inject target (`inject (<fmt>) -> <path>`)."""
+    target = str(path or "").strip()
+    if not target:
+        return None
+    fmt_text = str(fmt or "").strip()
+    label = f"inject ({fmt_text}) -> {target}" if fmt_text else f"inject -> {target}"
+    return _normalize_card_text(label, max_len=500)
+
+
 def approval_card(
     conn: Connection,
     secret_name: str | None,
@@ -6644,8 +6705,9 @@ def approval_card(
     member_rows: list[dict[str, Any]] | None = None,
     source_selector: dict[str, Any] | None = None,
     purpose: str = "run",
-    command: str | None = None,
+    command: Any = None,
     egress: str | None = None,
+    reason: str | None = None,
     skill: str | None = None,
     session_id: str | None = None,
     one_shot: bool = False,
@@ -6656,6 +6718,9 @@ def approval_card(
     selector = _source_selector_payload(source_selector or default_selector)
     grant_options = [_grant_option(conn, rows, source_selector=selector, purpose=purpose, one_shot=one_shot)] if grantable and rows else []
     protected_names = [str(row["name"]) for row in rows if row.get("protection") == "protected"]
+    clean_command = _normalize_card_command(command)
+    clean_egress = _normalize_card_text(egress, max_len=300)
+    clean_reason = _normalize_card_text(reason, max_len=500)
     card = {
         "card_type": "approval",
         "request_id": request_id,
@@ -6665,8 +6730,9 @@ def approval_card(
         "protected_secret_names": protected_names,
         "source_selector": selector,
         "purpose": purpose,
-        "command": command,
-        "egress": egress,
+        "command": clean_command,
+        "egress": clean_egress,
+        "reason": clean_reason,
         "skill": skill,
         "session_id": session_id,
         "approve_once": True,
@@ -6732,6 +6798,15 @@ def create_access_request(
         one_shot = True
     else:
         one_shot = any(_secret_always_ask(row) for row in rows)
+    card_command = delivery_payload.get("command")
+    if not card_command and (delivery_payload.get("mode") == "inject" or purpose == "inject") and delivery_payload.get("path"):
+        card_command = format_inject_command(delivery_payload.get("path"), delivery_payload.get("format"))
+    card_egress = delivery_payload.get("egress")
+    if not card_egress and (delivery_payload.get("mode") == "fetch" or purpose == "fetch"):
+        target = delivery_payload.get("url") or delivery_payload.get("host")
+        if target:
+            card_egress = format_fetch_egress(delivery_payload.get("method"), target)
+    card_reason = delivery_payload.get("reason") or requester_payload.get("reason")
     card = approval_card(
         conn,
         str(rows[0]["name"]) if len(rows) == 1 else name,
@@ -6740,8 +6815,9 @@ def create_access_request(
         member_rows=rows,
         source_selector=selector,
         purpose=purpose,
-        command=delivery_payload.get("command"),
-        egress=delivery_payload.get("egress"),
+        command=card_command,
+        egress=card_egress,
+        reason=card_reason,
         skill=delivery_payload.get("skill") or requester_payload.get("skill"),
         session_id=requester_payload.get("session_id") or delivery_payload.get("session_id"),
         one_shot=one_shot,
@@ -6870,6 +6946,7 @@ def _create_sign_request(
         request_type="sign",
         command=delivery_payload.get("command") or f"sign:{scheme}",
         egress=delivery_payload.get("egress") or "signature",
+        reason=delivery_payload.get("reason") or requester_payload.get("reason"),
         skill=delivery_payload.get("skill") or requester_payload.get("skill"),
         session_id=requester_payload.get("session_id") or delivery_payload.get("session_id"),
         grantable=False,

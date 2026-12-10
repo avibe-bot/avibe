@@ -7394,6 +7394,8 @@
       "secret": "Secret",
       "description": "Description",
       "reason": "Reason",
+      "deleteReason": "Reason for deletion",
+      "noReason": "The requester gave no reason",
       "tags": "Tags",
       "key": "Key",
       "session": "Session",
@@ -7527,7 +7529,6 @@
       "approvalNoticeTimed": "Allows this session to request short-lived 2FA codes until the grant expires. The underlying seed stays inside Vault.",
       "approvalDurationHint": "Defaults to one-time for 2FA; choosing a window won't change your default for other secrets.",
       "approvalFieldLabel": "Field",
-      "approvalReasonLabel": "Reason",
       "approveButton": "Approve & issue code",
       "approveProtectedButton": "Approve with Passkey & issue code"
     },
