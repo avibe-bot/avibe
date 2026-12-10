@@ -11,8 +11,6 @@ import {
   Ban,
   Building2,
   Check,
-  CircleHelp,
-  Clock,
   CreditCard,
   Download,
   Eye,
@@ -21,17 +19,18 @@ import {
   Info,
   KeyRound,
   Lock,
+  Zap,
   LogOut,
   MessageSquare,
   MousePointerClick,
+  Power,
   RefreshCw,
-  ScanFace,
   ShieldAlert,
-  Smartphone,
   Sparkles,
   Trash2,
   TriangleAlert,
   Undo2,
+  ArrowRight,
   UserRound,
   UserRoundCog,
   WifiOff,
@@ -40,6 +39,7 @@ import {
 
 import logo from '@/assets/logo.png';
 import { StatusDot } from '@/components/SidebarStatusRow';
+import { ToggleSwitch } from '@/components/settings/SettingsPrimitives';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -51,7 +51,8 @@ import {
   ORG,
   REQUEST_MAX,
   REQUEST_ORG,
-  REQUEST_REMOTE,
+  DIRECT_OTHER,
+  DIRECT_USE,
   STUDIO,
   endReasonCopy,
   usePrototype,
@@ -207,11 +208,32 @@ const footerLinks = (t: T, manage = true) => (
   </>
 );
 
+/** "Let Agents use this browser directly" (owner, 2026-12-10 15:12/15:18): one standing switch per
+ *  browser, off by default, the same in the popup, in Settings › Devices, and on the iPhone. */
+function DirectUseRow({ on, compact = false }: { on: boolean; compact?: boolean }) {
+  const t = useDraft();
+  const proto = usePrototype();
+  return (
+    <div className={cn('flex items-start gap-3', compact ? '' : 'rounded-xl border border-edge bg-surface px-3 py-2.5')}>
+      <Zap className={cn('mt-0.5 size-4 shrink-0', on ? 'text-gold-ink' : 'text-muted')} />
+      <div className="min-w-0 flex-1">
+        <div className="text-xs font-medium">{t('允许 Agent 直接使用这个浏览器', 'Let Agents use this browser directly')}</div>
+        <div className="mt-0.5 text-2xs leading-4 text-muted">
+          {on
+            ? t('已打开：你本人发起的运行会自己新开 Avibe 标签组去做；群里别人触发的先问你。你已经打开的标签页仍要你点一下。', 'On: runs you started open their own Avibe tab group without asking; runs others started in a group ask you first. Tabs you already have open still need your click.')
+            : t('关闭时，Agent 只能请你交出已打开的标签页。', 'While off, Agents can only ask you to hand over a tab you have open.')}
+        </div>
+      </div>
+      <ToggleSwitch enabled={on} onClick={proto.on(on ? 'direct-off' : 'direct-on') ?? (() => undefined)} label={t('允许 Agent 直接使用这个浏览器', 'Let Agents use this browser directly')} />
+    </div>
+  );
+}
+
 /** What an Agent may do with a handed-over tab, said the same way wherever it is promised. */
 function scopeCopy(t: T) {
   return t(
-    '交出后：这个标签页移进 Avibe 标签组，Chrome 顶部会提示正在调试（点那里的「取消」也会收回）。Agent 可以在组里的页面上读取、截图、点击、输入和滚动，在组里打开页面，把文件下载到这台电脑，包括已登录的网站；不能上传文件，也不能运行脚本。付款、发送、删除、改密码或改两步验证设置前，先在会话里问你。闲置 10 分钟、满 60 分钟或这一轮工作结束时自动收回。',
-    'After you hand it over: the tab moves into the Avibe tab group, and Chrome shows a debugging bar at the top (its Cancel also takes the tab back). On pages in the group the Agent can read, take screenshots, click, type, and scroll, open pages in the group, and download files to this computer, including on signed-in sites; it cannot upload files or run scripts. It asks in the chat before paying, sending, deleting, or changing a password or two-step verification settings. It ends after 10 idle minutes, after 60 minutes, or when this run of work ends.',
+    '交出后：这个标签页移进 Avibe 标签组，Chrome 顶部会提示正在调试（点那里的「取消」也会收回）。Agent 可以在组里的页面上读取、截图、点击、输入和滚动，在组里打开页面，把文件下载到这台电脑，包括已登录的网站；不能上传文件，也不能运行脚本。发送或删除前先在会话里问你；付款、改密码、两步验证，Agent 做到那一步就停下，页面留给你来完成。Agent 做完会交还，你随时可以收回。',
+    'After you hand it over: the tab moves into the Avibe tab group, and Chrome shows a debugging bar at the top (its Cancel also takes the tab back). On pages in the group the Agent can read, take screenshots, click, type, and scroll, open pages in the group, and download files to this computer, including on signed-in sites; it cannot upload files or run scripts. It asks in the chat before sending or deleting; at a payment, a password change, or two-step verification it stops and leaves the page for you to finish. The Agent hands it back when done, and you can take it back any time.',
   );
 }
 
@@ -237,8 +259,8 @@ export type PopupState =
   | 'two-requests'
   | 'active'
   | 'active-waiting'
-  | 'active-ending'
-  | 'remote-active'
+  | 'direct-confirm'
+  | 'direct-active'
   | 'your-turn'
   | 'ended'
   | 'restored'
@@ -249,12 +271,13 @@ export type PopupState =
 /** The popup. `active` is the request whose hand-over is live or just ended, `pending` the requests
  *  this browser can still answer, and `gone` a request that ended while the popup showed it. A
  *  prototype provides them through its driver; a frame passes them, or gets the sample defaults. */
-export function ExtensionPopup({ state, active, pending, gone }: { state: PopupState; active?: TabRequest; pending?: TabRequest[]; gone?: TabRequest }) {
+export function ExtensionPopup({ state, active, pending, gone, direct }: { state: PopupState; active?: TabRequest; pending?: TabRequest[]; gone?: TabRequest; direct?: boolean }) {
   const t = useDraft();
   const proto = usePrototype();
   const lease = active ?? proto.active;
   const waiting = pending ?? proto.pending ?? (state === 'request' || state === 'cannot-hand-over' ? [REQUEST_MAX] : state === 'two-requests' ? [REQUEST_MAX, REQUEST_ORG] : state === 'active-waiting' ? [REQUEST_ORG] : []);
   const lost = gone ?? proto.gone ?? REQUEST_ORG;
+  const directOn = direct ?? proto.direct;
 
   switch (state) {
     case 'signed-out':
@@ -340,6 +363,7 @@ export function ExtensionPopup({ state, active, pending, gone }: { state: PopupS
             <div className="text-sm font-medium">{t('没有 Agent 在请求标签页', 'No Agent is asking for a tab')}</div>
             <p className="text-xs leading-5 text-muted">{t('Agent 在会话里请求后，到要交出的标签页上再点开这里。', 'When an Agent asks in a chat, open this again on the tab you want to hand over.')}</p>
           </div>
+          <DirectUseRow on={directOn} />
           <SectionLabel>{t('已连接的实例', 'Connected instances')}</SectionLabel>
           <List>
             <InstanceRow instance={MAX} status="online" />
@@ -347,6 +371,53 @@ export function ExtensionPopup({ state, active, pending, gone }: { state: PopupS
           </List>
         </Popup>
       );
+
+    case 'direct-confirm':
+      return (
+        <Popup footer={footerLinks(t)}>
+          <div className="flex size-10 items-center justify-center rounded-xl bg-gold-soft text-gold-ink"><Zap className="size-5" /></div>
+          <Title sub={t('打开后，Agent 需要这个浏览器时会自己新开一个 Avibe 标签组去做，不弹卡片，也不等你点。', 'Once on, an Agent that needs this browser opens its own Avibe tab group and works there, with no card and no click.')}>
+            {t('允许 Agent 直接使用这个浏览器？', 'Let Agents use this browser directly?')}
+          </Title>
+          <ul className="flex flex-col gap-2 text-xs leading-5">
+            <li className="flex gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-gold-ink" /><span>{t('Agent 会以你的登录身份操作网站。', 'Agents act on websites as you, with your sign-ins.')}</span></li>
+            <li className="flex gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-gold-ink" /><span>{t('网页里可能藏有诱导 Agent 的指令，让它去做你没让它做的事。', 'A web page can hide instructions that try to make an Agent do things you did not ask for.')}</span></li>
+            <li className="flex gap-2"><Hand className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('付款、改密码、两步验证，Agent 做到那一步就停下，等你来完成；发送、删除先在会话里问你。', 'At a payment, a password change, or two-step verification the Agent stops and waits for you; it asks in the chat before sending or deleting.')}</span></li>
+            <li className="flex gap-2"><AppWindow className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('只用 Agent 新开的标签组；你已经打开的标签页，仍要你点一下才交出。', 'Only the group the Agent opens; a tab you already have open is handed over only by your click.')}</span></li>
+            <li className="flex gap-2"><Power className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('随时可以关：在这里、设置 › 设备，或 iPhone 上。关掉会收回正在进行的使用。', 'Turn it off any time, here, in Settings › Devices, or on the iPhone. Turning it off takes back any use in progress.')}</span></li>
+          </ul>
+          <p className="text-2xs leading-4 text-muted">{t('只有你本人发起的运行能直接用：你发的消息、你的语音设备、你的定时任务。群里别人发的消息触发的，会先在会话里问你。对已连接的每个实例都生效。', 'Only runs you started use it directly: your messages, your voice device, your scheduled tasks. A run started by someone else’s message in a group asks you in the chat first. It applies to every connected instance.')}</p>
+          <div className="flex gap-2">
+            <Button variant="brand-gold" className="flex-1" onClick={proto.on('direct-confirm')}>{t('打开直接使用', 'Turn on direct use')}</Button>
+            <Button variant="ghost" onClick={proto.on('back')}>{t('取消', 'Cancel')}</Button>
+          </div>
+        </Popup>
+      );
+
+    case 'direct-active': {
+      const user = active ?? (proto.driven ? proto.active : DIRECT_USE);
+      return (
+        <Popup footer={footerLinks(t)}>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="warning"><Zap className="size-3" />{t('Agent 正在使用 · 直接使用', 'An Agent is using it · direct use')}</Badge>
+            <span className="text-xs text-muted">{t('11:02 起', 'since 11:02')}</span>
+          </div>
+          <div>
+            <div className="text-xs text-muted">{t('来自', 'From')}</div>
+            <div className="mt-0.5 text-sm font-semibold">{say(t, user.session)}</div>
+            <div className="mt-0.5 text-xs text-muted">{user.agent} · {user.instance.name} · <span className="font-mono text-2xs">{hostOf(user.instance.origin)}</span></div>
+            {user.triggeredBy && <div className="mt-0.5 text-xs text-muted">{t(`由 ${user.triggeredBy.zh} 的消息触发 · 你在会话里允许了这一轮`, `Started by ${user.triggeredBy.en}’s message · you allowed this run in the chat`)}</div>}
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <SectionLabel>{t('Agent 新开的 Avibe 标签组', 'The Avibe group the Agent opened')}</SectionLabel>
+            {proto.tabs ? proto.tabs.map((tab) => <ThisTab key={tab.origin} title={tab.title} origin={tab.origin} />) : <ThisTab title={t(BILLING_TAB.zh, BILLING_TAB.en)} origin={BILLING_TAB.origin} />}
+          </div>
+          <p className="text-xs leading-5 text-muted">{t('你自己打开的标签页不在里面。这一轮做完会自动交还。', 'Tabs you opened yourself are not in it. It is handed back when this run ends.')}</p>
+          <Button variant="outline" className="w-full" onClick={proto.on('take-back-popup', user.id)}><Undo2 className="size-4" />{t('停止并收回', 'Stop and take back')}</Button>
+          <DirectUseRow on compact />
+        </Popup>
+      );
+    }
 
     case 'manage':
     case 'manage-in-use': {
@@ -466,9 +537,7 @@ export function ExtensionPopup({ state, active, pending, gone }: { state: PopupS
 
     case 'active':
     case 'active-waiting':
-    case 'active-ending':
     case 'your-turn': {
-      const ending = state === 'active-ending' ? 'max' : proto.ending;
       return (
         <Popup footer={footerLinks(t)}>
           <div className="flex items-center gap-2">
@@ -501,17 +570,7 @@ export function ExtensionPopup({ state, active, pending, gone }: { state: PopupS
               <span className="truncate">{t('已下载到这台电脑：invoice-2026-11.pdf', 'Downloaded to this computer: invoice-2026-11.pdf')}</span>
             </div>
           )}
-          {ending ? (
-            <Note tone="warning" icon={<Clock className="size-3.5" />}>
-              <div className="font-medium">{ending === 'max' ? t('1 分钟后收回：满 60 分钟', 'Ends in 1 minute: 60 minutes reached') : t('1 分钟后收回：闲置快 10 分钟', 'Ends in 1 minute: nearly 10 idle minutes')}</div>
-              <div className="mt-0.5 text-muted">{ending === 'max' ? t('60 分钟不能延长。Agent 还需要的话，会在会话里重新请求。', '60 minutes cannot be extended. If the Agent still needs it, it asks again in the chat.') : t('Agent 一有操作就重新计时。', 'Any step by the Agent restarts the count.')}</div>
-            </Note>
-          ) : (
-            <div className="flex items-start gap-2 text-xs leading-5 text-muted">
-              <Clock className="mt-0.5 size-3.5 shrink-0" />
-              <span><span className="font-medium text-foreground">{t(`最多还剩 ${proto.minutesLeft} 分钟`, `Up to ${proto.minutesLeft} minutes left`)}</span>{t('（12:02 为止）· 闲置 10 分钟或这一轮工作结束会更早收回', ' (until 12:02) · ends sooner after 10 idle minutes or when this run of work ends')}</span>
-            </div>
-          )}
+          <p className="text-xs leading-5 text-muted">{t('不限时。Agent 做完会交还，你随时可以收回。', 'No time limit. The Agent hands it back when done, and you can take it back any time.')}</p>
           <Button variant="outline" className="w-full" onClick={proto.on('take-back-popup', lease.id)}><Undo2 className="size-4" />{t('收回', 'Take back')}</Button>
           <p className="text-2xs leading-4 text-muted">{t('关掉组里所有标签页、点 Chrome 调试提示上的「取消」，也会收回。', 'Closing every tab in the group, or Cancel on Chrome’s debugging bar, also takes it back.')}</p>
           {state === 'active-waiting' && waiting.length > 0 && (
@@ -533,37 +592,14 @@ export function ExtensionPopup({ state, active, pending, gone }: { state: PopupS
       );
     }
 
-    case 'remote-active': {
-      const remote = active ?? (proto.driven ? proto.active : REQUEST_REMOTE);
-      return (
-        <Popup footer={footerLinks(t)}>
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="info"><Smartphone className="size-3" />{t('远程交出 · 来自 iPhone', 'Remote hand-over · from iPhone')}</Badge>
-            <span className="text-xs text-muted">{t('11:02 起', 'since 11:02')}</span>
-          </div>
-          <div>
-            <div className="text-sm font-semibold">{say(t, remote.session)}</div>
-            <div className="mt-0.5 text-xs text-muted">{remote.agent} · {remote.instance.name} · <span className="font-mono text-2xs">{hostOf(remote.instance.origin)}</span></div>
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <SectionLabel>{t('Agent 新开的 Avibe 标签组', 'The Avibe group the Agent opened')}</SectionLabel>
-            {proto.tabs ? proto.tabs.map((tab) => <ThisTab key={tab.origin} title={tab.title} origin={tab.origin} />) : <ThisTab title={t(BILLING_TAB.zh, BILLING_TAB.en)} origin={BILLING_TAB.origin} />}
-          </div>
-          <Note>{t('你在 iPhone 上用 Face ID 批准的。只用这个新标签组（可以用已登录状态），你自己打开的标签页不在里面。不限时：Agent 做完、你收回或浏览器断开时结束。', 'You approved it on your iPhone with Face ID. Only this new group is used (with your sign-ins); tabs you opened yourself are not in it. No time limit: it ends when the Agent finishes, you take it back, or the browser disconnects.')}</Note>
-          <Button variant="outline" className="w-full" onClick={proto.on('take-back-popup', remote.id)}><Undo2 className="size-4" />{t('收回', 'Take back')}</Button>
-          <p className="text-2xs leading-4 text-muted">{t('关掉这个标签组、点 Chrome 调试提示上的「取消」，或在 iPhone 上收回，都会结束。', 'Closing this group, Cancel on Chrome’s debugging bar, or taking it back on the iPhone also ends it.')}</p>
-        </Popup>
-      );
-    }
-
     case 'ended': {
-      const reason = proto.endReason === undefined ? undefined : endReasonCopy(t)[proto.endReason];
+      const reason = endReasonCopy(t)[proto.endReason ?? 4];
       return (
         <Popup footer={footerLinks(t)}>
           <div className="flex flex-col items-center gap-2 py-2 text-center">
             <div className="flex size-10 items-center justify-center rounded-xl bg-mint-soft text-mint-ink"><Check className="size-5" /></div>
             <div className="text-base font-semibold">{t('已收回', 'Taken back')}</div>
-            <p className="text-xs leading-5 text-muted">{reason ? reason.popup : t('闲置了 10 分钟，自动收回。', 'Nothing happened for 10 minutes.')}{t('Avibe 标签组已解散，标签页都还在你这里。', ' The Avibe tab group is gone; the tabs stay with you.')}</p>
+            <p className="text-xs leading-5 text-muted">{reason.popup}{t('Avibe 标签组已解散，标签页都还在你这里。', ' The Avibe tab group is gone; the tabs stay with you.')}</p>
           </div>
           <div className="rounded-lg bg-field px-3 py-2 text-xs leading-5 text-muted">
             {t(`${lease.session.zh} · ${lease.agent} · ${lease.instance.name} · 11:02–11:31 · 14 步。会话里也记下了这次结束。`, `${lease.session.en} · ${lease.agent} · ${lease.instance.name} · 11:02–11:31 · 14 steps. The chat records the end too.`)}
@@ -665,11 +701,7 @@ export type TabCardState =
   | 'offline'
   | 'busy'
   | 'update'
-  | 'blocked'
-  | 'remote-waiting'
-  | 'remote-active'
-  | 'remote-declined'
-  | 'remote-unavailable';
+  | 'blocked';
 
 /** The card the instance writes into the chat when an Agent asks for a tab (like the Health request
  *  card): one per request, it follows the request and then the lease to its end. Its expiry is the
@@ -691,23 +723,16 @@ export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCar
     busy: { variant: 'warning', text: t('浏览器在用', 'Browser in use') },
     update: { variant: 'warning', text: t('需要更新', 'Update needed') },
     blocked: { variant: 'warning', text: t('被组织策略限制', 'Blocked by organization') },
-    'remote-waiting': { variant: 'info', text: t('等你在 iPhone 上批准', 'Waiting for your iPhone') },
-    'remote-active': { variant: 'success', text: t('远程使用中', 'In use remotely') },
-    'remote-declined': { variant: 'secondary', text: t('已拒绝', 'Declined') },
-    'remote-unavailable': { variant: 'warning', text: t('现在不能远程交出', 'Remote hand-over unavailable') },
   };
-  const site = request.site ?? 'billing.example.test';
   const main: Partial<Record<TabCardState, string>> = {
     active: tabsText(t, proto.tabs),
     ended: tabsText(t, proto.tabs),
     'no-browser': t('还没有连接浏览器', 'No browser connected'),
-    'remote-waiting': t(`${BROWSER} · 新标签页`, `${BROWSER} · new tabs`),
-    'remote-active': t(`${site} · 新标签组`, `${site} · new tab group`),
   };
   const note: Record<TabCardState, ReactNode> = {
     waiting: t(`在 Chrome 打开要交出的标签页，点 Avibe 扩展图标，选「交出这个标签页」。${request.expiresAt} 前有效。`, `In Chrome, open the tab to hand over, click the Avibe extension icon, and choose “Hand over this tab”. Valid until ${request.expiresAt}.`),
     expiring: <span className="font-medium text-gold-ink">{t(`还剩 ${request.expiringIn ?? 1} 分钟：${request.expiresAt} 前没有交出，请求就过期。`, `${request.expiringIn ?? 1} min left: the request expires at ${request.expiresAt} unless you hand over a tab.`)}</span>,
-    active: t(`11:02 交出 · 最多还剩 ${proto.minutesLeft} 分钟 · 闲置 10 分钟或这一轮工作结束会更早收回`, `Handed over at 11:02 · up to ${proto.minutesLeft} minutes left · ends sooner after 10 idle minutes or when this run of work ends`),
+    active: t('11:02 交出 · 不限时 · Agent 做完会交还，你随时可以收回', 'Handed over at 11:02 · no time limit · the Agent hands it back when done; take it back any time'),
     ended: t(`${reason.short} · 11:02–11:31 · 14 步`, `${reason.short} · 11:02–11:31 · 14 steps`),
     cancelled: t('请求已取消，什么也没交出。之后在 Chrome 里点这个请求不会生效。', 'The request was cancelled and nothing was handed over. Clicking it in Chrome afterwards has no effect.'),
     declined: t('你在 Chrome 里拒绝了这次请求。', 'You declined this request in Chrome.'),
@@ -717,24 +742,18 @@ export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCar
     busy: t('另一个会话正在用这个浏览器。那边收回后，你才能在 Chrome 里交出。', 'Another chat is using this browser. You can hand over a tab once that one is taken back.'),
     update: t('那台电脑上的 Avibe 扩展版本太旧，在 Chrome 里更新扩展后再试。', 'The Avibe extension on that computer is too old. Update it in Chrome, then try again.'),
     blocked: t('那台电脑的 Chrome 由组织管理，策略不允许扩展使用调试权限。', 'Chrome on that computer is managed, and its policy does not allow the debugger permission.'),
-    'remote-waiting': t(`Agent 想在那台电脑的 Chrome 里新开标签页，去 ${site}。在 Avibe iPhone App 里用 Face ID 批准；你已经打开的标签页不会交出。${request.expiresAt} 前有效。`, `The Agent wants to open new tabs in Chrome on that computer, going to ${site}. Approve it with Face ID in the Avibe iPhone App; tabs you already have open are not handed over. Valid until ${request.expiresAt}.`),
-    'remote-active': t('11:02 在 iPhone 上批准 · 不限时，Agent 做完会交还 · 可在 iPhone 或 Chrome 收回', 'Approved on iPhone at 11:02 · no time limit; the Agent hands it back when done · take it back on the iPhone or in Chrome'),
-    'remote-declined': t('你在 iPhone 上拒绝了这次请求。', 'You declined this request on your iPhone.'),
-    'remote-unavailable': t('Chrome · MacBook Pro 现在不在线：Chrome 没打开、扩展没连上，或电脑在睡眠。远程交出不排队，等它在线后 Agent 再请求。', 'Chrome · MacBook Pro is not online: Chrome is closed, the extension is not connected, or the computer is asleep. A remote request does not wait in line; the Agent asks again once it is online.'),
   };
   const action: Partial<Record<TabCardState, ReactNode>> = {
     waiting: <Button size="compact" variant="ghost" onClick={proto.on('cancel-request', request.id)}>{t('取消请求', 'Cancel request')}</Button>,
     expiring: <Button size="compact" variant="ghost" onClick={proto.on('cancel-request', request.id)}>{t('取消请求', 'Cancel request')}</Button>,
     active: <Button size="compact" variant="outline" onClick={proto.on('take-back-chat', request.id)}><Undo2 />{t('收回', 'Take back')}</Button>,
     'no-browser': <Button size="compact" variant="outline-cyan" onClick={proto.on('get-extension')}>{t('获取 Avibe 扩展', 'Get the Avibe extension')}</Button>,
-    'remote-waiting': <Button size="compact" variant="ghost" onClick={proto.on('cancel-request', request.id)}>{t('取消请求', 'Cancel request')}</Button>,
-    'remote-active': <Button size="compact" variant="outline" onClick={proto.on('take-back-chat', request.id)}><Undo2 />{t('收回', 'Take back')}</Button>,
   };
-  const live = state === 'waiting' || state === 'expiring' || state === 'active' || state === 'remote-waiting' || state === 'remote-active';
+  const live = state === 'waiting' || state === 'expiring' || state === 'active';
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
       <div className={cn('flex size-9 shrink-0 items-center justify-center rounded-lg', live ? 'bg-cyan-soft text-cyan-ink' : 'bg-field text-muted')}>
-        {state === 'offline' || state === 'remote-unavailable' ? <WifiOff className="size-4" /> : state.startsWith('remote') ? <Smartphone className="size-4" /> : state === 'blocked' ? <ShieldAlert className="size-4" /> : <AppWindow className="size-4" />}
+        {state === 'offline' ? <WifiOff className="size-4" /> : state === 'blocked' ? <ShieldAlert className="size-4" /> : <AppWindow className="size-4" />}
       </div>
       <div className="flex min-w-0 flex-1 basis-(--health-card-copy-basis) flex-col gap-0.5">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -743,8 +762,57 @@ export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCar
         </div>
         <span className="text-health-metric font-semibold text-foreground">{main[state] ?? BROWSER}</span>
         <span className="text-xs leading-5 text-muted">{note[state]}</span>
+        {(state === 'waiting' || state === 'expiring') && (
+          <span className="text-xs leading-5 text-muted">
+            {t('不在电脑前？', 'Away from the computer? ')}
+            <button type="button" className="font-medium text-primary-ink underline-offset-4 hover:underline" onClick={proto.on('open-direct-setting')}>{t('也可以打开直接使用', 'You can turn on direct use')}</button>
+            {t('，Agent 会自己新开标签页。', ', and the Agent opens its own tabs.')}
+          </span>
+        )}
       </div>
       {action[state]}
+    </div>
+  );
+}
+
+export type OtherTriggerState = 'ask' | 'allowed' | 'ended' | 'declined';
+
+/** Direct use for a run someone else started (owner, 2026-12-10 15:28): the Agent stops before opening
+ *  anything and the instance asks you in the chat, for this run only. Same shell as the request card. */
+export function OtherTriggerCard({ state, request = DIRECT_OTHER }: { state: OtherTriggerState; request?: TabRequest }) {
+  const t = useDraft();
+  const proto = usePrototype();
+  const who = request.triggeredBy ? t(request.triggeredBy.zh, request.triggeredBy.en) : '';
+  const badge = {
+    ask: { variant: 'warning' as const, text: t('需要你确认', 'Needs your OK') },
+    allowed: { variant: 'success' as const, text: t('已允许这一轮', 'Allowed for this run') },
+    ended: { variant: 'secondary' as const, text: t('已收回', 'Taken back') },
+    declined: { variant: 'secondary' as const, text: t('没有允许', 'Not allowed') },
+  }[state];
+  const note = {
+    ask: t(`这一轮是 ${who} 在群里发的消息触发的，不是你本人，所以先问你。允许后只用于这一轮（含已登记的续接）：Agent 新开 Avibe 标签组打开 ${request.site}，做完自动交还。`, `${who} started this run with a message in the group, not you, so you are asked first. If you allow it, it covers this run only (with its registered continuations): the Agent opens ${request.site} in a new Avibe group and hands it back when the run ends.`),
+    allowed: t(`你允许了 ${who} 触发的这一轮 · 11:02 起 · 不限时，做完自动交还，你随时可以收回`, `You allowed this run started by ${who} · since 11:02 · no time limit; handed back when it ends, take it back any time`),
+    ended: t(`${endReasonCopy(t)[proto.endReason ?? 4].short} · 只用于 ${who} 触发的这一轮`, `${endReasonCopy(t)[proto.endReason ?? 4].short} · for this run started by ${who} only`),
+    declined: t('你没有允许，Agent 没有使用浏览器。', 'You did not allow it; the Agent did not use the browser.'),
+  }[state];
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
+      <div className={cn('flex size-9 shrink-0 items-center justify-center rounded-lg', state === 'declined' || state === 'ended' ? 'bg-field text-muted' : 'bg-gold-soft text-gold-ink')}><Zap className="size-4" /></div>
+      <div className="flex min-w-0 flex-1 basis-(--health-card-copy-basis) flex-col gap-0.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-muted">{t('直接使用浏览器', 'Direct browser use')}</span>
+          <Badge variant={badge.variant}>{badge.text}</Badge>
+        </div>
+        <span className="text-health-metric font-semibold text-foreground">{state === 'allowed' || state === 'ended' ? tabsText(t, proto.tabs) : BROWSER}</span>
+        <span className="text-xs leading-5 text-muted">{note}</span>
+      </div>
+      {state === 'ask' && (
+        <div className="flex gap-1.5">
+          <Button size="compact" variant="brand-gold" onClick={proto.on('allow-other', request.id)}>{t('允许这一轮', 'Allow this run')}</Button>
+          <Button size="compact" variant="ghost" onClick={proto.on('deny-other', request.id)}>{t('不允许', 'Don’t allow')}</Button>
+        </div>
+      )}
+      {state === 'allowed' && <Button size="compact" variant="outline" onClick={proto.on('take-back-chat', request.id)}><Undo2 />{t('收回', 'Take back')}</Button>}
     </div>
   );
 }
@@ -767,23 +835,20 @@ function MarkBadge({ mark }: { mark: Mark }) {
   return <span className={cn('inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-2xs font-medium', s.cls)}>{s.icon}{s.text}</span>;
 }
 
-type Step = { at: string; text: string; site?: string; marks?: Mark[]; kind?: 'step' | 'read' | 'turn' | 'download' | 'reply' | 'outcome'; tone?: 'ok' | 'fail' | 'unknown' };
+type Step = { at: string; text: string; site?: string; marks?: Mark[]; kind?: 'step' | 'read' | 'turn' | 'download' | 'reply' };
 
 function StepRow({ step }: { step: Step }) {
   return (
     <li className="flex items-start gap-3 px-3.5 py-2">
       <span className="w-10 shrink-0 pt-0.5 font-mono text-2xs text-muted">{step.at}</span>
-      <span className={cn('mt-0.5 shrink-0', step.kind === 'turn' ? 'text-cyan-ink' : step.tone === 'ok' ? 'text-mint-ink' : step.tone ? 'text-gold-ink' : 'text-muted')}>
+      <span className={cn('mt-0.5 shrink-0', step.kind === 'turn' ? 'text-cyan-ink' : 'text-muted')}>
         {step.kind === 'turn' ? <Hand className="size-3.5" />
           : step.kind === 'read' ? <Eye className="size-3.5" />
             : step.kind === 'download' ? <Download className="size-3.5" />
-              : step.tone === 'ok' ? <Check className="size-3.5" />
-                : step.tone === 'fail' ? <X className="size-3.5" />
-                  : step.tone === 'unknown' ? <CircleHelp className="size-3.5" />
-                    : <MousePointerClick className="size-3.5" />}
+              : <MousePointerClick className="size-3.5" />}
       </span>
       <div className="min-w-0 flex-1">
-        <div className={cn('text-xs leading-5 text-foreground', (step.kind === 'turn' || step.kind === 'outcome') && 'font-medium')}>{step.text}</div>
+        <div className={cn('text-xs leading-5 text-foreground', step.kind === 'turn' && 'font-medium')}>{step.text}</div>
         {step.site && (
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
             <span className="truncate font-mono text-2xs text-muted">{step.site}</span>
@@ -795,52 +860,25 @@ function StepRow({ step }: { step: Step }) {
   );
 }
 
-export type PaymentOutcome = 'success' | 'failure' | 'unknown';
-
-/** What the page showed after a submit you confirmed: the instance records the page, never a charge. */
-function paymentOutcomes(t: T): Record<PaymentOutcome, Step> {
-  return {
-    success: { at: '11:16', kind: 'outcome', tone: 'ok', text: t('页面显示：付款成功，订单 A-2291', 'The page showed: payment successful, order A-2291'), site: 'pay.example.test/receipt' },
-    failure: { at: '11:16', kind: 'outcome', tone: 'fail', text: t('页面显示：付款失败，卡被拒绝。没有再试。', 'The page showed: payment failed, card declined. Not tried again.'), site: 'pay.example.test/checkout' },
-    unknown: { at: '11:16', kind: 'outcome', tone: 'unknown', text: t('结果不明：提交后连接断了，没看到页面结果。不会自动重试；请到 billing.example.test 查看。', 'Result unknown: the connection dropped after submitting, before the page showed a result. Not retried; check billing.example.test.'), site: 'pay.example.test/checkout' },
-  };
-}
-
-/** The other ways the confirmed submit can end, as the record's last row would read. */
-export function PaymentOutcomes() {
-  const t = useDraft();
-  const outcomes = paymentOutcomes(t);
-  return (
-    <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
-      <div className="border-b border-border px-3.5 py-2 text-xs text-muted">{t('同一份记录的最后一行，另外两种情况', 'The same record’s last row, in the other two cases')}</div>
-      <ol className="divide-y divide-border">
-        <StepRow step={outcomes.failure} />
-        <StepRow step={outcomes.unknown} />
-      </ol>
-    </div>
-  );
-}
-
 /** The steps of one hand-over, as the instance recorded them (the Agent cannot write these). One
  *  record per lease, in the order things happened: a reply of yours in the chat starts a new segment
  *  of the same record, never a new lease or a second count. */
-export function BrowserStepsRecord({ variant = 'steps', count, outcome = 'success' }: {
+export function BrowserStepsRecord({ variant = 'steps', count, direct = false }: {
   /** `lease`: one hand-over that downloads the invoice and then, after your reply, goes on to pay. */
   variant?: 'steps' | 'payment' | 'lease';
   /** Only the first `count` rows, as they arrive. */
   count?: number;
-  /** For `payment`: what the page showed after the confirmed submit. */
-  outcome?: PaymentOutcome;
+  /** The Agent opened its own group under "Let Agents use this browser directly". */
+  direct?: boolean;
 }) {
   const t = useDraft();
-  const outcomeStep = paymentOutcomes(t);
   const payment: Step[] = [
     { at: '11:12', text: t('打开', 'Opened'), site: 'billing.example.test/plan' },
     { at: '11:12', text: t('点击「升级到年付」', 'Clicked “Switch to yearly”'), site: 'billing.example.test/plan' },
     { at: '11:13', text: t('打开结账页，没有提交', 'Opened checkout, nothing submitted'), site: 'pay.example.test/checkout', marks: ['payment', 'firstVisit'] },
-    { at: '11:15', kind: 'reply', text: t('你回复「确认付款」：¥12,960 · 尾号 4242 · Example Cloud', 'You replied “confirm payment”: ¥12,960 · card 4242 · Example Cloud') },
-    { at: '11:15', text: t('点击「确认付款」：已提交，金额和收款方与确认时一致', 'Clicked “Confirm payment”: submitted, amount and payee as confirmed'), site: 'pay.example.test/checkout', marks: ['payment'] },
-    outcomeStep[outcome],
+    { at: '11:13', text: t('停下：付款要你来完成，结账页留着', 'Stopped: the payment is yours to finish; checkout is left open'), site: 'pay.example.test/checkout', kind: 'turn' },
+    { at: '11:16', kind: 'reply', text: t('你回复「付好了」', 'You replied “paid”') },
+    { at: '11:16', text: t('读取页面：显示付款成功，订单 A-2291', 'Read the page: payment successful, order A-2291'), site: 'pay.example.test/receipt', kind: 'read' },
   ];
   const invoice: Step[] = [
     { at: '11:02', text: t('读取页面', 'Read the page'), site: 'billing.example.test/invoices', kind: 'read' },
@@ -853,7 +891,7 @@ export function BrowserStepsRecord({ variant = 'steps', count, outcome = 'succes
   const yearly: Step = { at: '11:08', kind: 'reply', text: t('你回复「顺便改成年付」', 'You replied “switch to yearly while you are there”') };
   const steps = variant === 'payment' ? payment : variant === 'lease' ? [...invoice, yearly, ...payment] : invoice;
   const shown = steps.slice(0, count ?? steps.length);
-  const isStep = (step: Step) => step.kind !== 'reply' && step.kind !== 'outcome';
+  const isStep = (step: Step) => step.kind !== 'reply';
   const counted = shown.filter(isStep).length;
   const total = steps.filter(isStep).length;
   return (
@@ -862,6 +900,7 @@ export function BrowserStepsRecord({ variant = 'steps', count, outcome = 'succes
         <AppWindow className="size-3.5 shrink-0" />
         <span className="truncate font-medium text-foreground">{BROWSER}</span>
         <span className="shrink-0">· {t('Avibe 记录', 'Recorded by Avibe')}</span>
+        {direct && <Badge variant="warning"><Zap className="size-3" />{t('直接使用', 'Direct use')}</Badge>}
         <span className="ml-auto shrink-0">{count === undefined ? t(`${total} 步 · 全部`, `${total} steps · All`) : t(`${counted} 步`, `${counted} steps`)}</span>
       </div>
       <ol className="divide-y divide-border">
@@ -873,8 +912,8 @@ export function BrowserStepsRecord({ variant = 'steps', count, outcome = 'succes
           </li>
         ) : <StepRow key={index} step={step} />)}
       </ol>
-      {variant !== 'steps' && steps.slice(0, count ?? steps.length).some((step) => step.kind === 'outcome') && (
-        <div className="border-t border-border px-3.5 py-2 text-2xs leading-4 text-muted">{t('已提交不等于已扣款：Avibe 只记下页面显示的结果，以商家和银行的记录为准。', 'Submitted is not charged: Avibe records only what the page showed; the merchant’s and bank’s records decide.')}</div>
+      {variant !== 'steps' && shown.some((step) => step.kind === 'reply' && step.at === '11:16') && (
+        <div className="border-t border-border px-3.5 py-2 text-2xs leading-4 text-muted">{t('付款是你自己完成的，Agent 没有提交。扣款以商家和银行的记录为准。', 'You made the payment yourself; the Agent submitted nothing. The merchant’s and bank’s records decide whether it was charged.')}</div>
       )}
     </div>
   );
@@ -882,31 +921,40 @@ export function BrowserStepsRecord({ variant = 'steps', count, outcome = 'succes
 
 /** The system row that closes a lease in the chat, written by the instance from the same end event
  *  that turns the card to “Taken back”. */
-export function LeaseEndRecord() {
+export function LeaseEndRecord({ reason: index, steps = 14, from = '11:02', to = '11:31' }: { reason?: number; steps?: number; from?: string; to?: string }) {
   const t = useDraft();
   const proto = usePrototype();
-  const reason = endReasonCopy(t)[proto.endReason ?? 0];
+  const reason = endReasonCopy(t)[index ?? proto.endReason ?? 0];
   return (
     <div className="flex items-start gap-3 px-1 text-xs leading-5 text-muted">
       <span className="mt-0.5 shrink-0">{reason.icon}</span>
       <div className="min-w-0 flex-1">
         <span className="text-foreground">{reason.chat}</span>
-        <span className="ml-1.5">{t('11:02–11:31 · 14 步', '11:02–11:31 · 14 steps')}</span>
+        <span className="ml-1.5">{t(`${from}–${to} · ${steps} 步`, `${from}–${to} · ${steps} steps`)}</span>
       </div>
-      <span className="shrink-0 font-mono text-2xs">11:31</span>
+      <span className="shrink-0 font-mono text-2xs">{to}</span>
     </div>
   );
 }
 
 /** The Agent stopped at a sign-in, two-step check, or CAPTCHA: the instance tells you, not the Agent. */
-export function YourTurnRecord() {
+export function YourTurnRecord({ kind = 'verify' }: { kind?: 'verify' | 'payment' }) {
   const t = useDraft();
   return (
     <div className="flex items-start gap-3 rounded-xl border border-cyan/40 bg-cyan-soft px-3.5 py-3">
       <Hand className="mt-0.5 size-4 shrink-0 text-cyan-ink" />
       <div className="min-w-0 flex-1 text-xs leading-5">
-        <div className="font-medium text-foreground">{t('轮到你：accounts.example.test 要两步验证', 'Your turn: accounts.example.test asks for two-step verification')}</div>
-        <div className="text-muted">{t('在 Chrome 的弹出窗口里自己完成，然后在这里回复，Agent 再继续。Agent 不输入密码、验证码或人机验证。', 'Finish it yourself in the pop-up in Chrome, then reply here and the Agent goes on. Agents never enter passwords, codes, or CAPTCHAs.')}</div>
+        {kind === 'payment' ? (
+          <>
+            <div className="font-medium text-foreground">{t('需要你来完成：pay.example.test 的付款（¥12,960）', 'Yours to finish: the payment on pay.example.test (¥12,960)')}</div>
+            <div className="text-muted">{t('结账页留在 Chrome 的 Avibe 标签组里。付款、改密码和两步验证必须你在场，Agent 不会提交。付好后在这里回复，Agent 再继续。', 'Checkout is left open in Chrome’s Avibe group. Payments, password changes, and two-step verification need you there; the Agent never submits them. Reply here when done and the Agent goes on.')}</div>
+          </>
+        ) : (
+          <>
+            <div className="font-medium text-foreground">{t('轮到你：accounts.example.test 要两步验证', 'Your turn: accounts.example.test asks for two-step verification')}</div>
+            <div className="text-muted">{t('在 Chrome 的弹出窗口里自己完成，然后在这里回复，Agent 再继续。Agent 不输入密码、验证码或人机验证。', 'Finish it yourself in the pop-up in Chrome, then reply here and the Agent goes on. Agents never enter passwords, codes, or CAPTCHAs.')}</div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -926,21 +974,19 @@ export function DownloadRecord() {
   );
 }
 
-/** The live lease above the composer while this chat holds the browser. The time is its own element
- *  so a narrow chat truncates the browser's name, never the time left. */
-export function LeaseBar({ ending }: { ending?: 'idle' | 'max' }) {
+/** The live hand-over above the composer while this chat holds the browser. No time limit (owner,
+ *  2026-12-10 15:12): it ends when the Agent finishes or someone takes it back. */
+export function LeaseBar({ direct = false }: { direct?: boolean }) {
   const t = useDraft();
   const proto = usePrototype();
   const count = proto.tabs?.length ?? 2;
-  const soon = ending ?? proto.ending;
   return (
-    <div className={cn('flex items-center gap-3 rounded-xl border px-3.5 py-2', soon ? 'border-gold/40 bg-gold-soft' : 'border-cyan/40 bg-cyan-soft')}>
+    <div className={cn('flex items-center gap-3 rounded-xl border px-3.5 py-2', direct ? 'border-gold/40 bg-gold-soft' : 'border-cyan/40 bg-cyan-soft')}>
       <StatusDot tone="running" />
       <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-        {t(`正在使用 ${BROWSER} · ${count} 个标签页`, `Using ${BROWSER} · ${count} ${count === 1 ? 'tab' : 'tabs'}`)}
-      </span>
-      <span className={cn('shrink-0 text-xs font-medium', soon ? 'text-gold-ink' : 'text-foreground')}>
-        {soon === 'max' ? t('1 分钟后收回 · 满 60 分钟', 'Ends in 1 min · 60 min reached') : soon === 'idle' ? t('1 分钟后收回 · 闲置', 'Ends in 1 min · idle') : t(`最多 ${proto.minutesLeft} 分钟`, `Up to ${proto.minutesLeft} min`)}
+        {direct
+          ? t(`直接使用 ${BROWSER} · ${count} 个标签页`, `Using ${BROWSER} directly · ${count} ${count === 1 ? 'tab' : 'tabs'}`)
+          : t(`正在使用 ${BROWSER} · ${count} 个标签页`, `Using ${BROWSER} · ${count} ${count === 1 ? 'tab' : 'tabs'}`)}
       </span>
       <Button size="2xs" variant="outline" onClick={proto.on('take-back-chat', proto.active.id)}><Undo2 />{t('收回', 'Take back')}</Button>
     </div>
@@ -964,7 +1010,7 @@ export function EndReasons() {
       {reasons.map((reason, index) => (
         <div key={index} className="grid grid-cols-[2rem_1fr_1.5fr] items-start gap-3 border-b border-border px-3.5 py-2.5 text-xs leading-5 last:border-b-0">
           <span className="mt-0.5 text-muted">{reason.icon}</span>
-          <span className="text-foreground">{reason.popup}{reason.only && <span className="mt-0.5 block text-2xs text-muted">{reason.only === 'local' ? t('只用于在电脑前交出', 'Hand-over at the computer only') : t('只用于远程交出', 'Remote hand-over only')}</span>}</span>
+          <span className="text-foreground">{reason.popup}{reason.only && <span className="mt-0.5 block text-2xs text-muted">{t('只用于直接使用', 'Direct use only')}</span>}</span>
           <span className="text-muted">{reason.chat}<span className="mt-0.5 block text-2xs">{t(`卡片：${reason.short}`, `Card: ${reason.short}`)}</span></span>
         </div>
       ))}
@@ -979,7 +1025,7 @@ export function EndReasons() {
 /** The browser's detail as Settings › Devices would show it on one instance, drawn as the shipped
  *  DeviceDetail dialog's body (same spacing and type) with the two parts it lacks: the "Browser tabs"
  *  capability with the hand-over in progress and Take back, and Remove scoped to this instance. */
-export function BrowserDeviceDetail({ inUse = true }: { inUse?: boolean }) {
+export function BrowserDeviceDetail({ inUse = true, direct = false }: { inUse?: boolean; direct?: boolean }) {
   const t = useDraft();
   return (
     <div className="w-full max-w-md overflow-hidden rounded-xl border border-edge bg-background shadow-elevation-2">
@@ -1003,11 +1049,25 @@ export function BrowserDeviceDetail({ inUse = true }: { inUse?: boolean }) {
               <div className="text-[13px] font-medium text-foreground">{t('浏览器标签页', 'Browser tabs')}</div>
               <div className="text-[11px] leading-relaxed text-muted">
                 {inUse
-                  ? t('「整理 11 月报销」· Vibey 正在使用 · 2 个标签页 · 最多还剩 41 分钟', '“November expenses” · Vibey is using it · 2 tabs · up to 41 min left')
+                  ? t('「整理 11 月报销」· Vibey 正在使用 · 2 个标签页', '“November expenses” · Vibey is using it · 2 tabs')
                   : t('Agent 请求后，你在 Chrome 里交出标签页才会使用', 'Used only after an Agent asks and you hand over a tab in Chrome')}
               </div>
             </div>
             {inUse ? <Button size="compact" variant="outline"><Undo2 />{t('收回', 'Take back')}</Button> : <span className="shrink-0 text-[12px] text-muted">{t('空闲', 'Idle')}</span>}
+          </div>
+        </div>
+        <div className="px-6 py-2.5">
+          <div className="flex items-center gap-3">
+            <Zap className={cn('size-4 shrink-0', direct ? 'text-gold-ink' : 'text-muted')} />
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-medium text-foreground">{t('允许 Agent 直接使用', 'Let Agents use it directly')}</div>
+              <div className="text-[11px] leading-relaxed text-muted">
+                {direct
+                  ? t('Agent 会以你的登录身份，自己新开标签组去做；付款、改密码、两步验证会停下等你。', 'Agents open their own tab group and act with your sign-ins; they stop for payments, password changes, and two-step verification.')
+                  : t('关闭：Agent 只能请你交出已打开的标签页。', 'Off: Agents can only ask you to hand over a tab you have open.')}
+              </div>
+            </div>
+            <ToggleSwitch enabled={direct} onClick={() => undefined} label={t('允许 Agent 直接使用', 'Let Agents use it directly')} />
           </div>
         </div>
         <div className="h-2" />
@@ -1022,57 +1082,33 @@ export function BrowserDeviceDetail({ inUse = true }: { inUse?: boolean }) {
   );
 }
 
-/* ------------------------------------------------------------------ */
-/* iPhone: approving a remote hand-over                                */
-/* ------------------------------------------------------------------ */
-
-export type RemoteApprovalState = 'approve' | 'active' | 'ended';
-
-/** The card the iPhone App shows for a remote hand-over (owner, 2026-12-10 15:09), drawn like the
- *  shipped Health request card. Approve opens the system's Face ID prompt; nothing is handed over
- *  without it. It covers only tabs the extension opens for the Agent in a new group. */
-export function RemoteApprovalCard({ state, request = REQUEST_REMOTE }: { state: RemoteApprovalState; request?: TabRequest }) {
+/** The last row of Settings › Computer Use when Chrome with the extension runs on this same Mac
+ *  (owner, 2026-12-10 15:20): a link to the browser's detail, never a second switch. */
+export function ComputerUseBrowserLink({ direct }: { direct: boolean }) {
   const t = useDraft();
-  const proto = usePrototype();
-  const reason = endReasonCopy(t)[proto.endReason ?? 12];
-  const site = request.site ?? 'billing.example.test';
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
-      <div className="flex items-start gap-3">
-        <div className={cn('flex size-9 shrink-0 items-center justify-center rounded-lg', state === 'ended' ? 'bg-field text-muted' : 'bg-cyan-soft text-cyan-ink')}>
-          <AppWindow className="size-4" />
-        </div>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs text-muted">{t('远程交出浏览器', 'Remote browser hand-over')}</span>
-            {state === 'active' && <Badge variant="success">{t('使用中', 'In use')}</Badge>}
-            {state === 'ended' && <Badge variant="secondary">{t('已收回', 'Taken back')}</Badge>}
-          </div>
-          <span className="text-health-metric font-semibold text-foreground">{site}</span>
-          <span className="text-xs leading-5 text-muted">{t(`在 ${BROWSER} 新开标签页，可以用已登录状态`, `New tabs in ${BROWSER}, with your sign-ins`)}</span>
-        </div>
-      </div>
-      <dl className="grid grid-cols-[3.5rem_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-lg bg-field px-3 py-2 text-xs leading-5">
-        <dt className="text-muted">{t('实例', 'Instance')}</dt><dd className="truncate">{request.instance.name} · <span className="font-mono text-2xs text-muted">{hostOf(request.instance.origin)}</span></dd>
-        <dt className="text-muted">{t('会话', 'Chat')}</dt><dd className="truncate">{say(t, request.session)}</dd>
-        <dt className="text-muted">Agent</dt><dd className="truncate">{request.agent}</dd>
-      </dl>
-      {state === 'approve' && (
-        <>
-          <p className="text-xs leading-5 text-muted">{t('只开一个新的 Avibe 标签组，你已经打开的标签页不会交出。不限时：Agent 做完、你收回或浏览器断开时结束。付款、发送、删除、改密码或两步验证设置前，Agent 先在会话里问你。', 'Only a new Avibe tab group is opened; tabs you already have open are not handed over. No time limit: it ends when the Agent finishes, you take it back, or the browser disconnects. The Agent asks in the chat before paying, sending, deleting, or changing a password or two-step settings.')}</p>
-          <div className="flex gap-2">
-            <Button size="sm" className="flex-1" onClick={proto.on('approve-remote', request.id)}><ScanFace />{t('用 Face ID 批准', 'Approve with Face ID')}</Button>
-            <Button size="sm" variant="ghost" onClick={proto.on('decline-remote', request.id)}>{t('拒绝', 'Decline')}</Button>
-          </div>
-        </>
-      )}
-      {state === 'active' && (
-        <div className="flex items-center gap-3">
-          <span className="min-w-0 flex-1 text-xs leading-5 text-muted">{t('11:02 起 · 不限时 · Chrome 顶部显示调试提示', 'Since 11:02 · no time limit · Chrome shows its debugging bar')}</span>
-          <Button size="sm" variant="outline" className="shrink-0" onClick={proto.on('take-back-iphone', request.id)}><Undo2 />{t('收回', 'Take back')}</Button>
-        </div>
-      )}
-      {state === 'ended' && <span className="text-xs leading-5 text-muted">{t(`${reason.short} · 11:02–11:40 · 9 步`, `${reason.short} · 11:02–11:40 · 9 steps`)}</span>}
+    <button type="button" className="flex w-full items-center gap-3 rounded-xl border border-edge bg-surface px-5 py-3 text-left text-[13px] text-foreground hover:bg-field/60">
+      <Globe className="size-4 shrink-0 text-muted" />
+      <span className="min-w-0 flex-1">
+        {t('这台电脑上的 Chrome：', 'Chrome on this computer: ')}
+        <span className={direct ? 'font-medium text-gold-ink' : 'text-muted'}>{direct ? t('已允许直接使用', 'direct use allowed') : t('未允许直接使用', 'direct use not allowed')}</span>
+      </span>
+      <ArrowRight className="size-4 shrink-0 text-muted" />
+    </button>
+  );
+}
+
+/** Chrome's toolbar icon (decided 2026-12-10 15:18): one dot while a request can be answered here;
+ *  no count, instance, or chat, and no system notification. */
+export function ToolbarIcon({ dot }: { dot: boolean }) {
+  const t = useDraft();
+  return (
+    <div className="flex items-center gap-2 rounded-full bg-field px-3 py-1.5">
+      <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">https://billing.example.test/invoices</span>
+      <span className="relative rounded-md p-1" aria-label={dot ? t('Avibe：有请求可以回应', 'Avibe: a request can be answered') : 'Avibe'}>
+        <img src={logo} alt="" className="size-5 rounded" />
+        {dot && <span className="absolute right-0.5 top-0.5 size-2 rounded-full bg-cyan ring-2 ring-field" />}
+      </span>
     </div>
   );
 }

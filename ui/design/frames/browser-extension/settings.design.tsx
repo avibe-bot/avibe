@@ -8,7 +8,7 @@ import { frames, type FrameSpec } from '../../frame';
 import { DevicesPageView, type DevicesPageViewProps } from '@/components/devices/DevicesPageView';
 import type { Device, DeviceActivity, Reach } from '@/components/devices/types';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
-import { BrowserDeviceDetail } from '../../kit/browser-extension';
+import { BrowserDeviceDetail, ComputerUseBrowserLink } from '../../kit/browser-extension';
 import { workbenchFixtures } from '../workbench/fixtures';
 
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
@@ -55,15 +55,29 @@ const designFrames = frames([
   frame('detail', '设置 › 设备 · 浏览器详情（已上线的详情页，只换数据）', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity, detail: 'chrome-ext' }),
   {
     name: 'detail-additions',
-    title: '设置 › 设备 · 浏览器详情要补的两处（草稿）：「浏览器标签页」能力与收回；「移除」只断开这个实例',
+    title: '设置 › 设备 · 浏览器详情要补的（草稿）：「浏览器标签页」能力与收回；「允许 Agent 直接使用」开关（和插件里是同一个）；「移除」只断开这个实例',
     width: 960,
-    height: 480,
+    height: 470,
     status: 'proposed',
     fixtures: workbenchFixtures(),
     render: () => (
       <div className="flex items-start gap-6 p-6">
-        <BrowserDeviceDetail />
+        <BrowserDeviceDetail direct />
         <BrowserDeviceDetail inUse={false} />
+      </div>
+    ),
+  },
+  {
+    name: 'computer-use-link',
+    title: '设置 › 电脑操作 · 页面底部加一行（Chrome 在运行实例的这台 Mac 上时）：只是跳到浏览器详情，开关不在这里',
+    width: 808,
+    height: 170,
+    status: 'proposed',
+    fixtures: workbenchFixtures(),
+    render: () => (
+      <div className="flex flex-col gap-3 p-6">
+        <ComputerUseBrowserLink direct />
+        <ComputerUseBrowserLink direct={false} />
       </div>
     ),
   },
