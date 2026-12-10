@@ -8,7 +8,7 @@ import { DesktopWindowChrome } from './DesktopWindowChrome';
 import { desktopDragRegion, isNativeAppWindow } from '../lib/desktopShell';
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, Settings } from 'lucide-react';
+import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
@@ -38,9 +38,12 @@ import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
+import { Button } from './ui/button';
 import { SidebarResizer } from './SidebarResizer';
 import { AppsLauncher } from './AppsLauncher';
 import { ErrorBoundary } from './ui/error-boundary';
+import { isChunkLoadError } from '../lib/chunkLoadError';
+import { reportNativePageReloadReason } from '../lib/native';
 import { WindowManagerProvider } from '../context/WindowManagerProvider';
 import { DockProvider } from '../context/DockProvider';
 import { ShowPageDragProvider } from '../context/ShowPageDragProvider';
@@ -307,10 +310,57 @@ function EmptyWindowLayerShortcuts() {
   return null;
 }
 
+function WindowLayerLoadFailed({
+  error,
+  onRetry,
+}: {
+  error: unknown;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  const chunkLoadFailed = isChunkLoadError(error);
+  const handleReload = () => {
+    reportNativePageReloadReason('error_reload');
+    window.location.reload();
+  };
+  return (
+    <div
+      role="alert"
+      className="fixed bottom-4 right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] items-start gap-2.5 rounded-xl border border-gold/45 bg-popover p-3 shadow-elevation-2"
+    >
+      <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[13px] font-semibold text-foreground">
+          {t(chunkLoadFailed ? 'errorBoundary.chunkLoadTitle' : 'errorBoundary.title')}
+        </p>
+        <p className="mt-0.5 text-[12px] text-muted">
+          {t(chunkLoadFailed ? 'errorBoundary.chunkLoadBody' : 'errorBoundary.body')}
+        </p>
+        <div className="mt-2 flex items-center gap-2">
+          <Button type="button" size="sm" variant="brand" className="gap-1.5" onClick={onRetry}>
+            <RotateCcw className="size-3.5" />
+            {t('errorBoundary.retry')}
+          </Button>
+          <Button type="button" size="sm" variant="outline" className="gap-1.5" onClick={handleReload}>
+            <RotateCw className="size-3.5" />
+            {t('errorBoundary.reload')}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function WindowLayerSlot({ active, desktop }: { active: boolean; desktop: boolean }) {
   const hasWindows = useHasOpenWindows();
   const [mounted, setMounted] = useState(false);
-  if (desktop && hasWindows === true && !mounted) setMounted(true);
+  const [failed, setFailed] = useState(false);
+  if (failed && hasWindows === false) {
+    setMounted(false);
+    setFailed(false);
+  } else if (desktop && hasWindows === true && !mounted) {
+    setMounted(true);
+  }
 
   // Keep Alt/Option+1..9 Dock shortcuts live before the first window opens without
   // mounting WindowLayer on mobile or empty-window desktop sessions. Once mounted,
@@ -324,7 +374,26 @@ function WindowLayerSlot({ active, desktop }: { active: boolean; desktop: boolea
       inert={!active || undefined}
       aria-hidden={!active || undefined}
     >
-      <ErrorBoundary variant="inline" fallback={() => null}>
+      <ErrorBoundary
+        variant="inline"
+        onError={() => {
+          LazyWindowLayer.reset();
+          setFailed(true);
+        }}
+        fallback={({ error, reset }) => (
+          <>
+            {desktop && active && <EmptyWindowLayerShortcuts />}
+            <WindowLayerLoadFailed
+              error={error}
+              onRetry={() => {
+                LazyWindowLayer.reset();
+                setFailed(false);
+                reset();
+              }}
+            />
+          </>
+        )}
+      >
         <Suspense fallback={null}>
           <LazyWindowLayer active={active} />
         </Suspense>

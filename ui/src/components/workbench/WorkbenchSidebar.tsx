@@ -189,6 +189,10 @@ export const SessionRow: React.FC<{
   });
   const pinAction = actions.find((action) => action.id === 'pin');
   const archiveDialogOpen = isValidElement<{ open?: boolean }>(archiveDialog) && Boolean(archiveDialog.props.open);
+  const [menuMounted, setMenuMounted] = useState(false);
+  const [archiveDialogMounted, setArchiveDialogMounted] = useState(false);
+  if (menuOpen && !menuMounted) setMenuMounted(true);
+  if (archiveDialogOpen && !archiveDialogMounted) setArchiveDialogMounted(true);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
 
   useEffect(() => {
@@ -320,7 +324,7 @@ export const SessionRow: React.FC<{
           )}
         </div>
       </PopoverAnchor>
-      {canManageMetadata && menuOpen && (
+      {canManageMetadata && menuMounted && (
         <SessionActionMenuContent
           actions={actions}
           label={t('workbench.sessionActions')}
@@ -329,7 +333,7 @@ export const SessionRow: React.FC<{
         />
       )}
     </Popover>
-    {archiveDialogOpen && archiveDialog}
+    {archiveDialogMounted && archiveDialog}
     </>
   );
 });
@@ -480,8 +484,14 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
   const [renameDraft, setRenameDraft] = useState(project.display_name);
   const surfaceActiveRef = useLatestRef(useRouteSurfaceActive());
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuMounted, setMenuMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsMounted, setSettingsMounted] = useState(false);
   const [agentsMdOpen, setAgentsMdOpen] = useState(false);
+  const [agentsMdMounted, setAgentsMdMounted] = useState(false);
+  if (menuOpen && !menuMounted) setMenuMounted(true);
+  if (settingsOpen && !settingsMounted) setSettingsMounted(true);
+  if (agentsMdOpen && !agentsMdMounted) setAgentsMdMounted(true);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const openAgentsMd = useCallback(() => setAgentsMdOpen(true), []);
@@ -580,7 +590,7 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
                   <Ellipsis className="size-3" />
                 </button>
               </PopoverTrigger>
-              {menuOpen && (
+              {menuMounted && (
               <PopoverContent
                 align="end"
                 data-settings-interaction-owner="true"
@@ -689,7 +699,7 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
         />
       )}
 
-      {canManageProjects && settingsOpen && (
+      {canManageProjects && settingsMounted && (
         <ProjectSettingsDialog
           project={project}
           open={settingsOpen}
@@ -697,7 +707,7 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
           onEditAgentsMd={openAgentsMd}
         />
       )}
-      {canManageProjects && agentsMdOpen && (
+      {canManageProjects && agentsMdMounted && (
         <ProjectAgentsMdDialog
           project={project}
           open={agentsMdOpen}

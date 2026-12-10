@@ -8,7 +8,7 @@ import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { RouteSurfaceActiveContext } from '../lib/routeSurfaceActivity';
 import { saveWorkbenchWindows, WORKBENCH_WINDOWS_STORAGE_KEY } from '../lib/workbenchPersistence';
 import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
-import { useWindowManager, useWindowManagerActions, type WindowManagerValue } from './WindowManagerContext';
+import { useHasOpenWindows, useWindowManager, useWindowManagerActions, type WindowManagerValue } from './WindowManagerContext';
 import { WindowManagerProvider } from './WindowManagerProvider';
 
 describe('WindowManagerProvider focus ownership', () => {
@@ -473,6 +473,137 @@ describe('WindowManagerProvider selective geometry subscriptions', () => {
     expect(latestFocusedId).toBeNull();
     expect(actionsRenders).toBe(0);
     expect(launcherRenders).toBe(0);
+
+    view.unmount();
+  });
+
+  it('filters newly-forbidden windows synchronously on the very first commit of a role downgrade', () => {
+    const renderedAppIds = vi.fn();
+    const renderedHasWindows = vi.fn();
+    let driver: ReturnType<typeof useWindowManagerActions> | null = null;
+
+    const Driver = () => {
+      const actions = useWindowManagerActions();
+      useEffect(() => {
+        driver = actions;
+      }, [actions]);
+      return null;
+    };
+
+    const WindowObserver = () => {
+      const { windows } = useWindowManager();
+      const hasWindows = useHasOpenWindows();
+      // Record during render (before useLayoutEffect / useEffect) to prove no forbidden
+      // appId ever leaks even for a single commit on capability downgrade.
+      renderedAppIds(windows.map((w) => w.appId));
+      renderedHasWindows(hasWindows);
+      return null;
+    };
+
+    const allowAll = () => true;
+    const viewerOnly = (appId: string) => appId === 'showpage';
+
+    const view = render(
+      <WindowManagerProvider standalone isAppAllowed={allowAll}>
+        <Driver />
+        <WindowObserver />
+      </WindowManagerProvider>,
+    );
+
+    act(() => {
+      driver!.openApp('terminal');
+      driver!.openApp('files');
+    });
+    expect(renderedAppIds).toHaveBeenLastCalledWith(['terminal', 'files']);
+    expect(renderedHasWindows).toHaveBeenLastCalledWith(true);
+
+    renderedAppIds.mockClear();
+    renderedHasWindows.mockClear();
+
+    view.rerender(
+      <WindowManagerProvider standalone isAppAllowed={viewerOnly}>
+        <Driver />
+        <WindowObserver />
+      </WindowManagerProvider>,
+    );
+
+    expect(renderedAppIds).toHaveBeenCalled();
+    for (const [appIds] of renderedAppIds.mock.calls) {
+      expect(appIds).not.toContain('terminal');
+      expect(appIds).not.toContain('files');
+    }
+    expect(renderedHasWindows).toHaveBeenCalledWith(false);
+    expect(renderedHasWindows).not.toHaveBeenCalledWith(true);
+
+    view.unmount();
+  });
+
+  it('prunes window subscriptions when a conditional branch stops reading windows and keeps post-commit reads unsubscribed', () => {
+    const branchRender = vi.fn();
+    const handlerRender = vi.fn();
+    let driver: ReturnType<typeof useWindowManagerActions> | null = null;
+    let readInHandler: (() => number) | null = null;
+
+    const Driver = () => {
+      const actions = useWindowManagerActions();
+      useEffect(() => {
+        driver = actions;
+      }, [actions]);
+      return null;
+    };
+
+    const ConditionalReader = ({ showCount }: { showCount: boolean }) => {
+      branchRender();
+      const wm = useWindowManager();
+      return <span data-testid="count">{showCount ? wm.windows.length : 'hidden'}</span>;
+    };
+
+    const PostCommitReader = () => {
+      handlerRender();
+      const wm = useWindowManager();
+      useEffect(() => {
+        readInHandler = () => wm.windows.length;
+      }, [wm]);
+      return null;
+    };
+
+    const view = render(
+      <WindowManagerProvider standalone>
+        <Driver />
+        <ConditionalReader showCount />
+        <PostCommitReader />
+      </WindowManagerProvider>,
+    );
+
+    let winId = '';
+    act(() => {
+      winId = driver!.openApp('files');
+    });
+
+    // Post-commit read returns live state without subscribing PostCommitReader to setBounds.
+    expect(readInHandler!()).toBe(1);
+    handlerRender.mockClear();
+
+    // Stop reading wm.windows in ConditionalReader.
+    view.rerender(
+      <WindowManagerProvider standalone>
+        <Driver />
+        <ConditionalReader showCount={false} />
+        <PostCommitReader />
+      </WindowManagerProvider>,
+    );
+    branchRender.mockClear();
+    handlerRender.mockClear();
+
+    for (let step = 1; step <= 10; step += 1) {
+      act(() => {
+        driver!.setBounds(winId, { x: 200 + step * 5, y: 40 + step * 3 });
+      });
+    }
+
+    expect(branchRender).not.toHaveBeenCalled();
+    expect(handlerRender).not.toHaveBeenCalled();
+    expect(readInHandler!()).toBe(1);
 
     view.unmount();
   });

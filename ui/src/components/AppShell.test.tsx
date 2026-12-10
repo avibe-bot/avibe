@@ -178,10 +178,14 @@ vi.mock('./apps/MobileDockDrawer', () => ({
 }));
 // The native launch fallback reads the real window manager, which this suite replaces.
 vi.mock('./apps/NativeAppLaunchFallback', () => ({ NativeAppLaunchFallback: () => null }));
+const windowLayerMockState = vi.hoisted(() => ({ shouldThrow: false }));
 vi.mock('./apps/WindowLayer', () => ({
-  WindowLayer: ({ active }: { active: boolean }) => (
-    <div data-testid="window-layer" data-active={String(active)} />
-  ),
+  WindowLayer: ({ active }: { active: boolean }) => {
+    if (windowLayerMockState.shouldThrow) {
+      throw new TypeError('Failed to fetch dynamically imported module: WindowLayer.js');
+    }
+    return <div data-testid="window-layer" data-active={String(active)} />;
+  },
 }));
 vi.mock('./workbench/NewSessionSheet', () => ({
   NewSessionSheet: () => null,
@@ -1860,5 +1864,52 @@ it('isolates StatusContext updates to SidebarStatusFooter without re-rendering A
   } finally {
     status.state = 'ready';
     notifyStatus();
+  }
+});
+
+it('shows recoverable retry UI when WindowLayer fails to load and mounts it on retry', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  viewport.isDesktop = true;
+  windowLayerMockState.shouldThrow = true;
+  localStorage.setItem(
+    'avibe.workbench.windows.v1',
+    JSON.stringify({
+      version: 1,
+      windows: [
+        {
+          id: 'win-1',
+          appId: 'library',
+          bounds: { x: 100, y: 100, width: 500, height: 400 },
+          z: 1,
+          minimized: false,
+          maximized: false,
+        },
+      ],
+    }),
+  );
+
+  try {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('errorBoundary.chunkLoadTitle');
+
+    windowLayerMockState.shouldThrow = false;
+    await userEvent.click(screen.getByRole('button', { name: 'errorBoundary.retry' }));
+
+    expect(await screen.findByTestId('window-layer')).toBeTruthy();
+  } finally {
+    windowLayerMockState.shouldThrow = false;
+    localStorage.removeItem('avibe.workbench.windows.v1');
+    consoleError.mockRestore();
   }
 });

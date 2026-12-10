@@ -64,10 +64,15 @@ export const ProjectSettingsDialog: React.FC<ProjectSettingsDialogProps> = ({
   onClose,
   onEditAgentsMd,
 }) => {
-  if (!open) return null;
+  // Stay unmounted until first opened so closed project rows pay zero dialog/hook cost,
+  // then remain mounted so Radix <Presence> plays the M6 close animation on open: true -> false.
+  const [hasOpened, setHasOpened] = useState(open);
+  if (open && !hasOpened) setHasOpened(true);
+  if (!hasOpened) return null;
   return (
     <ProjectSettingsDialogInner
       project={project}
+      open={open}
       onClose={onClose}
       onEditAgentsMd={onEditAgentsMd}
     />
@@ -76,9 +81,10 @@ export const ProjectSettingsDialog: React.FC<ProjectSettingsDialogProps> = ({
 
 const ProjectSettingsDialogInner: React.FC<{
   project: WorkbenchProject;
+  open: boolean;
   onClose: () => void;
   onEditAgentsMd?: () => void;
-}> = ({ project, onClose, onEditAgentsMd }) => {
+}> = ({ project, open, onClose, onEditAgentsMd }) => {
   const { t } = useTranslation();
   const api = useApi();
   const { setProjectDefaultAgent, isSavingDefaultAgent, updateProjectDescription } = useWorkbenchProjectsActions();
@@ -88,9 +94,12 @@ const ProjectSettingsDialogInner: React.FC<{
   const canEditDefaultAgent = canManageProjects;
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
   const [agentsMdOpen, setAgentsMdOpen] = useState(false);
+  const [agentsMdMounted, setAgentsMdMounted] = useState(false);
+  if (agentsMdOpen && !agentsMdMounted) setAgentsMdMounted(true);
 
   // Agents feed the picker; fetch once per open (they rarely change).
   useEffect(() => {
+    if (!open) return;
     let cancelled = false;
     api
       .listVibeAgents({ includeDisabled: false, includeArchived: true })
@@ -103,7 +112,7 @@ const ProjectSettingsDialogInner: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, open]);
 
   // The cache (via the project prop) is the single source of truth for the
   // current default, so the picker reflects a save as soon as it lands.
@@ -132,7 +141,7 @@ const ProjectSettingsDialogInner: React.FC<{
 
   return (
     <>
-      <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
         <DialogContent keepOnOutsideClick className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t('projectSettings.title')}</DialogTitle>
@@ -152,7 +161,7 @@ const ProjectSettingsDialogInner: React.FC<{
             {/* 2. Short description, included in Bot Project catalogs. */}
             {canManageProjects ? (
               <ProjectDescriptionField
-                key={project.id}
+                key={`${project.id}:${open ? 'open' : 'closed'}`}
                 projectId={project.id}
                 description={project.description}
                 updateProjectDescription={updateProjectDescription}
@@ -214,8 +223,8 @@ const ProjectSettingsDialogInner: React.FC<{
       </Dialog>
 
       {/* Fallback host only when the caller did not supply a shared AGENTS.md opener. */}
-      {canEditAgentsMd && !onEditAgentsMd && agentsMdOpen ? (
-        <ProjectAgentsMdDialog project={project} open onClose={() => setAgentsMdOpen(false)} />
+      {canEditAgentsMd && !onEditAgentsMd && agentsMdMounted ? (
+        <ProjectAgentsMdDialog project={project} open={agentsMdOpen} onClose={() => setAgentsMdOpen(false)} />
       ) : null}
     </>
   );

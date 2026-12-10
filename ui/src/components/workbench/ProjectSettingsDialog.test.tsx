@@ -86,4 +86,33 @@ describe('ProjectSettingsDialog lazy mount and AGENTS.md delegation', () => {
     expect(onEditAgentsMd).toHaveBeenCalledTimes(1);
     expect(agentsMdSpy).not.toHaveBeenCalled();
   });
+
+  it('stays mounted after first open for close animation and refetches with a fresh draft on reopen', async () => {
+    const view = render(
+      <ProjectSettingsDialog project={{ ...project, description: 'Saved desc' }} open={false} onClose={vi.fn()} />,
+    );
+    expect(api.listVibeAgents).not.toHaveBeenCalled();
+
+    view.rerender(
+      <ProjectSettingsDialog project={{ ...project, description: 'Saved desc' }} open onClose={vi.fn()} />,
+    );
+    await waitFor(() => expect(api.listVibeAgents).toHaveBeenCalledTimes(1));
+
+    const input = screen.getByPlaceholderText('projectSettings.descriptionField.placeholder') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'Unsaved draft' } });
+    expect(input.value).toBe('Unsaved draft');
+
+    // Closing does not re-fetch; reopening re-fetches and resets the unsaved draft.
+    view.rerender(
+      <ProjectSettingsDialog project={{ ...project, description: 'Saved desc' }} open={false} onClose={vi.fn()} />,
+    );
+    expect(api.listVibeAgents).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      <ProjectSettingsDialog project={{ ...project, description: 'Saved desc' }} open onClose={vi.fn()} />,
+    );
+    await waitFor(() => expect(api.listVibeAgents).toHaveBeenCalledTimes(2));
+    const reopenedInput = screen.getByPlaceholderText('projectSettings.descriptionField.placeholder') as HTMLInputElement;
+    expect(reopenedInput.value).toBe('Saved desc');
+  });
 });

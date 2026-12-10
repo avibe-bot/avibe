@@ -16,9 +16,11 @@ import { DESKTOP_MEDIA_QUERY, isDesktopViewport } from '../lib/useIsDesktop';
 import {
   WindowManagerActionsContext,
   WindowManagerContext,
+  WindowManagerFilterContext,
   WindowManagerStoreContext,
   WindowLaunchLifetimeContext,
   createWindowManagerStore,
+  filterWindowManagerSnapshot,
   type WindowBounds,
   type WindowInstance,
   type WindowManagerActions,
@@ -491,32 +493,34 @@ export const WindowManagerProvider: React.FC<{
     });
   }, [store, visibleWindows, visibleFocusedId, gestureActive]);
 
-  // Keep WindowManagerContext referentially stable for direct `useContext` readers
-  // (ModelHubApp, StandaloneAppRoute) while exposing live enumerable getters for
-  // backwards compatibility.
+  // Keep WindowManagerContext referentially stable during high-frequency drags
+  // (only recomposing when actions or capability filter change) while exposing
+  // live capability-filtered getters for backwards compatibility.
   const value = useMemo<WindowManagerValue>(
     () => ({
       ...actions,
       get windows() {
-        return store.getSnapshot().windows;
+        return filterWindowManagerSnapshot(store.getSnapshot(), isAppAllowed).windows;
       },
       get focusedId() {
-        return store.getSnapshot().focusedId;
+        return filterWindowManagerSnapshot(store.getSnapshot(), isAppAllowed).focusedId;
       },
       get gestureActive() {
         return store.getSnapshot().gestureActive;
       },
     }),
-    [actions, store],
+    [actions, store, isAppAllowed],
   );
 
   return (
     <WindowLaunchLifetimeContext.Provider value={launchLifetime}>
       <WindowManagerActionsContext.Provider value={actions}>
         <WindowManagerStoreContext.Provider value={store}>
-          <WindowManagerContext.Provider value={value}>
-            {children}
-          </WindowManagerContext.Provider>
+          <WindowManagerFilterContext.Provider value={isAppAllowed}>
+            <WindowManagerContext.Provider value={value}>
+              {children}
+            </WindowManagerContext.Provider>
+          </WindowManagerFilterContext.Provider>
         </WindowManagerStoreContext.Provider>
       </WindowManagerActionsContext.Provider>
     </WindowLaunchLifetimeContext.Provider>

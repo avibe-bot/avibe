@@ -330,6 +330,10 @@ export const AgentGraphTab: React.FC = () => {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible' && dirtyWhileHidden) {
         dirtyWhileHidden = false;
+        if (coalesceTimer !== null) {
+          window.clearTimeout(coalesceTimer);
+          coalesceTimer = null;
+        }
         void fetchGraph(true);
       }
     };

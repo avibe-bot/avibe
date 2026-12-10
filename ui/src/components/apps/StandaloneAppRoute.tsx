@@ -7,7 +7,12 @@ import { useLocation, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { APP_REGISTRY, type AppId } from '../../apps/registry';
 import { appBodyParams, requestNativeWindowClose } from '../../apps/appLaunchProtocol';
-import { WindowManagerContext } from '../../context/WindowManagerContext';
+import {
+  WindowManagerActionsContext,
+  WindowManagerContext,
+  type WindowManagerActions,
+  type WindowManagerValue,
+} from '../../context/WindowManagerContext';
 import { useAppLaunchSnapshot } from '../../apps/useAppLaunchSnapshot';
 import { useStandaloneAppTab } from '../../context/StandaloneAppTabContext';
 import { AppsEditorPage } from '../workbench/AppsEditorPage';
@@ -45,15 +50,53 @@ export function StandaloneAppRoute({ appId, children }: { appId: AppId; children
 // unsaved-state question replaces the in-page confirm. Every other id, and every
 // surface that is not a native App window, keeps the in-page manager.
 function NativeWindowCloseScope({ windowId, children }: { windowId: string; children: ReactNode }) {
+  const actions = useContext(WindowManagerActionsContext);
   const manager = useContext(WindowManagerContext);
-  const value = useMemo(() => manager && isNativeAppWindow() ? {
-    ...manager,
-    confirmClose: (id: string) => id === windowId || manager.confirmClose(id),
+  const overriddenActions = useMemo<WindowManagerActions | null>(() => actions && isNativeAppWindow() ? {
+    ...actions,
+    confirmClose: (id: string) => id === windowId || actions.confirmClose(id),
     close: (id: string) => {
-      if (id !== windowId || !requestNativeWindowClose()) manager.close(id);
+      if (id !== windowId || !requestNativeWindowClose()) actions.close(id);
     },
-  } : manager, [manager, windowId]);
-  return <WindowManagerContext.Provider value={value}>{children}</WindowManagerContext.Provider>;
+  } : actions, [actions, windowId]);
+  const value = useMemo<WindowManagerValue | null>(() => {
+    if (!manager || !isNativeAppWindow()) return manager;
+    const base = overriddenActions ?? manager;
+    return {
+      announceForeground: base.announceForeground,
+      openApp: base.openApp,
+      close: (id: string) => {
+        if (id !== windowId || !requestNativeWindowClose()) manager.close(id);
+      },
+      focus: base.focus,
+      focusCanvas: base.focusCanvas,
+      minimize: base.minimize,
+      restore: base.restore,
+      toggleMaximize: base.toggleMaximize,
+      setBounds: base.setBounds,
+      setTitle: base.setTitle,
+      setParams: base.setParams,
+      setCloseGuard: base.setCloseGuard,
+      setStateProvider: base.setStateProvider,
+      markClosing: base.markClosing,
+      confirmClose: (id: string) => id === windowId || manager.confirmClose(id),
+      setGestureActive: base.setGestureActive,
+      get windows() {
+        return manager.windows;
+      },
+      get focusedId() {
+        return manager.focusedId;
+      },
+      get gestureActive() {
+        return manager.gestureActive;
+      },
+    };
+  }, [manager, overriddenActions, windowId]);
+  return (
+    <WindowManagerActionsContext.Provider value={overriddenActions}>
+      <WindowManagerContext.Provider value={value}>{children}</WindowManagerContext.Provider>
+    </WindowManagerActionsContext.Provider>
+  );
 }
 
 function StandaloneShowBody({ windowId, params }: { windowId: string; params: Record<string, unknown> }) {

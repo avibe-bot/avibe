@@ -224,6 +224,18 @@ describe('AgentGraphTab SSE refresh coalescing', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(api.getAgentsGraph).toHaveBeenCalledTimes(1);
 
+    // Quick visible -> event -> hide -> event -> visible within 600ms clears the
+    // pending coalesce timer so it fires only one catch-up fetch, not two.
+    api.getAgentsGraph.mockClear();
+    handlers.onTurnStart?.();
+    await vi.advanceTimersByTimeAsync(200);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    handlers.onTurnEnd?.();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.getAgentsGraph).toHaveBeenCalledTimes(1);
+
     view.unmount();
   });
 });

@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -141,15 +142,54 @@ export function createWindowManagerStore(initial: WindowManagerSnapshot): Window
 
 export interface WindowManagerValue extends WindowManagerActions, WindowManagerSnapshot {}
 
+export type WindowAppFilter = (appId: AppId) => boolean;
+
 export const WindowLaunchLifetimeContext = createContext<{ controller: AbortController } | null>(null);
 
 export const WindowManagerActionsContext = createContext<WindowManagerActions | null>(null);
 
 export const WindowManagerStoreContext = createContext<WindowManagerStore | null>(null);
 
+export const WindowManagerFilterContext = createContext<WindowAppFilter | undefined>(undefined);
+
 export const WindowManagerContext = createContext<WindowManagerValue | null>(null);
 
 const noopSubscribe = () => () => {};
+
+function highestVisibleWindowId(windows: WindowInstance[]): string | null {
+  let top: WindowInstance | null = null;
+  for (const w of windows) {
+    if (!w.minimized && (!top || w.z > top.z)) top = w;
+  }
+  return top ? top.id : null;
+}
+
+export function filterWindowManagerSnapshot(
+  snap: WindowManagerSnapshot,
+  isAppAllowed?: WindowAppFilter,
+): WindowManagerSnapshot {
+  if (!isAppAllowed) return snap;
+  let allAllowed = true;
+  for (const w of snap.windows) {
+    if (!isAppAllowed(w.appId)) {
+      allAllowed = false;
+      break;
+    }
+  }
+  if (allAllowed) return snap;
+  const windows = snap.windows.filter((w) => isAppAllowed(w.appId));
+  const focusedId =
+    snap.focusedId === null
+      ? null
+      : windows.some((w) => w.id === snap.focusedId)
+        ? snap.focusedId
+        : highestVisibleWindowId(windows);
+  return {
+    windows,
+    focusedId,
+    gestureActive: snap.gestureActive,
+  };
+}
 
 function useAnnounceIfLive(announceForeground: () => void): () => void {
   const surfaceActiveRef = useLatestRef(useRouteSurfaceActive());
@@ -213,63 +253,149 @@ export function useWindowManagerActions(): WindowManagerActions {
  */
 export function useHasOpenWindows(): boolean | null {
   const store = useContext(WindowManagerStoreContext);
+  const isAppAllowed = useContext(WindowManagerFilterContext);
   const legacy = store ? null : use(WindowManagerContext);
+  const getSnapshot = useCallback(() => {
+    if (store) return filterWindowManagerSnapshot(store.getSnapshot(), isAppAllowed).windows.length > 0;
+    return legacy ? legacy.windows.length > 0 : null;
+  }, [store, isAppAllowed, legacy]);
   return useSyncExternalStore(
     store ? store.subscribe : noopSubscribe,
-    () => {
-      if (store) return store.getSnapshot().windows.length > 0;
-      return legacy ? legacy.windows.length > 0 : null;
-    },
+    getSnapshot,
   );
 }
 
-function createSnapshotSelector(store: WindowManagerStore | null) {
-  let trackWindows = false;
-  let trackFocusedId = false;
-  let trackGestureActive = false;
-  let lastSnapshot: WindowManagerSnapshot | null = null;
-  let seenWindows: WindowInstance[] | null = null;
-  let seenFocusedId: string | null | undefined;
-  let seenGestureActive: boolean | undefined;
+const MASK_WINDOWS = 1;
+const MASK_FOCUSED_ID = 2;
+const MASK_GESTURE_ACTIVE = 4;
+
+interface SnapshotSubscription {
+  subscribe: (listener: () => void) => () => void;
+  select: (filter?: WindowAppFilter) => WindowManagerSnapshot | null;
+  readLive: () => WindowManagerSnapshot | null;
+  commit: (mask: number, rendered: WindowManagerSnapshot | null, filter?: WindowAppFilter) => void;
+}
+
+function createSnapshotSubscription(store: WindowManagerStore | null): SnapshotSubscription {
+  let committedMask = 0;
+  let lastRaw: WindowManagerSnapshot | null = null;
+  let lastFilter: WindowAppFilter | undefined;
+  let lastFiltered: WindowManagerSnapshot | null = null;
+  let lastSelected: WindowManagerSnapshot | null = null;
+  let lastSelectedFilter: WindowAppFilter | undefined;
+  let externalListener: (() => void) | null = null;
+
+  const getFiltered = (filter?: WindowAppFilter): WindowManagerSnapshot | null => {
+    if (!store) return null;
+    const raw = store.getSnapshot();
+    if (lastRaw === raw && lastFilter === filter && lastFiltered !== null) {
+      return lastFiltered;
+    }
+    lastRaw = raw;
+    lastFilter = filter;
+    lastFiltered = filterWindowManagerSnapshot(raw, filter);
+    return lastFiltered;
+  };
 
   return {
-    select(): WindowManagerSnapshot | null {
-      if (!store) return null;
-      const snap = store.getSnapshot();
+    subscribe: (listener) => {
+      if (!store) return () => {};
+      externalListener = listener;
+      const unsubscribe = store.subscribe(listener);
+      return () => {
+        if (externalListener === listener) externalListener = null;
+        unsubscribe();
+      };
+    },
+    select: (filter) => {
+      const snap = getFiltered(filter);
+      if (!snap) return null;
       if (
-        lastSnapshot !== null &&
-        (!trackWindows || seenWindows === snap.windows) &&
-        (!trackFocusedId || seenFocusedId === snap.focusedId) &&
-        (!trackGestureActive || seenGestureActive === snap.gestureActive)
+        lastSelected !== null &&
+        lastSelectedFilter === filter &&
+        (!(committedMask & MASK_WINDOWS) || lastSelected.windows === snap.windows) &&
+        (!(committedMask & MASK_FOCUSED_ID) || lastSelected.focusedId === snap.focusedId) &&
+        (!(committedMask & MASK_GESTURE_ACTIVE) || lastSelected.gestureActive === snap.gestureActive)
       ) {
-        return lastSnapshot;
+        return lastSelected;
       }
-      lastSnapshot = snap;
-      if (trackWindows) seenWindows = snap.windows;
-      if (trackFocusedId) seenFocusedId = snap.focusedId;
-      if (trackGestureActive) seenGestureActive = snap.gestureActive;
+      lastSelected = snap;
+      lastSelectedFilter = filter;
       return snap;
     },
-    readWindows(fallback: WindowInstance[]): WindowInstance[] {
-      if (!store) return fallback;
-      trackWindows = true;
-      const current = store.getSnapshot().windows;
-      seenWindows = current;
-      return current;
+    readLive: () => getFiltered(lastFilter),
+    commit: (mask, rendered, filter) => {
+      committedMask = mask;
+      if (!store || !rendered) return;
+      lastSelected = rendered;
+      lastSelectedFilter = filter;
+      const live = getFiltered(filter);
+      if (!live) return;
+      const stale =
+        ((mask & MASK_WINDOWS) !== 0 && live.windows !== rendered.windows) ||
+        ((mask & MASK_FOCUSED_ID) !== 0 && live.focusedId !== rendered.focusedId) ||
+        ((mask & MASK_GESTURE_ACTIVE) !== 0 && live.gestureActive !== rendered.gestureActive);
+      if (stale) {
+        externalListener?.();
+      }
     },
-    readFocusedId(fallback: string | null): string | null {
-      if (!store) return fallback;
-      trackFocusedId = true;
-      const current = store.getSnapshot().focusedId;
-      seenFocusedId = current;
-      return current;
+  };
+}
+
+function createRenderAccess(
+  base: WindowManagerValue,
+  subscription: SnapshotSubscription,
+  rendered: WindowManagerSnapshot,
+  filter: WindowAppFilter | undefined,
+): { value: WindowManagerValue; commit: () => void } {
+  let inRender = true;
+  let renderMask = 0;
+
+  const value: WindowManagerValue = {
+    announceForeground: base.announceForeground,
+    openApp: base.openApp,
+    close: base.close,
+    focus: base.focus,
+    focusCanvas: base.focusCanvas,
+    minimize: base.minimize,
+    restore: base.restore,
+    toggleMaximize: base.toggleMaximize,
+    setBounds: base.setBounds,
+    setTitle: base.setTitle,
+    setParams: base.setParams,
+    setCloseGuard: base.setCloseGuard,
+    setStateProvider: base.setStateProvider,
+    markClosing: base.markClosing,
+    confirmClose: base.confirmClose,
+    setGestureActive: base.setGestureActive,
+    get windows() {
+      if (inRender) {
+        renderMask |= MASK_WINDOWS;
+        return rendered.windows;
+      }
+      return subscription.readLive()?.windows ?? rendered.windows;
     },
-    readGestureActive(fallback: boolean): boolean {
-      if (!store) return fallback;
-      trackGestureActive = true;
-      const current = store.getSnapshot().gestureActive;
-      seenGestureActive = current;
-      return current;
+    get focusedId() {
+      if (inRender) {
+        renderMask |= MASK_FOCUSED_ID;
+        return rendered.focusedId;
+      }
+      return subscription.readLive()?.focusedId ?? rendered.focusedId;
+    },
+    get gestureActive() {
+      if (inRender) {
+        renderMask |= MASK_GESTURE_ACTIVE;
+        return rendered.gestureActive;
+      }
+      return subscription.readLive()?.gestureActive ?? rendered.gestureActive;
+    },
+  };
+
+  return {
+    value,
+    commit: () => {
+      inRender = false;
+      subscription.commit(renderMask, rendered, filter);
     },
   };
 }
@@ -294,48 +420,42 @@ function createSnapshotSelector(store: WindowManagerStore | null) {
  * Volatile fields (`windows`, `focusedId`, `gestureActive`) are subscribed selectively
  * per caller via `WindowManagerStoreContext`: callers that only read `focusedId` +
  * actions (such as `ChatPage`) or only actions (such as `useAppLaunch`) do not re-render
- * on 60–120 Hz `setBounds` geometry updates.
+ * on 60–120 Hz `setBounds` geometry updates. Per-render access tracking is committed in
+ * `useLayoutEffect` so concurrent aborted renders never pollute subscriptions, stopped
+ * conditional branches drop subscriptions on commit, render reads are tear-free from the
+ * selected snapshot, and post-commit event handlers read live state without subscribing.
  */
 export function useWindowManager(): WindowManagerValue {
   const ctx = useContext(WindowManagerContext);
   const store = useContext(WindowManagerStoreContext);
+  const isAppAllowed = useContext(WindowManagerFilterContext);
   if (!ctx) throw new Error('useWindowManager must be used within a WindowManagerProvider');
 
-  const selector = useMemo(() => createSnapshotSelector(store), [store]);
-
+  const subscription = useMemo(() => createSnapshotSubscription(store), [store]);
+  const getSnapshot = useCallback(
+    () => subscription.select(isAppAllowed),
+    [subscription, isAppAllowed],
+  );
   const selectedSnapshot = useSyncExternalStore(
-    store ? store.subscribe : noopSubscribe,
-    selector.select,
+    subscription.subscribe,
+    getSnapshot,
   );
 
   const announceIfLive = useAnnounceIfLive(ctx.announceForeground);
+  const boundActions = useMemo(
+    () => bindForegroundActions(ctx, announceIfLive),
+    [ctx, announceIfLive],
+  );
 
-  return useMemo(() => {
-    const base = bindForegroundActions(ctx, announceIfLive);
-    if (!store) return base;
-    // Reference `selectedSnapshot` so React memoizes a fresh handle whenever a tracked
-    // volatile field changes, while keeping identity stable on untracked geometry churn.
-    void selectedSnapshot;
-    const value = { ...base };
-    Object.defineProperties(value, {
-      windows: {
-        enumerable: true,
-        configurable: true,
-        get: () => selector.readWindows(ctx.windows),
-      },
-      focusedId: {
-        enumerable: true,
-        configurable: true,
-        get: () => selector.readFocusedId(ctx.focusedId),
-      },
-      gestureActive: {
-        enumerable: true,
-        configurable: true,
-        get: () => selector.readGestureActive(ctx.gestureActive),
-      },
-    });
-    return value;
-  }, [ctx, store, selectedSnapshot, announceIfLive, selector]);
+  const access = store && selectedSnapshot
+    ? createRenderAccess(boundActions, subscription, selectedSnapshot, isAppAllowed)
+    : null;
+
+  useLayoutEffect(() => {
+    access?.commit();
+  });
+
+  return access ? access.value : boundActions;
 }
 
 // A window body calls this to veto its own close while there's unsaved work: pass

@@ -141,12 +141,18 @@ const MobileProjectRow: React.FC<MobileProjectRowProps> = memo(({ project, open,
   const canEditAgentsMd = canManageProjects;
   const { renameProject, archiveProject, createSessionForProject } = useWorkbenchProjectsActions();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuMounted, setMenuMounted] = useState(false);
   // Guards against a double-tap creating two sessions before navigation unmounts.
   const creatingSessionRef = useRef(false);
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(project.display_name);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsMounted, setSettingsMounted] = useState(false);
   const [agentsOpen, setAgentsOpen] = useState(false);
+  const [agentsMounted, setAgentsMounted] = useState(false);
+  if (menuOpen && !menuMounted) setMenuMounted(true);
+  if (settingsOpen && !settingsMounted) setSettingsMounted(true);
+  if (agentsOpen && !agentsMounted) setAgentsMounted(true);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const openAgents = useCallback(() => setAgentsOpen(true), []);
@@ -248,7 +254,7 @@ const MobileProjectRow: React.FC<MobileProjectRowProps> = memo(({ project, open,
               <Ellipsis className="size-4" />
             </Button>
           </PopoverTrigger>
-          {menuOpen && (
+          {menuMounted && (
           <PopoverContent align="end" className="w-[200px] p-1">
             {/* New session — first item, as well as the row's ＋ beside this
                 menu (ui/design: mobile/workbench-tab/team). Desktop surfaces it as
@@ -323,10 +329,10 @@ const MobileProjectRow: React.FC<MobileProjectRowProps> = memo(({ project, open,
           </Button>
         )}
       </div>
-      {canManageProjects && settingsOpen && (
+      {canManageProjects && settingsMounted && (
         <ProjectSettingsDialog project={project} open={settingsOpen} onClose={closeSettings} onEditAgentsMd={openAgents} />
       )}
-      {canManageProjects && agentsOpen && (
+      {canManageProjects && agentsMounted && (
         <ProjectAgentsMdDialog project={project} open={agentsOpen} onClose={closeAgents} />
       )}
     </>
@@ -372,6 +378,10 @@ const MobileSessionRow: React.FC<{
     },
   });
   const archiveDialogOpen = isValidElement<{ open?: boolean }>(archiveDialog) && Boolean(archiveDialog.props.open);
+  const [menuMounted, setMenuMounted] = useState(false);
+  const [archiveDialogMounted, setArchiveDialogMounted] = useState(false);
+  if (menuOpen && !menuMounted) setMenuMounted(true);
+  if (archiveDialogOpen && !archiveDialogMounted) setArchiveDialogMounted(true);
 
   useEffect(() => {
     if (renaming) inputRef.current?.focus();
@@ -452,7 +462,7 @@ const MobileSessionRow: React.FC<{
             className="size-8"
           />
         </PopoverTrigger>
-        {menuOpen && (
+        {menuMounted && (
           <SessionActionMenuContent
             actions={mobileSessionActions(actions)}
             label={t('workbench.sessionActions')}
@@ -461,7 +471,7 @@ const MobileSessionRow: React.FC<{
           />
         )}
       </Popover>}
-      {archiveDialogOpen && archiveDialog}
+      {archiveDialogMounted && archiveDialog}
     </div>
   );
 });
