@@ -132,11 +132,11 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
                             capture_output=True, text=True)
     if case not in {'valid', 'unhashed', 'repo full', 'both limits'}:
         assert result.returncode != 0 and 'leaving cache cold' in result.stderr
-        for file in ['desktop-debug-deps.tar.gz', 'desktop-cache-inventory.tsv', 'desktop-debug-measurement.txt', 'output']:
+        for file in ['desktop-debug-deps.tar.xz', 'desktop-cache-inventory.tsv', 'desktop-debug-measurement.txt', 'output']:
             assert not (tmp_path / file).exists()
         return
     assert result.returncode == 0, result.stderr
-    size = (tmp_path / 'desktop-debug-deps.tar.gz').stat().st_size
+    size = (tmp_path / 'desktop-debug-deps.tar.xz').stat().st_size
     assert size < len(noise)  # The whole tree cannot meet this fixture bound, even compressed.
     reason = {'repo full': 'repository-headroom', 'both limits': 'existing-host-entries,repository-headroom'}.get(case, 'fits')
     line = (f'Desktop Cargo macOS/ARM64: compressed_bytes={size} own_bytes={own} sibling_bytes={sibling} '
@@ -161,11 +161,32 @@ def test_platform_registry_subgraph_selection_stays_registry_only_and_platform_t
     win = cache.package_names(lock, runner_os='Windows')
     default = cache.package_names(lock, runner_os='')
 
-    assert {'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'tokio-rustls', 'tokio', 'rustls', 'ring'} <= mac
-    assert {'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'schemars'} <= win
-    assert {'windows-sys', 'windows', 'webview2-com'}.isdisjoint(win)
+    assert {
+        'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever',
+        'tokio-rustls', 'tokio', 'rustls', 'ring',
+        'tauri', 'tauri-runtime-wry', 'wry', 'tao',
+        'tauri-plugin-single-instance', 'tauri-plugin-window-state',
+        'iroh', 'noq-proto', 'reqwest', 'hyper',
+        'objc2-foundation', 'objc2-app-kit', 'objc2-web-kit',
+    } <= mac
+    assert {
+        'serde', 'thiserror', 'syn', 'iroh-base', 'dom_query', 'html5ever', 'schemars',
+        'tokio-rustls', 'tokio', 'rustls', 'ring',
+        'tauri', 'tauri-plugin-single-instance', 'iroh', 'reqwest',
+    } <= win
     assert {'avibe-desktop', 'avibe-runtime-host', 'avibe-computer-use-windows'}.isdisjoint(mac | win)
     assert {'serde', 'thiserror', 'syn'} <= default and 'iroh-base' not in default
+
+    # Every fallback tier is strictly downward-closed, registry-only, and a subset of Tier 1.
+    for runner_os in ('macOS', 'Windows'):
+        tiers = cache.selected_root_tiers(runner_os)
+        assert len(tiers) >= 2
+        tier_sets = [cache.package_names(lock, runner_os=runner_os, roots=roots) for roots in tiers]
+        for smaller, larger in zip(tier_sets[1:], tier_sets):
+            assert smaller < larger
+            assert {'avibe-desktop', 'avibe-runtime-host', 'avibe-computer-use-windows'}.isdisjoint(smaller)
+    win_compact = cache.package_names(lock, runner_os='Windows', roots=cache.selected_root_tiers('Windows')[-1])
+    assert {'windows-sys', 'windows', 'webview2-com'}.isdisjoint(win_compact)
 
     missing_lock = tmp_path / 'Cargo.lock'
     missing_lock.write_text('[[package]]\nname = "serde"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n', encoding='utf-8')
@@ -179,3 +200,108 @@ def test_platform_registry_subgraph_selection_stays_registry_only_and_platform_t
     )
     with pytest.raises(SystemExit, match='Non-registry package dom_query'):
         cache.package_names(non_reg_lock, runner_os='Windows')
+
+
+@pytest.mark.parametrize('use_cli_xz', [True, False])
+def test_pack_best_tier_falls_back_on_byte_limits_and_works_without_xz_binary(tmp_path, monkeypatch, use_cli_xz):
+    import tarfile
+    from scripts import desktop_debug_cache as cache
+
+    repo = Path(__file__).resolve().parents[1]
+    lock = repo / 'desktop/Cargo.lock'
+    profile = tmp_path / 'target/debug'
+    unit = '0123456789abcdef'
+
+    # Populate one baseline crate (`syn`, present in every tier) and one Tier-1-only
+    # heavy crate (`tauri`) with incompressible random bytes so Tier 1 exceeds the
+    # tight cap while Tier 2/3 fit cleanly.
+    baseline_files = {
+        f'build/syn/{unit}/fingerprint/lib-syn': b'c78d9beeaa991ab0',
+        f'build/syn/{unit}/out/libsyn-{unit}.rlib': b'!<arch>\nfixture',
+    }
+    tier1_only_files = {
+        f'build/tauri/{unit}/fingerprint/lib-tauri': b'a1b2c3d4e5f60718',
+        f'build/tauri/{unit}/out/libtauri-{unit}.rlib': b'!<arch>\n' + random.Random(7).randbytes(64 * 1024),
+    }
+    for rel, content in (baseline_files | tier1_only_files).items():
+        target = profile / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    monkeypatch.setenv('COPYFILE_DISABLE', '1')
+    if not use_cli_xz:
+        monkeypatch.setattr(cache.shutil, 'which', lambda _name: None)
+
+    out_archive = tmp_path / 'out.tar.xz'
+    tier_idx, _pkg_count, raw_bytes, comp_bytes = cache.pack_best_tier(
+        lock=lock,
+        profile=profile,
+        output_path=out_archive,
+        runner_os='macOS',
+        max_bytes=16 * 1024,
+        max_uncompressed_bytes=32 * 1024,
+    )
+    assert tier_idx > 1
+    assert raw_bytes <= 32 * 1024
+    assert comp_bytes <= 16 * 1024
+    with tarfile.open(out_archive, 'r:xz') as tar:
+        names = set(tar.getnames())
+    assert any('build/syn/' in name for name in names)
+    assert not any('build/tauri/' in name for name in names)
+
+
+def test_write_tar_xz_manifest_uses_lf_only_without_cr_bytes(tmp_path, monkeypatch):
+    from scripts import desktop_debug_cache as cache
+
+    target_root = tmp_path / 'target'
+    dep = target_root / 'debug/build/syn/0123456789abcdef/out/libsyn-0123456789abcdef.rlib'
+    dep.parent.mkdir(parents=True)
+    dep.write_bytes(b'!<arch>\nfixture')
+
+    captured_manifests: list[bytes] = []
+    real_popen = cache.subprocess.Popen
+
+    def spy_popen(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == 'tar' and '-T' in cmd:
+            manifest_path = Path(cmd[cmd.index('-T') + 1])
+            captured_manifests.append(manifest_path.read_bytes())
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setenv('COPYFILE_DISABLE', '1')
+    monkeypatch.setattr(cache.subprocess, 'Popen', spy_popen)
+
+    out_archive = tmp_path / 'lf-only.tar.xz'
+    cache.write_tar_xz([target_root / 'debug/build/syn'], out_archive, target_root=target_root)
+    assert len(captured_manifests) == 1
+    assert b'\r' not in captured_manifests[0]
+    assert captured_manifests[0] == b'debug/build/syn\n'
+
+
+def test_pack_best_tier_fails_closed_when_all_tiers_exceed_max_uncompressed_bytes(tmp_path, monkeypatch):
+    from scripts import desktop_debug_cache as cache
+
+    repo = Path(__file__).resolve().parents[1]
+    lock = repo / 'desktop/Cargo.lock'
+    profile = tmp_path / 'target/debug'
+    unit = '0123456789abcdef'
+    for rel, content in {
+        f'build/syn/{unit}/fingerprint/lib-syn': b'c78d9beeaa991ab0',
+        f'build/syn/{unit}/out/libsyn-{unit}.rlib': b'!<arch>\n' + (b'x' * 4096),
+    }.items():
+        target = profile / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    monkeypatch.setenv('COPYFILE_DISABLE', '1')
+    out_archive = tmp_path / 'oversize.tar.xz'
+    out_archive.write_bytes(b'stale')
+    with pytest.raises(SystemExit, match='max_uncompressed_bytes'):
+        cache.pack_best_tier(
+            lock=lock,
+            profile=profile,
+            output_path=out_archive,
+            runner_os='macOS',
+            max_bytes=199_000_000,
+            max_uncompressed_bytes=1024,
+        )
+    assert not out_archive.exists()
