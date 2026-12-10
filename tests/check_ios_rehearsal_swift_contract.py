@@ -1,12 +1,14 @@
 """Compile the production Swift formatter and check its synthetic rows with the real reader."""
 from __future__ import annotations
 
+import hashlib
 import io
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift"
@@ -15,20 +17,36 @@ READER = ROOT / "ios/scripts/review_rehearsal.py"
 BEGIN = "// BEGIN REHEARSAL RECORD FORMATTER\n"
 END = "// END REHEARSAL RECORD FORMATTER\n"
 # A real predecessor failure permits after_failure; an absent predecessor is not needed here.
-FIRST_FAILURE = b"[rehearsal] step=signin_password result=failed ms=0 detail=test_issue\n"
+FIRST_FAILURE = (
+    b"[rehearsal] step=signin_password result=failed ms=0 detail=test_issue issue_type=unknown_type"
+    b" issue_class=unrecognized issue_raw_type=other issue_raw_value=none"
+    b" issue_first_step=signin_password issue_first_phase=step_body\n"
+)
 SIGNIN_PREFIX = (
     b"[rehearsal] step=signin_password result=passed ms=0 detail=ok\n"
     b"[rehearsal] step=list_instance result=passed ms=0 detail=ok\n"
 )
+# Conservative grammar bound including both window counts and unread lookup counts.
+# Even before excluding impossible combinations, the global physical bound suffices.
+# The widest Swift Send row includes a continued issue, longest trace, a
+# non-text value, unread placeholder and comparisons, and a known text-field match.
+SEND_LINE_BUDGET = 598
+CONVERSATION_LINE_BUDGET = 672
 
 
 def verify(executable: Path) -> tuple[int, int]:
     reader = runpy.run_path(str(READER))
     read_steps = reader["read_steps"]
     seen_steps = set()
+    conversation_paths = set()
+    conversation_contexts = set()
+    geometry_cases = set()
+    longest_conversation = 0
+    longest_send_row = b""
+    longest_send_prefix = b""
     count = longest = 0
     longest_row = b""
-    continued_prefix = b""
+    continued_prefixes = {}
     with subprocess.Popen([str(executable)], stdout=subprocess.PIPE) as producer:
         assert producer.stdout is not None
         try:
@@ -39,12 +57,13 @@ def verify(executable: Path) -> tuple[int, int]:
                 after_failure = b" result=skipped " in raw and b" detail=after_failure" in raw
                 if b" result=passed_with_issue " in raw:
                     prefix = SIGNIN_PREFIX
-                    if not continued_prefix:
-                        continued_prefix = prefix + raw
+                    landing = b"tabbar" if b" landing=workbench_member " in raw else b"composer"
+                    continued_prefixes.setdefault(landing, prefix + raw)
                 elif b" issues_before=" in raw:
-                    if not continued_prefix:
+                    key = b"composer" if b" landing_by=composer " in raw else b"tabbar"
+                    prefix = continued_prefixes.get(key)
+                    if prefix is None:
                         raise ValueError("Continued row arrived before its Swift fixture predecessor")
-                    prefix = continued_prefix
                 else:
                     prefix = FIRST_FAILURE if after_failure else b""
                 # In an isolated after_failure example with a continued prefix, a missing
@@ -56,19 +75,65 @@ def verify(executable: Path) -> tuple[int, int]:
                 if raw != f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode("ascii"):
                     raise ValueError(f"Swift record {count} did not round-trip byte for byte")
                 seen_steps.add(step)
+                if (step, result, detail) == ("send_message", "failed", "no_bubble") and len(raw) > len(longest_send_row):
+                    longest_send_row, longest_send_prefix = raw, prefix
+                if (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable"):
+                    fields = dict(token.split("=", 1) for token in suffix.split())
+                    conversation_paths.add(fields["lookup_path"])
+                    conversation_contexts.add("issues_before" in fields)
+                    geometry_cases.add(fields["last_unmet"])
+                    longest_conversation = max(longest_conversation, len(raw))
+                    if len(raw) > CONVERSATION_LINE_BUDGET:
+                        raise ValueError("Conversation diagnostics exceeded their closed-field byte budget")
         except BaseException:
             producer.kill()
             raise
         if producer.wait():
             raise ValueError("Swift fixture failed")
-    if seen_steps != set(reader["STEPS"]) or count <= 2**15 or not continued_prefix:
+    if seen_steps != set(reader["STEPS"]) or count <= 2**15 or set(continued_prefixes) != {b"tabbar", b"composer"}:
         raise ValueError("Swift fixtures did not cover the expected step, fingerprint and continuation matrix")
+    if conversation_paths != {"name", "semantic_nav", "row_geometry", "coordinate", "none"} or conversation_contexts != {True, False}:
+        raise ValueError("Swift fixtures must cover live and reserved conversation lookup paths, with and without a prior issue")
+    if not {"invalid_window", "web_frame_invalid", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "sheet_not_opened"} <= geometry_cases:
+        raise ValueError("Swift fixtures must distinguish reference, selection, and coordinate sheet failures")
+    print(f"Conversation diagnostics: longest fixture {longest_conversation} bytes (budget {CONVERSATION_LINE_BUDGET})")
     if longest != reader["STEP_LINE_LIMIT"]:
         raise ValueError(f"The longest Swift record ({longest} bytes) must exercise the exact physical line limit")
     rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
     if rows or withheld != {"length": 1}:
         raise ValueError("A Swift row grown one byte beyond the bound must be rejected before parsing")
+    verify_publication(reader, SIGNIN_PREFIX, longest_row, "post_tap_nav=still_list")
+    if len(longest_send_row) != SEND_LINE_BUDGET:
+        raise ValueError(f"The widest Swift Send diagnostic must exercise {SEND_LINE_BUDGET} bytes, got {len(longest_send_row)}")
+    verify_publication(reader, longest_send_prefix, longest_send_row, "matches_known_chat_placeholder=unknown")
+    print(f"Send diagnostics: longest fixture {len(longest_send_row)} bytes (global budget {reader['STEP_LINE_LIMIT']})")
     return count, longest
+
+
+def verify_publication(reader: dict, prefix: bytes, row: bytes, matching_password: str) -> None:
+    # Feed the actual longest Swift row through the report builder and the same
+    # credential scan/attestation command used by the workflow.
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        (directory / "raw-rehearsal.log").write_bytes(prefix + row)
+        report_path = directory / "public-report.log"
+        for password, matched in (("synthetic-control-not-in-the-protocol", False), (matching_password, True)):
+            scan = subprocess.run(
+                [sys.executable, "-I", str(READER), "scan-password", tmp, "failed"],
+                env={"TEST_RUNNER_REHEARSAL_PASSWORD": password, "PREFLIGHT": "success"},
+                capture_output=True, check=False, timeout=10,
+            )
+            if matched:
+                if (scan.returncode, scan.stdout, scan.stderr) != (1, b"true\n", b"") or report_path.exists():
+                    raise ValueError("Maximal Swift record was not withheld on a password match")
+            else:
+                report = report_path.read_bytes()
+                digest = hashlib.sha256(report).hexdigest().encode("ascii")
+                report_path.unlink()
+                if (scan.returncode, scan.stdout, scan.stderr) != (0, b"false " + digest + b"\n", b""):
+                    raise ValueError("Maximal Swift record did not produce a clean, attested report")
+                if row not in report.splitlines(keepends=True) or len(report) >= reader["PUBLIC_REPORT_LIMIT"]:
+                    raise ValueError("Maximal Swift record was not preserved below the public report bound")
 
 
 def main() -> int:
@@ -82,7 +147,13 @@ def main() -> int:
         block = directory / "RehearsalRecordFormatter.swift"
         block.write_text(formatter, encoding="utf-8")
         executable = directory / "contract"
-        subprocess.run(["swiftc", "-O", str(block), str(FIXTURE), "-o", str(executable)], check=True, timeout=45)
+        # Compilation is setup, not a performance assertion. Leave headroom for
+        # cold runners while reserving time for verification in the five-minute job.
+        compile_started = time.monotonic()
+        try:
+            subprocess.run(["swiftc", "-Onone", str(block), str(FIXTURE), "-o", str(executable)], check=True, timeout=180)
+        finally:
+            print(f"[contract] swiftc elapsed_s={time.monotonic() - compile_started:.1f}", flush=True)
         count, longest = verify(executable)
         print(f"Swift/Python rehearsal contract: {count} records accepted and reconstructed exactly (max {longest} bytes)")
     return 0

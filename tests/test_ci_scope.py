@@ -21,12 +21,14 @@ from scripts.ci_scope import (
     check_gate,
     check_results,
     heavy_routes,
+    macos_native_plan,
     make_plan,
     mode_for_event,
     rehearsal_contract_route,
     ui_test_shards,
     unit_python_versions,
     unit_shards,
+    validate_macos_native_matrix,
     validate_plan,
 )
 
@@ -34,23 +36,23 @@ ROOT = Path(__file__).resolve().parents[1]
 FAST = {
     "ruff", "show-router-integration", "build-linux-artifacts",
     "migration-release-guard", "npm-wrapper", "ui-checks", "manifest-consistency",
-    "python-smoke",
+    "python-smoke", "rehearsal-contract",
 }
 PR_TESTS = {"unit-test-shards", "ui-tests", "scenario-evidence", "model-hub-hosted-wire"}
 HEAVY = {
     "ui-browser-checks", "desktop-shell", "install-upgrade-shards", "web-fetch-runtime",
-    "web-fetch-macos", "windows-install-smoke-runners", "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native",
+    "macos-native-checks", "windows-install-smoke-runners", "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native",
 }
 GATES = {
     "unit-tests": {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests", "ui-browser-checks",
-        "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke", "desktop-shell",
+        "model-hub-hosted-wire", "model-hub-lifecycle-native", "macos-native-checks", "manifest-consistency", "python-smoke", "desktop-shell",
         "ruff", "show-router-integration", "build-linux-artifacts",
-        "migration-release-guard", "npm-wrapper",
+        "migration-release-guard", "npm-wrapper", "rehearsal-contract",
     },
-    "install-upgrade-regression": {"install-upgrade-shards"},
+    "install-upgrade-regression": {"install-upgrade-shards", "macos-native-checks"},
     "windows-install-smoke": {
-        "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos", "windows-agent",
+        "windows-install-smoke-runners", "web-fetch-runtime", "macos-native-checks", "windows-agent",
         "windows-model-hub", "windows-control-ipc",
     },
 }
@@ -64,11 +66,11 @@ def scope(*paths):
 @pytest.mark.parametrize("paths,expected", [
     (("ui/design/frames/vault/example.design.tsx", "docs/guide.md"), set()),
     (("assets/screenshots/example.png",), set()),
-    (("ui/design/frame.ts", "desktop/src-tauri/src/main.rs"), {"ui-browser-checks", "desktop-shell", "install-upgrade-shards", "web-fetch-runtime", "web-fetch-macos", "windows-install-smoke-runners"}),
+    (("ui/design/frame.ts", "desktop/src-tauri/src/main.rs"), {"ui-browser-checks", "desktop-shell", "install-upgrade-shards", "web-fetch-runtime", "macos-native-checks", "windows-install-smoke-runners"}),
     (("ui/src/App.tsx",), {"ui-browser-checks"}),
-    (("core/controller.py",), {"web-fetch-runtime", "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native"}),
+    (("core/controller.py",), {"web-fetch-runtime", "macos-native-checks", "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native"}),
     (("ios/Avibe/NavigationPolicy.swift",), {"ui-browser-checks", "web-fetch-runtime"}),
-    (("desktop/src-tauri/src/main.rs",), {"desktop-shell", "install-upgrade-shards", "web-fetch-runtime", "web-fetch-macos", "windows-install-smoke-runners"}),
+    (("desktop/src-tauri/src/main.rs",), {"desktop-shell", "install-upgrade-shards", "web-fetch-runtime", "macos-native-checks", "windows-install-smoke-runners"}),
     (("pyproject.toml",), HEAVY),
     (("install.ps1",), HEAVY),
     (("docs/guide.md",), set()),
@@ -114,10 +116,12 @@ def test_mode_declares_exact_coverage_even_for_docs(mode):
 
 
 def fixture(mode, gate, paths=("ui/src/App.tsx",)):
-    plan = make_plan(mode, scope(*paths))
+    sc = scope(*paths)
+    plan = make_plan(mode, sc)
     jobs = FAST | PR_TESTS | HEAVY | GATES.keys() if gate == "master-full-backstop" else GATES[gate]
     shards = unit_shards(mode=mode)
     ui_shards = ui_test_shards(mode=mode)
+    macos_checks, macos_targets = macos_native_plan(mode, sc, dispatch=plan["jobs"], portfolio=False)
     needs = {
         "changes": {
             "result": "success",
@@ -131,6 +135,8 @@ def fixture(mode, gate, paths=("ui/src/App.tsx",)):
                 "ui_test_mode": "full",
                 "ui_test_shards": json.dumps(ui_shards),
                 "ui_test_selected_files": "[]",
+                "macos_native_checks": json.dumps(macos_checks),
+                "macos_native_targets": json.dumps(macos_targets),
             },
         }
     }
@@ -215,7 +221,7 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 8
+    assert matrix_size(job, mode='PR') == 12
     assert matrix_size(job, mode='MASTER_FULL') == 16
 
 
@@ -357,33 +363,97 @@ def workflow():
     "ios/scripts/review_rehearsal.py",
     "tests/check_ios_rehearsal_swift_contract.py",
     "tests/fixtures/ios_rehearsal_step_contract.swift",
+    "tests/fixtures/ios_rehearsal_bilingual_predicates.swift",
+    "tests/test_ios_rehearsal_instance_copy.py",
+    "tests/test_ios_review_rehearsal.py",
+    ".github/workflows/ios-review-rehearsal.yml",
     ".github/workflows/lint.yml",
     "scripts/ci_scope.py",
+    "scripts/ci_fast_pr.py",
 ])
 def test_rehearsal_contract_is_required_for_each_input_in_a_verified_diff(path):
+    from scripts.ci_fast_pr import selected
+
     changed = scope("docs/guide.md", path)._replace(
         verified_checkout="9" * 40, verified_paths=("docs/guide.md", path),
     )
     assert rehearsal_contract_route(changed) == "run"
+    assert "rehearsal-contract" in selected(changed)[1]
 
 
-def test_rehearsal_contract_is_inside_the_required_change_job():
+def test_rehearsal_contract_runs_in_dedicated_parallel_job_and_gates_pr_and_master():
+    from scripts.ci_fast_pr import LINUX, selected, verify
+
     assert rehearsal_contract_route(None) == "run"
     assert rehearsal_contract_route(scope("docs/guide.md")) == "run"
     assert rehearsal_contract_route(scope("docs/guide.md")._replace(
         verified_checkout="9" * 40, verified_paths=("docs/guide.md",),
     )) == "skip"
+    # Domain-isolated PR diffs outside REHEARSAL_CONTRACT_FILES skip rehearsal-contract.
+    assert "rehearsal-contract" not in selected(scope("ui/src/App.tsx"))[1]
+    assert "rehearsal-contract" not in selected(scope("core/handlers/model_hub/gateway.py"))[1]
+
     jobs = workflow()["jobs"]
-    step, = (step for step in jobs["changes"]["steps"] if "check_ios_rehearsal_swift_contract.py" in step.get("run", ""))
-    assert step["if"] == "steps.scope.outputs.rehearsal_contract == 'run'"
+    # `changes` must stay fast and never compile Swift inline.
+    assert not any(
+        "check_ios_rehearsal_swift_contract.py" in step.get("run", "")
+        for step in jobs["changes"]["steps"]
+    )
+    job = jobs["rehearsal-contract"]
+    assert job["needs"] == "changes"
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['rehearsal-contract'] == 'run'"
+    assert not job.get("continue-on-error")
+    step, = (step for step in job["steps"] if "check_ios_rehearsal_swift_contract.py" in step.get("run", ""))
+    assert step["run"] == "python3 -I tests/check_ios_rehearsal_swift_contract.py"
+    assert not step.get("if")
     assert not step.get("continue-on-error")
-    for gate in ("fast-gate", "master-full-backstop"):
-        assert "changes" in jobs[gate]["needs"]
+
+    # Every required PR and master aggregator gate depends on rehearsal-contract.
+    for gate in ("fast-gate", "unit-tests", "master-full-backstop"):
+        assert "rehearsal-contract" in jobs[gate]["needs"]
+
+    # Failing, cancelling, or unexpectedly skipping rehearsal-contract fails fast-gate.
+    dispatch = dict.fromkeys(LINUX, "run")
+    fast_needs = {name: {"result": "success"} for name in LINUX}
+    fast_needs["changes"] = {
+        "result": "success",
+        "outputs": {
+            "portfolio": "true",
+            "dispatch_jobs": json.dumps(dispatch),
+            "unit_shards": json.dumps(unit_shards(True)),
+            "unit_total": json.dumps([len(unit_shards(True))]),
+            "unit_python": json.dumps(unit_python_versions("PR")),
+            "ui_test_mode": "full",
+            "ui_test_shards": json.dumps(ui_test_shards(True, mode="PR")),
+            "ui_test_selected_files": "[]",
+        },
+    }
+    verify("fast-gate", fast_needs)
+    for bad_status in ("failure", "cancelled", "skipped", ""):
+        with pytest.raises(ValueError, match="rehearsal-contract"):
+            verify("fast-gate", {**fast_needs, "rehearsal-contract": {"result": bad_status}})
+
+    # Same fail-closed guarantee for unit-tests and master-full-backstop.
+    for gate in ("unit-tests", "master-full-backstop"):
+        _, gate_needs = fixture("MASTER_FULL", gate)
+        assert check_gate(gate, gate_needs, event_name="push", ref="refs/heads/master") == []
+        for bad_status in ("failure", "cancelled", "skipped"):
+            bad_needs = copy.deepcopy(gate_needs)
+            bad_needs["rehearsal-contract"]["result"] = bad_status
+            assert any("rehearsal-contract" in p for p in check_gate(gate, bad_needs, event_name="push", ref="refs/heads/master"))
 
 
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():
     jobs = workflow()["jobs"]
-    assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof", "desktop-cache-maintenance"} | FAST | PR_TESTS | HEAVY | GATES.keys()
+    assert set(jobs) == {
+        "changes",
+        "master-full-backstop",
+        "fast-gate",
+        "sensitive-proof",
+        "desktop-cache-maintenance",
+        "publish-python-tia-map",
+    } | FAST | PR_TESTS | HEAVY | GATES.keys()
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
     for name in FAST | PR_TESTS | HEAVY:
@@ -437,9 +507,11 @@ def test_full_master_workflow_batches_pending_runs():
         assert "concurrency" not in called
     assert "advisory-ios" not in data["jobs"]
     assert "ios-shell" not in data["jobs"]
-    for name in ("desktop-shell", "web-fetch-runtime", "web-fetch-macos"):
+    for name in ("desktop-shell", "web-fetch-runtime"):
         call = data["jobs"][name]
         assert call["uses"].startswith("./.github/workflows/")
+    assert "web-fetch-macos" not in data["jobs"]
+    assert data["jobs"]["macos-native-checks"]["needs"] == ["changes", "build-linux-artifacts"]
     assert data["jobs"]["windows-install-smoke-runners"]["strategy"]["matrix"]["runner"] == ["windows-latest", "windows-11-arm"]
 
 
@@ -511,7 +583,7 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     routed = dict(line.split("=", 1) for line in output.read_text().splitlines())
     from scripts.ci_fast_pr import LINUX
     extras = {
-        "storage/alembic/env.py": {"install-upgrade-shards"},
+        "storage/alembic/env.py": {"install-upgrade-shards", "macos-native-checks"},
         "scripts/ci_scope.py": {"manifest-consistency"},
         "ui/src/App.tsx": set(),  # UI domain runs ui-checks, ui-tests, and build-linux-artifacts (mobile bundle).
         "ios/Avibe/NavigationPolicy.swift": set(),  # iOS simulator runs only via trusted manual ios-gate.yml.
@@ -526,8 +598,8 @@ def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff
     assert routed["portfolio"] == "true" and routed["sensitive"] == str(bool(extras)).lower()
     assert routed["docs_only"] == str(docs).lower()
     assert {k for k, v in json.loads(routed["dispatch_jobs"]).items() if v == "run"} == expected_dispatch
-    assert json.loads(routed["unit_shards"]) == list(range(8))
-    assert json.loads(routed["unit_total"]) == [8]
+    assert json.loads(routed["unit_shards"]) == list(range(12))
+    assert json.loads(routed["unit_total"]) == [12]
     assert routed["ui_test_mode"] == "full"
     assert json.loads(routed["ui_test_shards"]) == [1, 2, 3]
     assert json.loads(routed["ui_test_selected_files"]) == []
@@ -577,9 +649,13 @@ def test_ios_gate_and_nightly_browser_workflow_changes_trigger_manifest_consiste
 
 @pytest.mark.parametrize("path", ["vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"])
 def test_native_ui_listener_changes_run_on_all_three_operating_systems(path):
-    jobs = make_plan("PR", scope(path))["jobs"]
-    assert all(jobs[job] == "run" for job in ("unit-test-shards", "install-upgrade-shards", "windows-control-ipc"))
-    for job in ("install-upgrade-shards", "windows-control-ipc"):
+    sc = scope(path)
+    jobs = make_plan("PR", sc)["jobs"]
+    assert all(jobs[job] == "run" for job in ("unit-test-shards", "install-upgrade-shards", "macos-native-checks", "windows-control-ipc"))
+    checks, targets = macos_native_plan("PR", sc, dispatch=jobs, portfolio=False)
+    assert checks == {"lifecycle": "skip", "web_fetch": "skip", "installer": "run"}
+    assert targets == ["macos-15"]
+    for job in ("macos-native-checks", "windows-control-ipc"):
         assert any("tests/test_ui_listener_lifecycle.py" in step.get("run", "") for step in workflow()["jobs"][job]["steps"])
 
 
@@ -609,7 +685,7 @@ def test_portfolio_unions_mixed_sensitive_paths_and_ordinary_unknown_paths():
     assert selected(scope('unknown/area', 'docs/guide.md')) == (set(), LINUX)
     groups, jobs = selected(scope('core/auth.py', 'storage/alembic/env.py', 'uv.lock'))
     assert groups == {'identity', 'migration', 'shared'}
-    assert jobs == LINUX | {'ui-browser-checks', 'windows-control-ipc', 'install-upgrade-shards', 'manifest-consistency'}
+    assert jobs == LINUX | {'ui-browser-checks', 'windows-control-ipc', 'install-upgrade-shards', 'macos-native-checks', 'manifest-consistency'}
     rename = scope_of([('D', '100644', '000000', 'storage/vault_policy.py'), ('A', '000000', '100644', 'docs/b.md')], True)
     assert 'vault' in selected(rename)[0]
     with pytest.raises(ValueError):
@@ -709,7 +785,7 @@ def test_admission_unions_with_other_named_proofs():
 
     groups_b, jobs_b = selected(scope('storage/db.py', 'storage/alembic/env.py', 'desktop/src-tauri/src/lib.rs'))
     assert groups_b == {'identity', 'migration', 'desktop', 'windows-service-start'}
-    assert jobs_b - LINUX == IDENTITY_PRODUCERS | {'install-upgrade-shards', 'desktop-shell', 'windows-model-hub'}
+    assert jobs_b - LINUX == IDENTITY_PRODUCERS | {'install-upgrade-shards', 'macos-native-checks', 'desktop-shell', 'windows-model-hub'}
     assert {'ruff', 'unit-test-shards', 'migration-release-guard', 'build-linux-artifacts'} <= jobs_b
 
 
@@ -784,7 +860,7 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert g == {'engine-wire'} and j - LINUX == {'model-hub-hosted-wire'} and {'ruff', 'unit-test-shards'} <= j
     assert selected(scope('ui/src/components/update/versions.ts'))[1] - LINUX == {'desktop-shell'}
     assert selected(scope('patches/model-hub-engine-channel.json')) == ({'shared'}, LINUX | {'manifest-consistency'})
-    assert selected(scope('storage/alembic/versions/new_revision.py'))[1] - LINUX == {'install-upgrade-shards', 'windows-model-hub'}
+    assert selected(scope('storage/alembic/versions/new_revision.py'))[1] - LINUX == {'install-upgrade-shards', 'macos-native-checks', 'windows-model-hub'}
     assert selected(scope('ios/AvibeTests/MobileOnboardingTests.swift', 'ui/thread_bootstrap.ts'))[1] == LINUX
     marker = '.github/request-sensitive-checks.md'
     assert selected(scope(marker))[1] == LINUX | EXTRA
@@ -862,7 +938,7 @@ def test_upgrade_and_restart_paths_select_install_and_windows_smoke_additively()
     from scripts.ci_fast_pr import LINUX, selected
     from scripts.ci_targeted_paths import BOUNDARIES
 
-    install_producers = {'install-upgrade-shards', 'windows-install-smoke-runners'}
+    install_producers = {'install-upgrade-shards', 'macos-native-checks', 'windows-install-smoke-runners'}
     for path in BOUNDARIES['upgrade-runtime']:
         assert (ROOT / path).is_file(), path
         groups, jobs = selected(scope(path))
@@ -1057,6 +1133,8 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
             'ui_test_mode': 'full',
             'ui_test_shards': json.dumps(ui_test_shards(True, mode='PR')),
             'ui_test_selected_files': '[]',
+            'macos_native_checks': json.dumps({'lifecycle': 'skip', 'web_fetch': 'skip', 'installer': 'run'}),
+            'macos_native_targets': json.dumps(['macos-15']),
         },
     }
     assert set(workflow()['jobs'][gate]['needs']) == set(needs)
@@ -1068,9 +1146,9 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
         verify(gate, {k: v for k, v in needs.items() if k != min(jobs)})
     if gate == 'fast-gate':
         for key, bad_value in (
-            ('unit_shards', json.dumps(list(range(7)))),
-            ('unit_shards', json.dumps([0, *range(7)])),
-            ('unit_total', json.dumps([5])),
+            ('unit_shards', json.dumps(list(range(11)))),
+            ('unit_shards', json.dumps([0, *range(11)])),
+            ('unit_total', json.dumps([8])),
             ('unit_python', json.dumps(['3.15'])),
             ('ui_test_shards', json.dumps([1, 2])),
             ('ui_test_shards', json.dumps([1, 1, 2])),
@@ -1089,21 +1167,38 @@ def test_check_results_never_accepts_absent_results():
 
 
 def test_native_lifecycle_harness_is_a_required_six_platform_pr_producer_not_qualification():
-    job = workflow()["jobs"]["model-hub-lifecycle-native"]
+    jobs = workflow()["jobs"]
+    job = jobs["model-hub-lifecycle-native"]
+    macos = jobs["macos-native-checks"]
     matrix = job["strategy"]["matrix"]["include"]
     assert {item["engine_platform"] for item in matrix} == {
-        "linux-amd64", "linux-arm64", "darwin-arm64", "darwin-x64", "windows-amd64", "windows-arm64",
+        "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64",
     }
     assert all(item["python_arch"] == "x64" for item in matrix if item["runner"].startswith("windows"))
     assert job["needs"] == "changes" and not job.get("continue-on-error")
-    scripts = "\n".join(step.get("run", "") for step in job["steps"])
-    assert "git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d" in scripts
-    for suffix in ("lifecycle", "admission", "consumers", "processes", "owner_crashes", "released_callers"):
-        assert f"tests/test_model_hub_engine_{suffix}.py" in scripts
-    assert "win-amd64" in scripts and "AVIBE_EXPECT_ENGINE_PLATFORM" in scripts
-    assert "qualification" not in scripts and "workflow_dispatch" not in scripts
+    assert macos["needs"] == ["changes", "build-linux-artifacts"] and not macos.get("continue-on-error")
+    assert macos["runs-on"] == '${{ fromJSON(\'{"macos-15":"macos-15","macos-15-intel":"macos-15-intel"}\')[matrix.target] }}'
+    for candidate in (job, macos):
+        scripts = "\n".join(step.get("run", "") for step in candidate["steps"])
+        assert "git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d" in scripts
+        for suffix in ("lifecycle", "admission", "consumers", "processes", "owner_crashes", "released_callers"):
+            assert f"tests/test_model_hub_engine_{suffix}.py" in scripts
+        assert "AVIBE_EXPECT_ENGINE_PLATFORM" in scripts
+        assert "qualification" not in scripts and "workflow_dispatch" not in scripts
+    assert "win-amd64" in "\n".join(step.get("run", "") for step in job["steps"])
+    lifecycle_step = next(
+        s for s in macos["steps"]
+        if s.get("name") == "Exercise journal, admission, native owner death and released callers"
+    )
+    assert lifecycle_step["env"]["AVIBE_EXPECT_ENGINE_PLATFORM"] == "${{ matrix.target == 'macos-15' && 'darwin-arm64' || 'darwin-x64' }}"
     for path in ("vibe/model_hub_runtime/lifecycle.py", "core/managed_runtime.py", "tests/model_hub_owner_crash_driver.py"):
-        assert make_plan("PR", scope(path))["jobs"]["model-hub-lifecycle-native"] == "run"
+        sc = scope(path)
+        plan_jobs = make_plan("PR", sc)["jobs"]
+        assert plan_jobs["model-hub-lifecycle-native"] == "run"
+        assert plan_jobs["macos-native-checks"] == "run"
+        checks, targets = macos_native_plan("PR", sc, dispatch=plan_jobs, portfolio=False)
+        assert checks["lifecycle"] == "run"
+        assert targets == ["macos-15", "macos-15-intel"]
 
 
 def test_desktop_bootstrap_build_graph_has_no_drift_and_wires_linux_ui_checks():
@@ -1612,7 +1707,7 @@ def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclass
     assert make_plan("PR", scope("docs/release.md", "README.md"))["docs_only"] is False
     assert selected(scope("docs/release.md", ".github/workflows/lint.yml")) == ({"shared"}, LINUX | {"manifest-consistency"})
     assert selected(scope(".github/workflows/lint.yml", "storage/alembic/env.py")) == (
-        {"migration", "shared"}, LINUX | {"install-upgrade-shards", "manifest-consistency"},
+        {"migration", "shared"}, LINUX | {"install-upgrade-shards", "macos-native-checks", "manifest-consistency"},
     )
     assert selected(scope(".github/workflows/lint.yml", "vibe/binding_admission.py")) == (
         {"identity", "shared"}, LINUX | IDENTITY_PRODUCERS | {"manifest-consistency"},
@@ -1775,7 +1870,7 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
 
     # 3. Every complementary named startup/restart/lock/handoff/shared path exists and selects
     #    windows-model-hub without misrouting unrelated Windows jobs.
-    install_producers = {"install-upgrade-shards", "windows-install-smoke-runners"}
+    install_producers = {"install-upgrade-shards", "macos-native-checks", "windows-install-smoke-runners"}
     pure_service_start = (
         "main.py",
         "vibe/cli.py",
@@ -1822,7 +1917,7 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
         ),
         "storage/compatibility.py": (
             {"migration", "windows-service-start"},
-            LINUX | {"install-upgrade-shards", "windows-model-hub"},
+            LINUX | {"install-upgrade-shards", "macos-native-checks", "windows-model-hub"},
         ),
         "storage/db.py": (
             {"identity", "windows-service-start"},
@@ -1845,7 +1940,7 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
 
     # Bounded Alembic revisions pattern: storage/alembic/versions/**.
     g_al, j_al = selected(scope("storage/alembic/versions/20261201_0107_device_storage_cut.py"))
-    assert g_al == {"migration", "windows-service-start"} and j_al - LINUX == {"install-upgrade-shards", "windows-model-hub"}
+    assert g_al == {"migration", "windows-service-start"} and j_al - LINUX == {"install-upgrade-shards", "macos-native-checks", "windows-model-hub"}
     assert {"ruff", "unit-test-shards", "migration-release-guard", "build-linux-artifacts"} <= j_al
     g_aln, j_aln = selected(scope("storage/alembic/versions/nested/helper.py"))
     assert g_aln == {"windows-service-start"} and j_aln - LINUX == {"windows-model-hub"}
@@ -1978,8 +2073,8 @@ def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(
         ("vibe/device_metadata.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
         ("storage/models.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
         ("storage/lock.py", ({"identity"}, LINUX | IDENTITY_PRODUCERS)),
-        ("storage/alembic/env.py", ({"migration"}, LINUX | {"install-upgrade-shards"})),
-        ("vibe/restart_state.py", ({"install"}, LINUX | {"install-upgrade-shards", "windows-install-smoke-runners"})),
+        ("storage/alembic/env.py", ({"migration"}, LINUX | {"install-upgrade-shards", "macos-native-checks"})),
+        ("vibe/restart_state.py", ({"install"}, LINUX | {"install-upgrade-shards", "macos-native-checks", "windows-install-smoke-runners"})),
         ("scripts/ci_fast_pr.py", ({"shared"}, LINUX | {"manifest-consistency"})),
         ("tests/test_ci_scope.py", ({"shared"}, LINUX | {"manifest-consistency"})),
     ):
@@ -2033,7 +2128,7 @@ def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(
             "rename-alembic-to-doc",
             "storage/alembic/versions/20261201_0107_device_storage_cut.py",
             moves("storage/alembic/versions/20261201_0107_device_storage_cut.py", "docs/old_cut.md"),
-            LINUX | {"install-upgrade-shards", "windows-model-hub"},
+            LINUX | {"install-upgrade-shards", "macos-native-checks", "windows-model-hub"},
         ),
     )
     sens_jobs = EXTRA | {"windows-model-hub", "windows-agent"}
@@ -2481,7 +2576,7 @@ def test_desktop_shell_pr_admission_narrowing_direct_inputs_and_edge_cases(tmp_p
     for paths, expected_groups, expected_extra in (
         (("ui/src/i18n/en.json", "vibe/binding_admission.py"), {"identity"}, IDENTITY_PRODUCERS),
         (("ui/src/i18n/zh.json", "storage/vault_policy.py"), {"vault"}, {"ui-browser-checks", "windows-control-ipc"}),
-        (("ui/src/i18n/en.json", "ui/src/i18n/zh.json", "vibe/upgrade.py"), {"install", "windows-service-start"}, {"install-upgrade-shards", "windows-install-smoke-runners", "windows-model-hub"}),
+        (("ui/src/i18n/en.json", "ui/src/i18n/zh.json", "vibe/upgrade.py"), {"install", "windows-service-start"}, {"install-upgrade-shards", "macos-native-checks", "windows-install-smoke-runners", "windows-model-hub"}),
         (("ui/src/i18n/en.json", "scripts/ci_scope.py"), {"shared"}, {"manifest-consistency"}),
     ):
         groups, jobs = selected(scope(*paths))
@@ -2939,4 +3034,234 @@ def test_cross_domain_file_reads_have_no_routing_drift():
     )
     assert not missing_mg_inputs, (
         f"migration-release-guard targets/fixtures import repo files not routed to migration-release-guard: {missing_mg_inputs}"
+    )
+
+
+def test_ci_scope_cli_consumes_verified_runtime_map_on_pr_and_ignores_on_master(tmp_path):
+    from scripts.ci_python_tia import MAX_SELECTED_FILES
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write
+
+    repo = make_repo(tmp_path / "repo")
+    write(repo, "core/__init__.py", "")
+    write(repo, "core/leaf_dyn.py", "VAL = 1\n")
+    write(repo, "core/hub.py", "from core.leaf_dyn import VAL\n")
+    write(repo, "tests/test_dyn_hit.py", "def test_dyn():\n    assert True\n")
+    measured = ["tests/test_dyn_hit.py"]
+    for idx in range(MAX_SELECTED_FILES + 5):
+        rel = f"tests/test_hub_{idx:03d}.py"
+        write(repo, rel, "from core.hub import VAL\ndef test_h():\n    assert VAL\n")
+        measured.append(rel)
+    commit(repo)
+
+    event, merge_sha = synthetic_pr(repo, lambda r: write(r, "core/leaf_dyn.py", "VAL = 2\n"))
+    base_sha = event["pull_request"]["base"]["sha"]
+    event_file = tmp_path / "event.json"
+    event_file.write_text(json.dumps(event), encoding="utf-8")
+
+    measured_sorted = sorted(measured)
+    runtime_map = {
+        "schema_version": 1,
+        "source_commit": base_sha,
+        "source_run_id": "555",
+        "max_tests_per_module": MAX_SELECTED_FILES,
+        "measured_test_files": measured_sorted,
+        "prefork_baseline_modules": [],
+        "unbounded_modules": ["core/hub.py"],
+        "module_to_tests": {"core/leaf_dyn.py": [measured_sorted.index("tests/test_dyn_hit.py")]},
+        "fetch_context": {
+            "verified": True,
+            "effective_base_sha": base_sha,
+            "commit_distance": 0,
+            "drifted_files": [],
+            "artifact_id": 1001,
+            "run_id": 555,
+        },
+    }
+    map_file = tmp_path / "runtime-map.json"
+    map_file.write_text(json.dumps(runtime_map), encoding="utf-8")
+
+    gh_out = tmp_path / "gh_out"
+    pr_env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/99/merge",
+        "GITHUB_EVENT_PATH": str(event_file),
+        "GITHUB_SHA": merge_sha,
+        "GITHUB_OUTPUT": str(gh_out),
+        "FAST_PR_ENABLED": "true",
+    }
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py"), "--python-tia-runtime-map", str(map_file)],
+        cwd=repo,
+        env=pr_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert outputs["unit_tia_mode"] == "selected"
+    assert json.loads(outputs["unit_shards"]) == [0]
+    assert json.loads(outputs["unit_total"]) == [1]
+    assert json.loads(outputs["unit_tia_files"]) == ["tests/test_dyn_hit.py"]
+    assert f"[runtime-map:{base_sha[:12]}]" in res.stdout
+
+    # Mismatched effective_base_sha in fetch_context falls back cleanly to static AST (full here due to hub fanout).
+    forged_map = {
+        **runtime_map,
+        "fetch_context": {**runtime_map["fetch_context"], "effective_base_sha": "f" * 40},
+    }
+    map_file.write_text(json.dumps(forged_map), encoding="utf-8")
+    gh_out.unlink()
+    res_forged = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py"), "--python-tia-runtime-map", str(map_file)],
+        cwd=repo,
+        env=pr_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_forged.returncode == 0, res_forged.stdout + res_forged.stderr
+    forged_out = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert forged_out["unit_tia_mode"] == "full"
+    assert json.loads(forged_out["unit_shards"]) == list(range(12))
+    assert "base SHA does not match" in res_forged.stdout
+
+    # MASTER_FULL ignores --python-tia-runtime-map completely.
+    map_file.write_text(json.dumps(runtime_map), encoding="utf-8")
+    gh_out.unlink()
+    master_env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/master",
+        "GITHUB_OUTPUT": str(gh_out),
+    }
+    res_master = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py"), "--python-tia-runtime-map", str(map_file)],
+        cwd=repo,
+        env=master_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_master.returncode == 0, res_master.stdout + res_master.stderr
+    master_out = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert master_out["mode"] == "MASTER_FULL"
+    assert master_out["unit_tia_mode"] == "full"
+    assert json.loads(master_out["unit_shards"]) == list(range(8))
+    assert json.loads(master_out["unit_python"]) == ["3.12", "3.15"]
+    assert json.loads(master_out["macos_native_checks"]) == {
+        "lifecycle": "run",
+        "web_fetch": "run",
+        "installer": "run",
+    }
+    assert json.loads(master_out["macos_native_targets"]) == ["macos-15", "macos-15-intel"]
+
+
+def test_macos_native_checks_consolidation_routing_isolation_and_fail_closed_validation():
+    jobs = workflow()["jobs"]
+    assert "web-fetch-macos" not in jobs
+    assert all(
+        not item["runner"].startswith("macos")
+        for item in jobs["model-hub-lifecycle-native"]["strategy"]["matrix"]["include"]
+    )
+    assert jobs["install-upgrade-shards"]["strategy"]["matrix"]["runner"] == ["ubuntu-latest"]
+
+    macos = jobs["macos-native-checks"]
+    assert macos["env"]["AVIBE_CI_JUNIT_DIR"] == "${{ github.workspace }}/ci-junit"
+    assert macos["strategy"]["matrix"]["target"] == "${{ fromJSON(needs.changes.outputs.macos_native_targets) }}"
+    step_runs = "\n".join(step.get("run", "") for step in macos["steps"])
+    step_envs = json.dumps([step.get("env", {}) for step in macos["steps"]])
+    for token in (
+        "venv-lifecycle",
+        "venv-web-fetch",
+        "venv-installer",
+        "avibe-lifecycle",
+        "avibe-web-fetch",
+        "avibe-installer",
+        "tmp-lifecycle",
+        "tmp-web-fetch",
+        "tmp-installer",
+    ):
+        assert token in step_runs or token in step_envs, f"missing isolated path token: {token}"
+
+    # Selective routing across modes and domains.
+    master_plan = make_plan("MASTER_FULL")
+    assert macos_native_plan("MASTER_FULL", None, dispatch=master_plan["jobs"]) == (
+        {"lifecycle": "run", "web_fetch": "run", "installer": "run"},
+        ["macos-15", "macos-15-intel"],
+    )
+    thin_plan = make_plan("MG_THIN")
+    assert macos_native_plan("MG_THIN", None, dispatch=thin_plan["jobs"]) == (
+        {"lifecycle": "skip", "web_fetch": "skip", "installer": "skip"},
+        [],
+    )
+    for rel_path, expected_checks, expected_targets in (
+        ("ui/src/App.tsx", {"lifecycle": "skip", "web_fetch": "skip", "installer": "skip"}, []),
+        ("docs/guide.md", {"lifecycle": "skip", "web_fetch": "skip", "installer": "skip"}, []),
+        ("vibe/ui_network_access.py", {"lifecycle": "skip", "web_fetch": "skip", "installer": "run"}, ["macos-15"]),
+        ("vibe/upgrade.py", {"lifecycle": "skip", "web_fetch": "skip", "installer": "run"}, ["macos-15"]),
+        ("core/controller.py", {"lifecycle": "run", "web_fetch": "skip", "installer": "skip"}, ["macos-15", "macos-15-intel"]),
+        ("core/web_fetch.py", {"lifecycle": "skip", "web_fetch": "run", "installer": "skip"}, ["macos-15", "macos-15-intel"]),
+    ):
+        sc = scope(rel_path)
+        plan = make_plan("PR", sc)
+        assert macos_native_plan("PR", sc, dispatch=plan["jobs"], portfolio=False) == (
+            expected_checks,
+            expected_targets,
+        ), rel_path
+
+    # Fail-closed matrix validation rejects missing, narrowed, or forged outputs.
+    assert validate_macos_native_matrix(
+        {
+            "macos_native_checks": json.dumps({"lifecycle": "run", "web_fetch": "run", "installer": "run"}),
+            "macos_native_targets": json.dumps(["macos-15", "macos-15-intel"]),
+        },
+        mode="MASTER_FULL",
+        dispatch=master_plan["jobs"],
+    ) == []
+    for bad_outputs in (
+        {},
+        {
+            "macos_native_checks": json.dumps({"lifecycle": "run", "web_fetch": "skip", "installer": "run"}),
+            "macos_native_targets": json.dumps(["macos-15", "macos-15-intel"]),
+        },
+        {
+            "macos_native_checks": json.dumps({"lifecycle": "run", "web_fetch": "run", "installer": "run"}),
+            "macos_native_targets": json.dumps(["macos-15"]),
+        },
+        {
+            "macos_native_checks": json.dumps({"lifecycle": "run", "web_fetch": "run", "installer": "run"}),
+            "macos_native_targets": json.dumps(["macos-15", "self-hosted"]),
+        },
+    ):
+        assert validate_macos_native_matrix(bad_outputs, mode="MASTER_FULL", dispatch=master_plan["jobs"])
+
+    # Cannot skip macos-native-checks while install-upgrade-shards or model-hub-lifecycle-native runs.
+    inconsistent = {**thin_plan["jobs"], "install-upgrade-shards": "run"}
+    assert validate_macos_native_matrix(
+        {
+            "macos_native_checks": json.dumps({"lifecycle": "skip", "web_fetch": "skip", "installer": "skip"}),
+            "macos_native_targets": json.dumps([]),
+        },
+        mode="PR",
+        dispatch=inconsistent,
+    )
+    # Cannot run macos-native-checks with zero enabled sub-checks or mismatched targets.
+    installer_plan = make_plan("PR", scope("vibe/upgrade.py"))
+    assert validate_macos_native_matrix(
+        {
+            "macos_native_checks": json.dumps({"lifecycle": "skip", "web_fetch": "skip", "installer": "skip"}),
+            "macos_native_targets": json.dumps([]),
+        },
+        mode="PR",
+        dispatch=installer_plan["jobs"],
+    )
+    assert validate_macos_native_matrix(
+        {
+            "macos_native_checks": json.dumps({"lifecycle": "skip", "web_fetch": "skip", "installer": "run"}),
+            "macos_native_targets": json.dumps(["macos-15", "macos-15-intel"]),
+        },
+        mode="PR",
+        dispatch=installer_plan["jobs"],
     )

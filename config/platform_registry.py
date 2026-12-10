@@ -216,7 +216,9 @@ PLATFORM_REGISTRY: dict[str, PlatformDescriptor] = {
         formatter_class="TelegramFormatter",
         kind="im",
         credential_fields=("bot_token",),
-        runtime_reconcile_fields=("bot_token", "use_webhook", "webhook_url", "webhook_secret_token", "proxy_url"),
+        # The current transport long-polls. Stored webhook settings are not
+        # adapter inputs; they must not restart or pause this transport.
+        runtime_reconcile_fields=("bot_token", "proxy_url"),
         capabilities=PlatformCapabilities(
             supports_channels=True,
             supports_threads=False,

@@ -41,7 +41,9 @@ from datetime import datetime, timezone
 import errno
 import faulthandler
 import gc
+import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -55,8 +57,20 @@ import threading
 import time
 
 LANE_RUNNER = Path(__file__).with_name("ci_unit_tests.sh")
+SQLITE_TEMPLATE_BUILDER = Path(__file__).with_name("ci_sqlite_templates.py")
 DEFAULT_TMPFS_DIR = "/dev/shm"
 MIN_TMPFS_FREE_BYTES = 2 * 1024**3
+DEFAULT_SPLIT_THRESHOLD_SECONDS = 90.0
+DEFAULT_SPLIT_TARGET_SECONDS = 50.0
+DEFAULT_SPLIT_SATURATED_RATIO = 0.42
+_SHARED_SQLITE_TEMPLATE_ENV_VARS = (
+    "AVIBE_CI_SQLITE_STATE_TEMPLATE",
+    "AVIBE_CI_SQLITE_SCHEMA_TEMPLATE",
+    "AVIBE_CI_SQLITE_PRECUT_TEMPLATE",
+    "AVIBE_CI_SQLITE_TEMPLATE_SCRIPT_LOCATION",
+    "AVIBE_CI_SQLITE_TEMPLATE_HEADS",
+)
+RELEASED_SEED_CACHE_ENV = "AVIBE_CI_RELEASED_SEED_CACHE_DIR"
 MAX_FAILURE_LOG_LINES = 200
 MAX_FAILURE_LOG_LINE_CHARS = 4000
 _MAX_RAW_BUFFERED_LINE_CHARS = 65536
@@ -64,6 +78,10 @@ _MAX_RAW_BUFFERED_LINE_CHARS = 65536
 # support and ext4 relatime st_atime_ns preservation; Linux 6.x /dev/shm tmpfs
 # alters st_atime_ns on reads even when user.* xattrs are supported).
 DISK_TMP_REQUIRED_TEST_FILES = frozenset({"tests/test_mobile_health.py"})
+# Test files whose primary cost is a process-wide repository scan/collection
+# repeated in every interpreter; splitting them multiplies CPU without reducing
+# wall-clock time.
+UNSPLITTABLE_TEST_FILES = frozenset({"tests/scenarios/test_catalog_citations.py"})
 
 # Verified stub-free third-party packages pre-imported once before os.fork().
 # Repository modules (core, modules, vibe, storage, config, tests) and optional
@@ -88,6 +106,15 @@ class _PlannedFile:
     path: str
     budget: int
     baseline: str
+    weight: float = 1.0
+    batch_index: int | None = None
+    batch_count: int = 1
+
+    @property
+    def display_name(self) -> str:
+        if self.batch_count > 1 and self.batch_index is not None:
+            return f"{self.path} [batch {self.batch_index + 1}/{self.batch_count}]"
+        return self.path
 
 
 @dataclass
@@ -141,17 +168,39 @@ def _plan_shard_files(shard_index: int, shard_total: int, floor: int) -> list[_P
     return planned
 
 
-def _order_planned_descending(planned: list[_PlannedFile]) -> list[_PlannedFile]:
-    """Order planned files heaviest-first (LPT) so dynamic slots minimize tail time.
+def _split_threshold_seconds() -> float:
+    if os.environ.get("CI_UNIT_TEST_NO_SPLIT") == "1":
+        return 0.0
+    raw = os.environ.get("CI_UNIT_TEST_SPLIT_THRESHOLD_SECONDS", str(int(DEFAULT_SPLIT_THRESHOLD_SECONDS))).strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_SPLIT_THRESHOLD_SECONDS
+    return max(0.0, value)
 
-    ``scripts/ci_unit_test_shards.py`` sorts each shard's output alphabetically;
-    restoring descending planning weights ensures long files start immediately
-    and short files backfill idle slots at the end.
+
+def _split_target_seconds() -> float:
+    raw = os.environ.get("CI_UNIT_TEST_SPLIT_TARGET_SECONDS", str(int(DEFAULT_SPLIT_TARGET_SECONDS))).strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_SPLIT_TARGET_SECONDS
+    return max(1.0, value)
+
+
+def _planning_weights(planned: list[_PlannedFile]) -> tuple[dict[str, float], dict[str, float]]:
+    """Return ``(ordering_weights, measured_durations)`` for planned files.
+
+    ``ordering_weights`` includes structural fallbacks for unmeasured files so LPT
+    ordering still works; ``measured_durations`` contains only real recorded
+    durations in seconds so sub-file splitting never mistakes a unitless
+    structural weight for wall seconds.
     """
     cwd = str(Path.cwd())
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
     weights: dict[str, float] = {}
+    measured: dict[str, float] = {}
     try:
         from scripts.ci_unit_test_shards import (
             DEFAULT_PLANNING_WEIGHTS_PATH,
@@ -161,25 +210,109 @@ def _order_planned_descending(planned: list[_PlannedFile]) -> list[_PlannedFile]
 
         timings = load_timings()
         planning = timings
-        if os.environ.get("CI_UNIT_SHARD_WEIGHTS") == "true":
-            planning = load_timings(DEFAULT_PLANNING_WEIGHTS_PATH) or timings
+        if (
+            os.environ.get("CI_UNIT_SHARD_WEIGHTS") == "true"
+            or os.environ.get("CI_PR_SHARD_WEIGHTS") == "true"
+        ):
+            planning_overrides = load_timings(DEFAULT_PLANNING_WEIGHTS_PATH)
+            if planning_overrides:
+                planning = {**timings, **planning_overrides}
+        measured = dict(planning)
         paths = [Path(item.path) for item in planned if Path(item.path).is_file()]
         if paths:
             weights = expected_seconds(paths, planning)
     except Exception:
         weights = {}
+        measured = {}
+    return weights, measured
 
-    def _weight_of(item: _PlannedFile) -> float:
-        if item.path in weights:
-            return weights[item.path]
-        try:
-            if item.baseline:
-                return float(item.baseline)
-        except ValueError:
-            pass
-        return 1.0
 
-    return sorted(planned, key=lambda item: (-_weight_of(item), item.path))
+def _item_weight(item: _PlannedFile, weights: dict[str, float]) -> float:
+    if item.path in weights:
+        return weights[item.path]
+    try:
+        if item.baseline:
+            return float(item.baseline)
+    except ValueError:
+        pass
+    return 1.0
+
+
+def _item_measured_seconds(item: _PlannedFile, measured: dict[str, float]) -> float | None:
+    if item.path in measured:
+        return measured[item.path]
+    try:
+        if item.baseline:
+            return float(item.baseline)
+    except ValueError:
+        pass
+    return None
+
+
+def _order_planned_descending(planned: list[_PlannedFile]) -> list[_PlannedFile]:
+    """Order planned files heaviest-first (LPT) so dynamic slots minimize tail time.
+
+    ``scripts/ci_unit_test_shards.py`` sorts each shard's output alphabetically;
+    restoring descending planning weights ensures long files start immediately
+    and short files backfill idle slots at the end.
+    """
+    weights, _measured = _planning_weights(planned)
+    return sorted(planned, key=lambda item: (-_item_weight(item, weights), item.path))
+
+
+def _expand_and_order_tasks(planned: list[_PlannedFile], lanes: int) -> list[_PlannedFile]:
+    """Split straggler mega-slow files into parallel sub-file batches and sort heaviest-first (LPT).
+
+    Splitting adds per-batch module import and collection overhead, so it only
+    triggers when a file's measured duration exceeds both the base threshold and
+    ``per_lane_avg * DEFAULT_SPLIT_SATURATED_RATIO`` -- keeping balanced files
+    whole on saturated shards while splitting genuine mega-files (e.g. >165s on
+    a ~395s/lane full shard) into 2 batches and narrow TIA stragglers into up to
+    ``lanes`` batches so no single file creates a straggler tail.
+    """
+    weights, measured = _planning_weights(planned)
+    threshold = _split_threshold_seconds() if lanes > 1 else 0.0
+    target = _split_target_seconds()
+    total_weight = sum(_item_weight(item, weights) for item in planned)
+    per_lane_avg = total_weight / lanes if lanes > 0 else total_weight
+    effective_threshold = (
+        max(threshold, per_lane_avg * DEFAULT_SPLIT_SATURATED_RATIO) if threshold > 0.0 else 0.0
+    )
+    effective_target = max(target, per_lane_avg * 0.5)
+    tasks: list[_PlannedFile] = []
+    for item in planned:
+        weight = _item_weight(item, weights)
+        measured_secs = _item_measured_seconds(item, measured)
+        normalized = _normalize_test_relpath(item.path)
+        if (
+            effective_threshold > 0.0
+            and normalized not in UNSPLITTABLE_TEST_FILES
+            and measured_secs is not None
+            and measured_secs >= effective_threshold
+        ):
+            batch_count = min(lanes, max(2, math.ceil(measured_secs / effective_target)))
+            batch_weight = weight / batch_count
+            for batch_index in range(batch_count):
+                tasks.append(
+                    _PlannedFile(
+                        path=item.path,
+                        budget=item.budget,
+                        baseline=item.baseline,
+                        weight=batch_weight,
+                        batch_index=batch_index,
+                        batch_count=batch_count,
+                    )
+                )
+        else:
+            tasks.append(
+                _PlannedFile(
+                    path=item.path,
+                    budget=item.budget,
+                    baseline=item.baseline,
+                    weight=weight,
+                )
+            )
+    return sorted(tasks, key=lambda task: (-task.weight, task.path, task.batch_index or 0))
 
 
 def _post_exit_drain_seconds() -> float:
@@ -639,6 +772,165 @@ def _make_failure_info_log_plugin(max_lines: int = MAX_FAILURE_LOG_LINES):
     return _FailureInfoLogPlugin()
 
 
+def _make_subfile_slice_plugin(batch_index: int, batch_count: int):
+    """Build a deterministic pytest collection slicer for one batch of a split file.
+
+    Runs ``trylast=True`` (after ``_pytest.mark`` evaluates ``-m "not integration"``),
+    partitioning collected items round-robin across ``batch_count`` independent child
+    processes so every test item executes in exactly one batch.
+    """
+    import pytest
+
+    class _SubfileSlicePlugin:
+        @pytest.hookimpl(trylast=True)
+        def pytest_collection_modifyitems(self, config, items) -> None:
+            if not items:
+                return
+            selected = [item for idx, item in enumerate(items) if idx % batch_count == batch_index]
+            deselected = [item for idx, item in enumerate(items) if idx % batch_count != batch_index]
+            if deselected:
+                config.hook.pytest_deselected(items=deselected)
+            items[:] = selected
+
+    return _SubfileSlicePlugin()
+
+
+def _prepare_shard_sqlite_templates(
+    tmpfs_root: Path | None,
+) -> tuple[dict[str, str], Path | None]:
+    """Build read-only SQLite templates once per shard via a short-lived subprocess.
+
+    Running the builder in a child interpreter keeps ``storage``, ``config``,
+    ``core``, and ``vibe`` completely absent from the prefork coordinator's
+    ``sys.modules``. Returns ``(env_updates, owned_dir_to_cleanup)``.
+    """
+    if os.environ.get("CI_UNIT_TEST_NO_SQLITE_TEMPLATES") == "1":
+        return {}, None
+    if not (
+        SQLITE_TEMPLATE_BUILDER.is_file()
+        and Path("storage/migrations.py").is_file()
+        and Path("storage/importer.py").is_file()
+    ):
+        return {}, None
+
+    owned_dir: Path | None = None
+    if tmpfs_root is not None:
+        template_dir = tmpfs_root / "sqlite-templates"
+        try:
+            template_dir.mkdir(mode=0o700, exist_ok=True)
+        except OSError:
+            return {}, None
+    else:
+        try:
+            template_dir = Path(tempfile.mkdtemp(prefix=f"avibe-ci-sqlite-templates-{os.getpid()}-"))
+            owned_dir = template_dir
+        except OSError:
+            return {}, None
+
+    builder_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            *_SHARED_SQLITE_TEMPLATE_ENV_VARS,
+            "CI_TEST_METRICS_MODULES",
+            "CI_TEST_METRICS_FILE",
+            "AVIBE_CI_CHILD_MODULES_DIR",
+            "AVIBE_CI_JUNIT_DIR",
+            "CI_UNIT_TEST_SELECTED_FILES",
+        }
+    }
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(SQLITE_TEMPLATE_BUILDER), str(template_dir)],
+            cwd=Path.cwd(),
+            env=builder_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Warning: shard SQLite template build skipped ({exc}).", file=sys.stderr, flush=True)
+        if owned_dir is not None:
+            _rmtree_best_effort(owned_dir)
+        return {}, None
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:]
+        suffix = f": {detail[0]}" if detail else ""
+        print(
+            f"Warning: shard SQLite template build exited {proc.returncode}; falling back to per-file templates{suffix}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        if owned_dir is not None:
+            _rmtree_best_effort(owned_dir)
+        return {}, None
+
+    try:
+        manifest = json.loads((template_dir / "manifest.json").read_text(encoding="utf-8"))
+        script_location = manifest.get("script_location")
+        heads = manifest.get("heads")
+        if (
+            not isinstance(script_location, str)
+            or not script_location
+            or not isinstance(heads, list)
+            or not heads
+            or not all(isinstance(h, str) and h for h in heads)
+        ):
+            raise ValueError("incomplete template manifest")
+        env_updates: dict[str, str] = {
+            "AVIBE_CI_SQLITE_TEMPLATE_SCRIPT_LOCATION": script_location,
+            "AVIBE_CI_SQLITE_TEMPLATE_HEADS": ",".join(heads),
+        }
+        built_names: list[str] = []
+        for field_name, env_var, label in (
+            ("state_template", "AVIBE_CI_SQLITE_STATE_TEMPLATE", "state"),
+            ("schema_template", "AVIBE_CI_SQLITE_SCHEMA_TEMPLATE", "schema"),
+            ("precut_template", "AVIBE_CI_SQLITE_PRECUT_TEMPLATE", "precut"),
+        ):
+            value = manifest.get(field_name)
+            if isinstance(value, str) and value and Path(value).is_file():
+                env_updates[env_var] = value
+                built_names.append(label)
+        if not built_names:
+            raise ValueError("no SQLite template files produced")
+    except Exception as exc:
+        print(f"Warning: ignoring invalid shard SQLite template manifest ({exc}).", file=sys.stderr, flush=True)
+        if owned_dir is not None:
+            _rmtree_best_effort(owned_dir)
+        return {}, None
+
+    elapsed = time.monotonic() - started
+    print(
+        f"Prepared shard read-only SQLite templates ({', '.join(built_names)}) in {elapsed:.2f}s at {template_dir}.",
+        flush=True,
+    )
+    return env_updates, owned_dir
+
+
+def _prepare_released_seed_cache_dir(tmpfs_root: Path | None) -> tuple[dict[str, str], Path | None]:
+    """Create a shard-local directory for caching immutable pre-move released seeds."""
+    if os.environ.get("CI_UNIT_TEST_NO_RELEASED_SEED_CACHE") == "1":
+        return {}, None
+    if not Path("tests/fixtures/device_moved_home.py").is_file():
+        return {}, None
+    if tmpfs_root is not None:
+        cache_dir = tmpfs_root / "released-seeds"
+        try:
+            cache_dir.mkdir(mode=0o700, exist_ok=True)
+            return {RELEASED_SEED_CACHE_ENV: str(cache_dir)}, None
+        except OSError:
+            return {}, None
+    try:
+        cache_dir = Path(tempfile.mkdtemp(prefix=f"avibe-ci-released-seeds-{os.getpid()}-"))
+        return {RELEASED_SEED_CACHE_ENV: str(cache_dir)}, cache_dir
+    except OSError:
+        return {}, None
+
+
 def _run_child_test_file(
     item: _PlannedFile,
     stdout_w: int,
@@ -646,8 +938,10 @@ def _run_child_test_file(
     close_fds: list[int],
     *,
     child_tmp: Path | None = None,
+    manage_child_hook: bool = True,
+    shared_env: dict[str, str] | None = None,
 ) -> None:
-    """Execute one test file inside a freshly forked OS process and exit."""
+    """Execute one test file (or split sub-file batch) inside a freshly forked OS process and exit."""
     for fd in close_fds:
         try:
             os.close(fd)
@@ -670,6 +964,8 @@ def _run_child_test_file(
     # Prevent an outer TIA selection from leaking into tests that spawn nested
     # unit-test shard/lane runners against miniature fixture repositories.
     os.environ.pop("CI_UNIT_TEST_SELECTED_FILES", None)
+    if shared_env:
+        os.environ.update(shared_env)
 
     if child_tmp is not None:
         child_tmp_str = str(child_tmp)
@@ -697,10 +993,23 @@ def _run_child_test_file(
     if child_tmp is not None:
         argv.append(f"--basetemp={child_tmp / 'pytest'}")
     sys.argv = ["pytest", *argv]
-    metrics = FileMetrics(item.path, started_at)
-    failure_logs = _make_failure_info_log_plugin()
-    exit_code = int(pytest.main(argv, plugins=[metrics, failure_logs]))
-    metrics.emit(diagnostics, exit_code)
+    split_batch = (
+        (item.batch_index, item.batch_count)
+        if item.batch_count > 1 and item.batch_index is not None
+        else None
+    )
+    with FileMetrics(
+        item.path,
+        started_at,
+        manage_child_hook=manage_child_hook,
+        split_batch=split_batch,
+    ) as metrics:
+        failure_logs = _make_failure_info_log_plugin()
+        plugins = [metrics, failure_logs]
+        if split_batch is not None:
+            plugins.append(_make_subfile_slice_plugin(split_batch[0], split_batch[1]))
+        exit_code = int(pytest.main(argv, plugins=plugins))
+        metrics.emit(diagnostics, exit_code)
     try:
         diagnostics.flush()
     except OSError:
@@ -760,12 +1069,16 @@ def _decode_wait_status(status: int) -> int:
 
 def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     floor = _file_timeout_floor()
-    planned = _order_planned_descending(_plan_shard_files(shard_index, shard_total, floor))
+    planned_files = _plan_shard_files(shard_index, shard_total, floor)
+    planned = _expand_and_order_tasks(planned_files, lanes)
     effective_lanes = max(1, min(lanes, len(planned)))
     post_exit_drain = _post_exit_drain_seconds()
     if not _preimport_safe_modules():
-        return _run_subprocess_lanes(shard_index, shard_total, effective_lanes)
+        return _run_subprocess_lanes(shard_index, shard_total, max(1, min(lanes, len(planned_files))))
     os.environ.pop("CI_UNIT_TEST_SELECTED_FILES", None)
+    # Never inherit an outer shard's template or seed cache paths into nested runs.
+    for var in (*_SHARED_SQLITE_TEMPLATE_ENV_VARS, RELEASED_SEED_CACHE_ENV):
+        os.environ.pop(var, None)
 
     out_buf = sys.stdout.buffer
     err_buf = sys.stderr.buffer
@@ -777,6 +1090,7 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
     slot_passed = [0] * effective_lanes
     slot_empty: list[list[str]] = [[] for _ in range(effective_lanes)]
     slot_failed: list[list[tuple[str, int]]] = [[] for _ in range(effective_lanes)]
+    file_outcomes: dict[str, list[tuple[int, int, str]]] = {}
     selected = 0
     cancelled_signal: int | None = None
 
@@ -820,6 +1134,14 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
     coordinator_pid = os.getpid()
     tmpfs_root: Path | None = None
+    owned_template_dir: Path | None = None
+    owned_seed_cache_dir: Path | None = None
+    shared_env: dict[str, str] = {}
+    child_pth: Path | None = None
+    remove_child_pth = None
+    metrics_modules_enabled = os.environ.get("CI_TEST_METRICS_MODULES") == "1"
+    metrics_file_raw = os.environ.get("CI_TEST_METRICS_FILE", "").strip()
+    metrics_file = Path(os.path.abspath(metrics_file_raw)) if metrics_file_raw else None
     try:
         tmpfs_root = _create_tmpfs_root("avibe-ci-unit")
         if tmpfs_root is not None:
@@ -827,6 +1149,32 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 f"Using tmpfs TMPDIR root {tmpfs_root} ({len(DISK_TMP_REQUIRED_TEST_FILES)} file(s) pinned to default disk TMPDIR).",
                 flush=True,
             )
+        template_env, owned_template_dir = _prepare_shard_sqlite_templates(tmpfs_root)
+        seed_cache_env, owned_seed_cache_dir = _prepare_released_seed_cache_dir(tmpfs_root)
+        shared_env = {**template_env, **seed_cache_env}
+        split_files = sorted({t.path for t in planned if t.batch_count > 1})
+        if split_files:
+            print(
+                f"Splitting {len(split_files)} slow test file(s) across up to {effective_lanes} parallel lane(s): "
+                + ", ".join(split_files),
+                flush=True,
+            )
+
+        if metrics_file is not None or metrics_modules_enabled:
+            from scripts.ci_pytest_metrics import (
+                emit_prefork_baseline,
+                initialize_metrics_file,
+                install_child_telemetry_pth,
+                loaded_repo_modules,
+                remove_child_telemetry_pth,
+            )
+
+            remove_child_pth = remove_child_telemetry_pth
+            if metrics_file is not None:
+                initialize_metrics_file(metrics_file)
+            if metrics_modules_enabled:
+                emit_prefork_baseline(sys.stderr, loaded_repo_modules(), metrics_file=metrics_file)
+                child_pth = install_child_telemetry_pth()
         while (not cancelled_signal and pending) or active:
             while not cancelled_signal and free_slots and pending:
                 slot = free_slots.popleft()
@@ -858,7 +1206,15 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 started_at = time.monotonic()
                 pid = os.fork()
                 if pid == 0:
-                    _run_child_test_file(item, stdout_w, stderr_w, other_fds, child_tmp=child_tmp)
+                    _run_child_test_file(
+                        item,
+                        stdout_w,
+                        stderr_w,
+                        other_fds,
+                        child_tmp=child_tmp,
+                        manage_child_hook=False,
+                        shared_env=shared_env,
+                    )
                     os._exit(1)
 
                 os.close(stdout_w)
@@ -867,13 +1223,13 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 os.set_blocking(stderr_r, False)
                 if item.baseline:
                     start_msg = (
-                        f"Starting {item.path} "
+                        f"Starting {item.display_name} "
                         f"(slot={slot}, pid={pid}, started={started_wall}, timeout {item.budget}s, "
                         f"budgeted from its recorded {item.baseline}s).\n"
                     )
                 else:
                     start_msg = (
-                        f"Starting {item.path} "
+                        f"Starting {item.display_name} "
                         f"(slot={slot}, pid={pid}, started={started_wall}, timeout {item.budget}s).\n"
                     )
                 _write_lane_line(out_buf, slot, start_msg.encode())
@@ -957,13 +1313,13 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                 _write_lane_line(
                     out_buf,
                     child.slot,
-                    f"Finished {child.item.path} in {elapsed}s with exit code {rc}.\n".encode(),
+                    f"Finished {child.item.display_name} in {elapsed}s with exit code {rc}.\n".encode(),
                 )
                 if rc != 0 and elapsed >= child.item.budget:
                     _write_lane_line(
                         out_buf,
                         child.slot,
-                        f"  ^ {child.item.path} hit its {child.item.budget}s watchdog.\n".encode(),
+                        f"  ^ {child.item.display_name} hit its {child.item.budget}s watchdog.\n".encode(),
                     )
                     if child.item.baseline:
                         _write_lane_line(
@@ -984,18 +1340,31 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
                     )
                 if child.tmp_dir is not None:
                     _rmtree_best_effort(child.tmp_dir)
+                file_outcomes.setdefault(child.item.path, []).append((rc, child.slot, child.item.display_name))
                 if rc == 0:
                     slot_passed[child.slot] += 1
                 elif rc == 5:
-                    slot_empty[child.slot].append(child.item.path)
+                    if child.item.batch_count == 1:
+                        slot_empty[child.slot].append(child.item.path)
                 else:
-                    slot_failed[child.slot].append((child.item.path, child.pid))
+                    slot_failed[child.slot].append((child.item.display_name, child.pid))
                 free_slots.append(child.slot)
     finally:
         if os.getpid() == coordinator_pid:
             selector.close()
+            if child_pth is not None and remove_child_pth is not None:
+                remove_child_pth(child_pth)
+            if owned_template_dir is not None:
+                _rmtree_best_effort(owned_template_dir)
+            if owned_seed_cache_dir is not None:
+                _rmtree_best_effort(owned_seed_cache_dir)
             if tmpfs_root is not None:
                 _rmtree_best_effort(tmpfs_root)
+
+    # Record a split file as empty/skipped only if ALL of its batches collected zero tests.
+    for path, outcomes in file_outcomes.items():
+        if len(outcomes) > 1 and all(rc == 5 for rc, _slot, _name in outcomes):
+            slot_empty[outcomes[0][1]].append(path)
 
     if cancelled_signal is not None:
         print(
@@ -1062,17 +1431,30 @@ def _run_prefork_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
 
 
 def _run_subprocess_lanes(shard_index: int, shard_total: int, lanes: int) -> int:
+    for var in (*_SHARED_SQLITE_TEMPLATE_ENV_VARS, RELEASED_SEED_CACHE_ENV):
+        os.environ.pop(var, None)
     effective_lanes = lanes
     raw_selected = os.environ.get("CI_UNIT_TEST_SELECTED_FILES", "").strip()
     if raw_selected and shard_total == 1:
-        import json
-
         try:
             parsed = json.loads(raw_selected)
         except ValueError:
             parsed = None
         if isinstance(parsed, list) and parsed:
             effective_lanes = max(1, min(lanes, len(parsed)))
+    metrics_modules_enabled = os.environ.get("CI_TEST_METRICS_MODULES") == "1"
+    metrics_file_raw = os.environ.get("CI_TEST_METRICS_FILE", "").strip()
+    metrics_file = Path(os.path.abspath(metrics_file_raw)) if metrics_file_raw else None
+    if metrics_file is not None or metrics_modules_enabled:
+        cwd = str(Path.cwd())
+        if cwd not in sys.path:
+            sys.path.insert(0, cwd)
+        from scripts.ci_pytest_metrics import emit_prefork_baseline, initialize_metrics_file
+
+        if metrics_file is not None:
+            initialize_metrics_file(metrics_file)
+        if metrics_modules_enabled:
+            emit_prefork_baseline(sys.stderr, [], metrics_file=metrics_file)
     output = sys.stdout.buffer
     output_lock = threading.Lock()
     processes = [

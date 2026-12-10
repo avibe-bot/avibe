@@ -436,20 +436,38 @@ def provenance_record(
     return record
 
 
-def reuse_verified(manifest: dict, target: str, output: Path) -> bool:
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate provenance field")
+    return result
+
+
+def reuse_verified(
+    manifest: dict,
+    target: str,
+    output: Path,
+    *,
+    verify_windows_contract: bool = True,
+) -> bool:
     """Accept an already prepared helper only when it passes a fresh build's checks.
 
     The helper and its provenance must describe exactly the pinned source, patch,
     snapshot, and target, and the binary must hash to the recorded value. It then
     passes the same architecture and tool-contract checks as a helper built here,
-    plus code-signature verification on macOS. Anything else is rebuilt from source.
+    plus code-signature verification on macOS. When Windows contract verification
+    is deferred, the caller's ordinary-user fixture verifies tools/list and
+    dump-docs before packaging. Anything else is rebuilt from source.
     """
     provenance_path = output.with_name(f"{output.name}.provenance.json")
     if any(path.is_symlink() or not path.is_file() for path in (output, provenance_path)):
         return False
     try:
-        recorded = json.loads(provenance_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        recorded = json.loads(
+            provenance_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
         return False
     patch = ROOT / "cua-driver" / patch_chain_for_target(manifest, target)[-1]["file"]
     expected = provenance_record(
@@ -463,7 +481,8 @@ def reuse_verified(manifest: dict, target: str, output: Path) -> bool:
     try:
         verify_architecture(output, target)
         if target == WINDOWS_TARGET:
-            verify_windows_built_contract(output)
+            if verify_windows_contract:
+                verify_windows_built_contract(output)
         else:
             verify_code_signature(output)
             verify_built_contract(output)
@@ -492,7 +511,12 @@ def prepare(
     destination = (output_dir or ROOT / "src-tauri" / "binaries").resolve()
     destination.mkdir(parents=True, exist_ok=True)
     output = destination / f"cua-driver-{target}{'.exe' if target == WINDOWS_TARGET else ''}"
-    if reuse and reuse_verified(manifest, target, output):
+    if reuse and reuse_verified(
+        manifest,
+        target,
+        output,
+        verify_windows_contract=verify_windows_contract,
+    ):
         return output
 
     with tempfile.TemporaryDirectory(prefix="avibe-cua-driver-") as temporary:

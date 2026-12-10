@@ -463,7 +463,7 @@ def test_lint_concurrency_isolates_trusted_rc_candidate_with_no_extra_write_perm
         workflow["run-name"],
     )
     assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["jobs"]["changes"]["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["changes"]["permissions"] == {"contents": "read", "actions": "read"}
     assert "dedup-cancel" not in workflow["jobs"]
     assert "claim" not in workflow["jobs"]
     for job_name, job in workflow["jobs"].items():

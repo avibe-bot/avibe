@@ -262,7 +262,10 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
             assert any("SEARCH" in step and "ix_who_messages_legacy" in step for step in plan), (sql, plan)
             assert not any("SCAN " in step or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
         else:
-            assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), (sql, plan)
+            assert not any(
+                ("SCAN " in step and not step.startswith("SCAN (subquery-")) or "TEMP B-TREE" in step
+                for step in plan
+            ), (sql, plan)
 
 
 def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monkeypatch, capsys):
@@ -621,7 +624,7 @@ def test_oversubscribed_peers_only_load_full_rows_for_winners(db):
     assert len(rows) == 12
     # Full Session details join its self-description. Do not load that payload
     # for any peer ranked below the display budget.
-    hydrated = [p[0] for s, p in reads if "join session_who_lines" in s.lower()]
+    hydrated = [sid for s, p in reads if "join session_who_lines" in s.lower() for sid in p]
     assert sorted(hydrated) == sorted(["caller", *(r["session_id"] for r in rows)])
 
 
@@ -750,3 +753,231 @@ def test_a_running_bot_reads_working():
         }
     )
     assert "@<bot:product> 产品伙伴 · working 1m" in text
+
+
+def test_roster_snapshot_batches_sql_in_constant_queries_across_sessions(db):
+    """Displayed session growth must stay O(1) in SQL round-trips with indexed plans."""
+    session(db, "caller")
+    session(db, "archived_owner")
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='archived_owner'")
+
+    def populate_sessions(start: int, end: int) -> None:
+        for i in range(start, end):
+            sid = f"lane{i:02d}"
+            session(db, sid)
+            run(db, f"disp-{i:02d}", sid, "agent_run", "succeeded", "caller")
+            message(
+                db,
+                sid,
+                f"m-first-{i:02d}",
+                "harness",
+                f"Goal {i:02d}",
+                AT,
+                {"scheduled_provenance": {"platform_specific": {"task_execution_id": f"disp-{i:02d}"}}},
+            )
+            message(db, sid, f"m-reply-{i:02d}", "result", f"Reply {i:02d}. Extra detail.", "2026-11-29T11:58:00Z")
+            db.exec_driver_sql(
+                "INSERT INTO session_delegations VALUES('caller',?,?,?,'answered',NULL,?)",
+                (sid, f"m-first-{i:02d}", f"disp-{i:02d}", AT),
+            )
+            # Mix fresh own_line, stale own_line, and goal-only rows.
+            if i % 3 == 0:
+                set_line(db, sid, f"Fresh own {i:02d}", NOW - timedelta(minutes=15))
+            elif i % 3 == 1:
+                set_line(db, sid, f"Stale own {i:02d}", NOW - timedelta(hours=4))
+                for t in range(3):
+                    tat = (NOW - timedelta(hours=3) + timedelta(minutes=t)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    db.exec_driver_sql(
+                        "INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,"
+                        "start_attempt_id,dispatch_text,dispatch_sha256,start_receipt_outcome,created_at,updated_at,"
+                        "started_at,terminal_at,terminal_outcome) VALUES(?,?,?,'terminal','vibey',?,'go','hash',"
+                        "'accepted',?,?,?,?,'completed')",
+                        (f"t-{i:02d}-{t}", sid, f"d-{i:02d}-{t}", f"a-{i:02d}-{t}", tat, tat, tat, tat),
+                    )
+            # Mix live running, live queued, and idle sessions.
+            if i % 4 == 0:
+                run(db, f"live-{i:02d}", sid, "agent_run", "running")
+            elif i % 4 == 1:
+                run(db, f"live-{i:02d}", sid, "agent_run", "queued")
+            # Attach watches, named tasks, and unnamed/fallback tasks.
+            if i % 2 == 0:
+                db.execute(
+                    run_definitions.insert().values(
+                        id=f"w-{i:02d}",
+                        name=f"Watch {i:02d}",
+                        definition_type="watch",
+                        session_id=sid,
+                        enabled=1,
+                        metadata_json="{}",
+                        created_at=AT,
+                        updated_at=AT,
+                    )
+                )
+            else:
+                db.execute(
+                    run_definitions.insert().values(
+                        id=f"task-{i:02d}",
+                        name=None,
+                        definition_type="scheduled",
+                        session_id=sid,
+                        message=f"Check build {i:02d}",
+                        enabled=1,
+                        metadata_json=json.dumps({"created_by": {"caller": {"session_id": "archived_owner"}}}),
+                        created_at=AT,
+                        updated_at=AT,
+                    )
+                )
+
+    def measure_snapshot() -> tuple[dict, list[tuple[str, object]]]:
+        captured: list[tuple[str, object]] = []
+        listener = lambda c, cu, s, p, *_: captured.append((s, p))
+        event.listen(db, "before_cursor_execute", listener)
+        try:
+            payload = Roster(db, "caller", NOW).snapshot(all_rows=True)
+        finally:
+            event.remove(db, "before_cursor_execute", listener)
+        return payload, captured
+
+    populate_sessions(0, 5)
+    small_payload, small_stmts = measure_snapshot()
+    assert len(small_payload["sessions"]["yours"]) == 5
+
+    populate_sessions(5, 25)
+    large_payload, large_stmts = measure_snapshot()
+    rows = {r["session_id"]: r for r in large_payload["sessions"]["yours"]}
+    assert len(rows) == 25
+
+    # Verify representative batched outputs across fresh own_line, stale own_line, goal-only, and tasks/watches.
+    assert (rows["lane00"]["doing"], rows["lane00"]["doing_source"], rows["lane00"]["state"]) == (
+        "Fresh own 00",
+        "own_line",
+        "running",
+    )
+    assert rows["lane00"]["waits"] == ['Watch "Watch 00"']
+    assert (rows["lane01"]["doing"], rows["lane01"]["doing_source"], rows["lane01"]["state"]) == (
+        "Goal 01",
+        "goal",
+        "queued",
+    )
+    assert rows["lane01"]["waits"] == ['Task "Check build 01"']
+    assert (rows["lane02"]["doing"], rows["lane02"]["doing_source"], rows["lane02"]["from"], rows["lane02"]["last"]) == (
+        "Goal 02",
+        "goal",
+        "you",
+        "Reply 02.",
+    )
+
+    # Pre-fix code executes ~30 queries per displayed session (~750+ for 25 sessions).
+    # Batched queries stay bounded and grow by at most a handful of chunk steps.
+    assert len(large_stmts) <= 45, f"Expected <=45 batched queries for 25 sessions, got {len(large_stmts)}"
+    assert len(large_stmts) - len(small_stmts) <= 6, (
+        f"SQL count grew linearly from {len(small_stmts)} (5 sessions) to {len(large_stmts)} (25 sessions)"
+    )
+
+    # Every emitted SELECT must stay index-backed without table scans or unexpected temp B-trees.
+    for sql, params in large_stmts:
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        if "FROM session_turns WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
+            index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
+            assert any(index in step for step in plan), (sql, plan)
+        elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
+            assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
+        elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
+            assert any("SEARCH" in step and "ix_who_messages_legacy" in step for step in plan), (sql, plan)
+            assert not any("SCAN " in step or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
+        else:
+            assert not any(
+                ("SCAN " in step and not step.startswith("SCAN (subquery-")) or "TEMP B-TREE" in step
+                for step in plan
+            ), (sql, plan)
+
+
+def test_batched_dispatch_and_live_state_bound_duplicate_queued_runs_in_sql(db):
+    """A large queued-run backlog to one recipient must stay O(1) rows in SQL."""
+    session(db, "sender")
+    session(db, "target")
+    db.execute(
+        agent_runs.insert(),
+        [
+            dict(
+                id=f"dup-{i:03d}",
+                session_id="target",
+                run_type="agent_run",
+                status="queued",
+                source_kind="agent",
+                source_actor="sender",
+                created_at=AT,
+                updated_at=AT,
+                metadata_json="{}",
+            )
+            for i in range(120)
+        ],
+    )
+    captured: list[tuple[str, object]] = []
+
+    def record(c, cu, s, p, *_):
+        if "FROM agent_runs" in s:
+            captured.append((s, p))
+
+    event.listen(db, "before_cursor_execute", record)
+    try:
+        roster = Roster(db, "sender", NOW)
+        detail = roster.detail("sender")
+        target_detail = roster.detail("target")
+    finally:
+        event.remove(db, "before_cursor_execute", record)
+
+    assert detail["waits_detail"]["sessions"] == ["target"]
+    assert target_detail["state"] == "queued"
+    assert captured, "Expected agent_runs queries to run"
+    rows_fetched = [len(db.exec_driver_sql(s, p).all()) for s, p in captured]
+    assert all(count <= 1 for count in rows_fetched), list(zip(rows_fetched, captured))
+
+
+def test_batched_task_prefetch_preserves_per_owner_sql_limits(db):
+    """A heavy task backlog on one owner must stay bounded in SQL without starving sibling owners."""
+    from core.services.who import COUNT_WINDOW
+
+    session(db, "heavy")
+    session(db, "light")
+    session(db, "light2")
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'scheduled','heavy',1,?,?,'{}')",
+        [(f"ht{i}", f"Heavy {i}", AT, AT) for i in range(COUNT_WINDOW + 250)],
+    )
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'scheduled','light',1,?,?,'{}')",
+        [(f"lt{i}", f"Light {i}", AT, AT) for i in range(2)],
+    )
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'scheduled','light2',1,?,?,'{}')",
+        [("lt2-0", "Light2 0", AT, AT)],
+    )
+    captured: list[tuple[str, object]] = []
+    listener = lambda c, cu, s, p, *_: captured.append((s, p)) if "FROM run_definitions" in s and "LEFT OUTER JOIN" in s else None
+    event.listen(db, "before_cursor_execute", listener)
+    try:
+        payload = Roster(db, None, NOW).snapshot(all_rows=True)
+    finally:
+        event.remove(db, "before_cursor_execute", listener)
+
+    rows = {r["session_id"]: r for r in payload["sessions"]["recent"]}
+    assert rows["heavy"]["waits_detail"]["more_definitions_is_lower_bound"]
+    assert rows["heavy"]["waits_detail"]["more_definitions"] == COUNT_WINDOW - 2
+    assert rows["light"]["waits"] == ['Task "Light 0"', 'Task "Light 1"']
+    assert rows["light2"]["waits"] == ['Task "Light2 0"']
+    assert captured, "Expected batched scheduled task queries to run"
+    for sql, params in captured:
+        fetched = len(db.exec_driver_sql(sql, params).all())
+        assert fetched <= COUNT_WINDOW + 1, (fetched, sql)
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        coroutines = {step.removeprefix("CO-ROUTINE ") for step in plan if step.startswith("CO-ROUTINE ")}
+        assert not any(
+            (step.startswith("SCAN ") and step.removeprefix("SCAN ") not in coroutines) or "TEMP B-TREE" in step
+            for step in plan
+        ), (sql, plan)

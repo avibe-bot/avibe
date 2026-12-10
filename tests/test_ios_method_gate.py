@@ -803,15 +803,22 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     opt_triggers = opt.get(True) or opt.get('on')
     assert set(opt_triggers) == {'workflow_dispatch'}
     opt_inputs = opt_triggers['workflow_dispatch']['inputs']
-    assert set(opt_inputs) == {'source_sha', 'only_fixture_test'}
+    assert set(opt_inputs) == {'source_sha', 'only_fixture_test', 'design_frames', 'design_frame_ids'}
     assert opt_inputs['source_sha']['required'] is True
     assert opt_inputs['only_fixture_test']['required'] is False
     assert opt_inputs['only_fixture_test']['default'] == ''
     assert opt_inputs['only_fixture_test']['type'] == 'string'
+    assert opt_inputs['design_frames']['required'] is False
+    assert opt_inputs['design_frames']['default'] is False
+    assert opt_inputs['design_frames']['type'] == 'boolean'
+    assert opt_inputs['design_frame_ids']['required'] is False
+    assert opt_inputs['design_frame_ids']['type'] == 'string'
     assert opt['permissions'] == {'contents': 'read'}
     assert opt['concurrency']['cancel-in-progress'] is False
     opt_jobs = opt['jobs']
-    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test'}
+    assert set(opt_jobs) == {
+        'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test', 'design-frames',
+    }
     for name in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict'):
         assert opt_jobs[name]['env']['IOS_GATE_MODE'] == 'optional-pr', name
         assert opt_jobs[name]['env']['WORKFLOW_PATH'] == '.github/workflows/ios-optional-pr.yml', name
@@ -2546,21 +2553,24 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
         assert outs['needs_fixture_resolve'] == exp_needs_resolve
         assert outs['execution_mode'] == exp_mode
 
-    # 2. Verify Mac job graph mutual exclusion between empty (shards) and named (fixture) modes.
+    # 2. Verify Mac job graph mutual exclusion between empty (shards), named (fixture), and design-frames modes.
     mac_jobs = {name for name, cfg in jobs.items() if cfg.get('runs-on') == 'xcode-27'}
-    assert mac_jobs == {'gate-build', 'gate-shard', 'fixture-test'}
+    assert mac_jobs == {'gate-build', 'gate-shard', 'fixture-test', 'design-frames'}
     assert 'strategy' not in jobs['fixture-test']
+    assert 'strategy' not in jobs['design-frames']
     assert jobs['gate-shard']['strategy']['matrix'] == {'shard': [0, 1, 2, 3]}
 
     def eval_job_if(expr: str, *, prepare_result: str, execution_mode: str, gate_build_result: str = 'skipped',
                     gate_build_plan: str = '', gate_build_products: str = '',
-                    gate_build_attempt: str = '') -> bool:
+                    gate_build_attempt: str = '', design_frames: bool = False) -> bool:
         py_expr = ' '.join(expr.split())
         replacements = {
             'always()': 'True',
             "needs.prepare.result == 'success'": repr(prepare_result == 'success'),
             "needs.prepare.outputs.execution_mode == 'shards'": repr(execution_mode == 'shards'),
             "needs.prepare.outputs.execution_mode == 'fixture'": repr(execution_mode == 'fixture'),
+            "needs.prepare.outputs.execution_mode == 'design-frames'": repr(execution_mode == 'design-frames'),
+            'inputs.design_frames == true': repr(design_frames is True),
             "needs.gate-build.result == 'success'": repr(gate_build_result == 'success'),
             "needs.gate-build.outputs.plan != ''": repr(gate_build_plan != ''),
             "needs.gate-build.outputs.products != ''": repr(gate_build_products != ''),
@@ -2573,7 +2583,7 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
         assert set(re.findall(r'[A-Za-z_][A-Za-z0-9_.-]*', py_expr)) <= {'True', 'False', 'and', 'or'}, py_expr
         return bool(eval(py_expr, {'__builtins__': {}}))  # noqa: S307
 
-    # Empty input (execution_mode='shards'): gate-build + gate-shard + verdict run; fixture-test skipped.
+    # Empty input (execution_mode='shards'): gate-build + gate-shard + verdict run; fixture-test and design-frames skipped.
     assert eval_job_if(jobs['gate-build']['if'], prepare_result='success', execution_mode='shards') is True
     assert eval_job_if(
         jobs['gate-shard']['if'], prepare_result='success', execution_mode='shards',
@@ -2587,16 +2597,26 @@ def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_bounda
     ) is False
     assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='shards') is True
     assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='shards') is False
+    assert eval_job_if(jobs['design-frames']['if'], prepare_result='success', execution_mode='shards', design_frames=False) is False
 
-    # Named input (execution_mode='fixture'): ONLY fixture-test (single Mac) runs; 0 gate-build/shard/verdict jobs.
+    # Named input (execution_mode='fixture'): ONLY fixture-test (single Mac) runs; 0 gate-build/shard/verdict/design-frames jobs.
     assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='fixture') is True
     assert eval_job_if(jobs['gate-build']['if'], prepare_result='success', execution_mode='fixture') is False
     assert eval_job_if(jobs['gate-shard']['if'], prepare_result='success', execution_mode='fixture') is False
     assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='fixture') is False
+    assert eval_job_if(jobs['design-frames']['if'], prepare_result='success', execution_mode='fixture', design_frames=False) is False
+
+    # design_frames=true (execution_mode='design-frames'): ONLY design-frames runs; all other jobs skipped.
+    assert eval_job_if(jobs['design-frames']['if'], prepare_result='success', execution_mode='design-frames', design_frames=True) is True
+    assert eval_job_if(jobs['design-frames']['if'], prepare_result='success', execution_mode='design-frames', design_frames=False) is False
+    assert eval_job_if(jobs['gate-build']['if'], prepare_result='success', execution_mode='design-frames', design_frames=True) is False
+    assert eval_job_if(jobs['gate-shard']['if'], prepare_result='success', execution_mode='design-frames', design_frames=True) is False
+    assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='design-frames', design_frames=True) is False
+    assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='design-frames', design_frames=True) is False
 
     # Prepare failure: ZERO Mac jobs and ZERO verdict jobs run.
-    for jname in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test'):
-        assert eval_job_if(jobs[jname]['if'], prepare_result='failure', execution_mode='') is False, jname
+    for jname in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test', 'design-frames'):
+        assert eval_job_if(jobs[jname]['if'], prepare_result='failure', execution_mode='', design_frames=True) is False, jname
 
     # 3. Trusted validator boundary: input passed only as env data, never interpolated into run:,
     #    and validator runs isolated (`python3 -I`) from trusted workflow_sha checkout, never candidate.

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Globe, Info, KeyRound, Link2, Loader2, LockKeyhole, PenTool, Puzzle, RefreshCw, ShieldCheck, Tag, Trash2, Wallet } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Clock, Copy, ExternalLink, Globe, Info, KeyRound, Link2, Loader2, LockKeyhole, PenTool, Puzzle, RefreshCw, ShieldCheck, Tag, Trash2, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
 
@@ -21,7 +21,7 @@ import { isVaultPasskeyFallback, openVaultsInBrowser, useVaultPasskeyHandoff } f
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { VaultEntryNotice } from './vault-entry-notice';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
-import { vaultHasNamedFieldShape, vaultFieldNames } from '@/lib/vaultFields';
+import { vaultHasNamedFieldShape, vaultFieldNames, vaultRecordName } from '@/lib/vaultFields';
 import { usePreparedRequest } from '@/lib/usePreparedRequest';
 import { openVaultAuthorizationWindow, type VaultSandboxSignScheme } from '@/lib/vaultSandboxClient';
 import { SigningAddressList } from './signing-address-list';
@@ -63,6 +63,7 @@ function grantDurationApiValue(choice: GrantDurationChoice): VaultGrantDuration 
 type GrantOption = {
   grant_id: string;
   default_ttl_seconds?: number;
+  default_grant_duration?: VaultGrantDuration;
   session_binding_default?: boolean;
   /** The grant is consumed after a single delivery — the agent never gets a timed window. */
   one_shot?: boolean;
@@ -332,6 +333,8 @@ export const VaultApprovalCard: React.FC<{
     /** A seed-phrase wallet's chain and account, chosen when the Agent asked (server-created). */
     /** `address_type`: a Bitcoin request's script type, as the Agent asked; absent on older requests (Taproot). */
     derivation?: { chain: 'evm' | 'bitcoin' | 'solana'; account: number; address_type?: BitcoinAddressType };
+    field?: string;
+    reason?: string;
   };
   // A seed-phrase wallet's request carries the account as it was when the Agent asked: the card
   // shows that snapshot, never the wallet's current row (docs/plans/vault-hd-wallets.md).
@@ -344,6 +347,14 @@ export const VaultApprovalCard: React.FC<{
   const signsMessage = delivery.scheme === 'ed25519';
   const signInput = signsMessage ? delivery.message_hex : delivery.digest || undefined;
   const isDelete = (card?.request_type ?? request.request_type) === 'delete';
+  const isTotp = !isSign && !isDelete && card?.purpose === 'totp';
+  const totpField = isTotp
+    ? (delivery.field
+      || (Array.isArray(card?.source_selector?.env) && card.source_selector.env[0]?.includes('.')
+        ? card.source_selector.env[0].split('.')[1]
+        : undefined))
+    : undefined;
+  const totpReason = isTotp ? (delivery.reason || card?.reason || null) : null;
   const isKeypair = card?.kind === 'keypair';
 
   // A grant covers a fixed protected set — there is no scope picker.
@@ -358,6 +369,9 @@ export const VaultApprovalCard: React.FC<{
     if (isSign) return card?.secret_name ? [card.secret_name] : [];
     return option?.member_snapshot?.length ? option.member_snapshot : (card?.secret_names ?? (card?.secret_name ? [card.secret_name] : []));
   }, [card, isSign, option]);
+  const totpTargetLabel = isTotp && totpField
+    ? vaultRecordName(memberNames[0] ?? card?.secret_name ?? '', totpField, '')
+    : null;
   // Protected secret names to be granted (design: "show the protected secret names covered").
   const namedDeleteFields = useMemo(() => {
     if (!isDelete || !card) return [];
@@ -372,6 +386,9 @@ export const VaultApprovalCard: React.FC<{
   const sourceChips = useMemo(() => {
     const chips: Array<{ key: string; label: string; icon: typeof KeyRound; mono?: boolean }> = [];
     for (const env of source.env ?? []) chips.push({ key: `env:${env}`, label: env, icon: KeyRound, mono: true });
+    for (const envFrom of source.env_from ?? []) {
+      chips.push({ key: `env-from:${envFrom}`, label: t('vaults.approval.sourceEnvFrom', { name: envFrom }), icon: KeyRound });
+    }
     const { tags, skills } = partitionTags(source.tags);
     for (const skill of skills) chips.push({ key: `skill:${skill}`, label: t('vaults.approval.sourceSkill', { name: skill }), icon: Puzzle });
     for (const tag of tags) chips.push({ key: `tag:${tag}`, label: t('vaults.approval.sourceTag', { name: tag }), icon: Tag });
@@ -380,7 +397,9 @@ export const VaultApprovalCard: React.FC<{
   const [thisSessionOnly, setThisSessionOnly] = useState(() => option?.session_binding_default !== false);
   // Approver-chosen agent access duration (protocol v2 §7.1): the daemon remembers the last choice,
   // so seed from `GET /api/vault/settings` and default to 5 min until it loads. Access requests only.
-  const [grantDuration, setGrantDuration] = useState<GrantDurationChoice>('300');
+  const [grantDuration, setGrantDuration] = useState<GrantDurationChoice>(() =>
+    isTotp || option?.default_grant_duration === 'one-time' ? 'one-time' : '300',
+  );
   // Once the approver has picked a duration, the async settings seed must not clobber it if the GET
   // happens to resolve after the click.
   const grantTouchedRef = useRef(false);
@@ -407,9 +426,9 @@ export const VaultApprovalCard: React.FC<{
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
   useEffect(() => {
-    // Skip the remembered-choice seed for sign requests and one-shot grants (one-shot is forced to
-    // one-time, so seeding a remembered 5 min to 1 hour would be misleading and pointless).
-    if (isSign || isOneShot || isDelete) return;
+    // Skip the remembered-choice seed for sign requests, one-shot grants, and TOTP requests
+    // (TOTP defaults to one-time regardless of the user's last timed grant choice).
+    if (isSign || isOneShot || isDelete || isTotp) return;
     let alive = true;
     api
       .getVaultSettings()
@@ -420,7 +439,7 @@ export const VaultApprovalCard: React.FC<{
     return () => {
       alive = false;
     };
-  }, [api, isDelete, isOneShot, isSign]);
+  }, [api, isDelete, isOneShot, isSign, isTotp]);
 
   // Sign approvals: fetch the key's derived addresses (best-effort) so the human sees which
   // on-chain identity is about to sign — not just an opaque digest. Addresses are public.
@@ -569,7 +588,7 @@ export const VaultApprovalCard: React.FC<{
       // Remember the approver's choice as next time's default — but not for one-shot, where the
       // duration was forced to one-time (not chosen), so persisting it would wrongly bias the next
       // approval. Only an approval remembers it: issuing contexts for an open card does not.
-      if (!isOneShot) void api.saveVaultSettings({ last_grant_ttl: durationValue }).catch(() => undefined);
+      if (!isOneShot && !isTotp) void api.saveVaultSettings({ last_grant_ttl: durationValue }).catch(() => undefined);
       setResolved(true);
       onResolved({ kind: 'approved', requestType: 'access' });
     });
@@ -701,17 +720,29 @@ export const VaultApprovalCard: React.FC<{
         <div
           className={cn(
             'flex size-10 shrink-0 items-center justify-center rounded-xl',
-            isSign ? 'bg-violet/15 text-violet-ink' : 'bg-gold/15 text-gold-ink',
+            isSign ? 'bg-violet/15 text-violet-ink' : isTotp ? 'bg-mint-soft text-mint-ink' : 'bg-gold/15 text-gold-ink',
           )}
         >
-          {isDelete ? <Trash2 className="size-5" /> : isSign ? <PenTool className="size-5" /> : <LockKeyhole className="size-5" />}
+          {isDelete ? <Trash2 className="size-5" /> : isSign ? <PenTool className="size-5" /> : isTotp ? <Clock className="size-5" /> : <LockKeyhole className="size-5" />}
         </div>
         <div className="flex flex-col gap-0.5">
           <span className="text-[15px] font-semibold">
-            {isDelete ? t('vaults.approval.deleteTitle') : isSign ? t('vaults.approval.signTitle') : t('vaults.approval.accessTitle')}
+            {isDelete
+              ? t('vaults.approval.deleteTitle')
+              : isSign
+                ? t('vaults.approval.signTitle')
+                : isTotp
+                  ? t('vaults.totp.approvalTitle')
+                  : t('vaults.approval.accessTitle')}
           </span>
           <span className="text-xs text-muted-foreground">
-            {isDelete ? t('vaults.approval.deleteSubtitle') : isSign ? t('vaults.approval.signSubtitle') : t('vaults.approval.accessSubtitle')}
+            {isDelete
+              ? t('vaults.approval.deleteSubtitle')
+              : isSign
+                ? t('vaults.approval.signSubtitle')
+                : isTotp
+                  ? t(effectiveGrantDuration === 'one-time' ? 'vaults.totp.approvalSubtitle' : 'vaults.totp.approvalSubtitleTimed')
+                  : t('vaults.approval.accessSubtitle')}
           </span>
         </div>
       </div>
@@ -730,6 +761,12 @@ export const VaultApprovalCard: React.FC<{
           ) : (
             <span className="truncate font-mono text-[13px] font-semibold">{memberNames[0] ?? card?.secret_name ?? ''}</span>
           )}
+          {isTotp ? (
+            <Badge variant="info" className="gap-1">
+              <Clock className="size-3" />
+              {t(effectiveGrantDuration === 'one-time' ? 'vaults.totp.approvalBadge' : 'vaults.totp.approvalBadgeTimed')}
+            </Badge>
+          ) : null}
           {isProtected ? (
             <Badge variant="warning">{t('vaults.protected')}</Badge>
           ) : (
@@ -756,7 +793,19 @@ export const VaultApprovalCard: React.FC<{
         {isDelete && card.tags?.length ? (
           <DetailRow label={t('vaults.approval.tags')}>{card.tags.map((tag) => <Badge key={tag} variant="outline">{tag}</Badge>)}</DetailRow>
         ) : null}
-        {!isSign && !isDelete && memberNames.map((name) => {
+        {totpTargetLabel ? (
+          <DetailRow label={t('vaults.totp.approvalFieldLabel')}>
+            <span className="font-mono text-[13px] font-semibold text-foreground">
+              {totpTargetLabel}
+            </span>
+          </DetailRow>
+        ) : null}
+        {isTotp && totpReason ? (
+          <DetailRow label={t('vaults.totp.approvalReasonLabel')}>
+            <span className="text-[13px] text-foreground">{totpReason}</span>
+          </DetailRow>
+        ) : null}
+        {!isSign && !isDelete && !isTotp && memberNames.map((name) => {
           const metadata = option?.member_fields?.find((member) => member.name === name);
           const labels = metadata?.fields ?? materials
             .filter((material) => material.name === name || material.name.startsWith(`${name}.`))
@@ -914,7 +963,12 @@ export const VaultApprovalCard: React.FC<{
 
       {/* Protected approval: the sandbox performs any required passkey ceremony as part
           of the approval operation, so this card only shows the design's operation note. */}
-      {entryBlocked ? <VaultEntryNotice issue={entryIssue} /> : needsProtectedApproval ? (
+      {entryBlocked ? <VaultEntryNotice issue={entryIssue} /> : isTotp && !approveInBrowser ? (
+        <span className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5 text-[11.5px] text-foreground">
+          <ShieldCheck className="mt-0.5 size-[15px] shrink-0 text-mint-ink" />
+          {t(effectiveGrantDuration === 'one-time' ? 'vaults.totp.approvalNotice' : 'vaults.totp.approvalNoticeTimed')}
+        </span>
+      ) : needsProtectedApproval ? (
         <span className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5 text-[11.5px] text-foreground">
           <ShieldCheck className="mt-0.5 size-[15px] shrink-0 text-mint-ink" />
           {approveInBrowser ? (
@@ -950,9 +1004,11 @@ export const VaultApprovalCard: React.FC<{
           <span className="text-[11px] text-muted-foreground">
             {isOneShot
               ? t('vaults.approval.grantOneShotHelp')
-              : effectiveGrantDuration === 'one-time'
-                ? t('vaults.approval.grantOneTimeHelp')
-                : t('vaults.approval.grantDurationHelp')}
+              : isTotp
+                ? t('vaults.totp.approvalDurationHint')
+                : effectiveGrantDuration === 'one-time'
+                  ? t('vaults.approval.grantOneTimeHelp')
+                  : t('vaults.approval.grantDurationHelp')}
           </span>
         </div>
       ) : null}
@@ -1031,10 +1087,16 @@ export const VaultApprovalCard: React.FC<{
                 <Loader2 className="size-4 animate-spin" />
               ) : isSign ? (
                 <PenTool className="size-4" />
+              ) : isTotp ? (
+                isProtected ? <ShieldCheck className="size-4" /> : <Clock className="size-4" />
               ) : (
                 <Check className="size-4" />
               )}
-              {isSign ? t('vaults.approval.sign') : t('vaults.approval.approve')}
+              {isSign
+                ? t('vaults.approval.sign')
+                : isTotp
+                  ? t(isProtected ? 'vaults.totp.approveProtectedButton' : 'vaults.totp.approveButton')
+                  : t('vaults.approval.approve')}
             </Button>
           )}
         </div>

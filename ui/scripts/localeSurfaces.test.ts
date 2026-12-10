@@ -85,6 +85,8 @@ describe('the copy each surface holds', () => {
       harness: [],
       vaults: [],
       setup: [],
+      apps: [],
+      update: [],
       pet: [],
       settingsSetup: ['devices.shared'],
       otherApps: ['mobileApp'],

@@ -36,12 +36,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import shutil
 import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Collection, Optional
@@ -65,6 +67,8 @@ from storage.models import (
 )
 from storage.skill_catalogs import CatalogReferenceError
 
+logger = logging.getLogger(__name__)
+
 BATCH_ROWS = 500
 SCAN_ROWS = 2000
 ROWID_WINDOW = 5000
@@ -72,15 +76,63 @@ ROWID_WINDOW = 5000
 DEFAULT_INACTIVE_BACKGROUND_DAYS = 30
 MIN_INACTIVE_BACKGROUND_DAYS = 7
 MAX_INACTIVE_BACKGROUND_DAYS = 365_000
+SCHEDULED_BACKFILL_MIN_AGE_DAYS = MIN_INACTIVE_BACKGROUND_DAYS
 
 LEASE_TTL_SECONDS = 3600
 LEASE_HEARTBEAT_SECONDS = 60
 
+MIN_RUN_INTERVAL_SECONDS = 24 * 3600
+SCHEDULED_MAX_BATCHES = 10
+SCHEDULED_MAX_SCAN_CHUNKS = 32
+SCHEDULED_MAX_SECONDS = 5.0
+SESSION_DISCOVERY_PAGE = 50
+
 SLIM_LEASE_KEY = "sqlite_slimming.lease"
 SLIM_MARKER_KEY = "sqlite_slimming.last_run"
+SLIM_CURSOR_KEY = "sqlite_slimming.cursor"
 
 VACUUM_FREE_SPACE_MARGIN_BYTES = 256 * 1024 * 1024
 INCREMENTAL_VACUUM_PAGES = 2000
+STATUS_SCAN_MAX_SECONDS = 3.0
+HEALTHY_RECLAIMABLE_THRESHOLD_BYTES = 50 * 1024 * 1024
+_LEGACY_INDEX_BYTES_PER_ROW_ESTIMATE = 64
+_PROGRESS_HANDLER_VM_STEPS = 10_000
+
+
+def sanitize_storage_error(exc: BaseException, *, max_length: int = 240) -> str:
+    """Return a bounded, payload-safe error summary for status files and HTTP APIs.
+
+    Never exposes SQLAlchemy SQL text or bound parameter values (which can contain
+    raw conversation messages or vault audit payloads). Strips control characters
+    and newlines and truncates strictly to ``max_length`` characters.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    if isinstance(exc, SQLAlchemyError):
+        orig = getattr(exc, "orig", None)
+        if orig is not None:
+            orig_msg = str(orig)
+            raw = f"{type(orig).__name__}: {orig_msg}" if orig_msg else type(orig).__name__
+        else:
+            raw = type(exc).__name__
+    else:
+        msg = str(exc)
+        raw = msg if msg else type(exc).__name__
+    cleaned = " ".join(
+        "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in raw).split()
+    )
+    if not cleaned:
+        cleaned = type(exc).__name__
+    if len(cleaned) > max_length:
+        if max_length <= 3:
+            return cleaned[:max_length]
+        return cleaned[: max_length - 3].rstrip() + "..."
+    return cleaned
+
+
+def _is_sqlite_interrupted(exc: BaseException) -> bool:
+    orig = getattr(exc, "orig", exc)
+    return isinstance(orig, sqlite3.OperationalError) and "interrupted" in str(orig).lower()
 
 # Verified-orphan indexes left behind when ``background_runs`` was renamed to
 # ``agent_runs``. Never add ``ix_messages_session_created`` here: it is pinned
@@ -119,7 +171,7 @@ _PASS_A_STRIP_ALL_SQL = (
     "ORDER BY created_at ASC, id ASC LIMIT :limit"
 )
 _PASS_B1_CACHE_ROWID_SQL = (
-    "SELECT id, session_id, content_json FROM messages NOT INDEXED "
+    "SELECT rowid, id, session_id, created_at, content_json FROM messages NOT INDEXED "
     "WHERE rowid > :lo AND rowid <= :hi "
     "AND author = 'agent' AND context_seq IS NOT NULL "
     "AND content_json LIKE '%\"cache\"%' "
@@ -137,8 +189,18 @@ _PASS_B2_SKILL_CATALOG_SQL = (
     "AND content_json LIKE '%\"entries\"%' "
     "ORDER BY created_at ASC, id ASC LIMIT :limit"
 )
+_PASS_B2_SKILL_CATALOG_BOUNDED_SQL = (
+    "SELECT id, created_at, content_json FROM agent_events "
+    "WHERE visibility = 'trace' "
+    "AND event_type IN ('skill.catalog_result', 'skill.load_result') "
+    "AND event_type = 'skill.catalog_result' "
+    "AND (created_at, id) > (:last_created, :last_id) "
+    "AND created_at < :cutoff "
+    "AND content_json LIKE '%\"entries\"%' "
+    "ORDER BY created_at ASC, id ASC LIMIT :limit"
+)
 _PASS_B3_VAULT_ROWID_SQL = (
-    "SELECT id, delivery FROM vault_audit NOT INDEXED "
+    "SELECT rowid, id, ts, delivery FROM vault_audit NOT INDEXED "
     "WHERE rowid > :lo AND rowid <= :hi "
     "AND event = 'proxied' AND delivery IS NOT NULL "
     "AND delivery LIKE '%\"_resource_access_snapshot\"%' "
@@ -158,6 +220,25 @@ _SESSION_SENTINEL_BY_ROWID_SQL = (
     "SELECT id, created_at FROM agent_sessions NOT INDEXED "
     "WHERE rowid = :snapshot_max_rowid"
 )
+_PASS_A_SESSION_PAGE_SQL = (
+    "SELECT rowid AS _rowid, id, status, visibility, agent_status, last_active_at, updated_at, metadata_json "
+    "FROM agent_sessions "
+    "WHERE id > :last_id "
+    "ORDER BY id ASC LIMIT :limit"
+)
+_FORK_SESSIONS_ROWID_SQL = (
+    "SELECT id, status, visibility, agent_status, last_active_at, updated_at, metadata_json "
+    "FROM agent_sessions NOT INDEXED "
+    "WHERE rowid > :lo AND rowid <= :hi "
+    "AND metadata_json LIKE '%fork_source_session_id%' "
+    "ORDER BY rowid ASC"
+)
+_PASS_A_LATEST_MSG_CREATED_SQL = (
+    "SELECT created_at, rowid FROM messages "
+    "WHERE session_id = :sid "
+    "ORDER BY created_at DESC, id DESC LIMIT 1"
+)
+_CLEAN_WATERMARK_SKEW_SECONDS = 3600
 _MAX_FORK_WATCH_REFRESHES = 3
 
 
@@ -218,6 +299,37 @@ def _cutoff_moment(inactive_background_days: int, *, now: Optional[datetime] = N
         return moment.astimezone(timezone.utc) - timedelta(days=days)
     except OverflowError as exc:
         raise ValueError("inactive_background_days produces an unrepresentable cutoff") from exc
+
+
+def _validate_backfill_older_than_days(value: Any, *, field: str = "backfill_older_than_days") -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= MAX_INACTIVE_BACKGROUND_DAYS
+    ):
+        raise ValueError(f"{field} must be an integer between 1 and {MAX_INACTIVE_BACKGROUND_DAYS}")
+    return value
+
+
+def _backfill_cutoff_moment(
+    backfill_older_than_days: Optional[int],
+    *,
+    now: datetime,
+) -> Optional[datetime]:
+    if backfill_older_than_days is None:
+        return None
+    days = _validate_backfill_older_than_days(backfill_older_than_days)
+    try:
+        return now.astimezone(timezone.utc) - timedelta(days=days)
+    except OverflowError as exc:
+        raise ValueError("backfill_older_than_days produces an unrepresentable cutoff") from exc
+
+
+def _is_older_than_cutoff(raw_timestamp: Any, cutoff: Optional[datetime]) -> bool:
+    if cutoff is None:
+        return True
+    parsed = _parse_iso(raw_timestamp)
+    return parsed is not None and parsed < cutoff
 
 
 def _dump_compact_json(value: Any) -> str:
@@ -376,6 +488,25 @@ def get_last_run(conn: Connection) -> Optional[dict[str, Any]]:
     return _read_meta(conn, SLIM_MARKER_KEY)
 
 
+def should_run(
+    conn: Connection,
+    *,
+    now: Optional[datetime] = None,
+    min_interval_seconds: int = MIN_RUN_INTERVAL_SECONDS,
+) -> bool:
+    """Return True when the daily online slimming cadence is due."""
+    last = get_last_run(conn)
+    if not last:
+        return True
+    finished = _parse_iso(last.get("finished_at"))
+    if finished is None:
+        return True
+    moment = now or _utc_now()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc) - finished >= timedelta(seconds=min_interval_seconds)
+
+
 def try_acquire_lease(conn: Connection, *, now: Optional[datetime] = None) -> Optional[str]:
     """Cross-process lease serialized by an immediate SQLite writer reservation."""
     moment = now or _utc_now()
@@ -508,17 +639,129 @@ def _open_turn_session_ids(
     return found
 
 
-def _latest_clean_compaction_floor(
+def count_running_agents(
+    conn: Connection,
+    *,
+    tables: Optional[set[str]] = None,
+    indexes: Optional[set[str]] = None,
+) -> int:
+    """Count distinct sessions with an active or waiting turn via partial indexes.
+
+    Strictly O(active) using ``uq_session_turns_live_session`` and
+    ``uq_session_turns_waiting_successor``; never scans ``agent_sessions`` or
+    ``agent_events``.
+    """
+    present_tables = tables if tables is not None else _existing_tables(conn)
+    return len(_open_turn_session_ids(conn, present_tables, indexes=indexes))
+
+
+def _logical_database_bytes(db_path: Path) -> int:
+    """Return SQLite's logical database size (``page_count * page_size``) read-only."""
+    if not db_path.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+    except (sqlite3.Error, OSError, ValueError):
+        return 0
+    try:
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0] or 0)
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+        return max(0, page_size * page_count)
+    except (sqlite3.Error, TypeError, ValueError, IndexError):
+        return 0
+    finally:
+        conn.close()
+
+
+def compact_disk_space_preflight(
+    db_path: Path,
+    *,
+    database_bytes: Optional[int] = None,
+    free_space_margin_bytes: int = VACUUM_FREE_SPACE_MARGIN_BYTES,
+    disk_usage: Optional[Callable[[str], Any]] = None,
+) -> dict[str, Any]:
+    """Check whether free disk space satisfies offline ``VACUUM`` requirements.
+
+    Uses the logical SQLite size (``max(file_bytes, page_count * page_size)``)
+    so WAL-resident growth is accounted for consistently across
+    ``_offline_compact``, ``GET /api/storage/slim``, and
+    ``POST /api/storage/slim/compact``.
+    """
+    if database_bytes is not None:
+        db_bytes = max(int(database_bytes), 0)
+    else:
+        try:
+            file_bytes = db_path.stat().st_size if db_path.exists() else 0
+        except OSError:
+            file_bytes = 0
+        db_bytes = max(file_bytes, _logical_database_bytes(db_path))
+    wal_bytes = _wal_size(db_path)
+    effective_db_bytes = max(db_bytes, 1)
+    required_bytes = 2 * effective_db_bytes + wal_bytes + free_space_margin_bytes
+    _disk_usage = disk_usage or shutil.disk_usage
+    try:
+        free_bytes = int(_disk_usage(str(db_path.parent)).free)
+    except OSError:
+        return {
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "disk_free_bytes": None,
+            "disk_required_bytes": required_bytes,
+            "disk_sufficient": False,
+            "disk_shortfall_bytes": required_bytes,
+            "error": "free_space_unknown",
+        }
+    sufficient = free_bytes >= required_bytes
+    shortfall_bytes = max(0, required_bytes - free_bytes)
+    return {
+        "db_bytes": db_bytes,
+        "wal_bytes": wal_bytes,
+        "disk_free_bytes": free_bytes,
+        "disk_required_bytes": required_bytes,
+        "disk_sufficient": sufficient,
+        "disk_shortfall_bytes": shortfall_bytes,
+        "error": None,
+    }
+
+
+def _estimate_legacy_indexes_bytes(
+    conn: Connection,
+    tables: set[str],
+    orphans: list[str],
+    page_size: int,
+) -> int:
+    """O(1) estimate of disk space held by orphan legacy ``ix_background_runs_*`` indexes."""
+    if not orphans:
+        return 0
+    est_rows = 0
+    if _ORPHAN_LEGACY_INDEX_TABLE in tables:
+        min_rid, max_rid = _rowid_bounds(conn, _ORPHAN_LEGACY_INDEX_TABLE)
+        if max_rid > 0 and max_rid >= min_rid:
+            est_rows = max_rid - min_rid + 1
+    min_index_bytes = max(int(page_size or 0), 4096)
+    per_index_bytes = max(min_index_bytes, est_rows * _LEGACY_INDEX_BYTES_PER_ROW_ESTIMATE)
+    return len(orphans) * per_index_bytes
+
+
+def _strided_order(items: list[Any], *, groups: int = 8) -> list[Any]:
+    """Reorder items in round-robin strata so time-bounded scans sample evenly."""
+    count = len(items)
+    if count <= groups:
+        return items
+    step = max(1, count // groups)
+    ordered: list[Any] = []
+    for offset in range(step):
+        ordered.extend(items[offset::step])
+    return ordered
+
+
+def _latest_clean_compaction_info(
     conn: Connection,
     session_id: str,
     *,
     has_compaction_index: bool,
-) -> Optional[int]:
-    """Return ``first_kept_seq`` of the latest clean ``context_compaction`` row.
-
-    Rows strictly below ``first_kept_seq`` (which is always ``<= context_seq``)
-    are never replayed by ``context_view`` or ``compact_runtime``.
-    """
+) -> Optional[tuple[int, Optional[str]]]:
+    """Return ``(first_kept_seq, created_at)`` of the latest clean ``context_compaction`` row."""
     from core.agent_core.harness.projection import _PAYLOAD_SHAPES, is_reset_payload
     from storage.agent_transcript import TranscriptError, _ancestry, _event_entry
     from storage.carry_projection import read_projection
@@ -563,12 +806,28 @@ def _latest_clean_compaction_floor(
                 or (isinstance(payload.get("summary"), str) and bool(payload["summary"].strip()))
             )
             if valid_shape and non_empty_or_reset and projection.clean_checkpoint(seq, payload):
-                return int(first_kept)
+                created_raw = row.get("created_at")
+                return int(first_kept), (str(created_raw) if created_raw is not None else None)
         except (TranscriptError, ValueError, TypeError, KeyError):
             pass
         if seq <= 1:
             return None
         bound = seq - 1
+
+
+def _latest_clean_compaction_floor(
+    conn: Connection,
+    session_id: str,
+    *,
+    has_compaction_index: bool,
+) -> Optional[int]:
+    """Return ``first_kept_seq`` of the latest clean ``context_compaction`` row.
+
+    Rows strictly below ``first_kept_seq`` (which is always ``<= context_seq``)
+    are never replayed by ``context_view`` or ``compact_runtime``.
+    """
+    info = _latest_clean_compaction_info(conn, session_id, has_compaction_index=has_compaction_index)
+    return info[0] if info is not None else None
 
 
 def _extract_raw_fork_source_id(metadata_json: Any) -> Optional[str]:
@@ -592,6 +851,7 @@ def _protect_live_fork_ancestors(
     has_compaction_index: bool,
     has_events_table: bool,
     target_ancestors: Optional[set[str]] = None,
+    deadline: Optional[float] = None,
 ) -> dict[str, int]:
     """Compute per-ancestor upper caps protecting live forked descendants.
 
@@ -603,9 +863,15 @@ def _protect_live_fork_ancestors(
 
     ancestor_caps: dict[str, int] = {}
     for child_id, meta_raw in live_fork_children:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         raw_source_id = _extract_raw_fork_source_id(meta_raw)
         try:
             chain = _ancestry(conn, child_id)
+        except (OperationalError, sqlite3.OperationalError) as exc:
+            if deadline is not None and _is_sqlite_interrupted(exc):
+                break
+            raise
         except (TranscriptError, ValueError, TypeError):
             if raw_source_id and (target_ancestors is None or raw_source_id in target_ancestors):
                 ancestor_caps[raw_source_id] = 0
@@ -618,11 +884,16 @@ def _protect_live_fork_ancestors(
         if child_id in compaction_floors:
             child_floor = compaction_floors[child_id] or 0
         else:
-            child_floor = (
-                _latest_clean_compaction_floor(conn, child_id, has_compaction_index=has_compaction_index)
-                if has_events_table
-                else None
-            ) or 0
+            try:
+                child_floor = (
+                    _latest_clean_compaction_floor(conn, child_id, has_compaction_index=has_compaction_index)
+                    if has_events_table
+                    else None
+                ) or 0
+            except (OperationalError, sqlite3.OperationalError) as exc:
+                if deadline is not None and _is_sqlite_interrupted(exc):
+                    break
+                raise
             compaction_floors[child_id] = child_floor or None
         for ancestor_id, bound in ancestors:
             if bound is None or child_floor <= bound:
@@ -637,6 +908,10 @@ def _compute_thinking_session_rules(
     cutoff: datetime,
     tables: set[str],
     indexes: set[str],
+    cancel_event: Optional[threading.Event] = None,
+    deadline: Optional[float] = None,
+    include_fork_watch: bool = True,
+    stats_out: Optional[dict[str, Any]] = None,
 ) -> tuple[list[_SessionThinkingRule], _ForkWatchState]:
     """Compute per-session stripping boundaries and a bounded fork-watch witness."""
     empty_watch = _ForkWatchState(
@@ -645,7 +920,15 @@ def _compute_thinking_session_rules(
         sentinel_created_at=None,
         watched_children_by_ancestor={},
     )
-    if "agent_sessions" not in tables or "messages" not in tables:
+    if (
+        "agent_sessions" not in tables
+        or "messages" not in tables
+        or (cancel_event is not None and cancel_event.is_set())
+    ):
+        return [], empty_watch
+    if deadline is not None and time.monotonic() >= deadline:
+        if stats_out is not None:
+            stats_out.update({"total_sessions": 0, "processed_sessions": 0, "truncated": True})
         return [], empty_watch
     open_turns = _open_turn_session_ids(conn, tables, indexes=indexes)
     has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
@@ -671,13 +954,24 @@ def _compute_thinking_session_rules(
         ).order_by(agent_sessions.c.id)
     ).mappings().all()
 
+    total_sessions = len(session_rows)
+    iter_rows = _strided_order(list(session_rows)) if deadline is not None else session_rows
+    processed_rows: list[Any] = []
+    truncated = False
+
     whole_eligible: set[str] = set()
     compaction_floors: dict[str, Optional[int]] = {}
     open_turn_sessions: set[str] = set()
     live_fork_children: list[tuple[str, str]] = []
     all_fork_children: list[tuple[str, str]] = []
 
-    for row in session_rows:
+    for row in iter_rows:
+        if cancel_event is not None and cancel_event.is_set():
+            return [], empty_watch
+        if deadline is not None and time.monotonic() >= deadline:
+            truncated = True
+            break
+        processed_rows.append(row)
         sid = str(row["id"])
         meta_raw = str(row["metadata_json"] or "")
         if "fork_source_session_id" in meta_raw:
@@ -699,22 +993,32 @@ def _compute_thinking_session_rules(
             whole_eligible.add(sid)
             continue
 
-        floor = (
-            _latest_clean_compaction_floor(conn, sid, has_compaction_index=has_compaction_index)
-            if has_events_table
-            else None
-        )
+        try:
+            floor = (
+                _latest_clean_compaction_floor(conn, sid, has_compaction_index=has_compaction_index)
+                if has_events_table
+                else None
+            )
+        except (OperationalError, sqlite3.OperationalError) as exc:
+            if deadline is not None and _is_sqlite_interrupted(exc):
+                processed_rows.pop()
+                truncated = True
+                break
+            raise
         compaction_floors[sid] = floor
         if "fork_source_session_id" in meta_raw:
             live_fork_children.append((sid, meta_raw))
 
     # Index pre-existing fork children (dormant or live) by ancestor so
     # _flush_thinking_batch only checks batch-scoped PKs under the write lock.
+    # Read-only planning omits this loop via include_fork_watch=False.
     watched_children_by_ancestor: dict[str, set[str]] = {}
-    if all_fork_children:
+    if include_fork_watch and all_fork_children:
         from storage.agent_transcript import TranscriptError, _ancestry
 
         for child_id, meta_raw in all_fork_children:
+            if cancel_event is not None and cancel_event.is_set():
+                return [], empty_watch
             raw_source_id = _extract_raw_fork_source_id(meta_raw)
             try:
                 chain = _ancestry(conn, child_id)
@@ -724,6 +1028,9 @@ def _compute_thinking_session_rules(
                 if raw_source_id:
                     watched_children_by_ancestor.setdefault(raw_source_id, set()).add(child_id)
 
+    if cancel_event is not None and cancel_event.is_set():
+        return [], empty_watch
+
     ancestor_caps = (
         _protect_live_fork_ancestors(
             conn,
@@ -731,13 +1038,16 @@ def _compute_thinking_session_rules(
             compaction_floors=compaction_floors,
             has_compaction_index=has_compaction_index,
             has_events_table=has_events_table,
+            deadline=deadline,
         )
-        if live_fork_children
+        if live_fork_children and (deadline is None or time.monotonic() < deadline)
         else {}
     )
 
     rules: list[_SessionThinkingRule] = []
-    for row in session_rows:
+    for row in processed_rows:
+        if cancel_event is not None and cancel_event.is_set():
+            return [], empty_watch
         sid = str(row["id"])
         if sid in open_turn_sessions:
             # Never strip while a turn is in flight: a live user fork trims the
@@ -756,6 +1066,14 @@ def _compute_thinking_session_rules(
         effective = floor if cap is None else min(floor, cap)
         if effective > 1:
             rules.append(_SessionThinkingRule(sid, strip_all=False, strip_before_seq=effective))
+    if stats_out is not None:
+        stats_out.update(
+            {
+                "total_sessions": total_sessions,
+                "processed_sessions": len(processed_rows),
+                "truncated": truncated,
+            }
+        )
     return rules, _ForkWatchState(
         snapshot_max_rowid=snapshot_max_rowid,
         sentinel_id=sentinel_id,
@@ -984,11 +1302,30 @@ def plan_slim(
     *,
     inactive_background_days: int = DEFAULT_INACTIVE_BACKGROUND_DAYS,
     now: Optional[datetime] = None,
+    max_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Strictly read-only preview of reclaimable bytes, orphan indexes, and auto_vacuum."""
+    """Strictly read-only preview of reclaimable bytes, orphan indexes, and auto_vacuum.
+
+    When ``max_seconds`` is ``None`` (CLI default), performs a complete exact scan.
+    When ``max_seconds`` is set (e.g. HTTP status polling on a multi-GB database),
+    bounds scan wall-clock time using strided sampling and proportional estimation
+    so read requests never stall on gigabytes of ``content_json`` overflow pages.
+    """
     days = validate_inactive_background_days(inactive_background_days)
+    if max_seconds is not None and (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not math.isfinite(max_seconds)
+        or max_seconds < 0
+    ):
+        raise ValueError("max_seconds must be a finite non-negative number")
     cutoff = _cutoff_moment(days, now=now)
     cutoff_text = _iso(cutoff)
+    started = time.monotonic()
+    overall_deadline = started + float(max_seconds) if max_seconds is not None else None
+    prep_deadline = started + float(max_seconds) * 0.25 if max_seconds is not None else None
+    pass_a_deadline = started + float(max_seconds) * 0.65 if max_seconds is not None else None
+    estimated = False
 
     with engine.connect() as conn:
         tables = _existing_tables(conn)
@@ -997,50 +1334,170 @@ def plan_slim(
         orphans = _orphan_legacy_indexes_present(conn)
         backfill = _compact_backfill_status(conn, tables, indexes)
         last_run = get_last_run(conn)
+        running_agents_count = count_running_agents(conn, tables=tables, indexes=indexes)
+        legacy_indexes_bytes = _estimate_legacy_indexes_bytes(
+            conn, tables, orphans, int(stats.get("page_size") or 4096)
+        )
 
-        # Pass A preview (bounded per eligible session via indexed keyset pagination).
-        rules, _fork_watch = _compute_thinking_session_rules(conn, cutoff=cutoff, tables=tables, indexes=indexes)
-        thinking_rows = 0
-        thinking_bytes = 0
-        thinking_sessions_with_hits = 0
-        for rule in rules:
-            session_hits = 0
-            for _row_id, content_json in _iter_thinking_candidates_readonly(conn, rule):
-                stripped = _strip_thinking_signatures_from_json(content_json)
-                if stripped is not None:
-                    session_hits += 1
-                    thinking_rows += 1
-                    thinking_bytes += stripped[1]
-            if session_hits > 0:
-                thinking_sessions_with_hits += 1
+        # Attach a SQLite progress handler when bounded by max_seconds so long
+        # single-query LIKE scans over overflow pages abort promptly on deadline.
+        active_deadline: list[Optional[float]] = [None]
+        raw_conn = getattr(getattr(conn, "connection", None), "driver_connection", None)
+        has_progress_handler = (
+            max_seconds is not None
+            and raw_conn is not None
+            and callable(getattr(raw_conn, "set_progress_handler", None))
+        )
+        if has_progress_handler:
+            def _deadline_progress_handler() -> int:
+                dl = active_deadline[0]
+                if dl is not None and time.monotonic() >= dl:
+                    return 1
+                return 0
 
-        # Pass B preview (read-only scans in bounded chunks).
-        cache_rows = 0
-        cache_bytes = 0
-        skill_rows = 0
-        skill_bytes = 0
-        vault_rows = 0
-        vault_bytes = 0
+            raw_conn.set_progress_handler(_deadline_progress_handler, _PROGRESS_HANDLER_VM_STEPS)
 
-        if backfill["eligible"]:
-            if "messages" in tables:
-                for _row_id, _sid, content_json in _iter_cache_baseline_candidates(conn):
-                    stripped = _strip_cache_baselines_from_json(content_json)
-                    if stripped is not None:
-                        cache_rows += 1
-                        cache_bytes += stripped[2]
-            if backfill["skill_catalog_ready"] and "agent_events" in tables:
-                for _row_id, content_json in _iter_skill_catalog_candidates(conn):
-                    prepared = _prepare_skill_catalog_compaction(content_json)
-                    if prepared is not None:
-                        skill_rows += 1
-                        skill_bytes += prepared[3]
-            if backfill["vault_snapshot_ready"] and "vault_audit" in tables:
-                for _row_id, delivery_raw in _iter_vault_audit_candidates(conn):
-                    extracted = _extract_inline_vault_snapshot(delivery_raw)
-                    if extracted is not None:
-                        vault_rows += 1
-                        vault_bytes += extracted[2]
+        try:
+            # Pass A preview (deadline-bounded rule prep + indexed keyset pagination).
+            active_deadline[0] = prep_deadline
+            prep_stats: dict[str, Any] = {}
+            try:
+                rules, _fork_watch = _compute_thinking_session_rules(
+                    conn,
+                    cutoff=cutoff,
+                    tables=tables,
+                    indexes=indexes,
+                    deadline=prep_deadline,
+                    include_fork_watch=False,
+                    stats_out=prep_stats,
+                )
+            except (OperationalError, sqlite3.OperationalError) as exc:
+                if prep_deadline is not None and _is_sqlite_interrupted(exc):
+                    rules = []
+                    prep_stats["truncated"] = True
+                else:
+                    raise
+            if prep_stats.get("truncated"):
+                estimated = True
+            thinking_rows = 0
+            thinking_bytes = 0
+            thinking_sessions_with_hits = 0
+            active_deadline[0] = pass_a_deadline
+            if rules:
+                ordered_rules = _strided_order(rules) if pass_a_deadline is not None else rules
+                scanned_rules = 0
+                pass_a_truncated = False
+                for rule in ordered_rules:
+                    if pass_a_deadline is not None and time.monotonic() >= pass_a_deadline:
+                        pass_a_truncated = True
+                        break
+                    session_hits = 0
+                    rule_finished = True
+                    try:
+                        for _row_id, content_json in _iter_thinking_candidates_readonly(
+                            conn, rule, deadline=pass_a_deadline
+                        ):
+                            if pass_a_deadline is not None and time.monotonic() >= pass_a_deadline:
+                                rule_finished = False
+                                pass_a_truncated = True
+                                break
+                            stripped = _strip_thinking_signatures_from_json(content_json)
+                            if stripped is not None:
+                                session_hits += 1
+                                thinking_rows += 1
+                                thinking_bytes += stripped[1]
+                    except (OperationalError, sqlite3.OperationalError) as exc:
+                        if pass_a_deadline is not None and _is_sqlite_interrupted(exc):
+                            rule_finished = False
+                            pass_a_truncated = True
+                        else:
+                            raise
+                    if session_hits > 0:
+                        thinking_sessions_with_hits += 1
+                    if rule_finished:
+                        scanned_rules += 1
+                    else:
+                        break
+                if pass_a_truncated and scanned_rules > 0 and scanned_rules < len(ordered_rules):
+                    scale = len(ordered_rules) / scanned_rules
+                    thinking_rows = round(thinking_rows * scale)
+                    thinking_bytes = round(thinking_bytes * scale)
+                    thinking_sessions_with_hits = min(
+                        len(ordered_rules), round(thinking_sessions_with_hits * scale)
+                    )
+                    estimated = True
+                elif pass_a_truncated:
+                    estimated = True
+
+            total_sessions = int(prep_stats.get("total_sessions") or 0)
+            processed_sessions = int(prep_stats.get("processed_sessions") or 0)
+            if prep_stats.get("truncated") and 0 < processed_sessions < total_sessions:
+                prep_scale = total_sessions / processed_sessions
+                thinking_rows = round(thinking_rows * prep_scale)
+                thinking_bytes = round(thinking_bytes * prep_scale)
+                thinking_sessions_with_hits = min(
+                    total_sessions, round(thinking_sessions_with_hits * prep_scale)
+                )
+
+            # Pass B preview (read-only scans in bounded chunks).
+            cache_rows = 0
+            cache_bytes = 0
+            skill_rows = 0
+            skill_bytes = 0
+            vault_rows = 0
+            vault_bytes = 0
+
+            if backfill["eligible"]:
+                if "messages" in tables:
+                    pass_b1_deadline = (
+                        min(overall_deadline, time.monotonic() + float(max_seconds) * 0.25)
+                        if overall_deadline is not None and max_seconds is not None
+                        else None
+                    )
+                    active_deadline[0] = pass_b1_deadline
+                    cache_rows, cache_bytes, b1_estimated = _scan_cache_baseline_candidates(
+                        conn, deadline=pass_b1_deadline
+                    )
+                    if b1_estimated:
+                        estimated = True
+                active_deadline[0] = overall_deadline
+                if backfill["skill_catalog_ready"] and "agent_events" in tables:
+                    try:
+                        for _row_id, content_json in _iter_skill_catalog_candidates(
+                            conn, deadline=overall_deadline
+                        ):
+                            if overall_deadline is not None and time.monotonic() >= overall_deadline:
+                                estimated = True
+                                break
+                            prepared = _prepare_skill_catalog_compaction(content_json)
+                            if prepared is not None:
+                                skill_rows += 1
+                                skill_bytes += prepared[3]
+                    except (OperationalError, sqlite3.OperationalError) as exc:
+                        if overall_deadline is not None and _is_sqlite_interrupted(exc):
+                            estimated = True
+                        else:
+                            raise
+                if backfill["vault_snapshot_ready"] and "vault_audit" in tables:
+                    try:
+                        for _row_id, delivery_raw in _iter_vault_audit_candidates(
+                            conn, deadline=overall_deadline
+                        ):
+                            if overall_deadline is not None and time.monotonic() >= overall_deadline:
+                                estimated = True
+                                break
+                            extracted = _extract_inline_vault_snapshot(delivery_raw)
+                            if extracted is not None:
+                                vault_rows += 1
+                                vault_bytes += extracted[2]
+                    except (OperationalError, sqlite3.OperationalError) as exc:
+                        if overall_deadline is not None and _is_sqlite_interrupted(exc):
+                            estimated = True
+                        else:
+                            raise
+        finally:
+            if has_progress_handler:
+                raw_conn.set_progress_handler(None, 0)
 
     total_rows = thinking_rows + cache_rows + skill_rows + vault_rows
     total_bytes = thinking_bytes + cache_bytes + skill_bytes + vault_bytes
@@ -1052,6 +1509,9 @@ def plan_slim(
         "compact_backfill_skip_reason": backfill["skip_reason"],
         **stats,
         "orphan_legacy_indexes": orphans,
+        "legacy_indexes_bytes": legacy_indexes_bytes,
+        "running_agents_count": running_agents_count,
+        "estimated": estimated,
         "categories": {
             "thinking_signatures": {
                 "eligible_sessions": thinking_sessions_with_hits,
@@ -1078,20 +1538,187 @@ def plan_slim(
     }
 
 
+def build_storage_status_snapshot(
+    engine: Engine,
+    db_path: Path,
+    *,
+    inactive_background_days: int = DEFAULT_INACTIVE_BACKGROUND_DAYS,
+    now: Optional[datetime] = None,
+    max_seconds: Optional[float] = STATUS_SCAN_MAX_SECONDS,
+    fast_only: bool = False,
+    disk_usage: Optional[Callable[[str], Any]] = None,
+    auto_slim_enabled: bool = True,
+) -> dict[str, Any]:
+    """Build the storage slimming status snapshot consumed by ``GET /api/storage/slim``.
+
+    When ``fast_only=True``, reads only O(1) SQLite PRAGMAs, orphan-index metadata,
+    ``state_meta`` last-run info, and O(active) ``session_turns`` counts without
+    touching ``messages`` or ``agent_events`` overflow pages.
+    """
+    if fast_only:
+        with engine.connect() as conn:
+            tables = _existing_tables(conn)
+            indexes = _existing_indexes(conn)
+            stats = _pragma_storage_stats(conn)
+            orphans = _orphan_legacy_indexes_present(conn)
+            last_run = get_last_run(conn)
+            running_agents_count = count_running_agents(conn, tables=tables, indexes=indexes)
+            legacy_indexes_bytes = _estimate_legacy_indexes_bytes(
+                conn, tables, orphans, int(stats.get("page_size") or 4096)
+            )
+        thinking_bytes = 0
+        thinking_rows = 0
+        backfill_bytes = 0
+        backfill_rows = 0
+    else:
+        plan = plan_slim(
+            engine,
+            inactive_background_days=inactive_background_days,
+            now=now,
+            max_seconds=max_seconds,
+        )
+        stats = {
+            "database_bytes": int(plan.get("database_bytes") or 0),
+            "reclaimable_freelist_bytes": int(plan.get("reclaimable_freelist_bytes") or 0),
+            "freelist_count": int(plan.get("freelist_count") or 0),
+            "auto_vacuum_mode": str(plan.get("auto_vacuum_mode") or "NONE"),
+        }
+        orphans = list(plan.get("orphan_legacy_indexes") or [])
+        last_run = plan.get("last_run")
+        running_agents_count = int(plan.get("running_agents_count") or 0)
+        legacy_indexes_bytes = int(plan.get("legacy_indexes_bytes") or 0)
+        categories = plan.get("categories") or {}
+        thinking = categories.get("thinking_signatures") or {}
+        cache = categories.get("cache_baselines") or {}
+        skills = categories.get("skill_catalogs") or {}
+        vault = categories.get("vault_audit_snapshots") or {}
+        thinking_bytes = int(thinking.get("reclaimable_bytes") or 0)
+        thinking_rows = int(thinking.get("eligible_rows") or 0)
+        backfill_bytes = (
+            int(cache.get("reclaimable_bytes") or 0)
+            + int(skills.get("reclaimable_bytes") or 0)
+            + int(vault.get("reclaimable_bytes") or 0)
+        )
+        backfill_rows = (
+            int(cache.get("eligible_rows") or 0)
+            + int(skills.get("eligible_rows") or 0)
+            + int(vault.get("eligible_rows") or 0)
+        )
+
+    try:
+        file_bytes = db_path.stat().st_size if db_path.exists() else 0
+    except OSError:
+        file_bytes = 0
+    db_bytes = max(file_bytes, int(stats.get("database_bytes") or 0))
+    preflight = compact_disk_space_preflight(
+        db_path,
+        database_bytes=db_bytes,
+        disk_usage=disk_usage,
+    )
+    freelist_bytes = int(stats.get("reclaimable_freelist_bytes") or 0)
+    freelist_count = int(stats.get("freelist_count") or 0)
+    auto_vacuum = str(stats.get("auto_vacuum_mode") or "NONE")
+
+    # Clamp estimated non-freelist bytes so strided sampling or sparse rowid spans
+    # can never report reclaimable_bytes > db_bytes.
+    if db_bytes > 0:
+        freelist_bytes = min(freelist_bytes, db_bytes)
+        non_freelist_cap = max(0, db_bytes - freelist_bytes)
+        non_freelist_total = thinking_bytes + backfill_bytes + legacy_indexes_bytes
+        if non_freelist_total > non_freelist_cap and non_freelist_total > 0:
+            ratio = non_freelist_cap / non_freelist_total
+            thinking_bytes = int(thinking_bytes * ratio)
+            backfill_bytes = int(backfill_bytes * ratio)
+            legacy_indexes_bytes = int(legacy_indexes_bytes * ratio)
+    else:
+        freelist_bytes = 0
+        thinking_bytes = 0
+        backfill_bytes = 0
+        legacy_indexes_bytes = 0
+
+    raw_breakdown = [
+        {"id": "thinking_signatures", "bytes": thinking_bytes, "count": thinking_rows},
+        {"id": "compact_backfill", "bytes": backfill_bytes, "count": backfill_rows},
+        {"id": "legacy_indexes", "bytes": legacy_indexes_bytes, "count": len(orphans)},
+        {"id": "freelist_pages", "bytes": freelist_bytes, "count": freelist_count},
+    ]
+    breakdown = sorted(
+        (entry for entry in raw_breakdown if entry["bytes"] > 0 or entry["count"] > 0),
+        key=lambda entry: (-entry["bytes"], entry["id"]),
+    )
+
+    reclaimable_bytes = min(
+        db_bytes,
+        thinking_bytes + backfill_bytes + legacy_indexes_bytes + freelist_bytes,
+    )
+    estimated_after_bytes = max(0, db_bytes - reclaimable_bytes)
+    active_percent = (
+        max(0, min(100, round((estimated_after_bytes / db_bytes) * 100)))
+        if db_bytes > 0
+        else 100
+    )
+
+    last_run_at: Optional[str] = None
+    last_freed_bytes: Optional[int] = None
+    last_status: Optional[str] = None
+    if isinstance(last_run, dict):
+        raw_finished = last_run.get("finished_at")
+        if isinstance(raw_finished, str) and raw_finished:
+            last_run_at = raw_finished
+        raw_saved = last_run.get("saved_bytes")
+        if isinstance(raw_saved, int) and not isinstance(raw_saved, bool):
+            last_freed_bytes = raw_saved
+        raw_status = last_run.get("status")
+        if isinstance(raw_status, str) and raw_status:
+            last_status = raw_status
+        elif last_run_at is not None:
+            last_status = "ok"
+
+    return {
+        "db_bytes": db_bytes,
+        "wal_bytes": int(preflight["wal_bytes"]),
+        "freelist_bytes": freelist_bytes,
+        "auto_vacuum": auto_vacuum,
+        "reclaimable_bytes": reclaimable_bytes,
+        "estimated_after_bytes": estimated_after_bytes,
+        "active_percent": active_percent,
+        "disk_free_bytes": preflight["disk_free_bytes"],
+        "disk_required_bytes": int(preflight["disk_required_bytes"]),
+        "disk_sufficient": bool(preflight["disk_sufficient"]),
+        "disk_shortfall_bytes": int(preflight["disk_shortfall_bytes"]),
+        "running_agents_count": running_agents_count,
+        "breakdown": breakdown,
+        "orphan_legacy_indexes": orphans,
+        "auto_slim": {
+            "enabled": bool(auto_slim_enabled),
+            "last_run_at": last_run_at,
+            "last_freed_bytes": last_freed_bytes,
+            "last_status": last_status,
+        },
+    }
+
+
 def _rowid_bounds(conn: Connection, table_name: str) -> tuple[int, int]:
     """O(1) B-tree boundary seeks for ``rowid`` window pagination."""
-    assert table_name in {"messages", "vault_audit"}
+    assert table_name in {"agent_sessions", "agent_runs", "messages", "vault_audit"}
     min_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MIN(rowid), 0) FROM {table_name}").scalar() or 0)
     max_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MAX(rowid), 0) FROM {table_name}").scalar() or 0)
     return min_rid, max_rid
 
 
-def _iter_thinking_candidates_readonly(conn: Connection, rule: _SessionThinkingRule):
+def _iter_thinking_candidates_readonly(
+    conn: Connection,
+    rule: _SessionThinkingRule,
+    *,
+    deadline: Optional[float] = None,
+):
     """Yield ``(id, content_json)`` for one session via indexed keyset pagination."""
     last_created = ""
     last_id = ""
     last_seq = -1
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         chunk, last_created, last_id, last_seq, done = _fetch_thinking_chunk(
             conn,
             rule,
@@ -1104,6 +1731,65 @@ def _iter_thinking_candidates_readonly(conn: Connection, rule: _SessionThinkingR
             break
 
 
+def _scan_cache_baseline_candidates(
+    conn: Connection,
+    *,
+    deadline: Optional[float] = None,
+) -> tuple[int, int, bool]:
+    """Scan ``messages`` for Pass B1 cache baselines in bounded ``rowid`` windows.
+
+    Returns ``(rows_count, reclaimable_bytes, estimated)``. When ``deadline`` is
+    set on a large table, visits windows in strided round-robin order and scales
+    proportionally if the time budget expires before all windows finish.
+    """
+    min_rid, max_rid = _rowid_bounds(conn, "messages")
+    if max_rid <= 0:
+        return 0, 0, False
+    windows: list[tuple[int, int]] = []
+    lo = max(min_rid - 1, 0)
+    while lo < max_rid:
+        hi = min(lo + ROWID_WINDOW, max_rid)
+        windows.append((lo, hi))
+        lo = hi
+    if not windows:
+        return 0, 0, False
+    ordered_windows = _strided_order(windows) if deadline is not None else windows
+    cache_rows = 0
+    cache_bytes = 0
+    scanned_windows = 0.0
+    truncated = False
+    for w_lo, w_hi in ordered_windows:
+        if deadline is not None and time.monotonic() >= deadline:
+            truncated = True
+            break
+        try:
+            rows = conn.execute(text(_PASS_B1_CACHE_ROWID_SQL), {"lo": w_lo, "hi": w_hi}).all()
+        except (OperationalError, sqlite3.OperationalError) as exc:
+            if deadline is not None and _is_sqlite_interrupted(exc):
+                truncated = True
+                break
+            raise
+        row_count = len(rows)
+        for row_idx, (_rowid, _row_id, _session_id, _created_at, content_json) in enumerate(rows):
+            if deadline is not None and time.monotonic() >= deadline:
+                truncated = True
+                if row_count > 0:
+                    scanned_windows += row_idx / row_count
+                break
+            stripped = _strip_cache_baselines_from_json(str(content_json))
+            if stripped is not None:
+                cache_rows += 1
+                cache_bytes += stripped[2]
+        else:
+            scanned_windows += 1.0
+        if truncated:
+            break
+    if truncated and scanned_windows > 0.0 and scanned_windows < len(ordered_windows):
+        scale = len(ordered_windows) / scanned_windows
+        return round(cache_rows * scale), round(cache_bytes * scale), True
+    return cache_rows, cache_bytes, truncated
+
+
 def _iter_cache_baseline_candidates(conn: Connection):
     """Yield ``(id, session_id, content_json)`` in bounded ``rowid`` windows."""
     min_rid, max_rid = _rowid_bounds(conn, "messages")
@@ -1113,16 +1799,18 @@ def _iter_cache_baseline_candidates(conn: Connection):
     while lo < max_rid:
         hi = min(lo + ROWID_WINDOW, max_rid)
         rows = conn.execute(text(_PASS_B1_CACHE_ROWID_SQL), {"lo": lo, "hi": hi}).all()
-        for row_id, session_id, content_json in rows:
+        for _rowid, row_id, session_id, _created_at, content_json in rows:
             yield str(row_id), (str(session_id) if session_id is not None else None), str(content_json)
         lo = hi
 
 
-def _iter_skill_catalog_candidates(conn: Connection):
+def _iter_skill_catalog_candidates(conn: Connection, *, deadline: Optional[float] = None):
     """Yield ``(id, content_json)`` using ``ix_agent_events_skill_created_id``."""
     last_created = ""
     last_id = ""
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         rows = conn.execute(
             text(_PASS_B2_SKILL_CATALOG_SQL),
             {"last_created": last_created, "last_id": last_id, "limit": SCAN_ROWS},
@@ -1136,16 +1824,18 @@ def _iter_skill_catalog_candidates(conn: Connection):
             break
 
 
-def _iter_vault_audit_candidates(conn: Connection):
+def _iter_vault_audit_candidates(conn: Connection, *, deadline: Optional[float] = None):
     """Yield ``(id, delivery)`` for inline ``proxied`` audit rows in bounded ``rowid`` windows."""
     min_rid, max_rid = _rowid_bounds(conn, "vault_audit")
     if max_rid <= 0:
         return
     lo = max(min_rid - 1, 0)
     while lo < max_rid:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         hi = min(lo + ROWID_WINDOW, max_rid)
         rows = conn.execute(text(_PASS_B3_VAULT_ROWID_SQL), {"lo": lo, "hi": hi}).all()
-        for row_id, delivery_raw in rows:
+        for _rowid, row_id, _ts, delivery_raw in rows:
             yield str(row_id), str(delivery_raw)
         lo = hi
 
@@ -1159,10 +1849,56 @@ class _RunState:
     max_batches: Optional[int]
     token: str
     cancel_event: Optional[threading.Event]
+    max_scan_chunks: Optional[int] = None
+    deadline_monotonic: Optional[float] = None
+    on_progress: Optional[Callable[[dict[str, Any]], None]] = None
     batches: int = 0
+    scan_chunks: int = 0
+    freed_bytes: int = 0
+    current_stage: str = "initializing"
+    last_lease_renew: float = field(default_factory=time.monotonic)
     cancelled: bool = False
     lease_lost: bool = False
     budget_reached: bool = False
+
+    def emit_progress(
+        self,
+        stage: Optional[str] = None,
+        *,
+        percent_override: Optional[int] = None,
+    ) -> None:
+        if stage is not None:
+            self.current_stage = stage
+        if self.on_progress is None:
+            return
+        batches_total = int(self.max_batches or 0)
+        if percent_override is not None:
+            percent = max(0, min(100, int(percent_override)))
+        elif batches_total > 0:
+            percent = max(0, min(99, round((self.batches / batches_total) * 100)))
+        else:
+            stage_defaults = {
+                "initializing": 0,
+                "thinking_signatures": 25,
+                "cache_baselines": 55,
+                "skill_catalogs": 70,
+                "vault_audit_snapshots": 80,
+                "incremental_vacuum": 90,
+                "compacting": 90,
+                "completed": 100,
+            }
+            percent = stage_defaults.get(self.current_stage, 0)
+        snapshot = {
+            "stage": self.current_stage,
+            "batches_done": self.batches,
+            "batches_total": batches_total,
+            "freed_bytes": self.freed_bytes,
+            "percent": percent,
+        }
+        try:
+            self.on_progress(snapshot)
+        except Exception:
+            logger.debug("Ignoring storage slimming progress callback error", exc_info=True)
 
     def stop_requested(self) -> bool:
         if self.lease_lost or self.cancelled or self.budget_reached:
@@ -1173,7 +1909,49 @@ class _RunState:
         if self.max_batches is not None and self.batches >= self.max_batches:
             self.budget_reached = True
             return True
+        if self.max_scan_chunks is not None and self.scan_chunks >= self.max_scan_chunks:
+            self.budget_reached = True
+            return True
+        if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
+            self.budget_reached = True
+            return True
         return False
+
+    def write_stop_requested(self) -> bool:
+        """Stop check while draining an already-fetched read chunk.
+
+        Allows flushing rows from a chunk whose fetch just reached
+        ``max_scan_chunks`` while still enforcing cancellation, lease loss,
+        ``max_batches``, and wall-clock deadline.
+        """
+        if self.lease_lost or self.cancelled:
+            return True
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            self.cancelled = True
+            return True
+        if self.max_batches is not None and self.batches >= self.max_batches:
+            self.budget_reached = True
+            return True
+        if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
+            self.budget_reached = True
+            return True
+        return False
+
+
+def _maybe_renew_lease_during_scan(engine: Engine, state: _RunState) -> bool:
+    """Renew lease every ``LEASE_HEARTBEAT_SECONDS`` during read-only scans.
+
+    Mirrors ``storage/agent_events_retention.py`` so long zero-hit scans or
+    process pauses never silently lose lease ownership before writing markers.
+    """
+    if time.monotonic() - state.last_lease_renew < LEASE_HEARTBEAT_SECONDS:
+        return True
+    with engine.begin() as conn:
+        ownership = renew_lease(conn, state.token)
+    state.last_lease_renew = time.monotonic()
+    if not ownership:
+        state.lease_lost = True
+    return ownership
 
 
 def _flush_thinking_batch(
@@ -1185,6 +1963,7 @@ def _flush_thinking_batch(
     tables: set[str],
     indexes: set[str],
     fork_watch: _ForkWatchState,
+    skipped_open_sids: Optional[set[str]] = None,
 ) -> tuple[int, int, bool]:
     """Re-verify eligibility under the write lock and strip thinking signatures.
 
@@ -1260,6 +2039,8 @@ def _flush_thinking_batch(
                     )
                     if is_archived or is_stale_bg:
                         still_whole_eligible.add(sid_val)
+            if skipped_open_sids is not None and running_sessions:
+                skipped_open_sids.update(running_sessions)
 
             # 2. Bounded live-fork revalidation (O(new sessions since snapshot) +
             # O(pre-existing fork children of batch_sids)); never scans agent_sessions.
@@ -1367,8 +2148,11 @@ def _flush_thinking_batch(
                 saved_bytes += delta
             if not renew_lease(conn, state.token):
                 ownership = False
+            state.last_lease_renew = time.monotonic()
     if not witness_invalidated:
         state.batches += 1
+        state.freed_bytes += saved_bytes
+        state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes, witness_invalidated
@@ -1441,6 +2225,8 @@ def _run_pass_a_thinking(
             last_id = ""
             last_seq = -1
             while not state.stop_requested() and not witness_invalidated:
+                if not _maybe_renew_lease_during_scan(engine, state):
+                    break
                 with engine.connect() as read_conn:
                     chunk, last_created, last_id, last_seq, done = _fetch_thinking_chunk(
                         read_conn,
@@ -1492,7 +2278,11 @@ def _run_pass_a_thinking(
         # Refresh rules and fork witness on an unlocked read snapshot.
         with engine.connect() as read_conn:
             current_rules, current_watch = _compute_thinking_session_rules(
-                read_conn, cutoff=cutoff, tables=tables, indexes=indexes
+                read_conn,
+                cutoff=cutoff,
+                tables=tables,
+                indexes=indexes,
+                cancel_event=state.cancel_event,
             )
     return {"modified_rows": modified_rows, "saved_bytes": saved_bytes}
 
@@ -1501,6 +2291,8 @@ def _flush_cache_baseline_batch(
     engine: Engine,
     ids: list[str],
     state: _RunState,
+    *,
+    backfill_cutoff: Optional[datetime] = None,
 ) -> tuple[int, int]:
     if not ids:
         return 0, 0
@@ -1511,9 +2303,16 @@ def _flush_cache_baseline_batch(
         reserve_write_lock(conn)
         if compatibility.permits_compact_writes(conn):
             rows = conn.execute(
-                select(messages.c.id, messages.c.session_id, messages.c.content_json).where(messages.c.id.in_(ids))
+                select(
+                    messages.c.id,
+                    messages.c.session_id,
+                    messages.c.created_at,
+                    messages.c.content_json,
+                ).where(messages.c.id.in_(ids))
             ).all()
-            for row_id, session_id, content_json in rows:
+            for row_id, session_id, created_at, content_json in rows:
+                if not _is_older_than_cutoff(created_at, backfill_cutoff):
+                    continue
                 stripped = _strip_cache_baselines_from_json(str(content_json))
                 if stripped is None:
                     continue
@@ -1527,50 +2326,127 @@ def _flush_cache_baseline_batch(
                 saved_bytes += delta
         if not renew_lease(conn, state.token):
             ownership = False
+        state.last_lease_renew = time.monotonic()
     state.batches += 1
+    state.freed_bytes += saved_bytes
+    state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
 
 
-def _run_pass_b1_cache_baselines(engine: Engine, state: _RunState) -> dict[str, int]:
+def _run_pass_b1_cache_baselines(
+    engine: Engine,
+    state: _RunState,
+    *,
+    start_rowid: int = 0,
+    resumable: bool = False,
+    backfill_cutoff: Optional[datetime] = None,
+) -> dict[str, Any]:
     modified_rows = 0
     saved_bytes = 0
     with engine.connect() as read_conn:
         min_rid, max_rid = _rowid_bounds(read_conn, "messages")
     if max_rid <= 0:
-        return {"modified_rows": 0, "saved_bytes": 0}
-    lo = max(min_rid - 1, 0)
+        return {"modified_rows": 0, "saved_bytes": 0, "last_rowid": 0, "completed": True}
+    lo = max(min_rid - 1, max(start_rowid, 0))
+    if lo >= max_rid:
+        return {"modified_rows": 0, "saved_bytes": 0, "last_rowid": max_rid, "completed": True}
+    completed_rowid = lo
+    reached_recent_cutoff = False
     pending: list[str] = []
     while lo < max_rid and not state.stop_requested():
+        if not _maybe_renew_lease_during_scan(engine, state):
+            break
         hi = min(lo + ROWID_WINDOW, max_rid)
         with engine.connect() as read_conn:
             rows = read_conn.execute(text(_PASS_B1_CACHE_ROWID_SQL), {"lo": lo, "hi": hi}).all()
-        lo = hi
-        for row_id, _sid, content_json in rows:
-            if state.stop_requested():
+        state.scan_chunks += 1
+        window_finished = True
+        for row_rowid, row_id, _sid, created_at, content_json in rows:
+            if state.write_stop_requested():
+                window_finished = False
                 break
             if _strip_cache_baselines_from_json(str(content_json)) is None:
                 continue
+            if backfill_cutoff is not None:
+                row_dt = _parse_iso(created_at)
+                if row_dt is None:
+                    continue
+                if row_dt >= backfill_cutoff:
+                    if resumable:
+                        if pending:
+                            if state.write_stop_requested():
+                                window_finished = False
+                            else:
+                                m, s = _flush_cache_baseline_batch(
+                                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                                )
+                                modified_rows += m
+                                saved_bytes += s
+                                pending = []
+                                if state.lease_lost or state.cancelled:
+                                    window_finished = False
+                        if window_finished:
+                            completed_rowid = max(completed_rowid, int(row_rowid) - 1)
+                            reached_recent_cutoff = True
+                        break
+                    continue
             pending.append(str(row_id))
             if len(pending) >= state.batch_rows:
-                m, s = _flush_cache_baseline_batch(engine, pending, state)
+                m, s = _flush_cache_baseline_batch(
+                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                )
                 modified_rows += m
                 saved_bytes += s
                 pending = []
-                if state.stop_requested():
+                if state.write_stop_requested():
+                    window_finished = False
                     break
-    if pending and not state.stop_requested():
-        m, s = _flush_cache_baseline_batch(engine, pending, state)
+        if reached_recent_cutoff:
+            break
+        if resumable and window_finished and pending:
+            if state.write_stop_requested():
+                window_finished = False
+            else:
+                m, s = _flush_cache_baseline_batch(
+                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                )
+                modified_rows += m
+                saved_bytes += s
+                pending = []
+                if state.lease_lost or state.cancelled:
+                    window_finished = False
+        if window_finished:
+            lo = hi
+            completed_rowid = hi
+        else:
+            pending = []
+            break
+    if not resumable and pending and not state.write_stop_requested():
+        m, s = _flush_cache_baseline_batch(
+            engine, pending, state, backfill_cutoff=backfill_cutoff
+        )
         modified_rows += m
         saved_bytes += s
-    return {"modified_rows": modified_rows, "saved_bytes": saved_bytes}
+    return {
+        "modified_rows": modified_rows,
+        "saved_bytes": saved_bytes,
+        "last_rowid": completed_rowid,
+        "completed": (
+            (completed_rowid >= max_rid or reached_recent_cutoff)
+            and not state.lease_lost
+            and not state.cancelled
+        ),
+    }
 
 
 def _flush_skill_catalog_batch(
     engine: Engine,
     ids: list[str],
     state: _RunState,
+    *,
+    backfill_cutoff: Optional[datetime] = None,
 ) -> tuple[int, int]:
     if not ids:
         return 0, 0
@@ -1585,11 +2461,14 @@ def _flush_skill_catalog_batch(
                     agent_events.c.id,
                     agent_events.c.event_type,
                     agent_events.c.visibility,
+                    agent_events.c.created_at,
                     agent_events.c.content_json,
                 ).where(agent_events.c.id.in_(ids))
             ).all()
-            for row_id, event_type, visibility, content_json in rows:
+            for row_id, event_type, visibility, created_at, content_json in rows:
                 if event_type != "skill.catalog_result" or visibility != "trace":
+                    continue
+                if not _is_older_than_cutoff(created_at, backfill_cutoff):
                     continue
                 prepared = _prepare_skill_catalog_compaction(str(content_json))
                 if prepared is None:
@@ -1614,53 +2493,161 @@ def _flush_skill_catalog_batch(
                 saved_bytes += delta
         if not renew_lease(conn, state.token):
             ownership = False
+        state.last_lease_renew = time.monotonic()
     state.batches += 1
+    state.freed_bytes += saved_bytes
+    state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
 
 
-def _run_pass_b2_skill_catalogs(engine: Engine, state: _RunState) -> dict[str, int]:
+def _run_pass_b2_skill_catalogs(
+    engine: Engine,
+    state: _RunState,
+    *,
+    start_created: str = "",
+    start_id: str = "",
+    resumable: bool = False,
+    backfill_cutoff: Optional[datetime] = None,
+) -> dict[str, Any]:
     modified_rows = 0
     saved_bytes = 0
-    last_created = ""
-    last_id = ""
+    last_created = start_created
+    last_id = start_id
+    cutoff_iso = _iso(backfill_cutoff) if backfill_cutoff is not None else None
+    if cutoff_iso is not None and last_created >= cutoff_iso:
+        return {
+            "modified_rows": 0,
+            "saved_bytes": 0,
+            "last_created": last_created,
+            "last_id": last_id,
+            "completed": True,
+        }
+    completed = False
     pending: list[str] = []
+    sql = _PASS_B2_SKILL_CATALOG_BOUNDED_SQL if cutoff_iso is not None else _PASS_B2_SKILL_CATALOG_SQL
     while not state.stop_requested():
-        with engine.connect() as read_conn:
-            rows = read_conn.execute(
-                text(_PASS_B2_SKILL_CATALOG_SQL),
-                {"last_created": last_created, "last_id": last_id, "limit": SCAN_ROWS},
-            ).all()
-        if not rows:
+        if not _maybe_renew_lease_during_scan(engine, state):
             break
-        last_id, last_created = str(rows[-1][0]), str(rows[-1][1])
-        for row_id, _created, content_json in rows:
-            if state.stop_requested():
+        params: dict[str, Any] = {
+            "last_created": last_created,
+            "last_id": last_id,
+            "limit": SCAN_ROWS,
+        }
+        if cutoff_iso is not None:
+            params["cutoff"] = cutoff_iso
+        with engine.connect() as read_conn:
+            rows = read_conn.execute(text(sql), params).all()
+        state.scan_chunks += 1
+        if not rows:
+            if resumable and cutoff_iso is not None and cutoff_iso > last_created:
+                last_created = cutoff_iso
+                last_id = ""
+            completed = True
+            break
+        page_last_id, page_last_created = str(rows[-1][0]), str(rows[-1][1])
+        page_finished = True
+        reached_recent_cutoff = False
+        safe_created = last_created
+        safe_id = last_id
+        for row_id, created_at, content_json in rows:
+            if state.write_stop_requested():
+                page_finished = False
                 break
+            row_id_str = str(row_id)
+            created_str = str(created_at)
             if _prepare_skill_catalog_compaction(str(content_json)) is None:
+                safe_created = created_str
+                safe_id = row_id_str
                 continue
-            pending.append(str(row_id))
+            if backfill_cutoff is not None:
+                row_dt = _parse_iso(created_str)
+                if row_dt is None:
+                    safe_created = created_str
+                    safe_id = row_id_str
+                    continue
+                if row_dt >= backfill_cutoff:
+                    if resumable:
+                        if pending:
+                            if state.write_stop_requested():
+                                page_finished = False
+                            else:
+                                m, s = _flush_skill_catalog_batch(
+                                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                                )
+                                modified_rows += m
+                                saved_bytes += s
+                                pending = []
+                                if state.lease_lost or state.cancelled:
+                                    page_finished = False
+                        if page_finished:
+                            last_created = safe_created
+                            last_id = safe_id
+                            reached_recent_cutoff = True
+                        break
+                    continue
+            pending.append(row_id_str)
             if len(pending) >= state.batch_rows:
-                m, s = _flush_skill_catalog_batch(engine, pending, state)
+                m, s = _flush_skill_catalog_batch(
+                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                )
                 modified_rows += m
                 saved_bytes += s
                 pending = []
-                if state.stop_requested():
+                if state.write_stop_requested():
+                    page_finished = False
                     break
-        if len(rows) < SCAN_ROWS:
+            safe_created = created_str
+            safe_id = row_id_str
+        if reached_recent_cutoff:
+            completed = not state.lease_lost and not state.cancelled
             break
-    if pending and not state.stop_requested():
-        m, s = _flush_skill_catalog_batch(engine, pending, state)
+        if resumable and page_finished and pending:
+            if state.write_stop_requested():
+                page_finished = False
+            else:
+                m, s = _flush_skill_catalog_batch(
+                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                )
+                modified_rows += m
+                saved_bytes += s
+                pending = []
+                if state.lease_lost or state.cancelled:
+                    page_finished = False
+        if page_finished:
+            last_created = page_last_created
+            last_id = page_last_id
+            if len(rows) < SCAN_ROWS:
+                if resumable and cutoff_iso is not None and cutoff_iso > last_created:
+                    last_created = cutoff_iso
+                    last_id = ""
+                completed = True
+                break
+        else:
+            pending = []
+            break
+    if not resumable and pending and not state.write_stop_requested():
+        m, s = _flush_skill_catalog_batch(
+            engine, pending, state, backfill_cutoff=backfill_cutoff
+        )
         modified_rows += m
         saved_bytes += s
-    return {"modified_rows": modified_rows, "saved_bytes": saved_bytes}
+    return {
+        "modified_rows": modified_rows,
+        "saved_bytes": saved_bytes,
+        "last_created": last_created,
+        "last_id": last_id,
+        "completed": completed,
+    }
 
 
 def _flush_vault_audit_batch(
     engine: Engine,
     ids: list[str],
     state: _RunState,
+    *,
+    backfill_cutoff: Optional[datetime] = None,
 ) -> tuple[int, int]:
     if not ids:
         return 0, 0
@@ -1671,12 +2658,17 @@ def _flush_vault_audit_batch(
         reserve_write_lock(conn)
         if compatibility.permits_compact_writes(conn):
             rows = conn.execute(
-                select(vault_audit.c.id, vault_audit.c.event, vault_audit.c.delivery).where(
-                    vault_audit.c.id.in_(ids)
-                )
+                select(
+                    vault_audit.c.id,
+                    vault_audit.c.event,
+                    vault_audit.c.ts,
+                    vault_audit.c.delivery,
+                ).where(vault_audit.c.id.in_(ids))
             ).all()
-            for row_id, event_name, delivery_raw in rows:
+            for row_id, event_name, ts_raw, delivery_raw in rows:
                 if event_name != "proxied" or not delivery_raw:
+                    continue
+                if not _is_older_than_cutoff(ts_raw, backfill_cutoff):
                     continue
                 extracted = _extract_inline_vault_snapshot(str(delivery_raw))
                 if extracted is None:
@@ -1695,44 +2687,119 @@ def _flush_vault_audit_batch(
                 saved_bytes += max(_utf8_len(str(delivery_raw)) - _utf8_len(new_delivery), 0)
         if not renew_lease(conn, state.token):
             ownership = False
+        state.last_lease_renew = time.monotonic()
     state.batches += 1
+    state.freed_bytes += saved_bytes
+    state.emit_progress()
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
 
 
-def _run_pass_b3_vault_audit(engine: Engine, state: _RunState) -> dict[str, int]:
+def _run_pass_b3_vault_audit(
+    engine: Engine,
+    state: _RunState,
+    *,
+    start_rowid: int = 0,
+    resumable: bool = False,
+    backfill_cutoff: Optional[datetime] = None,
+) -> dict[str, Any]:
     modified_rows = 0
     saved_bytes = 0
     with engine.connect() as read_conn:
         min_rid, max_rid = _rowid_bounds(read_conn, "vault_audit")
     if max_rid <= 0:
-        return {"modified_rows": 0, "saved_bytes": 0}
-    lo = max(min_rid - 1, 0)
+        return {"modified_rows": 0, "saved_bytes": 0, "last_rowid": 0, "completed": True}
+    lo = max(min_rid - 1, max(start_rowid, 0))
+    if lo >= max_rid:
+        return {"modified_rows": 0, "saved_bytes": 0, "last_rowid": max_rid, "completed": True}
+    completed_rowid = lo
+    reached_recent_cutoff = False
     pending: list[str] = []
     while lo < max_rid and not state.stop_requested():
+        if not _maybe_renew_lease_during_scan(engine, state):
+            break
         hi = min(lo + ROWID_WINDOW, max_rid)
         with engine.connect() as read_conn:
             rows = read_conn.execute(text(_PASS_B3_VAULT_ROWID_SQL), {"lo": lo, "hi": hi}).all()
-        lo = hi
-        for row_id, delivery_raw in rows:
-            if state.stop_requested():
+        state.scan_chunks += 1
+        window_finished = True
+        for row_rowid, row_id, ts_raw, delivery_raw in rows:
+            if state.write_stop_requested():
+                window_finished = False
                 break
             if _extract_inline_vault_snapshot(str(delivery_raw)) is None:
                 continue
+            if backfill_cutoff is not None:
+                row_dt = _parse_iso(ts_raw)
+                if row_dt is None:
+                    continue
+                if row_dt >= backfill_cutoff:
+                    if resumable:
+                        if pending:
+                            if state.write_stop_requested():
+                                window_finished = False
+                            else:
+                                m, s = _flush_vault_audit_batch(
+                                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                                )
+                                modified_rows += m
+                                saved_bytes += s
+                                pending = []
+                                if state.lease_lost or state.cancelled:
+                                    window_finished = False
+                        if window_finished:
+                            completed_rowid = max(completed_rowid, int(row_rowid) - 1)
+                            reached_recent_cutoff = True
+                        break
+                    continue
             pending.append(str(row_id))
             if len(pending) >= state.batch_rows:
-                m, s = _flush_vault_audit_batch(engine, pending, state)
+                m, s = _flush_vault_audit_batch(
+                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                )
                 modified_rows += m
                 saved_bytes += s
                 pending = []
-                if state.stop_requested():
+                if state.write_stop_requested():
+                    window_finished = False
                     break
-    if pending and not state.stop_requested():
-        m, s = _flush_vault_audit_batch(engine, pending, state)
+        if reached_recent_cutoff:
+            break
+        if resumable and window_finished and pending:
+            if state.write_stop_requested():
+                window_finished = False
+            else:
+                m, s = _flush_vault_audit_batch(
+                    engine, pending, state, backfill_cutoff=backfill_cutoff
+                )
+                modified_rows += m
+                saved_bytes += s
+                pending = []
+                if state.lease_lost or state.cancelled:
+                    window_finished = False
+        if window_finished:
+            lo = hi
+            completed_rowid = hi
+        else:
+            pending = []
+            break
+    if not resumable and pending and not state.write_stop_requested():
+        m, s = _flush_vault_audit_batch(
+            engine, pending, state, backfill_cutoff=backfill_cutoff
+        )
         modified_rows += m
         saved_bytes += s
-    return {"modified_rows": modified_rows, "saved_bytes": saved_bytes}
+    return {
+        "modified_rows": modified_rows,
+        "saved_bytes": saved_bytes,
+        "last_rowid": completed_rowid,
+        "completed": (
+            (completed_rowid >= max_rid or reached_recent_cutoff)
+            and not state.lease_lost
+            and not state.cancelled
+        ),
+    }
 
 
 # --- Pass C: offline compaction, orphan index cleanup, auto_vacuum upgrade ----
@@ -1798,20 +2865,21 @@ def _offline_compact(
         return {"status": "deferred", "reason": "checkpoint_busy", "dropped_indexes": [], **stats}
 
     if db_path is not None:
-        database_bytes = max(stats["database_bytes"], 1)
-        _disk_usage = disk_usage or shutil.disk_usage
-        try:
-            free_bytes = _disk_usage(str(db_path.parent)).free
-        except OSError:
+        preflight = compact_disk_space_preflight(
+            db_path,
+            database_bytes=stats["database_bytes"],
+            free_space_margin_bytes=free_space_margin_bytes,
+            disk_usage=disk_usage,
+        )
+        if preflight["error"] == "free_space_unknown":
             return {"status": "deferred", "reason": "free_space_unknown", "dropped_indexes": [], **stats}
-        required = 2 * database_bytes + _wal_size(db_path) + free_space_margin_bytes
-        if free_bytes < required:
+        if not preflight["disk_sufficient"]:
             return {
                 "status": "deferred",
                 "reason": "insufficient_free_space",
                 "dropped_indexes": [],
-                "free_bytes": free_bytes,
-                "required_bytes": required,
+                "free_bytes": preflight["disk_free_bytes"],
+                "required_bytes": preflight["disk_required_bytes"],
                 **stats,
             }
 
@@ -1900,6 +2968,639 @@ def _offline_compact(
     }
 
 
+# --- Resumable scheduled cursor & Pass A pagination ---------------------------
+
+_VALID_PHASES = ("pass_a", "pass_b1", "pass_b2", "pass_b3")
+
+
+def _default_cursor() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "phase": "pass_a",
+        "pass_a": {
+            "last_session_id": "",
+            "msg_session_id": "",
+            "msg_strip_all": None,
+            "msg_last_created": "",
+            "msg_last_id": "",
+            "msg_last_seq": -1,
+            "fork_scan_rowid": 0,
+            "fork_sentinel_rowid": 0,
+            "fork_sentinel_id": None,
+            "fork_sentinel_created_at": None,
+            "fork_child_ids": [],
+            "sweep_started_at": None,
+            "sweep_cutoff_at": None,
+            "sweep_max_session_rowid": 0,
+            "sweep_max_msg_rowid": 0,
+            "sweep_skipped_open_sids": [],
+            "clean_watermark_at": None,
+            "clean_cutoff_at": None,
+            "clean_max_session_rowid": 0,
+            "clean_max_msg_rowid": 0,
+            "prev_skipped_open_sids": [],
+        },
+        "pass_b1_rowid": 0,
+        "pass_b2_created": "",
+        "pass_b2_id": "",
+        "pass_b3_rowid": 0,
+    }
+
+
+def _load_cursor(conn: Connection) -> dict[str, Any]:
+    base = _default_cursor()
+    if "state_meta" not in _existing_tables(conn):
+        return base
+    raw = _read_meta(conn, SLIM_CURSOR_KEY)
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        return base
+    phase = raw.get("phase")
+    if phase in _VALID_PHASES:
+        base["phase"] = phase
+    pa = raw.get("pass_a")
+    if isinstance(pa, dict):
+        target = base["pass_a"]
+        if isinstance(pa.get("last_session_id"), str):
+            target["last_session_id"] = pa["last_session_id"]
+        if isinstance(pa.get("msg_session_id"), str):
+            target["msg_session_id"] = pa["msg_session_id"]
+        if isinstance(pa.get("msg_strip_all"), bool):
+            target["msg_strip_all"] = pa["msg_strip_all"]
+        if isinstance(pa.get("msg_last_created"), str):
+            target["msg_last_created"] = pa["msg_last_created"]
+        if isinstance(pa.get("msg_last_id"), str):
+            target["msg_last_id"] = pa["msg_last_id"]
+        if isinstance(pa.get("msg_last_seq"), int) and not isinstance(pa.get("msg_last_seq"), bool):
+            target["msg_last_seq"] = pa["msg_last_seq"]
+        for key in (
+            "fork_scan_rowid",
+            "fork_sentinel_rowid",
+            "sweep_max_session_rowid",
+            "sweep_max_msg_rowid",
+            "clean_max_session_rowid",
+            "clean_max_msg_rowid",
+        ):
+            val = pa.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                target[key] = val
+        for key in (
+            "fork_sentinel_id",
+            "fork_sentinel_created_at",
+            "sweep_started_at",
+            "sweep_cutoff_at",
+            "clean_watermark_at",
+            "clean_cutoff_at",
+        ):
+            val = pa.get(key)
+            if val is None or isinstance(val, str):
+                target[key] = val
+        for key in ("fork_child_ids", "sweep_skipped_open_sids", "prev_skipped_open_sids"):
+            vals = pa.get(key)
+            if isinstance(vals, list) and all(isinstance(x, str) for x in vals):
+                target[key] = list(dict.fromkeys(vals))
+    for key in ("pass_b1_rowid", "pass_b3_rowid"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            base[key] = val
+    for key in ("pass_b2_created", "pass_b2_id"):
+        val = raw.get(key)
+        if isinstance(val, str):
+            base[key] = val
+    return base
+
+
+def _clear_pass_a_msg_cursor(pa: dict[str, Any]) -> None:
+    pa["msg_session_id"] = ""
+    pa["msg_strip_all"] = None
+    pa["msg_last_created"] = ""
+    pa["msg_last_id"] = ""
+    pa["msg_last_seq"] = -1
+
+
+def _reset_fork_scan_cursor(pa: dict[str, Any]) -> None:
+    pa["fork_scan_rowid"] = 0
+    pa["fork_sentinel_rowid"] = 0
+    pa["fork_sentinel_id"] = None
+    pa["fork_sentinel_created_at"] = None
+    pa["fork_child_ids"] = []
+
+
+def _advance_resumable_fork_watch(
+    engine: Engine,
+    pa: dict[str, Any],
+    state: _RunState,
+    *,
+    cutoff: datetime,
+    tables: set[str],
+    indexes: set[str],
+    force_reset: bool = False,
+) -> tuple[Optional[_ForkWatchState], list[tuple[str, str]], set[str], bool]:
+    """Scan/resume fork children in bounded rowid windows up to ``snapshot_max_rowid``.
+
+    Returns ``(fork_watch, live_fork_children, open_turns, empty_sessions)``.
+    When budget is reached before finishing the fork scan, returns ``(None, [], set(), False)``
+    so Pass A stops fail-closed and resumes from ``pa['fork_scan_rowid']`` on the next run.
+    """
+    prev_fork_child_ids = set(pa["fork_child_ids"])
+    with engine.connect() as read_conn:
+        sentinel_row = read_conn.exec_driver_sql(
+            "SELECT rowid, id, created_at FROM agent_sessions NOT INDEXED ORDER BY rowid DESC LIMIT 1"
+        ).first()
+        if sentinel_row is None:
+            _reset_fork_scan_cursor(pa)
+            if prev_fork_child_ids:
+                pa["clean_watermark_at"] = None
+            return None, [], set(), True
+        snapshot_max_rowid = int(sentinel_row[0])
+        sentinel_id = str(sentinel_row[1])
+        sentinel_created_at = str(sentinel_row[2])
+
+        saved_rowid = int(pa["fork_sentinel_rowid"])
+        saved_id = pa["fork_sentinel_id"]
+        saved_created = pa["fork_sentinel_created_at"]
+        reuse = False
+        if (
+            not force_reset
+            and saved_rowid > 0
+            and saved_rowid <= snapshot_max_rowid
+            and saved_id is not None
+            and saved_created is not None
+            and int(pa["fork_scan_rowid"]) <= snapshot_max_rowid
+        ):
+            check_row = read_conn.execute(
+                text(_SESSION_SENTINEL_BY_ROWID_SQL),
+                {"snapshot_max_rowid": saved_rowid},
+            ).first()
+            if (
+                check_row is not None
+                and str(check_row[0]) == saved_id
+                and str(check_row[1]) == saved_created
+            ):
+                reuse = True
+
+    if reuse:
+        lo = int(pa["fork_scan_rowid"])
+        fork_child_ids = list(pa["fork_child_ids"])
+    else:
+        lo = 0
+        fork_child_ids = []
+
+    seen_forks = set(fork_child_ids)
+    while lo < snapshot_max_rowid and not state.stop_requested():
+        if not _maybe_renew_lease_during_scan(engine, state):
+            break
+        hi = min(lo + ROWID_WINDOW, snapshot_max_rowid)
+        with engine.connect() as read_conn:
+            rows = read_conn.execute(text(_FORK_SESSIONS_ROWID_SQL), {"lo": lo, "hi": hi}).mappings().all()
+        state.scan_chunks += 1
+        for row in rows:
+            fid = str(row["id"])
+            if fid not in seen_forks:
+                seen_forks.add(fid)
+                fork_child_ids.append(fid)
+        lo = hi
+
+    pa["fork_scan_rowid"] = lo
+    pa["fork_sentinel_rowid"] = snapshot_max_rowid
+    pa["fork_sentinel_id"] = sentinel_id
+    pa["fork_sentinel_created_at"] = sentinel_created_at
+    pa["fork_child_ids"] = fork_child_ids
+
+    if lo < snapshot_max_rowid:
+        return None, [], set(), False
+
+    with engine.connect() as read_conn:
+        open_turns = _open_turn_session_ids(read_conn, tables, indexes=indexes)
+        watched_children_by_ancestor: dict[str, set[str]] = {}
+        live_fork_children: list[tuple[str, str]] = []
+        existing_fork_ids: list[str] = []
+        if fork_child_ids:
+            from storage.agent_transcript import TranscriptError, _ancestry
+
+            fork_rows: list[Any] = []
+            for start in range(0, len(fork_child_ids), 500):
+                chunk_ids = fork_child_ids[start : start + 500]
+                fork_rows.extend(
+                    read_conn.execute(
+                        select(
+                            agent_sessions.c.id,
+                            agent_sessions.c.status,
+                            agent_sessions.c.visibility,
+                            agent_sessions.c.agent_status,
+                            agent_sessions.c.last_active_at,
+                            agent_sessions.c.updated_at,
+                            agent_sessions.c.metadata_json,
+                        ).where(agent_sessions.c.id.in_(chunk_ids))
+                    ).mappings().all()
+                )
+            existing_fork_ids = [str(row["id"]) for row in fork_rows]
+            for row in fork_rows:
+                fid = str(row["id"])
+                meta_raw = str(row["metadata_json"] or "")
+                raw_source_id = _extract_raw_fork_source_id(meta_raw)
+                try:
+                    chain = _ancestry(read_conn, fid)
+                    for ancestor_id, _bound in chain[1:]:
+                        watched_children_by_ancestor.setdefault(ancestor_id, set()).add(fid)
+                except (TranscriptError, ValueError, TypeError):
+                    if raw_source_id:
+                        watched_children_by_ancestor.setdefault(raw_source_id, set()).add(fid)
+
+                f_open = fid in open_turns or str(row["agent_status"] or "") == "running"
+                f_archived = str(row["status"] or "") == "archived" and not f_open
+                f_act = _parse_iso(row["last_active_at"]) or _parse_iso(row["updated_at"])
+                f_stale_bg = (
+                    str(row["visibility"] or "") == "background"
+                    and not f_open
+                    and f_act is not None
+                    and f_act < cutoff
+                )
+                if not f_archived and not f_stale_bg:
+                    live_fork_children.append((fid, meta_raw))
+        if prev_fork_child_ids - set(existing_fork_ids):
+            # A previously tracked fork child disappeared (under either reuse=True or reuse=False);
+            # invalidate clean_watermark_at so previously capped ancestors are re-evaluated.
+            pa["clean_watermark_at"] = None
+        pa["fork_child_ids"] = existing_fork_ids
+
+    watch = _ForkWatchState(
+        snapshot_max_rowid=snapshot_max_rowid,
+        sentinel_id=sentinel_id,
+        sentinel_created_at=sentinel_created_at,
+        watched_children_by_ancestor=watched_children_by_ancestor,
+    )
+    return watch, live_fork_children, open_turns, False
+
+
+def _compute_single_session_rule(
+    conn: Connection,
+    row: Any,
+    *,
+    cutoff: datetime,
+    open_turns: set[str],
+    live_fork_children: list[tuple[str, str]],
+    fork_compaction_floors: dict[str, Optional[int]],
+    watched_children_by_ancestor: dict[str, set[str]],
+    has_compaction_index: bool,
+    has_events_table: bool,
+) -> tuple[Optional[_SessionThinkingRule], Optional[str], bool]:
+    """Return ``(rule, compaction_created_at, skipped_open_turn)`` for one session."""
+    sid = str(row["id"])
+    has_open_turn = sid in open_turns or str(row["agent_status"] or "") == "running"
+    if has_open_turn:
+        return None, None, True
+    status = str(row["status"] or "")
+    visibility = str(row["visibility"] or "")
+    activity_dt = _parse_iso(row["last_active_at"]) or _parse_iso(row["updated_at"])
+    is_archived = status == "archived"
+    is_stale_bg = visibility == "background" and activity_dt is not None and activity_dt < cutoff
+
+    cap: Optional[int] = None
+    if sid in watched_children_by_ancestor and live_fork_children:
+        relevant_ids = watched_children_by_ancestor[sid]
+        relevant_children = [(cid, meta) for cid, meta in live_fork_children if cid in relevant_ids]
+        if relevant_children:
+            caps = _protect_live_fork_ancestors(
+                conn,
+                live_fork_children=relevant_children,
+                compaction_floors=fork_compaction_floors,
+                has_compaction_index=has_compaction_index,
+                has_events_table=has_events_table,
+                target_ancestors={sid},
+            )
+            cap = caps.get(sid)
+
+    if is_archived or is_stale_bg:
+        if cap is None:
+            return _SessionThinkingRule(sid, strip_all=True, strip_before_seq=None), None, False
+        if cap > 1:
+            return _SessionThinkingRule(sid, strip_all=False, strip_before_seq=cap), None, False
+        return None, None, False
+
+    info = (
+        _latest_clean_compaction_info(conn, sid, has_compaction_index=has_compaction_index)
+        if has_events_table
+        else None
+    )
+    if info is None:
+        return None, None, False
+    floor, compaction_created_at = info
+    if floor <= 1:
+        return None, None, False
+    effective = floor if cap is None else min(floor, cap)
+    if effective > 1:
+        return _SessionThinkingRule(sid, strip_all=False, strip_before_seq=effective), compaction_created_at, False
+    return None, None, False
+
+
+def _can_fast_skip_clean_session(
+    conn: Connection,
+    row: Any,
+    rule: _SessionThinkingRule,
+    *,
+    compaction_created_at: Optional[str],
+    watched_children_by_ancestor: dict[str, set[str]],
+    prev_skipped_open: set[str],
+    clean_watermark_dt: Optional[datetime],
+    clean_cutoff_dt: Optional[datetime],
+    clean_max_session_rowid: int,
+    clean_max_msg_rowid: int,
+) -> bool:
+    """Skip reading ``content_json`` overflow pages for sessions provably clean since last sweep.
+
+    Uses only ``agent_sessions`` metadata and a covering-index seek on
+    ``ix_messages_session_created_id`` — zero table/overflow page reads.
+    Never skips newly inserted sessions/messages (even with backdated timestamps),
+    sessions with fork children, sessions that had an open turn during the previous
+    sweep, sessions updated or receiving messages since the watermark, or background
+    sessions that became stale after the previous cutoff.
+    """
+    if clean_watermark_dt is None or clean_max_session_rowid <= 0:
+        return False
+    if int(row["_rowid"]) > clean_max_session_rowid:
+        return False
+    sid = rule.session_id
+    if sid in watched_children_by_ancestor or sid in prev_skipped_open:
+        return False
+    if rule.strip_all:
+        status = str(row["status"] or "")
+        row_updated = _parse_iso(row["updated_at"])
+        row_activity = _parse_iso(row["last_active_at"]) or row_updated
+        if row_updated is None or row_updated >= clean_watermark_dt:
+            return False
+        if status != "archived":
+            if row_activity is None or clean_cutoff_dt is None or row_activity >= clean_cutoff_dt:
+                return False
+        latest_row = conn.execute(text(_PASS_A_LATEST_MSG_CREATED_SQL), {"sid": sid}).first()
+        if latest_row is None:
+            return True
+        latest_dt = _parse_iso(latest_row[0])
+        latest_rowid = int(latest_row[1] or 0)
+        return (
+            latest_dt is not None
+            and latest_dt < clean_watermark_dt
+            and latest_rowid <= clean_max_msg_rowid
+        )
+
+    comp_dt = _parse_iso(compaction_created_at)
+    return comp_dt is not None and comp_dt < clean_watermark_dt
+
+
+def _finish_pass_a_sweep(pa: dict[str, Any], *, moment: datetime, cutoff: datetime) -> None:
+    started_dt = _parse_iso(pa.get("sweep_started_at")) or moment
+    watermark_dt = started_dt - timedelta(seconds=_CLEAN_WATERMARK_SKEW_SECONDS)
+    pa["clean_watermark_at"] = _iso(watermark_dt)
+    pa["clean_cutoff_at"] = pa.get("sweep_cutoff_at") or _iso(cutoff)
+    pa["clean_max_session_rowid"] = int(pa.get("sweep_max_session_rowid") or 0)
+    pa["clean_max_msg_rowid"] = int(pa.get("sweep_max_msg_rowid") or 0)
+    pa["prev_skipped_open_sids"] = list(dict.fromkeys(pa.get("sweep_skipped_open_sids") or ()))
+    pa["sweep_started_at"] = None
+    pa["sweep_cutoff_at"] = None
+    pa["sweep_max_session_rowid"] = 0
+    pa["sweep_max_msg_rowid"] = 0
+    pa["sweep_skipped_open_sids"] = []
+    pa["last_session_id"] = ""
+    _clear_pass_a_msg_cursor(pa)
+
+
+def _run_pass_a_resumable(
+    engine: Engine,
+    pa: dict[str, Any],
+    state: _RunState,
+    *,
+    moment: datetime,
+    cutoff: datetime,
+    tables: set[str],
+    indexes: set[str],
+) -> dict[str, Any]:
+    """Bounded, resumable Pass A combining paginated session discovery and chunked stripping."""
+    if "agent_sessions" not in tables or "messages" not in tables:
+        _finish_pass_a_sweep(pa, moment=moment, cutoff=cutoff)
+        return {"modified_rows": 0, "saved_bytes": 0, "completed": True}
+
+    if not pa["last_session_id"] and not pa["msg_session_id"] and not pa.get("sweep_started_at"):
+        with engine.connect() as read_conn:
+            _, max_sess_rowid = _rowid_bounds(read_conn, "agent_sessions")
+            _, max_msg_rowid = _rowid_bounds(read_conn, "messages")
+        pa["sweep_started_at"] = _iso(moment)
+        pa["sweep_cutoff_at"] = _iso(cutoff)
+        pa["sweep_max_session_rowid"] = max_sess_rowid
+        pa["sweep_max_msg_rowid"] = max_msg_rowid
+        pa["sweep_skipped_open_sids"] = []
+
+    clean_watermark_dt = _parse_iso(pa.get("clean_watermark_at"))
+    clean_cutoff_dt = _parse_iso(pa.get("clean_cutoff_at"))
+    clean_max_session_rowid = int(pa.get("clean_max_session_rowid") or 0)
+    clean_max_msg_rowid = int(pa.get("clean_max_msg_rowid") or 0)
+    prev_skipped_open = set(pa.get("prev_skipped_open_sids") or ())
+    current_skipped_open = set(pa.get("sweep_skipped_open_sids") or ())
+
+    modified_rows = 0
+    saved_bytes = 0
+    has_compaction_index = "ix_agent_events_session_type_context_seq" in indexes
+    has_events_table = "agent_events" in tables
+    refreshes = 0
+    made_progress = False
+
+    while not state.stop_requested():
+        if not _maybe_renew_lease_during_scan(engine, state):
+            break
+        watch, live_fork_children, open_turns, empty_sessions = _advance_resumable_fork_watch(
+            engine,
+            pa,
+            state,
+            cutoff=cutoff,
+            tables=tables,
+            indexes=indexes,
+            force_reset=refreshes > 0,
+        )
+        if empty_sessions:
+            _finish_pass_a_sweep(pa, moment=moment, cutoff=cutoff)
+            return {"modified_rows": modified_rows, "saved_bytes": saved_bytes, "completed": True}
+        if watch is None:
+            return {"modified_rows": modified_rows, "saved_bytes": saved_bytes, "completed": False}
+        # Refresh watermark in case _advance_resumable_fork_watch invalidated it after a fork child vanished.
+        clean_watermark_dt = _parse_iso(pa.get("clean_watermark_at"))
+
+        fork_compaction_floors: dict[str, Optional[int]] = {}
+        witness_invalidated = False
+
+        while not state.stop_requested() and not witness_invalidated:
+            if not _maybe_renew_lease_during_scan(engine, state):
+                break
+            with engine.connect() as read_conn:
+                page_rows = read_conn.execute(
+                    text(_PASS_A_SESSION_PAGE_SQL),
+                    {"last_id": pa["last_session_id"], "limit": SESSION_DISCOVERY_PAGE},
+                ).mappings().all()
+            state.scan_chunks += 1
+            if not page_rows:
+                pa["sweep_skipped_open_sids"] = sorted(current_skipped_open)
+                _finish_pass_a_sweep(pa, moment=moment, cutoff=cutoff)
+                return {"modified_rows": modified_rows, "saved_bytes": saved_bytes, "completed": True}
+
+            page_finished = True
+            for row in page_rows:
+                sid = str(row["id"])
+                if pa["msg_session_id"] and pa["msg_session_id"] != sid:
+                    _clear_pass_a_msg_cursor(pa)
+                if state.write_stop_requested():
+                    page_finished = False
+                    break
+
+                with engine.connect() as read_conn:
+                    rule, compaction_created_at, skipped_open = _compute_single_session_rule(
+                        read_conn,
+                        row,
+                        cutoff=cutoff,
+                        open_turns=open_turns,
+                        live_fork_children=live_fork_children,
+                        fork_compaction_floors=fork_compaction_floors,
+                        watched_children_by_ancestor=watch.watched_children_by_ancestor,
+                        has_compaction_index=has_compaction_index,
+                        has_events_table=has_events_table,
+                    )
+                    if skipped_open:
+                        current_skipped_open.add(sid)
+                    can_skip_clean = (
+                        rule is not None
+                        and not (pa["msg_session_id"] == sid)
+                        and _can_fast_skip_clean_session(
+                            read_conn,
+                            row,
+                            rule,
+                            compaction_created_at=compaction_created_at,
+                            watched_children_by_ancestor=watch.watched_children_by_ancestor,
+                            prev_skipped_open=prev_skipped_open,
+                            clean_watermark_dt=clean_watermark_dt,
+                            clean_cutoff_dt=clean_cutoff_dt,
+                            clean_max_session_rowid=clean_max_session_rowid,
+                            clean_max_msg_rowid=clean_max_msg_rowid,
+                        )
+                    )
+                if rule is None or can_skip_clean:
+                    pa["last_session_id"] = sid
+                    _clear_pass_a_msg_cursor(pa)
+                    made_progress = True
+                    continue
+
+                if pa["msg_session_id"] == sid and pa["msg_strip_all"] is rule.strip_all:
+                    last_created = str(pa["msg_last_created"])
+                    last_id = str(pa["msg_last_id"])
+                    last_seq = int(pa["msg_last_seq"])
+                else:
+                    last_created = ""
+                    last_id = ""
+                    last_seq = -1
+
+                session_done = False
+                while True:
+                    if state.write_stop_requested():
+                        break
+                    if (
+                        made_progress
+                        or state.max_scan_chunks is None
+                        or state.max_scan_chunks > 1
+                    ) and state.stop_requested():
+                        break
+                    if not _maybe_renew_lease_during_scan(engine, state):
+                        break
+                    with engine.connect() as read_conn:
+                        chunk, next_created, next_id, next_seq, done = _fetch_thinking_chunk(
+                            read_conn,
+                            rule,
+                            last_created=last_created,
+                            last_id=last_id,
+                            last_seq=last_seq,
+                        )
+                    state.scan_chunks += 1
+                    chunk_finished = True
+                    pending: list[tuple[str, str, bool, Optional[int]]] = []
+                    for row_id, content_json in chunk:
+                        if state.write_stop_requested() or witness_invalidated:
+                            chunk_finished = False
+                            break
+                        if _strip_thinking_signatures_from_json(content_json) is None:
+                            continue
+                        pending.append((row_id, rule.session_id, rule.strip_all, rule.strip_before_seq))
+                        if len(pending) >= state.batch_rows:
+                            m, s, witness_invalidated = _flush_thinking_batch(
+                                engine,
+                                pending,
+                                state,
+                                cutoff=cutoff,
+                                tables=tables,
+                                indexes=indexes,
+                                fork_watch=watch,
+                                skipped_open_sids=current_skipped_open,
+                            )
+                            modified_rows += m
+                            saved_bytes += s
+                            pending = []
+                            if witness_invalidated or state.write_stop_requested():
+                                chunk_finished = False
+                                break
+                    if chunk_finished and pending:
+                        if state.write_stop_requested() or witness_invalidated:
+                            chunk_finished = False
+                        else:
+                            m, s, witness_invalidated = _flush_thinking_batch(
+                                engine,
+                                pending,
+                                state,
+                                cutoff=cutoff,
+                                tables=tables,
+                                indexes=indexes,
+                                fork_watch=watch,
+                                skipped_open_sids=current_skipped_open,
+                            )
+                            modified_rows += m
+                            saved_bytes += s
+                            if witness_invalidated or state.lease_lost or state.cancelled:
+                                chunk_finished = False
+                    if not chunk_finished:
+                        pa["msg_session_id"] = sid
+                        pa["msg_strip_all"] = rule.strip_all
+                        pa["msg_last_created"] = last_created
+                        pa["msg_last_id"] = last_id
+                        pa["msg_last_seq"] = last_seq
+                        break
+
+                    last_created, last_id, last_seq = next_created, next_id, next_seq
+                    made_progress = True
+                    if done:
+                        session_done = True
+                        break
+                    pa["msg_session_id"] = sid
+                    pa["msg_strip_all"] = rule.strip_all
+                    pa["msg_last_created"] = last_created
+                    pa["msg_last_id"] = last_id
+                    pa["msg_last_seq"] = last_seq
+
+                if session_done:
+                    pa["last_session_id"] = sid
+                    _clear_pass_a_msg_cursor(pa)
+                else:
+                    page_finished = False
+                    break
+
+            pa["sweep_skipped_open_sids"] = sorted(current_skipped_open)
+            if page_finished and len(page_rows) < SESSION_DISCOVERY_PAGE:
+                _finish_pass_a_sweep(pa, moment=moment, cutoff=cutoff)
+                return {"modified_rows": modified_rows, "saved_bytes": saved_bytes, "completed": True}
+            if not page_finished:
+                break
+
+        if not witness_invalidated:
+            break
+        refreshes += 1
+        if refreshes > _MAX_FORK_WATCH_REFRESHES:
+            break
+
+    pa["sweep_skipped_open_sids"] = sorted(current_skipped_open)
+    return {"modified_rows": modified_rows, "saved_bytes": saved_bytes, "completed": False}
+
+
 # --- Main orchestrator --------------------------------------------------------
 
 
@@ -1916,6 +3617,12 @@ def run_slim(
     free_space_margin_bytes: int = VACUUM_FREE_SPACE_MARGIN_BYTES,
     wal_checkpoint: Optional[Callable[[Engine], tuple]] = None,
     disk_usage: Optional[Callable[[str], Any]] = None,
+    min_run_interval_seconds: Optional[int] = None,
+    max_scan_chunks: Optional[int] = None,
+    max_seconds: Optional[float] = None,
+    resumable: bool = False,
+    backfill_older_than_days: Optional[int] = None,
+    on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Run bounded, idempotent SQLite slimming passes serialized via ``state_meta``."""
     days = validate_inactive_background_days(inactive_background_days)
@@ -1923,11 +3630,33 @@ def run_slim(
         validate_max_batches(max_batches)
     if isinstance(batch_rows, bool) or not isinstance(batch_rows, int) or batch_rows < 1:
         raise ValueError("batch_rows must be a positive integer")
+    if min_run_interval_seconds is not None and (
+        isinstance(min_run_interval_seconds, bool)
+        or not isinstance(min_run_interval_seconds, int)
+        or min_run_interval_seconds < 0
+    ):
+        raise ValueError("min_run_interval_seconds must be a non-negative integer")
+    if max_scan_chunks is not None:
+        validate_max_batches(max_scan_chunks, field="max_scan_chunks")
+    if max_seconds is not None and (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not math.isfinite(max_seconds)
+        or max_seconds < 0
+    ):
+        raise ValueError("max_seconds must be a finite non-negative number")
 
     moment = now or _utc_now()
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     cutoff = _cutoff_moment(days, now=moment)
+    backfill_cutoff = _backfill_cutoff_moment(backfill_older_than_days, now=moment)
+
+    if min_run_interval_seconds is not None:
+        with engine.connect() as conn:
+            last_run = get_last_run(conn)
+            if not should_run(conn, now=moment, min_interval_seconds=min_run_interval_seconds):
+                return {"status": "throttled", "last_run": last_run}
 
     with engine.begin() as conn:
         token = try_acquire_lease(conn, now=moment)
@@ -1937,41 +3666,164 @@ def run_slim(
         return {"status": "busy", "last_run": last_run}
 
     started = time.monotonic()
+    deadline = started + float(max_seconds) if max_seconds is not None else None
     state = _RunState(
         batch_rows=batch_rows,
         max_batches=max_batches,
         token=token,
         cancel_event=cancel_event,
+        max_scan_chunks=max_scan_chunks,
+        deadline_monotonic=deadline,
+        on_progress=on_progress,
     )
     try:
+        if min_run_interval_seconds is not None:
+            with engine.connect() as read_conn:
+                if not should_run(read_conn, now=moment, min_interval_seconds=min_run_interval_seconds):
+                    return {"status": "throttled", "last_run": get_last_run(read_conn)}
         with engine.connect() as read_conn:
             tables = _existing_tables(read_conn)
             indexes = _existing_indexes(read_conn)
             backfill = _compact_backfill_status(read_conn, tables, indexes)
-            thinking_rules, fork_watch = _compute_thinking_session_rules(
-                read_conn, cutoff=cutoff, tables=tables, indexes=indexes
-            )
+            cursor = _load_cursor(read_conn) if resumable else None
+            if not resumable:
+                thinking_rules, fork_watch = _compute_thinking_session_rules(
+                    read_conn,
+                    cutoff=cutoff,
+                    tables=tables,
+                    indexes=indexes,
+                    cancel_event=cancel_event,
+                )
 
-        thinking_res = _run_pass_a_thinking(
-            engine,
-            thinking_rules,
-            state,
-            cutoff=cutoff,
-            tables=tables,
-            indexes=indexes,
-            fork_watch=fork_watch,
-        )
+        if cancel_event is not None and cancel_event.is_set():
+            state.cancelled = True
 
+        thinking_res = {"modified_rows": 0, "saved_bytes": 0}
         cache_res = {"modified_rows": 0, "saved_bytes": 0}
         skill_res = {"modified_rows": 0, "saved_bytes": 0}
         vault_res = {"modified_rows": 0, "saved_bytes": 0}
-        if backfill["eligible"] and not state.stop_requested():
-            if "messages" in tables:
-                cache_res = _run_pass_b1_cache_baselines(engine, state)
-            if backfill["skill_catalog_ready"] and "agent_events" in tables and not state.stop_requested():
-                skill_res = _run_pass_b2_skill_catalogs(engine, state)
-            if backfill["vault_snapshot_ready"] and "vault_audit" in tables and not state.stop_requested():
-                vault_res = _run_pass_b3_vault_audit(engine, state)
+
+        if resumable:
+            assert cursor is not None
+            if cursor["phase"] == "pass_a" and not state.stop_requested():
+                state.emit_progress(stage="thinking_signatures")
+                res_a = _run_pass_a_resumable(
+                    engine,
+                    cursor["pass_a"],
+                    state,
+                    moment=moment,
+                    cutoff=cutoff,
+                    tables=tables,
+                    indexes=indexes,
+                )
+                thinking_res = {
+                    "modified_rows": res_a["modified_rows"],
+                    "saved_bytes": res_a["saved_bytes"],
+                }
+                if res_a["completed"]:
+                    cursor["phase"] = "pass_b1"
+
+            if cursor["phase"] == "pass_b1" and not state.stop_requested():
+                if backfill["eligible"] and "messages" in tables:
+                    state.emit_progress(stage="cache_baselines")
+                    res_b1 = _run_pass_b1_cache_baselines(
+                        engine,
+                        state,
+                        start_rowid=int(cursor["pass_b1_rowid"]),
+                        resumable=True,
+                        backfill_cutoff=backfill_cutoff,
+                    )
+                    cache_res = {
+                        "modified_rows": res_b1["modified_rows"],
+                        "saved_bytes": res_b1["saved_bytes"],
+                    }
+                    cursor["pass_b1_rowid"] = int(res_b1["last_rowid"])
+                    if res_b1["completed"]:
+                        cursor["phase"] = "pass_b2"
+                else:
+                    cursor["phase"] = "pass_b2"
+
+            if cursor["phase"] == "pass_b2" and not state.stop_requested():
+                if backfill["eligible"] and backfill["skill_catalog_ready"] and "agent_events" in tables:
+                    state.emit_progress(stage="skill_catalogs")
+                    res_b2 = _run_pass_b2_skill_catalogs(
+                        engine,
+                        state,
+                        start_created=str(cursor["pass_b2_created"]),
+                        start_id=str(cursor["pass_b2_id"]),
+                        resumable=True,
+                        backfill_cutoff=backfill_cutoff,
+                    )
+                    skill_res = {
+                        "modified_rows": res_b2["modified_rows"],
+                        "saved_bytes": res_b2["saved_bytes"],
+                    }
+                    cursor["pass_b2_created"] = str(res_b2["last_created"])
+                    cursor["pass_b2_id"] = str(res_b2["last_id"])
+                    if res_b2["completed"]:
+                        cursor["phase"] = "pass_b3"
+                else:
+                    cursor["phase"] = "pass_b3"
+
+            if cursor["phase"] == "pass_b3" and not state.stop_requested():
+                if backfill["eligible"] and backfill["vault_snapshot_ready"] and "vault_audit" in tables:
+                    state.emit_progress(stage="vault_audit_snapshots")
+                    res_b3 = _run_pass_b3_vault_audit(
+                        engine,
+                        state,
+                        start_rowid=int(cursor["pass_b3_rowid"]),
+                        resumable=True,
+                        backfill_cutoff=backfill_cutoff,
+                    )
+                    vault_res = {
+                        "modified_rows": res_b3["modified_rows"],
+                        "saved_bytes": res_b3["saved_bytes"],
+                    }
+                    cursor["pass_b3_rowid"] = int(res_b3["last_rowid"])
+                    if res_b3["completed"]:
+                        cursor["phase"] = "pass_a"
+                else:
+                    cursor["phase"] = "pass_a"
+        else:
+            state.emit_progress(stage="thinking_signatures")
+            thinking_res = _run_pass_a_thinking(
+                engine,
+                thinking_rules,
+                state,
+                cutoff=cutoff,
+                tables=tables,
+                indexes=indexes,
+                fork_watch=fork_watch,
+            )
+
+            if backfill["eligible"] and not state.stop_requested():
+                if "messages" in tables:
+                    state.emit_progress(stage="cache_baselines")
+                    res_b1 = _run_pass_b1_cache_baselines(
+                        engine, state, backfill_cutoff=backfill_cutoff
+                    )
+                    cache_res = {
+                        "modified_rows": res_b1["modified_rows"],
+                        "saved_bytes": res_b1["saved_bytes"],
+                    }
+                if backfill["skill_catalog_ready"] and "agent_events" in tables and not state.stop_requested():
+                    state.emit_progress(stage="skill_catalogs")
+                    res_b2 = _run_pass_b2_skill_catalogs(
+                        engine, state, backfill_cutoff=backfill_cutoff
+                    )
+                    skill_res = {
+                        "modified_rows": res_b2["modified_rows"],
+                        "saved_bytes": res_b2["saved_bytes"],
+                    }
+                if backfill["vault_snapshot_ready"] and "vault_audit" in tables and not state.stop_requested():
+                    state.emit_progress(stage="vault_audit_snapshots")
+                    res_b3 = _run_pass_b3_vault_audit(
+                        engine, state, backfill_cutoff=backfill_cutoff
+                    )
+                    vault_res = {
+                        "modified_rows": res_b3["modified_rows"],
+                        "saved_bytes": res_b3["saved_bytes"],
+                    }
 
         total_modified = (
             thinking_res["modified_rows"]
@@ -2005,6 +3857,7 @@ def run_slim(
                 "inactive_background_days": days,
                 "cutoff": _iso(cutoff),
                 "batches": state.batches,
+                "scan_chunks": state.scan_chunks,
                 "modified_rows": total_modified,
                 "saved_bytes": total_saved,
                 "categories": categories,
@@ -2017,6 +3870,7 @@ def run_slim(
                 "inactive_background_days": days,
                 "cutoff": _iso(cutoff),
                 "batches": state.batches,
+                "scan_chunks": state.scan_chunks,
                 "modified_rows": total_modified,
                 "saved_bytes": total_saved,
                 "categories": categories,
@@ -2026,22 +3880,45 @@ def run_slim(
 
         duration_seconds = round(time.monotonic() - started, 3)
         finished = moment + timedelta(seconds=duration_seconds)
+        result_marker: Optional[dict[str, Any]] = None
         with engine.begin() as conn:
-            _write_meta(
-                conn,
-                SLIM_MARKER_KEY,
-                {
-                    "finished_at": _iso(finished),
-                    "inactive_background_days": days,
-                    "modified_rows": total_modified,
-                    "saved_bytes": total_saved,
-                    "batches": state.batches,
-                    "truncated": state.budget_reached,
-                    "duration_seconds": duration_seconds,
-                },
-                now=finished,
-            )
-            result_marker = get_last_run(conn)
+            if not renew_lease(conn, token):
+                state.lease_lost = True
+            else:
+                state.last_lease_renew = time.monotonic()
+                if resumable and cursor is not None:
+                    _write_meta(conn, SLIM_CURSOR_KEY, cursor, now=finished)
+                _write_meta(
+                    conn,
+                    SLIM_MARKER_KEY,
+                    {
+                        "status": "ok",
+                        "finished_at": _iso(finished),
+                        "inactive_background_days": days,
+                        "modified_rows": total_modified,
+                        "saved_bytes": total_saved,
+                        "batches": state.batches,
+                        "scan_chunks": state.scan_chunks,
+                        "truncated": state.budget_reached,
+                        "duration_seconds": duration_seconds,
+                    },
+                    now=finished,
+                )
+                result_marker = get_last_run(conn)
+
+        if state.lease_lost:
+            return {
+                "status": "lease_lost",
+                "inactive_background_days": days,
+                "cutoff": _iso(cutoff),
+                "batches": state.batches,
+                "scan_chunks": state.scan_chunks,
+                "modified_rows": total_modified,
+                "saved_bytes": total_saved,
+                "categories": categories,
+                "compact_backfill_eligible": backfill["eligible"],
+                "compact_backfill_skip_reason": backfill["skip_reason"],
+            }
 
         compaction: dict[str, Any] = {"status": "not_attempted", "dropped_indexes": []}
         incremental_reclaimed_pages = 0
@@ -2063,6 +3940,7 @@ def run_slim(
                     "inactive_background_days": days,
                     "cutoff": _iso(cutoff),
                     "batches": state.batches,
+                    "scan_chunks": state.scan_chunks,
                     "truncated": state.budget_reached,
                     "modified_rows": total_modified,
                     "saved_bytes": total_saved,
@@ -2079,6 +3957,7 @@ def run_slim(
                     "incremental_reclaimed_pages": 0,
                 }
 
+            state.emit_progress(stage="compacting")
             compaction = _offline_compact(
                 engine,
                 modified_rows=total_modified,
@@ -2102,6 +3981,7 @@ def run_slim(
                     "inactive_background_days": days,
                     "cutoff": _iso(cutoff),
                     "batches": state.batches,
+                    "scan_chunks": state.scan_chunks,
                     "truncated": state.budget_reached,
                     "modified_rows": total_modified,
                     "saved_bytes": total_saved,
@@ -2114,14 +3994,25 @@ def run_slim(
                     "incremental_reclaimed_pages": 0,
                 }
         else:
-            inc = run_incremental_vacuum(engine, max_pages=INCREMENTAL_VACUUM_PAGES)
-            incremental_reclaimed_pages = int(inc.get("reclaimed_pages") or 0)
+            if cancel_event is None or not cancel_event.is_set():
+                state.emit_progress(stage="incremental_vacuum")
+                inc = run_incremental_vacuum(engine, max_pages=INCREMENTAL_VACUUM_PAGES)
+                incremental_reclaimed_pages = int(inc.get("reclaimed_pages") or 0)
+                if incremental_reclaimed_pages > 0:
+                    try:
+                        with engine.connect() as size_conn:
+                            page_size = int(size_conn.exec_driver_sql("PRAGMA page_size").scalar() or 4096)
+                    except (OperationalError, sqlite3.OperationalError):
+                        page_size = 4096
+                    state.freed_bytes = max(state.freed_bytes, incremental_reclaimed_pages * page_size)
 
+        state.emit_progress(stage="completed", percent_override=100)
         return {
             "status": "ok",
             "inactive_background_days": days,
             "cutoff": _iso(cutoff),
             "batches": state.batches,
+            "scan_chunks": state.scan_chunks,
             "truncated": state.budget_reached,
             "modified_rows": total_modified,
             "saved_bytes": total_saved,
@@ -2136,3 +4027,64 @@ def run_slim(
     finally:
         with engine.begin() as conn:
             release_lease(conn, token)
+
+
+def run_scheduled_online_slim(
+    engine: Engine,
+    *,
+    policy: Any,
+    now: Optional[datetime] = None,
+    cancel_event: Optional[threading.Event] = None,
+    max_batches: int = SCHEDULED_MAX_BATCHES,
+    max_scan_chunks: int = SCHEDULED_MAX_SCAN_CHUNKS,
+    max_seconds: Optional[float] = SCHEDULED_MAX_SECONDS,
+    backfill_older_than_days: int = SCHEDULED_BACKFILL_MIN_AGE_DAYS,
+) -> dict[str, Any]:
+    """Run one bounded, resumable, daily-throttled online slimming pass.
+
+    Fails closed when ``policy`` is missing, recovered, disabled, or carries an
+    invalid retention window. Bounds both write batches and read-scan chunks /
+    wall-clock time with resumable ``state_meta`` cursors so large or already-
+    slimmed databases never stall the controller's storage-maintenance worker.
+    Leaves recent Pass B1/B2/B3 rows (younger than ``backfill_older_than_days``,
+    default 7 days) untouched without advancing cursors past them. Never runs
+    offline ``VACUUM`` (``compact=False``).
+    """
+    validate_max_batches(max_batches)
+    validate_max_batches(max_scan_chunks, field="max_scan_chunks")
+    _validate_backfill_older_than_days(backfill_older_than_days)
+    if max_seconds is not None and (
+        isinstance(max_seconds, bool)
+        or not isinstance(max_seconds, (int, float))
+        or not math.isfinite(max_seconds)
+        or max_seconds < 0
+    ):
+        raise ValueError("max_seconds must be a finite non-negative number")
+    if cancel_event is not None and cancel_event.is_set():
+        return {"status": "cancelled"}
+    if policy is None:
+        return {"status": "disabled", "reason": "policy_unavailable"}
+    if getattr(policy, "recovered", True) is not False:
+        return {"status": "disabled", "reason": "policy_recovered"}
+    if getattr(policy, "enabled", None) is not True:
+        return {"status": "disabled", "reason": "policy_disabled"}
+    days = getattr(policy, "days", None)
+    if (
+        isinstance(days, bool)
+        or not isinstance(days, int)
+        or not 1 <= days <= MAX_INACTIVE_BACKGROUND_DAYS
+    ):
+        return {"status": "disabled", "reason": "invalid_policy_days"}
+    return run_slim(
+        engine,
+        inactive_background_days=max(DEFAULT_INACTIVE_BACKGROUND_DAYS, days),
+        max_batches=max_batches,
+        compact=False,
+        now=now,
+        cancel_event=cancel_event,
+        min_run_interval_seconds=MIN_RUN_INTERVAL_SECONDS,
+        max_scan_chunks=max_scan_chunks,
+        max_seconds=max_seconds,
+        resumable=True,
+        backfill_older_than_days=backfill_older_than_days,
+    )

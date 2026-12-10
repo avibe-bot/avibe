@@ -75,6 +75,13 @@ export type CatalogFocus = {
  *  screen-reader user something moved without telling them where to. */
 type AnnouncementKey = 'grabbed' | 'moved' | 'dropped' | 'grabCancelled';
 
+const ANNOUNCEMENT_KEYS = {
+  grabbed: 'settings.models.gateway.catalog.grabbed',
+  moved: 'settings.models.gateway.catalog.moved',
+  dropped: 'settings.models.gateway.catalog.dropped',
+  grabCancelled: 'settings.models.gateway.catalog.grabCancelled',
+} as const satisfies Record<AnnouncementKey, string>;
+
 type Announcement = {
   key: AnnouncementKey;
   model: string;
@@ -988,7 +995,7 @@ export const BackendModelCatalogDialog: React.FC<{
               )}
             </div>
             <p aria-live="polite" className="sr-only">
-              {announcement ? t(`settings.models.gateway.catalog.${announcement.key}`, announcement) : ''}
+              {announcement ? t(ANNOUNCEMENT_KEYS[announcement.key], announcement) : ''}
             </p>
           </div>
 

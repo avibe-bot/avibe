@@ -440,9 +440,9 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert build.get("needs") == "changes"
     assert set(jobs["unit-tests"]["needs"]) == {
         "changes", "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
-        "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke",
-        "desktop-shell", "ruff",
-        "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
+        "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "macos-native-checks",
+        "manifest-consistency", "python-smoke", "desktop-shell", "ruff",
+        "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper", "rehearsal-contract",
     }
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     # Captures are an explicit design-review command, not routine CI work.
@@ -472,7 +472,8 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert desktop_step["run"].splitlines() == ["npm ci", "npm run build"]
     assert checks["steps"].index(desktop_step) > checks["steps"].index(ui_check_steps[0])
     # Static checks and Vitest run independently. Only the former is in MG_THIN.
-    shared = "\n".join(step["run"] for step in ui_check_steps).splitlines()
+    shared_text = "\n".join(step["run"] for step in ui_check_steps)
+    shared = [line.strip() for line in shared_text.splitlines()]
     assert "npm ci" in shared
     vitest = jobs["ui-tests"]
     assert vitest["strategy"]["matrix"]["shard"] == "${{ fromJSON(needs.changes.outputs.ui_test_shards) }}"
@@ -483,14 +484,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert not vitest["strategy"]["fail-fast"] and not vitest.get("continue-on-error")
     assert "ui-tests" in jobs["fast-gate"]["needs"]
     assert all(not step.get("if") and not step.get("continue-on-error") for step in vitest["steps"])
-    test_commands = [line.strip() for step in vitest["steps"] for line in step.get("run", "").splitlines()]
-    check_commands = shared + test_commands
+    test_text = "\n".join(step.get("run", "") for step in vitest["steps"])
+    check_text = f"{shared_text}\n{test_text}"
     build_commands = "\n".join(step["run"] for step in build_steps).splitlines()
     for command in (
         "npm run validate:theme", "npm run lint", "npm run typecheck:tests",
-        "npm run typecheck:design", "npm run typecheck:e2e", "npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}",
+        "npm run typecheck:design", "npm run typecheck:e2e", "npm run test:dev-event-proxy",
+        'node scripts/ci_vitest_shard.mjs --shard "${UI_TEST_SHARD}" --total "${UI_TEST_TOTAL}" --run',
     ):
-        assert check_commands.count(command) == 1
+        assert check_text.count(command) == 1
         assert command not in build_commands
     # Suites no browser lane runs are type-checked only through this script.
     ui_scripts = json.loads((ROOT / "ui/package.json").read_text(encoding="utf-8"))["scripts"]
@@ -1362,6 +1364,17 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     assert node["with"]["node-version"] == "26.13.1"
     install = next(step for step in ipc_steps if step.get("name") == "Install package and focused test dependency")
     assert "pytest-asyncio" in install["run"]
+    assert "uv pip install --system" in install["run"]
+    wmh_steps = jobs["windows-model-hub"]["steps"]
+    wmh_install = next(step for step in wmh_steps if step.get("name") == "Install package and test dependency")
+    assert "uv pip install --system --python $env:AVIBE_CI_PYTHON" in wmh_install["run"]
+    agent_cache = next(step for step in jobs["windows-agent"]["steps"] if step.get("uses", "").startswith("actions/cache@"))
+    for win_job_name, win_steps in (("windows-model-hub", wmh_steps), ("windows-control-ipc", ipc_steps)):
+        uv_env = next(step for step in win_steps if step.get("name") == "Point uv at the saved cache")
+        assert r"UV_CACHE_DIR=$HOME\.cache\uv" in uv_env["run"], win_job_name
+        uv_restore = next(step for step in win_steps if step.get("uses", "").startswith("actions/cache/restore@"))
+        assert uv_restore["with"]["path"] == agent_cache["with"]["path"], win_job_name
+        assert uv_restore["with"]["key"] == agent_cache["with"]["key"], win_job_name
     assert jobs["windows-agent"]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'"
 
     smoke = jobs["windows-install-smoke-runners"]
@@ -1369,7 +1382,7 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     smoke_steps = {step["name"]: step for step in smoke["steps"] if "name" in step}
     assert "if" not in smoke_steps["Run Windows installer smoke test"]
     assert jobs["windows-install-smoke"]["needs"] == [
-        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos",
+        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "macos-native-checks",
         "windows-agent", "windows-model-hub", "windows-control-ipc",
     ]
     assert jobs["windows-install-smoke"]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
@@ -1378,6 +1391,7 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
 def test_install_suites_run_independently_without_losing_checks() -> None:
     jobs = _jobs()
     shards = jobs["install-upgrade-shards"]
+    macos = jobs["macos-native-checks"]
     assert shards["strategy"]["fail-fast"] is False
     suites = shards["strategy"]["matrix"]["suite"]
     assert len(suites) == len(set(suites)) == 1
@@ -1385,8 +1399,9 @@ def test_install_suites_run_independently_without_losing_checks() -> None:
     assert not shards.get("continue-on-error")
     assert all(not step.get("continue-on-error") for step in shards["steps"])
     steps = {step["name"]: step for step in shards["steps"] if "name" in step}
-    safety = steps["Verify Python 3.15 acceptance harness isolation on macOS"]
-    assert safety["if"] == "runner.os == 'macOS'"
+    macos_steps = {step["name"]: step for step in macos["steps"] if "name" in step}
+    safety = macos_steps["Verify Python 3.15 acceptance harness isolation on macOS"]
+    assert safety["if"] == "matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'"
     assert "pytest -q tests/test_python315_install_regression.py" in safety["run"]
     assert not steps["Install package and test dependencies"].get("if")
     test_steps = [steps["Run install and upgrade regressions"]]
@@ -1403,11 +1418,16 @@ def test_install_suites_run_independently_without_losing_checks() -> None:
     ):
         assert test_file in test_steps[0]["run"]
     assert "docker info" in test_steps[0]["run"]
-    assert shards["strategy"]["matrix"]["runner"] == ["ubuntu-latest", "macos-15"]
+    assert shards["strategy"]["matrix"]["runner"] == ["ubuntu-latest"]
     acceptance = steps["Verify Python 3.15 locked install and public 3.2.5 upgrade"]
     assert not acceptance.get("if") and not acceptance.get("continue-on-error")
     assert "scripts/python315_install_regression.py" in acceptance["run"]
     assert any(step.get("with", {}).get("python-version") == "3.15" for step in shards["steps"])
+    macos_acceptance = macos_steps["Verify Python 3.15 locked install and public 3.2.5 upgrade"]
+    assert macos_acceptance["if"] == "matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'"
+    assert not macos_acceptance.get("continue-on-error")
+    assert "scripts/python315_install_regression.py" in macos_acceptance["run"]
+    assert any(step.get("with", {}).get("python-version") == "3.15" for step in macos["steps"])
     windows = jobs["windows-install-smoke-runners"]
     windows_acceptance = next(step for step in windows["steps"] if step.get("name") == acceptance["name"])
     matrix = windows["strategy"]["matrix"]
@@ -1424,7 +1444,7 @@ def test_install_suites_run_independently_without_losing_checks() -> None:
     assert not native.get("if") and not native.get("continue-on-error")
     assert "-m scripts.windows_launcher_upgrade_regression --wheel $wheel" in native["run"]
     assert "$LASTEXITCODE -ne 0" in native["run"]
-    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards"]
+    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards", "macos-native-checks"]
 
 
 def test_distribution_contracts_consume_same_run_artifacts_without_fencing_other_installers() -> None:
@@ -1466,12 +1486,12 @@ def test_distribution_contracts_consume_same_run_artifacts_without_fencing_other
     assert 'AVIBE_CORE_SDIST="$(ls dist/avibe_os-*.tar.gz)"' in contracts["run"]
     assert "pytest tests/test_distribution_artifacts.py -v -ra" in contracts["run"]
     assert not contracts.get("continue-on-error")
-    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards"]
+    assert jobs["install-upgrade-regression"]["needs"] == ["changes", "install-upgrade-shards", "macos-native-checks"]
     assert jobs["windows-install-smoke-runners"]["needs"] == ["changes", "build-linux-artifacts"]
     # Branch protection requires `windows-install-smoke`; the per-runner matrix
     # reports under other names, so the required name gates on all of them.
     assert jobs["windows-install-smoke"]["needs"] == [
-        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos",
+        "changes", "windows-install-smoke-runners", "web-fetch-runtime", "macos-native-checks",
         "windows-agent", "windows-model-hub", "windows-control-ipc",
     ]
     assert jobs["windows-install-smoke"]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
@@ -1773,6 +1793,7 @@ WEB_FETCH_TESTS = (
 @pytest.mark.parametrize("workflow,job_name,python_key", [
     ("web-fetch-runtime.yml", "runtime", "${{ matrix.label }}"),
     ("lint.yml", "model-hub-lifecycle-native", "py3.12-${{ matrix.python_arch }}"),
+    ("lint.yml", "macos-native-checks", "py3.12-${{ matrix.target }}"),
 ])
 def test_native_dependency_downloads_are_cached_and_bounded(workflow, job_name, python_key) -> None:
     job = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"][job_name]
@@ -1805,13 +1826,28 @@ def test_web_fetch_runtime_verifies_every_python_in_its_own_interpreter(tmp_path
     """One ubuntu job covers all five Pythons; every version runs, and each failure names its version."""
     job = yaml.safe_load((ROOT / ".github/workflows/web-fetch-runtime.yml").read_text())["jobs"]["runtime"]
     calls = _jobs()
-    legs = [leg for name in ("web-fetch-runtime", "web-fetch-macos") for leg in json.loads(calls[name]["with"]["platforms"])]
+    legs = json.loads(calls["web-fetch-runtime"]["with"]["platforms"])
+    assert "web-fetch-macos" not in calls
     assert job["strategy"]["fail-fast"] is False
     assert [leg["os"] for leg in legs].count("ubuntu-latest") == 1
     assert {(leg["os"], version) for leg in legs for version in leg["python"].split()} == {
         *(("ubuntu-latest", version) for version in ("3.10", "3.11", "3.12", "3.13", "3.14")),
-        *((runner, "3.12") for runner in ("ubuntu-24.04-arm", "macos-15-intel", "macos-15", "windows-latest")),
+        *((runner, "3.12") for runner in ("ubuntu-24.04-arm", "windows-latest")),
     }
+    macos_job = calls["macos-native-checks"]
+    assert macos_job["strategy"]["fail-fast"] is False
+    assert macos_job["runs-on"] == '${{ fromJSON(\'{"macos-15":"macos-15","macos-15-intel":"macos-15-intel"}\')[matrix.target] }}'
+    macos_web_fetch = next(
+        s for s in macos_job["steps"]
+        if s.get("name") == "Verify native resources, pinned transports and disposable workers offline"
+    )
+    assert macos_web_fetch["if"] == "fromJSON(needs.changes.outputs.macos_native_checks)['web_fetch'] == 'run'"
+    assert "--require-hashes --only-binary=:all: --no-binary claude-agent-sdk --no-binary http-ece" in macos_web_fetch["run"]
+    assert pytest_commands(ROOT / ".github/workflows/lint.yml")["macos-native-checks"].count((
+        "tests/test_model_hub_fetch_policy.py", "tests/test_model_hub_fetch_transport.py",
+        "tests/test_model_hub_fetch_tls.py", "tests/test_model_hub_local_fetch.py",
+        "tests/test_desktop_runtime_bundle_builder.py", "-k", "not packaged_cli_survives",
+    )) == 1
     step, = [step for step in job["steps"] if "PYTHON_VERSIONS" in step.get("env", {})]
     assert step["env"]["PYTHON_VERSIONS"] == "${{ matrix.python }}"
     # The evidence gate reads what this job selects from the workflow text.
@@ -2447,6 +2483,66 @@ def test_desktop_shell_runs_main_flow_smoke_on_both_platforms_and_fails_closed(t
     assert "../tests/dsmoke/updater_loopback.rs" in (staged / "src-tauri/src/updater.rs").read_text(encoding="utf-8")
 
 
+def test_desktop_main_flow_smoke_seed_timeout_and_elapsed_logging(tmp_path, monkeypatch, capsys) -> None:
+    import importlib.util
+
+    runner_path = ROOT / "desktop/src-tauri/tests/run_desktop_main_flow_smoke.py"
+    spec = importlib.util.spec_from_file_location("run_desktop_main_flow_smoke_seed_test", runner_path)
+    assert spec and spec.loader
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    # Sized with >2x headroom above the hosted Windows 27-53 s (median 37 s) seed range.
+    assert runner.SEED_STATE_TIMEOUT_SECONDS >= 120.0
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "ui" / "dist").mkdir(parents=True)
+    (fake_repo / "ui" / "dist" / "index.html").write_text("<html></html>", encoding="utf-8")
+    fixtures = ROOT / "desktop/runtime-host/tests/fixtures/updater"
+    rt_root = tmp_path / "rt-root"
+    rt = runner.IsolatedDesktopRuntime(
+        root=rt_root,
+        repo_root=fake_repo,
+        runtime_python=Path(sys.executable),
+        fake_claude_exe=Path(sys.executable),
+        base_env=runner.build_isolated_env(rt_root, fixtures, is_windows=False),
+    )
+    try:
+        recorded: dict[str, object] = {}
+        ticks = iter([100.0, 137.25])
+        monkeypatch.setattr(runner.time, "monotonic", lambda: next(ticks))
+
+        def _fake_run(argv, **kwargs):
+            recorded["timeout"] = kwargs["timeout"]
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+        rt._seed_config_and_state()
+        assert recorded["timeout"] == runner.SEED_STATE_TIMEOUT_SECONDS
+        assert rt.seed_elapsed_seconds == pytest.approx(37.25)
+        out = capsys.readouterr().out
+        assert f"dsmoke seed: 37.25s (rc=0, limit={runner.SEED_STATE_TIMEOUT_SECONDS:.0f}s)" in out
+
+        # Timeout still prints elapsed seconds and re-raises TimeoutExpired.
+        ticks_timeout = iter([200.0, 320.5])
+        monkeypatch.setattr(runner.time, "monotonic", lambda: next(ticks_timeout))
+
+        def _timeout_run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        monkeypatch.setattr(runner.subprocess, "run", _timeout_run)
+        with pytest.raises(subprocess.TimeoutExpired):
+            rt._seed_config_and_state()
+        assert rt.seed_elapsed_seconds == pytest.approx(120.5)
+        out_timeout = capsys.readouterr().out
+        assert (
+            f"dsmoke seed: timed out after 120.50s (limit={runner.SEED_STATE_TIMEOUT_SECONDS:.0f}s)"
+            in out_timeout
+        )
+    finally:
+        rt.stop()
+
+
 def _flag_values(argv: list[str], short_flag: str, long_flag: str) -> list[str]:
     values: list[str] = []
     index = 0
@@ -2759,6 +2855,7 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
     } <= editable_jobs
     assert {
         ("lint.yml", "install-upgrade-shards"),
+        ("lint.yml", "macos-native-checks"),
         ("lint.yml", "windows-model-hub"),
         ("lint.yml", "windows-control-ipc"),
     } <= wheel_test_jobs
@@ -3677,3 +3774,268 @@ def test_desktop_prep_lanes_utf8_reconfigure_sink_failure_drain_and_edge_cases(
     assert "first-lane" in summary and "exit=11" in summary
     assert "second-lane" in summary and "exit=22" in summary
     assert "reporting first failure in lane order: first-lane exit=11" in summary
+
+
+def test_python_tia_runtime_telemetry_artifact_is_master_only_and_ungated_on_prs() -> None:
+    """Master push Python 3.12 shards upload JSONL metrics and publish a compact map without touching PR gates."""
+    jobs = _jobs()
+    shard = jobs["unit-test-shards"]
+    master_py312 = "github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12'"
+
+    run_step, = [
+        step for step in shard["steps"]
+        if step.get("name") == "Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}"
+    ]
+    assert run_step["env"]["CI_TEST_METRICS_MODULES"] == f"${{{{ {master_py312} && '1' || '' }}}}"
+    assert run_step["env"]["CI_TEST_METRICS_FILE"] == (
+        f"${{{{ {master_py312} && format('/tmp/ci-test-metrics-shard-{{0}}.jsonl', matrix.shard) || '' }}}}"
+    )
+
+    upload_step, = [
+        step for step in shard["steps"]
+        if step.get("name") == "Upload Python TIA runtime metrics shard"
+    ]
+    assert upload_step["if"] == master_py312
+    assert upload_step["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    assert upload_step["with"] == {
+        "name": "python-tia-metrics-shard-${{ matrix.shard }}",
+        "path": "/tmp/ci-test-metrics-shard-${{ matrix.shard }}.jsonl",
+        "if-no-files-found": "warn",
+        "retention-days": 3,
+    }
+
+    pub = jobs["publish-python-tia-map"]
+    assert pub["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/master'"
+    assert pub["needs"] == ["unit-test-shards"]
+    assert pub["runs-on"] == "ubuntu-latest"
+    assert pub["permissions"] == {"contents": "read"}
+
+    dl_step, = [s for s in pub["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert dl_step["with"]["pattern"] == "python-tia-metrics-shard-*"
+
+    build_step, = [s for s in pub["steps"] if "scripts/build_python_tia_runtime_map.py" in s.get("run", "")]
+    assert "--expected-input-files 8" in build_step["run"]
+    assert "--out python-tia-runtime-map.json" in build_step["run"]
+
+    pub_upload, = [s for s in pub["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert pub_upload["with"] == {
+        "name": "python-tia-runtime-map",
+        "path": "python-tia-runtime-map.json",
+        "if-no-files-found": "error",
+        "retention-days": 14,
+    }
+
+    # Must NOT be added to any PR-required gate or master-full-backstop.
+    for gate in ("fast-gate", "sensitive-proof", "unit-tests", "master-full-backstop"):
+        needs = jobs[gate].get("needs", [])
+        assert "publish-python-tia-map" not in ([needs] if isinstance(needs, str) else needs)
+
+
+@pytest.mark.parametrize(
+    "failing_script",
+    [
+        None,
+        "validate:theme",
+        "typecheck:tests",
+        "typecheck:design",
+        "test:dev-event-proxy",
+        "lint",
+        "typecheck:e2e",
+    ],
+)
+def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
+    tmp_path: Path,
+    failing_script: str | None,
+) -> None:
+    """Every static check in ui-checks (static) runs and fails closed without swallowing errors."""
+    bash = shutil.which("bash")
+    assert bash, "ui-checks runs with bash on ubuntu-latest"
+    step, = [
+        s for s in _jobs()["ui-checks"]["steps"]
+        if s.get("name") == "Validate UI types and static contracts"
+    ]
+    script_body = step["run"]
+    subprocess.run([bash, "-n"], input=script_body, text=True, check=True)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log_file = tmp_path / "npm-calls.log"
+    fake_npm = fake_bin / "npm"
+    fake_npm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(log_file))}\n'
+        'if [ "$1" = "run" ] && [ "${2:-}" = "validate:theme" ]; then\n'
+        '  echo "THEME_OUTPUT_MARKER"\n'
+        "fi\n"
+        'if [ "$1" = "run" ] && [ "${2:-}" = "${FAIL_SCRIPT:-}" ]; then\n'
+        '  echo "FAILING_${2}" >&2\n'
+        "  exit 17\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_npm.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "FAIL_SCRIPT": failing_script or "",
+    }
+    res = subprocess.run(
+        [bash, "-e", "-c", script_body],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert "THEME_OUTPUT_MARKER" in res.stdout
+    called = log_file.read_text(encoding="utf-8").splitlines()
+    if failing_script is None:
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert set(called) == {
+            "ci",
+            "run validate:theme",
+            "run typecheck:tests",
+            "run typecheck:design",
+            "run test:dev-event-proxy",
+            "run lint",
+            "run typecheck:e2e",
+        }
+    else:
+        assert res.returncode != 0, f"Expected failure when {failing_script} fails"
+        assert f"FAILING_{failing_script}" in (res.stdout + res.stderr)
+
+
+def test_manifest_consistency_lanes_run_concurrently_and_fail_closed(tmp_path: Path) -> None:
+    """manifest-consistency runs its 15 contract files in parallel with strict fail-closed checks."""
+    mc_steps = _jobs()["manifest-consistency"]["steps"]
+    exercise_step, = [
+        s for s in mc_steps
+        if s.get("name") == "Exercise routing, required contexts and workflow contracts"
+    ]
+    run_cmd = exercise_step["run"]
+    assert "scripts/ci_manifest_consistency_lanes.py" in run_cmd
+    assert "--workers 4" in run_cmd
+    assert "-k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'" in run_cmd
+    for expected_file in (
+        "tests/test_ci_scope.py",
+        "tests/test_ci_manifest_guard.py",
+        "tests/test_ci_native_pr_tests.py",
+        "tests/test_ci_rc_candidate_full.py",
+        "tests/test_ci_release_backstop.py",
+        "tests/test_ci_docs_only.py",
+        "tests/test_ci_scenario_evidence.py",
+        "tests/test_ios_method_gate.py",
+        "tests/test_ios_candidate_proof.py",
+        "tests/test_ios_workflow_shell_syntax.py",
+        "tests/test_testflight_source_gate.py",
+        "tests/test_workflow_call_permissions.py",
+        "tests/test_workflow_runner_isolation.py",
+        "tests/test_repository_guidance.py",
+        "tests/test_ci_pipeline.py",
+    ):
+        assert expected_file in run_cmd, expected_file
+
+    # Exercise true concurrency + unique JUnit XML + fail-closed behaviors in an isolated directory.
+    tdir = tmp_path / "tests"
+    tdir.mkdir()
+    barrier_dir = tmp_path / "barrier"
+    barrier_src = (
+        "import pathlib, time\n"
+        f"BARRIER = pathlib.Path({str(barrier_dir)!r})\n"
+        "def test_meet():\n"
+        "    BARRIER.mkdir(exist_ok=True)\n"
+        "    (BARRIER / '{me}').touch()\n"
+        "    deadline = time.monotonic() + 10\n"
+        "    while not (BARRIER / '{other}').exists():\n"
+        "        assert time.monotonic() < deadline, 'sibling worker never ran concurrently'\n"
+        "        time.sleep(0.05)\n"
+    )
+    (tdir / "test_a.py").write_text(barrier_src.format(me="a", other="b"), encoding="utf-8")
+    (tdir / "test_b.py").write_text(barrier_src.format(me="b", other="a"), encoding="utf-8")
+    (tdir / "test_skip.py").write_text(
+        "import pytest\ndef test_ok():\n    assert True\ndef test_s():\n    pytest.skip('platform')\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_fail.py").write_text("def test_boom():\n    assert False\n", encoding="utf-8")
+    (tdir / "test_empty.py").write_text("def test_filtered():\n    assert True\n", encoding="utf-8")
+
+    runner = str(ROOT / "scripts/ci_manifest_consistency_lanes.py")
+    base_env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""}
+
+    # 1. Parallel execution succeeds and emits unique JUnit XML files when AVIBE_CI_JUNIT_DIR is set.
+    junit_dir = tmp_path / "junit"
+    ok_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/test_a.py", "tests/test_b.py", "tests/test_skip.py"],
+        cwd=tmp_path,
+        env={**base_env, "AVIBE_CI_JUNIT_DIR": str(junit_dir)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+    assert "PASS 3/3 target(s)" in ok_res.stdout
+    assert len(list(junit_dir.glob("*.xml"))) == 3
+
+    # 2. Assertion failure fails closed.
+    fail_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/test_a.py", "tests/test_b.py", "tests/test_fail.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert fail_res.returncode == 1
+    assert "tests/test_fail.py" in fail_res.stderr
+
+    # 3. --fail-on-skip rejects skipped tests.
+    skip_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "--fail-on-skip", "tests/test_skip.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert skip_res.returncode == 1
+    assert "disallowed skip" in (skip_res.stdout + skip_res.stderr)
+
+    # 4. Target whose tests are all deselected fails closed (pytest exit code 5 / zero passed).
+    empty_res = subprocess.run(
+        [sys.executable, runner, "--workers", "1", "-k", "not filtered", "tests/test_empty.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert empty_res.returncode == 1
+
+    # 5. Duplicate or missing target fails closed with exit code 2.
+    dup_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/test_skip.py", "tests/test_skip.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert dup_res.returncode == 2
+    missing_res = subprocess.run(
+        [sys.executable, runner, "--workers", "2", "tests/does_not_exist.py"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert missing_res.returncode == 2

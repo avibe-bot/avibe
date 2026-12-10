@@ -11,7 +11,7 @@ Avibe side** — how the Python daemon integrates avault — and stays in sync w
 
 [Runtime credential custody](2026-12-07-config-credentials-in-avault.md) specifies the `avault:system-secret:aad:v1` domain introduced by avault#59. Only these operations return the local service's own `sys.*` credentials. User Vault delivery, grants, and signing never accept these envelopes or return reusable secrets. The system store publishes one immutable envelope per field and generation under `state/vault/system`, not in SQLite. Config projections read references and masked hints without opening the envelopes.
 
-Live writes require avault 0.1.15 or newer; the managed binary remains pinned to 0.1.14. macOS writes and Remote Access cutover remain gated. A Remote Access reference is evidence of configuration, not authority to admit a request or change Web Push grants. Active remote authorization and migration of existing plaintext are outside this integration.
+Live writes and post-readiness background migration require `avault >= 0.1.15` (now pinned in `vibe/api.py`) and are enabled on Linux, Windows, and healthy Aqua GUI macOS sessions (`macos_login_session_state() == "healthy"`). Remote Access (`remote.vibe_cloud`) cutover remains excluded from automatic migration per Phase 0 results so remote reachability never depends on macOS Keychain availability; a Remote Access reference remains evidence of configuration, not authority to admit a request or change Web Push grants.
 
 > Standard-tier HD wallets use the additive avault#49 import/sign contract:
 > `keypair import --type hd-seed --format raw-seed --blind-box`, a typed seed

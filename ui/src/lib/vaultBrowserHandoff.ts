@@ -129,6 +129,8 @@ export type VaultBrowserStep =
   | { kind: 'request'; requestId: string; startProtected?: boolean }
   /** Add a new protected secret, fixed to `name` when an agent asked for it by name. */
   | { kind: 'add'; name?: string }
+  /** Open the `.env` multi-field import dialog in the browser. */
+  | { kind: 'import' }
   /** Replace fields of an existing protected secret. */
   | { kind: 'edit'; secretName: string }
   /** Show a protected secret's value. */
@@ -136,7 +138,7 @@ export type VaultBrowserStep =
 
 // `request_id` is also the deep link Avibe sends to IM (`vault_request_url`). `from` and `session`
 // mark a step the desktop app handed off, and the conversation it was handed off from.
-const STEP_PARAMS = ['request_id', 'protection', 'add', 'name', 'edit', 'reveal', 'field', 'from', 'session'];
+const STEP_PARAMS = ['request_id', 'protection', 'add', 'import', 'name', 'edit', 'reveal', 'field', 'from', 'session'];
 
 // What the desktop shell's `avibe://session/<id>` link accepts (`runtime-host/src/deep_link.rs`).
 const DEEP_LINK_ID = /^[A-Za-z0-9._-]{1,128}$/;
@@ -158,7 +160,9 @@ export function openVaultsInBrowser(step: VaultBrowserStep): void {
       ? { request_id: step.requestId, ...(step.startProtected ? { protection: 'protected' } : {}) }
       : step.kind === 'add'
         ? { add: 'protected', ...(step.name ? { name: step.name } : {}) }
-        : step.kind === 'edit'
+        : step.kind === 'import'
+          ? { import: 'protected' }
+          : step.kind === 'edit'
           ? { edit: step.secretName }
           : { reveal: step.secretName, ...(step.field ? { field: step.field } : {}) };
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -186,6 +190,7 @@ export function readVaultBrowserStep(params: URLSearchParams): VaultBrowserStep 
   const requestId = params.get('request_id')?.trim();
   if (requestId) return { kind: 'request', requestId, startProtected: params.get('protection') === 'protected' };
   if (params.get('add') === 'protected') return { kind: 'add', name: params.get('name')?.trim() || undefined };
+  if (params.get('import') === 'protected') return { kind: 'import' };
   const editName = params.get('edit')?.trim();
   if (editName) return { kind: 'edit', secretName: editName };
   const secretName = params.get('reveal')?.trim();

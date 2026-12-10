@@ -872,6 +872,10 @@ def create_app(
         from vibe.macos_session_diagnostics import current_macos_session_state
 
         payload = {"ok": True, "service": "vibe-remote-internal", "version": 1}
+        from config.credential_fields import PlatformCredentialHealth
+        health = getattr(getattr(controller, "config", None), "system_credentials", None)
+        if isinstance(health, PlatformCredentialHealth):
+            payload["system_credentials"] = health.summary()
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -887,6 +891,7 @@ def create_app(
         runtime_id = desktop_runtime_id()
         if runtime_id is not None:
             payload["desktop_runtime_id"] = runtime_id
+        payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
 
     @app.post("/internal/restart")
@@ -1689,12 +1694,7 @@ def create_app(
     async def _reconcile_platforms() -> Any:
         """Hot-apply the persisted platform config on the controller loop."""
         try:
-            from config.v2_compat import to_app_config
-            from config.v2_config import V2Config
-            from vibe.system_secrets import runtime_config
-
-            config = await asyncio.to_thread(lambda: to_app_config(runtime_config(V2Config.load())))
-            result = await controller.reconcile_platforms(config)
+            result = await controller.reconcile_platforms()
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:
             logger.exception("internal platform reconcile failed")

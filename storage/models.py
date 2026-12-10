@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     String,
     Table,
@@ -721,6 +722,18 @@ agent_events = Table(
             "and datetime(created_at) is not null"
         ),
     ),
+)
+
+# Content-addressed compressed payload side-table for cold agent_events payloads.
+# Reader-first additive table: writers stay inline until cold compaction activates.
+payload_blobs = Table(
+    "payload_blobs",
+    metadata,
+    Column("sha256", String(64), primary_key=True, nullable=False),
+    Column("codec", String(16), nullable=False),
+    Column("raw_bytes", Integer, nullable=False),
+    Column("data", LargeBinary, nullable=False),
+    Column("created_at", String(64), nullable=False),
 )
 
 # A Vibey Session's latest memory, for other Sessions to recall: the mind, the memo, and

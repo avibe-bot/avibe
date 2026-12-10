@@ -2874,4 +2874,65 @@ describe('ChatPage transcript hydration', () => {
       expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
     });
   });
+
+  it('stays pinned to the live tail without fetching around_id or centering on a notification deep link', async () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const latest = projectedMessage('msg-latest', 'newest reply', 'session-new');
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      ...bootstrapPayload('session-new'),
+      messages: [latest],
+    });
+    mocks.api.listSessionMessages.mockResolvedValue({
+      messages: [projectedMessage('msg-old-off-window', 'older notified reply', 'session-new')],
+      next_before_id: null,
+      next_after_id: latest.id,
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat/session-new?msg=msg-old-off-window&from=notification']}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await screen.findByText('newest reply');
+    await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledWith('session-new'));
+    // Must not swap in an around_id historical window or center the older message.
+    expect(mocks.api.listSessionMessages).not.toHaveBeenCalled();
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'chat.scrollToBottom' })).toBeNull();
+  });
+
+  it('still fetches around_id and centers an explicit message deep link without from=notification', async () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    const older = projectedMessage('msg-old-search', 'older search match', 'session-new');
+    const latest = projectedMessage('msg-latest', 'newest reply', 'session-new');
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      ...bootstrapPayload('session-new'),
+      messages: [latest],
+    });
+    mocks.api.listSessionMessages.mockResolvedValue({
+      messages: [older],
+      next_before_id: null,
+      next_after_id: latest.id,
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat/session-new?msg=msg-old-search']}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await screen.findByText('older search match');
+    expect(mocks.api.listSessionMessages).toHaveBeenCalledWith('session-new', {
+      aroundId: 'msg-old-search',
+      cache: false,
+    });
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }));
+  });
 });

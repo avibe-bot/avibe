@@ -92,9 +92,9 @@ faulthandler.enable(file=diagnostics)
 faulthandler.dump_traceback_later(int(sys.argv.pop(1)), file=diagnostics, exit=True)
 import pytest
 from scripts.ci_pytest_metrics import FileMetrics
-metrics = FileMetrics(sys.argv[1], started_at)
-exit_code = pytest.main(sys.argv[1:], plugins=[metrics])
-metrics.emit(diagnostics, int(exit_code))
+with FileMetrics(sys.argv[1], started_at) as metrics:
+    exit_code = pytest.main(sys.argv[1:], plugins=[metrics])
+    metrics.emit(diagnostics, int(exit_code))
 sys.exit(exit_code)
 ')
 

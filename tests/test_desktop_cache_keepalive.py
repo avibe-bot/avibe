@@ -85,7 +85,11 @@ def test_only_the_master_warmup_saves_and_every_build_restores_an_exact_key():
     caches = [item for item in steps if str(item.get("uses", "")).startswith("actions/cache")]
     saves = [item for item in caches if item["uses"].startswith("actions/cache/save@")]
     restores = [item for item in caches if item["uses"].startswith("actions/cache/restore@")]
-    assert {item["name"] for item in saves} == {"Save prepared Cua Driver", "Save Rust build cache"}
+    assert {item["name"] for item in saves} == {
+        "Save prepared Cua Driver",
+        "Save prepared Windows Cua Driver",
+        "Save Rust build cache",
+    }
     for item in saves:
         assert "!inputs.release_tag" in item["if"] and "env.DESKTOP_CACHE_WARMUP == 'true'" in item["if"]
     assert all("restore-keys" not in item["with"] for item in restores)
@@ -97,10 +101,29 @@ def test_only_the_master_warmup_saves_and_every_build_restores_an_exact_key():
                          "((github.event_name == 'push' || github.event_name == 'schedule') || "
                          "(github.event_name == 'workflow_dispatch' && inputs.warmup)) }}")
     # Restore and save name the same paths, or the saved entry is not the one a build looks up.
-    for restore, save in (("Restore Rust build cache", "Save Rust build cache"),
-                          ("Restore prepared Cua Driver", "Save prepared Cua Driver")):
+    for restore, save in (
+        ("Restore Rust build cache", "Save Rust build cache"),
+        ("Restore prepared Cua Driver", "Save prepared Cua Driver"),
+        ("Restore prepared Windows Cua Driver", "Save prepared Windows Cua Driver"),
+    ):
         assert paths(package_step(restore)) == paths(package_step(save))
         assert package_step(save)["with"]["key"] == f"${{{{ steps.{package_step(restore)['id']}.outputs.cache-primary-key }}}}"
+    # The Windows prepared driver is saved only after ordinary-user verification and snapshot checks pass.
+    win_restore = package_step("Restore prepared Windows Cua Driver")
+    win_prepare = package_step("Prepare and verify pinned Windows Cua Driver as ordinary user")
+    win_save = package_step("Save prepared Windows Cua Driver")
+    assert steps.index(win_restore) < steps.index(win_prepare) < steps.index(win_save)
+    assert win_restore["uses"] == package_step("Restore prepared Cua Driver")["uses"]
+    assert win_save["uses"] == package_step("Save prepared Cua Driver")["uses"]
+    assert win_restore["if"] == "runner.os == 'Windows'"
+    assert win_save["if"] == (
+        "runner.os == 'Windows' && !inputs.release_tag && env.DESKTOP_CACHE_WARMUP == 'true' "
+        "&& steps.windows-cua-driver-cache.outputs.cache-hit != 'true'"
+    )
+    assert win_restore["with"]["key"] == (
+        "cua-driver-${{ matrix.target }}-${{ steps.toolchain.outputs.windows }}-"
+        "${{ hashFiles('desktop/cua-driver/**', 'desktop/scripts/prepare-cua-driver.py') }}"
+    )
 
 
 def test_the_rust_cache_is_saved_without_first_party_output():
@@ -146,29 +169,119 @@ def test_an_inexact_rust_cache_match_is_removed_before_anything_compiles(tmp_pat
     assert not any((tmp_path / path).exists() for path in RUST_PATHS)
 
 
-@pytest.mark.parametrize(("tag", "runner_os", "rust", "driver", "warned"), [
-    ("gh-v3.2.6rc7", "macOS", "", "true", ["Rust build"]),
-    ("v3.2.6", "macOS", "true", "false", ["prepared Cua Driver"]),
-    ("v3.2.6", "macOS", "true", "true", []),
-    ("gh-v3.2.6rc7", "Windows", "", "", ["Rust build"]),
+def test_an_inexact_windows_driver_cache_match_is_removed_before_preparation(tmp_path):
+    """Only an exact Windows driver cache hit may reach prepare-cua-driver.py."""
+    steps = workflow("desktop-package.yml")["jobs"]["package"]["steps"]
+    restore = package_step("Restore prepared Windows Cua Driver")
+    discard = package_step("Discard an inexact Windows Cua Driver cache match")
+    assert steps.index(discard) == steps.index(restore) + 1
+    assert discard["if"] == (
+        "runner.os == 'Windows' && steps.windows-cua-driver-cache.outputs.cache-hit != 'true' "
+        "&& steps.windows-cua-driver-cache.outputs.cache-matched-key != ''"
+    )
+    assert discard["env"] == {"TARGET": "${{ matrix.target }}"}
+    target = "x86_64-pc-windows-msvc"
+    staged = [
+        tmp_path / f"desktop/src-tauri/binaries/cua-driver-{target}.exe",
+        tmp_path / f"desktop/src-tauri/binaries/cua-driver-{target}.exe.provenance.json",
+    ]
+    for path in staged:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("stale")
+    subprocess.run(
+        ["bash", "-e", "-c", discard["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "TARGET": target},
+        check=True,
+        timeout=10,
+    )
+    assert not any(path.exists() for path in staged)
+
+
+def test_windows_toolchain_fingerprint_binds_rustc_and_runner_image(tmp_path):
+    """A rustc or Windows runner image change must produce a distinct Windows cache key."""
+    toolchain = package_step("Resolve build cache identity")
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    rustc = binaries / "rustc"
+    rustc.write_text(
+        f"#!{sys.executable}\nimport os, sys\nsys.stdout.write(os.environ['FAKE_RUSTC'])\n",
+        encoding="utf-8",
+    )
+    rustc.chmod(0o755)
+    python_dir = str(Path(sys.executable).parent)
+
+    def run_id(*, rustc_text: str, image_version: str | None) -> subprocess.CompletedProcess[str]:
+        output = tmp_path / "output"
+        output.unlink(missing_ok=True)
+        env = {
+            "PATH": f"{binaries}{os.pathsep}{python_dir}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(output),
+            "RUNNER_OS": "Windows",
+            "ImageOS": "win25",
+            "FAKE_RUSTC": rustc_text,
+        }
+        if image_version is not None:
+            env["ImageVersion"] = image_version
+        return subprocess.run(
+            ["bash", "-e", "-c", toolchain["run"]],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+
+    first = run_id(rustc_text="rustc 1.88.0\n", image_version="20261129.326.1")
+    assert first.returncode == 0, first.stderr
+    first_out = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert re.fullmatch(r"[0-9a-f]{16}", first_out["windows"])
+    assert re.fullmatch(r"[0-9a-f]{16}", first_out["rustc"])
+
+    second = run_id(rustc_text="rustc 1.88.0\n", image_version="20261206.400.1")
+    assert second.returncode == 0, second.stderr
+    second_out = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert second_out["windows"] != first_out["windows"]
+
+    third = run_id(rustc_text="rustc 1.89.0\n", image_version="20261129.326.1")
+    assert third.returncode == 0, third.stderr
+    third_out = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert third_out["windows"] != first_out["windows"]
+
+    missing = run_id(rustc_text="rustc 1.88.0\n", image_version=None)
+    assert missing.returncode != 0
+
+
+@pytest.mark.parametrize(("tag", "runner_os", "rust", "mac_driver", "win_driver", "warned"), [
+    ("gh-v3.2.6rc7", "macOS", "", "true", "", ["Rust build"]),
+    ("v3.2.6", "macOS", "true", "false", "", ["prepared Cua Driver"]),
+    ("v3.2.6", "macOS", "true", "true", "", []),
+    ("gh-v3.2.6rc7", "Windows", "", "", "true", ["Rust build"]),
+    ("v3.2.6", "Windows", "true", "", "false", ["prepared Cua Driver"]),
+    ("v3.2.6", "Windows", "true", "", "true", []),
+    ("gh-v3.2.6rc7", "Windows", "", "", "", ["Rust build", "prepared Cua Driver"]),
     # The warm-up is the writer: its own miss is how an entry gets saved.
-    ("", "macOS", "", "", []),
+    ("", "macOS", "", "", "", []),
+    ("", "Windows", "", "", "", []),
 ])
-def test_a_release_cache_miss_is_a_warning_on_the_run(tmp_path, tag, runner_os, rust, driver, warned):
+def test_a_release_cache_miss_is_a_warning_on_the_run(tmp_path, tag, runner_os, rust, mac_driver, win_driver, warned):
     report = package_step("Report build cache state")
+    target = "x86_64-pc-windows-msvc" if runner_os == "Windows" else "x86_64-apple-darwin"
     stdout, _, summary, _ = run_step(report["run"], tmp_path, gh={}, env={
-        "RELEASE_TAG": tag, "TARGET": "x86_64-apple-darwin", "RUNNER_OS": runner_os,
-        "RUST_CACHE_HIT": rust, "DRIVER_CACHE_HIT": driver,
+        "RELEASE_TAG": tag, "TARGET": target, "RUNNER_OS": runner_os,
+        "RUST_CACHE_HIT": rust, "MACOS_DRIVER_CACHE_HIT": mac_driver,
+        "WINDOWS_DRIVER_CACHE_HIT": win_driver,
     })
     warnings = [line for line in stdout.splitlines() if line.startswith("::warning ")]
     assert len(warnings) == len(warned)
     for line, name in zip(warnings, warned):
         assert f"no {name} cache for {tag}" in line
-    assert ("| prepared Cua Driver |" in summary) == (runner_os == "macOS")
+    assert "| prepared Cua Driver |" in summary
     steps = workflow("desktop-package.yml")["jobs"]["package"]["steps"]
     assert steps.index(package_step("Restore prepared Cua Driver")) < steps.index(report)
+    assert steps.index(package_step("Restore prepared Windows Cua Driver")) < steps.index(report)
     assert report["env"]["RUST_CACHE_HIT"] == "${{ steps.rust-cache.outputs.cache-hit }}"
-    assert report["env"]["DRIVER_CACHE_HIT"] == "${{ steps.cua-driver-cache.outputs.cache-hit }}"
+    assert report["env"]["MACOS_DRIVER_CACHE_HIT"] == "${{ steps.cua-driver-cache.outputs.cache-hit }}"
+    assert report["env"]["WINDOWS_DRIVER_CACHE_HIT"] == "${{ steps.windows-cua-driver-cache.outputs.cache-hit }}"
 
 
 def test_keepalive_can_read_master_entries_and_change_nothing():
@@ -306,6 +419,7 @@ def test_warmup_maintenance_retries_failures_and_prunes_only_owned_namespaces():
     for prefix in (
         "cua-driver-aarch64-apple-darwin-",
         "cua-driver-x86_64-apple-darwin-",
+        "cua-driver-x86_64-pc-windows-msvc-",
         "macOS-aarch64-apple-darwin-desktop-package-",
         "macOS-x86_64-apple-darwin-desktop-package-",
         "Windows-x86_64-pc-windows-msvc-desktop-package-",

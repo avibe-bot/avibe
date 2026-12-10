@@ -13,6 +13,15 @@ on:
         required: true
         default: "https://demo-app.avibe.bot"
         type: string
+      device:
+        description: "Pinned iOS 27.2 rehearsal simulator"
+        type: choice
+        required: true
+        default: iphone-18-pro-max
+        options:
+          - iphone-18-pro-max
+          - iphone-17e
+          - ipad-a16
       credential_run:
         description: "Use the approved demo credential (off runs only synthetic checks)"
         default: false
@@ -56,11 +65,17 @@ jobs:
 
           try:
               with open(os.environ['GITHUB_EVENT_PATH'], 'rb') as stream:
-                  sha = json.load(stream)['inputs']['source_sha']
+                  inputs = json.load(stream)['inputs']
+              sha = inputs['source_sha']
+              device = inputs.get('device', 'iphone-18-pro-max')
               if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha):
                   raise ValueError
+              if device not in ('iphone-18-pro-max', 'iphone-17e', 'ipad-a16'):
+                  raise SystemExit('Invalid rehearsal device')
               with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='ascii') as stream:
                   stream.write(f'source_sha={sha}\n')
+              with open(os.environ['GITHUB_ENV'], 'a', encoding='ascii') as stream:
+                  stream.write(f'REHEARSAL_DEVICE={device}\n')
           except (KeyError, OSError, TypeError, ValueError):
               raise SystemExit('Invalid dispatch SHA') from None
           PY
@@ -85,6 +100,7 @@ jobs:
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
           git show "$GITHUB_SHA:ios/scripts/check_rehearsal_instance_copy.py" > "$PRIVATE_DIR/check-copy.py"
+          git show "$GITHUB_SHA:ios/scripts/select_simulator.py" > "$PRIVATE_DIR/select-simulator.py"
           /usr/bin/python3 -I "$PRIVATE_DIR/report.py" allow-dispatch-origin
           # The driver, shared AX predicates and fixture must match the reviewed workflow revision.
           git diff --quiet "$GITHUB_SHA" HEAD -- ios/AvibeRealGateUITests/ReviewRehearsalUITests.swift \
@@ -95,21 +111,49 @@ jobs:
           [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]
           [ "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2" ]
 
-      - name: Create one fresh pinned iOS 27.2 simulator
+      - name: Select and prepare the pinned iOS 27.2 simulator
         timeout-minutes: 5
+        env:
+          CREDENTIAL_RUN: ${{ inputs.credential_run }}
         run: |
           set -euo pipefail
-          # Prefer the same model as first-open rounds. Create a dedicated private device;
-          # never erase or reuse another run's simulator.
-          device_type="$(xcrun simctl list devicetypes --json | /usr/bin/python3 -I -c '
-          import json, sys
-          types = {row["name"]: row["identifier"] for row in json.load(sys.stdin)["devicetypes"]}
-          print(types.get("iPhone 18 Pro Max") or types["iPhone 18 Pro"])
-          ')"
-          simulator_id="$(xcrun simctl create "Review rehearsal" "$device_type" com.apple.CoreSimulator.SimRuntime.iOS-27-2)"
-          [[ "$simulator_id" =~ ^[A-Fa-f0-9-]{36}$ ]]
-          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
-          xcrun simctl boot "$simulator_id" >/dev/null 2>&1
+          umask 077
+          bounded_simctl() {
+            /usr/bin/python3 -I - "$@" <<'PY'
+          import subprocess
+          import sys
+
+          try:
+              result = subprocess.run(['/usr/bin/xcrun', 'simctl', *sys.argv[1:]], timeout=30)
+          except (OSError, subprocess.TimeoutExpired):
+              sys.exit(1)
+          sys.exit(result.returncode if result.returncode >= 0 else 1)
+          PY
+          }
+          if [[ "$CREDENTIAL_RUN" == false ]]; then
+            # The synthetic fixture does not launch the reviewer App.
+            case "$REHEARSAL_DEVICE" in iphone-18-pro-max|iphone-17e|ipad-a16)
+              printf '[rehearsal] device=%s screen_w=0 screen_h=0\n' "$REHEARSAL_DEVICE" ;;
+              *) exit 1 ;;
+            esac
+          fi
+          bounded_simctl list devicetypes --json > "$PRIVATE_DIR/types.json" 2>/dev/null
+          bounded_simctl list devices available --json > "$PRIVATE_DIR/devices.json" 2>/dev/null
+          if ! simulator_id="$(/usr/bin/python3 -I "$PRIVATE_DIR/select-simulator.py" rehearsal "$REHEARSAL_DEVICE" \
+            "$PRIVATE_DIR/devices.json" "$PRIVATE_DIR/types.json" 2>/dev/null)"; then
+            echo '[rehearsal] simulator=unavailable'
+            exit 1
+          fi
+          [[ "$simulator_id" =~ ^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$ ]]
+          # Register before modifying the inventory device so the final sweep can retry.
+          printf 'SIMULATOR_ID=%s\n' "$simulator_id" >> "$GITHUB_ENV"
+          bounded_simctl shutdown "$simulator_id" >/dev/null 2>&1 || true
+          if ! bounded_simctl erase "$simulator_id" >/dev/null 2>&1; then
+            sleep 5
+            bounded_simctl shutdown "$simulator_id" >/dev/null 2>&1 || true
+            bounded_simctl erase "$simulator_id" >/dev/null 2>&1
+          fi
+          bounded_simctl boot "$simulator_id" >/dev/null 2>&1
 
       - name: Prepare published iroh App artifact
         run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
@@ -141,7 +185,7 @@ jobs:
             -project ios/Avibe.xcodeproj \
             -scheme AvibeRealGate \
             -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$PRIVATE_DIR/RealGateDerivedData" \
             -parallel-testing-enabled NO \
             CODE_SIGN_IDENTITY="-" \
@@ -158,6 +202,8 @@ jobs:
             YES
           # Positive control for the Release check below: the Debug App carries every hook.
           debug_app="$PRIVATE_DIR/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app"
+          /usr/bin/python3 -I -c 'import plistlib, sys; sys.exit(plistlib.loads(open(sys.argv[1], "rb").read())["UIDeviceFamily"] != [1])' \
+            "$debug_app/Info.plist"
           carries=true
           for hook in "${DEBUG_ONLY_HOOKS[@]}"; do
             grep -r -a -F -l "$hook" "$debug_app" >/dev/null || carries=false
@@ -197,7 +243,7 @@ jobs:
             -project ios/Avibe.xcodeproj \
             -scheme Avibe \
             -configuration Release \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$PRIVATE_DIR/ReleaseDerivedData" \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
@@ -244,7 +290,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -project ios/Avibe.xcodeproj -scheme AvibeSheetFixture \
-            -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -configuration Debug -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$PRIVATE_DIR/FixtureDerivedData" \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
             CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" build
@@ -469,10 +515,10 @@ jobs:
             simctl_bounded terminate "$SIMULATOR_ID" bot.avibe.ios || failures+=(simulator_terminate)
             simctl_bounded uninstall "$SIMULATOR_ID" bot.avibe.ios || failures+=(simulator_uninstall)
             simctl_bounded shutdown "$SIMULATOR_ID" || failures+=(simulator_shutdown)
-            if simctl_bounded delete "$SIMULATOR_ID"; then
+            if simctl_bounded erase "$SIMULATOR_ID"; then
               printf 'SIMULATOR_ID=\n' >> "$GITHUB_ENV" || failures+=(github_env)
             else
-              failures+=(simulator_delete)
+              failures+=(simulator_erase)
             fi
             local evidence=("$PRIVATE_DIR/Rehearsal.xcresult" "$PRIVATE_DIR/raw-rehearsal.log" "$PRIVATE_DIR/voice.log"
               "$PRIVATE_DIR/password-verdict" "$PRIVATE_DIR/simctl-cleanup.stderr")
@@ -561,7 +607,7 @@ jobs:
           # Only XCTest and the scanner receive the password, never cleanup tools.
           TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
             env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
-            /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" "$xcode_wait" \
+            /usr/bin/python3 -I "$PRIVATE_DIR/report.py" scan-password "$PRIVATE_DIR" "$status" "$xcode_wait" "$REHEARSAL_DEVICE" \
             >&4 3<&- 4>&- 2>/dev/null &
           child=$!
           unset password
@@ -594,7 +640,7 @@ jobs:
           fi
           [[ "$scan" == false ]]
 
-      - name: Remove the signed-in App, simulator, and private evidence
+      - name: Erase the signed-in simulator and remove private evidence
         if: ${{ always() }}
         timeout-minutes: 4
         run: |
@@ -619,6 +665,6 @@ jobs:
             bounded_sweep /usr/bin/xcrun simctl terminate "$SIMULATOR_ID" bot.avibe.ios || true
             bounded_sweep /usr/bin/xcrun simctl uninstall "$SIMULATOR_ID" bot.avibe.ios || true
             bounded_sweep /usr/bin/xcrun simctl shutdown "$SIMULATOR_ID" || true
-            bounded_sweep /usr/bin/xcrun simctl delete "$SIMULATOR_ID" || failed=1
+            bounded_sweep /usr/bin/xcrun simctl erase "$SIMULATOR_ID" || failed=1
           fi
           exit "$failed"

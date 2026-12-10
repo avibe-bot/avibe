@@ -13,16 +13,22 @@ from scripts.ci_docs_only import (
     narrative_path,
     well_formed,
 )
-from scripts.ci_scope import KNOWN_ROOTS, is_direct_desktop_shell_path, matches_desktop_contract
+from scripts.ci_scope import (
+    KNOWN_ROOTS,
+    REHEARSAL_CONTRACT_FILES,
+    is_direct_desktop_shell_path,
+    matches_desktop_contract,
+)
 from scripts.ci_targeted_paths import matched_proofs
 
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
-                   'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts'))
+                   'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts',
+                   'rehearsal-contract'))
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
-    'install': {'install-upgrade-shards', 'windows-install-smoke-runners'},
-    'migration': {'install-upgrade-shards'},  # Linux floor already exercises the previous published reader/writer.
+    'install': {'install-upgrade-shards', 'macos-native-checks', 'windows-install-smoke-runners'},
+    'migration': {'install-upgrade-shards', 'macos-native-checks'},  # Linux floor already exercises the previous published reader/writer.
     'engine-wire': {'model-hub-hosted-wire'},
     'desktop': {'desktop-shell'},
     'shared': {'manifest-consistency'},  # The Linux floor also builds the wheel and UIs.
@@ -228,7 +234,7 @@ BUILD_ARTIFACT_FILES = frozenset({
 ARTIFACT_CONSUMING_EXTRAS = frozenset({
     'install-upgrade-shards',
     'web-fetch-runtime',
-    'web-fetch-macos',
+    'macos-native-checks',
     'windows-install-smoke-runners',
     'windows-model-hub',
     'windows-control-ipc',
@@ -442,6 +448,8 @@ def linux_jobs_for_scope(scope: Scope, paths: tuple[str, ...], extra_jobs: set[s
         selected_linux.add('npm-wrapper')
     if (extra_jobs & ARTIFACT_CONSUMING_EXTRAS) or any(_needs_build_linux_artifacts(p) for p in paths):
         selected_linux.add('build-linux-artifacts')
+    if any(p in REHEARSAL_CONTRACT_FILES for p in paths):
+        selected_linux.add('rehearsal-contract')
 
     # Fail closed: a non-docs PR must never run zero producers across LINUX | EXTRA.
     if not (selected_linux | extra_jobs):
@@ -588,7 +596,7 @@ def _is_verified_docs_only_portfolio(outputs: dict, routed: dict) -> bool:
 
 def verify(gate: str, needs: dict) -> None:
     import json
-    from scripts.ci_scope import validate_ui_test_matrix, validate_unit_matrix
+    from scripts.ci_scope import validate_macos_native_matrix, validate_ui_test_matrix, validate_unit_matrix
 
     changes = needs['changes']
     if changes['result'] != 'success':
@@ -625,3 +633,12 @@ def verify(gate: str, needs: dict) -> None:
         ui_problems = validate_ui_test_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
         if ui_problems:
             raise ValueError('; '.join(ui_problems))
+    if gate == 'sensitive-proof':
+        macos_problems = validate_macos_native_matrix(
+            outputs,
+            mode=outputs.get('mode', 'PR'),
+            dispatch=routed,
+            portfolio=outputs['portfolio'] == 'true',
+        )
+        if macos_problems:
+            raise ValueError('; '.join(macos_problems))

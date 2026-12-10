@@ -127,6 +127,108 @@ export type { InstanceCapabilities, SessionInfo };
 export type { ShowPageAccess };
 export type { ConfigMutation };
 
+export type StorageSlimState =
+  | 'reclaimable'
+  | 'low-disk-blocked'
+  | 'running-online'
+  | 'compacting'
+  | 'healthy';
+
+export type StorageSlimBreakdownId =
+  | 'thinking_signatures'
+  | 'compact_backfill'
+  | 'legacy_indexes'
+  | 'freelist_pages';
+
+export interface StorageSlimBreakdownItem {
+  id: StorageSlimBreakdownId | string;
+  bytes: number;
+  count: number;
+}
+
+export interface StorageSlimOnlineJob {
+  status: 'idle' | 'running' | 'cancelling' | 'completed' | 'cancelled' | 'failed';
+  job_id: string | null;
+  stage:
+    | 'initializing'
+    | 'thinking_signatures'
+    | 'cache_baselines'
+    | 'skill_catalogs'
+    | 'vault_audit_snapshots'
+    | 'vault_audit'
+    | 'incremental_vacuum'
+    | 'completed'
+    | 'done'
+    | null;
+  batches_done: number;
+  batches_total: number;
+  percent: number;
+  freed_bytes: number;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+}
+
+export interface StorageSlimCompactJob {
+  status: 'idle' | 'scheduled' | 'running' | 'succeeded' | 'failed';
+  job_id: string | null;
+  stage: 'scheduled' | 'running' | 'stopping' | 'compacting' | 'restarting' | 'done' | 'failed' | null;
+  before_bytes: number | null;
+  after_bytes: number | null;
+  freed_bytes: number | null;
+  auto_vacuum_after: 'NONE' | 'INCREMENTAL' | 'FULL' | null;
+  duration_seconds: number | null;
+  finished_at: string | null;
+  error: string | null;
+}
+
+export interface StorageSlimAutoInfo {
+  enabled: boolean;
+  last_run_at: string | null;
+  last_freed_bytes: number | null;
+  last_status: 'ok' | 'skipped' | 'error' | null;
+}
+
+export interface StorageSlimStatusResponse {
+  ok: boolean;
+  state: StorageSlimState;
+  db_bytes: number;
+  wal_bytes: number;
+  freelist_bytes: number;
+  auto_vacuum: 'NONE' | 'INCREMENTAL' | 'FULL';
+  reclaimable_bytes: number;
+  estimated_after_bytes: number;
+  active_percent: number;
+  disk_free_bytes: number | null;
+  disk_required_bytes: number;
+  disk_sufficient: boolean;
+  disk_shortfall_bytes: number;
+  running_agents_count: number;
+  breakdown: StorageSlimBreakdownItem[];
+  online_job: StorageSlimOnlineJob;
+  compact_job: StorageSlimCompactJob;
+  auto_slim: StorageSlimAutoInfo;
+  scanned_at: string | null;
+}
+
+export interface StorageSlimOnlineActionResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  online_job?: StorageSlimOnlineJob;
+}
+
+export interface StorageSlimCompactActionResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  restart?: unknown;
+  compact_job?: StorageSlimCompactJob;
+  disk_free_bytes?: number | null;
+  disk_required_bytes?: number;
+  disk_shortfall_bytes?: number;
+}
+
 // The workbench Dock API response shape ({ ok, dock, builtins? }); the Dock
 // document type itself lives with the DockProvider that owns reconciliation.
 export type DockResponse = { ok: boolean; dock: DockDoc; builtins?: string[] };
@@ -185,11 +287,15 @@ export type SigningAddresses = {
   solana?: string;
 };
 
+export type VaultFieldType = 'secret' | 'totp';
+
 export type VaultSecret = {
   name: string;
   /** Absent on legacy servers; the default record is always the bare secret name. */
   default_field?: string;
   fields?: string[];
+  /** Non-default per-field types (e.g. `{ totp: 'totp' }`). Absent when every field is a regular secret. */
+  field_types?: Record<string, VaultFieldType>;
   /** Present only when the stored extra-field section could not be read safely. */
   fields_state?: 'corrupt';
   /** Fields whose current value an Agent (`vibe vault generate` from a Session) or the CLI generated
@@ -325,6 +431,7 @@ export type VaultRequestSpec = {
   kind?: 'static';
   default_field?: string;
   fields?: string[];
+  field_types?: Record<string, VaultFieldType>;
   /** Advisory browser preset only; never generates, saves, or authorizes a value. */
   generate?: VaultGenerateRecipe;
   protection?: 'standard' | 'protected';
@@ -343,7 +450,7 @@ export type VaultRequestSpec = {
  * names (`OPENAI_API_KEY`, `DB_URL=PROD_DB_URL`); tag selectors group by tag, with
  * skill selectors carried as `skill:<name>` tags.
  */
-export type VaultSourceSelector = { env?: string[]; tags?: string[] };
+export type VaultSourceSelector = { env?: string[]; env_from?: string[]; tags?: string[] };
 
 /**
  * A grant is a first-class, time-limited authorization for avault to use a fixed set
@@ -484,7 +591,21 @@ export type VaultRevealContextResult = {
   ok: boolean;
   context?: VaultSignedOperationContext;
   envelope?: VaultSealedEnvelope;
+  field_type?: VaultFieldType;
   code?: string;
+  message?: string;
+};
+
+export type VaultTotpCodeResult = {
+  ok: boolean;
+  name?: string;
+  field?: string;
+  record?: string;
+  code?: string;
+  period?: number;
+  remaining_seconds?: number;
+  expires_at_unix?: number;
+  error_code?: string;
   message?: string;
 };
 
@@ -559,10 +680,16 @@ export type VaultWebAuthnRegistrationPayload = {
   authz?: VaultWebAuthnAuthz;
 };
 
+export type VaultCapabilities = {
+  totp_standard?: boolean;
+  totp_protected?: boolean;
+};
+
 export type VaultCreatePayload = {
   name: string;
   default_field?: string;
   fields?: VaultCreateFieldPayload[];
+  field_types?: Record<string, VaultFieldType>;
   protection?: 'standard' | 'protected';
   blind_box?: VaultBlindBox;
   sealed?: VaultSealedEnvelope;
@@ -635,6 +762,7 @@ export type VaultFieldsBatchPayload = {
   default_field?: string;
   values?: Array<{ field: string; record: string; blind_box?: VaultBlindBox; sealed?: VaultSealedEnvelope }>;
   remove?: string[];
+  field_types?: Record<string, VaultFieldType>;
 };
 
 export type VaultCreateFieldPayload = {
@@ -1056,6 +1184,10 @@ export type ApiContextType = {
   wechatStartLogin: () => Promise<any>;
   wechatPollLogin: (sessionKey: string, verifyCode?: string) => Promise<any>;
   doctor: (options?: { deep?: boolean }) => Promise<any>;
+  getStorageSlimStatus: (options?: { refresh?: boolean; signal?: AbortSignal }) => Promise<StorageSlimStatusResponse>;
+  startStorageSlimOnline: () => Promise<StorageSlimOnlineActionResult>;
+  cancelStorageSlimOnline: () => Promise<StorageSlimOnlineActionResult>;
+  startStorageSlimCompact: () => Promise<StorageSlimCompactActionResult>;
   opencodeOptions: (cwd: string) => Promise<any>;
   opencodeSetupPermission: () => Promise<{ ok: boolean; message: string; config_path: string }>;
   opencodePermissionStatus: () => Promise<{ ok: boolean; permission_allowed: boolean; config_path: string }>;
@@ -1254,13 +1386,15 @@ export type ApiContextType = {
     payload: { name?: string; command?: string; trial_id?: string; enabled?: boolean },
   ) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
   removeCustomAssistant: (id: string) => Promise<{ ok: boolean }>;
-  listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[] }>;
+  listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }>;
   getVaultVmk: () => Promise<VaultVmkResult>;
   getVaultPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
   getVaultAgentPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
   getAvaultAuthorization: () => Promise<AvaultAuthorizationStatus>;
   /** Starts the one-time macOS Keychain authorization, or joins the one already running. */
   authorizeAvault: () => Promise<AvaultAuthorizationStatus>;
+  /** Controller-owned 3-state platform credential health (GET /api/health). */
+  getSystemCredentialsHealth: () => Promise<SystemCredentialsHealth | null>;
   getVaultSandboxRootMetadata: () => Promise<VaultSandboxRootMetadataResult>;
   /** One batch of signed agent-delivery contexts for every protected member of a request (§7.1). */
   createVaultAgentBindingsBatch: (payload: {
@@ -1273,6 +1407,10 @@ export type ApiContextType = {
     name: string,
     payload?: { session_label?: string; field?: string },
   ) => Promise<VaultRevealContextResult>;
+  generateVaultTotpCode: (
+    name: string,
+    payload?: { field?: string; min_ttl_secs?: number },
+  ) => Promise<VaultTotpCodeResult>;
   deriveSigningAddresses: (publicKey: string) => Promise<{ ok: boolean; addresses?: SigningAddresses; code?: string; message?: string }>;
   createVaultAuthzWebAuthnOptions: () => Promise<VaultWebAuthnRegistrationOptions>;
   registerVaultAuthzWebAuthnFactor: (
@@ -1956,6 +2094,8 @@ export type WorkbenchSessionBootstrap = {
   queued: WorkbenchMessage[];
   draft: { text: string; updated_at: string | null };
   turn_state: SessionRuntimeState;
+  unread_count?: number;
+  first_unread_message_id?: string | null;
 };
 
 function sessionDraftServerState(payload: unknown): SessionDraftServerState {
@@ -2562,6 +2702,11 @@ export type AvaultAuthorizationStatus = {
   detected_at: string | null;
   attempt: AvaultAuthorizationAttempt | null;
   login_session_state?: MacOSLoginSessionStatus['state'];
+};
+
+export type SystemCredentialsHealth = {
+  state: 'ok' | 'needs_mac_approval' | 'needs_reentry';
+  affected_platforms: string[];
 };
 
 export type MacOSLoginSessionStatus = {
@@ -5401,6 +5546,103 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     wechatStartLogin: () => postJson('/api/wechat/qr_login/start', {}),
     wechatPollLogin: (sessionKey, verifyCode) => postJson('/api/wechat/qr_login/poll', { session_key: sessionKey, verify_code: verifyCode || undefined }),
     doctor: (options = {}) => postJson('/api/doctor', options.deep ? { deep: true } : {}),
+    getStorageSlimStatus: async (options = {}) => {
+      const path = options.refresh ? '/api/storage/slim?refresh=1' : '/api/storage/slim';
+      const res = await apiFetch(path, options.signal ? { signal: options.signal } : undefined);
+      const payload = await res.json().catch(() => null);
+      if (!res.ok) {
+        const message = typeof payload?.error === 'string' ? payload.error : `HTTP ${res.status}`;
+        const code = typeof payload?.code === 'string' ? payload.code : null;
+        throw new ApiError(message, res.status, code);
+      }
+      if (!payload || typeof payload !== 'object' || typeof payload.state !== 'string') {
+        throw new ApiError('Invalid storage slim status response', res.status, null);
+      }
+      return payload as StorageSlimStatusResponse;
+    },
+    startStorageSlimOnline: async () => {
+      const { res, payloadJson } = await requestJson(
+        '/api/storage/slim/online',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        '/api/storage/slim/online',
+        { handleError: false },
+      );
+      if (res.ok) return payloadJson as StorageSlimOnlineActionResult;
+      if (res.status === 409) {
+        return {
+          ok: false,
+          code: typeof payloadJson?.code === 'string' ? payloadJson.code : undefined,
+          error: typeof payloadJson?.error === 'string' ? payloadJson.error : undefined,
+          online_job: payloadJson?.online_job as StorageSlimOnlineJob | undefined,
+        };
+      }
+      throw new ApiError(
+        typeof payloadJson?.error === 'string' ? payloadJson.error : `HTTP ${res.status}`,
+        res.status,
+        typeof payloadJson?.code === 'string' ? payloadJson.code : null,
+      );
+    },
+    cancelStorageSlimOnline: async () => {
+      const { res, payloadJson } = await requestJson(
+        '/api/storage/slim/cancel',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        '/api/storage/slim/cancel',
+        { handleError: false },
+      );
+      if (res.ok) return payloadJson as StorageSlimOnlineActionResult;
+      if (res.status === 409) {
+        return {
+          ok: false,
+          code: typeof payloadJson?.code === 'string' ? payloadJson.code : undefined,
+          error: typeof payloadJson?.error === 'string' ? payloadJson.error : undefined,
+          online_job: payloadJson?.online_job as StorageSlimOnlineJob | undefined,
+        };
+      }
+      throw new ApiError(
+        typeof payloadJson?.error === 'string' ? payloadJson.error : `HTTP ${res.status}`,
+        res.status,
+        typeof payloadJson?.code === 'string' ? payloadJson.code : null,
+      );
+    },
+    startStorageSlimCompact: async () => {
+      const { res, payloadJson } = await requestJson(
+        '/api/storage/slim/compact',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        '/api/storage/slim/compact',
+        { handleError: false },
+      );
+      if (res.ok) return payloadJson as StorageSlimCompactActionResult;
+      if (res.status === 409) {
+        return {
+          ok: false,
+          code: typeof payloadJson?.code === 'string' ? payloadJson.code : undefined,
+          error: typeof payloadJson?.error === 'string' ? payloadJson.error : undefined,
+          disk_free_bytes:
+            typeof payloadJson?.disk_free_bytes === 'number' || payloadJson?.disk_free_bytes === null
+              ? payloadJson.disk_free_bytes
+              : undefined,
+          disk_required_bytes: typeof payloadJson?.disk_required_bytes === 'number' ? payloadJson.disk_required_bytes : undefined,
+          disk_shortfall_bytes: typeof payloadJson?.disk_shortfall_bytes === 'number' ? payloadJson.disk_shortfall_bytes : undefined,
+        };
+      }
+      throw new ApiError(
+        typeof payloadJson?.error === 'string' ? payloadJson.error : `HTTP ${res.status}`,
+        res.status,
+        typeof payloadJson?.code === 'string' ? payloadJson.code : null,
+      );
+    },
     opencodeOptions: (cwd) => postJson('/api/opencode/options', { cwd }),
     opencodeSetupPermission: () => postJson('/api/opencode/setup-permission', {}),
     opencodePermissionStatus: () => getJson('/api/opencode/permission-status'),
@@ -6008,6 +6250,25 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return res.json();
     },
     authorizeAvault: () => postJson('/api/vault/avault-authorization', {}),
+    getSystemCredentialsHealth: async () => {
+      const path = '/api/health';
+      const res = await apiFetch(path);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const health = data?.system_credentials;
+      if (
+        !data?.ok ||
+        !health ||
+        (health.state !== 'ok' && health.state !== 'needs_mac_approval' && health.state !== 'needs_reentry') ||
+        !Array.isArray(health.affected_platforms)
+      ) {
+        return null;
+      }
+      return {
+        state: health.state,
+        affected_platforms: health.affected_platforms.filter((id: unknown): id is string => typeof id === 'string'),
+      };
+    },
     getVaultSandboxRootMetadata: () => getCachedJson('/api/vault/sandbox/root-metadata', 1500, { handleError: false }),
     createVaultAgentBindingsBatch: (payload) =>
       postJson('/api/vault/agent-bindings:batch', payload, { handleError: false }),
@@ -6015,6 +6276,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveVaultSettings: (payload) => patchJson('/api/vault/settings', payload, { handleError: false }),
     createVaultRevealContext: (name, payload) =>
       postJson(`/api/vault/secrets/${encodeURIComponent(name)}/reveal-context`, payload ?? {}, { handleError: false }),
+    generateVaultTotpCode: (name, payload) =>
+      postJson(`/api/vault/secrets/${encodeURIComponent(name)}/totp`, payload ?? {}, { handleError: false }),
     deriveSigningAddresses: (publicKey) =>
       postJson('/api/vault/signing-addresses', { public_key: publicKey }, { handleError: false }),
     createVaultAuthzWebAuthnOptions: () => postJson('/api/vault/authz/factors/webauthn/options', {}),

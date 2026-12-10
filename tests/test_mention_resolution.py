@@ -106,7 +106,7 @@ def test_extract_mention_candidates_skips_code_and_urls_and_reads_bare_in_cjk():
         "\n"
         "Use ``` to open a fence. Then #<sesafterbt001>.\n"
         "\n"
-        "Code span `#<sescode00001>` and `#sescode00002` and `echo\n#<sesmultiline>` and ``quote `\n#<sesdblbt0001>`` stay untouched.\n"
+        "Code span `cmd #<sescode00001>` and `cmd #sescode00002` and `echo\n#<sesmultiline>` and ``quote `\n#<sesdblbt0001>`` stay untouched.\n"
         "```\n#<sesfence0001>\n#sesfence0002\n```\n"
         "````markdown\n```\n#<sesnestedf01>\n```\n#<sesnestedf02>\n````\n"
         "10. Step\n\n    ```py\n    x=1\n\n    print('#<seslistf0001>')\n    ```\n\n"
@@ -160,6 +160,151 @@ def test_extract_mention_candidates_skips_code_and_urls_and_reads_bare_in_cjk():
     ]
     assert bots_bracket_only == ["product"]
     assert agents_bracket_only == ["vibey", "antigravity"]
+
+
+def test_extract_and_enrich_unwrap_whole_span_backticked_mentions_without_touching_mixed_or_im(
+    tmp_path, monkeypatch
+):
+    text_body = (
+        "Whole spans: `#<sesbt0000001>`, `#sesbtbare001`, `@<bot:product>`, `@<agent:vibey>`, "
+        "` #<sesbtpad001> `, ``#<sesbtdbl001>``.\n"
+        "Mixed/code stay skipped: `vibe agent run --session-id #<sesmixed0001>`, "
+        "`/chat/#<sespath00001>`, `#<sespair00001> @<bot:other>`, `#<User id: 1>`, "
+        "`` `#<sesnestedbt1>` ``, `echo\n#<sesml0000001>`.\n\n"
+        "    `#<sesindentbt1>`\n"
+        "`#<sesafterind1>`\n\n"
+        "```bash\n#<sesfencebt01>\n`#<sesfencebt02>`\n@<bot:fencebot>\n```"
+    )
+    sids, bots, agents_list = extract_mention_candidates(
+        text_body, include_bare_sessions=True, unwrap_mention_code_spans=True
+    )
+    assert sids == [
+        "sesbt0000001",
+        "sesbtbare001",
+        "sesbtpad001",
+        "sesbtdbl001",
+        "sesafterind1",
+    ]
+    assert bots == ["product"]
+    assert agents_list == ["vibey"]
+
+    db_path, engine = _setup_db(tmp_path, monkeypatch)
+    with engine.begin() as conn:
+        _seed_project_session(
+            conn,
+            project_name="Main",
+            folder=str(tmp_path / "main"),
+            session_id="sesmain00001",
+            title="Main Chat",
+        )
+        _seed_project_session(
+            conn,
+            project_name="Main",
+            folder=str(tmp_path / "main"),
+            session_id="sesr9c7x737p6",
+            title="语音玻璃修复",
+        )
+    BotService(VibeAgentStore(db_path)).create_bot(
+        display_name="产品伙伴",
+        handle="product",
+        authorization_context=_owner_context(),
+    )
+    VibeAgentStore(db_path).create(name="vibey", backend="vibey")
+
+    from core.mention_resolution import enrich_inbox_previews_in_conn, enrich_message_rows_in_conn
+    from vibe import ui_server
+
+    with engine.connect() as conn:
+        rows = [
+            {
+                "id": "m1",
+                "author": "agent",
+                "text": "请看 `#<sesr9c7x737p6>`、`@<bot:product>`、`@<agent:vibey>` 与 `vibe run #<sesmain00001>`。",
+                "content": {},
+            }
+        ]
+        enrich_message_rows_in_conn(conn, rows, authorization_context=_owner_context())
+        assert rows[0]["content"]["references"] == [
+            {
+                "kind": "session",
+                "session_id": "sesr9c7x737p6",
+                "title": "语音玻璃修复",
+                "openable": True,
+            },
+            {"kind": "bot", "handle": "product", "display_name": "产品伙伴"},
+            {"kind": "agent", "name": "vibey"},
+        ]
+
+        inbox_rows = [
+            {
+                "session_id": "sesmain00001",
+                "preview_text": "请看 `#<sesr9c7x737p6>` 和 `@<bot:product>`，命令 `vibe run #<sesr9c7x737p6>`。",
+            }
+        ]
+        enrich_inbox_previews_in_conn(conn, inbox_rows, authorization_context=_owner_context())
+        assert (
+            inbox_rows[0]["preview_text"]
+            == "请看 语音玻璃修复 和 @产品伙伴，命令 `vibe run #<sesr9c7x737p6>`。"
+        )
+
+    # Live SSE frames also enrich whole-span backticked mentions for transcript and Inbox.
+    with patch.object(ui_server, "_projects_engine", return_value=engine):
+        msg_payload = json.dumps(
+            {
+                "type": "message.new",
+                "data": {
+                    "id": "msg_bt_1",
+                    "session_id": "sesmain00001",
+                    "author": "agent",
+                    "text": "已查看 `#<sesr9c7x737p6>`。",
+                    "content": {},
+                    "metadata": {},
+                },
+            }
+        )
+        projected = json.loads(
+            ui_server._workbench_event_payload_for_context(
+                _owner_context(), "message.new", msg_payload
+            )
+            or "{}"
+        )
+        assert projected["data"]["content"]["references"] == [
+            {
+                "kind": "session",
+                "session_id": "sesr9c7x737p6",
+                "title": "语音玻璃修复",
+                "openable": True,
+            }
+        ]
+
+        inbox_payload = json.dumps(
+            {
+                "type": "inbox.session.updated",
+                "data": {
+                    "session_id": "sesmain00001",
+                    "preview_text": "已查看 `#<sesr9c7x737p6>`。",
+                },
+            }
+        )
+        projected_inbox = json.loads(
+            ui_server._workbench_event_payload_for_context(
+                _owner_context(), "inbox.session.updated", inbox_payload
+            )
+            or "{}"
+        )
+        assert projected_inbox["data"]["preview_text"] == "已查看 语音玻璃修复。"
+
+    # IM delivery also unwraps whole-span backticked mentions while keeping mixed spans verbatim.
+    im_out = render_im_mentions(
+        "Check `#<sesr9c7x737p6>`, `@<bot:product>`, `@<agent:vibey>`, unknown `#<sesmissing99>`, and `vibe run #<sesr9c7x737p6>`.",
+        platform="slack",
+        config=SimpleNamespace(language="en", remote_access=None),
+        db_path=db_path,
+    )
+    assert (
+        im_out
+        == "Check 语音玻璃修复, @产品伙伴, @vibey, unknown `#<sesmissing99>`, and `vibe run #<sesr9c7x737p6>`."
+    )
 
 
 def test_resolve_mentions_uses_live_titles_enforces_access_and_uses_pk_index(tmp_path, monkeypatch):
@@ -474,7 +619,7 @@ def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeyp
 
     source = (
         "Started #<sesw34zgzgcvp> (also #sesw34zgzgcvp) with @<bot:product>; "
-        "unknown #<sesmissing99> and `#<sesw34zgzgcvp>` stay literal."
+        "unknown #<sesmissing99> and `vibe run #<sesw34zgzgcvp>` stay literal."
     )
     public_cfg = SimpleNamespace(
         language="en",
@@ -497,14 +642,14 @@ def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeyp
         )
         assert with_url == (
             f"Started {expected_link} (also {expected_link}) with @产品伙伴; "
-            "unknown #<sesmissing99> and `#<sesw34zgzgcvp>` stay literal."
+            "unknown #<sesmissing99> and `vibe run #<sesw34zgzgcvp>` stay literal."
         )
         without_url = render_im_mentions(
             source, platform=platform, config=local_cfg, db_path=db_path
         )
         assert without_url == (
             f"Started {expected_plain} (also {expected_plain}) with @产品伙伴; "
-            "unknown #<sesmissing99> and `#<sesw34zgzgcvp>` stay literal."
+            "unknown #<sesmissing99> and `vibe run #<sesw34zgzgcvp>` stay literal."
         )
 
     # WeChat has no clickable masked links: always title alone, even with a public URL.
@@ -513,7 +658,7 @@ def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeyp
     )
     assert wechat_out == (
         f"Started {expected_plain} (also {expected_plain}) with @产品伙伴; "
-        "unknown #<sesmissing99> and `#<sesw34zgzgcvp>` stay literal."
+        "unknown #<sesmissing99> and `vibe run #<sesw34zgzgcvp>` stay literal."
     )
     assert "https://demo.avibe.bot" not in wechat_out
 
@@ -572,7 +717,7 @@ def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeyp
         '<a href="https://demo.avibe.bot/chat/sesw34zgzgcvp">Fix [auth] redirect</a>'
         in telegram_html
     )
-    assert "<code>#&lt;sesw34zgzgcvp&gt;</code>" in telegram_html
+    assert "<code>vibe run #&lt;sesw34zgzgcvp&gt;</code>" in telegram_html
 
     slack_bot = SlackBot.__new__(SlackBot)
     from markdown_to_mrkdwn import SlackMarkdownConverter
@@ -582,7 +727,7 @@ def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeyp
         render_im_mentions(source, platform="slack", config=public_cfg, db_path=db_path)
     )
     assert "<https://demo.avibe.bot/chat/sesw34zgzgcvp|Fix [auth] redirect>" in slack_mrkdwn
-    assert "`#<sesw34zgzgcvp>`" in slack_mrkdwn
+    assert "`vibe run #<sesw34zgzgcvp>`" in slack_mrkdwn
 
     feishu_bot = FeishuBot.__new__(FeishuBot)
     feishu_card = json.loads(
@@ -602,6 +747,127 @@ def test_im_delivery_formats_links_per_platform_and_public_url(tmp_path, monkeyp
     wechat_plain = wechat_bot.format_markdown(wechat_out)
     assert "Fix [auth] redirect" in wechat_plain
     assert "https://demo.avibe.bot" not in wechat_plain
+
+
+def test_im_formatters_and_web_push_unwrap_whole_span_backticked_mentions(tmp_path, monkeypatch):
+    db_path, engine = _setup_db(tmp_path, monkeypatch)
+    with engine.begin() as conn:
+        _seed_project_session(
+            conn,
+            project_name="Main",
+            folder=str(tmp_path / "main"),
+            session_id="sesr9c7x737p6",
+            title="Fix [auth] redirect",
+        )
+    BotService(VibeAgentStore(db_path)).create_bot(
+        display_name="产品伙伴",
+        handle="product",
+        authorization_context=_owner_context(),
+    )
+    VibeAgentStore(db_path).create(name="vibey", backend="vibey")
+
+    public_cfg = SimpleNamespace(
+        language="en",
+        remote_access=RemoteAccessConfig(
+            vibe_cloud=VibeCloudRemoteAccessConfig(enabled=True, public_url="https://demo.avibe.bot")
+        ),
+    )
+
+    msg = (
+        "Follow `#<sesr9c7x737p6>` (also `#sesr9c7x737p6`) with `@<bot:product>` and `@<agent:vibey>`.\n"
+        "Keep unknown `#<sesmissing99>`, `@<bot:missing>`, `@<agent:ghost>`, "
+        "mixed `vibe agent run --session-id #<sesr9c7x737p6>`, and fence:\n"
+        "```bash\n#<sesr9c7x737p6>\n`#<sesr9c7x737p6>`\n@<bot:product>\n```"
+    )
+
+    # Slack formatter
+    from markdown_to_mrkdwn import SlackMarkdownConverter
+
+    slack_bot = SlackBot.__new__(SlackBot)
+    slack_bot.markdown_converter = SlackMarkdownConverter()
+    slack_out = slack_bot._convert_markdown_to_slack_mrkdwn(
+        render_im_mentions(msg, platform="slack", config=public_cfg, db_path=db_path)
+    )
+    assert (
+        "Follow <https://demo.avibe.bot/chat/sesr9c7x737p6|Fix [auth] redirect> "
+        "(also <https://demo.avibe.bot/chat/sesr9c7x737p6|Fix [auth] redirect>) "
+        "with @产品伙伴 and @vibey." in slack_out
+    )
+    assert "`#<sesmissing99>`" in slack_out
+    assert "`@<bot:missing>`" in slack_out
+    assert "`@<agent:ghost>`" in slack_out
+    assert "`vibe agent run --session-id #<sesr9c7x737p6>`" in slack_out
+    assert "#<sesr9c7x737p6>\n`#<sesr9c7x737p6>`\n@<bot:product>" in slack_out
+
+    # Telegram formatter
+    tg_out = TelegramFormatter().render(
+        render_im_mentions(msg, platform="telegram", config=public_cfg, db_path=db_path)
+    )
+    assert (
+        'Follow <a href="https://demo.avibe.bot/chat/sesr9c7x737p6">Fix [auth] redirect</a> '
+        '(also <a href="https://demo.avibe.bot/chat/sesr9c7x737p6">Fix [auth] redirect</a>) '
+        "with @产品伙伴 and @vibey." in tg_out
+    )
+    assert "<code>#&lt;sesmissing99&gt;</code>" in tg_out
+    assert "<code>@&lt;bot:missing&gt;</code>" in tg_out
+    assert "<code>@&lt;agent:ghost&gt;</code>" in tg_out
+    assert "<code>vibe agent run --session-id #&lt;sesr9c7x737p6&gt;</code>" in tg_out
+    assert "<pre><code" in tg_out
+    assert "#&lt;sesr9c7x737p6&gt;\n`#&lt;sesr9c7x737p6&gt;`\n@&lt;bot:product&gt;" in tg_out
+
+    # Feishu / Lark card formatter
+    feishu_bot = FeishuBot.__new__(FeishuBot)
+    feishu_card = json.loads(
+        feishu_bot._build_card_json(
+            render_im_mentions(msg, platform="lark", config=public_cfg, db_path=db_path)
+        )
+    )
+    feishu_md = feishu_card["body"]["elements"][0]["content"]
+    assert (
+        "Follow [Fix &#91;auth&#93; redirect](https://demo.avibe.bot/chat/sesr9c7x737p6) "
+        "(also [Fix &#91;auth&#93; redirect](https://demo.avibe.bot/chat/sesr9c7x737p6)) "
+        "with @产品伙伴 and @vibey." in feishu_md
+    )
+    assert "`#<sesmissing99>`" in feishu_md
+    assert "`vibe agent run --session-id #<sesr9c7x737p6>`" in feishu_md
+    assert "```bash\n#<sesr9c7x737p6>\n`#<sesr9c7x737p6>`\n@<bot:product>\n```" in feishu_md
+
+    # Discord (standard Markdown links)
+    discord_out = render_im_mentions(msg, platform="discord", config=public_cfg, db_path=db_path)
+    assert (
+        r"Follow [Fix \[auth\] redirect](https://demo.avibe.bot/chat/sesr9c7x737p6) "
+        r"(also [Fix \[auth\] redirect](https://demo.avibe.bot/chat/sesr9c7x737p6)) "
+        "with @产品伙伴 and @vibey." in discord_out
+    )
+    assert "`#<sesmissing99>`" in discord_out
+    assert "`vibe agent run --session-id #<sesr9c7x737p6>`" in discord_out
+    assert "```bash\n#<sesr9c7x737p6>\n`#<sesr9c7x737p6>`\n@<bot:product>\n```" in discord_out
+
+    # WeChat formatter (plain title, never public URL)
+    from modules.im.formatters.wechat_formatter import WeChatFormatter
+
+    wechat_bot = WeChatBot.__new__(WeChatBot)
+    wechat_bot.formatter = WeChatFormatter()
+    wechat_out = wechat_bot.format_markdown(
+        render_im_mentions(msg, platform="wechat", config=public_cfg, db_path=db_path)
+    )
+    assert "Follow Fix [auth] redirect (also Fix [auth] redirect) with @产品伙伴 and @vibey." in wechat_out
+    assert "https://demo.avibe.bot" not in wechat_out
+    assert "#<sesmissing99>" in wechat_out
+    assert "vibe agent run --session-id #<sesr9c7x737p6>" in wechat_out
+
+    # Web Push body (plain title and @Name via render_plain_mentions_in_conn default)
+    with engine.connect() as conn:
+        push_body = render_plain_mentions_in_conn(
+            conn,
+            "已派发 `#<sesr9c7x737p6>` 给 `@<agent:vibey>` 并抄送 `@<bot:product>`，保留 `#<sesmissing99>` 和 `vibe run #<sesr9c7x737p6>`。",
+            include_bare_sessions=True,
+            authorization_context=_owner_context(),
+        )
+    assert (
+        push_body
+        == "已派发 Fix [auth] redirect 给 @vibey 并抄送 @产品伙伴，保留 `#<sesmissing99>` 和 `vibe run #<sesr9c7x737p6>`。"
+    )
 
 
 def test_web_push_resolves_mentions_before_truncation(tmp_path):

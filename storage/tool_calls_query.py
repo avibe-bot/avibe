@@ -10,17 +10,33 @@ import json
 
 from core.tool_activity import capability, linked_step, object_value, project_response
 from storage.agent_transcript import RESPONSE_TYPES
+from storage.payload_blobs import hydrate_tool_result_from_blob
 
 
 # Both bounds seek the session/context-sequence index. A result belongs to the
 # response interval, never merely to a provider id reused by a later response.
 _RESPONSE_TYPES_SQL = ", ".join(f"'{kind}'" for kind in RESPONSE_TYPES)
-_RESULT_INPUT = f"""
+
+
+def _result_input(*, blobs_available: bool = True) -> str:
+    blob_columns = (
+        ", b.codec AS blob_codec, b.raw_bytes AS blob_raw_bytes, b.data AS blob_data"
+        if blobs_available
+        else ", NULL AS blob_codec, NULL AS blob_raw_bytes, NULL AS blob_data"
+    )
+    blob_join = (
+        " LEFT JOIN payload_blobs b ON b.sha256 = "
+        "CASE WHEN json_valid(e.content_json) THEN json_extract(e.content_json, '$.content_blob_ref') END"
+        if blobs_available
+        else ""
+    )
+    return f"""
     SELECT json_group_array(json_object(
         'id', r.id, 'context_seq', r.context_seq,
-        'content_json', r.content_json, 'metadata_json', r.metadata_json, 'created_at', r.created_at))
-    FROM (SELECT e.id, e.context_seq, e.content_json, e.metadata_json, e.created_at
-          FROM agent_events e
+        'content_json', tool_result_payload(r.content_json, r.blob_codec, r.blob_raw_bytes, r.blob_data),
+        'metadata_json', r.metadata_json, 'created_at', r.created_at))
+    FROM (SELECT e.id, e.context_seq, e.content_json, e.metadata_json, e.created_at{blob_columns}
+          FROM agent_events e{blob_join}
           WHERE e.session_id = m.session_id AND e.context_seq > m.context_seq
             AND e.context_seq < coalesce((
                 SELECT n.context_seq FROM messages n
@@ -30,7 +46,11 @@ _RESULT_INPUT = f"""
             AND e.event_type = 'tool_result' AND e.visibility = 'context'
           ORDER BY e.context_seq) r
 """
-TOOL_CALLS_VIEW = f"""
+
+
+def tool_calls_view(*, blobs_available: bool = True) -> str:
+    """Also read an explicitly supplied pre-migration database without modifying it."""
+    return f"""
 SELECT m.session_id, 'canonical' AS source, m.id AS source_id,
        m.id AS response_id, json_extract(p.value, '$.call_id') AS call_id,
        m.context_seq, json_extract(p.value, '$.id') AS id,
@@ -50,7 +70,7 @@ json_each(tool_response_steps(json_object(
     'id', m.id, 'session_id', m.session_id, 'context_seq', m.context_seq,
     'platform', m.platform, 'created_at', m.created_at,
     'content_json', m.content_json, 'metadata_json', m.metadata_json),
-    ({_RESULT_INPUT}), json_object('state', t.state))) p
+    ({_result_input(blobs_available=blobs_available)}), json_object('state', t.state))) p
 WHERE m.context_seq IS NOT NULL AND tool_projection_capable(m.metadata_json)
 UNION ALL
 SELECT e.session_id, 'trace', e.id, NULL, NULL, NULL, e.id, NULL, NULL,
@@ -66,6 +86,9 @@ WHERE e.event_type = 'tool_call' AND e.visibility = 'trace'
         AND m.session_id = e.session_id
         AND tool_trace_owned(m.id, m.content_json, m.metadata_json, m.context_seq, e.metadata_json))
 """
+
+
+TOOL_CALLS_VIEW = tool_calls_view()
 
 
 def sql_response_steps(row, results, turn):
@@ -85,4 +108,5 @@ TOOL_CALL_FUNCTIONS = (
     ("tool_projection_capable", 1, lambda value: capability(value) is not None),
     ("tool_response_steps", 3, sql_response_steps),
     ("tool_trace_owned", 5, sql_trace_owned),
+    ("tool_result_payload", 4, hydrate_tool_result_from_blob),
 )

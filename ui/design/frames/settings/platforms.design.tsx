@@ -5,7 +5,14 @@ import { PlatformConfigEmbed } from '@/components/settings/PlatformConfigEmbed';
 import { SettingsPlatformsPage } from '@/components/settings/SettingsPlatformsPage';
 
 import { frames } from '../../frame';
+import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { settingsConfig, settingsFixtures, settingsPage } from './fixtures';
+
+const memberCapabilities = {
+  ...OWNER_INSTANCE_CAPABILITIES,
+  is_instance_owner: false,
+  can_manage_instance: false,
+};
 
 const page = settingsPage('platforms', <SettingsPlatformsPage />);
 const route = '/settings/platforms';
@@ -83,6 +90,54 @@ const designFrames = frames([
     route,
     fixtures: settingsFixtures(),
     click: ['button[aria-pressed="true"] >> nth=0'],
+    render: page,
+  },
+  {
+    name: 'credential-needs-approval',
+    title: '设置 · 平台接入 · 等待 Mac 确认一次（管理员）',
+    width: 1440,
+    height: 960,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({
+      '/api/health': {
+        ok: true,
+        system_credentials: { state: 'needs_mac_approval', affected_platforms: ['slack'] },
+      },
+    }),
+    render: page,
+  },
+  {
+    name: 'credential-needs-approval-member',
+    title: '设置 · 平台接入 · 等待 Mac 确认一次（非管理员）',
+    width: 1440,
+    height: 960,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures(
+      {
+        '/api/health': {
+          ok: true,
+          system_credentials: { state: 'needs_mac_approval', affected_platforms: ['slack'] },
+        },
+      },
+      { capabilities: memberCapabilities },
+    ),
+    render: page,
+  },
+  {
+    name: 'credential-needs-reentry',
+    title: '设置 · 平台接入 · 单平台凭据需重填',
+    width: 1440,
+    height: 960,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({
+      '/api/health': {
+        ok: true,
+        system_credentials: { state: 'needs_reentry', affected_platforms: ['discord'] },
+      },
+    }),
     render: page,
   },
   ...(['discord', 'telegram', 'lark', 'wechat'] as const).map((platform) => ({

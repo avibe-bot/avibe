@@ -16,11 +16,14 @@
 // a link to it does).
 import '../../design/shell/storage';
 
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { useNavigate } from 'react-router-dom';
 
 import '../../src/i18n';
 import '../../src/index.css';
 import type { WorkbenchMessage } from '../../src/context/ApiContext';
+import { useWorkbenchInbox, WorkbenchInboxContext } from '../../src/context/WorkbenchInboxContext';
 import { setLocalSnapshotPrincipal } from '../../src/lib/localSnapshots';
 import { DesignShell } from '../../design/shell/DesignShell';
 import { apiResponses, demoProjects } from '../../design/shell/fixtures';
@@ -43,17 +46,56 @@ const sendFails = params.get('send') === 'fail';
 const records = params.get('records') === '1';
 const activityDelay = Number(params.get('activityDelay') ?? 0);
 const recordsRepeat = Math.max(1, Number(params.get('recordsRepeat') ?? 1));
+const initialUnreadCount = Math.max(0, Number(params.get('unread') ?? 0));
+const aroundDelay = Math.max(0, Number(params.get('aroundDelay') ?? 0));
+const longReply = params.get('longReply') === '1';
+const shortReplies = params.get('short') === '1';
+const viewerMode = params.get('viewer') === '1';
 
-const history = conversation(count).map((message) =>
-  images ? message : { ...message, text: message.text.replace(/!\[[^\]]*\]\([^)]*\)/g, '(chart)') },
-);
+const history = conversation(count).map((message, index, all) => {
+  const text = images ? message.text : message.text.replace(/!\[[^\]]*\]\([^)]*\)/g, '(chart)');
+  if (shortReplies) {
+    return {
+      ...message,
+      author: index >= all.length - initialUnreadCount ? ('agent' as const) : message.author,
+      type: index >= all.length - initialUnreadCount ? 'result' : message.type,
+      text: `Short message #${index + 1}.`,
+    };
+  }
+  if (longReply && index === all.length - 1) {
+    const paragraphs = Array.from(
+      { length: 28 },
+      (_, p) => `Paragraph ${p + 1}: Detailed regression analysis covering layout geometry, viewport height, and scroll stability across repeated device opens.`,
+    ).join('\n\n');
+    return { ...message, author: 'agent' as const, type: 'result', text: `**Long single unread reply**\n\n${paragraphs}` };
+  }
+  return { ...message, text };
+});
 const PAGE = 50;
 const tail = history.slice(-PAGE);
 const initialGroups = activity ? activityGroups(history, records) : [];
+const initialFirstUnreadId = initialUnreadCount > 0 && history.length > 0
+  ? history[Math.max(0, history.length - initialUnreadCount)].id
+  : null;
+let serverUnreadCount = initialUnreadCount;
+let serverFirstUnreadId = initialFirstUnreadId;
+let markReadCalls = 0;
+let aroundReads = 0;
 
 installDesignNetwork();
 
 const base = `/api/sessions/${LAB_SESSION_ID}`;
+const SECOND_SESSION_ID = 'sesscrolllab02';
+const secondBase = `/api/sessions/${SECOND_SESSION_ID}`;
+const secondHistory = conversation(Math.min(count, 120)).map((message, index) => ({
+  ...message,
+  id: `msg2_${String(index + 1).padStart(5, '0')}`,
+  session_id: SECOND_SESSION_ID,
+  text: images
+    ? message.text.replace(/\/api\/media\/lab-img-(\d+)/g, '/api/media/lab2-img-$1')
+    : message.text.replace(/!\[[^\]]*\]\([^)]*\)/g, '(chart)'),
+}));
+const secondTail = secondHistory.slice(-PAGE);
 const latest = history[history.length - 1];
 const fixtures = chatFixtures({
   session: { id: LAB_SESSION_ID, title: 'Scroll lab' },
@@ -70,11 +112,16 @@ const fixtures = chatFixtures({
       replied: true,
       preview_text: latest.text,
       preview_at: latest.created_at,
-      unread_count: 0,
-      unread: false,
+      unread_count: viewerMode ? 0 : initialUnreadCount,
+      unread: !viewerMode && initialUnreadCount > 0,
     }],
-  } : undefined,
+    unreadBySession: !viewerMode && initialUnreadCount > 0 ? { [LAB_SESSION_ID]: initialUnreadCount } : {},
+  } : (!viewerMode && initialUnreadCount > 0 ? {
+    unreadBySession: { [LAB_SESSION_ID]: initialUnreadCount },
+  } : undefined),
   messages: tail,
+  unreadCount: viewerMode ? 0 : initialUnreadCount,
+  firstUnreadMessageId: viewerMode ? null : initialFirstUnreadId,
   ui: { show_agent_activity: activity },
   activity: initialGroups,
   // Each chart is a distinct image the page has not measured yet.
@@ -87,7 +134,37 @@ const fixtures = chatFixtures({
 });
 const responses = apiResponses(fixtures);
 const bootstrap = responses[`${base}/bootstrap`] as Record<string, unknown>;
-responses[`${base}/bootstrap`] = { ...bootstrap, next_before_id: history.length > PAGE ? tail[0].id : null };
+responses[`${base}/bootstrap`] = {
+  ...bootstrap,
+  capabilities: { can_chat: !viewerMode },
+  next_before_id: history.length > PAGE ? tail[0].id : null,
+};
+responses[base] = {
+  ...(responses[base] as Record<string, unknown>),
+  capabilities: { can_chat: !viewerMode },
+};
+const secondFixtures = chatFixtures({
+  session: { id: SECOND_SESSION_ID, title: 'Scroll lab 2' },
+  messages: secondTail,
+  ui: { show_agent_activity: activity },
+  activity: activity ? activityGroups(secondHistory, records) : [],
+  api: Object.fromEntries(
+    secondHistory.filter((m) => m.text.includes('/api/media/')).map((m) => {
+      const token = /\/api\/media\/([\w-]+)/.exec(m.text)![1];
+      return [`/api/media/${token}`, `/lab-media/${token}.svg`];
+    }),
+  ),
+});
+const secondResponses = apiResponses(secondFixtures);
+const secondBootstrap = secondResponses[`${secondBase}/bootstrap`] as Record<string, unknown>;
+responses[`${secondBase}/bootstrap`] = { ...secondBootstrap, next_before_id: secondHistory.length > PAGE ? secondTail[0].id : null };
+responses[secondBase] = secondResponses[secondBase];
+responses[`${secondBase}/turn-state`] = idleTurn;
+responses[`${secondBase}/activity`] = secondResponses[`${secondBase}/activity`];
+responses[`/api/show-pages/${SECOND_SESSION_ID}/access`] = secondResponses[`/api/show-pages/${SECOND_SESSION_ID}/access`];
+for (const [k, v] of Object.entries(secondResponses)) {
+  if (k.startsWith('/api/media/')) responses[k] = v;
+}
 designNetwork.setResponses(responses);
 
 // The turn as the server has it: what `/turn-state` and the bootstrap report always agree with the turn
@@ -108,7 +185,23 @@ const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200
 const designFetch = window.fetch;
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.href);
-  if (url.pathname === `${base}/bootstrap` && boot > 0) await new Promise((resolve) => setTimeout(resolve, boot));
+  if ((url.pathname === `${base}/bootstrap` || url.pathname === `${secondBase}/bootstrap`) && boot > 0) {
+    await new Promise((resolve) => setTimeout(resolve, boot));
+  }
+  if (url.pathname === `${base}/bootstrap`) {
+    const basePayload = responses[`${base}/bootstrap`] as Record<string, unknown>;
+    return json({
+      ...basePayload,
+      unread_count: viewerMode ? 0 : serverUnreadCount,
+      first_unread_message_id: viewerMode ? null : serverFirstUnreadId,
+    });
+  }
+  if (url.pathname === `${base}/mark-read` && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+    markReadCalls += 1;
+    serverUnreadCount = 0;
+    serverFirstUnreadId = null;
+    return json({ updated: 1, unread_counts: {}, unread_by_session: {} });
+  }
   if (url.pathname === `${base}/turn-state`) turnStateReads += 1;
   if (url.pathname === `${base}/messages` && (init?.method ?? 'GET').toUpperCase() === 'POST') {
     // A sent message: the server's row for it, or a refusal.
@@ -132,8 +225,23 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({ groups: [...initialGroups, ...settledGroups].map(({ rows: _rows, ...summary }) => summary) });
   }
   if (url.pathname !== `${base}/messages`) return designFetch(input, init);
-  const before = url.searchParams.get('before_id');
+  const around = url.searchParams.get('around_id');
   const limit = Number(url.searchParams.get('limit') ?? PAGE);
+  if (around) {
+    aroundReads += 1;
+    if (aroundDelay > 0) await new Promise((resolve) => setTimeout(resolve, aroundDelay));
+    const idx = history.findIndex((m) => m.id === around);
+    if (idx < 0) return json({ messages: [], next_after_id: null, next_before_id: null });
+    const half = Math.floor(limit / 2);
+    const start = Math.max(0, idx - half);
+    const end = Math.min(history.length, start + limit);
+    return json({
+      messages: history.slice(start, end),
+      next_before_id: start > 0 ? history[start].id : null,
+      next_after_id: end < history.length ? history[end - 1].id : null,
+    });
+  }
+  const before = url.searchParams.get('before_id');
   const end = before && !url.searchParams.has('tail') ? history.findIndex((m) => m.id === before) : history.length;
   const start = Math.max(0, end - limit);
   if (before) {
@@ -188,6 +296,16 @@ declare global {
       reconnect(): void;
       /** The turn that wrote `replyId` leaves a settled execution-process group above it. */
       settle(replyId: string): void;
+      /** Navigate inside the router (e.g. switch to another chat while Transcript stays mounted). */
+      navigate(to: string): void;
+      /** How many times POST /mark-read ran for the lab session. */
+      markReadCount(): number;
+      /** How many around_id fetches ran for the lab session. */
+      aroundReads(): number;
+      /** Initial unread badge count seeded for the lab session. */
+      badgeCount(): number;
+      /** Initial first unread message id seeded for the lab session. */
+      firstUnreadId(): string | null;
       history: WorkbenchMessage[];
     };
   }
@@ -203,8 +321,33 @@ const deliver = (row: WorkbenchMessage) => {
     source.dispatchEvent(new MessageEvent('message.new', { data: JSON.stringify({ type: 'message.new', data: row }) }));
   }
 };
+let navigateTo: ((to: string) => void) | null = null;
+export function NavigationBridge() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    navigateTo = (to: string) => navigate(to);
+    return () => { navigateTo = null; };
+  }, [navigate]);
+  return null;
+}
+
 window.__scrollLab = Object.assign(recorder, {
   history,
+  navigate(to: string) {
+    navigateTo?.(to);
+  },
+  markReadCount() {
+    return markReadCalls;
+  },
+  aroundReads() {
+    return aroundReads;
+  },
+  badgeCount() {
+    return viewerMode ? 0 : initialUnreadCount;
+  },
+  firstUnreadId() {
+    return viewerMode ? null : initialFirstUnreadId;
+  },
   push(text?: string, author?: 'user' | 'agent') {
     const next = messageAt(history.length);
     const by = author === 'user'
@@ -269,11 +412,44 @@ window.__scrollLab = Object.assign(recorder, {
 // record=1: record from the first frame, to see how the chat opens.
 if (params.get('record') === '1') recorder.start();
 
+const routeSearch = new URLSearchParams();
+if (params.get('msg')) routeSearch.set('msg', params.get('msg')!);
+if (params.get('from')) routeSearch.set('from', params.get('from')!);
+const routeQuery = routeSearch.toString();
+
+function LiveInboxBridge({ children }: { children: ReactNode }) {
+  const baseInbox = useWorkbenchInbox({ feed: false });
+  const [unreadMap, setUnreadMap] = useState<Record<string, number>>(() => ({ ...baseInbox.unreadBySession }));
+  const markRead = useCallback(async (sid: string) => {
+    const res = await window.fetch(`/api/sessions/${encodeURIComponent(sid)}/mark-read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    if (!res.ok) return false;
+    setUnreadMap((prev) => {
+      if (!(sid in prev)) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+    return true;
+  }, []);
+  const value = useMemo(
+    () => ({ ...baseInbox, unreadBySession: unreadMap, markRead }),
+    [baseInbox, unreadMap, markRead],
+  );
+  return <WorkbenchInboxContext.Provider value={value}>{children}</WorkbenchInboxContext.Provider>;
+}
+
 const Phone = chatPhone;
 createRoot(document.getElementById('root')!).render(
   <div className="h-dvh">
-    <DesignShell fixtures={fixtures} route={`/chat/${LAB_SESSION_ID}${params.get('msg') ? `?msg=${params.get('msg')}` : ''}`}>
-      <Phone />
+    <DesignShell fixtures={fixtures} route={`/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}>
+      <LiveInboxBridge>
+        <NavigationBridge />
+        <Phone />
+      </LiveInboxBridge>
     </DesignShell>
   </div>,
 );

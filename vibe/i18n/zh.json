@@ -2041,5 +2041,18 @@
     "invalidMode": "请选择有效的 Antigravity 登录方式。",
     "fieldString": "请为 {field} 输入文本。",
     "apiKeyRequired": "请先填写 Gemini API Key，再保存。"
+  },
+  "storageSlim": {
+    "restartInProgress": "重启正在进行中，请稍后再试。",
+    "slimInProgress": "在线瘦身正在运行中。",
+    "insufficientDiskSpace": "可用磁盘空间不足，无法执行离线压缩。",
+    "leaseBusy": "另一项存储瘦身任务正在占用数据库锁，请稍后再试。",
+    "leaseLost": "存储瘦身在完成前失去了数据库锁。",
+    "unexpectedStatus": "存储瘦身以异常状态结束（{status}）。",
+    "startFailed": "启动在线存储瘦身失败：{detail}",
+    "onlineFailed": "在线存储瘦身失败：{detail}",
+    "compactRestartFailed": "离线压缩重启失败。",
+    "compactDeferred": "离线压缩未完成（{reason}）。",
+    "compactFailed": "离线压缩失败：{detail}"
   }
 }

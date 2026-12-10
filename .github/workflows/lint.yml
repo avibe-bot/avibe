@@ -71,6 +71,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
       desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
@@ -82,6 +83,8 @@ jobs:
       ui_test_mode: ${{ steps.scope.outputs.ui_test_mode }}
       ui_test_shards: ${{ steps.scope.outputs.ui_test_shards }}
       ui_test_selected_files: ${{ steps.scope.outputs.ui_test_selected_files }}
+      macos_native_checks: ${{ steps.scope.outputs.macos_native_checks }}
+      macos_native_targets: ${{ steps.scope.outputs.macos_native_targets }}
       dispatch_jobs: ${{ steps.scope.outputs.dispatch_jobs }}
       unit_python: ${{ steps.scope.outputs.unit_python }}
       mode: ${{ steps.scope.outputs.mode }}
@@ -92,6 +95,19 @@ jobs:
         with:
           # Synthetic PR merge + both parents, without downloading all history.
           fetch-depth: 2
+      - name: Fetch latest master Python TIA runtime map
+        if: >-
+          github.event_name == 'pull_request'
+          && vars.FAST_PR_ENABLED == 'true'
+          && github.event.pull_request.base.ref == 'master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >-
+          python3 scripts/fetch_python_tia_runtime_map.py
+          --repo "$GITHUB_REPOSITORY"
+          --base-sha "$PR_BASE_SHA"
+          --out /tmp/python-tia-runtime-map.json
       - name: Classify the complete change
         id: scope
         env:
@@ -99,10 +115,12 @@ jobs:
           RC_CANDIDATE_SHA: ${{ inputs.rc_candidate_sha }}
           GITHUB_ACTOR_ID: ${{ github.actor_id }}
           GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
-        run: python3 scripts/ci_scope.py
-      - name: Verify Swift rehearsal records against the Python reader
-        if: steps.scope.outputs.rehearsal_contract == 'run'
-        run: python3 -I tests/check_ios_rehearsal_swift_contract.py
+        run: |
+          if [ -f /tmp/python-tia-runtime-map.json ]; then
+            python3 scripts/ci_scope.py --python-tia-runtime-map /tmp/python-tia-runtime-map.json
+          else
+            python3 scripts/ci_scope.py
+          fi
       - name: Verify desktop shared i18n catalog contract
         run: python3 scripts/ci_desktop_i18n_contract.py
       - name: Verify desktop sources do not reference mobile-only UI
@@ -203,14 +221,15 @@ jobs:
         run: .venv/bin/python scripts/ci_manifest_guard.py
       - name: Exercise routing, required contexts and workflow contracts
         run: >-
-          .venv/bin/python -m pytest -q
+          .venv/bin/python scripts/ci_manifest_consistency_lanes.py
+          --workers 4
+          -k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'
           tests/test_ci_scope.py tests/test_ci_manifest_guard.py tests/test_ci_native_pr_tests.py
           tests/test_ci_rc_candidate_full.py tests/test_ci_release_backstop.py tests/test_ci_docs_only.py
           tests/test_ci_scenario_evidence.py tests/test_ios_method_gate.py tests/test_ios_candidate_proof.py
           tests/test_ios_workflow_shell_syntax.py
           tests/test_testflight_source_gate.py tests/test_workflow_call_permissions.py
           tests/test_workflow_runner_isolation.py tests/test_repository_guidance.py tests/test_ci_pipeline.py
-          -k 'not unit_file and not file_metrics and not shard_lanes and not release_gating_is_read'
 
   python-smoke:
     needs: changes
@@ -235,8 +254,20 @@ jobs:
       - name: Collect Python tests without running the unit suite
         run: bash scripts/ci_loopback_only.sh .venv/bin/python -m pytest --collect-only -q -m 'not integration' --ignore=tests/e2e tests
 
+  rehearsal-contract:
+    needs: changes
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['rehearsal-contract'] == 'run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Swift rehearsal records against the Python reader
+        run: python3 -I tests/check_ios_rehearsal_swift_contract.py
+
   fast-gate:
-    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts]
+    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts, rehearsal-contract]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
@@ -247,7 +278,7 @@ jobs:
 
   sensitive-proof:
     permissions: {contents: read, actions: read}
-    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, windows-model-hub, windows-agent, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
+    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, windows-model-hub, windows-agent, install-upgrade-shards, macos-native-checks, windows-install-smoke-runners, desktop-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (needs.changes.outputs.portfolio != 'true' || needs.changes.outputs.sensitive == 'true')
     runs-on: ubuntu-latest
     steps:
@@ -290,7 +321,7 @@ jobs:
   master-full-backstop:
     runs-on: ubuntu-latest
     if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [changes, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, model-hub-hosted-wire, model-hub-lifecycle-native, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, desktop-shell, install-upgrade-shards, web-fetch-runtime, web-fetch-macos, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
+    needs: [changes, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, rehearsal-contract, model-hub-hosted-wire, model-hub-lifecycle-native, macos-native-checks, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, desktop-shell, install-upgrade-shards, web-fetch-runtime, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Certify this exact SHA only after every full-scope job succeeded
@@ -329,15 +360,6 @@ jobs:
          {"os":"ubuntu-24.04-arm","label":"3.12","python":"3.12"},
          {"os":"windows-latest","label":"3.12","python":"3.12"}]
 
-  web-fetch-macos:
-    needs: [changes, build-linux-artifacts]
-    if: fromJSON(needs.changes.outputs.dispatch_jobs)['web-fetch-macos'] == 'run'
-    uses: ./.github/workflows/web-fetch-runtime.yml
-    with:
-      platforms: >-
-        [{"os":"macos-15-intel","label":"3.12","python":"3.12"},
-         {"os":"macos-15","label":"3.12","python":"3.12"}]
-
   ui-checks:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-checks'] == 'run'
@@ -356,12 +378,31 @@ jobs:
         working-directory: ui
         run: |
           npm ci
-          npm run validate:theme
+          # Overlap single-threaded theme validation (1 vCPU) with serial typechecks
+          # and dev-event-proxy (at most one `tsc` at a time), then give `lint` and
+          # `typecheck:e2e` exclusive access to all 4 vCPUs.
+          theme_log="$(mktemp)"
+          (
+            npm run validate:theme
+          ) >"$theme_log" 2>&1 &
+          theme_pid=$!
+          tc_status=0
+          npm run typecheck:tests || tc_status=$?
+          if [ "$tc_status" -eq 0 ]; then
+            npm run typecheck:design || tc_status=$?
+          fi
+          if [ "$tc_status" -eq 0 ]; then
+            npm run test:dev-event-proxy || tc_status=$?
+          fi
+          theme_status=0
+          wait "$theme_pid" || theme_status=$?
+          cat "$theme_log"
+          rm -f "$theme_log"
+          if [ "$theme_status" -ne 0 ] || [ "$tc_status" -ne 0 ]; then
+            exit 1
+          fi
           npm run lint
-          npm run typecheck:tests
-          npm run typecheck:design
           npm run typecheck:e2e
-          npm run test:dev-event-proxy
       - name: Validate desktop bootstrap build
         if: needs.changes.outputs.desktop_bootstrap == 'run'
         working-directory: desktop
@@ -454,7 +495,7 @@ jobs:
           process.exit(res.status ?? 1);
           JS
           elif [ "${UI_TEST_MODE:-full}" = "full" ]; then
-            npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+            node scripts/ci_vitest_shard.mjs --shard "${UI_TEST_SHARD}" --total "${UI_TEST_TOTAL}" --run
           else
             echo "Invalid UI_TEST_MODE: ${UI_TEST_MODE}" >&2
             exit 2
@@ -801,8 +842,18 @@ jobs:
         env:
           CI_UNIT_SHARD_WEIGHTS: "true"
           CI_UNIT_TEST_SELECTED_FILES: ${{ needs.changes.outputs.unit_tia_files }}
-          CI_TEST_METRICS_MODULES: ${{ github.event_name == 'push' && '1' || '' }}
+          CI_TEST_METRICS_MODULES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12' && '1' || '' }}
+          CI_TEST_METRICS_FILE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12' && format('/tmp/ci-test-metrics-shard-{0}.jsonl', matrix.shard) || '' }}
         run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 4
+
+      - name: Upload Python TIA runtime metrics shard
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.python == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-tia-metrics-shard-${{ matrix.shard }}
+          path: /tmp/ci-test-metrics-shard-${{ matrix.shard }}.jsonl
+          if-no-files-found: warn
+          retention-days: 3
 
       # Read by scenario-evidence, which proves each covered scenario row's
       # evidence ran (scripts/ci_scenario_evidence.py).
@@ -814,6 +865,36 @@ jobs:
           path: ci-junit/
           if-no-files-found: error
           retention-days: 7
+
+  publish-python-tia-map:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [unit-test-shards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Python TIA metrics shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: python-tia-metrics-shard-*
+          path: ci-python-tia-metrics
+      - name: Build compact Python TIA runtime map
+        run: >-
+          python3 scripts/build_python_tia_runtime_map.py
+          ci-python-tia-metrics
+          --expected-input-files 8
+          --out python-tia-runtime-map.json
+      - name: Upload Python TIA runtime map artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-tia-runtime-map
+          path: python-tia-runtime-map.json
+          if-no-files-found: error
+          retention-days: 14
 
   model-hub-hosted-wire:
     needs: changes
@@ -907,12 +988,6 @@ jobs:
           - runner: ubuntu-24.04-arm
             python_arch: arm64
             engine_platform: linux-arm64
-          - runner: macos-15
-            python_arch: arm64
-            engine_platform: darwin-arm64
-          - runner: macos-15-intel
-            python_arch: x64
-            engine_platform: darwin-x64
           - runner: windows-latest
             python_arch: x64
             engine_platform: windows-amd64
@@ -979,9 +1054,179 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  macos-native-checks:
+    name: macos-native-checks (${{ matrix.target }})
+    needs: [changes, build-linux-artifacts]
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['macos-native-checks'] == 'run'
+    # Each target resolves through a fixed literal map to a GitHub-hosted macOS runner.
+    runs-on: ${{ fromJSON('{"macos-15":"macos-15","macos-15-intel":"macos-15-intel"}')[matrix.target] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.changes.outputs.macos_native_targets) }}
+    defaults:
+      run:
+        shell: bash
+    # Every pytest run in this job writes its junit report here (tests/conftest.py).
+    env:
+      AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
+      # Match web-fetch-runtime and model-hub-lifecycle-native: cache downloads and retry HTTP, not tests.
+      UV_CACHE_DIR: ${{ github.workspace }}/.ci-macos-native-uv-cache
+      UV_HTTP_CONNECT_TIMEOUT: "30"
+      UV_HTTP_TIMEOUT: "60"
+      UV_HTTP_RETRIES: "3"
+      UV_CONCURRENT_DOWNLOADS: "4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Fetch pinned released caller source (not a candidate rehearsal)
+        if: fromJSON(needs.changes.outputs.macos_native_checks)['lifecycle'] == 'run'
+        run: git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d
+
+      - name: Download built wheel artifact
+        if: fromJSON(needs.changes.outputs.macos_native_checks)['web_fetch'] == 'run' || (matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: vibe-wheel-linux
+          path: dist
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        id: python
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.target == 'macos-15' && 'arm64' || 'x64' }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: steps.python.outputs.python-path == ''
+        id: python_retry
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.target == 'macos-15' && 'arm64' || 'x64' }}
+
+      - name: Cache locked dependency downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ env.UV_CACHE_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-native-uv-0.13.7-py3.12-${{ matrix.target }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+
+      - name: Require requested interpreter and install pinned uv
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          test -n "$SETUP_PYTHON"
+          "$SETUP_PYTHON" -c 'import sys; assert sys.version_info[:2] == (3, 12)'
+          "$SETUP_PYTHON" -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      # 1. Model Hub native lifecycle checks (darwin-arm64 & darwin-x64), isolated venv/AVIBE_HOME/TMPDIR.
+      - name: Install locked lifecycle test dependencies
+        if: fromJSON(needs.changes.outputs.macos_native_checks)['lifecycle'] == 'run'
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv-lifecycle
+        run: |
+          set -euo pipefail
+          mkdir -p ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+          uv sync --locked --no-install-project --python "$SETUP_PYTHON"
+
+      - name: Exercise journal, admission, native owner death and released callers
+        if: fromJSON(needs.changes.outputs.macos_native_checks)['lifecycle'] == 'run'
+        env:
+          AVIBE_EXPECT_ENGINE_PLATFORM: ${{ matrix.target == 'macos-15' && 'darwin-arm64' || 'darwin-x64' }}
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv-lifecycle
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/avibe-lifecycle" "$RUNNER_TEMP/tmp-lifecycle"
+          export AVIBE_HOME="$RUNNER_TEMP/avibe-lifecycle"
+          export TMPDIR="$RUNNER_TEMP/tmp-lifecycle"
+          uv run --no-sync python -c 'import os; from vibe.model_hub_runtime.installer import EngineRuntimeManager; assert EngineRuntimeManager(offline=True).host_platform() == os.environ["AVIBE_EXPECT_ENGINE_PLATFORM"]'
+          uv run --no-sync python -m pytest -q -ra \
+            tests/test_model_hub_engine_lifecycle.py tests/test_model_hub_engine_admission.py \
+            tests/test_model_hub_engine_consumers.py tests/test_model_hub_engine_processes.py \
+            tests/test_model_hub_engine_owner_crashes.py tests/test_model_hub_engine_released_callers.py
+
+      # 2. Web fetch runtime checks (macos-15 & macos-15-intel, Python 3.12), isolated venv/AVIBE_HOME/TMPDIR.
+      - name: Verify native resources, pinned transports and disposable workers offline
+        if: fromJSON(needs.changes.outputs.macos_native_checks)['web_fetch'] == 'run'
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          uv export --frozen --no-dev --no-emit-project --output-file "$RUNNER_TEMP/web-fetch-requirements.txt"
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/web-fetch-dev-constraints.txt"
+          mkdir -p ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+          uv venv --python "$SETUP_PYTHON" "$RUNNER_TEMP/venv-web-fetch"
+          venv_python="$RUNNER_TEMP/venv-web-fetch/bin/python"
+          "$venv_python" -c "import sys; print(sys.executable, sys.version)"
+          uv pip install --python "$venv_python" --require-hashes --only-binary=:all: --no-binary claude-agent-sdk --no-binary http-ece -r "$RUNNER_TEMP/web-fetch-requirements.txt"
+          uv pip install --python "$venv_python" --no-deps dist/*.whl
+          uv pip install --python "$venv_python" -c "$RUNNER_TEMP/web-fetch-requirements.txt" -c "$RUNNER_TEMP/web-fetch-dev-constraints.txt" pytest pytest-asyncio jsonschema
+          mkdir -p "$RUNNER_TEMP/avibe-web-fetch" "$RUNNER_TEMP/tmp-web-fetch"
+          AVIBE_HOME="$RUNNER_TEMP/avibe-web-fetch" TMPDIR="$RUNNER_TEMP/tmp-web-fetch" \
+            "$venv_python" -m pytest -q \
+            tests/test_model_hub_fetch_policy.py tests/test_model_hub_fetch_transport.py \
+            tests/test_model_hub_fetch_tls.py tests/test_model_hub_local_fetch.py \
+            tests/test_desktop_runtime_bundle_builder.py -k 'not packaged_cli_survives'
+
+      # 3. macOS installer & Python 3.15 upgrade acceptance (macos-15 only), isolated venv/AVIBE_HOME/TMPDIR.
+      - name: Install built wheel and installer test dependencies
+        if: matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          uv venv --python "${SETUP_PYTHON:-python}" "$RUNNER_TEMP/venv-installer"
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/installer-dev-constraints.txt"
+          uv pip install --python "$RUNNER_TEMP/venv-installer/bin/python" -c "$RUNNER_TEMP/installer-dev-constraints.txt" dist/*.whl pytest
+
+      - name: Verify the native UI listener lifecycle on macOS
+        if: matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/avibe-installer" "$RUNNER_TEMP/tmp-installer"
+          AVIBE_HOME="$RUNNER_TEMP/avibe-installer" TMPDIR="$RUNNER_TEMP/tmp-installer" \
+            "$RUNNER_TEMP/venv-installer/bin/python" -m pytest -q tests/test_ui_listener_lifecycle.py
+
+      - name: Verify Python 3.15 acceptance harness isolation on macOS
+        if: matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/avibe-installer" "$RUNNER_TEMP/tmp-installer"
+          AVIBE_HOME="$RUNNER_TEMP/avibe-installer" TMPDIR="$RUNNER_TEMP/tmp-installer" \
+            "$RUNNER_TEMP/venv-installer/bin/python" -m pytest -q tests/test_python315_install_regression.py
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        if: matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'
+        id: python315
+        with:
+          python-version: "3.15"
+          architecture: arm64
+
+      - name: Verify Python 3.15 locked install and public 3.2.5 upgrade
+        if: matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'
+        env:
+          PYTHON315: ${{ steps.python315.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          "$PYTHON315" scripts/python315_install_regression.py --wheel "$(ls dist/avibe_os-*.whl)"
+
+      # Read by scenario-evidence, which proves each covered scenario row's
+      # evidence ran (scripts/ci_scenario_evidence.py).
+      - name: Upload junit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-${{ github.job }}-${{ strategy.job-index }}
+          path: ci-junit/
+          if-no-files-found: ignore
+          retention-days: 7
+
   unit-tests:
     runs-on: ubuntu-latest
-    needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, manifest-consistency, python-smoke, desktop-shell, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper]
+    needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, macos-native-checks, manifest-consistency, python-smoke, desktop-shell, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, rehearsal-contract]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -997,6 +1242,7 @@ jobs:
     needs:
       - changes
       - model-hub-lifecycle-native
+      - macos-native-checks
       - unit-test-shards
       - migration-release-guard
       - install-upgrade-shards
@@ -1153,7 +1399,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: [installer]
-        runner: [ubuntu-latest, macos-15]
+        runner: [ubuntu-latest]
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
@@ -1227,17 +1473,6 @@ jobs:
             tests/e2e/test_install_command.py \
             -v
 
-      # Every matrix member must leave real test evidence for scenario-evidence.
-      # Linux already runs the full installer suite; Mac owns the harness-safety
-      # tests as well as the live 3.15 acceptance below.
-      - name: Verify the native UI listener lifecycle on macOS
-        if: runner.os == 'macOS'
-        run: python -m pytest -q tests/test_ui_listener_lifecycle.py
-
-      - name: Verify Python 3.15 acceptance harness isolation on macOS
-        if: runner.os == 'macOS'
-        run: python -m pytest -q tests/test_python315_install_regression.py
-
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         id: python315
         with:
@@ -1262,7 +1497,7 @@ jobs:
 
   install-upgrade-regression:
     runs-on: ubuntu-latest
-    needs: [changes, install-upgrade-shards]
+    needs: [changes, install-upgrade-shards, macos-native-checks]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1478,7 +1713,7 @@ jobs:
 
   windows-install-smoke:
     runs-on: ubuntu-latest
-    needs: [changes, windows-install-smoke-runners, web-fetch-runtime, web-fetch-macos, windows-agent, windows-model-hub, windows-control-ipc]
+    needs: [changes, windows-install-smoke-runners, web-fetch-runtime, macos-native-checks, windows-agent, windows-model-hub, windows-control-ipc]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -1553,6 +1788,17 @@ jobs:
           Write-Host "Python $build at $env:SETUP_PYTHON"
           "AVIBE_CI_PYTHON=$env:SETUP_PYTHON" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      # uv keeps its cache in %LOCALAPPDATA% on Windows; point it at the
+      # shared ~/.cache/uv key populated by windows-agent on both x64 and Arm.
+      - name: Point uv at the saved cache
+        shell: pwsh
+        run: '"UV_CACHE_DIR=$HOME\.cache\uv" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+
       - name: Install package and test dependency
         shell: pwsh
         run: |
@@ -1565,7 +1811,8 @@ jobs:
           $devConstraints = Join-Path $env:RUNNER_TEMP "dev-constraints.txt"
           & $env:AVIBE_CI_PYTHON -m uv export --frozen --only-group dev --no-hashes --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file $devConstraints
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:AVIBE_CI_PYTHON -m pip install -c $devConstraints $wheel pytest
+          & $env:AVIBE_CI_PYTHON -m uv pip install --system --python $env:AVIBE_CI_PYTHON -c $devConstraints $wheel pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify config snapshot publication with native Windows handles
         shell: pwsh
@@ -1625,10 +1872,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: |
-            pyproject.toml
-            uv.lock
+          architecture: x64
+
+      # uv keeps its cache in %LOCALAPPDATA% on Windows; point it at the
+      # shared ~/.cache/uv key populated by windows-agent on windows-latest.
+      - name: Point uv at the saved cache
+        shell: pwsh
+        run: '"UV_CACHE_DIR=$HOME\.cache\uv" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
 
       - name: Install package and focused test dependency
         shell: pwsh
@@ -1642,7 +1897,8 @@ jobs:
           $devConstraints = Join-Path $env:RUNNER_TEMP "dev-constraints.txt"
           python -m uv export --frozen --only-group dev --no-hashes --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file $devConstraints
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install -c $devConstraints $wheel pytest pytest-asyncio
+          python -m uv pip install --system -c $devConstraints $wheel pytest pytest-asyncio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:

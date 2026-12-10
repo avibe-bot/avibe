@@ -5,6 +5,7 @@ import type { LucideIcon } from 'lucide-react';
 
 import { AppBodyLoading } from './AppBodyLoading';
 import { sessionChatPath, showPagePrivatePath } from './showPageAvatar';
+import { withCopy } from '@/i18n/surfaceCopy';
 
 // The catalogue of windowed apps. The WindowManager + Dock are headless of any
 // specific app; everything app-specific (title, icon, default window size, body)
@@ -55,19 +56,19 @@ export interface AppDefinition {
 }
 
 const FilesBody = lazy(() =>
-  import('../components/workbench/AppsFileBrowserPage').then((m) => ({ default: m.AppsFileBrowserPage })),
+  withCopy('apps', () => import('../components/workbench/AppsFileBrowserPage')).then((m) => ({ default: m.AppsFileBrowserPage })),
 );
 const TerminalBody = lazy(() =>
-  import('../components/workbench/AppsTerminalPage').then((m) => ({ default: m.AppsTerminalPage })),
+  withCopy('apps', () => import('../components/workbench/AppsTerminalPage')).then((m) => ({ default: m.AppsTerminalPage })),
 );
 const EditorBody = lazy(() =>
-  import('../components/workbench/EditorApp').then((m) => ({ default: m.EditorApp })),
+  withCopy('apps', () => import('../components/workbench/EditorApp')).then((m) => ({ default: m.EditorApp })),
 );
 const PreviewBody = lazy(() =>
-  import('../components/workbench/AppsPreviewPage').then((m) => ({ default: m.AppsPreviewPage })),
+  withCopy('apps', () => import('../components/workbench/AppsPreviewPage')).then((m) => ({ default: m.AppsPreviewPage })),
 );
 const ShowPageBody = lazy(() => import('./ShowPageApp').then((m) => ({ default: m.ShowPageApp })));
-const LibraryBody = lazy(() => import('./LibraryApp').then((m) => ({ default: m.LibraryApp })));
+const LibraryBody = lazy(() => withCopy('apps', () => import('./LibraryApp')).then((m) => ({ default: m.LibraryApp })));
 const ModelHubBody = lazy(() => import('./ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
 
 export const APP_REGISTRY: Record<AppId, AppDefinition> = {

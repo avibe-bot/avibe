@@ -11,7 +11,7 @@ When a task needs API keys, access tokens, passwords, wallet private keys, or ot
 
 Core concepts:
 - Static secret: a regular secret value, such as an API key, token, database password, or deployment credential. Use it with `vibe vault run` for environment injection or `vibe vault fetch` for authenticated HTTP egress.
-- A static secret can contain up to 32 named fields. `NAME` selects its default field (existing secrets call it `value`); `NAME.field` selects that field, including an explicit default label such as `GITHUB_LOGIN.password`. Field names match `^[a-z][a-z0-9_]{0,63}$`. The default label may be renamed; extra labels and the choice of default cannot change after creation.
+- A static secret can contain up to 128 named fields (32 for protected secrets). `NAME` selects its default field (existing secrets call it `value`); `NAME.field` selects that field, including an explicit default label such as `GITHUB_LOGIN.password`. Field names match `^[a-z][a-z0-9_]{0,63}$`. The default label may be renamed; extra labels and the choice of default cannot change after creation.
 - Keypair secret: a signing key for digests or transactions, such as a wallet key or deployment signer. It cannot be exported as an environment variable and cannot be used with `run` / `fetch`; use `vibe vault sign`.
 - HD seed wallet: a standard- or protected-tier signing key whose row has `signer_kind: hd-seed` and an `accounts` list. One seed supplies EVM, Bitcoin and Solana addresses at each shared account index. Prepared standard wallets, and protected wallets under a sandbox pin that supports them, offer Legacy (P2PKH), Native SegWit (P2WPKH) and Taproot (P2TR) under separate purpose-derived keys; older unprepared standard wallets and protected wallets under an older pin offer Taproot only. It is signing-only, never a value to reveal/export/inject. Only the user creates/imports it, enables accounts and names them in the browser. Standard accounts have editable ask-before-signing; protected accounts always need browser approval. Never ask for words, a passphrase or a seed in chat.
 - Standard: for lower-risk routine automation. Agents can usually use it without interrupting the user unless it is configured to ask first.
@@ -90,8 +90,15 @@ Run a command with selected static secrets injected as environment variables:
 `vibe vault run --env OPENAI_API_KEY,GITHUB_TOKEN -- python script.py`
 `vibe vault run --env GITHUB_LOGIN.username -- python script.py`
 `vibe vault run --env PASSWORD=GITHUB_LOGIN.password -- python script.py`
+`vibe vault run --env-from MY_APP_ENV -- npm run dev`
 `vibe vault run --tag deploy -- ./deploy.sh`
 `vibe vault run --skill github-release -- ./release.sh`
+
+`--env-from NAME` expands every field of a multi-field secret directly as uppercase environment variables (for example `database_url` becomes `DATABASE_URL` with no `NAME_` prefix). Fields marked as `totp` automatically receive the live 6/8-digit 2FA code (never the raw seed).
+
+Get a live one-time 2FA (TOTP) code without seeing the underlying seed:
+`vibe vault totp GITHUB_LOGIN.totp --min-ttl 5 --reason 'Sign into GitHub'`
+If `GITHUB_LOGIN` has a single TOTP field, bare `vibe vault totp GITHUB_LOGIN` selects it automatically; protected secrets request a one-time approval by default.
 
 Make an authenticated HTTP request. The credential is attached only at egress, and the agent never sees the secret:
 `vibe vault fetch --auth GITHUB_API.token --url https://api.github.com/user`
@@ -100,6 +107,7 @@ The secret's allowed hosts and auth scheme apply to every field; this attaches o
 
 For tools that require a file, `inject` uses the same selectors and explicit output keys:
 `vibe vault inject --env USERNAME=GITHUB_LOGIN.username --env PASSWORD=GITHUB_LOGIN.password --out login.env --format dotenv`
+`vibe vault inject --env-from MY_APP_ENV --out app.env --format dotenv`
 `vibe vault inject --tag deploy --out deploy.json --format json`
 
 Request approval before a protected `run` with an existing static secret:

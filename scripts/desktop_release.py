@@ -4,13 +4,21 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import errno
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from runpy import run_path
 
@@ -864,9 +872,206 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
     return [directory / name for name in sorted(expected)]
 
 
+_READBACK_MAX_WORKERS = 6
+_READBACK_TIMEOUT_SECONDS = 60.0
+_READBACK_RETRY_BACKOFFS = (2.0, 6.0)
+_READBACK_CHUNK_SIZE = 1024 * 1024
+
+
+class _AssetSizeLimitError(ValueError):
+    """Raised when a streamed remote release asset exceeds its expected byte size."""
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    @staticmethod
+    def _validate_https_url(url: str) -> None:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError("Refusing non-HTTPS release asset redirect")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Validate the raw Location header before HTTPRedirectHandler runs
+        # urljoin(), so relative (/...), protocol-relative (//...), non-HTTPS,
+        # and legacy URI-only redirects are rejected fail-closed.
+        if hasattr(headers, "get_all"):
+            locations = headers.get_all("location") or []
+        else:
+            locations = [v for k, v in headers.items() if k.lower() == "location"]
+        if len(locations) != 1 or not isinstance(locations[0], str):
+            raise ValueError("Refusing non-HTTPS release asset redirect")
+        raw_location = locations[0].strip()
+        if not raw_location or any(ch.isspace() or ord(ch) < 0x20 for ch in raw_location):
+            raise ValueError("Refusing non-HTTPS release asset redirect")
+        self._validate_https_url(raw_location)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._validate_https_url(newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            for header_map in (redirected.headers, redirected.unredirected_hdrs):
+                for key in list(header_map):
+                    if key.lower() == "authorization":
+                        del header_map[key]
+        return redirected
+
+
+def _is_retryable_readback_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500 or exc.code == 618
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(
+        reason,
+        (ConnectionResetError, TimeoutError, http.client.RemoteDisconnected, http.client.IncompleteRead),
+    ) or (isinstance(reason, OSError) and reason.errno in {errno.ECONNRESET, errno.ETIMEDOUT})
+
+
+def _validated_asset_api_url(asset: dict, repo: str) -> str | None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return None
+    owner, name = repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        return None
+    api_url = asset.get("apiUrl")
+    if not isinstance(api_url, str):
+        return None
+    match = re.fullmatch(rf"https://api\.github\.com/repos/{re.escape(repo)}/releases/assets/([1-9][0-9]*)", api_url)
+    if match is None:
+        return None
+    # Reconstruct the canonical API URL from the validated numeric asset ID so
+    # GH_TOKEN is never sent to an unverified host or repository.
+    return f"https://api.github.com/repos/{repo}/releases/assets/{match.group(1)}"
+
+
+def _stream_remote_asset_digest(api_url: str, token: str, *, max_bytes: int) -> tuple[str, int]:
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    total_retries = len(_READBACK_RETRY_BACKOFFS)
+    for attempt in range(total_retries + 1):
+        request = urllib.request.Request(
+            api_url,
+            headers={"Accept": "application/octet-stream", "User-Agent": "avibe-desktop-release/1"},
+        )
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            with opener.open(request, timeout=_READBACK_TIMEOUT_SECONDS) as response:
+                result = hashlib.sha256()
+                total_bytes = 0
+                while block := response.read(min(_READBACK_CHUNK_SIZE, max_bytes - total_bytes + 1)):
+                    total_bytes += len(block)
+                    if total_bytes > max_bytes:
+                        raise _AssetSizeLimitError("Remote desktop asset exceeds expected size")
+                    result.update(block)
+                # http.client.HTTPResponse can return EOF cleanly when a CDN drops
+                # a Content-Length stream early; surface it as a retryable IncompleteRead.
+                remaining = getattr(response, "length", None)
+                if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining > 0:
+                    raise http.client.IncompleteRead(b"", remaining)
+                return result.hexdigest(), total_bytes
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            if not _is_retryable_readback_error(exc) or attempt == total_retries:
+                raise
+            detail = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+            print(f"readback retry {attempt + 1}/{total_retries}: {detail}", file=sys.stderr, flush=True)
+            time.sleep(_READBACK_RETRY_BACKOFFS[attempt])
+    raise AssertionError("unreachable")
+
+
+def _local_digests(paths: list[Path]) -> tuple[dict[Path, str], dict[Path, int]]:
+    sizes = {path: path.stat().st_size for path in paths}
+    if len(paths) <= 1:
+        return {path: digest(path) for path in paths}, sizes
+    with ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
+        digests = dict(zip(paths, pool.map(digest, paths), strict=True))
+    return digests, sizes
+
+
+def _verify_remote_assets(
+    paths: list[Path],
+    *,
+    expected_digests: dict[Path, str],
+    expected_sizes: dict[Path, int],
+    remote_assets: list[dict],
+    tag: str,
+    repo: str,
+    error_prefix: str,
+    temp_prefix: str,
+) -> None:
+    if not paths:
+        return
+    expected_names = {path.name for path in paths}
+    assets_by_name: dict[str, dict] = {}
+    for asset in remote_assets:
+        name = asset.get("name")
+        if name not in expected_names:
+            continue
+        if name in assets_by_name:
+            raise ValueError(f"Duplicate desktop release asset: {name}")
+        assets_by_name[name] = asset
+    for path in paths:
+        asset = assets_by_name.get(path.name)
+        if asset is not None and "state" in asset and asset["state"] != "uploaded":
+            raise ValueError(f"Incomplete desktop release asset state: {path.name}")
+
+    token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    direct_urls = (
+        {path: _validated_asset_api_url(assets_by_name[path.name], repo) for path in paths}
+        if token and all(path.name in assets_by_name for path in paths)
+        else {}
+    )
+    if direct_urls and all(direct_urls.values()):
+        # Schedule largest assets first so multi-hundred-MB installers overlap
+        # while small metadata files drain alongside them.
+        ordered = sorted(paths, key=lambda item: expected_sizes[item], reverse=True)
+        verified_count = 0
+
+        def verify_one(path: Path) -> Path:
+            api_url = direct_urls[path]
+            assert api_url is not None
+            try:
+                actual_digest, actual_size = _stream_remote_asset_digest(
+                    api_url, token, max_bytes=expected_sizes[path],
+                )
+            except _AssetSizeLimitError as exc:
+                raise ValueError(f"{error_prefix}: {path.name}") from exc
+            if actual_size != expected_sizes[path] or actual_digest != expected_digests[path]:
+                raise ValueError(f"{error_prefix}: {path.name}")
+            return path
+
+        with ThreadPoolExecutor(max_workers=min(_READBACK_MAX_WORKERS, len(ordered))) as pool:
+            futures = {pool.submit(verify_one, path): path for path in ordered}
+            try:
+                for future in as_completed(futures):
+                    future.result()
+                    verified_count += 1
+            except Exception:
+                for future in futures:
+                    future.cancel()
+                raise
+        if verified_count != len(paths):
+            raise ValueError(f"Incomplete desktop asset readback: {verified_count}/{len(paths)}")
+        return
+
+    with tempfile.TemporaryDirectory(prefix=temp_prefix) as temporary:
+        for path in paths:
+            subprocess.run([
+                "gh", "release", "download", tag, "--repo", repo,
+                "--pattern", path.name, "--dir", temporary,
+            ], check=True)
+            downloaded = Path(temporary) / path.name
+            if downloaded.stat().st_size != expected_sizes[path] or digest(downloaded) != expected_digests[path]:
+                raise ValueError(f"{error_prefix}: {path.name}")
+
+
 def stage(directory: Path, tag: str, source_sha: str, repo: str, *, updater_enabled: bool = False) -> None:
     """Attach verified desktop bytes to the existing release, without overwriting assets."""
     paths = verify(directory, tag, source_sha, updater_enabled=updater_enabled)
+    # Pin exact local hashes once after verify() so upload + readback verify
+    # against immutable pre-upload digests without running verify() twice.
+    expected_digests, expected_sizes = _local_digests(paths)
     state = _github["get_release"](repo, tag)
     if state is None:
         raise ValueError("Release is missing before desktop finalization")
@@ -874,26 +1079,44 @@ def stage(directory: Path, tag: str, source_sha: str, repo: str, *, updater_enab
         ["gh", "release", "view", tag, "--repo", repo, "--json", "assets"], text=True,
     ))
     existing = {asset["name"] for asset in remote["assets"]}
-    missing = []
-    with tempfile.TemporaryDirectory(prefix="desktop-release-stage-") as temporary:
-        for path in paths:
-            if path.name in existing:
-                subprocess.run([
-                    "gh", "release", "download", tag, "--repo", repo,
-                    "--pattern", path.name, "--dir", temporary,
-                ], check=True)
-                if digest(Path(temporary) / path.name) != digest(path):
-                    raise ValueError(f"Immutable desktop release asset differs: {path.name}")
-            else:
-                missing.append(str(path))
-        if missing:
-            subprocess.run(["gh", "release", "upload", tag, "--repo", repo, *missing], check=True)
-    check_remote(directory, tag, source_sha, repo, complete=True, updater_enabled=updater_enabled)
+    present = [path for path in paths if path.name in existing]
+    missing = [str(path) for path in paths if path.name not in existing]
+    if present:
+        _verify_remote_assets(
+            present,
+            expected_digests=expected_digests,
+            expected_sizes=expected_sizes,
+            remote_assets=remote["assets"],
+            tag=tag,
+            repo=repo,
+            error_prefix="Immutable desktop release asset differs",
+            temp_prefix="desktop-release-stage-",
+        )
+    if missing:
+        subprocess.run(["gh", "release", "upload", tag, "--repo", repo, *missing], check=True)
+    _check_remote_verified(
+        paths,
+        tag,
+        source_sha,
+        repo,
+        complete=True,
+        updater_enabled=updater_enabled,
+        expected_digests=expected_digests,
+        expected_sizes=expected_sizes,
+    )
 
 
-def check_remote(directory: Path, tag: str, source_sha: str, repo: str, *, complete: bool,
-                 updater_enabled: bool = False) -> None:
-    paths = verify(directory, tag, source_sha, updater_enabled=updater_enabled)
+def _check_remote_verified(
+    paths: list[Path],
+    tag: str,
+    source_sha: str,
+    repo: str,
+    *,
+    complete: bool,
+    updater_enabled: bool = False,
+    expected_digests: dict[Path, str] | None = None,
+    expected_sizes: dict[Path, int] | None = None,
+) -> None:
     if updater_enabled:
         if repo != "avibe-bot/avibe":
             raise ValueError("Updater repository mismatch")
@@ -915,13 +1138,32 @@ def check_remote(directory: Path, tag: str, source_sha: str, repo: str, *, compl
     if (complete or not state.draft) and not expected <= names:
         raise ValueError("Missing desktop assets; published tags cannot be retrofitted, cut a new rc")
     if complete:
+        if expected_digests is None or expected_sizes is None:
+            expected_digests, expected_sizes = _local_digests(paths)
         # Read back uploaded bytes before the sole workflow finalizer publishes.
-        with tempfile.TemporaryDirectory(prefix="desktop-release-verify-") as temporary:
-            for path in paths:
-                subprocess.run(["gh", "release", "download", tag, "--repo", repo,
-                                "--pattern", path.name, "--dir", temporary], check=True)
-                if digest(Path(temporary) / path.name) != digest(path):
-                    raise ValueError(f"Uploaded desktop asset differs: {path.name}")
+        _verify_remote_assets(
+            paths,
+            expected_digests=expected_digests,
+            expected_sizes=expected_sizes,
+            remote_assets=remote["assets"],
+            tag=tag,
+            repo=repo,
+            error_prefix="Uploaded desktop asset differs",
+            temp_prefix="desktop-release-verify-",
+        )
+
+
+def check_remote(directory: Path, tag: str, source_sha: str, repo: str, *, complete: bool,
+                 updater_enabled: bool = False) -> None:
+    paths = verify(directory, tag, source_sha, updater_enabled=updater_enabled)
+    _check_remote_verified(
+        paths,
+        tag,
+        source_sha,
+        repo,
+        complete=complete,
+        updater_enabled=updater_enabled,
+    )
 
 
 def main() -> None:

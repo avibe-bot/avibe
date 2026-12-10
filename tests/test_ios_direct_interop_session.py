@@ -175,13 +175,28 @@ for line in sys.stdin:
                 await asyncio.sleep(0.01)
         # The serving task is already in Case.close -> Sidecar.close. Closing
         # the host cancels that task; also cancel Host.close itself twice.
+        close_entered = asyncio.Event()
+        resume_close = asyncio.Event()
+        real_close = supervisor._close
+
+        async def held_close():
+            close_entered.set()
+            await resume_close.wait()
+            await real_close()
+
+        monkeypatch.setattr(supervisor, "_close", held_close)
         closing = asyncio.create_task(supervisor.close())
-        await asyncio.sleep(0.01)
-        closing.cancel()
-        await asyncio.sleep(0.01)
-        closing.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.wait_for(asyncio.shield(closing), 12)
+        try:
+            async with asyncio.timeout(12):
+                await close_entered.wait()
+                closing.cancel()
+                # The first cancellation wakes the shield join before this callback.
+                asyncio.get_running_loop().call_soon(closing.cancel)
+                asyncio.get_running_loop().call_soon(resume_close.set)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(closing)
+        finally:
+            resume_close.set()
         process = cases[0].sidecar.process
         assert process.returncode is not None, "recorded sidecar PID survived cancelled cleanup"
         assert process.returncode == -signal.SIGKILL
@@ -277,11 +292,15 @@ async def test_runner_reaps_residual_group_after_leader_exit(tmp_path, leader_st
         "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)"
     )
     leader_code = f'''
-import pathlib, subprocess, sys, time
+import os, pathlib, subprocess, sys, time
 child = subprocess.Popen([sys.executable, "-c", {child_code!r}, {str(ready)!r}])
 while not pathlib.Path({str(ready)!r}).exists():
     time.sleep(0.01)
-pathlib.Path({str(published)!r}).write_text(str(child.pid))
+# write_text creates the file before it writes: publish the complete file in one step,
+# so a reader that sees the name never sees it empty.
+staging = pathlib.Path({str(published)!r} + ".tmp")
+staging.write_text(str(child.pid))
+os.replace(staging, {str(published)!r})
 if {leader_state!r} == "already_exited":
     sys.exit(0)
 time.sleep(60)

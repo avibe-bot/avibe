@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -203,7 +205,8 @@ def test_reconcile_mirrors_core_before_advertising_a_complete_desktop_stable(mon
         assert bucket.writes == []
         assert written_indexes == []
     else:
-        assert bucket.writes == [*(f"releases/{tag}/{name}" for name in sorted(assets)), mirror.INDEX_KEY]
+        assert bucket.writes[-1] == mirror.INDEX_KEY
+        assert sorted(bucket.writes[:-1]) == [f"releases/{tag}/{name}" for name in sorted(assets)]
         assert [release["tag"] for release in written_indexes[0]["releases"]] == ([tag] if complete else [])
 
 
@@ -396,9 +399,11 @@ def test_sibling_repositories_reconcile_only_their_own_root():
 
 def test_a_failing_repository_does_not_stop_the_others_but_fails_the_run(monkeypatch, capsys):
     reconciled = []
+    lock = threading.Lock()
 
-    def reconcile(repository, bucket, *, keep_prereleases, dry_run):
-        reconciled.append(repository)
+    def reconcile(repository, bucket, *, keep_prereleases, dry_run, workers=mirror.DEFAULT_WORKERS):
+        with lock:
+            reconciled.append(repository)
         if repository == "avibe-bot/askill":
             raise mirror.MirrorError("gh api failed: HTTP 403")
         return 0
@@ -406,7 +411,7 @@ def test_a_failing_repository_does_not_stop_the_others_but_fails_the_run(monkeyp
     monkeypatch.setattr(mirror, "reconcile", reconcile)
 
     assert mirror.main(["--bucket", "avibe", "--endpoint-url", "https://r2.invalid"]) == 1
-    assert reconciled == list(mirror.REPOSITORIES)
+    assert set(reconciled) == set(mirror.REPOSITORIES) and len(reconciled) == len(mirror.REPOSITORIES)
     assert "error: avibe-bot/askill: gh api failed: HTTP 403" in capsys.readouterr().err
 
 
@@ -462,9 +467,9 @@ def test_ripgrep_mirrors_only_the_release_its_runtime_manifest_pins(monkeypatch)
     assert reconcile_ripgrep(monkeypatch, items, bucket) == 0
     tag = manifest["release_tag"]
     archives = sorted(archive["name"] for archive in manifest["archives"].values())
-    assert bucket.writes == [
-        *(f"ripgrep/releases/{tag}/{name}" for name in sorted([*archives, "ripgrep.deb"])),
-        "ripgrep/index/releases.json",
+    assert bucket.writes[-1] == "ripgrep/index/releases.json"
+    assert sorted(bucket.writes[:-1]) == [
+        f"ripgrep/releases/{tag}/{name}" for name in sorted([*archives, "ripgrep.deb"])
     ]
 
 
@@ -676,22 +681,24 @@ def test_latest_installers_are_copied_from_their_verified_source_and_stale_ones_
 
     assert mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=False) == 0
     source = "releases/v1.0.0/Avibe_1.0.0_aarch64-apple-darwin.dmg"
-    assert bucket.writes == [
+    expected_uploads = [
         source,
         "releases/v1.0.0/Avibe_1.0.0_x86_64-apple-darwin.dmg",
         "releases/v1.0.0/Avibe_1.0.0_x86_64-pc-windows-msvc.exe",
+    ]
+    expected_aliases = [
         "latest/Avibe_aarch64-apple-darwin.dmg",
         "latest/Avibe_x86_64-apple-darwin.dmg",
         "latest/Avibe_x86_64-pc-windows-msvc.exe",
-        "index/releases.json",
-        "latest/Avibe_obsolete.exe",
     ]
-    assert [copied for copied, _ in bucket.copies] == [
-        source,
-        "releases/v1.0.0/Avibe_1.0.0_x86_64-apple-darwin.dmg",
-        "releases/v1.0.0/Avibe_1.0.0_x86_64-pc-windows-msvc.exe",
-    ]
-    metadata = bucket.copies[0][1]
+    assert len(bucket.writes) == 8
+    assert sorted(bucket.writes[:3]) == sorted(expected_uploads)
+    assert sorted(bucket.writes[3:6]) == sorted(expected_aliases)
+    assert bucket.writes[6] == "index/releases.json"
+    assert bucket.writes[7] == "latest/Avibe_obsolete.exe"
+    copies_by_source = dict(bucket.copies)
+    assert sorted(copies_by_source) == sorted(expected_uploads)
+    metadata = copies_by_source[source]
     assert metadata["cache_control"] == "public, max-age=60"
     assert metadata["content_disposition"] == 'attachment; filename="Avibe_1.0.0_aarch64-apple-darwin.dmg"'
     assert metadata["sha256"] == hashlib.sha256(b"Avibe_1.0.0_aarch64-apple-darwin.dmg").hexdigest()
@@ -700,6 +707,7 @@ def test_latest_installers_are_copied_from_their_verified_source_and_stale_ones_
 class RecordingBucket:
     def __init__(self, objects, index):
         self._objects, self._index, self.writes, self.copies = objects, index, [], []
+        self._lock = threading.Lock()
 
     def objects(self):
         return dict(self._objects)
@@ -708,17 +716,20 @@ class RecordingBucket:
         return self._index
 
     def put(self, key, path, **metadata):
-        self.writes.append(key)
+        with self._lock:
+            self.writes.append(key)
 
     def copy(self, source, key, **metadata):
-        self.writes.append(key)
-        self.copies.append((source, metadata))
+        with self._lock:
+            self.writes.append(key)
+            self.copies.append((source, metadata))
 
     def sha256(self, key):
         return None
 
     def delete(self, key):
-        self.writes.append(key)
+        with self._lock:
+            self.writes.append(key)
 
 
 @pytest.mark.parametrize("evidence", ["index", "index-only", "metadata"])
@@ -762,12 +773,15 @@ def mirror_cycle(monkeypatch):
             return {key: len(body) for key, body in blobs.items()}
 
         def put(self, key, path, **metadata):
-            super().put(key, path, **metadata)
-            blobs[key], digests[key] = path.read_bytes(), metadata["sha256"]
+            body = path.read_bytes()
+            with self._lock:
+                self.writes.append(key)
+                blobs[key], digests[key] = body, metadata["sha256"]
 
         def delete(self, key):
-            super().delete(key)
-            del blobs[key], digests[key]
+            with self._lock:
+                self.writes.append(key)
+                del blobs[key], digests[key]
 
     bucket = MemoryBucket({}, None)
     bucket.sha256, bucket.read = digests.get, blobs.__getitem__
@@ -985,3 +999,458 @@ def test_the_mirror_never_writes_or_deletes_the_signed_engine_channel_index(monk
         with pytest.raises(mirror.MirrorError, match="another writer"):
             write()
     assert calls == []
+
+
+def test_main_lists_bucket_once_across_all_repositories_and_preserves_root_isolation(monkeypatch):
+    listing_calls = 0
+    listing_lock = threading.Lock()
+    blobs: dict[str, bytes] = {}
+    digests: dict[str, str] = {}
+
+    class MultiRepoBucket:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.writes: list[str] = []
+
+        def objects(self):
+            nonlocal listing_calls
+            with listing_lock:
+                listing_calls += 1
+            return {k: len(v) for k, v in blobs.items()}
+
+        def read(self, key):
+            return blobs[key]
+
+        def sha256(self, key):
+            return digests.get(key)
+
+        def put(self, key, path, **metadata):
+            body = path.read_bytes()
+            with self._lock:
+                self.writes.append(key)
+                blobs[key] = body
+                digests[key] = metadata["sha256"]
+
+        def copy(self, source, key, **metadata):
+            with self._lock:
+                self.writes.append(key)
+                blobs[key] = blobs[source]
+                digests[key] = metadata["sha256"]
+
+        def delete(self, key):
+            with self._lock:
+                self.writes.append(key)
+                del blobs[key], digests[key]
+
+    repo_items = {}
+    for repo in mirror.REPOSITORIES:
+        if repo in mirror.PINNED_BY_MANIFEST:
+            manifest = json.loads(mirror.PINNED_BY_MANIFEST[repo].read_text(encoding="utf-8"))
+            tag = manifest["release_tag"]
+            item = github_release(tag, published_at="2026-07-01T00:00:00Z", assets=(), repository=repo)
+            for archive in manifest["archives"].values():
+                item["assets"].append({
+                    "name": archive["name"],
+                    "size": archive["size"],
+                    "digest": f"sha256:{archive['sha256']}",
+                    "content_type": "application/gzip",
+                    "browser_download_url": archive["url"],
+                })
+            repo_items[repo] = [item]
+        else:
+            repo_items[repo] = [
+                github_release("v1.0.0", published_at="2026-01-01T00:00:00Z", assets=("pkg.tgz",), repository=repo)
+            ]
+
+    bucket = MultiRepoBucket()
+    monkeypatch.setattr(mirror, "Bucket", lambda name, endpoint_url: bucket)
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: repo_items[repo])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {i["tag_name"]: "0" * 40 for i in repo_items[repo]})
+    monkeypatch.setattr(mirror, "download", lambda asset, dest: dest.write_bytes(b"x"))
+
+    assert mirror.main(["--bucket", "avibe", "--endpoint-url", "https://r2.invalid"]) == 0
+    assert listing_calls == 1
+    for repo in mirror.REPOSITORIES:
+        assert mirror.index_key(repo) in blobs
+        index_doc = json.loads(blobs[mirror.index_key(repo)])
+        assert index_doc["repository"] == repo
+        assert len(index_doc["releases"]) == 1
+
+
+def test_reconcile_accepts_prefetched_objects_without_listing_bucket(monkeypatch):
+    item = github_release("v1.0.0", published_at="2026-01-01T00:00:00Z", assets=("a.tgz",))
+
+    class NoListBucket(RecordingBucket):
+        def objects(self):
+            raise AssertionError("bucket.objects() must not be called when objects snapshot is passed")
+
+    bucket = NoListBucket({}, None)
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [item])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v1.0.0": "0" * 40})
+    monkeypatch.setattr(mirror, "download", lambda asset, dest: dest.write_bytes(b"a.tgz"))
+
+    assert mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=False, objects={}) == 0
+    assert bucket.writes == ["releases/v1.0.0/a.tgz", mirror.INDEX_KEY]
+
+
+def test_parallel_reconcile_enforces_strict_phase_barriers_and_cleans_unique_temp_files(monkeypatch):
+    installers = (
+        "Avibe_1.0.0_aarch64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-pc-windows-msvc.exe",
+    )
+    extra_uploads = tuple(f"extra-{i}.tgz" for i in range(6))
+    new_item = github_release("v1.0.0", published_at="2026-01-02T00:00:00Z", assets=(*installers, *extra_uploads))
+    old_assets = tuple(f"old-{i}.tgz" for i in range(6))
+    old_item = github_release("gh-v0.9.0rc1", published_at="2026-01-01T00:00:00Z", prerelease=True, assets=old_assets)
+    (old_release,) = releases(old_item)
+    prior_index = mirror.render_index(REPOSITORY, [old_release])
+
+    pins = {f"releases/v1.0.0/{a['name']}": a["digest"][7:] for a in new_item["assets"] if a["name"].startswith("Avibe_")}
+    retired_bytes = json.dumps(pins).encode()
+    initial_objects = {
+        mirror.INDEX_KEY: len(prior_index),
+        mirror.RETIRED_KEY: len(retired_bytes),
+        "latest/Avibe_stale.exe": 1,
+        **{old_release.key(a): a.size for a in old_release.assets},
+    }
+
+    events: list[tuple[str, str, float, float]] = []
+    event_lock = threading.Lock()
+    seen_temp_paths: list[str] = []
+    temp_dirs: set = set()
+    active_uploads = 0
+    max_active_uploads = 0
+
+    def record(phase: str, key: str, start: float, end: float) -> None:
+        with event_lock:
+            events.append((phase, key, start, end))
+
+    class BarrierBucket:
+        def objects(self):
+            return dict(initial_objects)
+
+        def read(self, key):
+            start = time.monotonic()
+            time.sleep(0.01)
+            end = time.monotonic()
+            record("preflight", key, start, end)
+            return prior_index if key == mirror.INDEX_KEY else retired_bytes
+
+        def sha256(self, key):
+            start = time.monotonic()
+            time.sleep(0.01)
+            end = time.monotonic()
+            record("preflight", key, start, end)
+            return None
+
+        def put(self, key, path, **metadata):
+            nonlocal active_uploads, max_active_uploads
+            start = time.monotonic()
+            assert path.exists()
+            if key == mirror.RETIRED_KEY:
+                phase = "retire"
+            elif key == mirror.INDEX_KEY:
+                phase = "index"
+            else:
+                phase = "upload"
+                with event_lock:
+                    seen_temp_paths.append(str(path))
+                    temp_dirs.add(path.parent)
+                    active_uploads += 1
+                    max_active_uploads = max(max_active_uploads, active_uploads)
+            try:
+                time.sleep(0.02 if phase == "upload" else 0.01)
+            finally:
+                if phase == "upload":
+                    with event_lock:
+                        active_uploads -= 1
+            record(phase, key, start, time.monotonic())
+
+        def copy(self, source, key, **metadata):
+            start = time.monotonic()
+            time.sleep(0.015)
+            record("alias", key, start, time.monotonic())
+
+        def delete(self, key):
+            start = time.monotonic()
+            time.sleep(0.01)
+            record("delete", key, start, time.monotonic())
+
+    def fake_download(asset, destination):
+        destination.write_bytes(asset.name.encode())
+
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [new_item])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v1.0.0": "0" * 40})
+    monkeypatch.setattr(mirror, "download", fake_download)
+
+    assert mirror.reconcile(REPOSITORY, BarrierBucket(), keep_prereleases=20, dry_run=False, workers=4) == 0
+
+    by_phase = {p: [e for e in events if e[0] == p] for p in ("preflight", "upload", "alias", "retire", "index", "delete")}
+    assert len(by_phase["upload"]) == 9
+    assert len(by_phase["alias"]) == 3
+    assert len(by_phase["retire"]) == 1
+    assert len(by_phase["index"]) == 1
+    assert len(by_phase["delete"]) == 7
+
+    # Strict phase barriers: every earlier phase ends before the next phase starts.
+    assert max(e[3] for e in by_phase["preflight"]) <= min(e[2] for e in by_phase["upload"])
+    assert max(e[3] for e in by_phase["upload"]) <= min(e[2] for e in by_phase["alias"])
+    assert max(e[3] for e in by_phase["alias"]) <= min(e[2] for e in by_phase["retire"])
+    assert max(e[3] for e in by_phase["retire"]) <= min(e[2] for e in by_phase["index"])
+    assert max(e[3] for e in by_phase["index"]) <= min(e[2] for e in by_phase["delete"])
+
+    # Concurrency actually ran, stayed bounded by workers=4, used unique temp paths, and cleaned them up.
+    assert 2 <= max_active_uploads <= 4
+    assert len(seen_temp_paths) == len(set(seen_temp_paths)) == 9
+    assert all(not mirror.Path(p).exists() for p in seen_temp_paths)
+    assert all(not d.exists() for d in temp_dirs)
+
+
+def test_phase2_upload_failure_aborts_before_aliases_index_or_deletions_and_cleans_temp_files(monkeypatch):
+    installers = (
+        "Avibe_1.0.0_aarch64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-pc-windows-msvc.exe",
+    )
+    item = github_release("v1.0.0", published_at="2026-01-02T00:00:00Z", assets=(*installers, "bad.tgz", "ok.tgz"))
+    old_item = github_release("gh-v0.9.0rc1", published_at="2026-01-01T00:00:00Z", prerelease=True, assets=("old.tgz",))
+    (old_release,) = releases(old_item)
+    prior_index = mirror.render_index(REPOSITORY, [old_release])
+    pins = {f"releases/v1.0.0/{a['name']}": a["digest"][7:] for a in item["assets"] if a["name"].startswith("Avibe_")}
+    retired_bytes = json.dumps(pins).encode()
+    objects = {
+        mirror.INDEX_KEY: len(prior_index),
+        mirror.RETIRED_KEY: len(retired_bytes),
+        old_release.key(old_release.assets[0]): old_release.assets[0].size,
+    }
+    bucket = RecordingBucket(objects, prior_index)
+    bucket.read = lambda key: prior_index if key == mirror.INDEX_KEY else retired_bytes
+    seen_paths: list = []
+    path_lock = threading.Lock()
+
+    def failing_download(asset, destination):
+        with path_lock:
+            seen_paths.append(destination)
+        destination.write_bytes(asset.name.encode())
+        if asset.name == "bad.tgz":
+            raise mirror.MirrorError("downloaded bytes do not match GitHub's digest")
+
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [item])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v1.0.0": "0" * 40})
+    monkeypatch.setattr(mirror, "download", failing_download)
+
+    with pytest.raises(mirror.MirrorError, match="do not match"):
+        mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=False, workers=4)
+
+    # No aliases, no retired/index write, no deletions may run after an upload error.
+    assert not any(w.startswith("latest/") for w in bucket.writes)
+    assert mirror.RETIRED_KEY not in bucket.writes
+    assert mirror.INDEX_KEY not in bucket.writes
+    assert old_release.key(old_release.assets[0]) not in bucket.writes
+    assert all(not p.exists() for p in seen_paths)
+
+
+def test_phase3_alias_failure_aborts_before_retire_index_or_deletions(monkeypatch):
+    installers = (
+        "Avibe_1.0.0_aarch64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-pc-windows-msvc.exe",
+    )
+    item = github_release("v1.0.0", published_at="2026-01-02T00:00:00Z", assets=installers)
+    old_item = github_release("gh-v0.9.0rc1", published_at="2026-01-01T00:00:00Z", prerelease=True, assets=("old.tgz",))
+    (old_release,) = releases(old_item)
+    prior_index = mirror.render_index(REPOSITORY, [old_release])
+    pins = {f"releases/v1.0.0/{a['name']}": a["digest"][7:] for a in item["assets"]}
+    retired_bytes = json.dumps(pins).encode()
+    objects = {
+        mirror.INDEX_KEY: len(prior_index),
+        mirror.RETIRED_KEY: len(retired_bytes),
+        old_release.key(old_release.assets[0]): old_release.assets[0].size,
+    }
+
+    class FailingCopyBucket(RecordingBucket):
+        def read(self, key):
+            return prior_index if key == mirror.INDEX_KEY else retired_bytes
+
+        def copy(self, source, key, **metadata):
+            if key.endswith(".exe"):
+                raise mirror.MirrorError("copy-object failed: HTTP 500")
+            super().copy(source, key, **metadata)
+
+    bucket = FailingCopyBucket(objects, prior_index)
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [item])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v1.0.0": "0" * 40})
+    monkeypatch.setattr(mirror, "download", lambda asset, dest: dest.write_bytes(b""))
+
+    with pytest.raises(mirror.MirrorError, match="copy-object failed"):
+        mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=False, workers=4)
+
+    assert mirror.RETIRED_KEY not in bucket.writes
+    assert mirror.INDEX_KEY not in bucket.writes
+    assert old_release.key(old_release.assets[0]) not in bucket.writes
+
+
+def test_phase1_concurrent_preflight_head_failure_aborts_with_zero_writes(monkeypatch):
+    # One unindexed existing object (valid digest) + one unindexed retiring object (invalid digest)
+    # plus a new asset waiting to upload: Phase 1 must fail closed with zero downloads or writes.
+    new_item = github_release("v3.2.7", published_at="2026-01-02T00:00:00Z", assets=("existing.tgz", "new.tgz"))
+    (new_release,) = releases(new_item)
+    existing_asset = next(a for a in new_release.assets if a.name == "existing.tgz")
+    objects = {
+        new_release.key(existing_asset): existing_asset.size,
+        "releases/gh-v3.2.6rc1/orphan.tgz": 10,
+    }
+    bucket = RecordingBucket(objects, None)
+    bucket.sha256 = lambda key: existing_asset.sha256 if key == new_release.key(existing_asset) else "not-hex"
+    downloaded = []
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: [new_item])
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {"v3.2.7": "0" * 40})
+    monkeypatch.setattr(mirror, "download", lambda asset, dest: downloaded.append(asset.name))
+
+    with pytest.raises(mirror.MirrorError, match="MissingOrInvalidMirrorDigest: releases/gh-v3.2.6rc1/orphan.tgz"):
+        mirror.reconcile(REPOSITORY, bucket, keep_prereleases=20, dry_run=False, workers=4)
+
+    assert downloaded == []
+    assert bucket.writes == []
+
+
+def test_workers_one_fallback_is_deterministic_and_invalid_workers_rejected(monkeypatch):
+    with pytest.raises(SystemExit) as exc_info:
+        mirror.main(["--bucket", "avibe", "--endpoint-url", "https://r2.invalid", "--workers", "0"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(ValueError, match="workers must be >= 1"):
+        mirror.reconcile(REPOSITORY, RecordingBucket({}, None), keep_prereleases=20, dry_run=True, workers=0)
+
+    seen = []
+
+    def fake_reconcile(repository, bucket, *, keep_prereleases, dry_run, workers=mirror.DEFAULT_WORKERS):
+        seen.append((repository, workers))
+        return 0
+
+    monkeypatch.setattr(mirror, "reconcile", fake_reconcile)
+    # Duplicate --repository arguments are deduplicated so a root never races itself.
+    assert mirror.main([
+        "--repository", REPOSITORY, "--repository", REPOSITORY, "--repository", "avibe-bot/askill",
+        "--bucket", "avibe", "--endpoint-url", "https://r2.invalid", "--workers", "1",
+    ]) == 0
+    assert seen == [(REPOSITORY, 1), ("avibe-bot/askill", 1)]
+
+
+def test_parallel_mirror_achieves_major_speedup_with_bounded_concurrency(monkeypatch):
+    """Simulate the rc11 workload (6 repos, 10 uploads + 25 deletions) to verify speedup & cap."""
+    upload_names = tuple(f"asset-{i:02d}.tgz" for i in range(10))
+    delete_names = tuple(f"old-{i:02d}.tgz" for i in range(25))
+    avibe_new = github_release("gh-v3.2.12rc11", published_at="2026-12-09T00:00:00Z", prerelease=True, assets=upload_names)
+    avibe_old = github_release("gh-v3.2.12rc1", published_at="2026-11-01T00:00:00Z", prerelease=True, assets=delete_names)
+    (old_rel,) = releases(avibe_old)
+    old_index = mirror.render_index(REPOSITORY, [old_rel])
+
+    repo_items = {REPOSITORY: [avibe_new]}
+    for repo in mirror.REPOSITORIES:
+        if repo == REPOSITORY:
+            continue
+        if repo in mirror.PINNED_BY_MANIFEST:
+            manifest = json.loads(mirror.PINNED_BY_MANIFEST[repo].read_text(encoding="utf-8"))
+            tag = manifest["release_tag"]
+            item = github_release(tag, published_at="2026-07-01T00:00:00Z", assets=(), repository=repo)
+            for archive in manifest["archives"].values():
+                item["assets"].append({
+                    "name": archive["name"],
+                    "size": archive["size"],
+                    "digest": f"sha256:{archive['sha256']}",
+                    "content_type": "application/gzip",
+                    "browser_download_url": archive["url"],
+                })
+            repo_items[repo] = [item]
+        else:
+            repo_items[repo] = [
+                github_release("v1.0.0", published_at="2026-01-01T00:00:00Z", assets=("pkg.tgz",), repository=repo)
+            ]
+
+    def run_workload(workers: int) -> tuple[float, int, int]:
+        inflight = 0
+        max_inflight = 0
+        list_calls = 0
+        lock = threading.Lock()
+        blobs: dict[str, bytes] = {mirror.INDEX_KEY: old_index}
+        digests: dict[str, str] = {}
+        for asset in old_rel.assets:
+            blobs[old_rel.key(asset)] = b"x" * asset.size
+            digests[old_rel.key(asset)] = asset.sha256
+        for repo, items in repo_items.items():
+            if repo == REPOSITORY:
+                continue
+            (rel,) = releases(*items, repository=repo)
+            blobs[mirror.index_key(repo)] = mirror.render_index(repo, [rel])
+            for asset in rel.assets:
+                blobs[rel.key(asset)] = b"x" * asset.size
+                digests[rel.key(asset)] = asset.sha256
+
+        def timed_io(delay: float) -> None:
+            nonlocal inflight, max_inflight
+            with lock:
+                inflight += 1
+                max_inflight = max(max_inflight, inflight)
+            try:
+                time.sleep(delay)
+            finally:
+                with lock:
+                    inflight -= 1
+
+        class TimedBucket:
+            def objects(self):
+                nonlocal list_calls
+                with lock:
+                    list_calls += 1
+                timed_io(0.015)
+                return {k: len(v) for k, v in blobs.items()}
+
+            def read(self, key):
+                timed_io(0.01)
+                return blobs[key]
+
+            def sha256(self, key):
+                timed_io(0.01)
+                return digests.get(key)
+
+            def put(self, key, path, **metadata):
+                timed_io(0.02 if "/releases/" in key or key.startswith("releases/") else 0.01)
+                body = path.read_bytes()
+                with lock:
+                    blobs[key] = body
+                    digests[key] = metadata["sha256"]
+
+            def copy(self, source, key, **metadata):
+                timed_io(0.01)
+
+            def delete(self, key):
+                timed_io(0.01)
+                with lock:
+                    del blobs[key]
+
+        monkeypatch.setattr(mirror, "Bucket", lambda name, endpoint_url: TimedBucket())
+        monkeypatch.setattr(mirror, "github_releases", lambda repo: (timed_io(0.015), repo_items[repo])[1])
+        monkeypatch.setattr(
+            mirror, "tag_commits",
+            lambda repo: (timed_io(0.01), {i["tag_name"]: "0" * 40 for i in repo_items[repo]})[1],
+        )
+        monkeypatch.setattr(mirror, "download", lambda asset, dest: dest.write_bytes(b"x"))
+
+        t0 = time.monotonic()
+        rc = mirror.main([
+            "--bucket", "avibe", "--endpoint-url", "https://r2.invalid", "--workers", str(workers),
+        ])
+        elapsed = time.monotonic() - t0
+        assert rc == 0
+        return elapsed, max_inflight, list_calls
+
+    serial_elapsed, serial_max, serial_lists = run_workload(workers=1)
+    parallel_elapsed, parallel_max, parallel_lists = run_workload(workers=8)
+
+    assert serial_max == 1
+    assert serial_lists == 1
+    assert parallel_lists == 1
+    assert 2 <= parallel_max <= 8
+    assert parallel_elapsed < serial_elapsed / 3.0

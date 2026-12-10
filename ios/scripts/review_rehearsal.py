@@ -47,26 +47,83 @@ ISSUE_CALLSITES = (
     "page_classify", "loading", "awaiting", "consent_recheck", "wrapper", "row_tap", "composer_query", "nav_query", "other",
 )
 READ_ONLY_CALLSITES = {"page_classify", "loading", "awaiting", "composer_query", "nav_query"}
+ISSUE_KIND = rb"assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type"
+ISSUE_CLASS = rb"snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|keyboard_focus|assertion_text|unrecognized"
+ISSUE_RAW = rb" issue_raw_type=([0-9]|1[0-5]|other) issue_raw_value=(none|0|[1-9][0-9]{0,3})"
+STEP_NAME = b"|".join(step.encode("ascii") for step in STEPS)
+FIRST_ISSUE = (rb" issue_first_step=(" + STEP_NAME + rb"|between_steps|unknown)"
+               rb" issue_first_phase=(row_lookup|tap|landing_probe|step_finalize|step_body|between_steps|unknown)")
+POST_TAP = rb" row_tap_returned=(true|false) post_tap_nav=(left_list|still_list|unknown)"
+SEND_FIELDS = (
+    "source", "sheet_visible", "chat_back", "composer_empty", "marker_static", "create_failed", "first_unmet", "send_trace",
+)
+COMPOSER_FIELDS = (
+    "value_state", "placeholder_state", "equals_ax_placeholder", "matches_known_chat_placeholder",
+    "equals_draft", "value_contains_marker", "composer_len", "value_whitespace_only", "value_len_exact", "composer_match_kind",
+)
+SEND_GATE = rb"sheet_open|create_failed|chat_back|composer_cleared|marker|unknown"
+SEND_TRACE_GATE = rb"(?:" + SEND_GATE + rb"|ready)"
+SEND_TRI = rb"(true|false|unknown)"
+SEND_DIAGNOSTICS = (
+    rb" source=(wait|probe) sheet_visible=(true|false|unknown) chat_back=(true|false|unknown)"
+    rb" composer_empty=(true|false|unknown) marker_static=([0-9]|unknown) create_failed=(true|false|unknown)"
+    rb" first_unmet=(" + SEND_GATE + rb") send_trace=(5:" + SEND_TRACE_GATE
+    + rb",15:" + SEND_TRACE_GATE + rb",30:" + SEND_TRACE_GATE + rb")"
+    rb"(?: value_state=(nil|empty|text|non_text|unknown) placeholder_state=(absent|present|unknown)"
+    rb" equals_ax_placeholder=" + SEND_TRI + rb" matches_known_chat_placeholder=" + SEND_TRI
+    + rb" equals_draft=" + SEND_TRI + rb" value_contains_marker=" + SEND_TRI
+    + rb" composer_len=(0|1-9|10-39|40\+|unknown)"
+    + rb" value_whitespace_only=" + SEND_TRI + rb" value_len_exact=(0|1|2|3|4\+|unknown)"
+    rb"(?: composer_match_kind=(text_view|text_field|none|ambiguous))?)?"
+)
+CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
+CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
+CONVERSATION_DIMENSIONS = ("window_w", "window_h", "web_w", "web_h")
+CONVERSATION_FRAMES = ("inbox_frame", "workbench_frame", "new1_frame", "new2_frame")
+CONVERSATION_FIELDS = (
+    *CONVERSATION_COUNTS, "lookup_path", "center_tapped", "sheet_title_seen", "sheet_error_seen", "no_project_seen",
+    "last_unmet", "plus_tap_returned", "sheet_ready", "back_tapped_first", "landing_by",
+    *CONVERSATION_WINDOW_COUNTS, *CONVERSATION_DIMENSIONS, *CONVERSATION_FRAMES,
+)
+CONVERSATION_COUNT = rb"(unknown|[0-9])"
+BOUNDED_GEOMETRY_INTEGER = rb"(?:0|[1-9][0-9]{0,2})"
+GEOMETRY_DIMENSION = rb"(unknown|" + BOUNDED_GEOMETRY_INTEGER + rb")"
+GEOMETRY_FRAME = rb"(unknown|" + rb",".join((BOUNDED_GEOMETRY_INTEGER,) * 4) + rb")"
 LINE = re.compile(
-    rb"\[rehearsal\] step=(" + b"|".join(step.encode("ascii") for step in STEPS)
+    rb"\[rehearsal\] step=(" + STEP_NAME
     + rb") result=(passed|passed_with_issue|failed|skipped) ms=(0|[1-9][0-9]{0,5}) "
     rb"detail=(ok|config|not_hittable|not_signed_in|password_field_not_focused|not_found|wrong_landing|no_bubble|no_reply|"
     rb"no_echo|ax_unread|new_conversation_unavailable|unavailable|consent_state_unproven|consent_granted|"
     rb"after_failure|test_issue)"
     rb"(?: issue_phase=(none|row_lookup|tap|landing_probe|step_finalize)"
-    rb" issue_type=(assertion|thrown|system|uncaught|unmatched_expected|performance|unknown_type|none)"
-    rb"(?: issue_class=(snapshot_timeout|main_window|ax_cannot_complete|no_match|not_hittable|app_not_running|"
-    rb"keyboard_focus|assertion_text|unrecognized)"
+    rb" issue_type=(" + ISSUE_KIND + rb"|none)"
+    rb"(?: issue_class=(" + ISSUE_CLASS + rb")"
     rb" issue_line=(absent|[1-9][0-9]{0,4}) issue_in_test_file=(true|false|unknown)"
-    rb" issue_raw_type=([0-9]|1[0-5]|other) issue_callsite=(" + b"|".join(site.encode("ascii") for site in ISSUE_CALLSITES)
-    + rb"))?"
+    + ISSUE_RAW + rb" issue_callsite=(" + b"|".join(site.encode("ascii") for site in ISSUE_CALLSITES) + rb")"
+    + FIRST_ISSUE + rb")?"
     rb" ax_issues=(0|[1-9][0-9]?)"
-    rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)(?: landing_reads=([1-3]))?)?"
+    rb" consent_tapped=(true|false) consent_outcome=(passed|not_passed|not_shown)" + POST_TAP
+    + rb"(?: landing_reads=([1-3]))?)?"
+    rb"(?: issue_type=(" + ISSUE_KIND + rb") issue_class=(" + ISSUE_CLASS + rb")" + ISSUE_RAW + FIRST_ISSUE + rb")?"
     rb"(?: landing=(workbench|workbench_member|sign_in_page|welcome_or_list|consent_page|other|unread)"
     rb"(?: account_signed_in=(true|false|unknown))?(?: observation=(valid|ax_issue)"
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
-    rb"(?: agent_bubble=(true|false|unknown))?(?: issues_before=([1-9][0-9]?))?"
+    rb"(?: agent_bubble=(true|false|unknown))?"
+    rb"(?:" + rb"".join(b" " + key.encode("ascii") + b"=" + CONVERSATION_COUNT for key in CONVERSATION_COUNTS)
+    + rb" lookup_path=(name|semantic_nav|row_geometry|coordinate|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
+    rb" sheet_error_seen=(true|false) no_project_seen=(true|false)"
+    rb" last_unmet=(no_project|invalid_window|web_frame_invalid|no_geometry_match|ambiguous|not_hittable|anchor_missing|tap_not_returned|"
+    rb"sheet_title|sheet_not_opened|sheet_error|composer_not_ready|send_not_disabled|send_elsewhere|none)"
+    rb" plus_tap_returned=(true|false|unknown) sheet_ready=(true|false|unknown)"
+    rb" back_tapped_first=(true|false) landing_by=(tabbar|composer|unknown)"
+    + rb"".join(b" " + key.encode("ascii") + b"=" + CONVERSATION_COUNT for key in CONVERSATION_WINDOW_COUNTS)
+    + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_DIMENSION for key in CONVERSATION_DIMENSIONS)
+    + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_FRAME for key in CONVERSATION_FRAMES)
+    + rb")?"
+    + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
+    rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
+    rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
 VOICE_LINE = re.compile(
@@ -77,15 +134,14 @@ VOICE_LINE = re.compile(
     rb"words_mismatch|internal)"
 )
 LINE_LIMIT = 256
-# Longest legal failed landing_probe: the previous 575-byte row plus 97 bytes
-# for the four issue fields (including spaces). Continuation and later rows are shorter.
-STEP_LINE_LIMIT = 672
+# Failed open_instance carries the full fingerprint, strict issue and tap evidence.
+STEP_LINE_LIMIT = 802
 MAX_LOG = 32 * 1024 * 1024
 SCAN_CLEAN_LINE = b"[rehearsal] password_in_public_output=false\n"
 SIMULATOR_CLEARED = b"SIMULATOR_ID=\n"
 # The shell emits this fixed sequence after cleanup. No path or diagnostic text
 # from cleanup is ever appended to the scanned report.
-CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_delete", "github_env",
+CLEANUP_TOKENS = ("simulator_terminate", "simulator_uninstall", "simulator_shutdown", "simulator_erase", "github_env",
                   "evidence_remove", "evidence_remains")
 VOICE_OUTPUT_ERROR = PREFIX + b"voice_delivery=github_output"
 PUBLIC_REPORT_LIMIT = 16 * 1024  # Must match the shell's bounded read, including its overflow sentinel.
@@ -202,6 +258,118 @@ def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
     return kinds == [kind for kind in allowed if kind in kinds]
 
 
+CONVERSATION_BEFORE_TAP = {
+    "no_project", "invalid_window", "web_frame_invalid", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "none",
+}
+
+
+def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
+    (nav, inbox, workbench, new_in_bar, new_total, lookup, tapped, title, error, no_project, unmet, returned, ready, _, landing_by,
+     windows, valid_windows, window_w, window_h, web_w, web_h, *frames) = fields
+    has_window = window_w != "unknown"
+    has_web = web_w != "unknown"
+    if has_window != (window_h != "unknown") or has_web != (web_h != "unknown"):
+        return False
+    if (windows == "unknown") != (valid_windows == "unknown"):
+        return False
+    if windows != "unknown" and int(valid_windows) > int(windows):
+        return False
+    if not (has_window or has_web) and any(frame != "unknown" for frame in frames):
+        return False
+    if unmet in {"invalid_window", "web_frame_invalid"} and has_web:
+        return False
+    if unmet == "invalid_window" and has_window:
+        return False
+    if lookup == "name" and (
+        new_in_bar != "1" or (nav, inbox, workbench, new_total, windows, valid_windows) != ("unknown",) * 6 or has_window or has_web
+    ):
+        return False
+    if prior_landing and landing_by != {"workbench": "composer", "workbench_member": "tabbar"}.get(prior_landing, "unknown"):
+        return False
+    if (no_project == "true") != (unmet == "no_project"):
+        return False
+    if tapped == "false":
+        return (lookup, returned, ready, title, error) == ("none", "unknown", "unknown", "false", "false") and unmet in CONVERSATION_BEFORE_TAP
+    if lookup == "none" or (lookup != "coordinate" and new_in_bar in {"0", "unknown"}):
+        return False
+    if lookup == "coordinate" and landing_by not in {"composer", "tabbar"}:
+        return False
+    if returned == "false":
+        return (ready, unmet, title, error) == ("unknown", "tap_not_returned", "false", "false")
+    if returned != "true":
+        return False
+    if ready == "unknown":
+        return (unmet, title, error) == ("none", "false", "false")
+    if ready != "false":
+        return False
+    if unmet == "sheet_not_opened":
+        return lookup == "coordinate" and title == "false" and error == "false"
+    if no_project == "true":
+        return True
+    if error == "true":
+        return unmet == "sheet_error"
+    if title == "false":
+        return lookup != "coordinate" and unmet == "sheet_title"
+    return unmet in {"composer_not_ready", "send_not_disabled", "send_elsewhere"}
+
+
+def valid_issue_source(raw_type: str, raw_value: str, first_step: str, first_phase: str, current_step: str) -> bool:
+    legacy = raw_value if raw_value != "none" and int(raw_value) <= 15 else "other"
+    if raw_type != legacy:
+        return False
+    if first_step in {"between_steps", "unknown"}:
+        return first_step == first_phase
+    if first_phase in {"between_steps", "unknown"} or STEPS.index(first_step) > STEPS.index(current_step):
+        return False
+    if first_step == "open_instance":
+        return first_phase in {"row_lookup", "tap", "landing_probe", "step_finalize"}
+    return first_phase == "step_body"
+
+
+def valid_send_fields(fields: list[str]) -> bool:
+    source, sheet, back, empty, count, create_failed, first_unmet, trace = fields
+    final_trace = trace.rsplit(":", 1)[1]
+    if source == "wait":
+        # The decision poll short-circuits on a positive create-failed label;
+        # it did not read the other four fields or a +30s probe.
+        return (create_failed, first_unmet, final_trace) == ("true", "create_failed", "unknown") and all(
+            field == "unknown" for field in (sheet, back, empty, count)
+        )
+    # Derive only the first gate positively known to be unmet. An unread
+    # earlier gate must not promote a later one to "first".
+    expected = "ready"
+    for value, failed_value, gate in (
+        (create_failed, "true", "create_failed"), (sheet, "true", "sheet_open"),
+        (back, "false", "chat_back"), (empty, "false", "composer_cleared"), (count, "0", "marker"),
+    ):
+        if value in ("unknown", failed_value):
+            expected = "unknown" if value == "unknown" else gate
+            break
+    # The timeout probe and the final snapshot are the same sample. Even a
+    # ready sample here is diagnostic only; the decision wait already failed.
+    return final_trace == expected and first_unmet == ("unknown" if expected == "ready" else expected)
+
+
+def valid_composer_fields(fields: list[str]) -> bool:
+    state, placeholder, ax_equal, known, draft, marker, length, whitespace, exact_len, _kind = fields
+    if state not in {"empty", "text"}:
+        return (ax_equal, known, draft, marker, length, whitespace, exact_len) == ("unknown",) * 7
+    if placeholder == "present":
+        if ax_equal not in {"true", "false"} or (state == "empty" and ax_equal == "true"):
+            return False
+    elif ax_equal != "unknown":
+        return False
+    if state == "empty":
+        return (known, draft, marker, length, whitespace, exact_len) == ("false", "false", "false", "0", "true", "0")
+    if whitespace == "unknown" or "unknown" in (known, draft, marker):
+        return False
+    if whitespace == "true" and (known, draft, marker) != ("false", "false", "false"):
+        return False
+    return (length == "1-9" and exact_len in {"1", "2", "3", "4+"}) or (
+        length in {"10-39", "40+"} and exact_len == "4+"
+    )
+
+
 def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
@@ -210,6 +378,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
     last_index = -1
     failed = False
     continued = False
+    prior_landing = ""
     last_issues = 0
     for raw, reason in private_records(stream, STEP_LINE_LIMIT, prefix=PREFIX[:-1]):
         if reason or not raw.startswith(PREFIX):
@@ -220,13 +389,21 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             note_withheld(withheld, "alphabet")
             continue
         (step, result, ms, detail, phase, kind, issue_class, issue_line, issue_in_test_file, issue_raw_type,
-         issue_callsite, ax_issues, tapped, consent, reads, landing, account, observation, *tail) = (
+         issue_raw_value, issue_callsite, first_step, first_phase, ax_issues, tapped, consent, row_returned, post_tap,
+         reads, other_kind, other_class, other_raw_type, other_raw_value, other_first_step, other_first_phase,
+         landing, account, observation, *tail) = (
             (field or b"").decode("ascii") for field in match.groups()
         )
-        *page, agent_bubble, issues_before = tail
+        page = tail[:len(PAGE_FIELDS)]
+        agent_bubble, *diagnostics, empty_by, issues_before = tail[len(PAGE_FIELDS):]
+        conversation = diagnostics[:len(CONVERSATION_FIELDS)]
+        send_start = len(CONVERSATION_FIELDS)
+        composer_start = send_start + len(SEND_FIELDS)
+        send = diagnostics[send_start:composer_start]
+        composer = diagnostics[composer_start:]
         index = STEPS.index(step)
-        if len(page) != len(PAGE_FIELDS) or index <= last_index:
-            note_withheld(withheld, "other" if len(page) != len(PAGE_FIELDS) else "consistency")
+        if index <= last_index:
+            note_withheld(withheld, "consistency")
             continue
         if failed:
             valid = (result, detail) == ("skipped", "after_failure")
@@ -245,16 +422,47 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         if step == "open_instance" and result != "skipped":
             valid = valid and valid_open_fields(result, detail, phase, kind, issue_class, ax_issues, tapped, consent,
                                                 reads, landing, account, observation, issue_callsite)
+            valid = valid and not other_kind
+            if issue_raw_value:
+                valid = valid and valid_issue_source(issue_raw_type, issue_raw_value, first_step, first_phase, step)
+            if result in {"passed", "passed_with_issue"}:
+                valid = valid and (row_returned, post_tap) == ("true", "left_list")
+            if row_returned == "false":
+                valid = valid and post_tap == "unknown"
+            if phase == "row_lookup" or detail == "not_hittable":
+                valid = valid and row_returned == "false"
             if page[0]:
                 valid = (valid and result == "failed" and ordered_kinds(page[0], BAR_KINDS)
                          and ordered_kinds(page[1], NAV_KINDS))
         else:
-            valid = valid and not (phase or landing)  # The regex nests all other fields under these two.
+            valid = valid and not (phase or landing)  # The regex nests other open-instance fields under these two.
+            needs_issue = (result, detail) == ("failed", "test_issue") and step != "open_instance"
+            valid = valid and bool(other_kind) == needs_issue
+            if other_kind:
+                valid = valid and valid_issue_source(other_raw_type, other_raw_value, other_first_step, other_first_phase, step)
         if step == "agent_reply" and result != "skipped":
             expected_bubble = {"no_reply": "false", "no_echo": "true", "ax_unread": "unknown"}.get(detail)
             valid = valid and bool(agent_bubble) and (expected_bubble is None or agent_bubble == expected_bubble)
         else:
             valid = valid and not agent_bubble
+        needs_conversation = (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable")
+        valid = valid and bool(conversation[0]) == needs_conversation
+        if needs_conversation:
+            valid = valid and valid_conversation_fields(conversation, prior_landing)
+        needs_send = (step, result, detail) == ("send_message", "failed", "no_bubble")
+        valid = valid and bool(send[0]) == needs_send
+        if needs_send:
+            valid = valid and valid_send_fields(send)
+            needs_composer = send[0] == "probe" and send[6] == "composer_cleared"
+            valid = valid and bool(composer[0]) == needs_composer
+            if needs_composer:
+                valid = valid and valid_composer_fields(composer)
+        valid = valid and bool(empty_by) == (step == "send_message")
+        if step == "send_message":
+            if result == "passed":
+                valid = valid and empty_by in {"nil", "empty", "placeholder", "whitespace"}
+            elif not needs_send or send[0] == "wait":
+                valid = valid and empty_by == "unknown"
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -267,6 +475,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             note_withheld(withheld, "consistency")
             continue
         continued |= result == "passed_with_issue"
+        if step == "open_instance" and result in ("passed", "passed_with_issue"):
+            prior_landing = landing
         last_issues = count
         failed |= result == "failed" or detail == "after_failure"
         last_index = index
@@ -274,11 +484,17 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             f" {key}={value}" for key, value in (
                 ("issue_phase", phase), ("issue_type", kind), ("issue_class", issue_class),
                 ("issue_line", issue_line), ("issue_in_test_file", issue_in_test_file), ("issue_raw_type", issue_raw_type),
-                ("issue_callsite", issue_callsite), ("ax_issues", ax_issues),
+                ("issue_raw_value", issue_raw_value), ("issue_callsite", issue_callsite),
+                ("issue_first_step", first_step), ("issue_first_phase", first_phase), ("ax_issues", ax_issues),
                 ("consent_tapped", tapped), ("consent_outcome", consent),
-                ("landing_reads", reads), ("landing", landing), ("account_signed_in", account), ("observation", observation),
+                ("row_tap_returned", row_returned), ("post_tap_nav", post_tap), ("landing_reads", reads),
+                ("issue_type", other_kind), ("issue_class", other_class), ("issue_raw_type", other_raw_type),
+                ("issue_raw_value", other_raw_value), ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
+                ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
-                ("agent_bubble", agent_bubble), ("issues_before", issues_before),
+                ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
+                *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
+                ("composer_empty_by", empty_by), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
@@ -380,15 +596,40 @@ def missing_ui_lifecycle(directory: Path, xcode_wait: str) -> str:
             f" app_launch_returned={launched} xcresult_readable={readable} xcode_wait={xcode_wait}\n")
 
 
-def render_report(directory: Path, preflight: str, status: str, xcode_wait: str | None = None) -> bytes:
+DEVICES = frozenset({"iphone-18-pro-max", "iphone-17e", "ipad-a16"})
+WINDOW_PREFIX = b"[rehearsal-window]"
+WINDOW = re.compile(rb"\[rehearsal-window\] screen_w=([1-9][0-9]{0,3}) screen_h=([1-9][0-9]{0,3})")
+
+
+def read_window(stream: BinaryIO) -> tuple[int, int]:
+    size = (0, 0)
+    seen = False
+    for raw, reason in private_records(stream, 64, prefix=WINDOW_PREFIX):
+        if seen or reason or (match := WINDOW.fullmatch(raw)) is None:
+            return (0, 0)
+        w, h = (int(value) for value in match.groups())
+        if not 1 <= w < h <= 4096:
+            return (0, 0)
+        size, seen = (w, h), True
+    return size
+
+
+def render_report(directory: Path, preflight: str, status: str, xcode_wait: str | None = None,
+                  device: str | None = None) -> bytes:
+    if device is not None and device not in DEVICES:
+        raise ValueError
     # Called only by the scanner. Voice can produce evidence even if its
     # consent gate prevented XCTest from running.
     records = {}
     ui_withheld: dict[str, int] = {}
     ui_ran = status != "voice_gate"
+    width = height = 0
     if ui_ran:
         with open_log(directory / "raw-rehearsal.log") as stream:
             records, ui_withheld = read_steps(stream)
+            if device is not None:
+                stream.seek(0)
+                width, height = read_window(stream)
     voice_data, voice_withheld, voice_output_failed = read_voice(directory / "voice.log")
     withheld = min(99, sum(ui_withheld.values()) + sum(voice_withheld.values()))
     voice, http, chars, words, ms, detail = voice_data
@@ -396,6 +637,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     rows = [f"[rehearsal] password_preflight_result={preflight_result}\n",
             f"[rehearsal] step={VOICE_STEP} result={voice} http={http} chars={chars} "
             f"words_match={words} ms={ms} detail={detail}\n"]
+    if device is not None:
+        rows.append(f"[rehearsal] device={device} screen_w={width} screen_h={height}\n")
     if voice_output_failed:
         rows.append(VOICE_OUTPUT_ERROR.decode("ascii") + "\n")
     if not ui_ran:
@@ -408,6 +651,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     for step in STEPS:
         result, ms, detail, observation = (records.get(step, ("failed", 0, "missing_evidence", "")) if ui_ran
                                            else ("skipped", 0, "after_failure", ""))
+        if step == "send_message" and step not in records:
+            observation = " composer_empty_by=unknown"
         if result in ("failed", "passed_with_issue") and ui_failure == "none":
             ui_failure = step
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")
@@ -428,6 +673,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
         failed_step = "test_error" if ui_ran else "voice_gate"
     if failed_step == "none" and withheld:
         failed_step = "lines_withheld"
+    if failed_step == "none" and device == "ipad-a16" and not width:
+        failed_step = "compatibility_window"
     overall = "passed" if failed_step == "none" else "failed"
     rows.append(f"[rehearsal] overall={overall} failed_step={failed_step}\n")
     return "".join(rows).encode("ascii")
@@ -583,12 +830,13 @@ def main(args: list[str]) -> int:
             result = preflight(Path(args[1]), marker, args[2], args[3], candidate)
         print(result, flush=True)
         return int(result != "clean")
-    if len(args) in (3, 4) and args[0] == "scan-password":
+    if len(args) in (3, 4, 5) and args[0] == "scan-password":
         password = os.environ.pop("TEST_RUNNER_REHEARSAL_PASSWORD", "")
         directory = Path(args[1])
         result, reason = "unknown", "scanner_crashed"
         attestation = ""
-        xcode_wait = args[3] if len(args) == 4 else None
+        xcode_wait = args[3] if len(args) >= 4 else None
+        device = args[4] if len(args) == 5 else None
         wait_valid = xcode_wait is None or (
             xcode_wait in XCODE_WAIT_STATES
             and (xcode_wait == "timeout") == (args[2] == "timeout")
@@ -596,9 +844,10 @@ def main(args: list[str]) -> int:
             and (args[2] != "voice_gate" or xcode_wait == "unknown")
         )
         try:
-            if password and wait_valid and args[2] in {"passed", "failed", "timeout", "voice_gate"}:
+            if (password and wait_valid and (device is None or device in DEVICES)
+                    and args[2] in {"passed", "failed", "timeout", "voice_gate"}):
                 try:
-                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait)
+                    candidate = render_report(directory, os.environ.get("PREFLIGHT", ""), args[2], xcode_wait, device)
                 except FileNotFoundError:
                     reason = "raw_log_missing"
                 except (OSError, LogTooLarge):

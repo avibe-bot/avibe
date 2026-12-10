@@ -976,44 +976,44 @@ def test_packaged_manifest_matches_frozen_runtime_dependency_values(
         "name": "cliproxyapi",
         "resolution": "resolved",
         "version": "v8.1.12",
-        "asset_release_tag": "model-hub-engine-v8.1.12-1",
-        "source_sha": "1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd",
+        "asset_release_tag": "model-hub-engine-v8.1.12-2",
+        "source_sha": "184455302a699af2f3cf8a7ce1087c7be8f1fff4",
         "assets": [
             {
                 "platform": "darwin-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-1/CLIProxyAPI_8.1.12_darwin_aarch64.tar.gz",
-                "size_bytes": 49925296,
-                "sha256": "38c3765a75432697ffab7f60cc4dc883badfd592005cae51b79837af0d21f0fd",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-2/CLIProxyAPI_8.1.12_darwin_aarch64.tar.gz",
+                "size_bytes": 49998125,
+                "sha256": "1516efa21524aed0f3051148b777b638321622c51829300f47b7243b1afa6202",
             },
             {
                 "platform": "darwin-x64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-1/CLIProxyAPI_8.1.12_darwin_amd64.tar.gz",
-                "size_bytes": 53088721,
-                "sha256": "f763dc3ba5bc950461a8db5ac3b247e0d46653a7ad2744450a574887604efe85",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-2/CLIProxyAPI_8.1.12_darwin_amd64.tar.gz",
+                "size_bytes": 53168469,
+                "sha256": "49b9a57820819184df2377a49c76250255ad214cfa4a9d78712628d1cbd34729",
             },
             {
                 "platform": "linux-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-1/CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
-                "size_bytes": 50722221,
-                "sha256": "8480b1a28adb48358289320189e4e186b1227a3932c0ff116a9403edc356a731",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-2/CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
+                "size_bytes": 50806176,
+                "sha256": "13f2f5c9042f5b7009e51a681e729fb2756c9cf2e97ea7fb453af240b59f8abf",
             },
             {
                 "platform": "linux-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-1/CLIProxyAPI_8.1.12_linux_aarch64.tar.gz",
-                "size_bytes": 46477347,
-                "sha256": "0e3ea8ddb90cf4eb1a4c3a461f21e0ae3308ac835709c93a078723406c1f26b6",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-2/CLIProxyAPI_8.1.12_linux_aarch64.tar.gz",
+                "size_bytes": 46534030,
+                "sha256": "9c3d65795ce653807948b491ff93d620de4ba6093b29b4aa9df7e49c2e889277",
             },
             {
                 "platform": "windows-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-1/CLIProxyAPI_8.1.12_windows_amd64.tar.gz",
-                "size_bytes": 51335728,
-                "sha256": "b098c0b0c9e5d8530ed8d3bb37c0d73826d40bc7444944faabfc5ce022f6d2b5",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-2/CLIProxyAPI_8.1.12_windows_amd64.tar.gz",
+                "size_bytes": 51405522,
+                "sha256": "09f319f53df9ea3a9128cc1d83970f63773957fdd50813983adb43c3fb2ee35e",
             },
             {
                 "platform": "windows-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-1/CLIProxyAPI_8.1.12_windows_aarch64.tar.gz",
-                "size_bytes": 46762475,
-                "sha256": "68daf058299398f47f633b287e365b1926116354b775e09d9248c6fc44bcfdae",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.12-2/CLIProxyAPI_8.1.12_windows_aarch64.tar.gz",
+                "size_bytes": 46835061,
+                "sha256": "4dafa8dc77161b91f5032a08e9c9fe1d3c64e83ed1e4e840c7bf6abcff8be9a0",
             },
         ],
     }
@@ -1516,45 +1516,45 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "darwin-arm64",
                 False,
                 "darwin-arm64",
-                49925296,
-                "38c3765a75432697ffab7f60cc4dc883badfd592005cae51b79837af0d21f0fd",
-                "74d391b8695c2807dd0b89630905efbe1efbbc04ac6b33906d048a8efcdafb31",
+                49998125,
+                "1516efa21524aed0f3051148b777b638321622c51829300f47b7243b1afa6202",
+                "b0d1788781470d44de86c88410f974429722f0deba4da12ea5a6a138f09e72ae",
                 "cli-proxy-api",
             ),
             (
                 "darwin-x64",
                 False,
                 "darwin-x64",
-                53088721,
-                "f763dc3ba5bc950461a8db5ac3b247e0d46653a7ad2744450a574887604efe85",
-                "2e6a3ce8ac1f66ce352719e927064be4022cc0795199818087d71d663f354719",
+                53168469,
+                "49b9a57820819184df2377a49c76250255ad214cfa4a9d78712628d1cbd34729",
+                "df6cc7afff53233b0a8d74ed32e278922ed202235717d08bd25af615db70a535",
                 "cli-proxy-api",
             ),
             (
                 "linux-x64",
                 False,
                 "linux-amd64",
-                50722221,
-                "8480b1a28adb48358289320189e4e186b1227a3932c0ff116a9403edc356a731",
-                "1f80db98de5b683c9f442b7c6ecd2c7fc0cb4cef536d0d9c25ada4aca59a362c",
+                50806176,
+                "13f2f5c9042f5b7009e51a681e729fb2756c9cf2e97ea7fb453af240b59f8abf",
+                "fb4f22c8354867045a75b5dfa759791b9150ab4c2a0c57e163bd2ce2ffa26198",
                 "cli-proxy-api",
             ),
             (
                 "linux-arm64",
                 False,
                 "linux-arm64",
-                46477347,
-                "0e3ea8ddb90cf4eb1a4c3a461f21e0ae3308ac835709c93a078723406c1f26b6",
-                "5280dc5dedb7ad4d05c1cb851f9dd39bb35d4103fa3b30aca7c92ca922aa26bb",
+                46534030,
+                "9c3d65795ce653807948b491ff93d620de4ba6093b29b4aa9df7e49c2e889277",
+                "a406f2ad3613f175af5898cf4a4059c776b296105f86ae7d508661fc35530a5e",
                 "cli-proxy-api",
             ),
             (
                 "win32-x64",
                 False,
                 "windows-amd64",
-                51335728,
-                "b098c0b0c9e5d8530ed8d3bb37c0d73826d40bc7444944faabfc5ce022f6d2b5",
-                "e83438049193dd3a102fd5c3bdfe294f7a62074e6ec28f56cc09b22b16a0e9c8",
+                51405522,
+                "09f319f53df9ea3a9128cc1d83970f63773957fdd50813983adb43c3fb2ee35e",
+                "a604eb30555b972caf1455f9a7b05cc832aca5fd316d7628be22b3cf65f1f2f9",
                 "cli-proxy-api.exe",
             ),
             # x64 Python on Windows on Arm still gets the native engine.
@@ -1562,18 +1562,18 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "win32-x64",
                 True,
                 "windows-arm64",
-                46762475,
-                "68daf058299398f47f633b287e365b1926116354b775e09d9248c6fc44bcfdae",
-                "b1ded0caa7b2121e6c5a372024c0e43e3b2da9995b0b0cba4d2d8cb37426b214",
+                46835061,
+                "4dafa8dc77161b91f5032a08e9c9fe1d3c64e83ed1e4e840c7bf6abcff8be9a0",
+                "051052cd687c01354862126565041fdeee96191cfdc0bc9a9452dfcffc5d8666",
                 "cli-proxy-api.exe",
             ),
             (
                 "win32-arm64",
                 True,
                 "windows-arm64",
-                46762475,
-                "68daf058299398f47f633b287e365b1926116354b775e09d9248c6fc44bcfdae",
-                "b1ded0caa7b2121e6c5a372024c0e43e3b2da9995b0b0cba4d2d8cb37426b214",
+                46835061,
+                "4dafa8dc77161b91f5032a08e9c9fe1d3c64e83ed1e4e840c7bf6abcff8be9a0",
+                "051052cd687c01354862126565041fdeee96191cfdc0bc9a9452dfcffc5d8666",
                 "cli-proxy-api.exe",
             ),
     ],
@@ -1924,16 +1924,17 @@ def test_config_generation_is_private_and_never_logs_secrets(
         store.prepare_instance("install-1")
 
 
-def test_engine_server_identity_migration_keeps_legacy_credentials(tmp_path: Path) -> None:
+def test_engine_server_identity_migration_discards_legacy_credentials(tmp_path: Path) -> None:
     store = EngineStateStore(tmp_path / "state")
     directory, initial = store.prepare_instance("install-1")
     path = directory / "runtime-secrets.json"
     legacy = {"management_key": initial.management_key, "gateway_token": initial.gateway_token}
     path.write_text(json.dumps(legacy), encoding="utf-8")
     _, migrated = store.prepare_instance("install-1")
-    assert migrated.management_key == initial.management_key
-    assert migrated.gateway_token == initial.gateway_token
-    assert EngineStateStore(store.root).prepare_instance("install-1")[1] == migrated
+    assert migrated.management_key != initial.management_key
+    assert migrated.gateway_token != initial.gateway_token
+    assert json.loads(path.read_text()) == {"server_id": migrated.server_id}
+    assert EngineStateStore(store.root).prepare_instance("install-1")[1].server_id == migrated.server_id
     path.write_text(json.dumps({**legacy, "server_id": "invalid"}), encoding="utf-8")
     with pytest.raises(EngineStateError, match="invalid engine server identity"):
         store.prepare_instance("install-1")
@@ -5398,8 +5399,8 @@ def test_supervisor_starts_checks_health_and_stops_mock_engine(
     supervisor.stop()
     assert supervisor.status()["status"]["health"] == "down"
     second = supervisor.ensure_running()
-    assert second.gateway_token == first.gateway_token
-    assert second.management_key == first.management_key
+    assert second.gateway_token != first.gateway_token
+    assert second.management_key != first.management_key
     supervisor.stop()
 
 
@@ -5552,7 +5553,7 @@ def test_mh_runtime_005_first_cold_start_waits_for_readiness_within_bounded_budg
     started_at = time.monotonic()
     connection = supervisor.ensure_running()
     elapsed = time.monotonic() - started_at
-    runtime_secrets = store.prepare_instance("install-1", rotate=False)[1]
+    runtime_secrets = connection
     instance_dir = store.root / "instances" / "install-1"
     ready_log = next(
         record.getMessage()
@@ -5577,8 +5578,16 @@ def test_mh_runtime_005_first_cold_start_waits_for_readiness_within_bounded_budg
     supervisor.stop()
 
 
+def _capture_launch_secrets(store, monkeypatch):
+    # Failed launches have no connection to inspect after their config is scrubbed.
+    directory, secrets = store.prepare_instance("install-1")
+    monkeypatch.setattr(store, "prepare_instance", lambda _install_id: (directory, secrets))
+    return secrets
+
+
 def test_supervisor_process_exit_discards_all_child_output(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     child_payload = b"\n".join(
@@ -5599,10 +5608,10 @@ def test_supervisor_process_exit_discards_all_child_output(
         exit_before_ready=23,
     )
 
+    runtime_secrets = _capture_launch_secrets(store, monkeypatch)
     with pytest.raises(EngineUnavailableError, match="models.engine.health_failed") as exc_info:
         supervisor.ensure_running()
 
-    runtime_secrets = store.prepare_instance("install-1", rotate=False)[1]
     instance_dir = store.root / "instances" / "install-1"
     warning = next(
         record.getMessage()
@@ -5720,6 +5729,7 @@ def test_a_start_ready_late_in_its_budget_still_waits_the_full_bound_for_its_gra
 
 def test_mh_runtime_006_timeout_stops_engine_with_bounded_structured_diagnostics(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MH-RUNTIME-006: readiness timeout is terminal with bounded diagnostics."""
@@ -5745,11 +5755,11 @@ def test_mh_runtime_006_timeout_stops_engine_with_bounded_structured_diagnostics
         echo_runtime_secrets=True,
     )
 
+    runtime_secrets = _capture_launch_secrets(store, monkeypatch)
     started_at = time.monotonic()
     with pytest.raises(EngineUnavailableError, match="models.engine.health_failed") as exc_info:
         supervisor.ensure_running()
     elapsed = time.monotonic() - started_at
-    runtime_secrets = store.prepare_instance("install-1", rotate=False)[1]
     instance_dir = store.root / "instances" / "install-1"
     warning = next(
         record.getMessage()
@@ -11468,3 +11478,36 @@ def test_session_header_reaches_the_engine_only_for_opencode() -> None:
     for backend in ("claude", "codex", "vibey"):
         assert forwarded_caller_headers(backend) == FORWARDED_CALLER_HEADERS
     assert "x-session-id" not in FORWARDED_CALLER_HEADERS
+
+
+def test_antigravity_content_profile_is_on_by_default(tmp_path: Path) -> None:
+    """Antigravity requests use the AGY CLI identity and content profile unless the kill switch is set."""
+    store = EngineStateStore(tmp_path / "state")
+    instance_dir, runtime_secrets = store.prepare_instance("install-1")
+    common = dict(
+        host="127.0.0.1", port=18231, auth_dir=store.auth_dir,
+        runtime_secrets=runtime_secrets, sources=store.list_sources(), state_store=store,
+    )
+
+    default = instance_dir / "default.yaml"
+    write_engine_config(default, **common)
+    assert yaml.safe_load(default.read_text())["oauth"]["providers"]["antigravity"] == {
+        "client-profile": "cli",
+        "content-profile": "agy",
+        "agy-builtin-tools": "omit",
+        "agy-tool-catalog": "compact",
+    }
+
+    off = instance_dir / "off.yaml"
+    write_engine_config(off, antigravity_content_profile=False, **common)
+    assert "oauth" not in yaml.safe_load(off.read_text())
+
+
+def test_antigravity_content_profile_kill_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(supervisor_module, "get_state_dir", lambda: tmp_path)
+    assert supervisor_module.antigravity_content_profile_enabled()
+
+    (tmp_path / "disable-antigravity-content-profile").touch()
+    assert not supervisor_module.antigravity_content_profile_enabled()

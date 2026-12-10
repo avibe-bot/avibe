@@ -8,6 +8,23 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class PlatformCredentialHealth:
+    """Only enabled IM transports paused by credential resolution, never values."""
+
+    approval: tuple[str, ...] = ()
+    reentry: tuple[str, ...] = ()
+
+    def summary(self) -> dict:
+        # Approval can unblock several reads at once. Don't ask for reentry on
+        # those platforms; after approval, report any remaining damaged fields.
+        if self.approval:
+            return {"state": "needs_mac_approval", "affected_platforms": list(self.approval)}
+        if self.reentry:
+            return {"state": "needs_reentry", "affected_platforms": list(self.reentry)}
+        return {"state": "ok", "affected_platforms": []}
+
+
+@dataclass(frozen=True)
 class CredentialField:
     section: str
     group: str

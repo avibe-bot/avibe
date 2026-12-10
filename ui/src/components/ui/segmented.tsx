@@ -25,6 +25,7 @@ export type SegmentedRadioOption<T extends string> = {
   label: string;
   /** An optional leading icon, drawn at the label's size. */
   icon?: ComponentType<{ className?: string }>;
+  disabled?: boolean;
 };
 
 export type { SegmentedTone } from './segmented-classes';
@@ -57,6 +58,7 @@ export function SegmentedRadio<T extends string>({
     >
       {options.map((opt) => {
         const active = value === opt.id;
+        const optionDisabled = Boolean(disabled || opt.disabled);
         const Icon = opt.icon;
         return (
           <button
@@ -64,9 +66,11 @@ export function SegmentedRadio<T extends string>({
             type="button"
             role="radio"
             aria-checked={active}
-            disabled={disabled}
-            onClick={() => onChange(opt.id)}
-            className={clsx(segmentedItemClass(active, tone), disabled && 'cursor-not-allowed')}
+            disabled={optionDisabled}
+            onClick={() => {
+              if (!optionDisabled) onChange(opt.id);
+            }}
+            className={clsx(segmentedItemClass(active, tone), optionDisabled && 'cursor-not-allowed opacity-50')}
           >
             {Icon && <Icon className="size-3 shrink-0" />}
             {opt.label}

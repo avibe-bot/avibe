@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ChevronRight, Clock, ExternalLink, Eye, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Wallet, WalletCards, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Clock, ExternalLink, Eye, FileUp, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Upload, Wallet, WalletCards, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { CapabilityTabs } from './CapabilityTabs';
@@ -18,7 +18,7 @@ import { onPageReactivated } from '../../lib/pageActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { cn } from '../../lib/utils';
 import { isSkillTag, partitionTags, skillName, toSkillTag } from '../../lib/vaultTags';
-import { vaultDefaultField, vaultFieldFingerprint, vaultFieldNames, vaultHasNamedFieldShape, vaultRecordName } from '../../lib/vaultFields';
+import { isVaultTotpField, vaultDefaultField, vaultFieldFingerprint, vaultFieldNames, vaultHasNamedFieldShape, vaultRecordName, vaultTotpFields } from '../../lib/vaultFields';
 import { vaultErrorMessage } from '../../lib/vaultErrors';
 import { matchesVaultQuery, vaultSearchTerms } from '../../lib/vaultSearch';
 import { formatRelativeTime } from '../../lib/relativeTime';
@@ -30,6 +30,7 @@ import { VaultFilterTag, VaultRowTags, VaultTagDropdown } from './VaultListTags'
 import {
   useApi,
   type VaultAuditEvent,
+  type VaultCapabilities,
   type VaultGrant,
   type VaultRequest,
   type VaultRevealContextResult,
@@ -40,8 +41,10 @@ import { KeyAddressList } from '../ui/btc-address-row';
 import { VaultHandoffDone } from '../ui/vault-handoff-done';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { VaultGeneratedOriginBadge } from '../ui/vault-generated-origin';
+import { VaultEnvImportDialog } from '../ui/vault-env-import-dialog';
 import { VaultSecretDialog } from '../ui/vault-secret-dialog';
 import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
+import { VaultTotpRevealDialog } from '../ui/vault-totp-reveal-dialog';
 import { useProtectedVault, useVaultSandboxWarm } from '../../lib/useProtectedVault';
 import {
   openVaultsInBrowser,
@@ -100,6 +103,10 @@ const SecretRow: React.FC<{
   onDelete: (secret: VaultSecret) => void;
   /** Opens the secure window showing every field of a protected static secret. */
   onReveal: (secret: VaultSecret) => void;
+  /** Opens the Standard-tier live 2FA code viewer for a TOTP field. */
+  onViewTotp: (secret: VaultSecret, field: string) => void;
+  totpStandardSupported: boolean;
+  totpProtectedSupported: boolean;
   canManage: boolean;
   canUse: boolean;
   /** Opens a seed-phrase wallet's accounts. */
@@ -108,7 +115,7 @@ const SecretRow: React.FC<{
   onMenuOpenChange: (open: boolean) => void;
   /** The open menu's reveal context or sandbox client is not ready yet. */
   revealPreparing: boolean;
-}> = ({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange: setMenuOpen, revealPreparing }) => {
+}> = ({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onViewTotp, totpStandardSupported, totpProtectedSupported, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange: setMenuOpen, revealPreparing }) => {
   const { t } = useTranslation();
   const isKeypair = s.kind === 'keypair';
   const isWallet = isHdWallet(s);
@@ -124,11 +131,14 @@ const SecretRow: React.FC<{
   const canReveal = canUse && isProtected && !isKeypair && !isTemporary;
   const canEdit = canManage && !isTemporary;
   const fields = vaultFieldNames(s);
+  const totpFields = isKeypair || isTemporary ? [] : vaultTotpFields(s);
+  const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
+  const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
   // The sandbox reveal needs its authorization window; a desktop app that cannot host it sends it to the browser.
   const entryIssue = canReveal ? vaultEntryIssue() : null;
   const revealInBrowser = entryIssue === 'desktop';
   const revealBlocked = !!entryIssue && !revealInBrowser;
-  const hasMenu = canManage || canReveal;
+  const hasMenu = canManage || canReveal || canViewStandardTotp;
   return (
     <li className="flex flex-wrap items-center gap-x-3.5 gap-y-2 rounded-xl border border-edge bg-surface px-4 py-3 md:flex-nowrap shadow-elevation-0">
       <div
@@ -185,9 +195,51 @@ const SecretRow: React.FC<{
         ) : isKeypair && s.signing_addresses ? <KeyAddressList addresses={s.signing_addresses} types={s.bitcoin_address_types} className="mt-1" /> : null}
         {!isKeypair && vaultHasNamedFieldShape(s) ? (
           <div className="flex flex-wrap gap-1">
-            {fields.map((field) => <Badge key={field} variant="outline" className="font-mono">
-              {field}{field === vaultDefaultField(s) ? ` · ${t('vaults.fields.default')}` : ''}
-            </Badge>)}
+            {fields.map((field) => {
+              const isDefault = field === vaultDefaultField(s);
+              if (isVaultTotpField(s, field) && !isTemporary && totpSupported) {
+                if (!canUse) {
+                  return (
+                    <Badge key={field} variant="info" className="gap-1 font-mono">
+                      <Clock className="size-3" />
+                      {field}
+                    </Badge>
+                  );
+                }
+                const handleTotpChip = () => {
+                  if (isProtected) {
+                    if (revealInBrowser) {
+                      openVaultsInBrowser({ kind: 'reveal', secretName: s.name });
+                    } else {
+                      // Route through the row menu so revealContext + sandbox warm-up complete
+                      // before opening the Passkey window (required on iOS Home Screen PWA, and
+                      // surfaces VaultEntryNotice when reveal is blocked).
+                      setMenuOpen(true);
+                    }
+                  } else {
+                    onViewTotp(s, field);
+                  }
+                };
+                return (
+                  <button
+                    key={field}
+                    type="button"
+                    onClick={handleTotpChip}
+                    aria-label={t(isProtected ? 'vaults.totp.chipAriaProtected' : 'vaults.totp.chipAria', { name: s.name, field })}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <Clock className="size-3" />
+                    {field}
+                    <ChevronRight className="size-3 opacity-75" />
+                  </button>
+                );
+              }
+              return (
+                <Badge key={field} variant="outline" className="font-mono">
+                  {field}{isDefault ? ` · ${t('vaults.fields.default')}` : ''}
+                </Badge>
+              );
+            })}
           </div>
         ) : null}
       </div>
@@ -239,6 +291,21 @@ const SecretRow: React.FC<{
                 {t('vaults.reveal.view')}
               </button>
             ) : null}
+            {canViewStandardTotp ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onViewTotp(s, totpFields[0]);
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm font-medium text-foreground transition-colors hover:bg-wash"
+              >
+                <Clock className="size-4 text-mint-ink" />
+                {t('vaults.totp.menuView')}
+              </button>
+            ) : null}
+            {canViewStandardTotp && (canReveal || canManage) ? <div className="my-1 h-px bg-border" /> : null}
             {canManage ? <>
             {canReveal ? <div className="my-1 h-px bg-border" /> : null}
             {canEdit ? (
@@ -353,7 +420,10 @@ function describeGrant(g: VaultGrant, t: TFunction): { Icon: typeof KeyRound; la
 
   const selector = g.source_selector ?? {};
   const { tags, skills } = partitionTags(selector.tags);
-  const env = selector.env ?? [];
+  const env = [
+    ...(selector.env ?? []),
+    ...(selector.env_from ?? []).map((name) => t('vaults.approval.sourceEnvFrom', { name })),
+  ];
   const tokens = [...skills, ...tags, ...env];
   if (tokens.length) {
     // Icon reflects the primary bucket, but the label spans all of them.
@@ -500,6 +570,7 @@ export const VaultsPage: React.FC = () => {
   const canReadVaultState = canUseVaultSecrets;
   const [searchParams, setSearchParams] = useSearchParams();
   const [secrets, setSecrets] = useState<VaultSecret[]>([]);
+  const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
   // The seed-phrase wallet whose accounts dialog is open, by name: it shows the listed secret, so an
   // account change the server answers with replaces the row and the dialog together.
   const [walletName, setWalletName] = useState<string | null>(null);
@@ -509,6 +580,8 @@ export const VaultsPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   // The Add dialog while open: a new secret, or one resumed from the desktop app's handoff.
   const [adding, setAdding] = useState<{ name?: string; startProtected: boolean; desktopHandoff?: boolean } | null>(null);
+  const [importing, setImporting] = useState<{ startProtected?: boolean; desktopHandoff?: boolean } | null>(null);
+  const [totpTarget, setTotpTarget] = useState<{ secretName: string; field: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[]>([]);
@@ -605,8 +678,9 @@ export const VaultsPage: React.FC = () => {
   }, [setSearchParams]);
 
   useEffect(() => {
-    if (!canUseVaultSecrets || step?.kind !== 'add') return;
-    setAdding({ name: step.name, startProtected: true, desktopHandoff: true });
+    if (!canUseVaultSecrets || (step?.kind !== 'add' && step?.kind !== 'import')) return;
+    if (step.kind === 'add') setAdding({ name: step.name, startProtected: true, desktopHandoff: true });
+    else setImporting({ startProtected: true, desktopHandoff: true });
     clearStep();
   }, [canUseVaultSecrets, step, clearStep]);
 
@@ -619,6 +693,7 @@ export const VaultsPage: React.FC = () => {
       const fetchedAt = Date.now();
       const liveSecrets = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
       setSecrets(liveSecrets);
+      setVaultCapabilities(res.capabilities ?? {});
       pruneHdWalletBlocks(liveSecrets.map((secret) => secret.name), requestedAt);
       setNow(fetchedAt);
     } catch (err: unknown) {
@@ -916,6 +991,7 @@ export const VaultsPage: React.FC = () => {
           return {
             material: { name: vaultRecordName(secret.name, fields[index], defaultField), kind: 'static' as const, envelope: { ciphertext: reply.envelope.ciphertext, nonce: reply.envelope.nonce, wrap_meta: wrapMeta } },
             context: reply.context,
+            ...(reply.field_type === 'totp' ? { fieldType: 'totp' as const } : {}),
           };
         });
         await vault.revealProtectedSecret(items, defaultField, authorizationWindow?.id);
@@ -1004,10 +1080,16 @@ export const VaultsPage: React.FC = () => {
               <RefreshCw className="size-4" />
             </Button>
             {canUseVaultSecrets ? (
-              <Button className="max-sm:flex-1" onClick={() => setAdding({ startProtected: false })}>
-                <Plus className="size-4" />
-                {t('vaults.add')}
-              </Button>
+              <>
+                <Button variant="secondary" className="max-sm:flex-1" onClick={() => setImporting({})}>
+                  <Upload className="size-4" />
+                  {t('vaults.envImport.button')}
+                </Button>
+                <Button className="max-sm:flex-1" onClick={() => setAdding({ startProtected: false })}>
+                  <Plus className="size-4" />
+                  {t('vaults.add')}
+                </Button>
+              </>
             ) : !capabilities.can_use_vault_secrets ? (
               <Badge variant="secondary" title={t('vaults.remoteReadOnlyHint')}>
                 <Lock className="size-3" />
@@ -1091,7 +1173,29 @@ export const VaultsPage: React.FC = () => {
           {t('vaults.loading')}
         </div>
       ) : secrets.length === 0 ? (
-        <div className="rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">{t('vaults.empty')}</div>
+        canUseVaultSecrets ? (
+          <div className="flex flex-col items-center gap-4 rounded-2xl border border-edge bg-surface px-6 py-12 text-center shadow-elevation-0">
+            <span className="flex size-12 items-center justify-center rounded-2xl bg-accent/10 text-accent-ink">
+              <KeyRound className="size-6" />
+            </span>
+            <div className="flex max-w-md flex-col gap-1">
+              <span className="text-base font-semibold text-foreground">{t('vaults.envImport.emptyTitle')}</span>
+              <span className="text-xs leading-relaxed text-muted">{t('vaults.envImport.emptyBody')}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <Button type="button" onClick={() => setAdding({ startProtected: false })}>
+                <Plus className="size-4" />
+                {t('vaults.add')}
+              </Button>
+              <Button type="button" variant="secondary" onClick={() => setImporting({})}>
+                <FileUp className="size-4" />
+                {t('vaults.envImport.emptyImportCta')}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">{t('vaults.empty')}</div>
+        )
       ) : visibleSecrets.length === 0 ? (
         <div className="flex flex-col items-center gap-2 rounded-2xl border border-edge bg-surface p-8 text-center text-sm text-muted shadow-elevation-0">
           {t('vaults.filter.empty')}
@@ -1110,6 +1214,9 @@ export const VaultsPage: React.FC = () => {
               onEdit={onEdit}
               onDelete={onDelete}
               onReveal={revealSecret}
+              onViewTotp={(secret, field) => setTotpTarget({ secretName: secret.name, field })}
+              totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
+              totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
               canManage={canManageVaultSecrets}
               canUse={canUseVaultSecrets}
               onOpenWallet={(secret) => setWalletName(secret.name)}
@@ -1139,6 +1246,30 @@ export const VaultsPage: React.FC = () => {
         </div>
       )}
       {canManageVaultSecrets ? <VaultSettingsDialog open={showSettings} onOpenChange={setShowSettings} /> : null}
+      {canUseVaultSecrets && totpTarget ? (
+        <VaultTotpRevealDialog
+          open
+          onOpenChange={(o) => {
+            if (!o) setTotpTarget(null);
+          }}
+          secretName={totpTarget.secretName}
+          field={totpTarget.field}
+        />
+      ) : null}
+      {canUseVaultSecrets ? <VaultEnvImportDialog
+        open={importing != null}
+        startProtected={importing?.startProtected}
+        onOpenChange={(o) => {
+          if (!o) setImporting(null);
+        }}
+        existingSecrets={secrets}
+        canUpdateExisting={canManageVaultSecrets}
+        onImported={(name) => {
+          if (importing?.desktopHandoff) setDesktopHandoffDone(true);
+          showToast(t('vaults.saved', { name }), 'success');
+          refresh();
+        }}
+      /> : null}
       {canUseVaultSecrets ? <VaultSecretDialog
         open={adding != null}
         name={adding?.name}

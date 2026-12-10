@@ -697,12 +697,10 @@ class RuntimeWorkSupervisor:
                 )
                 if capacity <= 0:
                     break
-                occupied = frozenset(
-                    (*registration.workers, *registration.backoff_deadlines)
-                )
-                scan_cursor = (
-                    None if registration.rewind_requested else registration.scan_cursor
-                )
+                scan_workers = frozenset(registration.workers)
+                occupied = scan_workers.union(registration.backoff_deadlines)
+                rewinding = registration.rewind_requested
+                scan_cursor = None if rewinding else registration.scan_cursor
                 registration.rewind_requested = False
                 try:
                     registration.scan_started_at = self._monotonic()
@@ -724,6 +722,9 @@ class RuntimeWorkSupervisor:
                         registration.token.generation,
                     )
                     if registration.live and not self._stopping:
+                        if rewinding:
+                            # A failed scan has not revisited the skipped rows.
+                            registration.rewind_requested = True
                         await self._retry_wait(self._retry_backoff)
                         if registration.live and self._active and not self._stopping:
                             registration.event.set()
@@ -770,6 +771,12 @@ class RuntimeWorkSupervisor:
                         registration.rewind_after_partitions.add(partition)
                         continue
                     if partition in registration.backoff_deadlines:
+                        continue
+                    if partition in scan_workers:
+                        # Its owner released during the scan. A fresh rewind,
+                        # not this observation, may admit the skipped work.
+                        registration.rewind_requested = True
+                        registration.event.set()
                         continue
                     task = asyncio.create_task(
                         self._run_item(registration, item),

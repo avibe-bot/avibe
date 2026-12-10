@@ -240,7 +240,7 @@ def test_storage_cas_detects_metadata_race_after_snapshot(vault, monkeypatch, ra
 def test_batch_enforces_final_field_limit_not_intermediate_add_order(vault):
     with vault.begin() as conn:
         meta = vs.create_secret(conn, name="LOGIN", sealed=sealed("default"), fields=[
-            {"name": f"field{i}", "sealed": sealed(str(i))} for i in range(31)
+            {"name": f"field{i}", "sealed": sealed(str(i))} for i in range(vs.MAX_SECRET_FIELDS - 1)
         ])
         with pytest.raises(vs.TooManyFieldsError):
             vs.update_secret_fields(conn, "LOGIN", expected_updated_at=meta["updated_at"], values=[
@@ -249,7 +249,7 @@ def test_batch_enforces_final_field_limit_not_intermediate_add_order(vault):
         updated = vs.update_secret_fields(conn, "LOGIN", expected_updated_at=meta["updated_at"], values=[
             {"field": "new", "record": "LOGIN.new", "sealed": sealed("new")},
         ], remove=["field0"])
-        assert len(updated["fields"]) == 32
+        assert len(updated["fields"]) == vs.MAX_SECRET_FIELDS
         assert "new" in updated["fields"] and "field0" not in updated["fields"]
 
 

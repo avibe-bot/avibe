@@ -1814,4 +1814,18 @@ scenarios:
       Owner redeems the shown code, the device then reports bound and authenticates its voice
       upgrade, a stale Unpair is refused and the conditional Unpair leaves the device only able to
       ask for a new code. No code or key appears in any response or log.
+  - id: AUTH-SETUP-940
+    name: A platform paused by avault's one-time macOS Keychain authorization recovers through Approve now
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_avault_keychain_authorization_recovers_paused_platform_credentials
+    # Real HTTP /api/health and /api/vault/avault-authorization routes, real
+    # SystemSecretStore, and real Controller._recover_platform_credentials()
+    # against an in-process fake avault honoring the 0.1.15 contract (exit 77 on
+    # unauthorized system seal/unseal, denied and approved key authorize).
+    supporting_tests:
+      - tests/test_system_secrets_migration.py::test_platform_fault_isolation_health_and_cross_process_authorization_recovery
+      - ui/src/components/settings/SettingsPlatformsPage.test.tsx::AUTH-SETUP-940 completes approval polling and clears the paused Slack notice once health recovers
 next_priority: []

@@ -1649,6 +1649,74 @@ def unread_counts_by_session(
     return counts
 
 
+def session_unread_summary(
+    conn: Connection,
+    session_id: str,
+    *,
+    platform: Optional[str] = None,
+    scope_ids: Optional[Iterable[str]] = None,
+    include_visible_bots: bool = False,
+    hidden_session_ids: Optional[Iterable[str]] = None,
+) -> dict[str, Any]:
+    """Return ``{"unread_count": int, "first_unread_message_id": str | None}`` for one Session.
+
+    Uses the exact same unread predicates, platform filter, archive/visibility
+    exclusions, and reader visibility rules as :func:`unread_counts_by_session`
+    so the jump chip count always matches the Session badge count.
+    ``first_unread_message_id`` is the earliest unread message in transcript
+    order (``(transcript_order_value(), id)``), even when it lies outside the
+    loaded tail window.
+    """
+
+    if not session_id:
+        return {"unread_count": 0, "first_unread_message_id": None}
+    hidden = _hidden_ids(hidden_session_ids)
+    if session_id in hidden:
+        return {"unread_count": 0, "first_unread_message_id": None}
+
+    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
+    base_filters = [
+        messages.c.session_id == session_id,
+        _session_not_excluded(),
+        _unread_platform_filter(platform),
+    ]
+    if readable_sessions is not None:
+        base_filters.append(
+            messages.c.session_id.in_(select(agent_sessions.c.id).where(readable_sessions))
+        )
+
+    order_value = transcript_order_value()
+    total = 0
+    first_key: tuple[str, str] | None = None
+    first_id: str | None = None
+
+    for predicate in unread_message_predicates():
+        count = int(
+            conn.execute(
+                select(func.count()).select_from(messages).where(*base_filters, predicate)
+            ).scalar_one()
+        )
+        if count <= 0:
+            continue
+        total += count
+        row = conn.execute(
+            select(messages.c.id, order_value.label("order_value"))
+            .where(*base_filters, predicate)
+            .order_by(order_value.asc(), messages.c.id.asc())
+            .limit(1)
+        ).first()
+        if row is not None:
+            candidate_key = (str(row.order_value or ""), str(row.id))
+            if first_key is None or candidate_key < first_key:
+                first_key = candidate_key
+                first_id = str(row.id)
+
+    return {
+        "unread_count": total,
+        "first_unread_message_id": first_id if total > 0 else None,
+    }
+
+
 def unread_counts_by_category(
     conn: Connection,
     *,

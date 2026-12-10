@@ -6797,6 +6797,113 @@ def test_avault_keychain_authorization_recovers_a_failed_vault_call(monkeypatch,
     assert avault.calls().count("key authorize") == 1
 
 
+def test_avault_keychain_authorization_recovers_paused_platform_credentials(monkeypatch, tmp_path):
+    """AUTH-SETUP-940: paused ref-backed platform -> /api/health needs_mac_approval -> Approve now -> recovered.
+
+    Exercises the real HTTP health and authorization routes, real SystemSecretStore,
+    and real Controller._recover_platform_credentials() reconciliation against an
+    in-process fake avault honoring the 0.1.15 contract (exit 77 on unauthorized
+    system seal/unseal, only explicit key authorize may grant access). Nothing here
+    spawns a child process or touches a real macOS Keychain.
+    """
+    from config.v2_config import DiscordConfig, update_config_fields
+    from core import internal_server
+    from tests.scenario_harness.avault_keychain import use_fake_avault_on_mac
+    from tests.test_controller_platform_reconcile import _controller, _Descriptor
+    from vibe import api, internal_client, system_secrets as secrets
+    from vibe.avault_agent import AvaultAgentError
+
+    avault = use_fake_avault_on_mac(monkeypatch, tmp_path, version="0.1.15")
+    avault.bind_in_process(monkeypatch)
+    # Keep the resident-agent path off under the suite's no-process guard so
+    # SystemSecretStore falls through to the real one-shot CLI contract above.
+    monkeypatch.setattr(
+        api._avault_agent_manager(),
+        "ensure_running",
+        lambda: (_ for _ in ()).throw(AvaultAgentError("disabled in no-process scenario")),
+    )
+    monkeypatch.setattr("core.controller.get_platform_descriptor", _Descriptor)
+
+    # Seed an authorized installation with one sealed Slack token and one untouched Discord token.
+    avault.flag("authorized", True)
+
+    def seed(cfg):
+        cfg.platforms.enabled = ["slack", "discord"]
+        cfg.platforms.primary = "slack"
+        cfg.discord = DiscordConfig(bot_token="fixture-discord-untouched")
+
+    update_config_fields(seed)
+    store = secrets.SystemSecretStore()
+    store.put_and_commit({"sys.im.slack.default.bot_token": "xoxb-scenario-recovery-token"})
+    saved = V2Config.load()
+    persisted_before = store.config_path.read_bytes()
+
+    # Revoke Keychain approval (e.g. re-signed avault upgrade) before booting the Controller.
+    avault.flag("authorized", False)
+    controller = _controller(secrets.controller_config(saved))
+    assert "slack" not in controller.im_clients
+    assert set(controller.im_clients) == {"discord", "avibe"}
+    discord_client, web_client = controller.im_clients["discord"], controller.im_clients["avibe"]
+
+    internal_app = internal_server.create_app(controller)
+
+    async def health_identity():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=internal_app), base_url="http://test") as ic:
+            return (await ic.get("/internal/health")).json()
+
+    monkeypatch.setattr(internal_client, "health_identity", health_identity)
+    client = app.test_client()
+    headers = csrf_headers(client)
+
+    initial_health = client.get("/api/health")
+    assert initial_health.status_code == 200
+    assert initial_health.get_json() == {
+        "ok": True,
+        "system_credentials": {"state": "needs_mac_approval", "affected_platforms": ["slack"]},
+    }
+    status = client.get("/api/vault/avault-authorization").get_json()
+    assert status["required"] is True and status["attempt"] is None
+    assert "key authorize" not in avault.calls()
+
+    def run_authorize_attempt() -> dict:
+        started = client.post("/api/vault/avault-authorization", json={}, headers=headers)
+        assert started.status_code == 200, started.get_json()
+        deadline = time.monotonic() + 10
+        while (attempt := client.get("/api/vault/avault-authorization").get_json()["attempt"])["state"] == "running":
+            assert time.monotonic() < deadline, attempt
+            time.sleep(0.05)
+        return attempt
+
+    # Denied dialog: attempt reports failure with reason, Slack stays paused.
+    avault.flag("deny", True)
+    denied_attempt = run_authorize_attempt()
+    assert denied_attempt["state"] == "failed"
+    assert denied_attempt["reason"] == "not_completed"
+    asyncio.run(controller._recover_platform_credentials())
+    assert "slack" not in controller.im_clients
+    assert client.get("/api/health").get_json() == {
+        "ok": True,
+        "system_credentials": {"state": "needs_mac_approval", "affected_platforms": ["slack"]},
+    }
+
+    # Approved dialog: attempt succeeds, controller reconciles Slack online, health clears.
+    avault.flag("deny", False)
+    approved_attempt = run_authorize_attempt()
+    assert approved_attempt["state"] == "succeeded"
+    assert client.get("/api/vault/avault-authorization").get_json()["required"] is False
+
+    asyncio.run(controller._recover_platform_credentials())
+    assert controller.im_clients["slack"].config.bot_token == "xoxb-scenario-recovery-token"
+    assert controller.im_clients["discord"] is discord_client
+    assert controller.im_clients["avibe"] is web_client
+    assert client.get("/api/health").get_json() == {
+        "ok": True,
+        "system_credentials": {"state": "ok", "affected_platforms": []},
+    }
+    assert avault.calls().count("key authorize") == 2
+    assert store.config_path.read_bytes() == persisted_before
+
+
 def test_vault_shared_setup_reload_policy_confirmation_and_last_delete_close_loop(monkeypatch):
     """AUTH-SETUP-167: setup-required -> durable setup -> reload -> proof -> zero items.
 

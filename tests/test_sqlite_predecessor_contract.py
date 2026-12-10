@@ -996,3 +996,181 @@ def test_source_preparation_must_reach_head_before_any_candidate_write(tmp_path,
         contract.verify_predecessor(predecessor, tmp_path, expected_version='source-control',
                                     candidate=candidate, history_python=writer, strict=True)
     assert (candidate, 'write-head') not in used
+
+
+def test_logical_db_detects_value_type_schema_user_version_and_handles_wal_and_fts5(tmp_path):
+    from contextlib import closing
+
+    def make_db(name: str, setup_sql: str, rows: list[tuple] | None = None) -> Path:
+        path = tmp_path / f'{name}.sqlite'
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.executescript(setup_sql)
+            if rows is not None:
+                conn.executemany('INSERT INTO items VALUES (?, ?)', rows)
+        return path
+
+    base_sql = 'CREATE TABLE items (k TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID;'
+    # Distinct SQLite storage classes and row boundaries must produce distinct digests.
+    variants = [
+        make_db('none', base_sql, [('a', None)]),
+        make_db('int0', base_sql, [('a', 0)]),
+        make_db('float0', base_sql, [('a', 0.0)]),
+        make_db('empty_str', base_sql, [('a', '')]),
+        make_db('empty_bytes', base_sql, [('a', b'')]),
+        make_db('str_abc', base_sql, [('a', 'abc')]),
+        make_db('bytes_abc', base_sql, [('a', b'abc')]),
+        make_db('boundary1', base_sql, [('ab', 'c')]),
+        make_db('boundary2', base_sql, [('a', 'bc')]),
+    ]
+    digests = [contract._logical_db(path) for path in variants]
+    assert len(set(digests)) == len(variants)
+
+    # PRAGMA user_version and schema changes must change the digest.
+    versioned = tmp_path / 'versioned.sqlite'
+    with closing(sqlite3.connect(versioned)) as conn, conn:
+        conn.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)')
+        conn.execute("INSERT INTO t VALUES (1, 'hello')")
+    d0 = contract._logical_db(versioned)
+    with closing(sqlite3.connect(versioned)) as conn, conn:
+        conn.execute('PRAGMA user_version = 7')
+    d1 = contract._logical_db(versioned)
+    assert d1 != d0
+    with closing(sqlite3.connect(versioned)) as conn, conn:
+        conn.execute('CREATE INDEX ix_t_body ON t(body)')
+    d2 = contract._logical_db(versioned)
+    assert d2 != d1
+
+    # Logical hash must be invariant across WAL checkpoints when content is unchanged.
+    wal_db = tmp_path / 'wal.sqlite'
+    with closing(sqlite3.connect(wal_db)) as conn, conn:
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA wal_autocheckpoint=0')
+        conn.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)')
+        conn.execute("INSERT INTO t VALUES (1, 'in-wal')")
+    before_checkpoint = contract._logical_db(wal_db)
+    with closing(sqlite3.connect(wal_db)) as conn:
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    assert contract._logical_db(wal_db) == before_checkpoint
+
+    # Contentless FTS5 virtual tables must hash cleanly via shadow tables and detect mutations.
+    fts_db = tmp_path / 'fts.sqlite'
+    with closing(sqlite3.connect(fts_db)) as conn, conn:
+        try:
+            conn.execute("CREATE VIRTUAL TABLE docs_fts USING fts5(body, content='', contentless_delete=1)")
+        except sqlite3.OperationalError:
+            pytest.skip('SQLite build lacks fts5 contentless_delete')
+        conn.execute("INSERT INTO docs_fts(rowid, body) VALUES (1, 'hello world')")
+    fts_before = contract._logical_db(fts_db)
+    with closing(sqlite3.connect(fts_db)) as conn, conn:
+        conn.execute("INSERT INTO docs_fts(rowid, body) VALUES (2, 'second document')")
+    assert contract._logical_db(fts_db) != fts_before
+
+
+@pytest.mark.parametrize('failing_index', [None, 2])
+def test_historical_clone_controls_runs_all_four_isolated_and_fails_closed(monkeypatch, failing_index):
+    seen: list[tuple[str, str]] = []
+
+    def fake_run(args, **kwargs):
+        basetemp = args[args.index('--basetemp') + 1]
+        node = args[-1]
+        seen.append((node, basetemp))
+        idx = contract.HISTORICAL_CLONE_CONTROLS.index(node)
+        rc = 1 if idx == failing_index else 0
+        return SimpleNamespace(returncode=rc, stdout=f'out:{idx}\n', stderr=f'err:{idx}\n' if rc else '')
+
+    monkeypatch.setattr(contract.subprocess, 'run', fake_run)
+    if failing_index is None:
+        contract._run_historical_clone_controls()
+    else:
+        failing_node = contract.HISTORICAL_CLONE_CONTROLS[failing_index]
+        with pytest.raises(RuntimeError, match=failing_node):
+            contract._run_historical_clone_controls()
+    assert {node for node, _ in seen} == set(contract.HISTORICAL_CLONE_CONTROLS)
+    assert len({basetemp for _, basetemp in seen}) == len(contract.HISTORICAL_CLONE_CONTROLS)
+
+
+@pytest.mark.parametrize('predecessor_tag', ['v3.2.11', 'gh-v3.2.12rc9', 'gh-v3.2.12rc10'])
+def test_seed_on_bootstrap_parallel_preserves_wheel_reuse_and_cleans_pre_cut_writer(tmp_path, monkeypatch, predecessor_tag):
+    from scripts import sqlite_proof_capacity as capacity
+
+    work = tmp_path / 'work'
+    work.mkdir()
+    releases = {
+        'v3.2.11': _release('v3.2.11', '2026-12-04T00:00:00Z', prerelease=False, id=11, assets=[
+            {'name': 'avibe_os-3.2.11-py3-none-any.whl', 'id': 111, 'digest': 'sha256:' + '1' * 64}]),
+        'gh-v3.2.12rc9': _release('gh-v3.2.12rc9', '2026-12-08T00:00:00Z', prerelease=True, id=17, assets=[
+            {'name': 'avibe_os-3.2.12rc9-py3-none-any.whl', 'id': 23, 'digest': contract.COMPACT_RC_DIGEST}]),
+        'gh-v3.2.12rc10': _release('gh-v3.2.12rc10', '2026-12-09T00:00:00Z', prerelease=True, id=18, assets=[
+            {'name': 'avibe_os-3.2.12rc10-py3-none-any.whl', 'id': 24, 'digest': 'sha256:' + '2' * 64}]),
+        'v3.2.9': _release('v3.2.9', '2026-11-29T00:00:00Z', prerelease=False, id=9, assets=[
+            {'name': 'avibe_os-3.2.9-py3-none-any.whl', 'id': 109, 'digest': 'sha256:' + '9' * 64}]),
+    }
+    installed_venvs: list[str] = []
+
+    monkeypatch.setattr(contract, 'previous_release', lambda repo, release_tag=None: releases[predecessor_tag])
+    monkeypatch.setattr(contract, '_stable_release', lambda repo, tag: releases[tag])
+    monkeypatch.setattr(contract, '_compact_middle_release', lambda repo: releases['gh-v3.2.12rc9'])
+
+    def fake_wheel(repo, release, directory, *, role='predecessor'):
+        identity = contract._published_wheel_identity(release, role)
+        path = directory / identity['name']
+        path.write_bytes(b'wheel')
+        return path, identity
+
+    def fake_install(wheel, venv):
+        venv.mkdir(parents=True, exist_ok=True)
+        py = venv / 'bin/python'
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.touch()
+        installed_venvs.append(str(venv.relative_to(tmp_path)))
+        return py
+
+    def fake_candidate(w):
+        py = w / 'candidate/bin/python'
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.touch()
+        return py
+
+    def fake_seed_cut(candidate, history_python, home):
+        db = home / 'state/vibe.sqlite'
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.write_bytes(b'seeded-main-db')
+        return {'profile': {'version': '3.2.12rc11'}, 'history': {'version': '3.2.11'}, 'run_id': 'run1',
+                'pairing': {}, 'paired_device': 'phone', 'floor': 256 * 1024 * 1024}
+
+    def fake_probe(python, action, home, *, current=False):
+        home.mkdir(parents=True, exist_ok=True)
+        venv_root = python.parent.parent
+        identity = {'version': '3.2.9', 'storage': str(venv_root / 'storage/__init__.py')}
+        if action == 'seed-pairing':
+            return {**identity, 'pairing': {'instance': 'inst'}}
+        if action == 'seed-bulk-history':
+            return {**identity, 'new_messages': contract.BULK_MESSAGES}
+        return identity
+
+    monkeypatch.setattr(contract, '_published_wheel', fake_wheel)
+    monkeypatch.setattr(contract, '_install_wheel', fake_install)
+    monkeypatch.setattr(contract, '_build_candidate', fake_candidate)
+    monkeypatch.setattr(contract, '_seed_cut', fake_seed_cut)
+    monkeypatch.setattr(contract, 'run_probe', fake_probe)
+    monkeypatch.setattr(contract, '_capacity_volume', lambda: tmp_path)
+    monkeypatch.setattr(capacity, 'allocated_main', lambda db, dev: db.stat().st_size)
+    monkeypatch.setattr(capacity, 'volume_numbers', lambda vol, floor, alloc: {'floor_bytes': floor, 'main_allocated_bytes': alloc})
+
+    contract._seed_on_bootstrap('test/repo', None if predecessor_tag == 'v3.2.11' else 'gh-v3.2.12rc11', work)
+    record = json.loads((work / 'bootstrap.json').read_text())
+
+    assert record['predecessor']['tag'] == predecessor_tag
+    assert record['history_wheel']['tag'] == 'v3.2.11'
+    assert record['compact_middle']['tag'] == 'gh-v3.2.12rc9'
+    assert record['history_venv'] == ('venv' if predecessor_tag == 'v3.2.11' else 'compact-writer')
+    # pre-cut-writer must be built outside work/ and deleted before transplant.
+    assert 'pre-cut-writer' in installed_venvs
+    assert not (tmp_path / 'pre-cut-writer').exists()
+    assert not (work / 'pre-cut-writer').exists()
+    expected_work_venvs = {'work/venv'}
+    if predecessor_tag != 'v3.2.11':
+        expected_work_venvs.add('work/compact-writer')
+    if predecessor_tag != 'gh-v3.2.12rc9':
+        expected_work_venvs.add('work/compact-middle')
+    assert {v for v in installed_venvs if v.startswith('work/')} == expected_work_venvs

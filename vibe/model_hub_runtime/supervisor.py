@@ -5,6 +5,7 @@ import json
 import logging
 import signal
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -42,6 +43,7 @@ from vibe.model_hub_runtime.config import (
 )
 from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
+from config.paths import get_state_dir
 from vibe.model_hub_runtime.native_responses_projection import NativeRoute, eligible_source, instance_opted_in
 from vibe.model_hub_runtime.state import EngineStateContentError, EngineStateStore, SourceRecord
 
@@ -442,6 +444,7 @@ class EngineSupervisor:
             generation=generation,
             engine_version=managed.get("version"),
             native_responses=self.native_responses_enabled,
+            antigravity_content_profile=antigravity_content_profile_enabled(),
         )
 
     @property
@@ -500,7 +503,7 @@ class EngineSupervisor:
                 "models.engine.install_failed", reason=reason, os_errno=managed.get("os_errno"),
             )
         install_id = Path(str(managed.get("install_dir") or binary.parent)).name
-        instance_dir, runtime_secrets = self.state_store.prepare_instance(install_id, rotate=False)
+        instance_dir, runtime_secrets = self.state_store.prepare_instance(install_id)
         return managed, binary, instance_dir, runtime_secrets
 
     def note_installation_settled(self) -> None:
@@ -530,7 +533,6 @@ class EngineSupervisor:
             # service left running with the credential being revoked, and
             # revocation must not proceed while that engine may still hold it.
             self._require_stopped_locked()
-            self.state_store.clear_runtime_configs()
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -632,19 +634,6 @@ class EngineSupervisor:
         self._instance = (managed, binary, instance_dir, runtime_secrets)
         port = self._port_allocator()
         config_path = instance_dir / "config.yaml"
-        sources = self.state_store.list_sources()
-        write_engine_config(
-            config_path,
-            host="127.0.0.1",
-            port=port,
-            auth_dir=self.state_store.auth_dir,
-            runtime_secrets=runtime_secrets,
-            sources=sources,
-            state_store=self.state_store,
-            generation=self._next_generation_locked(),
-            engine_version=managed.get("version"),
-            native_responses=self.native_responses_enabled,
-        )
         connection = EngineConnection(
             base_url=f"http://127.0.0.1:{port}",
             management_key=runtime_secrets.management_key,
@@ -664,6 +653,17 @@ class EngineSupervisor:
                 os_errno=self._record_os_errno,
             )
         try:
+            write_engine_config(
+                config_path, host="127.0.0.1", port=port, auth_dir=self.state_store.auth_dir,
+                runtime_secrets=runtime_secrets, sources=self.state_store.list_sources(), state_store=self.state_store,
+                generation=self._next_generation_locked(), engine_version=managed.get("version"),
+                native_responses=self.native_responses_enabled,
+                antigravity_content_profile=antigravity_content_profile_enabled(),
+            )
+        except BaseException:
+            self._store_engine_records_locked([])
+            raise
+        try:
             process = self._process_factory(
                 [str(binary), "-config", str(config_path)],
                 cwd=instance_dir,
@@ -677,6 +677,7 @@ class EngineSupervisor:
         except (OSError, ValueError) as exc:
             # No process was created, so nothing can carry this marker: retire the
             # launch record directly instead of scanning for a tree that never was.
+            config_path.unlink(missing_ok=True)
             if not self._store_engine_records_locked([]):
                 raise EngineUnavailableError(
                     "models.engine.start_failed", reason="engine_untracked",
@@ -1060,12 +1061,34 @@ class EngineSupervisor:
         # in the narrower pid/group probe, owns that diagnostic.
         if survivors and self._record_os_errno is None:
             self._record_os_errno = survivor_os_errno
-        return stored and not survivors
+        if not stored or survivors:
+            return False
+        # No tree (including one inherited from a crashed service) can reload
+        # these files. A later launch renders its own port and fresh secrets.
+        self.state_store.clear_runtime_configs()
+        return True
 
 def _serialize_engine_record(record: _EngineRecord) -> dict[str, Any]:
     if record.identity is not None:
         return serialize_process_identity(record.identity)
     return {"worker_fingerprint": record.worker_fingerprint}
+
+
+def antigravity_content_profile_enabled() -> bool:
+    """The AGY content profile is on by default for Antigravity.
+
+    Leaving it off would send Avibe users through the Hub client identity, which
+    is the shape this profile exists to avoid; a user-facing choice would make
+    the unsafe state one click away. The marker below is an emergency kill switch
+    for debugging or rollback, not an ordinary setting. A running engine picks
+    the value up on its next render/restart.
+    """
+    try:
+        return not stat.S_ISREG(
+            (get_state_dir() / "disable-antigravity-content-profile").lstat().st_mode
+        )
+    except (OSError, RuntimeError):
+        return True
 
 
 def _allocate_loopback_port() -> int:

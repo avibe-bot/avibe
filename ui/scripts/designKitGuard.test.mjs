@@ -44,6 +44,10 @@ const MIXED_OR_NATIVE_APPROVED_KIT_FRAMES = new Map([
     'Standard frames are shipped; only the two future protected-sandbox handoff frames remain approved in kit/vault-mnemonic/create.tsx.',
   ],
   [
+    'vault/totp',
+    'Standard and Avibe-owned frames are shipped; only the future protected-sandbox reveal frame remains approved in kit/vault-totp.tsx.',
+  ],
+  [
     'update/panel',
     'Draws the shipped update panel inside update/surfaces.tsx captions via kit/draft.ts with approved status (pre-existing outside #3445).',
   ],

@@ -248,7 +248,7 @@ def read_release_report(junit_dir: Path, repo_root: Path = REPO_ROOT) -> dict[st
     return outcomes
 
 
-def matrix_size(job: dict, *, mode: str | None = None) -> int:
+def matrix_size(job: dict, *, mode: str | None = None, outputs: dict | None = None) -> int:
     """How many runs a job's matrix makes: the product of its value lists, or its ``include`` entries alone."""
 
     matrix = (job.get("strategy") or {}).get("matrix")
@@ -262,6 +262,19 @@ def matrix_size(job: dict, *, mode: str | None = None) -> int:
         matrix = {**matrix, 'python': unit_python_versions(mode)}
         if matrix.get('shard') == '${{ fromJSON(needs.changes.outputs.unit_shards) }}':
             matrix['shard'] = unit_shards(mode=mode)
+    if matrix.get('target') == '${{ fromJSON(needs.changes.outputs.macos_native_targets) }}':
+        from scripts.ci_scope import MACOS_NATIVE_TARGETS
+
+        if mode == 'MASTER_FULL':
+            matrix = {**matrix, 'target': list(MACOS_NATIVE_TARGETS)}
+        elif outputs is not None and 'macos_native_targets' in outputs:
+            targets = json.loads(outputs['macos_native_targets'])
+            if isinstance(targets, list):
+                if not targets:
+                    return 0
+                matrix = {**matrix, 'target': targets}
+        else:
+            matrix = {**matrix, 'target': list(MACOS_NATIVE_TARGETS)}
     size = 1
     lists = [value for key, value in matrix.items() if key not in ("include", "exclude") and isinstance(value, list)]
     for value in lists:
@@ -764,7 +777,7 @@ def main(argv: list[str]) -> int:
         return 0
 
     from scripts import pytest_collection
-    from scripts.ci_scope import check_results, plan_from_needs, validate_unit_matrix
+    from scripts.ci_scope import check_results, plan_from_needs, validate_macos_native_matrix, validate_unit_matrix
 
     try:
         needs = json.loads(os.environ.get("NEEDS_JSON", ""))
@@ -774,11 +787,20 @@ def main(argv: list[str]) -> int:
             raise ValueError("Scenario evidence mode must match the classified scope")
         producers = tuple(job for job in needs if job != "changes")
         problems = check_results(plan, needs, producers)
+        outputs = needs["changes"].get("outputs", {})
         if plan["jobs"][UNIT_SHARD_JOB] == "run":
-            outputs = needs["changes"].get("outputs", {})
             if outputs.get("portfolio") == "true":
                 problems.append("scenario-evidence cannot validate a portfolio unit shard layout")
             problems.extend(validate_unit_matrix(outputs, mode=plan["mode"], portfolio=False))
+        if "macos-native-checks" in producers:
+            problems.extend(
+                validate_macos_native_matrix(
+                    outputs,
+                    mode=plan["mode"],
+                    dispatch=plan["jobs"],
+                    portfolio=False,
+                )
+            )
         if problems:
             raise ValueError("; ".join(problems))
     except (ValueError, KeyError, TypeError) as exc:
@@ -788,7 +810,8 @@ def main(argv: list[str]) -> int:
     reports = read_reports(junit_dir)
     lint_commands = pytest_commands(WORKFLOWS / LINT_WORKFLOW)
     lint_runs = {
-        job_id: matrix_size(job, mode=plan['mode']) for job_id, job in workflow_jobs(WORKFLOWS / LINT_WORKFLOW).items()
+        job_id: matrix_size(job, mode=plan['mode'], outputs=outputs)
+        for job_id, job in workflow_jobs(WORKFLOWS / LINT_WORKFLOW).items()
         if "AVIBE_CI_JUNIT_DIR" in job.get("env", {})
     }
     release_commands = [args for name in RELEASE_WORKFLOWS for commands in pytest_commands(WORKFLOWS / name).values() for args in commands]

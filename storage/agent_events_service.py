@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 
 from storage.db import try_read_index
 from storage.models import agent_events
+from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.skill_catalogs import read_content
 
 
@@ -38,9 +39,17 @@ def _new_event_id() -> str:
     return f"evt_{int(time.time() * 1_000_000):015x}{uuid.uuid4().hex[:8]}"
 
 
-def _row_to_payload(conn: Connection, row: dict[str, Any]) -> dict[str, Any]:
+def _row_to_payload(
+    conn: Connection,
+    row: dict[str, Any],
+    *,
+    hydrate_blobs: bool = True,
+) -> dict[str, Any]:
+    raw_content = read_content(conn, row)
+    if hydrate_blobs and row.get("event_type") == "tool_result" and row.get("visibility") == "context":
+        raw_content = hydrate_tool_result(conn, raw_content)
     try:
-        content = json.loads(read_content(conn, row))
+        content = json.loads(raw_content)
     except json.JSONDecodeError:
         content = {}
     try:
@@ -165,7 +174,8 @@ def list_session_events(
     # only used engine.connect(); releasing it never commits caller-owned work.
     with conn.begin_nested():
         result = _session_event_rows(conn, session_id, event_types, limit, newest_first)
-        rows = [_row_to_payload(conn, dict(row)) for row in result.mappings().all()]
+        raw_rows = hydrate_event_rows(conn, [dict(row) for row in result.mappings().all()])
+        rows = [_row_to_payload(conn, row, hydrate_blobs=False) for row in raw_rows]
     if newest_first:
         rows.reverse()
     return rows
