@@ -609,6 +609,39 @@ def test_capacity_window_checks_and_reports_one_statvfs_sample(tmp_path, monkeyp
     assert facts['used_bytes_before'] == 1024 * mib - free
 
 
+def test_constrain_settles_before_sizing_reserve_and_sampling_baseline(tmp_path, monkeypatch):
+    from scripts import sqlite_proof_capacity as capacity
+
+    calls = []
+    floor = capacity.MIN_PRODUCT_FLOOR
+    target = floor + capacity.FLOOR_HEADROOM
+    free = iter([target + 4096, target])
+
+    def allocated(*args):
+        calls.append('main')
+        return target + capacity.MAIN_GAP
+
+    def statvfs(path):
+        calls.append('volume')
+        blocks = next(free) // 4096
+        return SimpleNamespace(f_bavail=blocks, f_bfree=blocks, f_blocks=2 * blocks, f_frsize=4096)
+
+    def reserve(fd, offset, size):
+        calls.append('reserve')
+        assert (offset, size) == (0, 4096)
+        os.write(fd, b'x' * size)
+
+    monkeypatch.setattr(capacity, 'verify_volume', lambda path: path.stat().st_dev)
+    monkeypatch.setattr(capacity, '_check_destinations', lambda *args: None)
+    monkeypatch.setattr(os, 'sync', lambda: calls.append('sync'))
+    monkeypatch.setattr(capacity, 'allocated_main', allocated)
+    monkeypatch.setattr(os, 'statvfs', statvfs)
+    monkeypatch.setattr(os, 'posix_fallocate', reserve, raising=False)
+    with capacity.constrain(tmp_path, tmp_path, {}, floor=floor) as baseline:
+        assert baseline['available_bytes'] == target
+        assert calls == ['sync', 'main', 'volume', 'reserve', 'main', 'volume']
+
+
 def test_position_verification_opens_existing_database_read_only(tmp_path, monkeypatch):
     from contextlib import closing
 
@@ -919,6 +952,11 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
         assert python == candidate and home == tmp_path
         assert required is expect_refusal and block_size == 4096
         calls.append('ordinary')
+        if failure == 'used-bytes':
+            (home / 'scratch').write_bytes(b'x' * 4096)
+            (home / 'empty').touch()
+            (home / '.sqlite-proof-reserve').write_bytes(b'x' * 4096)
+            (home / 'alias').symlink_to(home / 'scratch')
         return 32768 if later else 0
 
     def position(*args):
@@ -963,6 +1001,7 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
         assert not calls
         return
     if failure == 'used-bytes':
+        (tmp_path / 'scratch').touch()
         with pytest.raises(RuntimeError, match='grew the bounded volume beyond SQLite side-file'):
             contract.verify_predecessor(predecessor, tmp_path, **args)
         assert calls == ['constrain', 'ordinary', stages[0], 'release-constraint']
@@ -974,6 +1013,13 @@ def test_ordinary_gate_uses_installed_graph_from_held_home_not_release_mode(tmp_
         assert contract.verify_predecessor(predecessor, tmp_path, **args)[0] == 4
         assert calls == ['constrain', 'ordinary', *stages, 'service-start', 'release-constraint']
     log = capsys.readouterr().out
+    if failure == 'used-bytes':
+        allocated = (tmp_path / 'scratch').lstat().st_blocks * 512
+        assert allocated > 0
+        assert json.loads(log.splitlines()[-1]) == {'ordinary_allocation_changes': [
+            dict(path='scratch', before_bytes=0, after_bytes=allocated, delta_bytes=allocated),
+            dict(path='empty', before_bytes=None, after_bytes=0, delta_bytes=0),
+        ]}
     assert ('candidate adds no pending schema: refusal not applicable' in log) is (not later)
     assert ('admitted: later revisions add nothing an opener needs' in log) is (later == 'admit')
     assert ('"free_bytes_after_ordinary_admission": 273' in log) is (not expect_refusal and not failure)

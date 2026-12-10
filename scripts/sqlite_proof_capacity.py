@@ -13,6 +13,7 @@ MIB = 1024 * 1024
 MIN_PRODUCT_FLOOR = 256 * MIB
 MAIN_GAP = 64 * MIB
 FLOOR_HEADROOM = 4 * MIB
+_RESERVE = '.sqlite-proof-reserve'
 
 
 def _mounts():
@@ -100,6 +101,32 @@ def check_window(volume: Path, db: Path, floor: int, *, stage: str = 'reserve ba
     return numbers
 
 
+def file_allocations(volume: Path) -> dict[str, int]:
+    """Physical bytes by relative path, without following links or opening files."""
+    def walk_error(error):
+        # mkfs creates this empty, root-only directory on the fresh proof volume.
+        if not (isinstance(error, PermissionError) and Path(error.filename) == volume / 'lost+found'):
+            raise error
+
+    sizes = {}
+    for directory, _, names in os.walk(volume, onerror=walk_error):
+        for name in names:
+            path = Path(directory, name)
+            relative = str(path.relative_to(volume))
+            if relative != _RESERVE:
+                entry = path.lstat()
+                if stat.S_ISREG(entry.st_mode):
+                    sizes[relative] = entry.st_blocks * 512
+    return sizes
+
+
+def allocation_changes(before: dict[str, int], after: dict[str, int]) -> list[dict]:
+    changes = [dict(path=path, before_bytes=before.get(path), after_bytes=after.get(path),
+                    delta_bytes=after.get(path, 0) - before.get(path, 0))
+               for path in before.keys() | after.keys() if before.get(path) != after.get(path)]
+    return sorted(changes, key=lambda change: (-abs(change['delta_bytes']), change['path']))[:20]
+
+
 @contextmanager
 def constrain(volume: Path, home: Path, env: dict, *, floor: int):
     """Leave a narrow free-space window, without filling any backing filesystem."""
@@ -108,6 +135,8 @@ def constrain(volume: Path, home: Path, env: dict, *, floor: int):
     volume = volume.resolve(strict=True)
     device = verify_volume(volume)
     _check_destinations(volume, home, env, device)
+    # Settle earlier writes (including the transplanted main DB) outside the measured window.
+    os.sync()
     allocated = allocated_main(home / 'state/vibe.sqlite', device)
     target = floor + FLOOR_HEADROOM
     if allocated - target < MAIN_GAP:
@@ -117,7 +146,7 @@ def constrain(volume: Path, home: Path, env: dict, *, floor: int):
     amount = (fs.f_bavail * unit - target) // unit * unit
     if amount <= 0:
         raise RuntimeError('Not enough starting capacity on the disposable volume')
-    ballast = volume / '.sqlite-proof-reserve'
+    ballast = volume / _RESERVE
     with ballast.open('xb') as file:
         try:
             os.posix_fallocate(file.fileno(), 0, amount)
