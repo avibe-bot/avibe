@@ -5302,7 +5302,7 @@ def _vault_delivery_payload(payload: dict, *, signing_context: dict | None = Non
         # that explicit context, not a second caller-supplied copy in delivery.
         delivery.pop("signing_context", None)
         delivery.pop("signingContext", None)
-    for key in ("session_id", "skill", "command", "egress", "mode"):
+    for key in ("session_id", "skill", "command", "egress", "mode", "reason"):
         if payload.get(key) is not None:
             delivery[key] = payload[key]
     return delivery

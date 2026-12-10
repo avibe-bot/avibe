@@ -10175,6 +10175,9 @@ def _vault_cli_requester(args) -> dict:
     skill = (getattr(args, "skill", None) or "").strip()
     if skill:
         requester["skill"] = skill
+    reason = (getattr(args, "reason", None) or "").strip()
+    if reason:
+        requester["reason"] = reason
     if _vault_callback_disabled(args):
         # Opt out of auto-resume: the daemon sweep marks this request's callback "skipped".
         requester["callback_disabled"] = True
@@ -10210,6 +10213,9 @@ def _vault_cli_delivery(args, **fields) -> dict:
     egress = getattr(args, "egress", None)
     if egress:
         delivery["egress"] = egress
+    reason = (getattr(args, "reason", None) or "").strip()
+    if reason:
+        delivery["reason"] = reason
     return delivery
 
 
@@ -11139,6 +11145,10 @@ def _vault_cli_delivery_context(args, *, mode: str, **extra) -> tuple[dict, dict
     if session_id:
         requester["session_id"] = session_id
         delivery["session_id"] = session_id
+    reason = (getattr(args, "reason", None) or "").strip()
+    if reason:
+        requester["reason"] = reason
+        delivery["reason"] = reason
     return requester, delivery, session_id
 
 
@@ -11583,7 +11593,7 @@ def _resolve_vault_run_delivery(
 ):
     from storage import vault_service
 
-    requester, delivery, session_id = _vault_cli_delivery_context(args, mode="run", command=command_argv)
+    requester, delivery, session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
     if source_selector:
         delivery["source_selector"] = source_selector
     metas, captures = _capture_vault_batch(
@@ -11840,7 +11850,13 @@ def _resolve_vault_inject_delivery(
 ):
     from storage import vault_service
 
-    requester, delivery, session_id = _vault_cli_delivery_context(args, mode="inject", path=path, format=fmt)
+    requester, delivery, session_id = _vault_cli_delivery_context(
+        args,
+        mode="inject",
+        path=path,
+        format=fmt,
+        command=vault_service.format_inject_command(path, fmt),
+    )
     names = list(mapping.values())
     secret_names = list(dict.fromkeys(_record_secret_name(record) for record in names))
     metas, captures = _capture_vault_batch(engine, names, mode="inject")
@@ -12173,7 +12189,7 @@ def cmd_vault_run(args):
                 engine,
                 [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
             )
-            requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=command_argv)
+            requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
             _pin_vault_run_approval(delivery, audit_identities)
             protected_names = [
                 _record_secret_name(secret["name"])
@@ -13177,6 +13193,9 @@ def cmd_vault_fetch(args):
     )}
     if getattr(args, "provision_request_id", None) is not None:
         arguments["provision_request_id"] = args.provision_request_id
+    raw_reason = getattr(args, "reason", None)
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        arguments["reason"] = raw_reason.strip()
     arguments.update(caller_pid=os.getpid(), no_approval_wait=original_no_approval_wait)
     output = getattr(args, "output", None)
     try:
@@ -13405,6 +13424,7 @@ def cmd_vault_inject(args):
                 mode="inject",
                 path=resolved_out,
                 format=fmt,
+                command=vault_service.format_inject_command(resolved_out, fmt),
             )
             delivery["source_selector"] = source_selector
             delivery["protected_secret_names"] = list(
@@ -13514,7 +13534,7 @@ def cmd_vault_totp(args):
             field_name = str(entry["field"])
             record_name = str(entry["name"])
         requester, delivery, _session_id = _vault_cli_delivery_context(
-            args, mode="totp", command=["vibe", "vault", "totp", f"{secret_name}.{field_name}"]
+            args, mode="totp", command=shlex.join(["vibe", "vault", "totp", f"{secret_name}.{field_name}"])
         )
         delivery["field"] = field_name
         if reason:
@@ -21753,6 +21773,7 @@ def build_parser():
     vault_run_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
     vault_run_parser.add_argument("--provision-request-id", action="append", metavar="ID",
                                   help="Require the selected temporary record from this fulfilled request (repeatable)")
+    vault_run_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     _add_vault_approval_wait_args(vault_run_parser)
     vault_run_parser.add_argument("command_argv", nargs=argparse.REMAINDER, help="-- followed by the command to run")
     _add_json_noop(vault_run_parser)
@@ -21779,6 +21800,7 @@ def build_parser():
     vault_fetch_parser.add_argument("--output", help="Write the response body to this file instead of stdout")
     vault_fetch_parser.add_argument("--provision-request-id", metavar="ID",
                                     help="Require the selected temporary record from this fulfilled request")
+    vault_fetch_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     _add_vault_approval_wait_args(vault_fetch_parser)
     _add_json_noop(vault_fetch_parser)
 
@@ -21798,6 +21820,7 @@ def build_parser():
     vault_access_parser.add_argument("--skill", help="Skill requesting the secret")
     vault_access_parser.add_argument("--command", dest="operation_command", help="Command or operation shown to the user")
     vault_access_parser.add_argument("--egress", help="Egress description shown to the user")
+    vault_access_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     vault_access_parser.add_argument(
         "--no-callback",
         action="store_true",
@@ -21847,6 +21870,7 @@ def build_parser():
     vault_sign_parser.add_argument("--skill", help="Requesting Skill")
     vault_sign_parser.add_argument("--command", dest="operation_command", help="Operation shown to the user")
     vault_sign_parser.add_argument("--egress", help="Egress description shown to the user")
+    vault_sign_parser.add_argument("--reason", metavar="TEXT", help="Why this signature is needed — one plain sentence shown on the approval card")
     vault_signing_context_input = vault_sign_parser.add_mutually_exclusive_group()
     vault_signing_context_input.add_argument(
         "--signing-context-json", metavar="JSON",
@@ -21933,6 +21957,7 @@ def build_parser():
     vault_inject_parser.add_argument("--skill", action="append", metavar="SKILL", help="Sugar for --tag skill:SKILL. Repeatable.")
     vault_inject_parser.add_argument("--out", required=True, metavar="FILE", help="Output file (written 0600)")
     vault_inject_parser.add_argument("--format", default="dotenv", choices=["dotenv", "json", "yaml", "toml"], help="Output format (default dotenv)")
+    vault_inject_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
     _add_json_noop(vault_inject_parser)
 
     vault_totp_parser = vault_subparsers.add_parser(
@@ -21947,7 +21972,7 @@ def build_parser():
     )
     vault_totp_parser.add_argument("ref", metavar="NAME[.field]", help="Vault secret or TOTP field reference (e.g. GITHUB_LOGIN.totp)")
     vault_totp_parser.add_argument("--min-ttl", type=int, default=None, metavar="SECS", help="Wait for the next code if fewer than SECS remain (0-60)")
-    vault_totp_parser.add_argument("--reason", default=None, metavar="TEXT", help="Human-readable reason shown on the approval card")
+    vault_totp_parser.add_argument("--reason", default=None, metavar="TEXT", help="Why this 2FA code is needed — one plain sentence shown on the approval card")
     vault_totp_parser.add_argument("--session-id", default=None, help="Bind approval request/grant to this session id")
     vault_totp_parser.add_argument("--approval-wait", type=float, default=None, metavar="SECS", help="Seconds to wait for approval if required")
     vault_totp_parser.add_argument("--no-approval-wait", action="store_true", help="Return approval_required immediately instead of waiting")

@@ -7394,6 +7394,7 @@
       "secret": "Secret",
       "description": "Description",
       "reason": "Reason",
+      "noReason": "The requester gave no reason",
       "tags": "Tags",
       "key": "Key",
       "session": "Session",

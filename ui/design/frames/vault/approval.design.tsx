@@ -29,17 +29,169 @@ const signSummary: VaultRequest = {
 const summaryFixtures = (full: unknown, summary: VaultRequest = signSummary) =>
   vaultFixtures({ ...vaultApi({ grants: [], requests: [summary] }), '/api/vault/requests/vrq_btc': full });
 
+// Four review states for the approval card clarity upgrade:
+// (1) reason + command, (2) command only, (3) neither (visible silence), (4) protected fetch with reason + egress.
+const clarityWithReasonAndCommand: VaultRequest = {
+  ...accessRequest,
+  id: 'vrq_clarity_reason_cmd',
+  card: {
+    ...accessRequest.card,
+    reason: isEn ? 'Sync daily embedding vectors to the search index' : '同步每日向量索引到检索库',
+    command: 'python scripts/sync_embeddings.py --since 2026-12-01',
+    egress: 'POST api.openai.com/v1/embeddings',
+  },
+};
+
+const clarityCommandOnly: VaultRequest = {
+  ...accessRequest,
+  id: 'vrq_clarity_cmd_only',
+  card: {
+    ...accessRequest.card,
+    reason: null,
+    command: 'python scripts/sync_embeddings.py --since 2026-12-01',
+    egress: null,
+  },
+};
+
+const claritySilent: VaultRequest = {
+  ...accessRequest,
+  id: 'vrq_clarity_silent',
+  delivery: {},
+  card: {
+    ...accessRequest.card,
+    reason: null,
+    command: null,
+    egress: null,
+  },
+};
+
+const clarityProtectedFetch: VaultRequest = {
+  ...accessRequest,
+  id: 'vrq_clarity_protected_fetch',
+  secret_name: 'SUPABASE_OPS_WRITE_TOKEN',
+  session: {
+    id: 'ses_demo_cloudops',
+    title: isEn ? 'Cloud ops · Supabase dev key' : '云运维 · 创建 Supabase dev 临时密钥',
+    label: null,
+    platform: 'web',
+    scope_kind: 'channel',
+    is_workbench: true,
+  },
+  delivery: { mode: 'fetch', host: 'api.supabase.com', method: 'POST' },
+  card: {
+    ...accessRequest.card,
+    secret_name: 'SUPABASE_OPS_WRITE_TOKEN',
+    secret_names: ['SUPABASE_OPS_WRITE_TOKEN'],
+    protected_secret_names: ['SUPABASE_OPS_WRITE_TOKEN'],
+    protection: 'protected',
+    purpose: 'fetch',
+    reason: isEn ? 'Create a temporary API key in the Supabase dev project' : '在 Supabase dev 项目里创建一个临时 API Key',
+    command: null,
+    egress: 'POST api.supabase.com/v1/projects/dev-proj/api-keys',
+    source_selector: { env: ['SUPABASE_OPS_WRITE_TOKEN'] },
+    grant_options: [{
+      grant_id: 'grt_clarity_prot',
+      default_ttl_seconds: 300,
+      session_binding_default: true,
+      member_count: 1,
+      member_snapshot: ['SUPABASE_OPS_WRITE_TOKEN'],
+      unlock_material: [{
+        name: 'SUPABASE_OPS_WRITE_TOKEN',
+        kind: 'static',
+        envelope: { ciphertext: 'c2VhbGVk', nonce: 'bm9uY2U=', wrap_meta: '{}' },
+      }],
+    }],
+  },
+};
+
 const designFrames = frames([
   {
     name: 'access',
-    title: '审批 · Agent 想使用一个密钥',
+    title: '审批 · Agent 想使用一个密钥（有用途说明与命令）',
     width: 1192,
     height: 900,
     status: 'shipped',
     route: '/vaults',
-    fixtures: pending(accessRequest),
+    fixtures: pending(clarityWithReasonAndCommand),
     click: review,
     render: page,
+  },
+  {
+    name: 'access-command-only',
+    title: '审批 · 仅命令（未提供用途说明）',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(clarityCommandOnly),
+    click: review,
+    render: page,
+  },
+  {
+    name: 'access-silent',
+    title: '审批 · 未提供用途与命令（明确提示静默）',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(claritySilent),
+    click: review,
+    render: page,
+  },
+  {
+    name: 'access-protected-fetch',
+    title: '审批 · 保护档 Fetch（有用途说明与目标请求）',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(clarityProtectedFetch),
+    click: review,
+    render: page,
+  },
+  {
+    name: 'access-phone',
+    title: '审批 · 有用途说明与命令 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(clarityWithReasonAndCommand),
+    click: review,
+    render: phone,
+  },
+  {
+    name: 'access-command-only-phone',
+    title: '审批 · 仅命令 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(clarityCommandOnly),
+    click: review,
+    render: phone,
+  },
+  {
+    name: 'access-silent-phone',
+    title: '审批 · 未提供用途与命令 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(claritySilent),
+    click: review,
+    render: phone,
+  },
+  {
+    name: 'access-protected-fetch-phone',
+    title: '审批 · 保护档 Fetch · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(clarityProtectedFetch),
+    click: review,
+    render: phone,
   },
   {
     name: 'access-skill',
@@ -73,17 +225,6 @@ const designFrames = frames([
     fixtures: pending(deleteRequest),
     click: review,
     render: page,
-  },
-  {
-    name: 'access-phone',
-    title: '审批 · 使用密钥 · 手机',
-    width: 390,
-    height: 844,
-    status: 'shipped',
-    route: '/vaults',
-    fixtures: pending(accessRequest),
-    click: review,
-    render: phone,
   },
   {
     name: 'access-phone-narrow',

@@ -1222,3 +1222,133 @@ describe('VaultApprovalCard narrow-width footer layout', () => {
     expect(badge.parentElement?.className).toContain('flex-wrap');
   });
 });
+
+describe('VaultApprovalCard human-review order, reason, and silence visibility', () => {
+  const baseSession = {
+    id: 'sessyzd633d4e',
+    title: 'Supabase dev key rotation',
+    label: null,
+    platform: 'web',
+    scope_kind: 'channel',
+    is_workbench: false,
+  };
+
+  it('orders details as Session -> Reason -> Command/Egress -> Secret and shows reason with command', async () => {
+    await i18n.changeLanguage('en');
+    const req: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_reason_cmd',
+      secret_name: 'DEPLOY_TOKEN',
+      session: baseSession,
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['DEPLOY_TOKEN'],
+        protected_secret_names: [],
+        reason: 'Sync nightly embeddings index',
+        command: 'python scripts/sync.py --since 2026-12-01',
+        egress: 'POST api.openai.com/v1/embeddings',
+        grant_options: [{ grant_id: 'grt_1', unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const sessionEl = screen.getByText('Supabase dev key rotation');
+    const reasonEl = screen.getByText('Sync nightly embeddings index');
+    const commandEl = screen.getByText('python scripts/sync.py --since 2026-12-01');
+    const egressEl = screen.getByText('POST api.openai.com/v1/embeddings');
+    const secretEl = screen.getByText('DEPLOY_TOKEN');
+
+    expect(Boolean(sessionEl.compareDocumentPosition(reasonEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(reasonEl.compareDocumentPosition(commandEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(commandEl.compareDocumentPosition(egressEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(egressEl.compareDocumentPosition(secretEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+  });
+
+  it('omits the silence line when a command is present without a reason', async () => {
+    await i18n.changeLanguage('en');
+    const req: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_cmd_only',
+      secret_name: 'DEPLOY_TOKEN',
+      session: baseSession,
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['DEPLOY_TOKEN'],
+        protected_secret_names: [],
+        command: 'bash deploy.sh --env staging',
+        grant_options: [{ grant_id: 'grt_2', unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText('bash deploy.sh --env staging')).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+  });
+
+  it.each(['en', 'zh'] as const)('makes silence visible when neither reason nor command/egress was given (%s)', async (language) => {
+    await i18n.changeLanguage(language);
+    const copy = language === 'zh' ? zh : en;
+    const req: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_silent',
+      secret_name: 'LEGACY_TOKEN',
+      session: baseSession,
+      delivery: {},
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['LEGACY_TOKEN'],
+        protected_secret_names: [],
+        grant_options: [{ grant_id: 'grt_3', unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const sessionEl = screen.getByText('Supabase dev key rotation');
+    const silentEl = screen.getByText(copy.vaults.approval.noReason);
+    const secretEl = screen.getByText('LEGACY_TOKEN');
+    expect(Boolean(sessionEl.compareDocumentPosition(silentEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(silentEl.compareDocumentPosition(secretEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  });
+
+  it('derives fetch egress fallback for pre-upgrade pending fetch requests with null card.egress', async () => {
+    await i18n.changeLanguage('zh');
+    const legacyFetchReq: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_8801fb4f955c',
+      secret_name: 'SUPABASE_OPS_WRITE_TOKEN',
+      session: baseSession,
+      delivery: { mode: 'fetch', host: 'api.supabase.com', method: 'POST' },
+      card: {
+        ...protectedAccess.card,
+        secret_names: ['SUPABASE_OPS_WRITE_TOKEN'],
+        protected_secret_names: ['SUPABASE_OPS_WRITE_TOKEN'],
+        command: null,
+        egress: null,
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={legacyFetchReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText('POST api.supabase.com')).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.approval.noReason)).toBeNull();
+  });
+});

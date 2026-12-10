@@ -34,7 +34,7 @@ Rules:
 - Generate only a **new** static Standard secret or an explicit new `--field` of an existing static Standard secret. Existing names without a new field, existing fields (including the default alias), Protected targets and keypairs are refused with a `vibe vault request` hint. For an existing value or Protected secret, ask the user through `request`; never rotate or overwrite it by generating under another name to bypass the refusal.
 - `export` remains deprecated and has no delivery. Prefer `run`; advanced `inject` writes a restricted-permission file, so use it only for tools that require file-based configuration.
 - With `vibe vault run`, the child process receives static secrets as environment variables, so never run commands that may print env vars, debug config, or secret-bearing errors.
-- When protected `run` / `fetch` needs approval, Avibe automatically asks the user to decrypt and authorize access, and the command waits for that approval (540 seconds by default; `--approval-wait SECONDS` or `--no-approval-wait` to change it). If the command then succeeds, it ran once: do not run it again. If it returns `approval_required`, `approval_wait_timeout`, or `approval_handed_off`, the command did not run; Avibe resumes this session once the request is decided, and after approval you run the same command once. Stopping a still-pending waiter leaves continuation to that callback. A fetch response lost after approval completion is different: follow its `execution_unknown` guidance rather than assuming the callback will fire.
+- Always pass `--reason '<one plain sentence>'` on `run`, `fetch`, `inject`, `totp`, `access`, and `sign` so the approval card tells the user why the secret is needed. When protected `run` / `fetch` needs approval, Avibe automatically raises the card (filling the command or HTTP method+host+path) and waits (540s default; `--approval-wait` / `--no-approval-wait`). On success it ran once—never replay. On `approval_required`, `approval_wait_timeout`, or `approval_handed_off`, it did not run; wait for session resume, then run once. On `execution_unknown`, follow its guidance rather than assuming a callback.
 - If a Vault command fails with `avault_authorization_required`, avault needs a one-time macOS Keychain authorization on the Mac running Avibe. Do not retry, and do not run `avault` or `vibe vault key authorize` yourself: ask the user to choose Authorize avault on the Vault page (or to run `vibe vault key authorize` on that Mac), then run the command once after they confirm.
 - `vault fetch` requires a running, compatible Avibe service. `service_unavailable` with `execution: not_executed` means no fetch ran; start/update the service only with the appropriate authorization. There is no offline SQLite fallback or automatic service start. `execution_unknown` means the result or approval continuation could not be confirmed: do not replay automatically. In Show `api/*.ts` handlers, use the server-only adapter documented by `use-show-pages` instead of spawning a CLI per fetch.
 - When protected `sign` needs approval, Avibe creates a browser signing request and returns immediately. Do not rerun `sign`; when Avibe resumes this session, follow the callback instruction to read the completed request result and continue with the returned signature.
@@ -101,7 +101,7 @@ Get a live one-time 2FA (TOTP) code without seeing the underlying seed:
 If `GITHUB_LOGIN` has a single TOTP field, bare `vibe vault totp GITHUB_LOGIN` selects it automatically; protected secrets request a one-time approval by default.
 
 Make an authenticated HTTP request. The credential is attached only at egress, and the agent never sees the secret:
-`vibe vault fetch --auth GITHUB_API.token --url https://api.github.com/user`
+`vibe vault fetch --auth GITHUB_API.token --url https://api.github.com/user --reason 'Check GitHub account identity'`
 
 The secret's allowed hosts and auth scheme apply to every field; this attaches one field, not a username/password pair.
 
@@ -111,7 +111,7 @@ For tools that require a file, `inject` uses the same selectors and explicit out
 `vibe vault inject --tag deploy --out deploy.json --format json`
 
 Request approval before a protected `run` with an existing static secret:
-`vibe vault access GITHUB_LOGIN.password --skill deploy --command 'Log in to GitHub' --egress 'github.com'`
+`vibe vault access GITHUB_LOGIN.password --skill deploy --reason 'Log in to GitHub to publish release' --command 'gh release upload' --egress 'github.com'`
 
 For protected `fetch`, run `vibe vault fetch`; it creates the correct fetch approval request when needed.
 

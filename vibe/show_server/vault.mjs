@@ -179,6 +179,7 @@ export async function vaultFetch(options, context = {}) {
     body_b64: options.body == null ? null : Buffer.from(options.body, 'utf8').toString('base64'),
     caller_pid: process.pid, session_id: null, approval_wait: options.approvalWaitSeconds ?? null,
     no_approval_wait: options.noApprovalWait ?? false,
+    ...(typeof options.reason === 'string' && options.reason.trim() ? { reason: options.reason.trim() } : {}),
   };
   let response = await submit(target, 'vault.fetch', args, callerEnv, cwd, 125, context.signal);
   const approval = response.approval;
