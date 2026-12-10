@@ -475,9 +475,10 @@ jobs:
               tests/test_upgrade_flow.py \
               tests/test_install_script.py \
               tests/e2e/test_install_command.py
+            chmod -R u+rwX -- "$lanes" || true
             rm -rf -- "$lanes"
           }
-          trap cleanup_verify_lanes EXIT
+          trap 'cleanup_verify_lanes || true' EXIT
           AVIBE_CORE_WHEEL="$(ls dist/avibe_os-*.whl)"
           AVIBE_CORE_SDIST="$(ls dist/avibe_os-*.tar.gz)"
           VIBE_INSTALL_TEST_WHEEL="$AVIBE_CORE_WHEEL"

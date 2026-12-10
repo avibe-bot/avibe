@@ -1244,6 +1244,9 @@ def test_every_rc_runs_the_stable_release_regressions_on_its_package():
     rc_step_name = "Verify built distribution contracts and release regressions"
     rc_step = _step(rc_job, rc_step_name)
     rc = rc_step["run"]
+    cleanup = rc.split("cleanup_verify_lanes() {\n", 1)[1].split("\n}", 1)[0]
+    assert cleanup.index('chmod -R u+rwX -- "$lanes"') < cleanup.index('rm -rf -- "$lanes"')
+    assert rc.rstrip().endswith("\ncleanup_verify_lanes\ntrap - EXIT")
     assert pytest_files(rc) == pytest_files(stable) == [
         "tests/test_upgrade_flow.py", "tests/test_install_script.py", "tests/e2e/test_install_command.py",
     ]
