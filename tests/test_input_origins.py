@@ -132,3 +132,25 @@ def test_unwritten_turn_origin_survives_detach_and_retained_input_retry(tmp_path
         assert input_origins.for_turn(conn, "retry", session_id="a") == input_origins.InputOrigin(
             "a", "retry", expected.delivery_ids, expected_device,
         )
+
+
+def test_run_origin_failure_does_not_abort_the_callers_transaction(tmp_path, monkeypatch):
+    """MESSAGE-DELIVERY-343: failure to project a Run's device is optional."""
+    engine = create_sqlite_engine(tmp_path / "state.sqlite")
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        _session(conn, "a")
+        row = _input(conn, "a", "delivery-a", here="device-a")
+        _run(conn, "a", "run-a", row)
+
+        def unavailable(_row):
+            # Real SQLite read error, on the same connection as the caller.
+            return conn.exec_driver_sql("SELECT missing_origin FROM state_meta").scalar()
+
+        with monkeypatch.context() as fault:
+            fault.setattr(deliveries, "delivery_input_device", unavailable)
+            assert input_origins.for_run(conn, "run-a", session_id="a") is None
+            _turn(conn, "a", "turn-a", row)
+    with engine.connect() as conn:
+        assert input_origins.for_run(conn, "run-a", session_id="a").here == "device-a"
+        assert deliveries.get_turn(conn, "turn-a")["state"] == "starting"

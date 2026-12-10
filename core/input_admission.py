@@ -19,6 +19,7 @@ delegating to it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Literal, Mapping, Protocol
 
 from sqlalchemy.engine import Connection
@@ -31,6 +32,8 @@ from core.message_priority import (
     priority_for_delivery_intent,
 )
 from storage import message_deliveries
+
+logger = logging.getLogger(__name__)
 
 
 InputSource = Literal[
@@ -273,8 +276,19 @@ def reserve_input(
         }
     )
     event["policy"] = decision.record()
-    if envelope.provenance.here is not None and event.get("kind") == "admission":
-        event["input_device_id"] = envelope.provenance.here
+    here = envelope.provenance.here
+    if event.get("kind") == "admission" and here is not None:
+        # Only a non-empty, SQLite-encodable string may join the mandatory
+        # Delivery history write. Bad optional data must not be serialized.
+        if type(here) is str and here:
+            try:
+                here.encode("utf-8")
+            except UnicodeEncodeError:
+                logger.warning("Ignoring invalid device input origin at admission")
+            else:
+                event["input_device_id"] = here
+        else:
+            logger.warning("Ignoring invalid device input origin at admission")
     return message_deliveries.insert_delivery(
         conn,
         delivery_id=delivery_id,
