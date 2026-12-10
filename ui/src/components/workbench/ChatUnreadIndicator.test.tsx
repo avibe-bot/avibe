@@ -16,7 +16,7 @@ describe('ChatUnreadIndicator', () => {
     const { rerender } = render(<UnreadDivider />);
     const sepZh = screen.getByRole('separator', { name: '未读消息' });
     expect(sepZh.textContent).toContain('未读');
-    const label = sepZh.querySelector('[data-unread-divider-label]');
+    const label = screen.getByText('未读').parentElement;
     expect(label).not.toBeNull();
     expect(label?.className).not.toMatch(/\bborder\b|bg-mint-soft|rounded-full/);
     expect(label?.querySelector('.bg-mint')).not.toBeNull();

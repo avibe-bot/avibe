@@ -17,10 +17,7 @@ export function UnreadDivider() {
         className="h-px flex-1 bg-gradient-to-r from-transparent via-mint/35 to-mint/55"
         aria-hidden="true"
       />
-      <span
-        data-unread-divider-label=""
-        className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium leading-4 text-mint-ink"
-      >
+      <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium leading-4 text-mint-ink">
         <span className="size-1.5 rounded-full bg-mint" aria-hidden="true" />
         <span>{t('chat.unreadDivider')}</span>
       </span>
