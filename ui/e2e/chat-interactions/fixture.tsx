@@ -100,7 +100,7 @@ function MentionRows() {
   const fontSize = Number(new URLSearchParams(location.search).get('fontSize')) || 14;
   return (
     <BotsContext.Provider value={mentionBotsState}>
-      <MessageRow message={mentionMessage} session={session} messageFontSize={fontSize} />
+      <MessageRow message={mentionMessage} messageFontSize={fontSize} />
     </BotsContext.Provider>
   );
 }
@@ -110,12 +110,12 @@ function MentionRows() {
 function HarnessRows() {
   return (
     <div className="flex flex-col gap-3">
-      <MessageRow message={callbacks[0]} session={session} messageFontSize={14} />
+      <MessageRow message={callbacks[0]} messageFontSize={14} />
       <HarnessGroup groupKey="collapsed" members={callbacks} expanded={false} onToggle={noop} />
       <HarnessGroup groupKey="expanded" members={callbacks} expanded onToggle={noop} />
       {callbacks.map((member) => (
         <div key={member.id} className={HARNESS_GROUP_RAIL}>
-          <MessageRow message={member} session={session} messageFontSize={14} />
+          <MessageRow message={member} messageFontSize={14} />
         </div>
       ))}
     </div>
@@ -172,7 +172,7 @@ export function Fixture() {
       ) : params.has('mentions') ? (
         <MentionRows />
       ) : (
-        <MessageRow message={failure ? notice : message} session={session} messageFontSize={14} />
+        <MessageRow message={failure ? notice : message} messageFontSize={14} />
       )}
       <SelectionQuoteToolbar containerRef={containerRef} onQuote={noop} />
     </div>

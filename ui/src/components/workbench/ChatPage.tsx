@@ -6409,7 +6409,7 @@ export const Transcript = memo(function Transcript({
       <>
         {showDividerHere && <UnreadDivider />}
         {before?.map((group) => renderActivityChip(group))}
-        <MessageRowInner
+        <MessageRow
           message={message}
           sessionWorkdir={session.workdir}
           sessionAgentDisplayName={session.agent_display_name}
@@ -7847,8 +7847,15 @@ export const ThinkingBubble: React.FC<{
   );
 };
 
-type MessageRowBaseProps = {
+export type MessageRowProps = {
   message: WorkbenchMessage;
+  sessionWorkdir?: string | null;
+  sessionAgentDisplayName?: string | null;
+  sessionAgentName?: string | null;
+  sessionAgentBackend?: string | null;
+  replyBotName?: string | null;
+  replyBotAvatar?: BotAvatarSpec | null;
+  sourceBotName?: string | null;
   agentDisplayName?: string | null;
   /** The backend the replies come from, resolved through an inherited default. */
   agentBackend?: string | null;
@@ -7887,24 +7894,10 @@ type MessageRowBaseProps = {
   onDepart?: (node: HTMLElement, kind: DepartureKind) => void;
 };
 
-type MessageRowInnerProps = MessageRowBaseProps & {
-  sessionWorkdir?: string | null;
-  sessionAgentDisplayName?: string | null;
-  sessionAgentName?: string | null;
-  sessionAgentBackend?: string | null;
-  replyBotName?: string | null;
-  replyBotAvatar?: BotAvatarSpec | null;
-  sourceBotName?: string | null;
-};
-
-type MessageRowProps = MessageRowBaseProps & {
-  session: WorkbenchSession;
-};
-
 // Memoized row implementation that receives ONLY primitive session/bot fields
 // and never subscribes directly to `useBots()`, so unrelated Bot status updates
 // or `refreshSessionRow()` object replacements never re-render 300 transcript rows.
-const MessageRowInner = memo(function MessageRowInner({
+export const MessageRow = memo(function MessageRow({
   message,
   sessionWorkdir,
   sessionAgentDisplayName,
@@ -7932,7 +7925,7 @@ const MessageRowInner = memo(function MessageRowInner({
   pending = false,
   enterClassName,
   onDepart,
-}: MessageRowInnerProps) {
+}: MessageRowProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   // A sending row that goes is a send withdrawn: it leaves the way it came. Told
@@ -8426,27 +8419,6 @@ const MessageRowInner = memo(function MessageRowInner({
         {time}
       </div>
     </div>
-  );
-});
-
-// Exported backwards-compatible wrapper for direct unit tests that render
-// `<MessageRow session={...} />` outside `<Transcript>` (resolving Bots from
-// context and forwarding primitive session fields into memoized `MessageRowInner`).
-export const MessageRow = memo(function MessageRow({ session, ...rest }: MessageRowProps) {
-  const { botForSession, displayName: botDisplayName } = useBots();
-  const replyBot = botForSession(session.id);
-  const sourceBot = rest.message.source_session_id ? botForSession(rest.message.source_session_id) : undefined;
-  return (
-    <MessageRowInner
-      {...rest}
-      sessionWorkdir={session.workdir}
-      sessionAgentDisplayName={session.agent_display_name}
-      sessionAgentName={session.agent_name}
-      sessionAgentBackend={session.agent_backend}
-      replyBotName={replyBot ? botDisplayName(replyBot) : null}
-      replyBotAvatar={replyBot?.avatar ?? null}
-      sourceBotName={sourceBot ? botDisplayName(sourceBot) : null}
-    />
   );
 });
 

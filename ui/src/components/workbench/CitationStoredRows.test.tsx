@@ -47,7 +47,7 @@ vi.hoisted(() => {
 
 import en from '../../i18n/en.json';
 import { ApiProvider } from '../../context/ApiContext';
-import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { WorkbenchMessage } from '../../context/ApiContext';
 import { ToastProvider } from '../../context/ToastProvider';
 import { activityRowFromMessage } from '../../lib/agentActivity';
 import type { CitationSource } from '../../lib/citations';
@@ -93,22 +93,6 @@ const mount = (ui: ReactElement) => render(
   </I18nextProvider>,
 );
 
-const session = (): WorkbenchSession =>
-  ({
-    id: 'ses_bridge_rows',
-    scope_id: 'scope-1',
-    project_id: 'proj-1',
-    title: 'Citations',
-    agent_id: 'agt-1',
-    agent_name: 'codex',
-    agent_backend: 'codex',
-    status: 'active',
-    agent_status: 'idle',
-    created_at: '2026-09-21T12:00:00Z',
-    updated_at: '2026-09-21T12:00:00Z',
-    metadata: {},
-  }) as WorkbenchSession;
-
 /** The stored row as the workbench receives it over the wire. */
 const message = (entry: StoredRow, text = entry.row.text): WorkbenchMessage =>
   ({
@@ -134,7 +118,7 @@ const results = STORED.filter((entry) => entry.type === 'result').map(
 describe('a stored transcript row', () => {
   it.each(results)('%s badges the link the backend wrote and no other', (_key, entry) => {
     const { container } = mount(
-      <MessageRow message={message(entry)} session={session()} messageFontSize={13} />,
+      <MessageRow message={message(entry)} sessionAgentName="codex" sessionAgentBackend="codex" messageFontSize={13} />,
     );
     const [cite] = entry.row.content.citations;
     const anchors = links(container);
@@ -151,7 +135,7 @@ describe('a stored transcript row', () => {
 
   it.each(results)('%s shows its footer outside the body it measured', (_key, entry) => {
     const { container } = mount(
-      <MessageRow message={message(entry)} session={session()} messageFontSize={13} />,
+      <MessageRow message={message(entry)} sessionAgentName="codex" sessionAgentBackend="codex" messageFontSize={13} />,
     );
     const footer = entry.row.content.result_footer;
     if (!footer) {
@@ -174,7 +158,8 @@ describe('a stored transcript row', () => {
     const { container } = mount(
       <MessageRow
         message={message(entry, `${entry.row.text}\n\nEdited.`)}
-        session={session()}
+        sessionAgentName="codex"
+        sessionAgentBackend="codex"
         messageFontSize={13}
       />,
     );
@@ -197,7 +182,7 @@ describe('a stored transcript row', () => {
     for (const key of ['workbench_row_rewritten_and_carded', 'im_row_flattened_carded_and_folded']) {
       const entry = STORED.find((row) => row.key === key) as StoredRow;
       const { container } = mount(
-        <MessageRow message={message(entry)} session={session()} messageFontSize={13} />,
+        <MessageRow message={message(entry)} sessionAgentName="codex" sessionAgentBackend="codex" messageFontSize={13} />,
       );
       const body = container.querySelector('.vr-markdown') as HTMLElement;
 
@@ -227,7 +212,8 @@ describe('a stored transcript row', () => {
     const { container } = mount(
       <MessageRow
         message={{ ...message(entry), author: 'user', type: 'user' } as WorkbenchMessage}
-        session={session()}
+        sessionAgentName="codex"
+        sessionAgentBackend="codex"
         messageFontSize={13}
       />,
     );
