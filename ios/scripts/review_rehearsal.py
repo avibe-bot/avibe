@@ -884,45 +884,7 @@ def configure_test_run(products: Path) -> None:
         plistlib.dump(spec, stream)
 
 
-SCREEN_NAMES = ("previous_step.png", "account_step_failed.png")
-SCREEN_LIMIT = 2 * 1024 * 1024
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-SCREEN_WITHHELD = (b"secure_field_present\n", b"secure_field_unreadable\n", b"capture_unavailable\n")
-
-
-def stage_failure_screens(source: Path, destination: Path) -> str:
-    """Stage an all-or-nothing pair from the private XCTest writer, never read the result bundle."""
-    if source.is_symlink() or not source.is_dir():
-        return "capture_unavailable"
-    try:
-        names = {entry.name for entry in source.iterdir()}
-        with open_log(source / "screens.status") as receipt:
-            status = receipt.read(32)
-        if names == {"screens.status"} and status in SCREEN_WITHHELD:
-            return status.decode("ascii").rstrip("\n")
-        if status != b"ready\n" or names != {"screens.status", *SCREEN_NAMES}:
-            return "capture_unavailable"
-        images = []
-        for name in SCREEN_NAMES:
-            with open_log(source / name) as image:
-                data = image.read(SCREEN_LIMIT + 1)
-            if not len(PNG_SIGNATURE) < len(data) <= SCREEN_LIMIT or not data.startswith(PNG_SIGNATURE):
-                return "capture_unavailable"
-            images.append(data)
-        destination.mkdir(mode=0o700)
-        for name, data in zip(SCREEN_NAMES, images):
-            with (destination / name).open("xb") as image:
-                if image.write(data) != len(data):
-                    return "capture_unavailable"
-        return "ready"
-    except (OSError, LogTooLarge):
-        return "capture_unavailable"
-
-
 def main(args: list[str]) -> int:
-    if len(args) == 3 and args[0] == "stage-failure-screens":
-        print(stage_failure_screens(Path(args[1]), Path(args[2])))
-        return 0
     if len(args) == 2 and args[0] == "configure-test-run":
         try:
             configure_test_run(Path(args[1]))

@@ -1101,9 +1101,9 @@ def test_scan_blocked_reason_stays_closed(tmp_path, fault, reason):
     assert MARKER.encode() not in scan.stdout
 
 
-def test_workflow_secret_environment_and_bounded_media():
+def test_workflow_secret_environment_and_no_media_or_upload():
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert not re.search(r"recordVideo|\$\{?GITHUB_STEP_SUMMARY", text, re.I)
+    assert not re.search(r"upload-artifact|screenshot|attach|recordVideo|\$\{?GITHUB_STEP_SUMMARY", text, re.I)
     assert not re.search(r"APP_STORE_CONNECT|\bASC_|SIGNING_CERT|\.p12\b|FASTLANE|\bMATCH_", text, re.I)
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
     assert list(workflow["on"]) == ["workflow_dispatch"]
@@ -1130,20 +1130,10 @@ def test_workflow_secret_environment_and_bounded_media():
         "PREFLIGHT": "${{ steps.password-preflight.outcome }}",
         "VOICE_STATUS": "${{ steps.voice-transcribe.outcome }}",
     }
-    cleanup, upload, disposition = steps[sign_in + 1:]
-    assert cleanup["id"] == "final-cleanup" and cleanup["if"] == "${{ always() }}"
-    assert upload["id"] == "upload-failure-screens"
-    assert upload["if"] == ("${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success'"
-                            " && steps.signin.outputs.screens == 'ready' }}")
-    assert upload["with"] == {
-        "name": "rehearsal-screens-${{ github.run_id }}", "retention-days": "3", "if-no-files-found": "error",
-        "path": "".join("${{ runner.temp }}/review-rehearsal-screens/" + name + "\n" for name in rehearsal.SCREEN_NAMES),
-    }
-    assert disposition["if"] == ("${{ always() && inputs.credential_run && steps.signin.outcome != ''"
-                                 " && steps.signin.outcome != 'skipped' }}")
+    assert len(steps) == sign_in + 2  # No later publisher or uploader.
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert inputs["credential_run"]["type"] == "boolean" and inputs["credential_run"]["default"] == "false"
-    assert "destination" not in inputs and "capture_screens" not in inputs
+    assert "destination" not in inputs
     assert inputs["device"] == {
         "description": "Pinned iOS 27.2 rehearsal simulator", "type": "choice", "required": "true",
         "default": "iphone-18-pro-max", "options": ["iphone-18-pro-max", "iphone-17e", "ipad-a16"],
@@ -1156,8 +1146,9 @@ def test_workflow_secret_environment_and_bounded_media():
     assert steps[sign_in]["if"] == ("${{ inputs.credential_run && !cancelled() && (steps.voice-transcribe.outcome == 'success'"
                                      " || steps.voice-transcribe.outcome == 'failure') && runner.debug != '1' }}")
     assert '"$PRIVATE_DIR/voice.log" 2>/dev/null' in steps[transcribe]["run"]
+    assert steps[-1]["if"] == "${{ always() }}"
     assert [step["uses"].split("@", 1)[0] for step in steps if "uses" in step] == [
-        "actions/checkout", "actions/setup-node", "actions/upload-artifact",
+        "actions/checkout", "actions/setup-node",
     ]
     assert all(not re.search(r"\$\{\{[^}]*secrets\b", step.get("run", "")) for step in steps)
     for i in (transcribe, sign_in):
@@ -1324,9 +1315,6 @@ exit "$XCODE_STATUS"
 """,
         "scan": """#!/bin/bash
 set -eu
-if [[ "$1" == -I && "$3" == stage-failure-screens ]]; then
-  exec "$TEST_PYTHON" "$@"
-fi
 [[ -z "${GITHUB_OUTPUT+x}${GITHUB_ENV+x}${GITHUB_STEP_SUMMARY+x}${GITHUB_PATH+x}${GITHUB_STATE+x}" ]] || exit 2
 if [[ "$5" != voice_gate ]]; then
   "$TEST_PYTHON" -c 'import os, stat, sys; sys.exit(stat.S_IMODE(os.stat(sys.argv[1]).st_mode) != 0o600)' "$PRIVATE_DIR/raw-rehearsal.log"
@@ -1408,7 +1396,6 @@ fi
         tool.chmod(0o700)
     env = {
         "PATH": f"{tools}:/usr/bin:/bin", "PRIVATE_DIR": str(private), "SIMULATOR_ID": "synthetic-simulator",
-        "RUNNER_TEMP": str(tmp_path),
         "TEST_RUNNER_REHEARSAL_PASSWORD": MARKER, "TEST_PYTHON": sys.executable,
         **{key: str(tmp_path / key) for key in COMMAND_FILES},
         "SIM_CALLS": str(tmp_path / "sim-calls"), "READY": str(tmp_path / "ready"), "STOPPED": str(tmp_path / "stopped"),
@@ -1423,8 +1410,7 @@ fi
     for name in ("xcodebuild", "xcrun"):
         sign_in = sign_in.replace(f"/usr/bin/{name}", shlex.quote(str(tools / name)))
     sign_in = sign_in.replace("/usr/bin/python3", shlex.quote(str(tools / "scan")))
-    sweep = next(step["run"] for step in steps if step.get("id") == "final-cleanup")
-    return env, sign_in, sweep.replace("/usr/bin/xcrun", shlex.quote(str(tools / "xcrun")))
+    return env, sign_in, steps[-1]["run"].replace("/usr/bin/xcrun", shlex.quote(str(tools / "xcrun")))
 
 
 @pytest.mark.parametrize(("credential_run", "fault", "diagnostic", "exit_code", "inherited"), [
@@ -2255,69 +2241,6 @@ def test_simulator_selection_suppresses_unexpected_tool_diagnostics(tmp_path):
     })
     assert (run.returncode, run.stdout, run.stderr) == (1, b"[rehearsal] simulator=unavailable\n", b"")
     assert not (tmp_path / "env").exists()
-
-
-@pytest.mark.parametrize(("mode", "expected"), [
-    ("pair", "ready"), ("missing", "capture_unavailable"), ("extra", "capture_unavailable"),
-    ("oversize", "capture_unavailable"), ("symlink", "capture_unavailable"),
-    ("not_png", "capture_unavailable"), ("secure_field_present", "secure_field_present"),
-    ("secure_field_unreadable", "secure_field_unreadable"),
-])
-def test_failure_screens_stage_only_the_fixed_bounded_pair(tmp_path, mode, expected):
-    source, destination = tmp_path / "private", tmp_path / "upload"
-    source.mkdir()
-    status = mode if mode.startswith("secure_field_") else "ready"
-    (source / "screens.status").write_text(status + "\n", encoding="ascii")
-    if status == "ready":
-        previous, failed = (source / name for name in rehearsal.SCREEN_NAMES)
-        png = rehearsal.PNG_SIGNATURE + b"\0" * (rehearsal.SCREEN_LIMIT - len(rehearsal.PNG_SIGNATURE))
-        previous.write_bytes(png)
-        if mode == "symlink":
-            failed.symlink_to(previous)
-        elif mode != "missing":
-            failed.write_bytes(b"not_png" if mode == "not_png" else png + (b"\0" if mode == "oversize" else b""))
-        if mode == "extra":
-            (source / "extra.png").write_bytes(png)
-    assert rehearsal.stage_failure_screens(source, destination) == expected
-    if expected == "ready":
-        assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
-        assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
-    else:
-        assert not destination.exists()
-
-
-@pytest.mark.parametrize(("account_failed", "fault", "expected"), [
-    (True, "", "ready"), (True, "scan", "publication_unverified"),
-    (True, "cleanup", "publication_unverified"), (False, "", "publication_unverified"),
-])
-def test_workflow_only_stages_screens_for_verified_account_failure(credential_step, account_failed, fault, expected):
-    env, sign_in, sweep = credential_step
-    source = Path(env["PRIVATE_DIR"]) / "failure-screens"
-    source.mkdir()
-    (source / "screens.status").write_bytes(b"ready\n")
-    png = rehearsal.PNG_SIGNATURE + b"synthetic PNG bytes"
-    for name in rehearsal.SCREEN_NAMES:
-        (source / name).write_bytes(png)
-    if account_failed:
-        index = STEPS.index("account_and_data")
-        failure = _step_row("account_and_data", "failed", "not_hittable", ACCOUNT_SNAPSHOT)
-        Path(env["UI_ROWS"]).write_bytes(b"".join(CANDIDATES[:index]) + failure)
-        env["XCODE_STATUS"] = "65"
-    if fault == "scan":
-        env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "avatar_hittable=false"
-    elif fault == "cleanup":
-        env["FAIL_SIM"] = "erase"
-    result = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    assert (result.returncode, result.stderr) == (int(account_failed), b"")
-    assert Path(env["GITHUB_OUTPUT"]).read_text() == f"screens={expected}\n"
-    destination = Path(env["RUNNER_TEMP"]) / "review-rehearsal-screens"
-    assert destination.exists() is (expected == "ready")
-    if expected == "ready":
-        assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
-        assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
-        env["SIMULATOR_ID"] = ""
-        assert subprocess.run(["/bin/bash", "-c", sweep], env=env, capture_output=True, timeout=8).returncode == 0
-        assert not source.exists() and destination.is_dir()
 
 
 def test_workflow_shell_blocks_parse_and_executable_inputs_are_guarded():
