@@ -55,6 +55,22 @@ def evidence(junit, rows, status):
                 [s for s in frame if isinstance(s, str) and python_symbol.fullmatch(s)]
                 for frame in diag['python_symbols']
             ]
+        if diag.get('failure_trace'):
+            transport[file.stem]['failure_trace'] = [
+                {'kind': row.get('kind') if row.get('kind') in {
+                    'success', 'http_error', 'network_error', 'timeout', 'protocol_error', 'invalid_response',
+                } else 'other', 'http_status': row.get('http_status') if type(row.get('http_status')) is int else None,
+                 'code_sha256': digest(row['code']) if row.get('code') else None,
+                 'markers': [s for s in row.get('detail_markers', []) if s in {
+                     'connection reset', 'unexpected eof', 'context canceled', 'invalid', 'json', 'sse', 'timeout',
+                     'gzip', 'tool', 'tls',
+                 }]}
+                if 'kind' in row else
+                {'recovery_reason': row['recovery_reason'] if row.get('recovery_reason') in {
+                    'server_error', 'network', 'rate_limited', 'quota_exhausted',
+                } else 'other', 'delay_seconds': int(row['delay_seconds'])}
+                for row in diag['failure_trace']
+            ]
         stack = file.with_suffix('.private-stack')
         if stack.is_file():
             # Export only allowlisted Go function symbols, not arguments or full goroutine traces.

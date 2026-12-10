@@ -190,13 +190,35 @@ def _safe_headers(headers, expected_key):
     }}
 
 
-async def _exercise(tmp_path, adapter, source, client_protocol, seen, *, trace=None):
+async def _exercise(tmp_path, adapter, source, client_protocol, seen, *, trace=None, failure_trace=None):
     def note(stage):
         if trace is not None:
             trace.append(stage)
 
     config = _vibey_service(tmp_path, [source]).store.config
     service = service_for(tmp_path, MemoryModelHubStore(config), adapter)
+    if failure_trace is not None:
+        original_upstream_failure = service._upstream_failure
+        original_wait = service.recovery.wait
+
+        def observe_failure(label, outcome, **kwargs):
+            detail = (outcome.upstream_detail or '').lower()
+            failure_trace.append({
+                'kind': outcome.kind.value, 'http_status': outcome.http_status, 'code': outcome.error_code,
+                'detail_markers': [mark for mark in ('connection reset', 'unexpected eof', 'context canceled',
+                                                     'invalid', 'json', 'sse', 'timeout', 'gzip', 'tool', 'tls')
+                                   if mark in detail],
+            })
+            return original_upstream_failure(label, outcome, **kwargs)
+
+        async def observe_recovery_wait(delay, changed):
+            reason = next(iter(service.recovery.annotations(service.store.load()).values()), None)
+            failure_trace.append({'recovery_reason': reason.reason if reason is not None else None,
+                                  'delay_seconds': round(delay)})
+            return await original_wait(delay, changed)
+
+        service._upstream_failure = observe_failure
+        service.recovery.wait = observe_recovery_wait
     await service.runtime_start()
     gateway = ModelHubTurnGateway(service)
     router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)

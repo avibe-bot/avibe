@@ -59,6 +59,8 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
     gateway_stages = []
     stack_probe = provider == 'claude' and os.environ.get('MATRIX_CLAUDE_STACK') == '1'
     python_probe = provider == 'claude' and os.environ.get('MATRIX_CLAUDE_STACK') == 'python'
+    recovery_probe = provider == 'claude' and os.environ.get('MATRIX_CLAUDE_STACK') == 'recovery'
+    failure_trace = []
     python_stacks = []
     stderr_path = tmp_path / 'private-engine-stderr'
     killed = False
@@ -184,7 +186,8 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
                 adapter.state_store.write_oauth_auth_file(auth_name, {**credentials, 'prefix': bound['prefix']})
             watchdog = (asyncio.create_task(dump_fixture_engine_if_stuck()) if stack_probe or python_probe else None)
             try:
-                turns = await _exercise(tmp_path, adapter, source, frontend, seen, trace=gateway_stages)
+                turns = await _exercise(tmp_path, adapter, source, frontend, seen, trace=gateway_stages,
+                                        failure_trace=failure_trace if recovery_probe else None)
             except TimeoutError:
                 turns = None
             finally:
@@ -194,7 +197,7 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
             if turns is None or killed:
                 diagnostic = {'proxy': dial[:8], 'peer_stages': stages[:8], 'inference_requests': len(seen),
                               'control_requests': len(controls), 'gateway_stages': gateway_stages[:14],
-                              'python_symbols': sorted(python_stacks)[:20]}
+                              'python_symbols': sorted(python_stacks)[:20], 'failure_trace': failure_trace[:12]}
                 diag_path = Path(os.environ['MATRIX_ROWS']).parent / 'diag' / f'oauth-{vendor}.json'
                 diag_path.parent.mkdir(exist_ok=True)
                 if killed:
