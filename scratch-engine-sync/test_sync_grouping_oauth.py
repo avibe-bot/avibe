@@ -84,6 +84,12 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
         if provider != 'antigravity' or ordinal == 3:
             response = _response(upstream, upstream_model, ordinal, stream=body.get('stream') is True)
             stages.append('return')
+            if provider == 'claude':
+                # Exercise a normal finite HTTP/1.1 reply and expose the flush boundary.
+                response.force_close()
+                await response.prepare(request)
+                await response.write_eof()
+                stages.append('flushed')
             return response
         obj = copy.deepcopy(GOOGLE_RESPONSE)
         if ordinal == 1:
