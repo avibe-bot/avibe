@@ -1,4 +1,4 @@
-name: Independent exact-binary local regression
+name: Independent Gemini subscription effort routing
 on:
   push:
     branches: [scratch/engine-sync-grouping-linux-fixtures]
@@ -27,12 +27,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scratch-engine-sync/fetch-independent-inputs.sh "$RUNNER_TEMP/independent" "$GITHUB_REPOSITORY"
-      - name: Run isolated exact-binary side-by-side fixtures
-        run: bash scratch-engine-sync/run-independent.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/independent" "$GITHUB_WORKSPACE/released-src"
+      - name: Prepare released-wheel fixture harness
+        run: bash scratch-engine-sync/run-effort.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/independent" "$GITHUB_WORKSPACE/released-src" prepare
+      - name: First RC case — saved low with separate high effort
+        id: first
+        run: bash scratch-engine-sync/run-effort.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/independent" "$GITHUB_WORKSPACE/released-src" first
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: independent-regression-redacted
+          name: effort-first-redacted
+          path: ${{ runner.temp }}/independent/first-evidence
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remaining RC and published control
+        if: ${{ !cancelled() && (steps.first.outcome == 'success' || steps.first.outcome == 'failure') }}
+        run: bash scratch-engine-sync/run-effort.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/independent" "$GITHUB_WORKSPACE/released-src" rest
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: effort-matrix-redacted
           path: ${{ runner.temp }}/independent/evidence
           if-no-files-found: error
           retention-days: 7
