@@ -110,4 +110,10 @@ describe('useReducedMotion and useMotionPreference', () => {
     unmountForced();
     expect(listeners.size).toBe(0);
   });
+
+  it('safely returns false when window.matchMedia returns undefined in partial jsdom mocks', () => {
+    window.matchMedia = vi.fn(() => undefined) as unknown as typeof window.matchMedia;
+    const { result } = renderHook(() => useReducedMotion());
+    expect(result.current).toBe(false);
+  });
 });

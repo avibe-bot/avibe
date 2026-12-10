@@ -140,12 +140,13 @@ const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 /** Whether the reader asks for reduced motion, read now: for motion decided at one moment outside
  *  React (a navigation). Components use `useMotionPreference`. */
 export function prefersReducedMotion(win: Pick<Window, 'matchMedia'> | null = typeof window === 'undefined' ? null : window): boolean {
-  return Boolean(win?.matchMedia?.(REDUCED_MOTION_QUERY).matches);
+  return Boolean(win?.matchMedia?.(REDUCED_MOTION_QUERY)?.matches);
 }
 
 function subscribeReducedMotion(onChange: () => void): () => void {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
   const media = window.matchMedia(REDUCED_MOTION_QUERY);
+  if (!media) return () => {};
   if (typeof media.addEventListener === 'function') {
     media.addEventListener('change', onChange);
     return () => media.removeEventListener('change', onChange);

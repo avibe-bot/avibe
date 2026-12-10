@@ -192,4 +192,119 @@ describe('localStore IndexedDB I/O optimizations', () => {
     }
     freshSnapshots.setLocalSnapshotPrincipal(null);
   });
+
+  it('preserves fresh page removals and chrome updates in hot cache when a stream row arrives during page write', async () => {
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_a', Date.now() - 2000),
+      { kind: 'tail' },
+      { messages: rows(1, 3), next_before_id: null },
+      session('ses_a', 3),
+      chrome,
+    );
+    await vi.waitFor(() => expect(knownLocalStoreChat('ses_a')?.messages).toHaveLength(3), SETTLE);
+
+    // Queue a newer stream row right when recordLocalStorePage opens its write
+    // transaction, so the page's refreshHot -> readAsReader flushes row 4 right
+    // before reading the updated page from disk.
+    const origTx = IDBDatabase.prototype.transaction;
+    let streamWrite: Promise<void> | null = null;
+    vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, storeNames, mode, options) {
+      if (!streamWrite && mode === 'readwrite' && Array.isArray(storeNames) && storeNames.includes('messages')) {
+        streamWrite = recordLocalStoreStreamRow(row(4, { text: 'streamed 4' }));
+      }
+      return origTx.call(this, storeNames, mode, options);
+    });
+
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_a', Date.now() - 500),
+      { kind: 'tail' },
+      { messages: [row(1), row(3)], next_before_id: null },
+      { ...session('ses_a', 3), title: 'updated title' },
+      { ...chrome, default_agent_name: 'claude' },
+    );
+    expect(streamWrite).not.toBeNull();
+    await streamWrite;
+
+    await vi.waitFor(() => {
+      const hot = knownLocalStoreChat('ses_a');
+      expect(hot?.session.title).toBe('updated title');
+      expect(hot?.chrome.default_agent_name).toBe('claude');
+      expect(hot?.messages.map((m) => m.id)).toEqual([row(1).id, row(3).id, row(4).id]);
+    }, SETTLE);
+  });
+
+  it('preserves tail coverage for a row that arrived on a live stream right before a disconnect within the flush window', async () => {
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_a'),
+      { kind: 'tail' },
+      { messages: rows(1, 3), next_before_id: null },
+      session('ses_a', 3),
+      chrome,
+    );
+    await vi.waitFor(() => expect(knownLocalStoreChat('ses_a')?.messages).toHaveLength(3), SETTLE);
+
+    // Row 4 arrives while the stream is still live, then the stream drops
+    // before the 50ms coalescing timer fires.
+    const arrivedBeforeDrop = recordLocalStoreStreamRow(row(4, { text: 'before drop' }));
+    noteLocalStoreStreamState(false);
+    await arrivedBeforeDrop;
+
+    const window = await readLocalStoreWindow('ses_a', { limit: 10 });
+    expect(window?.messages.map((m) => m.id)).toEqual(rows(1, 4).map((m) => m.id));
+    expect(window?.contiguous).toBe(true);
+    expect(knownLocalStoreChat('ses_a')?.messages.map((m) => m.id)).toEqual(rows(1, 4).map((m) => m.id));
+  });
+
+  it('bounds explicit flushStreamRows to already-queued writes so continuous stream arrivals do not starve reads', async () => {
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_a'),
+      { kind: 'tail' },
+      { messages: [row(1, {}, 'ses_a')], next_before_id: null },
+      session('ses_a', 1),
+      chrome,
+    );
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_b'),
+      { kind: 'tail' },
+      { messages: [row(1, {}, 'ses_b')], next_before_id: null },
+      session('ses_b', 1),
+      chrome,
+    );
+    await vi.waitFor(() => {
+      expect(knownLocalStoreChat('ses_a')).not.toBeNull();
+      expect(knownLocalStoreChat('ses_b')).not.toBeNull();
+    }, SETTLE);
+
+    const origTx = IDBDatabase.prototype.transaction;
+    let streamWriteTxsBeforeRead = 0;
+    let readOpened = false;
+    let extraEnqueued = 0;
+    vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, storeNames, mode, options) {
+      if (mode === 'readonly' && Array.isArray(storeNames) && storeNames.includes('messages')) {
+        readOpened = true;
+      }
+      if (!readOpened && mode === 'readwrite' && Array.isArray(storeNames) && storeNames.includes('messages')) {
+        streamWriteTxsBeforeRead += 1;
+        // Simulate continuous arrivals in an unrelated session while the flush tx is running.
+        if (extraEnqueued < 3) {
+          extraEnqueued += 1;
+          void recordLocalStoreStreamRow(row(10 + extraEnqueued, { text: `late ${extraEnqueued}` }, 'ses_b'));
+        }
+      }
+      return origTx.call(this, storeNames, mode, options);
+    });
+
+    const first = recordLocalStoreStreamRow(row(2, { text: 'queued before read' }, 'ses_b'));
+    const window = await readLocalStoreWindow('ses_a', { limit: 10 });
+    expect(window?.messages).toHaveLength(1);
+    // Only the single batch already queued before the read flushed ahead of it;
+    // the later arrivals stayed deferred instead of blocking the read loop.
+    expect(streamWriteTxsBeforeRead).toBe(1);
+    await first;
+    // The deferred late arrivals still commit on the next scheduled batch.
+    await vi.waitFor(async () => {
+      const bWindow = await readLocalStoreWindow('ses_b', { limit: 10 });
+      expect(bWindow?.messages.map((m) => m.id)).toContain(row(11, {}, 'ses_b').id);
+    }, SETTLE);
+  });
 });

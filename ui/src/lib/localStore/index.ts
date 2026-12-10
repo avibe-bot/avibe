@@ -865,18 +865,22 @@ type PendingStreamRow = {
   sessionId: string;
   ticket: LocalStoreTicket;
   streamToken: string;
+  streamLiveAtArrival: boolean;
   waiters: Array<() => void>;
 };
 
 const pendingStreamRows = new Map<string, PendingStreamRow>();
 let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightStreamFlush: Promise<void> | null = null;
+let streamEnqueueSeq = 0;
+let streamFlushedSeq = 0;
 
 function dropPendingStreamRows(): void {
   if (streamFlushTimer !== null) {
     clearTimeout(streamFlushTimer);
     streamFlushTimer = null;
   }
+  streamFlushedSeq = Math.max(streamFlushedSeq, streamEnqueueSeq);
   if (pendingStreamRows.size === 0) return;
   const dropped = [...pendingStreamRows.values()];
   pendingStreamRows.clear();
@@ -893,26 +897,36 @@ function scheduleStreamFlush(): void {
   }, STREAM_FLUSH_DELAY_MS);
 }
 
-/** Flush any coalesced stream row writes (and wait for any in-flight flush) so
- *  subsequent reads, page writes, and forgets observe every arrived row. */
+/** Flush stream row writes queued up to this moment (bounded to a finite
+ *  sequence boundary so continuous arrivals in other sessions cannot starve
+ *  reads, page writes, or forgets). Subsequent arrivals wait for the next
+ *  scheduled batch. */
 async function flushStreamRows(): Promise<void> {
+  const targetSeq = streamEnqueueSeq;
+  if (streamFlushedSeq >= targetSeq && !inFlightStreamFlush) return;
   if (streamFlushTimer !== null) {
     clearTimeout(streamFlushTimer);
     streamFlushTimer = null;
   }
-  while (inFlightStreamFlush || pendingStreamRows.size > 0) {
+  while (streamFlushedSeq < targetSeq) {
     if (inFlightStreamFlush) {
       await inFlightStreamFlush;
       continue;
     }
+    const batchSeq = streamEnqueueSeq;
     const batch = [...pendingStreamRows.values()];
     pendingStreamRows.clear();
-    if (batch.length === 0) break;
+    if (batch.length === 0) {
+      streamFlushedSeq = Math.max(streamFlushedSeq, batchSeq);
+      break;
+    }
     const run = commitStreamBatch(batch).finally(() => {
+      streamFlushedSeq = Math.max(streamFlushedSeq, batchSeq);
       if (inFlightStreamFlush === run) inFlightStreamFlush = null;
       for (const item of batch) {
         for (const resolve of item.waiters) resolve();
       }
+      if (pendingStreamRows.size > 0) scheduleStreamFlush();
     });
     inFlightStreamFlush = run;
     await run;
@@ -929,7 +943,9 @@ export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefin
   // Not a read: an arriving row does not make its own session one worth keeping.
   const ticket = ticketFor(sessionId, Date.now());
   const streamToken = currentStreamToken();
+  const streamLiveAtArrival = streamLive;
   return new Promise<void>((resolve) => {
+    streamEnqueueSeq += 1;
     const existing = pendingStreamRows.get(row.id);
     if (existing) {
       if (ticket.observedAt >= existing.ticket.observedAt) {
@@ -937,10 +953,11 @@ export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefin
         existing.sessionId = sessionId;
         existing.ticket = ticket;
         existing.streamToken = streamToken;
+        existing.streamLiveAtArrival = streamLiveAtArrival;
       }
       existing.waiters.push(resolve);
     } else {
-      pendingStreamRows.set(row.id, { row, sessionId, ticket, streamToken, waiters: [resolve] });
+      pendingStreamRows.set(row.id, { row, sessionId, ticket, streamToken, streamLiveAtArrival, waiters: [resolve] });
     }
     scheduleStreamFlush();
   });
@@ -1016,7 +1033,7 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
         );
         if (!outcome.written) continue;
         if (outcome.movedFrom) movedOutSessions.add(outcome.movedFrom);
-        if (current && streamLive && streamToken === currentStreamToken()) {
+        if (current && item.streamLiveAtArrival) {
           rangesBySession.set(sessionId, {
             ...current,
             ranges: extendTailCoverage(current.ranges, orderKeyOf(row), streamToken),
@@ -1052,7 +1069,17 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       for (const [sessionId, rows] of committed.writtenBySession) {
         if ((hotDrops.get(sessionId) ?? 0) !== (dropsAtStart.get(sessionId) ?? 0)) continue;
         const finalRanges = committed.finalRangesBySession.get(sessionId) ?? [];
-        if (hot.has(sessionId)) {
+        if (
+          committed.movedOutSessions.has(sessionId)
+          || hotDirty.has(sessionId)
+          || hotReloadPending.has(sessionId)
+          || (inFlightFullHotLoads.get(sessionId) ?? 0) > 0
+        ) {
+          // A page/session write, moved-row removal, or non-backfill reload is
+          // already pending for this session; reload from disk instead of
+          // patching a potentially stale RAM entry.
+          refreshHot(sessionId);
+        } else if (hot.has(sessionId)) {
           if (!patchHotWithRows(sessionId, rows, finalRanges)) refreshHot(sessionId);
         } else if (committed.sessionHasChrome.get(sessionId) && finalRanges.length > 0) {
           refreshHot(sessionId);
@@ -1396,6 +1423,11 @@ const hotDrops = new Map<string, number>();
 // Advanced on every incremental RAM patch so an older in-flight ``loadHot``
 // cannot overwrite a fresher in-memory stream update.
 const hotPatches = new Map<string, number>();
+// Sessions whose RAM entry was invalidated by a page/session write and are
+// awaiting a full reload from disk via ``refreshHot`` -> ``loadHot``.
+const hotReloadPending = new Map<string, number>();
+// Count of in-flight non-backfill ``loadHot`` reads per session.
+const inFlightFullHotLoads = new Map<string, number>();
 const hotDirty = new Set<string>();
 let hotFlushScheduled = false;
 let cancelHotBackfill: (() => void) | null = null;
@@ -1524,12 +1556,14 @@ function clearHot(): void {
   hot.clear();
   hotDirty.clear();
   hotPatches.clear();
+  hotReloadPending.clear();
   hotGeneration += 1;
 }
 
 function dropHot(sessionId: string): void {
   hot.delete(sessionId);
   hotDirty.delete(sessionId);
+  hotReloadPending.delete(sessionId);
   hotDrops.set(sessionId, (hotDrops.get(sessionId) ?? 0) + 1);
 }
 
@@ -1541,24 +1575,45 @@ async function loadHot(
 ): Promise<Map<string, LocalStoreChat | null>> {
   const generation = hotGeneration;
   const drops = new Map(sessionIds.map((id) => [id, hotDrops.get(id) ?? 0]));
-  const patches = new Map(sessionIds.map((id) => [id, hotPatches.get(id) ?? 0]));
+  const reloadTokens = new Map(sessionIds.map((id) => [id, hotReloadPending.get(id) ?? 0]));
+  if (!backfill) {
+    for (const id of sessionIds) {
+      inFlightFullHotLoads.set(id, (inFlightFullHotLoads.get(id) ?? 0) + 1);
+    }
+  }
   const found = await readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    // Capture patch counters once the readonly transaction is open (after any
+    // pre-read stream flush) so patches committed before this snapshot never
+    // discard the fresher disk read.
+    const patchesAtRead = new Map(sessionIds.map((id) => [id, hotPatches.get(id) ?? 0]));
     const chats = new Map<string, LocalStoreChat | null>();
     for (const id of sessionIds) chats.set(id, await chatIn(tx, id));
-    return chats;
+    return { chats, patchesAtRead };
+  }).finally(() => {
+    if (!backfill) {
+      for (const id of sessionIds) {
+        const next = (inFlightFullHotLoads.get(id) ?? 1) - 1;
+        if (next <= 0) inFlightFullHotLoads.delete(id);
+        else inFlightFullHotLoads.set(id, next);
+      }
+    }
   });
   if (!found || generation !== hotGeneration || getLocalSnapshotPrincipal() !== reader) return new Map();
   // A conversation forgotten or evicted while the read was out is neither held
   // nor returned: whoever asked would paint it.
   const current = new Map<string, LocalStoreChat | null>();
-  for (const [id, chat] of found) {
+  for (const [id, chat] of found.chats) {
     if ((hotDrops.get(id) ?? 0) !== drops.get(id)) continue;
-    if ((hotPatches.get(id) ?? 0) !== patches.get(id)) {
+    if ((hotPatches.get(id) ?? 0) !== found.patchesAtRead.get(id)) {
+      if (!backfill) refreshHot(id);
       current.set(id, hot.get(id) ?? chat);
       continue;
     }
     if (backfill) holdHotBackfill(id, chat);
     else holdHot(id, chat);
+    if ((hotReloadPending.get(id) ?? 0) === reloadTokens.get(id)) {
+      hotReloadPending.delete(id);
+    }
     current.set(id, chat);
   }
   return current;
@@ -1567,6 +1622,7 @@ async function loadHot(
 /** A write touched ``sessionId``: read it again for the hot set, together with
  *  the other writes of this moment. */
 function refreshHot(sessionId: string): void {
+  hotReloadPending.set(sessionId, (hotReloadPending.get(sessionId) ?? 0) + 1);
   hotDirty.add(sessionId);
   if (hotFlushScheduled) return;
   hotFlushScheduled = true;
