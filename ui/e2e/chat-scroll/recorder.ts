@@ -33,6 +33,11 @@ export interface LabWrite {
   kind: 'scrollTop' | 'scrollTo' | 'scrollBy' | 'scrollIntoView';
   from: number;
   to: number;
+  /** For `scrollTop` writes, the value passed to the setter. */
+  requested?: number;
+  /** Scroller `scrollHeight` and `clientHeight` read at the write. */
+  scrollHeight?: number;
+  clientHeight?: number;
   /** Raw stack frames (url:line:col) below the write, resolved to code by `resolveSites`. */
   stack: string[];
   site?: string;
@@ -78,10 +83,21 @@ export function installScrollRecorder(): ScrollLab {
       .filter((line) => /:\d+:\d+\)?$/.test(line))
       .slice(3, 7);
 
-  const log = (kind: LabWrite['kind'], el: HTMLElement, write: () => void) => {
+  const log = (kind: LabWrite['kind'], el: HTMLElement, write: () => void, requested?: number) => {
     const from = el.scrollTop;
     write();
-    if (recording) writes.push({ t: performance.now() - origin, kind, from, to: el.scrollTop, stack: stackOf() });
+    if (recording) {
+      writes.push({
+        t: performance.now() - origin,
+        kind,
+        from,
+        to: el.scrollTop,
+        ...(requested !== undefined ? { requested } : {}),
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        stack: stackOf(),
+      });
+    }
   };
 
   const scrollTop = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')!;
@@ -93,7 +109,7 @@ export function installScrollRecorder(): ScrollLab {
     },
     set(value: number) {
       if (!isTranscript(this)) return scrollTop.set!.call(this, value);
-      log('scrollTop', this as HTMLElement, () => scrollTop.set!.call(this, value));
+      log('scrollTop', this as HTMLElement, () => scrollTop.set!.call(this, value), value);
     },
   });
   for (const kind of ['scrollTo', 'scrollBy'] as const) {
