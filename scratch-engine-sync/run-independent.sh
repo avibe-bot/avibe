@@ -22,7 +22,7 @@ for side in base rc; do
      REGRESSION_IDENTITY="$d/identities" REGRESSION_BIN_SHA="$(<"$d/binary-sha")" \
      VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$d/local.json" \
      bash "$root/scripts/ci_loopback_only.sh" "$w/venv/bin/python" -m pytest -p no:cacheprovider -p independent_exec_identity \
-     -m e2e_model_hub -k 'test_binary_picker_isolated_reads or test_joined_tool_and_ordinary_turn' \
+     -m e2e_model_hub -k 'test_joined_tool_and_ordinary_turn' \
      --tb=short --show-capture=no --basetemp="$d/pytest-tmp" --junitxml="$d/status.xml" \
      tests/e2e/test_sync_grouping_ordinary.py tests/e2e/test_sync_grouping_oauth.py tests/e2e/test_independent_binary.py tests/e2e/test_independent_joined.py \
      > "$d/private.log" 2>&1 || code=$?

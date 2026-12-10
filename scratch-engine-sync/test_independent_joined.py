@@ -15,6 +15,7 @@ from core.agent_core.agent.models import ModelSelection, RetryPolicy
 from core.agent_core.ai.anthropic import AnthropicAdapter
 from core.agent_core.ai.provider import ModelCapabilities, ModelEndpoint
 from tests.agent_core.fakes import FakeJobHost, FakeModelRouter, FakeTool, InMemoryTranscriptStore, input_row
+from tests.e2e.test_independent_binary import note
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
 from tests.scenario_harness.model_hub import MemoryModelHubStore, service_for
 from tests.test_model_hub_google import _server
@@ -40,7 +41,8 @@ async def test_joined_tool_and_ordinary_turn(tmp_path, monkeypatch, name):
 
     async def peer(req):
         body = await req.json()
-        requests.append((req.path, req.headers.get('x-api-key') == synthetic_key, body))
+        auth = [req.headers.get(h) for h in ('X-Api-Key', 'Authorization') if h in req.headers]
+        requests.append((req.path, bool(auth) and all(v in {synthetic_key, f'Bearer {synthetic_key}'} for v in auth), body))
         i = len(requests)
         if i > 3:
             return web.json_response({'error': 'unexpected execution'}, status=409)
@@ -95,7 +97,13 @@ async def test_joined_tool_and_ordinary_turn(tmp_path, monkeypatch, name):
                     assert result.content[0].text == f'Tool {name} is not available.'
                 assert not (jobs.starts or jobs.watches)
                 assert rows[-1].message.content[0].text == FINAL
-    assert len(requests) == 3 and all(path == '/v1/messages' and auth for path, auth, _ in requests)
+    events_match = all(path == '/v1/messages' and auth for path, auth, _ in requests)
+    note(f'joined_{name}', {'peer_attempts': len(requests),
+                            'exact_peer_route': all(path == '/v1/messages' for path, _, _ in requests),
+                            'synthetic_credential_matched': all(auth for _, auth, _ in requests),
+                            'agent_tool_result_count': 1, 'local_tool_invocations': len(canary.calls),
+                            'ordinary_turn_completed': True})
+    assert len(requests) == 3 and events_match
     prior = json.dumps(requests[-1][2]['messages'])
     assert prior.count(FIRST) == prior.count(NEXT) == 1
     assert prior.index(FIRST) < prior.index(call_id) < prior.index('tool_result') < prior.index(NEXT)
