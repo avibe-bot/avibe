@@ -249,13 +249,16 @@ def _check(turns, source, upstream_model, client_protocol, expected_text=None):
         assert req['body'].get('model') == upstream_model or f'/models/{upstream_model}:' in req['path']
     assert TOOL['name'] in list(_walk(first['body']))
     assert ARGS in list(_walk(first['body']))
+    if client_protocol != 'google':
+        assert CALL in list(_walk(first['body'])), 'peer tool call identity was not returned'
     assert second['content_type'] == 'text/event-stream' and _terminal(client_protocol, second['body'])
     if expected_text is None:
         expected_text = 'Answer: 上海' if client_protocol == 'google' else 'mock response'
     assert expected_text in list(_walk(second['body'])), 'text was dropped'
     sent = list(_walk(second['requests'][0]['body']))
     assert all(part in sent for part in (FIRST, SECOND, SEEN, ARGS, TOOL['name'])), 'history or tool result changed'
-    assert error['origin'] is None and error['outcome'] != 'served'
+    # The gateway may identify the attempted origin on a 4xx, but the turn must not settle as served.
+    assert error['origin'] in (None, first['origin']) and error['outcome'] == 'failed_terminal'
 
 
 def _write_row(route, turns):

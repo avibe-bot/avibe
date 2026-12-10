@@ -108,12 +108,12 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
 
             monkeypatch.setattr(adapter.supervisor, '_process_factory', start_with_fixture_environment)
             auth_name = f'{provider}-ordinary-fixture.json'
-            adapter.state_store.write_oauth_auth_file(auth_name, credentials)
             source_id = 'src_ordinary001'
             source = _source(source_id, 'Synthetic subscription', vendor=vendor, protocol=frontend, model_id=model)
             source.kind = 'subscription'
             source.billing = 'monthly'
-            source.credential_ref = adapter.state_store.bind_oauth_credential(source_id, vendor, auth_name)
+            source.credential_ref = adapter.state_store.stage_oauth_credential(source_id, vendor, auth_name, credentials)
+            await adapter.activate_oauth_credential(source.credential_ref)
             turns = await _exercise(tmp_path, adapter, source, frontend, seen)
     _write_row(f'oauth-{vendor}-{frontend}', turns)
     assert 'rejected' not in dial, 'unexpected authority, refused locally'
