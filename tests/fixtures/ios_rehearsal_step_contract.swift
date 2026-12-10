@@ -280,6 +280,10 @@ struct RehearsalStepContractFixture {
                         firstPhase: .stepBody
                     )
                     : nil
+                let sendEmptyBy: RehearsalComposerEmptyBy? =
+                    step == .sendMessage
+                    ? ((result == .passed && detail == .ok) ? .whitespace : ((result == .failed && detail == .noBubble) ? .empty : .unknown))
+                    : nil
                 for ms in msBounds {
                     print(RehearsalRecordFormatter.formatRecord(
                         step: step,
@@ -288,6 +292,7 @@ struct RehearsalStepContractFixture {
                         detail: detail,
                         openConversationDiagnostic: openConvDiag,
                         sendMessageDiagnostic: sendDiag,
+                        sendComposerEmptyBy: sendEmptyBy,
                         stepIssue: stepIssue
                     ))
                 }
@@ -940,6 +945,10 @@ struct RehearsalStepContractFixture {
                     : nil
                 let stepIssue: RehearsalStepIssueDiagnostic? =
                     (result == .failed && detail == .testIssue) ? continuedStepIssue : nil
+                let sendEmptyBy: RehearsalComposerEmptyBy? =
+                    step == .sendMessage
+                    ? ((result == .passed && detail == .ok) ? .whitespace : ((result == .failed && detail == .noBubble) ? .empty : .unknown))
+                    : nil
                 print(RehearsalRecordFormatter.formatRecord(
                     step: step,
                     result: result,
@@ -947,6 +956,7 @@ struct RehearsalStepContractFixture {
                     detail: detail,
                     openConversationDiagnostic: openConvDiag,
                     sendMessageDiagnostic: sendDiag,
+                    sendComposerEmptyBy: sendEmptyBy,
                     stepIssue: stepIssue,
                     issuesBefore: 1
                 ))
@@ -1524,10 +1534,13 @@ struct RehearsalStepContractFixture {
 
     /// Emits closed-set `send_message` `failed/no_bubble` diagnostic wire rows covering:
     /// early `create_failed` (`source=wait`), normal timeout (`source=probe`) across 3 distinct
-    /// progression phases (`5`/`15`/`30`), boundary recovery (`30:ready` -> `first_unmet=unknown`),
-    /// prior-gate/read-issue `unknown` cases, clock-jump skipped checkpoints, saturated
-    /// `marker_count=9`, exact ordering with `issues_before=1` (and maximal physical line at
-    /// `issues_before=99`), and presence guard proving non-`no_bubble` outcomes emit no snapshot.
+    /// progression phases (`5`/`15`/`30`), deferred composer detail on `first_unmet=composer_cleared`
+    /// (`value_state`, `placeholder_state`, `equals_ax_placeholder`, `matches_known_chat_placeholder`,
+    /// `equals_draft`, `value_contains_marker`, `composer_len`, optional `composer_match_kind`),
+    /// boundary recovery (`30:ready` -> `first_unmet=unknown`), prior-gate/read-issue `unknown` cases,
+    /// clock-jump skipped checkpoints, saturated `marker_static=9`, exact ordering with
+    /// `issues_before=1`, widest reachable line, and presence guard proving non-`no_bubble` outcomes
+    /// emit no snapshot.
     private static func emitSendDiagnostics() {
         let diagSamples: [(ms: Int, diag: RehearsalSendMessageDiagnostic, issuesBefore: Int?)] = [
             // 1. Early `create_failed` (`source=wait`): all unread final fields `unknown`, `30:unknown`.
@@ -1542,8 +1555,137 @@ struct RehearsalStepContractFixture {
             ), nil),
             (30_050, .fromTimeoutProbe(
                 sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
-                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .text,
+                    placeholderState: .absent,
+                    equalsAXPlaceholder: .unknown,
+                    matchesKnownChatPlaceholder: .true,
+                    equalsDraft: .false,
+                    valueContainsMarker: .false,
+                    composerLen: .medium,
+                    valueWhitespaceOnly: .false,
+                    valueLenExact: .fourPlus,
+                    matchKind: .textView
+                )
             ), 1),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .text,
+                    placeholderState: .absent,
+                    equalsAXPlaceholder: .unknown,
+                    matchesKnownChatPlaceholder: .false,
+                    equalsDraft: .false,
+                    valueContainsMarker: .false,
+                    composerLen: .small,
+                    valueWhitespaceOnly: .true,
+                    valueLenExact: .one,
+                    matchKind: .textView
+                )
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .text,
+                    placeholderState: .absent,
+                    equalsAXPlaceholder: .unknown,
+                    matchesKnownChatPlaceholder: .false,
+                    equalsDraft: .false,
+                    valueContainsMarker: .false,
+                    composerLen: .small,
+                    valueWhitespaceOnly: .true,
+                    valueLenExact: .three,
+                    matchKind: .textView
+                )
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .text,
+                    placeholderState: .present,
+                    equalsAXPlaceholder: .true,
+                    matchesKnownChatPlaceholder: .true,
+                    equalsDraft: .false,
+                    valueContainsMarker: .false,
+                    composerLen: .large,
+                    valueWhitespaceOnly: .false,
+                    valueLenExact: .fourPlus,
+                    matchKind: .textField
+                )
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .text,
+                    placeholderState: .present,
+                    equalsAXPlaceholder: .false,
+                    matchesKnownChatPlaceholder: .false,
+                    equalsDraft: .true,
+                    valueContainsMarker: .true,
+                    composerLen: .large,
+                    valueWhitespaceOnly: .false,
+                    valueLenExact: .fourPlus,
+                    matchKind: .ambiguous
+                )
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .empty,
+                    placeholderState: .present,
+                    equalsAXPlaceholder: .false,
+                    matchesKnownChatPlaceholder: .false,
+                    equalsDraft: .false,
+                    valueContainsMarker: .false,
+                    composerLen: .zero,
+                    valueWhitespaceOnly: .true,
+                    valueLenExact: .zero,
+                    matchKind: .noMatch
+                )
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .nilValue,
+                    placeholderState: .absent,
+                    equalsAXPlaceholder: .unknown,
+                    matchesKnownChatPlaceholder: .unknown,
+                    equalsDraft: .unknown,
+                    valueContainsMarker: .unknown,
+                    composerLen: .unknown,
+                    valueWhitespaceOnly: .unknown,
+                    valueLenExact: .unknown,
+                    matchKind: nil
+                )
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .text,
+                    placeholderState: .unknown,
+                    equalsAXPlaceholder: .unknown,
+                    matchesKnownChatPlaceholder: .false,
+                    equalsDraft: .false,
+                    valueContainsMarker: .false,
+                    composerLen: .small,
+                    valueWhitespaceOnly: .false,
+                    valueLenExact: .two,
+                    matchKind: nil
+                )
+            ), nil),
+            (30_050, .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: .allUnknown
+            ), nil),
             (30_050, .fromTimeoutProbe(
                 sheetVisible: .true, chatBack: .false, composerEmpty: .unknown, markerCount: 0,
                 createFailed: .false, trace5: .sheetOpen, trace15: .sheetOpen
@@ -1604,27 +1746,69 @@ struct RehearsalStepContractFixture {
                 createFailed: .unknown, trace5: .sheetOpen, trace15: .chatBack
             ), nil),
 
-            // 5. Widest reachable `send_message failed/no_bubble` line under admitted protocol
-            //    (`issues_before=1`; live continuation forbids a non-`test_issue` step at >1 issues).
+            // 5. Widest reachable `send_message failed/no_bubble` line under admitted protocol:
+            //    `composer_cleared` + 3x `composer_cleared` trace + `issues_before=1` + all-unknown
+            //    comparisons (`value_state=non_text`, `placeholder_state=unknown`) + widest valid
+            //    `composer_match_kind=text_field`.
             (RehearsalRecordFormatter.maxMilliseconds, .fromTimeoutProbe(
                 sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: nil,
-                createFailed: .false, trace5: .composerCleared, trace15: .composerCleared
+                createFailed: .false, trace5: .composerCleared, trace15: .composerCleared,
+                composerDiagnostic: RehearsalSendComposerDiagnostic(
+                    valueState: .nonText,
+                    placeholderState: .unknown,
+                    equalsAXPlaceholder: .unknown,
+                    matchesKnownChatPlaceholder: .unknown,
+                    equalsDraft: .unknown,
+                    valueContainsMarker: .unknown,
+                    composerLen: .unknown,
+                    valueWhitespaceOnly: .unknown,
+                    valueLenExact: .unknown,
+                    matchKind: .textField
+                )
             ), 1),
         ]
 
         for sample in diagSamples {
+            let emptyBy: RehearsalComposerEmptyBy
+            if sample.diag.source == .wait {
+                emptyBy = .unknown
+            } else if sample.diag.firstUnmet == .composerCleared {
+                emptyBy = .notEmpty
+            } else if sample.diag.firstUnmet == .marker || sample.diag.trace30 == .ready {
+                emptyBy = .whitespace
+            } else {
+                emptyBy = .unknown
+            }
             print(RehearsalRecordFormatter.formatRecord(
                 step: .sendMessage,
                 result: .failed,
                 ms: sample.ms,
                 detail: .noBubble,
                 sendMessageDiagnostic: sample.diag,
+                sendComposerEmptyBy: emptyBy,
                 issuesBefore: sample.issuesBefore
             ))
         }
 
-        // 6. Presence guard: passed / other failures / skipped `send_message` rows NEVER emit
-        //    the `no_bubble` diagnostic group even when a non-nil struct is passed.
+        // 6. Passed `send_message` across all 4 positive `composer_empty_by` reasons (incl. `whitespace`)
+        //    + presence guard proving non-`no_bubble` outcomes emit NO send/composer diagnostic group
+        //    and non-pass/non-no_bubble outcomes force `composer_empty_by=unknown`.
+        for reason in [
+            RehearsalComposerEmptyBy.nilValue,
+            .empty,
+            .placeholder,
+            .whitespace,
+        ] {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .sendMessage,
+                result: .passed,
+                ms: 42,
+                detail: .ok,
+                sendMessageDiagnostic: defaultSendMessageDiag,
+                sendComposerEmptyBy: reason,
+                issuesBefore: reason == .whitespace ? 1 : nil
+            ))
+        }
         let guardStepIssue = RehearsalStepIssueDiagnostic(
             issueType: .system,
             issueClass: .snapshotTimeout,
@@ -1634,8 +1818,7 @@ struct RehearsalStepContractFixture {
             firstPhase: .stepBody
         )
         for (result, detail) in [
-            (RehearsalResult.passed, RehearsalDetail.ok),
-            (.failed, .notHittable),
+            (RehearsalResult.failed, RehearsalDetail.notHittable),
             (.failed, .testIssue),
             (.skipped, .afterFailure),
         ] {
@@ -1645,6 +1828,7 @@ struct RehearsalStepContractFixture {
                 ms: 42,
                 detail: detail,
                 sendMessageDiagnostic: defaultSendMessageDiag,
+                sendComposerEmptyBy: .whitespace,
                 stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
             ))

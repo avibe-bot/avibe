@@ -73,9 +73,16 @@ LINE = re.compile(
     r" inbox_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}) workbench_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3})"
     r" new1_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}) new2_frame=(?:unknown|[0-9]{1,3}(?:,[0-9]{1,3}){3}))?"
     r"(?: source=(?:wait|probe) sheet_visible=(?:true|false|unknown) chat_back=(?:true|false|unknown)"
-    r" composer_empty=(?:true|false|unknown) marker_count=(?:[0-9]|unknown) create_failed=(?:true|false|unknown)"
+    r" composer_empty=(?:true|false|unknown) marker_static=(?:[0-9]|unknown) create_failed=(?:true|false|unknown)"
     r" first_unmet=(?:sheet_open|create_failed|chat_back|composer_cleared|marker|unknown)"
-    r" send_trace=5:[a-z_]+,15:[a-z_]+,30:[a-z_]+)?"
+    r" send_trace=5:[a-z_]+,15:[a-z_]+,30:[a-z_]+"
+    r"(?: value_state=(?:nil|empty|text|non_text|unknown) placeholder_state=(?:absent|present|unknown)"
+    r" equals_ax_placeholder=(?:true|false|unknown) matches_known_chat_placeholder=(?:true|false|unknown)"
+    r" equals_draft=(?:true|false|unknown) value_contains_marker=(?:true|false|unknown)"
+    r" composer_len=(?:0|1-9|10-39|40\+|unknown)"
+    r" value_whitespace_only=(?:true|false|unknown) value_len_exact=(?:0|1|2|3|4\+|unknown)"
+    r"(?: composer_match_kind=(?:text_view|text_field|none|ambiguous))?)?)?"
+    r"(?: composer_empty_by=(?:nil|empty|placeholder|whitespace|not_empty|unknown))?"
     r"(?: issues_before=[1-9][0-9]?)?"
 )
 SUMMARY = re.compile(
@@ -95,21 +102,38 @@ ISSUE_SOURCE = " issue_line=1500 issue_in_test_file=true issue_raw_type=7 issue_
 MAX_ISSUE_SOURCE = (
     " issue_line=absent issue_in_test_file=unknown issue_raw_type=other issue_raw_value=9999 issue_callsite=consent_recheck" + FIRST_OPEN_ISSUE
 )
+PASSED_SUFFIX = {
+    "open_instance": NO_ISSUE.replace(TAP_RETURNED, TAP_LEFT_LIST) + " landing=workbench",
+    "agent_reply": " agent_bubble=unknown",
+    "send_message": " composer_empty_by=empty",
+}
 CANDIDATES = [
-    f"[rehearsal] step={step} result=passed ms=42 detail=ok"
-    f"{NO_ISSUE.replace(TAP_RETURNED, TAP_LEFT_LIST) + ' landing=workbench' if step == 'open_instance' else ' agent_bubble=unknown' if step == 'agent_reply' else ''}\n".encode()
+    f"[rehearsal] step={step} result=passed ms=42 detail=ok{PASSED_SUFFIX.get(step, '')}\n".encode()
     for step in STEPS
 ]
 OPEN_INSTANCE = STEPS.index("open_instance")
 OPEN_CONVERSATION = STEPS.index("open_conversation")
 SEND_MESSAGE = STEPS.index("send_message")
 SEND_WAIT = (
-    " source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_count=unknown"
+    " source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_static=unknown"
     " create_failed=true first_unmet=create_failed send_trace=5:unknown,15:unknown,30:unknown"
 )
 SEND_PROBE = (
-    " source=probe sheet_visible=false chat_back=true composer_empty=true marker_count=0"
+    " source=probe sheet_visible=false chat_back=true composer_empty=true marker_static=0"
     " create_failed=false first_unmet=marker send_trace=5:chat_back,15:composer_cleared,30:marker"
+)
+SEND_COMPOSER = (
+    " source=probe sheet_visible=false chat_back=true composer_empty=false marker_static=2"
+    " create_failed=false first_unmet=composer_cleared send_trace=5:composer_cleared,15:unknown,30:composer_cleared"
+)
+COMPOSER_TEXT = (
+    " value_state=text placeholder_state=present equals_ax_placeholder=false matches_known_chat_placeholder=false"
+    " equals_draft=true value_contains_marker=true composer_len=40+ value_whitespace_only=false value_len_exact=4+"
+    " composer_match_kind=text_view"
+)
+COMPOSER_UNREAD = (
+    " value_state=unknown placeholder_state=unknown equals_ax_placeholder=unknown matches_known_chat_placeholder=unknown"
+    " equals_draft=unknown value_contains_marker=unknown composer_len=unknown value_whitespace_only=unknown value_len_exact=unknown"
 )
 CONVERSATION_ROW = b"[rehearsal] step=open_conversation result=failed ms=999999 detail=new_conversation_unavailable"
 CONVERSATION_DIAGNOSTICS = (
@@ -384,11 +408,10 @@ def test_open_instance_preserves_test_issue_and_observation(tmp_path, phase, kin
     source = ISSUE_SOURCE.replace("issue_first_phase=landing_probe", f"issue_first_phase={phase}")
     row = (f"[rehearsal] step=open_instance result=failed ms=42 detail=test_issue issue_phase={phase} issue_type={kind}"
            f" issue_class=unrecognized{source} ax_issues={ax_issues} consent_tapped=false consent_outcome=not_shown{tap}{observation}")
-    tail = [f"[rehearsal] step={step} result=skipped ms=0 detail=after_failure\n".encode()
-            for step in STEPS[OPEN_INSTANCE + 1:]]
+    tail = [_step_row(step, "skipped", "after_failure", ms=0) for step in STEPS[OPEN_INSTANCE + 1:]]
     rc, lines = _run_report(tmp_path, b"".join([*CANDIDATES[:OPEN_INSTANCE], row.encode() + b"\n", *tail]), "failed")
     assert rc == 1 and lines[OPEN_INSTANCE] == row
-    assert all(line.endswith("detail=after_failure") for line in lines[OPEN_INSTANCE+1:-1])
+    assert all("detail=after_failure" in line for line in lines[OPEN_INSTANCE+1:-1])
 
 
 @pytest.mark.parametrize(("returned", "navigation", "valid"), [
@@ -431,12 +454,11 @@ def test_late_issue_cannot_claim_a_probe_or_inconsistent_landing(tmp_path, suffi
 def test_unapproved_consent_cannot_pass_on_stable_workbench(tmp_path):
     row = ("[rehearsal] step=open_instance result=failed ms=42 detail=wrong_landing"
            + NO_ISSUE.replace("not_shown", "not_passed") + " landing=workbench observation=valid")
-    tail = [f"[rehearsal] step={step} result=skipped ms=0 detail=after_failure\n".encode()
-            for step in STEPS[OPEN_INSTANCE + 1:]]
+    tail = [_step_row(step, "skipped", "after_failure", ms=0) for step in STEPS[OPEN_INSTANCE + 1:]]
     rc, lines = _run_report(tmp_path, b"".join([*CANDIDATES[:OPEN_INSTANCE], row.encode() + b"\n", *tail]))
     assert rc == 1 and lines[OPEN_INSTANCE] == row
     assert lines[-1] == "[rehearsal] overall=failed failed_step=open_instance"
-    assert all(line.endswith("detail=after_failure") for line in lines[OPEN_INSTANCE + 1:-1])
+    assert lines[OPEN_INSTANCE + 1:-1] == [record.decode().rstrip("\n") for record in tail]
 
 
 def test_landed_after_authorized_consent(tmp_path):
@@ -658,8 +680,12 @@ def _scanned_candidate(tmp_path, scan):
     return candidate
 
 
-def _step_row(step, result, detail, suffix=""):
-    return f"[rehearsal] step={step} result={result} ms=42 detail={detail}{suffix}\n".encode()
+def _step_row(step, result, detail, suffix="", *, ms=42, empty_by=None):
+    if step == "send_message" and empty_by != "":
+        fields, sep, before = suffix.partition(" issues_before=")
+        how = empty_by or ("empty" if result == "passed" else "unknown")
+        suffix = f"{fields} composer_empty_by={how}" + sep + before
+    return f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode()
 
 
 @pytest.mark.parametrize(("fields", "first", "final"), [
@@ -676,8 +702,10 @@ def _step_row(step, result, detail, suffix=""):
 ])
 def test_send_timeout_snapshot_and_trace_preserve_first_proven_unmet(tmp_path, fields, first, final):
     sheet, back, empty, count, create_failed = fields
-    suffix = (f" source=probe sheet_visible={sheet} chat_back={back} composer_empty={empty} marker_count={count}"
+    suffix = (f" source=probe sheet_visible={sheet} chat_back={back} composer_empty={empty} marker_static={count}"
               f" create_failed={create_failed} first_unmet={first} send_trace=5:chat_back,15:composer_cleared,30:{final}")
+    if first == "composer_cleared":
+        suffix += COMPOSER_UNREAD
     row = _step_row("send_message", "failed", "no_bubble", suffix)
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
     assert rc == 1 and lines[SEND_MESSAGE].encode() + b"\n" == row
@@ -685,16 +713,20 @@ def test_send_timeout_snapshot_and_trace_preserve_first_proven_unmet(tmp_path, f
 
 
 def test_send_create_failed_stays_an_early_decision_wait_observation(tmp_path):
-    row = _step_row("send_message", "failed", "no_bubble", SEND_WAIT).replace(b" ms=42 ", b" ms=750 ")
+    row = _step_row("send_message", "failed", "no_bubble", SEND_WAIT, ms=750)
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
     assert rc == 1 and lines[SEND_MESSAGE].encode() + b"\n" == row
+    stale = row.replace(b"composer_empty_by=unknown", b"composer_empty_by=whitespace")
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + stale, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
 
 
 @pytest.mark.parametrize(("old", "new"), [
     ("source=probe", "source=wait"), ("source=probe", "source=private"),
     ("sheet_visible=false", "sheet_visible=0"), ("chat_back=true", "chat_back=\"Back\""),
     ("composer_empty=true", "composer_empty=false"), ("composer_empty=true", "composer_empty=unknown"),
-    ("marker_count=0", "marker_count=10"), ("marker_count=0", "marker_count=00"),
+    ("marker_static=0", "marker_static=10"), ("marker_static=0", "marker_static=00"),
+    ("marker_static=0", "marker_count=0"),
     ("create_failed=false", "create_failed=true"), ("first_unmet=marker", "first_unmet=ready"),
     ("first_unmet=marker", "first_unmet=chat_back"), ("15:composer_cleared", "11:composer_cleared"),
     ("15:composer_cleared", "15:private"), ("30:marker", "30:unknown"), ("30:marker", "30:ready"),
@@ -705,7 +737,7 @@ def test_send_diagnostics_reject_out_of_alphabet_or_inconsistent_fields(tmp_path
     assert SEND_PROBE.count(old) == 1
     row = _step_row("send_message", "failed", "no_bubble", SEND_PROBE.replace(old, new, 1))
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
-    assert rc == 1 and lines[SEND_MESSAGE].endswith("detail=missing_evidence")
+    assert rc == 1 and lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
 
 
 @pytest.mark.parametrize(("step", "result", "detail"), [
@@ -716,15 +748,15 @@ def test_send_diagnostics_only_publish_on_send_no_bubble(tmp_path, step, result,
     index = STEPS.index(step)
     row = _step_row(step, result, detail, SEND_PROBE)
     rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:index]) + row, "failed")
-    assert rc == 1 and lines[index].endswith("detail=missing_evidence")
+    assert rc == 1 and "detail=missing_evidence" in lines[index]
 
 
-@pytest.mark.parametrize("password", (MARKER, "send_trace=5:chat_back"))
+@pytest.mark.parametrize("password", (MARKER, "equals_draft=true"))
 def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(credential_step, password):
     env, sign_in, _ = credential_step
     env["TEST_RUNNER_REHEARSAL_PASSWORD"] = password
     env["XCODE_STATUS"] = "65"
-    row = _step_row("send_message", "failed", "no_bubble", SEND_PROBE + " issues_before=1")
+    row = _step_row("send_message", "failed", "no_bubble", SEND_COMPOSER + COMPOSER_TEXT + " issues_before=1")
     skipped = [_step_row(step, "skipped", "after_failure", " issues_before=1") for step in STEPS[SEND_MESSAGE + 1:]]
     rows = [*_continued_rows()[:SEND_MESSAGE], row, *skipped]
     Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
@@ -738,6 +770,65 @@ def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(cred
         assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n"
         assert not Path(env["SCANNED"]).exists()
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key != "GITHUB_ENV")
+
+
+@pytest.mark.parametrize(("composer", "base"), [
+    (COMPOSER_TEXT, SEND_COMPOSER),
+    (COMPOSER_UNREAD, SEND_COMPOSER),
+    (COMPOSER_UNREAD.replace("value_state=unknown", "value_state=nil") + " composer_match_kind=none", SEND_COMPOSER),
+    (COMPOSER_UNREAD.replace("value_state=unknown", "value_state=non_text") + " composer_match_kind=ambiguous", SEND_COMPOSER),
+    (" value_state=empty placeholder_state=present equals_ax_placeholder=false matches_known_chat_placeholder=false"
+     " equals_draft=false value_contains_marker=false composer_len=0 value_whitespace_only=true value_len_exact=0"
+     " composer_match_kind=text_field", SEND_COMPOSER),
+    (" value_state=text placeholder_state=absent equals_ax_placeholder=unknown matches_known_chat_placeholder=false"
+     " equals_draft=false value_contains_marker=false composer_len=1-9 value_whitespace_only=true value_len_exact=1"
+     " composer_match_kind=text_view", SEND_COMPOSER),
+    (COMPOSER_TEXT.replace("placeholder_state=present equals_ax_placeholder=false",
+                           "placeholder_state=absent equals_ax_placeholder=unknown"), SEND_COMPOSER),
+])
+def test_send_composer_observation_reconstructs_without_changing_failure(tmp_path, composer, base):
+    row = _step_row("send_message", "failed", "no_bubble", base + composer)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].encode() + b"\n" == row
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=send_message"
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (COMPOSER_TEXT, ""), (SEND_COMPOSER, SEND_WAIT), (SEND_COMPOSER, SEND_PROBE),
+    ("value_state=text", "value_state=private"), ("value_state=text", "value_state=nil"),
+    ("placeholder_state=present", "placeholder_state=absent"), ("equals_ax_placeholder=false", "equals_ax_placeholder=unknown"),
+    ("equals_draft=true", "equals_draft=private"), ("value_contains_marker=true", "value_contains_marker=unknown"),
+    ("matches_known_chat_placeholder=false", ""), ("composer_len=40+", "composer_len=0"),
+    ("composer_len=40+", "composer_len=52"), ("composer_len=40+", "composer_len=unknown"),
+    ("value_len_exact=4+", "value_len_exact=3"), ("value_len_exact=4+", "value_len_exact=22"),
+    ("value_whitespace_only=false", "value_whitespace_only=true"),
+    ("composer_match_kind=text_view", "composer_match_kind=unknown"),
+    ("composer_match_kind=text_view", "composer_match_kind=text_view value=private"),
+])
+def test_send_composer_observation_rejects_out_of_scope_or_inconsistent_fields(tmp_path, old, new):
+    suffix = SEND_COMPOSER + COMPOSER_TEXT
+    assert suffix.count(old) == 1
+    row = _step_row("send_message", "failed", "no_bubble", suffix.replace(old, new, 1))
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
+
+
+@pytest.mark.parametrize(("result", "detail", "empty_by", "accepted"), [
+    ("passed", "ok", "whitespace", True), ("passed", "ok", "placeholder", True),
+    ("passed", "ok", "not_empty", False), ("passed", "ok", "unknown", False), ("passed", "ok", "", False),
+    ("failed", "no_bubble", "whitespace", True), ("failed", "no_bubble", "not_empty", True),
+    ("failed", "not_hittable", "unknown", True), ("failed", "not_hittable", "whitespace", False),
+    ("skipped", "after_failure", "unknown", True), ("skipped", "after_failure", "whitespace", False),
+])
+def test_send_empty_reason_only_reports_a_strict_observation(tmp_path, result, detail, empty_by, accepted):
+    prefix = CANDIDATES[:SEND_MESSAGE]
+    if result == "skipped":
+        prefix = [CANDIDATES[0], _step_row("list_instance", "failed", "not_found")]
+    row = _step_row("send_message", result, detail, SEND_PROBE if detail == "no_bubble" else "", empty_by=empty_by)
+    _, lines = _run_report(tmp_path, b"".join([*prefix, row]), "failed")
+    assert (lines[SEND_MESSAGE].encode() + b"\n" == row) is accepted
+    if not accepted:
+        assert lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
 
 
 @pytest.mark.parametrize(("result", "detail", "bubble", "accepted"), [
@@ -1399,7 +1490,7 @@ def test_new_strict_issue_before_next_step_prevents_action(tmp_path):
                b" issue_type=unknown_type issue_class=unrecognized issue_raw_type=other issue_raw_value=16"
                + FIRST_OPEN_ISSUE.encode() + b" issues_before=2\n")
     next_step = STEPS[index + 1]
-    skip = f"[rehearsal] step={next_step} result=skipped ms=0 detail=after_failure issues_before=2\n".encode()
+    skip = _step_row(next_step, "skipped", "after_failure", " issues_before=2", ms=0)
     rows[index:index + 2] = [failure, skip]
     rc, lines = _run_report(tmp_path, b"".join(rows))
     assert rc == 1 and lines[index:index + 2] == [failure.decode().rstrip(), skip.decode().rstrip()]
@@ -1434,7 +1525,7 @@ def test_credential_publishes_closed_conversation_failure_and_keeps_run_red(cred
     diagnostics = CONVERSATION_DIAGNOSTICS.replace(b"landing_by=composer", b"landing_by=tabbar") if continued else CONVERSATION_DIAGNOSTICS
     count = b" issues_before=1" if continued else b""
     rows += [CONVERSATION_ROW + diagnostics + count + b"\n"]
-    rows += [f"[rehearsal] step={step} result=skipped ms=0 detail=after_failure".encode() + count + b"\n"
+    rows += [_step_row(step, "skipped", "after_failure", count.decode(), ms=0)
              for step in STEPS[OPEN_CONVERSATION + 1:]]
     Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
