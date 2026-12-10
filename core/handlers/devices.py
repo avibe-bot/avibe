@@ -41,6 +41,11 @@ def _enabled():
         raise MobileError('not_found', 404)
 
 
+def require_health_instance():
+    if V2Config.load().remote_access.vibe_cloud.instance_kind == 'organization':
+        raise MobileError('health_unavailable_on_organization', 409)
+
+
 @contextmanager
 def _preflight_read():
     # SQLite does not pin a physical snapshot for SELECT on a plain connection.
@@ -296,7 +301,7 @@ def report_manifest(token, data, *, open_source=None):
         registry.require_pairing(row, owner)
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
-        if row['grant_id'] is not None:
+        if row['grant_id'] is not None and V2Config.load().remote_access.vibe_cloud.instance_kind != 'organization':
             from storage.device_health_retirement import paired
             with private_writer(db, owner, started=started, token=token, source=paired(db, open_source)) as w:
                 try:
@@ -319,6 +324,7 @@ def report_manifest(token, data, *, open_source=None):
 
 def issue_health_approval(context, viewer, data, *, open_source=None):
     _enabled()
+    require_health_instance()
     from core.handlers.device_health_transaction import live_writer
     from core.mobile_health_authority import require_health_authority
     object_fields(data, {'id', 'metrics', 'display_id'})
@@ -330,12 +336,13 @@ def issue_health_approval(context, viewer, data, *, open_source=None):
         raise MobileError('instance_not_eligible', 403)
     with _preflight_read() as db:
         registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))
-    with live_writer(open_source=open_source) as w:
+    with live_writer(open_source=open_source, new_health_work=True) as w:
         return w.approve(context, viewer, data['id'], data['metrics'], data['display_id'])
 
 
 def consume_health_consent(token, data, *, open_source=None):
     _enabled()
+    require_health_instance()
     from core.handlers.device_health_transaction import live_writer
     from core.handlers.device_schedule import _lease_input
     from storage.device_health_consent import precheck_consent
@@ -343,16 +350,17 @@ def consume_health_consent(token, data, *, open_source=None):
     text(data['id']); metrics(data['metrics']); _lease_input(data['lease_token'])
     with _preflight_read() as db:
         precheck_consent(db, token, data['approval'], int(time.time()))
-    with live_writer(token=token, open_source=open_source) as w:
+    with live_writer(token=token, open_source=open_source, new_health_work=True) as w:
         return w.consume(token, data['id'], data['lease_token'], data['metrics'], data['approval'])
 
 
 def upload_health_days(token, data, *, open_source=None, on_link=None):
     _enabled()
+    require_health_instance()
     from core.handlers.device_health_transaction import live_writer
     with _preflight_read() as db:
         link = registry.known_device(db, token, int(time.time()))
         if on_link is not None:
             on_link(link)
-    with live_writer(token=token, upload=data, open_source=open_source) as w:
+    with live_writer(token=token, upload=data, open_source=open_source, new_health_work=True) as w:
         return w.upload(token, data)

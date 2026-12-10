@@ -391,10 +391,15 @@ SHARED = [
     ("organization", ORG, "allowlist", SHARED),
     ("organization", ORG, "public", SHARED),
 ], ids=["personal-shared", "personal-public", "org", "org-shared", "org-public"])
-def test_owner_syncs_on_any_instance_kind_or_sharing(channel_owner, kind, organization, access_mode, entries):
+def test_health_sync_is_personal_only_regardless_of_sharing(channel_owner, kind, organization, access_mode, entries):
     from tests.test_device_health_service import connect
 
     phone, ctx, _, _ = channel_owner(kind, organization, access_mode, entries)
+    if kind == "organization":
+        with pytest.raises(MobileError, match="health_unavailable_on_organization") as refused:
+            connect(phone, ctx, ["steps", "sleep"])
+        assert refused.value.status == 409
+        return
     grant = connect(phone, ctx, ["steps", "sleep"])
     upload_days(phone, ctx, grant, upload_payload(seq=2))
     data = devices.health_read(ctx, ["steps", "sleep"], start="2026-11-18", end="2026-11-18")

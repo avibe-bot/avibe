@@ -209,8 +209,8 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
     with get_cached_sqlite_engine().begin() as db:
         project = projects_service.create_project(db, str(tmp_path))['id']
         db.execute(agent_sessions.update().values(scope_id=acl.project_scope_id(project)))
-    ctx = service.Invocation(origin.session_id, AuthorizationContext(instance_role='member', subject='editor',
-        email='editor@example.invalid', instance_access_source='email', instance_id='instance', organization_id='org',
+    ctx = service.Invocation(origin.session_id, AuthorizationContext(instance_role='member', subject='person',
+        email='person@example.invalid', instance_access_source='email', instance_id='instance', organization_id='org',
         instance_kind='organization', is_remote=True))
     remote = create(ctx)['id']
     local = create(origin)['id']
@@ -233,7 +233,7 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
         assert states()[remote] == ('expired', 'consumed', a) and set(runs()) == {b}
     else:
         assert states()[remote] == ('expired', 'sent', a) and set(runs()) == {a,b}
-        assert runs()[a][2][access.RESOURCE_USER_CONTEXT_METADATA_KEY]['sub'] == 'editor'
+        assert runs()[a][2][access.RESOURCE_USER_CONTEXT_METADATA_KEY]['sub'] == 'person'
 
 
 @pytest.mark.parametrize('stage', ['pending', 'owed', 'detached_item'])

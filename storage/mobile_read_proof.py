@@ -112,9 +112,10 @@ def observe(subject):
             write_atomic(_path(), '{}')
 
 
-def _scope(cfg):
+def _scope(cfg, *, health):
     cloud = cfg.remote_access.vibe_cloud
-    if reset_in_progress() or cloud.instance_kind != 'personal' or cloud.runtime_credentials() is None:
+    kinds = ('personal',) if health else ('personal', 'organization')
+    if reset_in_progress() or cloud.instance_kind not in kinds or cloud.runtime_credentials() is None:
         return None
     epoch = pairing_epoch(cfg)
     # Permission/rejection writers share the config lock. Treat damaged or
@@ -218,8 +219,8 @@ def reserve(store, config, observed):
     if not generation:
         return None
     with config_file_lock():
-        scope = _scope(V2Config.load())
-        if not scope or scope != _scope(config) or not observed:
+        scope = _scope(V2Config.load(), health=True)
+        if not scope or scope != _scope(config, health=True) or not observed:
             return None
         with _registry(timeout=0) as reg, store.transaction(timeout=0) as db:
             dev = MobileStore.read_enrollment(db)
@@ -263,7 +264,7 @@ def publish(store, reservation, identity):
     if identity['owner_subject'] != record['subject'] or identity['id'] != record['scope'][0]:
         return
     with config_file_lock():
-        if _scope(V2Config.load()) != record['scope']:
+        if _scope(V2Config.load(), health=True) != record['scope']:
             return
         with _registry(timeout=0) as reg, store.transaction(timeout=0) as db:
             if _slot() != record or not _registry_admits(record, reg) or not _private_admits(record, db):
@@ -288,7 +289,7 @@ class ReadAdmission:
         record = self.record
         enabled = device_channel_release.SHIPS_V1
         with (try_config_file_lock() if enabled else config_file_lock()):
-            if _scope(V2Config.load()) != record['scope'] or _slot() != record:
+            if _scope(V2Config.load(), health=True) != record['scope'] or _slot() != record:
                 raise _Miss
             with _registry(writer=False, timeout=0 if enabled else 5) as reg:
                 # _retired's SELECT, not BEGIN, pins the admission snapshot.
@@ -440,9 +441,9 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
                    else registry_conn.connection.driver_connection)
             if not raw.in_transaction:
                 return None  # SQLAlchemy's logical autobegin alone does not pin SQLite.
-            scope = _scope(V2Config.load())
+            scope = _scope(V2Config.load(), health=False)
             record = _slot()
-            if not scope or scope != _scope(config) or scope != record.get('scope') or not _well_formed(record):
+            if not scope or scope != _scope(config, health=False) or scope != record.get('scope') or not _well_formed(record):
                 return None
             cutoff = links.witness_idle_cutoff(registry_conn, record)
             if cutoff is None or _slot() != record:
@@ -454,8 +455,8 @@ def validate_schedule_proof_locked(config, registry_conn, *, health_conn=None) -
             return None  # A failed evidence read is a proof miss; caller owns rollback.
     if health_conn is None or not health_conn.in_transaction:
         return None
-    scope = _scope(V2Config.load())  # Caller may have loaded its config before acquiring the fence.
-    if not scope or scope != _scope(config):
+    scope = _scope(V2Config.load(), health=True)  # The predecessor's witness is Health.
+    if not scope or scope != _scope(config, health=True):
         return None
     return _validated_locked(_slot(), scope, registry_conn, health_conn)
 

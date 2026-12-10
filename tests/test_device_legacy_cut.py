@@ -254,7 +254,7 @@ def test_released_items_first_committed_link(tmp_path, monkeypatch, release, sea
                 original = queue.find_item(private,item,**queue._scope(target))
                 assert json.loads(original['origin_request'])['id'] == ids[item]
                 from core.handlers import device_schedule
-                _, shown = device_schedule._stored_schedule(private,reg,OWNER,now,item,show=True)
+                _, shown = device_schedule._stored_schedule(private,reg,OWNER,now,item,subject=OWNER.subject,show=True)
                 assert queue.public(shown)['id'] == item and shown['state']=='done'
                 canceled,new = queue.cancel_item(private,target,'alarm',result['id'],'source',now)
                 assert new and canceled['item_id']==item and canceled['generation']==generation

@@ -81,7 +81,8 @@ def list_devices(ctx):
             if links.device_registry.binding_retired(db, binding) or (auth.is_remote and auth.instance_id != instance):
                 raise MobileError('instance_access_forbidden', 403)
             now = int(time.time())
-            active = bool(service._local_links(db, instance, binding, pairing, now))
+            active = bool(service._local_links(db, instance, binding, pairing, now,
+                                                subject=auth.subject if auth.is_remote else None))
             phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
     if not bound and auth.is_remote:
         raise MobileError('instance_access_forbidden', 403)
@@ -93,30 +94,45 @@ def list_devices(ctx):
             answer['quiet'] = True
         return {'devices': [_host()], 'device_storage': answer}
     if active:
-        with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
-            from storage import device_health_source as sources
-            # The pool remains useful for scheduling when the Health source is
-            # uncertain. Do not publish a positive source bit on such a snapshot.
-            try:
-                src = sources.current(db,owner,now)
-            except MobileError:
-                src = None
-            phones = _signed(db, owner.binding, now, onboarding_subject(auth, owner))
-            for row in service._rows(db, owner, now):
-                if not service._usable(row, now):
-                    phones.pop(row['device_id'], None)  # Unknown is not an unlinked installation.
-                    continue
-                service._used(row)  # Every emitted linked card contributes facts to this snapshot.
-                manifest = json.loads(row['manifest']) if row['manifest'] else {}
-                enabled = service._on(db, row)
-                caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')
-                        for cap, perm in manifest.get('capabilities', {}).items() if cap in ('alarm', 'reminder')}
-                source = bool(src and src.grant and (src.grant.account,src.grant.device,src.grant.epoch) ==
-                              (row['subject'],row['device_id'],row['epoch']))
-                if manifest.get('capabilities', {}).get('health') == 'available':
-                    caps['health'] = 'ready' if source else 'not_connected'
-                live = service.present(row, 'alarm.create', time.time())
-                reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, row['subject'], row['device_id']) else 'none'
-                phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
-                                            'linked': True, 'reach': reach, 'capabilities': caps, 'health_source':source}
+        try:
+            phones = _linked_phones(ctx, auth)
+        except MobileError as exc:
+            # The preflight link can disappear before the releasing snapshot.
+            if exc.code == 'device_unavailable':
+                return {'devices': [_host()], 'device_storage': storage.localized('en')}
+            if exc.code != 'instance_eligibility_unavailable':
+                raise
+            return {'devices': [_host()], 'phones': {'state': 'unavailable', 'reason': exc.code}}
     return {'devices': [_host(), *(phones[key] for key in sorted(phones))], 'device_storage': storage.localized('en')}
+
+
+def _linked_phones(ctx, auth):
+    with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
+        health = devices.V2Config.load().remote_access.vibe_cloud.instance_kind == 'personal'
+        src = None
+        if health:
+            from storage import device_health_source as sources
+            # A scheduling proof need not establish a Health source.
+            try:
+                src = sources.current(db, owner, now)
+            except MobileError:
+                pass
+        phones = _signed(db, owner.binding, now, onboarding_subject(auth, owner))
+        for row in service._rows(db, owner, now, subject=service.acting_subject(auth, owner)):
+            if not service._usable(row, now):
+                phones.pop(row['device_id'], None)  # Unknown is not an unlinked installation.
+                continue
+            service._used(row)  # Every emitted linked card contributes facts to this snapshot.
+            manifest = json.loads(row['manifest']) if row['manifest'] else {}
+            enabled = service._on(db, row)
+            caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')
+                    for cap, perm in manifest.get('capabilities', {}).items() if cap in ('alarm', 'reminder')}
+            source = bool(src and src.grant and (src.grant.account, src.grant.device, src.grant.epoch) ==
+                          (row['subject'], row['device_id'], row['epoch']))
+            if health and manifest.get('capabilities', {}).get('health') == 'available':
+                caps['health'] = 'ready' if source else 'not_connected'
+            live = service.present(row, 'alarm.create', time.time())
+            reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, row['subject'], row['device_id']) else 'none'
+            phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
+                                        'linked': True, 'reach': reach, 'capabilities': caps, 'health_source': source}
+    return phones

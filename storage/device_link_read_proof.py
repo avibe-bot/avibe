@@ -54,7 +54,7 @@ def _select(reg, scope):
 @_optional
 def has_witness():
     with try_config_file_lock():
-        scope = proof._scope(V2Config.load())
+        scope = proof._scope(V2Config.load(), health=False)
         if scope:
             with proof._registry(writer=False, timeout=0) as reg:
                 return bool(_select(reg, scope))
@@ -64,6 +64,8 @@ def has_witness():
 def producing_link(reg, scope, subject, mid):
     # A separate phone may be the scheduling witness. Pin the actual producing
     # phone's management epoch AND the grant id/revision; subject alone is not consent.
+    if proof._scope(V2Config.load(), health=True) != scope:
+        return None
     from storage import device_health_source as sources
     from storage.models import device_channel_observations
     owner = registry.Owner(scope[2], scope[0], subject, scope[1])
@@ -157,8 +159,9 @@ def reserve(config, store=None, observed=None, *, open_source=None):
     if not proof.current_process_owns_service_instance():
         return None
     with try_config_file_lock():
-        scope = proof._scope(V2Config.load())
-        if not scope or scope != proof._scope(config):
+        current = V2Config.load()
+        scope = proof._scope(current, health=False)
+        if not scope or scope != proof._scope(config, health=False):
             return None
         with try_admitted_sqlite_writer() as reg:
             c = registry.observations.c
@@ -168,12 +171,13 @@ def reserve(config, store=None, observed=None, *, open_source=None):
                 return None
             reservation = Reservation(scope, registry.reserve_observation(reg, scope[2], scope[0]))
         # Commit the ticket before any optional witness, grant or slot work.
-        _stage(reservation, subject, store, observed, open_source=open_source)
+        health = current.remote_access.vibe_cloud.instance_kind == 'personal'
+        _stage(reservation, subject, store, observed, open_source=open_source, health=health)
         return reservation
 
 
 @_optional
-def _stage(reservation, subject, store, observed, *, open_source=None):
+def _stage(reservation, subject, store, observed, *, open_source=None, health):
     scope = reservation.scope
     pid = os.getpid()
     generation = proof._generation(pid)
@@ -195,7 +199,7 @@ def _stage(reservation, subject, store, observed, *, open_source=None):
                       pid=pid, generation=generation)
         carry = proof._age(old) is not None and all(old[k] == v for k, v in record.items())
         candidate = None
-        if open_source is not None:
+        if health and open_source is not None:
             from storage import device_health_source as sources
             from storage.device_health_selection import Selection, enrollment
             owner = registry.Owner(scope[2], scope[0], subject, scope[1])
@@ -211,7 +215,7 @@ def _stage(reservation, subject, store, observed, *, open_source=None):
                         candidate = dict(device=mid,grant=dev['grant'],channel_grant=_grant_key(producer),
                                          intent=proof._intent_generation(reg,mid),association=proof._association(reg,mid))
                         reservation.selection = selected
-        elif observed and store is not None and observed['owner_subject'] == subject:
+        elif health and observed and store is not None and observed['owner_subject'] == subject:
             mid = observed['id']
             producer = producing_link(reg, scope, subject, mid)
             if producer and not proof._pending(reg, mid):
@@ -226,8 +230,9 @@ def _stage(reservation, subject, store, observed, *, open_source=None):
         # An outage can retain only the original deadline and exact authority.
         # A link-only reservation need never consult private state. Health
         # readers still revalidate any carried endorsement in both databases.
-        health = old['health'] if carry and ((store is None and open_source is None) or candidate == old['health']) else None
-        record.update(attempt=secrets.token_hex(16), health=health)
+        endorsement = old['health'] if health and carry and (
+            (store is None and open_source is None) or candidate == old['health']) else None
+        record.update(attempt=secrets.token_hex(16), health=endorsement)
         if carry:
             record['verified'] = old['verified']
         parent = proof._path().parent
@@ -248,7 +253,8 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
         return False
     owner = registry.Owner(binding, instance, identity['owner_subject'], pairing)
     with try_config_file_lock():
-        if proof._scope(V2Config.load()) != reservation.scope:
+        config = V2Config.load()
+        if proof._scope(config, health=False) != reservation.scope:
             return False
         # The live answer is transfer evidence even when the slot was vetoed.
         # Commit this fence before trying to publish anything based on it.
@@ -257,7 +263,8 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
                 accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
             if not accepted:
                 return False
-            if open_source is not None and 0 <= proof.suspend_elapsed() - reservation.started < 180:
+            if (open_source is not None and config.remote_access.vibe_cloud.instance_kind == 'personal'
+                    and 0 <= proof.suspend_elapsed() - reservation.started < 180):
                 from storage.device_health_retirement import settle_fresh_transfer
                 with try_admitted_sqlite_writer() as reg:
                     settle_fresh_transfer(reg, owner, reservation.ticket, open_source, started=reservation.started)
@@ -284,7 +291,7 @@ def endorse(store, reservation, *, open_source=None):
         return
     record = {**base, 'health': reservation.candidate, 'attempt': secrets.token_hex(16)}
     with try_config_file_lock():
-        if proof._scope(V2Config.load()) != record['scope']:
+        if proof._scope(V2Config.load(), health=True) != record['scope']:
             return
         with proof._registry(timeout=0) as reg:
             producer = endorsed_producer(reg, record)
@@ -308,7 +315,7 @@ def ready():
     if proof._age(record) is None:
         return False
     with try_config_file_lock():
-        if proof._scope(V2Config.load()) != record['scope']:
+        if proof._scope(V2Config.load(), health=False) != record['scope']:
             return False
         with proof._registry(writer=False, timeout=0) as reg:
             return base_admits(reg, record) and proof._slot() == record and proof._age(record) is not None
@@ -343,6 +350,10 @@ def coordinated_refresh(store, *, periodic, open_source=None):
     global _active_flight
     if not proof.current_process_owns_service_instance():
         return False
+    if (store is not None or open_source is not None) and V2Config.load().remote_access.vibe_cloud.instance_kind == 'organization':
+        # The same controller maintenance tick issues a base proof, without
+        # resolving or repairing a private Health producer.
+        store = open_source = None
     health = store is not None or open_source is not None
     with _lock:
         flight = _active_flight

@@ -1,4 +1,4 @@
-"""The observed owner, proof witness, target phone and command caller need not be the same account."""
+"""The live owner, proof witness and acting account are independent."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -80,13 +80,15 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
     with serving_paired_origin(monkeypatch, cfg):
         witness, _ = enroll(installation(channel, 'A', 'witness'))
         target, epoch = enroll(installation(channel, 'B', 'target'))
+        same_account, _ = enroll(installation(channel, 'B', 'second-target'))
         devices.report_manifest(witness, MANIFEST)
         devices.report_manifest(target, MANIFEST)
+        devices.report_manifest(same_account, MANIFEST)
         installation(channel, owner[1], 'never-linked', 'owner')
         newest_witness('witness')
         assert proof.prepare_schedule_proof() and validated(cfg).witness_subject == 'A'
         caller = replace(devices.invocation(), session_id='origin', authority=AuthorizationContext(instance_role='member', instance_id=instance,
-            subject='C', email='C@example.invalid', instance_kind='personal', instance_access_source='email', is_remote=True))
+            subject='B', email='invoker@example.invalid', instance_kind='personal', instance_access_source='email', is_remote=True))
         engine = get_cached_sqlite_engine()
         with engine.begin() as db:
             project = projects_service.create_project(db, str(tmp_path))['id']
@@ -99,7 +101,7 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
                 payload={'endpoint': endpoint, 'keys': {'p256dh': 'fixture', 'auth': 'fixture'}})
             pushes.attest(db, sub, 'signed-target', owner[0], 'B', 'target', 'B@example.invalid', 'viewer')
         phones = {d['id']: d for d in devices.list_devices(caller)['devices'] if d['kind'] != 'host'}
-        assert set(phones) == {'witness', 'target'} and phones['target']['reach'] == 'push'
+        assert set(phones) == {'target', 'second-target'} and phones['target']['reach'] == 'push'
         with pytest.raises(MobileError, match='device_required') as choice:
             devices.create_request(caller, 'alarm.create', args('Ambiguous'))
         assert {d['id'] for d in choice.value.details['candidates']} == set(phones)
@@ -110,7 +112,7 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
             assert subscription['endpoint'] == endpoint and payload is None
             handoffs.append(True)
             with engine.begin() as db:
-                _restrict_project_to(db, project, caller.authority.email)  # C still edits, B can no longer read.
+                _restrict_project_to(db, project, caller.authority.email)  # Only the invoking email still matches.
             deliveries.append(admit_payload())
         monkeypatch.setattr(web_push, 'send_web_push', transport)
         req = devices.create_request(caller, 'alarm.create', args('Only the target may see this'), device='target')['request']
@@ -134,7 +136,7 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
         with engine.connect() as db:
             run = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:' + req['id'])).mappings().one()
             saved = json.loads(run['metadata_json'])[access.RESOURCE_USER_CONTEXT_METADATA_KEY]
-            assert (saved['sub'], saved['vibe_instance_role']) == ('C', 'member')
+            assert (saved['sub'], saved['email'], saved['vibe_instance_role']) == ('B', 'invoker@example.invalid', 'member')
 
 
 @pytest.mark.parametrize('bad', ['missing', 'revoked', 'wrong_scope', 'malformed_claims', 'wrong_claim_instance',
@@ -146,7 +148,9 @@ def test_no_title_lease_without_accepted_target_account(channel, monkeypatch, ba
     monkeypatch.delenv('AVIBE_SESSION_ID', raising=False)
     target, _ = enroll(installation(channel, 'B', 'target'))
     devices.report_manifest(target, MANIFEST)
-    req = devices.create_request(devices.invocation(), 'alarm.create', args('Scoped title'))['request']
+    caller = replace(devices.invocation(), authority=AuthorizationContext(instance_role='member', instance_id=instance,
+        subject='B', email='B@example.invalid', instance_kind='personal', instance_access_source='email', is_remote=True))
+    req = devices.create_request(caller, 'alarm.create', args('Scoped title'))['request']
     if bad != 'missing':
         ref = accept_instance_account(instance, 'B', 'viewer')
         with get_cached_sqlite_engine().begin() as db:

@@ -31,10 +31,13 @@ def _eligible(db, row, req):
 
 
 def mixed_head(db, private, row, target, now, rows, *, exact=False, reconciled=False):
+    organization = devices.V2Config.load().remote_access.vibe_cloud.instance_kind == 'organization'
     for req in rows:
         if req['operation'] in wire.SCHEDULE and not req['lease_token'] and req['deadline'] <= now:
             continue  # B would expire this row before selection. Only its writer may actually do so.
         if req['operation'] in wire.HEALTH:
+            if organization:
+                continue
             if not reconciled and (exact or req['deadline'] <= now):
                 return req  # needs a live decision, not a disclosure
             if req['grant_revision'] != target.grant_revision:
@@ -64,7 +67,8 @@ def hint(token, *, request_id=None, claim=None, open_source=None, on_link=None):
             else:
                 req = mixed_head(db, private, row, target, now, queue.candidates(private, target, **claim),
                                  exact=claim.get('request_id') is not None)
-                if req is None and not claim.get('request_id'):
+                if (req is None and not claim.get('request_id')
+                        and devices.V2Config.load().remote_access.vibe_cloud.instance_kind != 'organization'):
                     # A parked poll also wakes on excluded leased Health work's expiry.
                     req = queue.due_health(private, target, now)
             if req is not None:
@@ -72,7 +76,7 @@ def hint(token, *, request_id=None, claim=None, open_source=None, on_link=None):
 
 
 def health_scan(token, options, selected, *, detached, poll, until, open_source=None):
-    with live_writer(token=token, attachment=detached, open_source=open_source) as w:
+    with live_writer(token=token, attachment=detached, open_source=open_source, new_health_work=True) as w:
         row = w._native(token)
         if schedule._superseded(poll, row):
             return {'requests': []}, None
