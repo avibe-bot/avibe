@@ -776,9 +776,15 @@ final class MobileSessionCoordinator {
     /// authoritative transition; returns `.confirmedAbsent` when another account
     /// is confirmed or this instance is not listed.
     func confirmedListedOrigin(accountID: String, instanceID: String) -> DeviceListedOrigin {
-        if case .resetting = phase, let confirmed = logoutConfirmedOrigins {
-            guard confirmed.accountID == accountID else { return .confirmedAbsent }
-            return confirmed.origins[instanceID].map(DeviceListedOrigin.confirmed) ?? .confirmedAbsent
+        switch phase {
+        case .resetting, .pushLogout(_, resetting: true):
+            if let confirmed = logoutConfirmedOrigins {
+                guard confirmed.accountID == accountID else { return .confirmedAbsent }
+                return confirmed.origins[instanceID].map(DeviceListedOrigin.confirmed) ?? .confirmedAbsent
+            }
+            return .unconfirmed
+        case .ready, .operation, .pushLogout(_, resetting: false):
+            break
         }
         guard
             healthAuthorizationAvailable,
@@ -788,7 +794,6 @@ final class MobileSessionCoordinator {
         else {
             return .unconfirmed
         }
-        if case .resetting = phase { return .unconfirmed }
         guard snapshot.account.id == accountID else { return .confirmedAbsent }
         guard let instance = snapshot.instances.first(where: { $0.id == instanceID }),
               let origin = WebOrigin(url: instance.url, requiresHTTPS: false)

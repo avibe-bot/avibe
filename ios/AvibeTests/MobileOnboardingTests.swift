@@ -7334,6 +7334,7 @@ final class MobileOnboardingTests: XCTestCase {
         refreshTransport.session = snapshot(accountID: "account-1")
         var observedDuringAuthEvent: DeviceListedOrigin?
         var observedDuringConfirmedLogout: DeviceListedOrigin?
+        var observedDuringConfirmedPushCleanup: DeviceListedOrigin?
         var relaunchedRef: MobileSessionCoordinator?
         let relaunched = makeCoordinator(
             defaults: defaults,
@@ -7351,6 +7352,11 @@ final class MobileOnboardingTests: XCTestCase {
                 default:
                     break
                 }
+            },
+            onPreparePushLogout: { _ in
+                observedDuringConfirmedPushCleanup = relaunchedRef?.confirmedListedOrigin(
+                    accountID: "account-1", instanceID: "instance-1"
+                )
             }
         )
         relaunchedRef = relaunched
@@ -7380,10 +7386,12 @@ final class MobileOnboardingTests: XCTestCase {
         )
 
         // Explicit logout after an in-process confirmed session keeps the
-        // confirmed origin available during teardown (for DELETE withdrawal),
+        // confirmed origin available during teardown (including `.pushLogout(_, resetting: true)`,
+        // where `deviceLink.signedOut()`'s async `withdrawPending()` runs),
         // then returns `.unconfirmed` once logout finishes.
         _ = try await relaunched.logout()
         XCTAssertEqual(observedDuringConfirmedLogout, .confirmed(expectedOrigin))
+        XCTAssertEqual(observedDuringConfirmedPushCleanup, .confirmed(expectedOrigin))
         XCTAssertEqual(
             relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
             .unconfirmed
@@ -7399,6 +7407,7 @@ final class MobileOnboardingTests: XCTestCase {
         _ = try seeded.openInstance(id: "instance-1")
 
         var observedDuringUnconfirmedLogout: DeviceListedOrigin?
+        var observedDuringUnconfirmedPushCleanup: DeviceListedOrigin?
         var unconfirmedRef: MobileSessionCoordinator?
         let unconfirmed = makeCoordinator(
             defaults: defaults2,
@@ -7409,12 +7418,18 @@ final class MobileOnboardingTests: XCTestCase {
                         accountID: "account-1", instanceID: "instance-1"
                     )
                 }
+            },
+            onPreparePushLogout: { _ in
+                observedDuringUnconfirmedPushCleanup = unconfirmedRef?.confirmedListedOrigin(
+                    accountID: "account-1", instanceID: "instance-1"
+                )
             }
         )
         unconfirmedRef = unconfirmed
         XCTAssertNotNil(unconfirmed.restoreLastGoodSession())
         _ = try await unconfirmed.logout()
         XCTAssertEqual(observedDuringUnconfirmedLogout, .unconfirmed)
+        XCTAssertEqual(observedDuringUnconfirmedPushCleanup, .unconfirmed)
         XCTAssertEqual(
             unconfirmed.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
             .unconfirmed
