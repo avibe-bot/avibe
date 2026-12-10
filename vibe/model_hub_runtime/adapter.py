@@ -1446,8 +1446,8 @@ _SUBSCRIPTION_QUOTA_URLS: dict[str, tuple[str, ...]] = {
 # `helps.DefaultXAIFallbackClientVersion`
 # (`internal/runtime/executor/xai_executor_request.go`). `/api-call` sends the
 # headers it is given, so the read must name that identity itself.
-_ANTIGRAVITY_CLI_VERSION = "1.5.25"
-_ANTIGRAVITY_CLI_CHANGELIST = "1036773067"
+_ANTIGRAVITY_CLI_VERSION = "1.5.28"
+_ANTIGRAVITY_CLI_CHANGELIST = "1040625269"
 
 
 def _antigravity_cli_user_agent() -> str:
