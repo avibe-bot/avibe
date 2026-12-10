@@ -21,6 +21,9 @@ final class DeviceRequestsTests: XCTestCase {
     private var presentable = true
     private var account: String? = "account-1"
     private var clock = Date(timeIntervalSince1970: 1_000_000)
+    private var listedOrigins: [String: [String: String]]? = nil
+    private var onRoute: (() -> Void)?
+    private var loggedLines: [String] = []
 
     override func setUp() async throws {
         let suite = "DeviceRequestsTests.\(UUID().uuidString)"
@@ -32,9 +35,16 @@ final class DeviceRequestsTests: XCTestCase {
         channel.latency = .milliseconds(5)
         channel.respond = { request in Self.ordinary(request) }
         results = DeviceResultMemoryStore()
+        listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
+        onRoute = nil
+        loggedLines = []
         links = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            },
+            log: { [weak self] line in self?.loggedLines.append(line) }
         )
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
         confirmLinks()
@@ -42,6 +52,12 @@ final class DeviceRequestsTests: XCTestCase {
         open = "instance-1"
         presentable = true
         account = "account-1"
+    }
+
+    private func resolveListedOrigin(accountID: String, instanceID: String) -> DeviceListedOrigin {
+        guard let listed = listedOrigins else { return .unconfirmed }
+        guard let origin = listed[accountID]?[instanceID] else { return .confirmedAbsent }
+        return .confirmed(origin)
     }
 
     /// As after each link's manifest was answered since this launch.
@@ -78,6 +94,7 @@ final class DeviceRequestsTests: XCTestCase {
     /// When set, the route answers `.normal` this many times, then `.unavailable`.
     private var routeAnswersLeft: Int?
     private func currentRoute() -> DeviceChannelRoute {
+        onRoute?()
         guard let left = routeAnswersLeft else { return route }
         routeAnswersLeft = left - 1
         return left > 0 ? route : .unavailable
@@ -98,6 +115,10 @@ final class DeviceRequestsTests: XCTestCase {
                     capabilities: ["alarm": "authorized", "reminder": "denied", "health": "available"]
                 )
             },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            },
+            log: { [weak self] line in self?.loggedLines.append(line) },
             now: { [weak self] in self?.clock ?? Date() },
             // Waits are checked against the test's clock in short steps.
             sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
@@ -760,7 +781,10 @@ final class DeviceRequestsTests: XCTestCase {
     func testNoClaimOrReceiptUsesALinkItsInstanceHasNotConfirmed() async throws {
         let fresh = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            }
         )
         links = fresh
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
@@ -903,6 +927,9 @@ final class DeviceRequestsTests: XCTestCase {
             links: links, client: channel, route: { _ in .normal }, results: DeviceResultUnavailableStore(),
             accountID: { "account-1" }, openInstanceID: { "instance-1" }, isActive: { true },
             presentable: { _ in true }, manifestBody: { [:] },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            },
             now: { [weak self] in self?.clock ?? Date() },
             sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
         )
@@ -917,7 +944,10 @@ final class DeviceRequestsTests: XCTestCase {
     func testAColdLaunchConfirmsTheLinkOnceTheAccountIsConfirmed() async throws {
         let fresh = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            }
         )
         links = fresh
         let loop = makeLoop()
@@ -934,7 +964,10 @@ final class DeviceRequestsTests: XCTestCase {
     func testAConfirmationThatFailsOnceIsTriedAgainByThePoll() async throws {
         let fresh = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            }
         )
         links = fresh
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
@@ -1217,7 +1250,10 @@ final class DeviceRequestsTests: XCTestCase {
         let loop = DeviceRequestLoop(
             links: links, client: channel, route: { _ in .normal }, results: DeviceResultUnavailableStore(),
             accountID: { "account-1" }, openInstanceID: { "instance-1" }, isActive: { true },
-            presentable: { _ in true }, manifestBody: { [:] }
+            presentable: { _ in true }, manifestBody: { [:] },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            }
         )
         loop.register(RecordingHandler())
         let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: try use()))
@@ -1677,6 +1713,255 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(exact.body?["wait_seconds"] as? Int, 0)
         XCTAssertFalse((exact.body?["exclude"] as? [String] ?? []).contains("lease-1"), "the handed-back lease is not excluded")
         XCTAssertTrue((try? results.load())?.isEmpty ?? false, "nothing was settled")
+    }
+
+    // MARK: Listed-origin credential guard
+
+    func testSameOriginEnforcesSchemeHostPortTrailingSlashUserinfoAndIDN() {
+        let cases: [(String, String, Bool, String)] = [
+            ("https://example.com", "HTTPS://EXAMPLE.COM", true, "scheme and host case"),
+            ("https://example.com:443", "https://example.com", true, "default https port"),
+            ("http://127.0.0.1:80", "http://127.0.0.1", true, "default http port"),
+            ("https://example.com:8443", "https://example.com", false, "non-default port"),
+            ("https://example.com:0", "https://example.com", false, "zero port rejected"),
+            ("https://example.com/", "https://example.com", true, "trailing slash"),
+            ("https://example.com/path", "https://example.com", false, "non-root path rejected"),
+            ("https://user@example.com", "https://example.com", false, "user rejected"),
+            ("https://user:pass@example.com", "https://example.com", false, "user:pass rejected"),
+            ("https://@example.com", "https://example.com", false, "empty userinfo rejected"),
+            ("https://example.com?q=1", "https://example.com", false, "query rejected"),
+            ("https://example.com#frag", "https://example.com", false, "fragment rejected"),
+            ("https://bücher.example", "https://xn--bcher-kva.example", true, "IDN punycode equivalence"),
+            ("https://BÜCHER.example:443/", "https://XN--BCHER-KVA.EXAMPLE", true, "IDN + case + default port + slash"),
+            ("https://bücher.example", "https://other.example", false, "different IDN host"),
+            ("http://example.com", "https://example.com", false, "scheme mismatch"),
+            ("ftp://example.com", "ftp://example.com", false, "non-http(s) scheme rejected"),
+        ]
+        for (lhs, rhs, expected, label) in cases {
+            XCTAssertEqual(DeviceRequestLoop.sameOrigin(lhs, rhs), expected, label)
+            XCTAssertEqual(DeviceRequestLoop.sameOrigin(rhs, lhs), expected, "\(label) (symmetric)")
+        }
+    }
+
+    func testCredentialsGoOnlyToConfirmedListedOriginAndWaitWhileUnconfirmed() async throws {
+        // 1. Table-driven: matching (including normalized), differing, absent, unconfirmed.
+        enum Mode: String { case matchingNormalized, differing, absent, unconfirmed }
+        let matrix: [(Mode, [String: [String: String]]?, Bool, Bool)] = [
+            (.matchingNormalized, ["account-1": ["instance-1": "HTTPS://INSTANCE-ONE.EXAMPLE:443/", "instance-2": two]], true, false),
+            (.differing, ["account-1": ["instance-1": "https://renamed-one.example", "instance-2": two]], false, true),
+            (.absent, ["account-1": ["instance-2": two]], false, true),
+            (.unconfirmed, nil, false, false),
+        ]
+        for (mode, listed, shouldSend, expectAddressChanged) in matrix {
+            channel = FakeDeviceChannel()
+            channel.latency = .milliseconds(5)
+            channel.respond = { request in
+                if request.path == .consent {
+                    return DeviceChannelResponse(status: 200, body: ["grant_id": Self.displayID], retryAfter: nil)
+                }
+                return Self.ordinary(request)
+            }
+            results = DeviceResultMemoryStore()
+            listedOrigins = listed
+            let loop = makeLoop()
+            let link = try use("instance-1")
+            let healthClaim = try XCTUnwrap(DeviceRequestClaim.parse(
+                claimBody(operation: "health.connect"), link: link
+            ))
+
+            await loop.activated()
+            let consentOutcome = await loop.reporter.consent(
+                healthClaim, metrics: ["steps"], approval: "signed", notAfter: .distantFuture
+            )
+            let healthResponse = await loop.healthDays(link: link, body: ["grant_id": Self.displayID])
+
+            let requestsToOne = channel.requests.filter { $0.origin == one }
+            if shouldSend {
+                XCTAssertFalse(requestsToOne.isEmpty, mode.rawValue)
+                XCTAssertTrue(requestsToOne.contains { $0.path == .manifest }, mode.rawValue)
+                XCTAssertEqual(consentOutcome, .granted(grantID: Self.displayID), mode.rawValue)
+                XCTAssertNotNil(healthResponse, mode.rawValue)
+                XCTAssertFalse(loop.isAddressChanged("instance-1"), mode.rawValue)
+            } else {
+                XCTAssertTrue(requestsToOne.isEmpty, "\(mode.rawValue): no credential may leave the phone")
+                XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "\(mode.rawValue): must not back off")
+                XCTAssertFalse(loop.isPolling, "\(mode.rawValue): must not poll")
+                XCTAssertEqual(loop.isAddressChanged("instance-1"), expectAddressChanged, mode.rawValue)
+                XCTAssertNil(healthResponse, mode.rawValue)
+                XCTAssertEqual(consentOutcome, expectAddressChanged ? .notSent : .notSentYet, mode.rawValue)
+            }
+        }
+
+        // 2. Cold-start unconfirmed waits, then sends manifests, poll, and pending
+        // receipts once avibe.bot confirms the list (no stall).
+        channel = FakeDeviceChannel()
+        channel.latency = .milliseconds(5)
+        channel.respond = { request in Self.ordinary(request) }
+        results = DeviceResultMemoryStore()
+        listedOrigins = nil
+        let loop = makeLoop()
+        let link = try use("instance-1")
+        let claim = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(), link: link))
+        _ = await DeviceRequestReporterProbe.settle(loop, claim, ["state": "scheduled"])
+        await loop.activated()
+        XCTAssertTrue(channel.requests.isEmpty, "cached/unconfirmed list sends nothing")
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
+        XCTAssertEqual(try results.load().count, 1, "pending receipt stays queued")
+
+        // avibe.bot confirms the list: pending manifest, poll, and receipt go out.
+        listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
+        await loop.listConfirmed()
+        try await eventually {
+            self.channel.requests.contains { $0.path == .manifest && $0.origin == self.one }
+                && self.channel.requests.contains { $0.path == .claim && $0.origin == self.one }
+                && self.channel.requests.contains { $0.path == .result && $0.origin == self.one }
+        }
+        XCTAssertTrue(try results.load().isEmpty, "queued receipt flushed once confirmed")
+
+        // 3. Address-changed link stays unused until the confirmed list agrees again.
+        listedOrigins = ["account-1": ["instance-1": "https://moved-elsewhere.example", "instance-2": two]]
+        let beforeMismatch = channel.requests.count
+        await loop.activated()
+        XCTAssertTrue(loop.isAddressChanged("instance-1"))
+        XCTAssertEqual(channel.requests.count, beforeMismatch)
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
+
+        listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
+        await loop.listConfirmed()
+        XCTAssertFalse(loop.isAddressChanged("instance-1"))
+        XCTAssertGreaterThan(channel.requests.count, beforeMismatch)
+    }
+
+    func testUntypedRefusalOrAnswerFromUnlistedAddressEndsResendingWithoutBackoff() async throws {
+        enum ReplyKind: String { case untyped401, untyped410, bare403, server503, stale200, networkError }
+        let cases: [(ReplyKind, [String: [String: String]])] = [
+            (.untyped401, ["account-1": ["instance-1": "https://renamed-one.example"]]),
+            (.untyped410, ["account-1": ["instance-1": "https://renamed-one.example"]]),
+            (.bare403, ["account-1": ["instance-2": two]]),
+            (.server503, ["account-1": ["instance-2": two]]),
+            (.stale200, ["account-1": ["instance-1": "https://renamed-one.example"]]),
+            (.networkError, ["account-1": ["instance-1": "https://renamed-one.example"]]),
+        ]
+        for (kind, flippedList) in cases {
+            channel = FakeDeviceChannel()
+            channel.latency = .milliseconds(5)
+            listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
+            let loop = makeLoop()
+            let held = channel.pause { $0.path == .claim && $0.origin == self.one }
+            channel.respond = { _ in
+                switch kind {
+                case .untyped401: return DeviceChannelResponse(status: 401, body: nil, retryAfter: nil)
+                case .untyped410: return DeviceChannelResponse(status: 410, body: nil, retryAfter: nil)
+                case .bare403: return DeviceChannelResponse(status: 403, body: ["error": "denied"], retryAfter: nil)
+                case .server503: return DeviceChannelResponse(status: 503, body: nil, retryAfter: 1)
+                case .stale200: return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+                case .networkError: throw URLError(.networkConnectionLost)
+                }
+            }
+            loop.refresh()
+            try await eventually { self.channel.requests.count == 1 }
+            // List changes while the request is in flight.
+            listedOrigins = flippedList
+            await held.deliver()
+            try await eventually { loop.isAddressChanged("instance-1") && !loop.isPolling }
+            clock = clock.addingTimeInterval(120)
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(channel.requests.count, 1, "\(kind.rawValue): no retry to unlisted address")
+            XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "\(kind.rawValue): no backOff loop")
+            XCTAssertEqual(loop.stopReason(for: "instance-1"), .addressChanged, kind.rawValue)
+        }
+
+        // Control: for the STILL-LISTED address, 426 update-required and typed 401
+        // retire semantics are preserved unchanged.
+        channel = FakeDeviceChannel()
+        channel.latency = .milliseconds(5)
+        listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
+        let loop426 = makeLoop()
+        channel.respond = { _ in DeviceChannelResponse(status: 426, body: nil, retryAfter: nil) }
+        loop426.refresh()
+        try await eventually { loop426.stopReason(for: "instance-1") == .updateRequired }
+        // Confirming the list again never clears `.updateRequired`.
+        await loop426.listConfirmed()
+        XCTAssertEqual(loop426.stopReason(for: "instance-1"), .updateRequired)
+
+        channel = FakeDeviceChannel()
+        channel.latency = .milliseconds(5)
+        let loop401 = makeLoop()
+        channel.respond = { _ in
+            DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil)
+        }
+        loop401.refresh()
+        try await eventually { self.links.use(accountID: "account-1", instanceID: "instance-1") == nil }
+    }
+
+    func testListChangeBetweenCheckAndSendSendsNothing() async throws {
+        let flips: [(String, [String: [String: String]]?, Bool)] = [
+            ("differing", ["account-1": ["instance-1": "https://flipped.example"]], true),
+            ("absent", ["account-1": ["instance-2": two]], true),
+            ("unconfirmed", nil, false),
+        ]
+        for (label, nextList, expectAddressChanged) in flips {
+            channel = FakeDeviceChannel()
+            channel.latency = .milliseconds(5)
+            channel.respond = { request in Self.ordinary(request) }
+            listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
+            // Flip the list inside `route(origin)` — after initial admission,
+            // right before the final synchronous check preceding `client.send`.
+            onRoute = { [weak self] in
+                self?.listedOrigins = nextList
+            }
+            let loop = makeLoop()
+            let link = try use("instance-1")
+            let response = await loop.healthDays(link: link, body: ["grant_id": Self.displayID])
+            XCTAssertNil(response, label)
+            XCTAssertTrue(channel.requests.isEmpty, "\(label): final synchronous check must stop send")
+            XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, label)
+            XCTAssertEqual(loop.isAddressChanged("instance-1"), expectAddressChanged, label)
+        }
+        onRoute = nil
+    }
+
+    func testListedOriginGuardLogsClosedAlphabetWithNoTokenOrOrigin() async throws {
+        loggedLines = []
+        let loop = makeLoop()
+        let link = try use("instance-1")
+
+        // 1. Unconfirmed
+        listedOrigins = nil
+        _ = await loop.healthDays(link: link, body: ["grant_id": Self.displayID])
+
+        // 2. Different origin
+        listedOrigins = ["account-1": ["instance-1": "https://renamed-sentinel.example"]]
+        _ = await loop.healthDays(link: link, body: ["grant_id": Self.displayID])
+
+        // 3. Absent
+        listedOrigins = ["account-1": ["instance-1": one]]
+        await loop.listConfirmed()
+        listedOrigins = ["account-1": [:]]
+        _ = await loop.healthDays(link: link, body: ["grant_id": Self.displayID])
+
+        // 4. Reply after list change
+        listedOrigins = ["account-1": ["instance-1": one]]
+        await loop.listConfirmed()
+        let held = channel.pause { $0.path == .healthDays }
+        channel.respond = { _ in DeviceChannelResponse(status: 410, body: nil, retryAfter: nil) }
+        async let pending = loop.healthDays(link: link, body: ["grant_id": Self.displayID])
+        try await eventually { self.channel.requests.contains { $0.path == .healthDays } }
+        listedOrigins = ["account-1": ["instance-1": "https://renamed-sentinel.example"]]
+        await held.deliver()
+        _ = await pending
+
+        XCTAssertTrue(loggedLines.contains(DeviceOriginGuardEvent.listUnconfirmed.logLine))
+        XCTAssertTrue(loggedLines.contains(DeviceOriginGuardEvent.originMismatch.logLine))
+        XCTAssertTrue(loggedLines.contains(DeviceOriginGuardEvent.instanceAbsent.logLine))
+        XCTAssertTrue(loggedLines.contains(DeviceOriginGuardEvent.unlistedReplyStopped.logLine))
+        let forbidden = [bearerOne, bearerTwo, one, two, "instance-one", "renamed-sentinel", "account-1", "instance-1"]
+        for line in loggedLines {
+            XCTAssertNotNil(line.range(of: "^[a-z0-9_:]+$", options: .regularExpression), line)
+            for secret in forbidden {
+                XCTAssertFalse(line.contains(secret), "log leaked \(secret): \(line)")
+            }
+        }
     }
 }
 

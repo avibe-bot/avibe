@@ -7318,6 +7318,67 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertEqual(state, .signedOut)
     }
 
+    func testConfirmedListedOriginStaysUnconfirmedOnColdRestoreUntilControlPlaneAnswers() async throws {
+        let defaults = makeDefaults()
+        let initial = FakeMobileAuthTransport()
+        initial.session = snapshot(accountID: "account-1")
+        let first = makeCoordinator(defaults: defaults, transports: [initial])
+        first.activateAccountSurface()
+        _ = try await first.bootstrap()
+        _ = try first.openInstance(id: "instance-1")
+        let expectedOrigin = try XCTUnwrap(WebOrigin(url: try XCTUnwrap(first.selectedInstance?.url))).serialized
+
+        // Cold relaunch restoring the cached snapshot from disk: `confirmedListedOrigin`
+        // MUST stay `.unconfirmed` until avibe.bot answers in this process.
+        let refreshTransport = FakeMobileAuthTransport()
+        refreshTransport.session = snapshot(accountID: "account-1")
+        var observedDuringAuthEvent: DeviceListedOrigin?
+        var relaunchedRef: MobileSessionCoordinator?
+        let relaunched = makeCoordinator(
+            defaults: defaults,
+            transports: [refreshTransport, FakeMobileAuthTransport()],
+            onHealthAccountEvent: { event in
+                if case .authenticated = event {
+                    observedDuringAuthEvent = relaunchedRef?.confirmedListedOrigin(
+                        accountID: "account-1", instanceID: "instance-1"
+                    )
+                }
+            }
+        )
+        relaunchedRef = relaunched
+        XCTAssertNotNil(relaunched.restoreLastGoodSession())
+        XCTAssertEqual(relaunched.currentInstances.first?.id, "instance-1")
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .unconfirmed,
+            "a cached cold-start snapshot must never confirm a listed origin"
+        )
+
+        // Once avibe.bot answers `refresh()`, the confirmed origin is available
+        // synchronously inside `onHealthAccountEvent(.authenticated)` and after.
+        _ = try await relaunched.refresh()
+        XCTAssertEqual(observedDuringAuthEvent, .confirmed(expectedOrigin))
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .confirmed(expectedOrigin)
+        )
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "missing-instance"),
+            .confirmedAbsent
+        )
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "other-account", instanceID: "instance-1"),
+            .confirmedAbsent
+        )
+
+        // After explicit logout, no list is confirmed.
+        _ = try await relaunched.logout()
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .unconfirmed
+        )
+    }
+
     private func makeDefaults() -> UserDefaults {
         let suite = "MobileOnboardingTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

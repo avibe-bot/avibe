@@ -765,6 +765,30 @@ final class MobileSessionCoordinator {
         return snapshot?.account.id
     }
 
+    /// The origin avibe.bot confirmed for `instanceID` in `accountID`'s list in
+    /// this process. Returns `.unconfirmed` while the snapshot came from disk
+    /// (`snapshotIsUnconfirmed`), while signed out/lapsed/resetting, or during an
+    /// authoritative transition; returns `.confirmedAbsent` when another account
+    /// is confirmed or this instance is not listed.
+    func confirmedListedOrigin(accountID: String, instanceID: String) -> DeviceListedOrigin {
+        guard
+            healthAuthorizationAvailable,
+            authoritativeTransition == nil,
+            !snapshotIsUnconfirmed,
+            let snapshot
+        else {
+            return .unconfirmed
+        }
+        if case .resetting = phase { return .unconfirmed }
+        guard snapshot.account.id == accountID else { return .confirmedAbsent }
+        guard let instance = snapshot.instances.first(where: { $0.id == instanceID }),
+              let origin = WebOrigin(url: instance.url, requiresHTTPS: false)
+        else {
+            return .confirmedAbsent
+        }
+        return .confirmed(origin.serialized)
+    }
+
     /// Revokes this device's push for the account, saying why
     /// (docs/plans/ios-push-relay-contract.md, revoke reasons).
     private let onPreparePushLogout: @MainActor (PushRevokeReason) async -> Void
@@ -1466,11 +1490,12 @@ final class MobileSessionCoordinator {
                 self.signedOutStoreIsFresh = false
                 self.pushAccountID = fresh.account.id
                 self.scheduleInstancePushReconcile(for: fresh)
-                self.healthAuthorizationAvailable = true
-                self.onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
+                let nextState = self.state(for: fresh)
                 // avibe.bot answered for this account.
                 self.sessionWasConfirmed()
-                return self.state(for: fresh)
+                self.healthAuthorizationAvailable = true
+                self.onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
+                return nextState
             case .secondFactorRequired:
                 // Owing the second factor neither ends the session nor names
                 // another account: push stays bound. Whichever account the
@@ -2090,14 +2115,14 @@ final class MobileSessionCoordinator {
                     message: "Avibe can't read its saved alarm and reminder records on this iPhone. Update Avibe, then try again."
                 )
             }
-            healthAuthorizationAvailable = true
-            onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
             secondFactorEmail = nil
-            snapshot = fresh
+            let nextState = state(for: fresh)
             sessionWasConfirmed()
             pushAccountID = fresh.account.id
             scheduleInstancePushReconcile(for: fresh)
-            return state(for: fresh)
+            healthAuthorizationAvailable = true
+            onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
+            return nextState
         case .secondFactorRequired(let requirement):
             healthAuthorizationAvailable = false
             onHealthAccountEvent(.authorizationUnavailable)

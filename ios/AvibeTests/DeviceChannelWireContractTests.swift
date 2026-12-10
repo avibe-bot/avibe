@@ -94,7 +94,10 @@ final class DeviceChannelWireContractTests: XCTestCase {
         results = DeviceResultMemoryStore()
         links = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+            listedOrigin: { [instance, origin] accountID, instanceID in
+                accountID == "account-1" && instanceID == instance ? .confirmed(origin) : .confirmedAbsent
+            }
         )
         links.authenticated(accountID: "account-1", instanceIDs: [instance])
         if let link = links.confirmationUse(accountID: "account-1", instanceID: instance) {
@@ -110,6 +113,9 @@ final class DeviceChannelWireContractTests: XCTestCase {
                     appVersion: "1.0.0", osVersion: "26.1", timeZone: "UTC",
                     capabilities: ["alarm": "authorized", "health": "available", "reminder": "authorized"]
                 )
+            },
+            listedOrigin: { [instance, origin] accountID, instanceID in
+                accountID == "account-1" && instanceID == instance ? .confirmed(origin) : .confirmedAbsent
             },
             now: { [weak self] in self?.clock ?? Date() },
             sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }

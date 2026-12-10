@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import OSLog
 import Security
 
 /// The device channel's link, the App half (#4510,
@@ -268,12 +269,7 @@ struct DeviceLinkState: Codable, Equatable {
     /// Ends `record`: its bearers (the current one, and a candidate the
     /// instance may hold) wait for their withdrawal.
     mutating func retire(_ record: DeviceLinkRecord) {
-        links.removeAll { $0.accountID == record.accountID && $0.instanceID == record.instanceID }
-        // The epoch that ends: the current link's, or with none left, the
-        // one a sent rotation candidate was journaled to keep.
-        if let epoch = record.current?.linkEpoch ?? record.candidate.flatMap({ $0.sent ? $0.rotates?.linkEpoch : nil }) {
-            noteEnded(accountID: record.accountID, instanceID: record.instanceID, epoch: epoch)
-        }
+        retireLocally(record)
         var ended: [(bearer: String, epoch: String?, code: String?)] =
             record.current.map { [($0.bearer, $0.linkEpoch, nil)] } ?? []
         // A candidate a redeem carried may be live, or become live while
@@ -287,6 +283,18 @@ struct DeviceLinkState: Codable, Equatable {
                 accountID: record.accountID, instanceID: record.instanceID, origin: record.origin,
                 installationID: record.installationID, linkEpoch: epoch, bearer: bearer, code: code
             ))
+        }
+    }
+
+    /// Ends `record` locally without queuing a network withdrawal (`DELETE`):
+    /// used when its stored origin is no longer avibe.bot's confirmed listed
+    /// address (or is unconfirmed), so no credential leaves the phone.
+    mutating func retireLocally(_ record: DeviceLinkRecord) {
+        links.removeAll { $0.accountID == record.accountID && $0.instanceID == record.instanceID }
+        // The epoch that ends: the current link's, or with none left, the
+        // one a sent rotation candidate was journaled to keep.
+        if let epoch = record.current?.linkEpoch ?? record.candidate.flatMap({ $0.sent ? $0.rotates?.linkEpoch : nil }) {
+            noteEnded(accountID: record.accountID, instanceID: record.instanceID, epoch: epoch)
         }
     }
 }
@@ -403,6 +411,70 @@ struct DeviceChannelV1Marks {
         entries.append(entry)
         // Never evicted: dropping one would let the old bridge act again.
         defaults.set(entries, forKey: Self.key)
+    }
+}
+
+// MARK: - Listed-origin credential guard
+
+/// What avibe.bot currently confirms as the origin of `(accountID, instanceID)`
+/// in this process. A cached snapshot from disk is `.unconfirmed`.
+enum DeviceListedOrigin: Equatable {
+    /// avibe.bot confirmed this account lists this instance at this origin.
+    case confirmed(String)
+    /// avibe.bot confirmed the account's list and this instance is not in it
+    /// (or another account is confirmed signed in).
+    case confirmedAbsent
+    /// No confirmed answer from avibe.bot yet in this process (cold-start
+    /// snapshot, lapsed session, or signed out).
+    case unconfirmed
+}
+
+/// Origin equality for the device channel's credential boundary.
+enum DeviceChannelOrigin {
+    /// Whether two origins are the same http(s) scheme, ASCII/punycode
+    /// lowercased host, and port (normalizing default 443/80), with no
+    /// userinfo, non-root path, query, or fragment.
+    static func sameOrigin(_ a: String, _ b: String) -> Bool {
+        func parts(_ value: String) -> (scheme: String, host: String, port: Int)? {
+            guard let url = URL(string: value),
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  let host = url.host?.lowercased(), !host.isEmpty,
+                  url.user == nil, url.password == nil,
+                  components.user == nil, components.password == nil,
+                  url.query == nil, url.fragment == nil,
+                  components.query == nil, components.fragment == nil,
+                  components.path.isEmpty || components.path == "/"
+            else {
+                return nil
+            }
+            let port = url.port ?? (scheme == "https" ? 443 : 80)
+            guard port > 0 else { return nil }
+            return (scheme, host, port)
+        }
+        guard let left = parts(a), let right = parts(b) else { return false }
+        return left == right
+    }
+}
+
+/// Closed-alphabet diagnostic events for the listed-origin credential guard.
+/// Never carries origins, bearers, tokens, account IDs, or instance IDs.
+enum DeviceOriginGuardEvent: String, CaseIterable, Equatable {
+    case originMismatch = "origin_mismatch"
+    case instanceAbsent = "instance_absent"
+    case listUnconfirmed = "list_unconfirmed"
+    case unlistedReplyStopped = "unlisted_reply_stopped"
+    case deleteRetiredLocally = "delete_retired_locally"
+
+    var logLine: String { "device_channel_guard:\(rawValue)" }
+}
+
+enum DeviceChannelLog {
+    private static let logger = Logger(subsystem: "bot.avibe.ios", category: "device-channel")
+
+    static func emit(_ line: String) {
+        logger.notice("\(line, privacy: .public)")
     }
 }
 
@@ -702,6 +774,10 @@ final class DeviceLinkCoordinator {
     /// Whether the App is in front: withdrawals go out only then, when the
     /// instance's route can be read for what it is.
     private let isActive: @MainActor () -> Bool
+    /// avibe.bot's confirmed origin for `(accountID, instanceID)`. Checked
+    /// synchronously right before any credential leaves the phone.
+    private let listedOrigin: @MainActor (_ accountID: String, _ instanceID: String) -> DeviceListedOrigin
+    private let log: @MainActor (String) -> Void
 
     /// Bindings with a call running.
     private var busy: Set<String> = []
@@ -747,9 +823,11 @@ final class DeviceLinkCoordinator {
         route: @escaping @MainActor (String) -> DeviceChannelRoute,
         manifestBody: @escaping @MainActor () -> [String: Any],
         adoption: @escaping @MainActor (String, String, String) -> DeviceLinkAdoption,
+        listedOrigin: @escaping @MainActor (_ accountID: String, _ instanceID: String) -> DeviceListedOrigin,
         random: @escaping (Int) -> String? = DeviceLinkEncoding.random(bytes:),
         now: @escaping () -> Date = Date.init,
-        isActive: @escaping @MainActor () -> Bool = { true }
+        isActive: @escaping @MainActor () -> Bool = { true },
+        log: @escaping @MainActor (String) -> Void = DeviceChannelLog.emit
     ) {
         self.now = now
         self.isActive = isActive
@@ -761,7 +839,14 @@ final class DeviceLinkCoordinator {
         self.route = route
         self.manifestBody = manifestBody
         self.adoption = adoption
+        self.listedOrigin = listedOrigin
         self.random = random
+        self.log = log
+    }
+
+    private func isOriginListed(accountID: String, instanceID: String, origin: String) -> Bool {
+        guard case .confirmed(let listed) = listedOrigin(accountID, instanceID) else { return false }
+        return DeviceChannelOrigin.sameOrigin(origin, listed)
     }
 
     func isMarkedV1(accountID: String, instanceID: String) -> Bool {
@@ -881,12 +966,25 @@ final class DeviceLinkCoordinator {
         var record = state.links.first {
             $0.accountID == context.accountID && $0.instanceID == context.instanceID
         }
-        if let existing = record, existing.installationID != installationID || existing.origin != context.origin {
+        if let existing = record,
+           existing.installationID != installationID || !DeviceChannelOrigin.sameOrigin(existing.origin, context.origin) {
             // Another installation's or another address's link: not this
-            // one's to use. It is withdrawn before anything new is made.
-            guard update({ $0.retire(existing) }) else { return Self.unavailable("local_state_unavailable") }
-            Task { await self.withdrawPending() }
-            return Self.unavailable("revoke_pending")
+            // one's to use.
+            if isOriginListed(accountID: existing.accountID, instanceID: existing.instanceID, origin: existing.origin) {
+                // Still the confirmed listed address (e.g. another installation):
+                // withdraw it before anything new is made.
+                guard update({ $0.retire(existing) }) else { return Self.unavailable("local_state_unavailable") }
+                Task { await self.withdrawPending() }
+                return Self.unavailable("revoke_pending")
+            } else {
+                // The stored address differs from the listed one (or is
+                // unconfirmed): retire locally only without sending a
+                // credential, so this open can link anew at the listed address.
+                guard update({ $0.retireLocally(existing) }) else { return Self.unavailable("local_state_unavailable") }
+                confirmed[binding] = nil
+                log(DeviceOriginGuardEvent.deleteRetiredLocally.logLine)
+                record = nil
+            }
         }
         var next = record ?? DeviceLinkRecord(
             accountID: context.accountID, instanceID: context.instanceID,
@@ -897,7 +995,9 @@ final class DeviceLinkCoordinator {
         if let candidate = next.candidate, candidate.sent {
             // A redeem whose answer was lost: the instance may hold this
             // bearer now. Ask with it before anything replaces it.
-            let verified = await verify(candidate.bearer, origin: context.origin)
+            let verified = await verify(
+                candidate.bearer, accountID: context.accountID, instanceID: context.instanceID, origin: context.origin
+            )
             // The admission is asked again before anything else goes out;
             // the journal stays for the next authorized recovery.
             guard generation == eraseGeneration, isCurrent() else { return .forbidden }
@@ -915,7 +1015,10 @@ final class DeviceLinkCoordinator {
                 // exact code before anything replaces it, so the redeem can
                 // no longer install it later.
                 guard let code = candidate.code,
-                      await close(candidate.bearer, code: code, origin: context.origin),
+                      await close(
+                          candidate.bearer, code: code,
+                          accountID: context.accountID, instanceID: context.instanceID, origin: context.origin
+                      ),
                       generation == eraseGeneration, isCurrent()
                 else {
                     return isCurrent() ? Self.unavailable("unavailable") : .forbidden
@@ -954,7 +1057,9 @@ final class DeviceLinkCoordinator {
            ) {
             // A link kept from before this launch or a lapse: its instance
             // confirms it before it is reported or rotated.
-            let verified = await verify(current.bearer, origin: context.origin)
+            let verified = await verify(
+                current.bearer, accountID: context.accountID, instanceID: context.instanceID, origin: context.origin
+            )
             guard generation == eraseGeneration, isCurrent() else { return .forbidden }
             switch verified {
             case .linked(let deviceID, let epoch) where deviceID == current.deviceID && epoch == current.linkEpoch:
@@ -1019,11 +1124,19 @@ final class DeviceLinkCoordinator {
         case unknown
     }
 
-    private func verify(_ bearer: String, origin: String) async -> Verified {
+    private func verify(_ bearer: String, accountID: String, instanceID: String, origin: String) async -> Verified {
+        let route = route(origin)
+        // Final synchronous @MainActor check immediately before `client.send`.
+        guard isOriginListed(accountID: accountID, instanceID: instanceID, origin: origin) else {
+            return .unknown
+        }
         let response = try? await client.send(
-            origin: origin, route: route(origin), bearer: bearer, method: "PUT",
+            origin: origin, route: route, bearer: bearer, method: "PUT",
             path: .manifest, body: manifestBody(), timeout: Self.manifestSeconds
         )
+        guard isOriginListed(accountID: accountID, instanceID: instanceID, origin: origin) else {
+            return .unknown
+        }
         guard let response else { return .unknown }
         switch response.status {
         case 200..<300:
@@ -1043,9 +1156,16 @@ final class DeviceLinkCoordinator {
 
     /// Closes the admission of a candidate whose redeem's outcome is not
     /// known, with its exact code: true once the instance acknowledges.
-    private func close(_ bearer: String, code: String, origin: String) async -> Bool {
+    private func close(
+        _ bearer: String, code: String, accountID: String, instanceID: String, origin: String
+    ) async -> Bool {
         let route = route(origin)
         guard route != .unavailable else { return false }
+        // Final synchronous @MainActor check immediately before `client.send`.
+        guard isOriginListed(accountID: accountID, instanceID: instanceID, origin: origin) else {
+            log(DeviceOriginGuardEvent.deleteRetiredLocally.logLine)
+            return false
+        }
         let response = try? await client.send(
             origin: origin, route: route, bearer: bearer, method: "DELETE", path: .link,
             body: ["code": code], timeout: Self.manifestSeconds
@@ -1103,12 +1223,26 @@ final class DeviceLinkCoordinator {
             case .blocked: return Self.failed("unavailable")
             }
         }
+        guard isOriginListed(accountID: context.accountID, instanceID: context.instanceID, origin: context.origin) else {
+            return Self.failed("unavailable")
+        }
         let route = route(context.origin)
         guard route != .unavailable else { return Self.failed("unavailable") }
+        // Re-check listed origin right before journaling and sending.
+        guard isOriginListed(accountID: context.accountID, instanceID: context.instanceID, origin: context.origin) else {
+            return Self.failed("unavailable")
+        }
         // From here the instance may install it: kept until known either way.
         record.candidate?.sent = true
         record.candidate?.code = code
         guard write(record, replacing: context) else { return Self.failed("unavailable") }
+        // Final synchronous @MainActor check immediately before `client.send`.
+        guard isOriginListed(accountID: context.accountID, instanceID: context.instanceID, origin: context.origin) else {
+            record.candidate?.sent = false
+            record.candidate?.code = nil
+            _ = write(record, replacing: context)
+            return Self.failed("unavailable")
+        }
 
         let response = try? await client.send(
             origin: context.origin, route: route, bearer: authorization, method: "POST",
@@ -1121,6 +1255,9 @@ final class DeviceLinkCoordinator {
             // erase already set the sent candidate aside for withdrawal; a
             // suspension keeps it, and the next challenge asks about it.
             return .forbidden
+        }
+        guard isOriginListed(accountID: context.accountID, instanceID: context.instanceID, origin: context.origin) else {
+            return isCurrent() ? Self.failed("unavailable") : .forbidden
         }
         guard let response else {
             return isCurrent() ? Self.failed("unavailable") : .forbidden
@@ -1436,15 +1573,37 @@ final class DeviceLinkCoordinator {
     private func withdrawOnce() async {
         guard isActive(), case .state(let state) = load(), !state.revokes.isEmpty else { return }
         for revoke in state.revokes {
+            guard isActive() else { continue }
+            // Only send DELETE when avibe.bot's confirmed list still places
+            // this instance at `revoke.origin`; otherwise retire locally only
+            // and send no credential.
+            guard isOriginListed(accountID: revoke.accountID, instanceID: revoke.instanceID, origin: revoke.origin) else {
+                update { $0.revokes.removeAll { $0.bearer == revoke.bearer } }
+                log(DeviceOriginGuardEvent.deleteRetiredLocally.logLine)
+                continue
+            }
             // Never around the instance's route policy: a held or foreign
             // port waits for the next pass.
             let route = route(revoke.origin)
             guard route != .unavailable, isActive() else { continue }
+            // Final synchronous @MainActor check immediately before `client.send`.
+            guard isOriginListed(accountID: revoke.accountID, instanceID: revoke.instanceID, origin: revoke.origin) else {
+                update { $0.revokes.removeAll { $0.bearer == revoke.bearer } }
+                log(DeviceOriginGuardEvent.deleteRetiredLocally.logLine)
+                continue
+            }
             let response = try? await client.send(
                 origin: revoke.origin, route: route,
                 bearer: revoke.bearer, method: "DELETE", path: .link,
                 body: revoke.code.map { ["code": $0] }, timeout: Self.manifestSeconds
             )
+            // If the list changed while DELETE was in flight so this origin is
+            // no longer confirmed-listed, retire locally and never resend.
+            guard isOriginListed(accountID: revoke.accountID, instanceID: revoke.instanceID, origin: revoke.origin) else {
+                update { $0.revokes.removeAll { $0.bearer == revoke.bearer } }
+                log(DeviceOriginGuardEvent.deleteRetiredLocally.logLine)
+                continue
+            }
             // A candidate counts as withdrawn only on the instance's
             // acknowledgement that its admission is closed: nothing else
             // proves a redeem can no longer install it. A committed link's
