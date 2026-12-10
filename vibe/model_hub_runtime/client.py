@@ -1795,12 +1795,13 @@ def _local_model_registration_error(
     if not isinstance(decoded, dict) or ("type" in decoded and decoded["type"] != "error"):
         return None
     error = decoded.get("error")
-    if not isinstance(error, dict) or error.get("type") != "invalid_request_error":
+    error_type, error_code, _ = _raw_error_fields(payload)
+    if not isinstance(error, dict) or error_type != "invalid_request_error":
         return None
     message = error.get("message")
     if message == f"unknown provider for model {routed_model}" and (
-        (decoded.get("type") == "error" and "code" not in error)
-        or (error.get("code") == "model_not_found" and error.get("param") == "model")
+        ("type" in decoded and "code" not in error)
+        or (error_code == "model_not_found" and error.get("param") == "model")
     ):
         return "model_unavailable"
     # The image handler's local endpoint rejection is a distinct, unchanged contract.

@@ -11501,6 +11501,12 @@ class ModelHubService:
         )
 
     @staticmethod
+    def _produce_model_unavailable_outcome(failure: TurnUpstreamFailure) -> TurnOutcomeProjectionInput:
+        return produce_turn_outcome(
+            "turn.model_unavailable", unavailable_model=failure.model_id, last_upstream_failure=failure,
+        )
+
+    @staticmethod
     def _produce_refused_terminal_outcome(
         source_labels: tuple[str, ...], *, stream_started: bool = False,
         last_upstream_failure: TurnUpstreamFailure | None = None,
@@ -12816,10 +12822,7 @@ class ModelHubService:
             assert last_upstream_failure is not None
             raise ModelHubError(
                 "model_unavailable", status=400,
-                turn_outcome=produce_turn_outcome(
-                    "turn.model_unavailable", unavailable_model=last_upstream_failure.model_id,
-                    last_upstream_failure=last_upstream_failure,
-                ),
+                turn_outcome=self._produce_model_unavailable_outcome(last_upstream_failure),
             )
         if only_refusals and refused_sources and not any(not hop.runnable for hop in final_resolution.inspected_hops):
             raise ModelHubError(
