@@ -1,7 +1,7 @@
 {
-  "purpose": "pre-replay-fix-comparison-only",
-  "fork_sha": "cb287b5254c6f14abffe312915e71cc3cd17f8c8",
-  "fork_tree": "a041ded710814641263ea5cb0525c0795ac43d7c",
+  "purpose": "candidate-v8.1.20-1-linux-measurement",
+  "fork_sha": "500921a17d1edb0901e4b15eee5682eaea05f49e",
+  "fork_tree": "c515729d82273ed46354d1b16b60bb58759a924a",
   "qualification_authorized": false,
   "publication_authorized": false
 }

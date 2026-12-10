@@ -1,9 +1,9 @@
 name: Measure and independently rebuild frozen engine on Linux
-run-name: Pre-replay-fix Linux comparison only (not qualification)
+run-name: Measure model-hub-engine-v8.1.20-1 on Linux (not qualification)
 on:
   push:
-    branches: [scratch/engine-sync-grouping-linux-measure]
-    paths: [.github/workflows/engine-sync-grouping-linux-measure.yml, scratch-engine-sync/build-input.json]
+    branches: [scratch/engine-v8.1.20-1-linux-measure]
+    paths: [.github/workflows/engine-sync-grouping-linux-measure.yml, scratch-engine-sync/build-input.json, scratch-engine-sync/measurement-scope.json]
 permissions:
   contents: read
 jobs:
@@ -25,7 +25,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 scratch-engine-sync/check-measurement-input.py scratch-engine-sync/build-input.json
           jq -e --arg fork "$(jq -r .source_sha scratch-engine-sync/build-input.json)" \
-            '.purpose=="pre-replay-fix-comparison-only" and .fork_sha==$fork and (.fork_tree|test("^[0-9a-f]{40}$")) and .qualification_authorized==false and .publication_authorized==false' \
+            '.purpose=="candidate-v8.1.20-1-linux-measurement" and .fork_sha==$fork and (.fork_tree|test("^[0-9a-f]{40}$")) and .qualification_authorized==false and .publication_authorized==false' \
             scratch-engine-sync/measurement-scope.json
           toolchain=$(python3 scripts/model_hub_engine_release_guard.py --manifest scratch-engine-sync/build-input.json go-version)
           printf 'toolchain=%s\n' "${toolchain#go}" >> "$GITHUB_OUTPUT"
