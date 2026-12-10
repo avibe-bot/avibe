@@ -550,6 +550,7 @@ enum DeviceChannelErrorCode {
 }
 
 protocol DeviceChannelRequesting {
+    @MainActor
     func send(
         origin: String, route: DeviceChannelRoute, bearer: String?, method: String,
         path: DeviceChannelPath, body: [String: Any]?, timeout: TimeInterval
@@ -558,13 +559,82 @@ protocol DeviceChannelRequesting {
 
 /// An ephemeral session per request: no cookies, cache, stored credentials
 /// or redirects; through the listener when the host is routed there.
-final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTaskDelegate {
+final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
     static let maxBodyBytes = 16 * 1024
     /// URL protocols tried first (tests stand in for the instance).
     private let protocolClasses: [AnyClass]
 
     init(protocolClasses: [AnyClass] = []) {
         self.protocolClasses = protocolClasses
+    }
+
+    /// Per-request delegate so concurrent sends stay isolated while refusing
+    /// redirects and enforcing `maxBodyBytes` during streaming.
+    private final class RequestDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+        private let maxBytes: Int
+        private let lock = NSLock()
+        private var data = Data()
+        private var oversized = false
+        private var result: Result<(Data, URLResponse?), Error>?
+        private var continuation: CheckedContinuation<(Data, URLResponse?), Error>?
+
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
+        }
+
+        func attach(_ continuation: CheckedContinuation<(Data, URLResponse?), Error>) {
+            let immediate: Result<(Data, URLResponse?), Error>? = lock.withLock {
+                if let result { return result }
+                self.continuation = continuation
+                return nil
+            }
+            if let immediate { continuation.resume(with: immediate) }
+        }
+
+        private func finish(_ outcome: Result<(Data, URLResponse?), Error>) {
+            let waiter: CheckedContinuation<(Data, URLResponse?), Error>? = lock.withLock {
+                guard result == nil else { return nil }
+                result = outcome
+                let cont = continuation
+                continuation = nil
+                return cont
+            }
+            waiter?.resume(with: outcome)
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let exceeded: Bool = lock.withLock {
+                guard result == nil else { return false }
+                if data.count + chunk.count > maxBytes {
+                    oversized = true
+                    return true
+                }
+                data.append(chunk)
+                return false
+            }
+            if exceeded {
+                dataTask.cancel()
+                finish(.failure(URLError(.dataLengthExceedsMaximum)))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let outcome: Result<(Data, URLResponse?), Error> = lock.withLock {
+                if oversized { return .failure(URLError(.dataLengthExceedsMaximum)) }
+                if let error { return .failure(error) }
+                return .success((data, task.response))
+            }
+            finish(outcome)
+        }
     }
 
     static func url(origin: String, path: DeviceChannelPath) -> URL? {
@@ -608,10 +678,15 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
         try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
+    @MainActor
     func send(
         origin: String, route: DeviceChannelRoute, bearer: String?, method: String,
         path: DeviceChannelPath, body: [String: Any]?, timeout: TimeInterval
     ) async throws -> DeviceChannelResponse {
+        // Stays synchronously on @MainActor from the caller's listed-origin
+        // check through URLSession task submission, suspending only after
+        // `task.resume()`.
+        try Task.checkCancellation()
         guard route != .unavailable, let url = Self.url(origin: origin, path: path) else {
             throw URLError(.cannotConnectToHost)
         }
@@ -631,18 +706,17 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
         if !protocolClasses.isEmpty {
             configuration.protocolClasses = protocolClasses + (configuration.protocolClasses ?? [])
         }
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        let delegate = RequestDelegate(maxBytes: Self.maxBodyBytes)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
         defer { session.finishTasksAndInvalidate() }
-        // Read no more than the limit: a larger answer is no answer, and
-        // whatever it was about stays unresolved.
-        let (bytes, response) = try await session.bytes(for: request)
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < Self.maxBodyBytes else {
-                bytes.task.cancel()
-                throw URLError(.dataLengthExceedsMaximum)
+        let (data, response) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.attach(continuation)
             }
-            data.append(byte)
+        } onCancel: {
+            task.cancel()
         }
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -651,15 +725,6 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting, URLSessionTa
             body: object,
             retryAfter: HealthDeviceClient.retryDelay(http.value(forHTTPHeaderField: "Retry-After"))
         )
-    }
-
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }
 
