@@ -1481,6 +1481,7 @@ class SessionHandler(BaseHandler):
             self.controller,
             "claude",
             launch_model or "",
+            family_effort=explicit_effort,
             process_scope=cached_key or composite_key,
             context=context,
             config=launch_inputs.hub_config,

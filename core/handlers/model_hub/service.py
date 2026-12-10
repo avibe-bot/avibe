@@ -1141,7 +1141,7 @@ def _family_effort(request):
 async def _turn_family_hops(config, backend, model, request):
     if not any(s.vendor == 'gemini' and s.kind == 'subscription' for s in config.sources):
         return None
-    menu = await asyncio.to_thread(FamilyMenu, config, backend, display_aliases=False)
+    menu = await asyncio.to_thread(FamilyMenu, config, backend, display_aliases=False, admitted_hub=True)
     return menu.route(config, backend, model, _family_effort(request))
 
 
@@ -1183,6 +1183,7 @@ class ResolvedInvocation:
     settlement_generation: Optional[int] = None
     verification_pending: Optional[str] = None
     origin: HopOrigin | None = None
+    family_effort: str | None = None
     # The credential-free Source identity used by native opaque-history admission.
     # It never participates in wire or persisted origin projections.
     source_identity: str | None = None
@@ -4094,7 +4095,8 @@ class ModelHubService:
                 source.credential_ref = replacement_ref
                 self._mark_source_unverified(source)
                 discovered = await self._discover(source)
-                overrides = self._apply_discovered_models(source, manual, discovered)
+                overrides = self._apply_discovered_models(source, manual, discovered,
+                    allow_empty=getattr(discovered, 'family_status', None) in ('complete', 'unavailable'))
                 source.state = ModelHubSourceStateConfig(status="standby")
                 interrupted_pairs = self._would_interrupt(config)
                 if (
@@ -5520,11 +5522,13 @@ class ModelHubService:
             backend = cast(BackendName, backend_name)
             unavailable_source_ids = self._unavailable_native_sources(config, backend)
             protected = self._protected_menu_models(config, backend)
+            menu = FamilyMenu(config, backend, display_aliases=False)
             for model_id, agents in protected.items():
                 resolution = resolve_model_hub_turn(
                     config,
                     backend,
                     model_id,
+                    declared_hops=menu.route(config, backend, model_id, None, structural=True),
                     now=self.now(),
                     unavailable_source_ids=unavailable_source_ids,
                     live_recovery=self.recovery_annotations(config),
@@ -5570,8 +5574,11 @@ class ModelHubService:
                 *self._agent_model_ids(agent, self._requested_model(agent)),
                 *self._protected_menu_models(config, cast(BackendName, backend_name)),
             ))
+            menu = FamilyMenu(config, backend_name, display_aliases=False)
             for model_id in model_ids:
-                route = effective_model_route(config, cast(BackendName, backend_name), model_id)
+                hops = menu.route(config, backend_name, model_id, None, structural=True)
+                if hops is None:
+                    hops = effective_model_route(config, cast(BackendName, backend_name), model_id).hops
                 refs.extend(
                     {
                         "backend": backend_name,
@@ -5580,7 +5587,7 @@ class ModelHubService:
                         "model_id": hop.model_id,
                         "position": position,
                     }
-                    for position, hop in enumerate(route.hops, start=1)
+                    for position, hop in enumerate(hops, start=1)
                 )
         return refs
 
@@ -6535,13 +6542,13 @@ class ModelHubService:
         config = self.store.load()
         agent = config.agents[backend]
         config = registered_picker_config(config, registered) if agent.mode == 'hub' else config
-        family_menu = FamilyMenu(config, backend)
+        family_menu = FamilyMenu(config, backend, now=self.now())
         config = family_menu.project(config, backend)
         agent = config.agents[backend]
         rows = self._catalog_models_payload(agent)
         if (registered is not None or family_menu.has_registration) and agent.mode == "hub":
             for row in rows:
-                route = resolve_model_hub_turn(config, cast(BackendName, backend), row["id"])
+                route = family_menu.inspect(row['id'], catalog=True, now=self.now())
                 row["routeable"] = self._picker_row_offered(row, route)
         return rows
 
@@ -6558,7 +6565,7 @@ class ModelHubService:
         backend = cast(BackendName, agent.backend)
         if agent.mode == "hub":
             config = registered_picker_config(config, registered)
-        family_menu = FamilyMenu(config, backend)
+        family_menu = FamilyMenu(config, backend, now=self.now())
         config = family_menu.project(config, backend)
         agent = config.agents[backend]
         hidden = self._hidden_retired_model_ids(agent)
@@ -6567,25 +6574,17 @@ class ModelHubService:
             if agent.menu_kind == "fixed"
             else None
         )
-        requested_model, selected_level = family_menu.display(self._requested_model(agent))
+        saved_model = self._requested_model(family_menu.config.agents[backend])
+        requested_model, selected_level = family_menu.display(saved_model)
         unavailable_source_ids = self._unavailable_native_sources(config, backend)
         now = self.now()
         if live_recovery is None:
             live_recovery = self.recovery_annotations(config)
-        resolution = resolve_model_hub_turn(
-            config,
-            backend,
-            requested_model,
-            now=now,
-            unavailable_source_ids=unavailable_source_ids,
-            live_recovery=live_recovery,
-        )
+        health = dict(now=now, unavailable_source_ids=unavailable_source_ids, live_recovery=live_recovery)
+        resolution = family_menu.inspect(saved_model, **health)
         menu_models = [model for model in agent.models if model.id not in hidden]
         model_resolutions = {
-            model.id: resolve_model_hub_turn(
-                config, backend, model.id, now=now, unavailable_source_ids=unavailable_source_ids,
-                live_recovery=live_recovery,
-            )
+            model.id: family_menu.inspect(model.id, catalog=True, **health)
             for model in menu_models
         }
         model_supply = [
@@ -6618,7 +6617,7 @@ class ModelHubService:
             for model in menu_models
         }
         selected_model_id = (
-            (resolution.requested_model or None)
+            (family_menu.display(resolution.requested_model)[0] or None)
             if agent.mode == "hub"
             else None
         )
@@ -6662,22 +6661,15 @@ class ModelHubService:
         if self.named_agents_override is not None:
             for name, pinned_model in self.named_agents_override(backend):
                 requested = self._menu_model_for_selection(
-                    agent, str(pinned_model or "").strip()
+                    family_menu.config.agents[backend], str(pinned_model or "").strip()
                 )
-                requested, level = family_menu.display(requested)
-                named_resolution = resolve_model_hub_turn(
-                    config,
-                    backend,
-                    requested,
-                    now=now,
-                    unavailable_source_ids=unavailable_source_ids,
-                    live_recovery=live_recovery,
-                )
+                named_resolution = family_menu.inspect(requested, **health)
+                visible_model, level = family_menu.display(named_resolution.requested_model)
                 named_agents.append(
                     {
                         "name": name,
                         **({'effective_reasoning_effort': level} if level else {}),
-                        "effective_model_id": named_resolution.requested_model or None,
+                        "effective_model_id": visible_model or None,
                         "supply_status": (
                             named_resolution.supply_status
                             if agent.mode == "hub" and named_resolution.requested_model
@@ -6865,7 +6857,7 @@ class ModelHubService:
         agent = self._agent(config, backend)
         if agent.mode == "hub":
             config = registered_picker_config(config, registered)
-        family_menu = FamilyMenu(config, backend)
+        family_menu = FamilyMenu(config, backend, now=self.now())
         config = family_menu.project(config, backend)
         agent = config.agents[backend]
         from vibe.models_dev_catalog import native_protocol_for_model_id
@@ -7020,7 +7012,7 @@ class ModelHubService:
                 if row['id'] in family_menu.levels:
                     row['family_efforts'] = family_menu.levels[row['id']]
                     row['reasoning_efforts'] = family_menu.levels[row['id']]
-                    row['suppliers'] = family_menu.suppliers(config, row['id'])
+                    row['suppliers'] = family_menu.suppliers(row['id'])
                     if 'supports_reasoning' in row:
                         row['supports_reasoning'] = True
         if backend == "vibey":
@@ -9080,7 +9072,7 @@ class ModelHubService:
             projections = self._project_expected_suppliers(family_menu.project(picker_config, backend), agent_backend, parsed_expected_suppliers)
             for model_id in parsed_expected_suppliers.keys() & family_menu.levels.keys():
                 projections[model_id] = [{'source_id': item['source_id'], 'model_id': item['model_id']}
-                                         for item in family_menu.suppliers(picker_config, model_id)]
+                                         for item in family_menu.suppliers(model_id)]
             changed_suppliers = {
                 model_id: projections[model_id]
                 for model_id, expected in parsed_expected_suppliers.items()
@@ -11401,6 +11393,8 @@ class ModelHubService:
         config: ModelHubConfig | None = None,
         refused_source_ids: frozenset[str] = frozenset(),
         unsupported_hops: frozenset[tuple[str, str]] = frozenset(),
+        family_effort: str | None = None,
+        admitted_hub: bool = False,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         """Inspect the complete effective chain used by the next turn.
 
@@ -11409,10 +11403,15 @@ class ModelHubService:
         """
 
         config = config if config is not None else self.store.load()
+        if admitted_hub and config.agents[backend].mode != 'hub':
+            config = self._clone_config(config)
+            config.agents[backend].mode = 'hub'
+        menu = FamilyMenu(config, backend, display_aliases=False)
         resolution = resolve_model_hub_turn(
             config,
             backend,
             model_id,
+            declared_hops=menu.route(config, backend, model_id, family_effort),
             now=self.now(),
             unavailable_source_ids=self._unavailable_native_sources(
                 config,
@@ -11434,6 +11433,7 @@ class ModelHubService:
         outcome: RawCallOutcome,
         decision: ResolutionDecision,
         source_transition_persisted: bool | None = None,
+        family_effort: str | None = None,
         inventory_member: bool = True,
     ) -> TurnOutcomeProjectionInput | None:
         """Produce the sole complete terminal projection after attempt settlement."""
@@ -11454,7 +11454,7 @@ class ModelHubService:
         if category == "served":
             return produce_turn_outcome("turn.served")
         if category == "request_nonfallback":
-            config, resolution = self._inspect_terminal_chain(backend=backend, model_id=model_id)
+            config, resolution = self._inspect_terminal_chain(backend=backend, model_id=model_id, family_effort=family_effort, admitted_hub=True)
             return produce_turn_outcome(
                 "turn.request_nonfallback",
                 config=config,
@@ -11488,8 +11488,7 @@ class ModelHubService:
             raise AssertionError("attempt terminal producer received a non-failure")
 
         config, resolution = self._inspect_terminal_chain(
-            backend=backend,
-            model_id=model_id,
+            backend=backend, model_id=model_id, family_effort=family_effort, admitted_hub=True,
         )
         return produce_turn_outcome(
             "turn.streamed_fallback",
@@ -11733,6 +11732,7 @@ class ModelHubService:
                 outcome=outcome,
                 decision=decision,
                 turn_outcome=self._produce_attempt_terminal_outcome(
+                    family_effort=resolved.family_effort,
                     backend=resolved.backend,
                     model_id=resolved.requested_model_id,
                     source_id=resolved.source_id,
@@ -11769,6 +11769,7 @@ class ModelHubService:
             outcome=outcome,
             decision=decision,
             turn_outcome=self._produce_attempt_terminal_outcome(
+                family_effort=resolved.family_effort,
                 backend=resolved.backend,
                 model_id=resolved.requested_model_id,
                 source_id=resolved.source_id,
@@ -12394,7 +12395,7 @@ class ModelHubService:
             if supply_channel is not None:
                 projection_config, projection_resolution = self._inspect_terminal_chain(
                     backend=cast(BackendName, backend),
-                    model_id=model_id,
+                    model_id=model_id, admitted_hub=True, family_effort=_family_effort(request),
                 )
             # A request that attempted in an earlier walk exhausted those attempts.
             attempted = recovery_request is not None and recovery_request.attempt_count > 0
@@ -12482,6 +12483,7 @@ class ModelHubService:
                     source=source,
                 )
                 return ResolvedInvocation(
+                    family_effort=_family_effort(request),
                     backend=cast(BackendName, backend),
                     requested_model_id=model_id,
                     source_id=source.id,
@@ -12579,6 +12581,7 @@ class ModelHubService:
                     source=source,
                 )
                 return ResolvedInvocation(
+                    family_effort=_family_effort(request),
                     backend=cast(BackendName, backend),
                     requested_model_id=model_id,
                     source_id=source.id,
@@ -12663,6 +12666,7 @@ class ModelHubService:
                         source=source,
                     )
                     return ResolvedInvocation(
+                        family_effort=_family_effort(request),
                         backend=cast(BackendName, backend),
                         requested_model_id=model_id,
                         source_id=source.id,
@@ -12724,6 +12728,7 @@ class ModelHubService:
                     source=source,
                 )
                 return ResolvedInvocation(
+                    family_effort=_family_effort(request),
                     backend=cast(BackendName, backend),
                     requested_model_id=model_id,
                     source_id=source.id,
@@ -12781,6 +12786,7 @@ class ModelHubService:
                         else 502
                     ),
                     turn_outcome=self._produce_attempt_terminal_outcome(
+                        family_effort=_family_effort(request),
                         backend=cast(BackendName, backend),
                         model_id=model_id,
                         source_id=source.id,
@@ -12878,7 +12884,7 @@ class ModelHubService:
                 ),
             )
         final_config, final_resolution = self._inspect_terminal_chain(
-            backend=cast(BackendName, backend), model_id=model_id,
+            backend=cast(BackendName, backend), model_id=model_id, admitted_hub=True, family_effort=_family_effort(request),
             refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
         )
         if only_refusals and failed_reason == "model_unavailable" and not any(not hop.runnable for hop in final_resolution.inspected_hops):
@@ -13042,6 +13048,7 @@ class ModelHubService:
                 raise ModelHubError(
                     "stream_interrupted", status=502,
                     turn_outcome=self._produce_attempt_terminal_outcome(
+                        family_effort=resolved.family_effort,
                         backend=resolved.backend, model_id=resolved.requested_model_id,
                         source_id=resolved.source_id, source_model_id=resolved.model_id,
                         source_transition_persisted=False,  # no replacement was admitted

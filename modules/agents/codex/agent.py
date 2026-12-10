@@ -671,11 +671,12 @@ class CodexAgent(BaseAgent):
             if router is not None:
                 from modules.agents.model_hub import bind_launch, resolve_model_hub_launch
 
-                _, requested_model, _, _ = self._resolve_codex_agent_settings(request)
+                _, requested_model, effort, _ = self._resolve_codex_agent_settings(request)
                 launch = await resolve_model_hub_launch(
                     self.controller,
                     "codex",
                     requested_model or "",
+                    family_effort=effort,
                     process_scope=self._hub_process_scope(request.working_path),
                     context=request.context,
                     config=inputs.hub_config,

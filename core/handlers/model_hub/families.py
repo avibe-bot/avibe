@@ -179,7 +179,9 @@ def source_payload(source):
 class FamilyMenu:
     """A single read view; aliases describe the first actual supplier of an old selection."""
 
-    def __init__(self, config, backend, *, display_aliases=True):
+    def __init__(self, config, backend, *, display_aliases=True, now=None, admitted_hub=False):
+        self.config = config
+        self.backend = backend
         agent = config.agents[backend]
         sources = {s.id: s for s in config.sources}
         self.hidden = set()
@@ -191,7 +193,11 @@ class FamilyMenu:
         self.aliases = {}
         self.facts = {}
         self.menu_ids = {}
-        for sid in agent.sources.order if agent.mode == "hub" else ():
+        active = agent.mode == "hub" or admitted_hub
+        order = list(agent.sources.order) if active else []
+        # Custom chains can bind Sources outside the automatic supplier order.
+        extra = [h.source_id for r in agent.routes.values() for h in r.hops] if active else []
+        for sid in dict.fromkeys([*order, *extra]):
             source = sources.get(sid)
             if source is None or not ModelHubConfig.source_eligible_for_backend(source, backend):
                 continue
@@ -227,26 +233,48 @@ class FamilyMenu:
             for model in agent.models:
                 if model.id not in self.aliases:
                     continue
-                route = resolve_model_hub_turn(config, backend, model.id)
+                route = resolve_model_hub_turn(config, backend, model.id, now=now)
                 for sid, target in route.source_model_ids:
                     member = self.facts.get(sid, {}).get(target)
-                    visible = member.family_id if member and member.family_id else model.id
+                    visible = (
+                        member.family_id if member and member.family_id and member.selectable != "no" else model.id
+                    )
                     self.menu_ids.setdefault(model.id, {})[visible] = None
-                if route.source:
-                    actual = self.facts.get(route.source.id, {}).get(route.target_model)
-                    if actual and actual.family_id:
-                        self.aliases[model.id] = (actual.family_id, actual.family_level)
-                    else:
-                        self.aliases.pop(model.id, None)
+                owner = (
+                    (route.source.id, route.target_model)
+                    if route.source
+                    else next(iter(route.source_model_ids), (None, None))
+                )
+                actual = self.facts.get(owner[0], {}).get(owner[1])
+                if actual and actual.family_id and actual.selectable != "no":
+                    self.aliases[model.id] = (actual.family_id, actual.family_level)
+                else:
+                    self.aliases.pop(model.id, None)
 
-    def suppliers(self, config, family):
-        sources = {s.id: s for s in config.sources}
+    def suppliers(self, family):
+        sources = {s.id: s for s in self.config.sources}
         return [
-            {"source_id": sid, "source_name": sources[sid].display_name, "model_id": row.id}
-            for sid, facts in self.facts.items()
-            for row in facts.values()
-            if row.family_id == family or row.id == family
+            dict(source_id=h.source_id, source_name=sources[h.source_id].display_name, model_id=h.model_id)
+            for h in self.route(self.config, self.backend, family, None, offerings=True) or ()
+            if h.source_id in sources
         ]
+
+    def inspect(self, model, *, catalog=False, effort=None, **health):
+        """Inspect transport rows; a grouped, saved manual mapping keeps its exact chain."""
+        from .resolver import resolve_model_hub_turn
+
+        agent = self.config.agents[self.backend]
+        if catalog and not (model in agent.routes and agent.routes[model].hops):
+            model = next(
+                (
+                    m.id
+                    for m in agent.models
+                    if m.id in agent.routes and agent.routes[m.id].hops and self.display(m.id)[0] == model
+                ),
+                model,
+            )
+        hops = self.route(self.config, self.backend, model, effort, structural=effort is None)
+        return resolve_model_hub_turn(self.config, self.backend, model, declared_hops=hops, **health)
 
     def display(self, mid):
         return self.aliases.get(mid, (mid, None))
@@ -323,33 +351,56 @@ class FamilyMenu:
 
         return expand(baseline), expand(desired)
 
-    def route(self, config, backend, family, effort):
-        """None = ordinary exact selection. Empty = family has no qualifying hop."""
+    def route(self, config, backend, family, effort, *, structural=False, offerings=False):
+        """Resolve substitutions only inside the selected route tier. A literal hop stays literal.
+
+        A structural inspection lists possible transports, not permission to send without effort.
+        Offering inspections additionally exclude hidden members and need no saved catalog row.
+        """
+        from .resolver import matching_v1_model_id, source_eligible_for_backend
+
         if family not in self.levels:
             return None
         agent = config.agents[backend]
-        if not any(
-            model.id == family
-            or any((m := rows.get(model.id)) and m.family_id == family for rows in self.facts.values())
-            for model in agent.models
-        ):
-            return ()
         manual = agent.routes.get(family)
-        order = [hop.source_id for hop in manual.hops] if manual and manual.hops else agent.sources.order
+        if (
+            not offerings
+            and not (manual and manual.hops)
+            and not any(
+                model.id == family
+                or any((m := rows.get(model.id)) and m.family_id == family for rows in self.facts.values())
+                for model in agent.models
+            )
+        ):
+            return None  # unlisted is not an unsupported effort
         sources = {s.id: s for s in config.sources}
+        explicit = bool(manual and manual.hops)
+        if explicit:
+            # A custom chain is already addressed. Never expand, reorder, or substitute its targets.
+            return tuple(manual.hops)
+        chain = (ModelHubRouteHopConfig(sid, family) for sid in agent.sources.order)
         result = []
-        for sid in order:
+        for hop in chain:
+            sid = hop.source_id
+            source = sources.get(sid)
             facts = self.facts.get(sid, {})
             members = [m for m in facts.values() if m.family_id == family]
-            target = next((m.id for m in members if (m.family_level == effort if effort else m.family_default)), None)
-            if target is None and not effort and sid in sources:
-                # A literal ID on a different Source is an independent target, not an alias.
-                if (sid not in self.registered or family in self.registered[sid]) and any(
-                    m.id == family and not m.retired and m.provenance == "discovered" for m in sources[sid].models
+            if members:
+                for m in members:
+                    if offerings and m.selectable == "no":
+                        continue
+                    if structural or offerings or (m.family_level == effort if effort else m.family_default):
+                        result.append(ModelHubRouteHopConfig(sid, m.id))
+            if source and source_eligible_for_backend(source, backend):
+                literal = matching_v1_model_id(
+                    backend=backend, requested_model=family, source=source, include_manual=True
+                )
+                if (
+                    literal
+                    and not any(m.id == literal for m in members)
+                    and (not offerings or literal not in facts or facts[literal].selectable != "no")
                 ):
-                    target = family
-            if target:
-                result.append(ModelHubRouteHopConfig(sid, target))
+                    result.append(ModelHubRouteHopConfig(sid, literal))
         return tuple(result)
 
 

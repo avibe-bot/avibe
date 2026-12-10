@@ -38,6 +38,7 @@ from core.handlers.model_hub.identifiers import (
 )
 from core.handlers.model_hub.provenance import (
     ENGINE_DOWN_TURN_OUTCOME,
+    REQUEST_NONFALLBACK_TURN_OUTCOME,
     HopOrigin,
     PreparedGatewayRoute,
     TurnOutcomeProjectionInput,
@@ -947,11 +948,12 @@ class ModelHubRuntimeRouter:
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
         live_recovery = self.service.recovery_annotations(config)
         menu = await asyncio.to_thread(FamilyMenu, config, backend, display_aliases=False)
+        # Overlay construction inspects possible transports; it does not select an effort to send.
         effort = family_effort
-        if menu_preview and requested_model in menu.levels:
-            # Overlay construction is not a Turn and never sends this representative.
-            effort = menu.levels[requested_model][0]
-        hops = menu.route(config, backend, requested_model, effort)
+        hops = menu.route(config, backend, requested_model, effort, structural=menu_preview)
+        if hops == () and effort and not menu_preview:
+            raise ModelHubError('effort_unsupported', status=422, turn_outcome=REQUEST_NONFALLBACK_TURN_OUTCOME,
+                                data={'effort': effort})
         resolution = await asyncio.to_thread(
             lambda: resolve_model_hub_turn(
                 config,
@@ -973,7 +975,10 @@ class ModelHubRuntimeRouter:
                 resolution, channel="hub", source=first.source,
                 target_model=first.model_id or requested_model,
             )
-        return (menu.project(config, backend) if hops is not None else config), resolution
+        if hops is not None:
+            # Only the catalog metadata is grouped. Keep transport inventory for all downstream checks.
+            config = replace(config, agents=menu.project(config, backend).agents)
+        return config, resolution
 
     @staticmethod
     def _route_key(launch: ModelHubLaunch) -> tuple[BackendName, str]:
@@ -1189,6 +1194,7 @@ class ModelHubRuntimeRouter:
         process_scope: Optional[str],
         turn_id: Optional[str],
         listed_only: bool = False,
+        inspected: tuple[ModelHubConfig, ModelHubTurnResolution] | None = None,
     ) -> ModelHubError:
         view = None
         if listed_only:
@@ -1196,7 +1202,7 @@ class ModelHubRuntimeRouter:
             # Route retained for an id its list does not hold.
             view = self.service._clone_config(self.service.store.load())
             view.agents[backend].routes.pop(requested_model, None)
-        projection_config, projection_resolution = self.service._inspect_terminal_chain(
+        projection_config, projection_resolution = inspected or self.service._inspect_terminal_chain(
             backend=backend,
             model_id=requested_model,
             config=view,
@@ -1367,7 +1373,7 @@ class ModelHubRuntimeRouter:
             context_price_steps=(self.service.context_price_steps(resolution.target_model) if backend == "vibey" else ()),
         )
 
-    async def describe_vibey_request(self, requested_model: str) -> ModelHubLaunch:
+    async def describe_vibey_request(self, requested_model: str, *, family_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.
 
         The inert address and token are explicit unbound placeholders for wire preparation, not credentials.
@@ -1377,7 +1383,7 @@ class ModelHubRuntimeRouter:
         if config.agents["vibey"].mode != "hub" or self.turn_gateway is None:
             raise ModelHubError("mapping_target_unavailable", status=409)
         requested_model = str(requested_model or "").strip()
-        config, resolution = await self._resolve_turn(config, "vibey", requested_model)
+        config, resolution = await self._resolve_turn(config, "vibey", requested_model, family_effort=family_effort)
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
         description = self._describe_launch(config, "vibey", requested_model, resolution)
@@ -1432,6 +1438,7 @@ class ModelHubRuntimeRouter:
                 requested_model=requested_model,
                 process_scope=process_scope,
                 turn_id=turn_id,
+                inspected=(config, resolution),
             )
 
         target_model = resolution.target_model
@@ -1496,6 +1503,7 @@ class ModelHubRuntimeRouter:
                 HopOrigin(source.vendor, source.protocol, target_model, source.id, identity)
                 if backend == "vibey" else None
             )
+            bound_effort = (family_effort or '') if backend != 'opencode' and resolution.declared_family else None
             gateway_base_url, gateway_token = await self._gateway_credentials(
                 backend,
                 process_scope=str(process_scope or "").strip() or f"{backend}:untracked",
@@ -1513,7 +1521,7 @@ class ModelHubRuntimeRouter:
                 # The executor endpoint runs only what the turn froze.
                 hosted_tools=frozen,
                 speed=normalized_speed(speed),
-                family_effort=(family_effort or '') if backend == 'vibey' and resolution.declared_family else None,
+                family_effort=bound_effort,
             )
             if self.turn_gateway is None:
                 prefix = await self._source_prefix(source.id)
@@ -1531,6 +1539,7 @@ class ModelHubRuntimeRouter:
                         gateway_request_model_id=runtime_model,
                         primary_origin=route_origin,
                         primary_identity=identity,
+                        family_effort=bound_effort,
                     ),
                 )
             elif self.turn_gateway is not None and backend == "vibey" and str(turn_id or "").strip():
@@ -1598,6 +1607,7 @@ class ModelHubRuntimeRouter:
                     requested_model=requested_model,
                     process_scope="opencode:shared-server",
                     turn_id=None,
+                    inspected=(config, resolution),
                 )
             raise ModelHubError("mapping_target_unavailable", status=409)
         config = snapshot if snapshot is not None else self.service.store.load()
