@@ -2161,6 +2161,50 @@ def test_a5_our_own_operation_overtaken_by_another_deletes_nothing(address_phone
     assert instance_address.describe()["unrecognized_change"]["hostname"] == THIRD
 
 
+def test_guest_pass_waits_for_the_generation_of_a_legacy_pending_switch(address):
+    config = settings_service.load_config()
+    state = instance_address._load_state(config.remote_access.vibe_cloud.instance_id)
+    state.pop("generation_hostname")  # On-disk shape before name and generation were written together.
+    instance_address._save_state(state)
+    assert instance_address.guest_address(config) == (OLD, 7)
+
+    state["journal"] = {"target_hostname": OLD, "previous_hostname": NEW, "phase": "committed"}
+    instance_address._save_state(state)
+    assert instance_address.guest_address(config) is None
+
+    state.update(generation=8, generation_hostname=OLD)
+    instance_address._save_state(state)
+    assert instance_address.guest_address(config) == (OLD, 8)
+
+
+def test_guest_pass_does_not_follow_a_rename_or_revive_on_return(address):
+    from vibe import show_identity
+
+    def mint(host):
+        return show_identity.make_show_guest_lease(settings_service.load_config(), request_host=host,
+            page_id="page", share_id="shared-page", normalized_email="guest@example.com")
+
+    def read(token, host):
+        return show_identity.read_show_guest_lease(settings_service.load_config(), token, request_host=host,
+            expected_share_id="shared-page")
+
+    first = mint(OLD)
+    assert read(first, OLD.upper() + ".:443").page_id == "page"
+    rename_to("new")
+    run()
+    with pytest.raises(show_identity.ShowIdentityError):
+        read(first, NEW)
+    second = mint(NEW)
+    assert read(second, NEW).page_id == "page"
+    with pytest.raises(show_identity.ShowIdentityError):
+        read(second, OLD)
+    rename_to("old")
+    run()
+    with pytest.raises(show_identity.ShowIdentityError):
+        read(first, OLD)
+    assert read(mint(OLD), OLD).page_id == "page"
+
+
 def test_b3_b4_taking_a_name_back_quiets_it_first_and_serves_it_only_after_the_commit(address):
     plane, clocks = address
     sign_in()
