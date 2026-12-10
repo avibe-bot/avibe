@@ -2095,9 +2095,12 @@ Targets never enter Source.models, discovery, matching evidence or reasoning cap
 Load and config synchronization use the existing owner and preserve active requests.
 
 For picker and Models-page reads, only a complete current listing can narrow a
-bound Hub Source's retained inventory. An empty set under its binding means no
-registered models; a missing binding or unavailable listing leaves that Source's
-inventory unchanged. Reads neither start the engine nor cache listings.
+bound Hub Source's discovered inventory. Manual Source rows stay visible. An
+empty set hides its discovered choices; a missing binding or unavailable listing
+leaves its inventory unchanged. Reads neither start the engine nor cache listings.
+A catalog save returns the same picker projection as a read. Typed and models.dev
+catalog entries remain choices. Provider and built-in origins can also be written
+by a seed or sync, so they remain saved but are selected only if offered.
 
 The owner scope decision `c1d398d5f` limits unknown-target transport registration to
 Hub API-key Sources. Subscription OAuth/native admission and registration remain unchanged;

@@ -25,7 +25,7 @@ def registered_picker_config(config: ModelHubConfig, registered: RegisteredModel
     for source in config.sources:
         if source.supply_channel == "hub" and source.protocol != "search" and source.id in registered:
             ids = registered[source.id]
-            models = [model for model in source.models if model.retired or model.id in ids]
+            models = [model for model in source.models if model.provenance == "manual" or model.retired or model.id in ids]
             if len(models) != len(source.models):
                 source = replace(source, models=models)
                 changed = True

@@ -1917,4 +1917,98 @@ describe('AgentRoutePicker stale unrouteable selected model', () => {
 
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it('selects a newly hand-added offered row from the projected PUT response while keeping a hidden sibling excluded', async () => {
+    const clipboardWrite = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    const originalExecCommand = document.execCommand;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboardWrite } });
+    document.execCommand = vi.fn(() => false);
+    try {
+      hubMode = 'hub';
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      const hiddenSibling = {
+        id: 'gemini-3.8-flash-high',
+        display_name: 'Gemini 3.8 Flash High',
+        origin: 'provider' as const,
+        models_dev_id: null,
+        context_window: null,
+        max_output_tokens: null,
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        supports_tools: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['high'],
+        locked: false,
+        routeable: false,
+      };
+      const handAdded = {
+        id: 'my-finetune',
+        display_name: null,
+        origin: 'manual' as const,
+        models_dev_id: null,
+        context_window: null,
+        max_output_tokens: null,
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        supports_tools: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['high'],
+        locked: false,
+        routeable: true,
+      };
+      const supply = {
+        backend: 'claude',
+        mode: 'hub',
+        menu_kind: 'fixed',
+        cli_present: true,
+        catalog_models: [hiddenSibling],
+      };
+      const projectedPut = { ...supply, catalog_models: [hiddenSibling, handAdded] };
+      vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(supply as never);
+      vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+        builtin: [],
+        in_list: [],
+        providers: [],
+      });
+      vi.spyOn(modelsApi, 'searchModelsDev').mockResolvedValue([]);
+      const write = vi.spyOn(modelsApi, 'putAgentModels').mockResolvedValue(projectedPut as never);
+
+      render(
+        <ToastContext.Provider value={{ showToast: vi.fn() }}>
+          <HubPicker role="owner" onChange={onChange} />
+        </ToastContext.Provider>,
+      );
+      await openMenu(user);
+      await user.click(await screen.findByRole('button', { name: 'chat.picker.addModel' }));
+
+      const dialog = within(await screen.findByRole('dialog', { name: 'settings.models.gateway.picker.title' }));
+      await vi.waitFor(() => expect((dialog.getByLabelText('settings.models.gateway.picker.search') as HTMLInputElement).disabled).toBe(false));
+      await user.type(dialog.getByLabelText('settings.models.gateway.picker.search'), 'my-finetune');
+      await user.click(await dialog.findByRole('button', { name: /settings\.models\.gateway\.picker\.customFromQuery/ }));
+      await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      // Exactly one PUT, preserving the hidden sibling in baseline/models and adding the manual row.
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledWith('claude', expect.objectContaining({
+        baseline: [hiddenSibling],
+        models: [hiddenSibling, expect.objectContaining({ id: 'my-finetune', origin: 'manual' })],
+      }));
+      // The projected hand-added row is selected (effort cleared because `low` is unsupported on `my-finetune`).
+      expect(onChange).toHaveBeenCalledWith({ model: 'my-finetune', reasoning_effort: null });
+
+      // Reopen while the next catalog read is still in flight: the catalog published
+      // from the projected PUT response offers `my-finetune` and keeps `gemini-3.8-flash-high` hidden.
+      deferReads = true;
+      await openMenu(user);
+      const modelScope = within((await screen.findByText('chat.picker.model')).parentElement as HTMLElement);
+      expect(modelScope.getByRole('button', { name: 'my-finetune' })).toBeTruthy();
+      expect(modelScope.queryByRole('button', { name: /gemini-3\.8-flash-high|Gemini 3\.8 Flash High/ })).toBeNull();
+      expect(clipboardWrite).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard });
+      document.execCommand = originalExecCommand;
+    }
+  });
 });

@@ -6504,6 +6504,12 @@ class ModelHubService:
             and normalized_model_hub_override(agent.routes.get(model.id)) is None
         }
 
+    @staticmethod
+    def _picker_row_offered(row: dict, route: ModelHubTurnResolution) -> bool:
+        # Typed and models.dev choices are explicit catalog entries, not discovery
+        # claims. A provider or built-in origin alone does not identify its writer.
+        return row["origin"] in {"manual", "models_dev"} or any(hop.supply_eligible for hop in route.inspected_hops)
+
     def backend_catalog_models(self, backend: str, *, registered: RegisteredModels | None = None) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable", status=404)
@@ -6514,7 +6520,7 @@ class ModelHubService:
             config = registered_picker_config(config, registered)
             for row in rows:
                 route = resolve_model_hub_turn(config, cast(BackendName, backend), row["id"])
-                row["routeable"] = any(hop.supply_eligible for hop in route.inspected_hops)
+                row["routeable"] = self._picker_row_offered(row, route)
         return rows
 
     def _agent_payload(
@@ -6685,7 +6691,7 @@ class ModelHubService:
                 {
                     **model,
                     "routeable": (
-                        any(hop.supply_eligible for hop in model_resolutions[model["id"]].inspected_hops)
+                        self._picker_row_offered(model, model_resolutions[model["id"]])
                         if registered is not None and agent.mode == "hub" else model["routeable"]
                     ),
                     "effort_menu": effort_menus[model["id"]],
@@ -9196,17 +9202,13 @@ class ModelHubService:
             # must not roll the file back over them; reconcile on next demand.
             await self._commit_synced(previous, config, rollback_on_sync_failure=not moves)
             await self._refresh_backend_catalog(cast(BackendName, backend))
-            committed = self.store.load()
-            result = {
-                "agent": self._agent_payload(
-                    committed,
-                    self._agent(committed, backend),
-                )
-            }
-            if removed_hops or interrupted:
-                result["removed_hops"] = removed_hops
-                result["interrupted"] = interrupted
-            return result
+        # A save reply also refreshes the picker. Use the same post-sync read
+        # as GET, outside the mutation lock, not an unfiltered catalog echo.
+        result = {"agent": await self.read_agent_sources(backend)}
+        if removed_hops or interrupted:
+            result["removed_hops"] = removed_hops
+            result["interrupted"] = interrupted
+        return result
 
     @staticmethod
     def models_dev_matches(

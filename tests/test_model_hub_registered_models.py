@@ -5,7 +5,7 @@ import pytest
 
 from config.v2_config import ModelHubBackendModelConfig, ModelHubModelConfig
 from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
-from tests.test_model_hub_l3 import _service, _source
+from tests.test_model_hub_l3 import _canonicalize_fixed_test_routes, _service, _source
 
 
 @pytest.mark.asyncio
@@ -73,3 +73,32 @@ async def test_only_known_bindings_narrow_retained_choices(tmp_path, monkeypatch
 
     monkeypatch.setattr(service.adapter, "registered_source_models", registry, raising=False)
     assert await choices() == (["gemini-second"] if listing == "known-empty" else retained)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("addition", [{"origin": "manual"}, {"origin": "models_dev", "models_dev_id": "gemini-typed"}])
+async def test_catalog_save_reply_matches_picker_and_preserves_explicit_choices(tmp_path, monkeypatch, addition):
+    stale, manual, typed = "gemini-stale", "gemini-source-manual", "gemini-typed"
+    source = replace(_source("src_finalreg", "Gemini", model_id=stale, vendor="gemini", protocol="openai_chat"),
+                     kind="subscription", billing="monthly")
+    source.models.append(ModelHubModelConfig(id=manual, provenance="manual"))
+    service = _service(tmp_path, sources=[source])
+    _canonicalize_fixed_test_routes(service)
+    agent = service.store.load().agents["vibey"]
+    agent.sources.order = [source.id]
+    agent.models = [ModelHubBackendModelConfig(id=name, origin="provider") for name in (stale, manual)]
+    service.models_dev_catalog = lambda: {}
+
+    async def registry():
+        return {source.id: frozenset()}
+
+    monkeypatch.setattr(service.adapter, "registered_source_models", registry, raising=False)
+    listed = await service.read_sources()
+    assert [row["id"] for row in listed[0]["models"]] == [manual]
+    baseline = (await service.read_agent_sources("vibey"))["catalog_models"]
+    assert [row["id"] for row in baseline if row["routeable"]] == [manual]
+    result = await service.set_agent_models("vibey", baseline, [*baseline, {"id": typed, **addition}])
+    rows = result["agent"]["catalog_models"]
+    assert [row["id"] for row in rows if row["routeable"]] == [manual, typed]
+    assert rows == (await service.read_agent_sources("vibey"))["catalog_models"]
+    assert [row.id for row in service.store.load().agents["vibey"].models] == [stale, manual, typed]

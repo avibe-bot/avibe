@@ -554,4 +554,100 @@ describe('NewAgentDialog', () => {
 
     expect(screen.getByRole('combobox').textContent).not.toContain('gemini-3.8-flash-high');
   });
+
+  it('selects a newly hand-added offered row from the projected PUT response while keeping a hidden sibling excluded', async () => {
+    const clipboardWrite = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    const originalExecCommand = document.execCommand;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboardWrite } });
+    document.execCommand = vi.fn(() => false);
+    try {
+      modelCatalog = {
+        models: [],
+        reasoningOptions: {},
+        effortMenus: {},
+      };
+      apiRef.current = {
+        createVibeAgent: vi.fn(),
+        readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue({ backend: 'claude', mode: 'hub' }),
+      };
+      const hiddenSibling = {
+        id: 'gemini-3.8-flash-high',
+        display_name: 'Gemini 3.8 Flash High',
+        origin: 'provider' as const,
+        models_dev_id: null,
+        context_window: null,
+        max_output_tokens: null,
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        supports_tools: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['high'],
+        locked: false,
+        routeable: false,
+      };
+      const handAdded = {
+        id: 'my-finetune',
+        display_name: null,
+        origin: 'manual' as const,
+        models_dev_id: null,
+        context_window: null,
+        max_output_tokens: null,
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        supports_tools: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['high'],
+        locked: false,
+        routeable: true,
+      };
+      const supply = {
+        backend: 'claude',
+        mode: 'hub',
+        menu_kind: 'fixed',
+        cli_present: true,
+        catalog_models: [hiddenSibling],
+      };
+      const projectedPut = { ...supply, catalog_models: [hiddenSibling, handAdded] };
+      vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(supply as never);
+      vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({ builtin: [], providers: [], in_list: [] });
+      vi.spyOn(modelsApi, 'searchModelsDev').mockResolvedValue([]);
+      const write = vi.spyOn(modelsApi, 'putAgentModels').mockResolvedValue(projectedPut as never);
+
+      render(
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+        >
+          <ToastContext.Provider value={{ showToast: vi.fn() }}>
+            <MemoryRouter>
+              <NewAgentDialog open onClose={vi.fn()} onCreated={vi.fn()} />
+            </MemoryRouter>
+          </ToastContext.Provider>
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+      fireEvent.click(screen.getByRole('combobox'));
+      fireEvent.click(await screen.findByText('chat.picker.addModel'));
+
+      const added = within(await screen.findByRole('dialog', { name: /^settings\.models\.gateway\.picker\.title/ }));
+      await waitFor(() => expect((added.getByLabelText('settings.models.gateway.picker.search') as HTMLInputElement).disabled).toBe(false));
+      fireEvent.change(added.getByLabelText('settings.models.gateway.picker.search'), { target: { value: 'my-finetune' } });
+      fireEvent.click(await added.findByRole('button', { name: /settings\.models\.gateway\.picker\.customFromQuery/ }));
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: /^settings\.models\.gateway\.picker\.title/ })).toBeNull());
+
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('combobox').textContent).toContain('my-finetune');
+      expect(screen.getByRole('button', { name: 'high', exact: true })).toBeTruthy();
+
+      // Defer any subsequent open refresh so we verify the options published directly from the projected PUT response.
+      deferReads = true;
+      fireEvent.click(screen.getByRole('combobox'));
+      expect(screen.getByRole('option', { name: 'my-finetune' })).toBeTruthy();
+      expect(screen.queryByRole('option', { name: /gemini-3\.8-flash-high|Gemini 3\.8 Flash High/ })).toBeNull();
+      expect(clipboardWrite).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard });
+      document.execCommand = originalExecCommand;
+    }
+  });
 });
