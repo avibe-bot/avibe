@@ -39,7 +39,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { ResponsiveMenu } from '../ui/responsive-menu';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import { BackendAvatar } from '../visual';
+import { BackendAvatar } from '../visual/BackendIcon';
 import { agentDisplayLabel, backendDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 import { isConversationShortcutBlocked } from './chatShortcuts';
 import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';

@@ -1,5 +1,4 @@
-import { createContext, useContext, useEffect, useState } from 'react';
-import { useReducedMotion } from 'framer-motion';
+import { createContext, useContext, useEffect, useState, useSyncExternalStore } from 'react';
 
 // Motion as docs/plans/web-ui-motion.md specifies it (§4 tokens, §5 rules, §7
 // reduced motion). The values live in `src/index.css`; this reads them as the
@@ -136,17 +135,38 @@ export function springTiming(spring: MotionSpring): MotionTiming {
  */
 export const MotionPreferenceContext = createContext<boolean | null>(null);
 
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+
 /** Whether the reader asks for reduced motion, read now: for motion decided at one moment outside
  *  React (a navigation). Components use `useMotionPreference`. */
 export function prefersReducedMotion(win: Pick<Window, 'matchMedia'> | null = typeof window === 'undefined' ? null : window): boolean {
-  return Boolean(win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  return Boolean(win?.matchMedia?.(REDUCED_MOTION_QUERY).matches);
+}
+
+function subscribeReducedMotion(onChange: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
+  const media = window.matchMedia(REDUCED_MOTION_QUERY);
+  if (typeof media.addEventListener === 'function') {
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }
+  if (typeof media.addListener === 'function') {
+    media.addListener(onChange);
+    return () => media.removeListener(onChange);
+  }
+  return () => {};
+}
+
+/** Reactive mirror of `(prefers-reduced-motion: reduce)` without pulling `framer-motion` into first load. */
+export function useReducedMotion(): boolean {
+  return useSyncExternalStore(subscribeReducedMotion, () => prefersReducedMotion(), () => false);
 }
 
 /** Whether JavaScript-driven motion takes its reduced form (§7). CSS uses `motion-reduce:`. */
 export function useMotionPreference(): { reduced: boolean } {
   const forced = useContext(MotionPreferenceContext);
   const system = useReducedMotion();
-  return { reduced: forced ?? system === true };
+  return { reduced: forced ?? system };
 }
 
 /** A finger's track: where it was (`at`, px along the gesture's axis) and when (`t`, an event's timeStamp). */

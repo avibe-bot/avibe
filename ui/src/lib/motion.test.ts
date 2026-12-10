@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 // Helpers of the motion tokens (docs/plans/web-ui-motion.md §4).
+import { createElement } from 'react';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { curveOf, timeToProgress, useDisclosure } from './motion';
+import { curveOf, MotionPreferenceContext, timeToProgress, useDisclosure, useMotionPreference, useReducedMotion } from './motion';
 
 describe('timeToProgress', () => {
   it('finds when an accelerating exit has faded a copy to 30% and to 10%', () => {
@@ -71,5 +72,42 @@ describe('useDisclosure', () => {
     const { result, rerender } = renderHook(({ open }) => useDisclosure(open), { initialProps: { open: true } });
     rerender({ open: false });
     expect(result.current).toEqual({ present: false, closing: false, closed: false });
+  });
+});
+
+describe('useReducedMotion and useMotionPreference', () => {
+  const originalMatchMedia = window.matchMedia;
+
+  afterEach(() => {
+    window.matchMedia = originalMatchMedia;
+  });
+
+  it('tracks (prefers-reduced-motion: reduce) changes reactively and respects context override', () => {
+    let matches = false;
+    const listeners = new Set<() => void>();
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)' ? matches : false,
+      media: query,
+      addEventListener: (_event: string, cb: () => void) => listeners.add(cb),
+      removeEventListener: (_event: string, cb: () => void) => listeners.delete(cb),
+    })) as unknown as typeof window.matchMedia;
+
+    const { result, unmount } = renderHook(() => useReducedMotion());
+    expect(result.current).toBe(false);
+
+    act(() => {
+      matches = true;
+      for (const listener of listeners) listener();
+    });
+    expect(result.current).toBe(true);
+
+    const { result: forced, unmount: unmountForced } = renderHook(() => useMotionPreference(), {
+      wrapper: ({ children }) => createElement(MotionPreferenceContext.Provider, { value: false }, children),
+    });
+    expect(forced.current.reduced).toBe(false);
+
+    unmount();
+    unmountForced();
+    expect(listeners.size).toBe(0);
   });
 });
