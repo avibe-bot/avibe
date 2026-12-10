@@ -301,6 +301,33 @@ def test_source_sha_cli_requires_exact_full_proof_without_a_tag(monkeypatch, run
     assert all(query["head_sha"] == SOURCE_SHA for path, query in api.calls if path.endswith("/runs"))
 
 
+@pytest.mark.parametrize("outcome", ["green", "ref", "published", "unreadable", "off-master", "wrong-run-sha", "no-ios"])
+def test_unpublished_candidate_cli_requires_unused_name_and_exact_proof(monkeypatch, tmp_path, outcome):
+    ref, release = f"git/ref/tags/{RC_TAG}", f"releases/tags/{RC_TAG}"
+    api = FakeApi(runs=[_run(sha=HEAD_SHA if outcome == "wrong-run-sha" else SOURCE_SHA)],
+                  jobs={1: [_job()] if outcome == "no-ios" else _green_jobs()},
+                  compare={} if outcome == "off-master" else None)
+    get_optional = api.get_optional
+    def optional(path, *, query=None):
+        if path not in (ref, release):
+            return get_optional(path, query=query)
+        api.calls.append((path, query))
+        if outcome == "unreadable":
+            raise gate.ReleaseBackstopError("GitHub API request failed (HTTP 403)")
+        return {} if (path, outcome) in ((ref, "ref"), (release, "published")) else None
+
+    monkeypatch.setattr(api, "get_optional", optional)
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    status = gate.main(["--source-sha", SOURCE_SHA, "--unpublished-tag", RC_TAG])
+    assert (status == 0) == (outcome == "green")
+    assert output.exists() == (outcome == "green")
+    if outcome == "green":
+        assert [path for path, _ in api.calls[:3]] == [f"compare/{SOURCE_SHA}...master", ref, release]
+        assert output.read_text().splitlines() == [f"source_sha={SOURCE_SHA}", "run_id=1", "run_attempt=2"]
+
+
 @pytest.mark.parametrize("sha", ["", "a" * 39, "g" * 40, "master"])
 def test_source_sha_rejects_invalid_commit_before_api_access(sha) -> None:
     api = FakeApi(runs=[_run()], jobs={1: [_job()]})
