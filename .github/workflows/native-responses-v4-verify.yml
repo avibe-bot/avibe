@@ -1,0 +1,76 @@
+name: Verify native Responses v2 candidate -4 bytes (temporary)
+
+on:
+  push:
+    branches: [scratch/native-responses-v8112-v4-verify]
+
+permissions: {contents: read}
+
+jobs:
+  linux:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/native-responses-v8112-v4-verify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      REVIEW_HEAD: bbed47fdb2c3b86991915f2c3348f8223887ad46
+      CANDIDATE: patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-4
+      BASELINE: patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-2
+      BASE_SHA: a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.REVIEW_HEAD }}
+          path: reviewed
+          persist-credentials: false
+      - name: Validate exact candidate and released baseline records
+        id: go_pin
+        working-directory: reviewed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVIEW_HEAD"
+          python3 scripts/model_hub_engine_qualification.py candidate --candidate-dir "$CANDIDATE"
+          gh release download model-hub-engine-v8.1.12-2 --repo avibe-bot/avibe --dir "$RUNNER_TEMP/baseline" \
+            --pattern model-hub-engine-manifest.json --pattern CLIProxyAPI_8.1.12_linux_amd64.tar.gz
+          printf '%s  %s\n' "$BASE_SHA" "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json" | sha256sum -c -
+          cmp "$BASELINE/model-hub-engine-manifest.json" "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json"
+          cmp vibe/model_hub_runtime/cliproxyapi_manifest.json "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json"
+          raw="$(python3 scripts/model_hub_engine_release_guard.py --manifest "$CANDIDATE/model-hub-engine-manifest.json" go-version)"
+          printf 'go_version=%s\n' "${raw#go}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ steps.go_pin.outputs.go_version }}
+          cache: false
+      - name: Rebuild final manifest and verify all six archive and executable digests
+        working-directory: reviewed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/model_hub_engine_release_guard.py --manifest "$CANDIDATE/model-hub-engine-manifest.json" \
+            fetch-source --output-dir "$RUNNER_TEMP/final-assets"
+          python3 scripts/model_hub_engine_qualification.py evidence-build --candidate-dir "$CANDIDATE" \
+            --asset-dir "$RUNNER_TEMP/final-assets" --output "$RUNNER_TEMP/evidence/build.json"
+          (cd "$RUNNER_TEMP/final-assets" && sha256sum -c ./*.sha256)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Verify the measured executable against a strict loopback provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: aiohttp==3.14.5
+          python native_wire_probe.py --base "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json" \
+            --base-assets "$RUNNER_TEMP/baseline" --head "reviewed/$CANDIDATE/model-hub-engine-manifest.json" \
+            --head-assets "$RUNNER_TEMP/final-assets" | tee "$RUNNER_TEMP/evidence/native-wire.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: native-v2-4-final-fork-evidence
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: warn
+          retention-days: 3
