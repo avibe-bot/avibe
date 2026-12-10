@@ -84,6 +84,7 @@ from storage.db import _is_sqlite_busy, create_sqlite_engine, get_cached_sqlite_
 from core import failure_notices
 from core.backend_failure import emit_replayed_backend_failure
 from core.caller_context import background_command_env
+from core.device_run_capability import RunCapabilityRegistry, RunInvocation
 from core.command_runner import (
     SupervisedCommandStartupError,
     command_line_preview,
@@ -9905,6 +9906,27 @@ class ScheduledTaskService:
                 if task.timeout_seconds is not None
                 else COMMAND_TASK_DEFAULT_TIMEOUT_SECONDS
             )
+            env = background_command_env(
+                session_id=task.session_id, source="scheduled_task",
+                metadata=task.metadata, run_id=execution_id,
+            )
+            from storage.resource_access_service import (
+                RESOURCE_USER_CONTEXT_METADATA_KEY, current_resource_context,
+            )
+
+            runs = getattr(getattr(self.controller, "agent_service", None), "device_runs", None)
+            credential = None
+            if isinstance(runs, RunCapabilityRegistry):
+                raw_authority = task.metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+                authority = current_resource_context(
+                    raw_authority if isinstance(raw_authority, dict) else None,
+                    is_remote=RESOURCE_USER_CONTEXT_METADATA_KEY in task.metadata,
+                )
+                credential = runs.start(RunInvocation(
+                    session_id=task.session_id, run_id=execution_id, turn_id=None,
+                    authority=authority, unattended=True,
+                ))
+                env.update(credential.environment())
             try:
                 result = await run_supervised_command(
                     command=task.command,
@@ -9917,12 +9939,7 @@ class ScheduledTaskService:
                         self._require_command_worker_record, execution_id, identity
                     ),
                     max_output_bytes=COMMAND_TASK_OUTPUT_CAP_BYTES,
-                    env=background_command_env(
-                        session_id=task.session_id,
-                        source="scheduled_task",
-                        metadata=task.metadata,
-                        run_id=execution_id,
-                    ),
+                    env=env,
                 )
             except SupervisedCommandStartupError as exc:
                 # Its own clause, BEFORE the broad one: the class subclasses
@@ -10000,6 +10017,8 @@ class ScheduledTaskService:
                 # stop raises: by the time control is here the runner has reaped
                 # the tree, so the stored identity now names a dead pid that the
                 # OS is free to hand to something else.
+                if credential is not None:
+                    runs.finish(credential)
                 await self._store_step(self._clear_command_worker, execution_id)
 
         # THE ESCALATION IS COMPOSED BEFORE THE STAMP AND QUEUED BY IT. A definition

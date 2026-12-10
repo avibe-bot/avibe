@@ -68,6 +68,8 @@ class InputProvenance:
     parent_native_message_id: str | None = None
     #: The Harness trigger kind (``scheduled``, ``watch``, ``agent_run``, ...).
     trigger: str | None = None
+    #: Private fact resolved at authenticated ingress, never from metadata.
+    here: str | None = None
 
 
 @dataclass(frozen=True)
@@ -271,6 +273,8 @@ def reserve_input(
         }
     )
     event["policy"] = decision.record()
+    if envelope.provenance.here is not None:
+        event["input_device_id"] = envelope.provenance.here
     return message_deliveries.insert_delivery(
         conn,
         delivery_id=delivery_id,

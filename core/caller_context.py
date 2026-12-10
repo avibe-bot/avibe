@@ -7,6 +7,8 @@ import json
 import os
 from typing import Any, Mapping, Optional
 
+from core.device_run_capability import DEVICE_RUN_TOKEN_ENV
+
 AVIBE_SESSION_ID_ENV = "AVIBE_SESSION_ID"
 AVIBE_RUN_ID_ENV = "AVIBE_RUN_ID"
 AVIBE_CALLER_SOURCE_ENV = "AVIBE_CALLER_SOURCE"
@@ -279,7 +281,7 @@ def environment_without_caller_context(env: Optional[Mapping[str, str]] = None) 
     source = os.environ if env is None else env
     return {
         key: value for key, value in source.items()
-        if key not in CALLER_CONTEXT_ENV_NAMES
+        if key not in CALLER_CONTEXT_ENV_NAMES and key != DEVICE_RUN_TOKEN_ENV
     }
 
 

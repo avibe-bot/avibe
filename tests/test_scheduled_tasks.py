@@ -17986,6 +17986,37 @@ def test_command_task_fire_records_a_successful_run_and_exit_code(
     assert stored.last_run_at is not None
 
 
+def test_command_task_worker_receives_a_fresh_device_credential(tmp_path, monkeypatch):
+    from core.device_run_capability import DEVICE_RUN_TOKEN_ENV, RunCapabilityRegistry
+
+    class Witness(RunCapabilityRegistry):
+        def start(self, invocation):
+            issued = super().start(invocation)
+            recorded.append((issued, self.resolve(issued.token)))
+            return issued
+
+    recorded = []
+    registry = Witness()
+    _command_task_env(tmp_path, monkeypatch)
+    monkeypatch.setenv(DEVICE_RUN_TOKEN_ENV, "stale-parent")
+    store = ScheduledTaskStore()
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    service.controller.agent_service = SimpleNamespace(device_runs=registry)
+
+    for _ in range(2):
+        task = _add_command_task(
+            store, shell_command=f'test "${{#{DEVICE_RUN_TOKEN_ENV}}}" -eq 43', cwd=str(tmp_path),
+        )
+        run = _fire_command_task(service, task)
+        assert run["status"] == "succeeded", run["error"]
+        credential, facts = recorded[-1]
+        assert facts.invocation.unattended and facts.invocation.here is None
+        assert facts.invocation.run_id == run["id"]
+        assert registry.resolve(credential.token) is None
+        assert credential.token not in str(run)
+    assert recorded[0][0] != recorded[1][0]
+
+
 def test_command_task_failure_records_the_exit_code_and_stderr(
     tmp_path: Path, monkeypatch
 ) -> None:

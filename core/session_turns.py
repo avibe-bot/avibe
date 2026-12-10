@@ -2685,6 +2685,7 @@ class SessionTurnManager:
         )
         if context.platform_specific is None:
             context.platform_specific = {}
+        context.input_device_id = delivery_store.delivery_input_device(delivery)
         metadata = payload.get("metadata") or {}
         if payload.get("source") != "harness":
             metadata = delivery_store.metadata_without_delegated_owner(metadata)
@@ -2795,6 +2796,8 @@ class SessionTurnManager:
         if not deliveries:
             raise RuntimeError("a durable Turn has no initial Delivery batch")
         first = self._hydrate_delivery_context(context, deliveries[0])
+        if any(delivery_store.delivery_input_device(row) != context.input_device_id for row in deliveries[1:]):
+            context.input_device_id = None
         payloads = [delivery_store.delivery_payload(row) for row in deliveries]
         attachments = [
             attachment

@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-TERMINALS = frozenset({"iphone_app", "mac_app", "browser", "unknown"})
+TERMINALS = frozenset({"iphone_app", "mac_app", "browser", "voice", "unknown"})
 SURFACES = frozenset({"main", "mini", "notification_reply", "ask_vibey"})
 IM_PLATFORMS = frozenset({"slack", "discord", "telegram", "feishu", "wechat"})
 

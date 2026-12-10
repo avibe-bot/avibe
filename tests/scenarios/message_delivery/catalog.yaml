@@ -581,5 +581,13 @@ scenarios:
       - ui/src/desktop/desktopAnswerReceiver.test.ts
       - ui/src/desktop/desktopComposeReceiver.test.ts
       - ui/src/pet/PetPage.test.tsx
+  - id: MESSAGE-DELIVERY-343
+    name: A run credential records only the logical device attested by that input's authenticated admission, never display hints or client metadata
+    status: covered
+    kind: contract
+    layer: contract
+    test:
+      - tests/test_input_terminal_source.py::test_http_delivery_reaches_native_consumer
+      - tests/test_input_terminal_source.py::test_authenticated_session_wins_over_hint
 next_priority:
   - MESSAGE-DELIVERY-342

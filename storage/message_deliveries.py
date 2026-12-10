@@ -412,6 +412,14 @@ def delivery_admission_context(delivery: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def delivery_input_device(delivery: dict[str, Any]) -> str | None:
+    """Only an original admission event can attest the input device."""
+    events = _history(delivery.get("delivery_history_json"))["events"]
+    first = events[0] if events else None
+    device = first.get("input_device_id") if isinstance(first, Mapping) else None
+    return device if isinstance(device, str) and device else None
+
+
 def delivery_has_history_event(delivery: dict[str, Any], *, kind: str) -> bool:
     """Return whether a Delivery recorded an event of the requested kind."""
 

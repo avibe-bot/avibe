@@ -12,6 +12,7 @@ from sqlalchemy import insert
 from core import internal_server
 from core.handlers.message_handler import MessageHandler
 from modules.agents.codex.agent import CodexAgent
+from modules.agents.service import AgentService
 from storage import message_deliveries, messages_service
 from storage.db import create_sqlite_engine
 from storage.models import remote_device_sessions
@@ -19,7 +20,7 @@ from tests.test_bot_user_delivery import ORIGIN, _make_bot
 from tests.test_internal_server import _build_controller_double
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
-from vibe.input_source import resolve_source
+from vibe.input_source import resolve_input, resolve_source
 
 
 @pytest.mark.parametrize('registered', [False, True], ids=['local-or-hint', 'authenticated-remote'])
@@ -34,7 +35,7 @@ from vibe.input_source import resolve_source
     ('forged', ['mini'], 'unknown'),
 ])
 def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, expected, registered):
-    """MESSAGE-DELIVERY-341: source survives HTTP admission to native Agent input."""
+    """MESSAGE-DELIVERY-341/343: presentation and `here` survive separately."""
     from modules.agents.base import BaseAgent
     from vibe.ui_server import app
 
@@ -56,9 +57,10 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
                           authorization=SimpleNamespace(is_remote=True, subject='alice'))
             if kind:
                 kwargs['client_hint'] = 'unknown'  # Registry wins over the conflicting request hint.
-        return resolve_source(conn, **kwargs)
+        return resolve_input(conn, **kwargs)
 
     inputs = []
+    runs = AgentService(SimpleNamespace())
     handler = SimpleNamespace(_input_user_name=AsyncMock(return_value='Alex'))
     backend = SimpleNamespace(
         controller=None, config=SimpleNamespace(include_user_info=False, include_time_info=False),
@@ -66,6 +68,11 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
     backend.render_input = lambda text, metadata: BaseAgent.render_input(backend, text, metadata)
 
     async def consume(context, text):
+        request = SimpleNamespace(context=context)
+        runs._issue_device_run(request, "test-runtime")
+        verified = runs.device_runs.resolve(request.device_run_credential.token)
+        assert verified.invocation.here == ('private-id' if registered and kind else None)
+        runs._finish_device_run(request)
         metadata = await MessageHandler.prepare_input_metadata(handler, context, human=True)
         # The real Codex native request builder: capture the exact text the transport consumes.
         inputs.extend(CodexAgent._build_native_input(backend, text, [], metadata))
@@ -88,10 +95,11 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
     if hint:
         headers['X-Avibe-Input-Source'] = hint
     with (patch('vibe.internal_client.dispatch_async', side_effect=dispatch),
-          patch('vibe.input_source.resolve_source', side_effect=authenticated_source)):
+          patch('vibe.input_source.resolve_input', side_effect=authenticated_source)):
         response = client.post(f'/api/sessions/{sid}/messages', base_url=ORIGIN, headers=headers, json={
             'text': '看看发布', 'metadata': {'input': 'voice', 'input_surface': surface,
-                                       'terminal_source': {'type': 'iphone_app', 'device_id': 'never-copy'}},
+                                       'terminal_source': {'type': 'iphone_app', 'device_id': 'never-copy'},
+                                       'input_device_id': 'forged'},
         })
     assert response.status_code in (201, 202), response.get_json()
     assert inputs[0]['text'] == (
@@ -102,12 +110,13 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
         rows = messages_service.list_session_messages(conn, session_id=sid, types=('user',))['messages']
     assert rows[0]['text'] == '看看发布'
     assert 'device_id' not in rows[0]['metadata']['terminal_source']
+    assert 'private-id' not in str(rows[0])
     assert 'input_surface' not in rows[0]['metadata']
 
 
 @pytest.mark.parametrize(('kind', 'terminal'), [('iphone_app', 'iphone_app'), ('desktop_app', 'mac_app'), ('browser', 'browser')])
 def test_authenticated_session_wins_over_hint(isolated_state, kind, terminal):
-    """MESSAGE-DELIVERY-341: authenticated device kind takes precedence over hints."""
+    """MESSAGE-DELIVERY-341/343: only the signed SID chooses its logical device."""
     now = int(time.time())
     engine = create_sqlite_engine()
     identity = {'sub': 'alice', '_device_binding': 'binding', 'browser_session_id': 'sid'}
@@ -119,13 +128,24 @@ def test_authenticated_session_wins_over_hint(isolated_state, kind, terminal):
             signed_in_at=now, last_active_at=now, cookie_exp=now+600, expires_at=now+600,
             kind=kind, display_name='private name', system_version='private version',
         ))
+        conn.execute(insert(remote_device_sessions).values(
+            session_id='second-sid', binding='binding', subject='alice', email='private@example.test',
+            login_role='owner', device_id='second-device', identity_source='installation',
+            signed_in_at=now, last_active_at=now, cookie_exp=now+600, expires_at=now+600, kind=kind,
+        ))
         resolved = resolve_source(conn, identity=identity, authorization=authorization,
                                   client_hint='browser', surface_hint='main')
         assert resolved == {'type': terminal, 'surface': 'main'}
+        assert resolve_input(conn, identity=identity, authorization=authorization,
+                             client_hint='unknown', surface_hint=None).here == 'private-id'
+        assert resolve_input(conn, identity={**identity, 'browser_session_id': 'second-sid'},
+                             authorization=authorization, client_hint=terminal, surface_hint=None).here == 'second-device'
         for wrong in ({**identity, 'sub': 'other'}, {**identity, '_device_binding': 'other'},
                       {**identity, 'browser_session_id': 'other'}):
             assert resolve_source(conn, identity=wrong, authorization=authorization,
                                   client_hint=None, surface_hint=None) == {'type': 'unknown'}
+            assert resolve_input(conn, identity=wrong, authorization=authorization,
+                                 client_hint='iphone_app', surface_hint=None).here is None
 
 
 @pytest.mark.parametrize('platform', ['slack', 'discord', 'telegram', 'feishu', 'wechat'])

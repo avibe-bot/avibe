@@ -53,6 +53,8 @@ class MessageContext:
     # files never widens the existing ordinary-text contract.
     is_original_human_attachment: Optional[bool] = None
     message_kind: MessageKind = "unknown"
+    # From durable input admission, not the platform or client metadata.
+    input_device_id: str | None = None
 
 
 @dataclass
