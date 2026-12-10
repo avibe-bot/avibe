@@ -100,7 +100,13 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
         if provider == 'antigravity':
             credentials['project_id'] = 'fixture-project'
             env['ANTIGRAVITY_MODEL_ENDPOINT_URL'] = root
-        with _isolated_engine_adapter(tmp_path, monkeypatch, extra_engine_env=env) as adapter:
+        with _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+            spawn = adapter.supervisor._process_factory
+
+            def start_with_fixture_environment(args, **kwargs):
+                return spawn(args, **{**kwargs, 'env': {**kwargs['env'], **env}})
+
+            monkeypatch.setattr(adapter.supervisor, '_process_factory', start_with_fixture_environment)
             auth_name = f'{provider}-ordinary-fixture.json'
             adapter.state_store.write_oauth_auth_file(auth_name, credentials)
             source_id = 'src_ordinary001'

@@ -202,11 +202,12 @@ async def _exercise(tmp_path, adapter, source, client_protocol, seen):
             for ordinal in (1, 2, 3):
                 turn_id = f'ordinary-{ordinal}'
                 hop = await router.resolve_hop('menu-alias', process_scope='vibey:ordinary-fixture', turn_id=turn_id)
-                endpoint = urlsplit(hop['base_url'])
+                base = hop['base_url'].rsplit('/', 1)[0]
+                endpoint = urlsplit(base)
                 assert endpoint.scheme == 'http' and endpoint.hostname == '127.0.0.1'
                 path, body = wire_request(client_protocol, hop['runtime_model'], ordinal)
                 count = len(seen)
-                async with client.post(f'{endpoint.scheme}://{endpoint.netloc}{path}', json=body, headers={
+                async with client.post(base + path, json=body, headers={
                         'Authorization': f'Bearer {hop["token"]}', **hop['request_headers'],
                 }) as r:
                     mime = r.headers.get('Content-Type', '').split(';', 1)[0]
