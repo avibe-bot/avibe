@@ -1287,7 +1287,7 @@
         "catalog_tiers": "Avibe 内置模型目录",
         "credential_expired": "凭证已过期",
         "request_refused": "请求被拒绝",
-        "model_unavailable": "已配置的供应商不再提供此模型",
+        "model_unavailable": "该供应商不提供此模型",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账户不可用",
@@ -1298,7 +1298,7 @@
         "no_eligible_source": "没有适用的供应商",
         "route_unconfigured": "尚未配置路由",
         "source_missing": "已配置的供应商已不存在",
-        "model_unsupported": "已配置的供应商不再提供此模型",
+        "model_unsupported": "该供应商不提供此模型",
         "native_cli_unavailable": "当前进程无法使用 CLI 登录"
       }
     },

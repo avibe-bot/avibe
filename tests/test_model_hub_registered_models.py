@@ -37,3 +37,39 @@ async def test_registered_subscription_models_are_picker_evidence_not_catalog_ed
         assert [row["id"] for row in materialized["catalog_models"] if row["routeable"]] == [high, tiered]
         assert service.store.load().to_payload() == original
         live.add(high)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list_sources", "get_agent_sources", "agent_model_candidates"])
+@pytest.mark.parametrize("listing", ["unknown", "missing", "known-empty"])
+async def test_only_known_bindings_narrow_retained_choices(tmp_path, monkeypatch, operation, listing):
+    sources = [replace(_source(f"src_{name}", name, model_id=model, vendor="gemini", protocol="openai_chat"),
+                       kind="subscription", billing="monthly")
+               for name, model in [("first", "gemini-first"), ("second", "gemini-second")]]
+    service = _service(tmp_path, sources=sources)
+    agent = service.store.load().agents["vibey"]
+    agent.sources.order = [s.id for s in sources]
+    agent.models = [ModelHubBackendModelConfig(id=s.models[0].id, origin="provider") for s in sources]
+    service.models_dev_catalog = lambda: {}
+    monkeypatch.setattr(service, "request_inventory_refresh", lambda: None)
+
+    async def choices():
+        result = await dispatch_model_hub_rpc(service, operation, {"backend": "vibey"})
+        if operation == "list_sources":
+            return [m["id"] for source in result for m in source["models"]]
+        if operation == "get_agent_sources":
+            return [m["id"] for m in result["catalog_models"] if m["routeable"]]
+        return [m["id"] for m in result["in_list"] if m["suppliers"]]
+
+    retained = await choices()  # No registry reader: the original inventory-based projection.
+    assert retained == ["gemini-first", "gemini-second"]
+
+    async def registry():
+        if listing == "unknown":
+            return None
+        if listing == "missing":
+            return {sources[0].id: frozenset(["gemini-first"])}
+        return {sources[0].id: frozenset()}  # Only this binding is known empty.
+
+    monkeypatch.setattr(service.adapter, "registered_source_models", registry, raising=False)
+    assert await choices() == (["gemini-second"] if listing == "known-empty" else retained)

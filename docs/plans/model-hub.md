@@ -2094,6 +2094,11 @@ independent of health and backend mode; the compiler registers their union for t
 Targets never enter Source.models, discovery, matching evidence or reasoning capabilities.
 Load and config synchronization use the existing owner and preserve active requests.
 
+For picker and Models-page reads, only a complete current listing can narrow a
+bound Hub Source's retained inventory. An empty set under its binding means no
+registered models; a missing binding or unavailable listing leaves that Source's
+inventory unchanged. Reads neither start the engine nor cache listings.
+
 The owner scope decision `c1d398d5f` limits unknown-target transport registration to
 Hub API-key Sources. Subscription OAuth/native admission and registration remain unchanged;
 no engine expansion, OAuth alias substitution or alternate transport ships in this feature.

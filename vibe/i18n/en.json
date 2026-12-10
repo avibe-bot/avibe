@@ -1287,7 +1287,7 @@
         "catalog_tiers": "Avibe's built-in model catalog",
         "credential_expired": "credential expired",
         "request_refused": "request refused",
-        "model_unavailable": "the configured provider no longer supplies this model",
+        "model_unavailable": "Model not offered by this provider",
         "credential_revoked": "credential invalid or lacks permission",
         "balance_exhausted": "balance exhausted",
         "account_banned": "account unavailable",
@@ -1298,7 +1298,7 @@
         "no_eligible_source": "no provider is eligible",
         "route_unconfigured": "the route is not configured",
         "source_missing": "the configured provider no longer exists",
-        "model_unsupported": "the configured provider no longer supplies this model",
+        "model_unsupported": "Model not offered by this provider",
         "native_cli_unavailable": "CLI login is not available in this process"
       }
     },

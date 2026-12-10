@@ -4389,9 +4389,9 @@ class ModelHubService:
 
     async def picker_registrations(self) -> RegisteredModels | None:
         reader = getattr(self.adapter, "registered_source_models", None)
-        # An engine that cannot report its registry supplies no positive registrations
-        # for a picker. Do not infer an empty inventory or write Source state from it.
-        return (await reader() or {}) if reader is not None else None
+        # Unknown is not an empty listing: retain the inventory until the engine
+        # can report its current bindings. Do not start it or cache a snapshot.
+        return await reader() if reader is not None else None
 
     async def read_sources(self) -> list[dict]:
         await self._reconcile_subscription_sign_in()

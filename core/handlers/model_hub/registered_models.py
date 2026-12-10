@@ -23,8 +23,8 @@ def registered_picker_config(config: ModelHubConfig, registered: RegisteredModel
     sources = []
     changed = False
     for source in config.sources:
-        if source.supply_channel == "hub" and source.protocol != "search":
-            ids = registered.get(source.id, frozenset())
+        if source.supply_channel == "hub" and source.protocol != "search" and source.id in registered:
+            ids = registered[source.id]
             models = [model for model in source.models if model.retired or model.id in ids]
             if len(models) != len(source.models):
                 source = replace(source, models=models)
