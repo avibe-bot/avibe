@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from '../support/browserTest';
 
 const transcript = (page: Page) => page.locator('[data-testid="chat-transcript"]');
 const unreadDivider = (page: Page) => page.locator('[data-unread-divider]');
