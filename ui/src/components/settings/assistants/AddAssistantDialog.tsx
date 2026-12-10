@@ -588,7 +588,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                             }}
                             className={clsx(
                               'flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors',
-                              selected ? 'bg-mint-soft/45' : 'hover:bg-wash',
+                              selected ? 'selected-glass' : 'hover:bg-wash',
                             )}
                           >
                             <span

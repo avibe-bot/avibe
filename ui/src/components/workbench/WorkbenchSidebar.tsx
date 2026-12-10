@@ -246,7 +246,7 @@ export const SessionRow: React.FC<{
             setMenuOpen(true);
           }}
           className={clsx(
-            'group/sess relative flex items-center gap-2 rounded-md py-1.5 text-left transition-colors duration-150 ease-out motion-reduce:transition-none',
+            'group/sess relative flex items-center gap-2 rounded-md py-1.5 text-left transition-colors duration-150 ease-out motion-reduce:transition-none has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-ring',
             SESSION_ROW_INDENT_CLASS,
             canManageMetadata ? 'pr-11' : 'pr-2.5',
             // Selected rows wear the shared whisper-light glass surface; the

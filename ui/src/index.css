@@ -2061,6 +2061,7 @@ pre,
    is requested or backdrop-filter is unavailable. */
 @utility selected-glass {
   background: var(--selection-glass-bg);
+  background-clip: padding-box;
   box-shadow: var(--selection-glass-shadow);
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
@@ -2070,11 +2071,17 @@ pre,
   }
   @media (prefers-reduced-transparency: reduce) {
     background: var(--selection-glass-bg-solid);
+    background-clip: padding-box;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
   @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     background: var(--selection-glass-bg-solid);
+    background-clip: padding-box;
+  }
+  @media (forced-colors: active) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
   }
 }
 

@@ -426,8 +426,8 @@ describe('SettingsLayout', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'nav.messagingPlatforms' }).getAttribute('aria-expanded')).toBe('true');
     });
-    expect(screen.getByRole('link', { name: 'nav.channels' }).className).toContain('bg-mint-soft');
-    expect(screen.getByRole('link', { name: 'settings.sections.platformConnections' }).className).not.toContain('bg-mint-soft');
+    expect(screen.getByRole('link', { name: 'nav.channels' }).className).toContain('selected-glass');
+    expect(screen.getByRole('link', { name: 'settings.sections.platformConnections' }).className).not.toContain('selected-glass');
     expect(screen.getByRole('link', { name: 'settings.sections.platformConnections' }).getAttribute('aria-current')).toBeNull();
   });
 

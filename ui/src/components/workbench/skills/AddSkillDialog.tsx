@@ -338,7 +338,7 @@ export function AddSkillDialogView({
                     onClick={() => onToggleSkill(skill.name)}
                     className={clsx(
                       'flex items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition',
-                      on ? 'border-mint/40 bg-mint-soft' : 'border-edge bg-field hover:bg-field-hover',
+                      on ? 'border-transparent selected-glass' : 'border-edge bg-field hover:bg-field-hover',
                     )}
                   >
                     <Checkbox checked={on} presentational />

@@ -178,7 +178,7 @@ describe('McpHubSection add OAuth', () => {
     renderHub('/skills?mcp=suno&oauth=success');
     const suno = await screen.findByRole('button', { name: /suno/ });
     await waitFor(() => {
-      expect(suno.className).toContain('border-mint');
+      expect(suno.className).toContain('selected-glass');
       // The login is announced once; a reload keeps the server but not the announcement.
       expect(screen.getByTestId('location').textContent).toBe('/skills?mcp=suno');
     });
@@ -186,8 +186,8 @@ describe('McpHubSection add OAuth', () => {
     // The router owns the URL; writing window.history behind it would leave the two disagreeing.
     expect(replaceState).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: /echo/ }));
-    expect(screen.getByRole('button', { name: /echo/ }).className).toContain('border-mint');
-    expect(suno.className).not.toContain('border-mint');
+    expect(screen.getByRole('button', { name: /echo/ }).className).toContain('selected-glass');
+    expect(suno.className).not.toContain('selected-glass');
   });
 });
 

@@ -38,7 +38,7 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
   // colour step is the wash a selected one rests on.
   const className = clsx(
     'press flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-lg px-1 py-2 text-[10px]',
-    active ? 'selected-glass text-mint-ink' : 'text-muted active:bg-mint/[0.08]'
+    active ? 'selected-glass font-semibold text-foreground' : 'text-muted active:bg-mint/[0.08]'
   );
   const inner = (
     <>
@@ -46,7 +46,7 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
           centers on one line — the workbench circle no longer protrudes above
           its siblings. */}
       <span className="relative flex h-7 items-center justify-center">
-        <Icon className="size-4" />
+        <Icon className={clsx('size-4', active && 'text-mint-ink')} />
         {item.badge ? (
           <span className="absolute -right-2 -top-1.5 min-w-[14px] rounded-full bg-mint px-1 text-center font-mono text-[9px] font-bold leading-[14px] text-primary-foreground">
             {badgeLabel(item.badge)}
