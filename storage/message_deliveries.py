@@ -412,6 +412,20 @@ def delivery_admission_context(delivery: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def initial_delivery_event(delivery: dict[str, Any]) -> Mapping[str, Any]:
+    """The event recorded when this Delivery was reserved, not later annotations."""
+    events = _history(delivery.get("delivery_history_json"))["events"]
+    first = events[0] if events else None
+    return first if isinstance(first, Mapping) else {}
+
+
+def delivery_input_device(delivery: dict[str, Any]) -> str | None:
+    """Only an original admission event can attest the input device."""
+    event = initial_delivery_event(delivery)
+    device = event.get("input_device_id") if event.get("kind") == "admission" else None
+    return device if isinstance(device, str) and device else None
+
+
 def delivery_has_history_event(delivery: dict[str, Any], *, kind: str) -> bool:
     """Return whether a Delivery recorded an event of the requested kind."""
 
@@ -2685,6 +2699,36 @@ def initial_deliveries_for_turn(conn: Connection, turn_id: str) -> list[dict[str
             .order_by(message_deliveries.c.turn_position, message_deliveries.c.id)
         ).mappings()
     ]
+
+
+def historical_initial_deliveries(conn: Connection, turn: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Recover the exact native-start batch after its current membership was cleared."""
+    attempt_id = turn.get("start_attempt_id")
+    if turn["state"] != "terminal" or not attempt_id:
+        return []
+    c = message_deliveries.c
+    candidates = conn.execute(select(message_deliveries).where(
+        c.session_id == turn["session_id"],
+        # A cheap prefilter, not proof. The exact structural match follows.
+        func.instr(c.delivery_history_json, attempt_id) > 0,
+    )).mappings()
+    by_position: dict[int, dict[str, Any]] = {}
+    for row in candidates:
+        for event in _history(row["delivery_history_json"])["events"]:
+            if not isinstance(event, dict) or (
+                event.get("kind"), event.get("turn_id"), event.get("attempt_id")
+            ) != ("start", turn["id"], attempt_id):
+                continue
+            outcome = event.get("outcome")
+            if outcome not in {"opened", "claimed", "claimed_after_interrupt"}:
+                continue
+            position = 0 if outcome == "opened" else event.get("position")
+            if type(position) is not int or position < 0 or position in by_position:
+                return []
+            by_position[position] = dict(row)
+    if sorted(by_position) != list(range(len(by_position))):
+        return []
+    return list(by_position[position] for position in range(len(by_position)))
 
 
 def message_for_delivery(conn: Connection, delivery: dict[str, Any]) -> dict[str, Any] | None:

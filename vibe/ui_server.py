@@ -17974,15 +17974,16 @@ async def sessions_messages_create(session_id: str):
                     )
                     if key in identity
                 }
-            from vibe.input_source import resolve_source
+            from vibe.input_source import resolve_input
 
             # Overwrite caller-supplied resolved facts, including retries from old clients.
-            message_metadata["terminal_source"] = resolve_source(
+            resolved_input = resolve_input(
                 conn, identity=getattr(g, "remote_session_identity", None),
                 authorization=getattr(g, "authorization_context", None),
                 client_hint=request.headers.get("X-Avibe-Input-Source"),
                 surface_hint=message_metadata.pop("input_surface", None),
             )
+            message_metadata["terminal_source"] = resolved_input.terminal
             message_metadata.pop(WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA, None)
             if web_push_authorization_context is not None:
                 message_metadata[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [
@@ -17995,6 +17996,7 @@ async def sessions_messages_create(session_id: str):
                 kind="user",
                 provenance=InputProvenance(
                     source="failure_retry" if retry_for else "web_composer",
+                    here=resolved_input.here if not retry_for else None,
                 ),
                 dispatch_text=dispatch_text,
                 text=text if isinstance(text, str) else None,
