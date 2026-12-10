@@ -134,9 +134,27 @@ def test_released_wheel_failure_pairs_match_without_an_identity_exception(tmp_pa
     rows = json.loads(out.read_text())
     assert all(row['baseline'] == row['candidate'] for row in rows)
     modes = [row['baseline'][1:] for row in rows]
+    special = {
+        'sample-times': 'ed3aceb40d0708dd33c1e82f8383e4b380883c07e0165d8f39531763f1960c7c',
+        'extra-generated-call-id': '678d9a0ef3a34ecf5698c72657f72985490341109a367da95682a69628550523',
+    }
     assert sum(kind == 'exact' for kind, _ in modes) == 4
-    assert modes.count(['sample-times', 'ed3aceb40d0708dd33c1e82f8383e4b380883c07e0165d8f39531763f1960c7c']) == 2
-    assert modes.count(['extra-generated-call-id', '678d9a0ef3a34ecf5698c72657f72985490341109a367da95682a69628550523']) == 4
+    assert modes.count(['sample-times', special['sample-times']]) == 2
+    assert modes.count(['extra-generated-call-id', special['extra-generated-call-id']]) == 4
+
+    # A copied baseline fixture would also compare equal. Prove that each of
+    # the four exact pairs was unequal under the legacy [type, message, body] hash.
+    reports = [ET.parse(_RELEASED_PAIRS/f'{side}.xml') for side in ('baseline', 'candidate')]
+    for base, head in zip(*(tree.iter('testcase') for tree in reports), strict=True):
+        assert base.attrib == head.attrib
+        nodes = (base.find('failure'), head.find('failure'))
+        before, after = map(q.failure_signature, nodes)
+        assert before == after, base.attrib['name']
+        if before[0] == 'exact':
+            raw = [q.digest([n.get('type'), n.get('message'), n.text]) for n in nodes]
+            assert raw[0] != raw[1], base.attrib['name']
+        else:
+            assert before[1] == special[before[0]]
 
 
 def exact_failure(side, extra=''):
@@ -172,11 +190,13 @@ def test_exact_failure_keeps_semantic_and_lookalike_text(left, right):
 @pytest.mark.parametrize(('old', 'new'), [
     (':179:', ':180:'),
     ('/test_wire0', '/test_wire1'),
+    ('/_temp/released/', '/_temp/run/'),
+    ('<locals>.narrowed', '<locals>.renamed'),
     ('<locals>.narrowed at 0x728f67eaa480>,)', '<locals>.narrowed at 0x728f67eaa490>,)'),
 ])
 def test_exact_failure_keeps_site_fixture_leaf_and_repeated_object_identity(old, new):
     same_object = '<function test_wire.<locals>.narrowed at 0x728f67eaa480>'
-    node = exact_failure('run', f'args = ({same_object},)\ncondition = {same_object}')
+    node = exact_failure('baseline', f'args = ({same_object},)\ncondition = {same_object}')
     before = q.failure_signature(node)
     assert old in node.text
     node.text = node.text.replace(old, new, 1)
@@ -189,6 +209,20 @@ def test_exact_failure_keeps_junit_attributes(attr, value):
     before = q.failure_signature(node)
     node.set(attr, value)
     assert q.failure_signature(node) != before
+
+
+@pytest.mark.parametrize('change', ['path-on-second-line', 'non-test-footer', 'footer-class'])
+def test_exact_failure_respects_traceback_boundaries(change):
+    base, head = exact_failure('baseline'), exact_failure('run')
+    for node in (base, head):
+        del node.attrib['type']  # Like the captured JUnit: the footer supplies the class.
+        if change == 'path-on-second-line':
+            node.text = 'param = True\n' + node.text
+        elif change == 'non-test-footer':
+            node.text = node.text.replace('tests/e2e/test_wire.py:', 'tests/e2e/helper.py:')
+    if change == 'footer-class':
+        head.text = base.text.removesuffix('AssertionError') + 'KeyError'
+    assert q.failure_signature(base) != q.failure_signature(head)
 
 
 def test_oversized_exact_failure_keeps_legacy_digest():
