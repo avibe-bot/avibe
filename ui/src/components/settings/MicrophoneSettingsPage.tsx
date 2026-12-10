@@ -159,7 +159,7 @@ export const MicrophoneSettingsView: React.FC<MicrophoneSettingsViewProps> = ({
                         }}
                         className={clsx(
                           'h-auto min-h-14 w-full justify-between gap-2 whitespace-normal border px-3 py-3 text-left',
-                          option.id === selection ? 'border-transparent selected-glass' : 'border-transparent',
+                          option.id === selection ? 'border-mint/50 bg-mint-soft' : 'border-transparent',
                         )}
                       >
                         <span className="flex min-w-0 flex-col gap-1">

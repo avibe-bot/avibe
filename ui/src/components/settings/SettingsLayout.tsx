@@ -156,7 +156,7 @@ const SettingsNavLink: React.FC<{ item: SettingsItem }> = ({ item }) => {
         'flex min-h-11 items-center gap-2 rounded-[9px] px-2.5 py-2 text-[12.5px] transition-colors md:min-h-[34px] md:py-0',
         'md:justify-start',
         active
-          ? 'selected-glass font-semibold text-foreground'
+          ? 'bg-mint-soft font-semibold text-foreground'
           : 'font-medium text-muted hover:bg-wash hover:text-foreground',
       )}
     >

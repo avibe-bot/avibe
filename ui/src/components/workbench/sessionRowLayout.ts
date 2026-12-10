@@ -6,8 +6,8 @@ export const SESSION_ROW_PIN_POSITION_CLASS = 'right-5';
 export const SESSION_ROW_MENU_POSITION_CLASS = 'right-0';
 
 // The desktop session row's left inset, and the one owner of it. Selection uses
-// `selected-glass` (inset shadows, no left border), so the status dot and title
-// keep one 26px X coordinate across resting, hovered, and selected rows.
+// `session-row-selected` (inset hairline rim, no left border), so the status dot
+// and title keep one 26px X coordinate across resting, hovered, and selected rows.
 export const SESSION_ROW_INDENT_CLASS = 'pl-[26px]';
 
 // A running session's dot pulses, so the user can see which session is working

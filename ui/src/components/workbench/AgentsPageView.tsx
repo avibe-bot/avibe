@@ -358,7 +358,7 @@ const rowClass = (selected: boolean) =>
   clsx(
     'flex items-center gap-3 rounded-xl border px-3.5 text-left transition',
     selected
-      ? 'border-transparent selected-glass'
+      ? 'border-mint/40 bg-mint-soft'
       : 'border-edge bg-surface hover:bg-surface-wash shadow-elevation-0',
   );
 

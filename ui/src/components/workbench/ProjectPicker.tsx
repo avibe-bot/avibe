@@ -46,10 +46,10 @@ export const ProjectPicker: React.FC<ProjectPickerProps> = ({ projects, targetId
               disabled={disabled}
               className={clsx(
                 'h-auto shrink-0 gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium',
-                active ? 'border-transparent selected-glass font-semibold text-foreground hover:text-foreground' : 'text-foreground',
+                active ? 'border-mint/40 bg-mint-soft text-mint-ink hover:bg-mint-soft hover:text-mint-ink' : 'text-foreground',
               )}
             >
-              {active ? <FolderOpen className="size-3.5 text-mint-ink" /> : <Folder className="size-3.5" />}
+              {active ? <FolderOpen className="size-3.5" /> : <Folder className="size-3.5" />}
               <span className="max-w-[140px] truncate">{project.display_name}</span>
             </Button>
           );

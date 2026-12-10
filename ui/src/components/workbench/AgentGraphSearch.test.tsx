@@ -55,31 +55,4 @@ describe('AgentGraphSearch IME keydown guard', () => {
     expect(onSelect).toHaveBeenCalledTimes(1);
     expect(onSelect).toHaveBeenCalledWith(sampleResult);
   });
-
-  it('uses selected-glass on the active option and omits left accent borders on trigger rows', () => {
-    const triggerResult: GraphSearchResult = {
-      kind: 'trigger',
-      id: 'trg_nightly',
-      rank: 1,
-      trigger: { name: 'Nightly build' } as Extract<GraphSearchResult, { kind: 'trigger' }>['trigger'],
-    };
-    render(
-      <AgentGraphSearch
-        query="nightly"
-        onQueryChange={vi.fn()}
-        results={[sampleResult, triggerResult]}
-        onFocus={vi.fn()}
-        onSelect={vi.fn()}
-        loading={false}
-        isOutsideFilters={() => false}
-      />,
-    );
-
-    const input = screen.getByRole('combobox');
-    fireEvent.focus(input);
-    const options = screen.getAllByRole('option');
-    expect(options[0].className).toContain('selected-glass');
-    expect(options[1].className).not.toContain('border-l-2');
-    expect(options[1].className).not.toContain('selected-glass');
-  });
 });

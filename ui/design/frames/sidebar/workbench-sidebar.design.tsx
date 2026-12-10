@@ -116,7 +116,7 @@ const designFrames = frames([
   },
   {
     name: 'session-selected',
-    title: '侧边栏 · 选中闲置会话（2b 轻透玻璃、灰点保持状态色）+ 悬停邻居',
+    title: '侧边栏 · 选中闲置会话（半透轻纱 + 细边环、灰点保持状态色）+ 悬停邻居',
     width: 248,
     height: 640,
     status: 'shipped',
@@ -137,31 +137,11 @@ const designFrames = frames([
   },
   {
     name: 'session-selected-running',
-    title: '侧边栏 · 选中运行中会话（薄荷运行点与未读数在 2b 玻璃上清晰可读）',
+    title: '侧边栏 · 选中运行中会话（半透轻纱上薄荷运行点与未读数清晰可读）',
     width: 248,
     height: 640,
     status: 'shipped',
     route: '/chat/ses_demo_cache',
-    fixtures: {
-      projects: demoProjects,
-      bots: [mainBot],
-      sessionsByProject: demoSessions,
-      expandedProjects: ['proj_avibe'],
-      unreadBySession: { ses_demo_cache: 3, ses_demo_pr: 2 },
-      inboxSessions: [
-        inboxRow('ses_demo_cache', 'avibe', '修复中途断缓存', '定位到清理旧工具结果时前缀断开，PR 已开。', 5, 3),
-        inboxRow('ses_demo_pr', 'avibe', 'PR #3073 交付', 'CI 失败：unit-tests (2/8)。', 30, 2),
-      ],
-    },
-    render: sidebar,
-  },
-  {
-    name: 'inbox-selected',
-    title: '侧边栏 · 收件箱当前页按钮（2b 轻透玻璃 + 青色未读图标）',
-    width: 248,
-    height: 640,
-    status: 'shipped',
-    route: '/inbox',
     fixtures: {
       projects: demoProjects,
       bots: [mainBot],

@@ -91,10 +91,10 @@ export const CapabilityTabs: React.FC = () => {
             to={to}
             className={clsx(
               'flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12.5px] font-medium transition',
-              active ? 'border-transparent selected-glass font-semibold text-foreground' : 'border-edge text-muted bg-field',
+              active ? 'border-mint/40 bg-mint-soft text-mint-ink' : 'border-edge text-muted bg-field',
             )}
           >
-            <Icon className={clsx('size-3.5', active && 'text-mint-ink')} />
+            <Icon className="size-3.5" />
             <span>{t(key)}</span>
           </NavLink>
         );

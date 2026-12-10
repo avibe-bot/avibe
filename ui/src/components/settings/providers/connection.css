@@ -165,16 +165,7 @@
 .backend-connection-form { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
 .connection-dialog [role='radiogroup'] { height: 40px; padding: 3px; gap: 4px; border-radius: 9px; background: var(--background); border: 1px solid var(--border); }
 .connection-dialog [role='radio'] { min-width: 0; border-radius: 6px; font-size: 12px; line-height: 1.2; font-weight: 500; white-space: normal; flex: 1; }
-.connection-dialog [role='radio'][aria-checked='true'] { background: var(--selection-glass-bg); background-clip: padding-box; box-shadow: var(--selection-glass-shadow); color: var(--foreground); border: 1px solid transparent; font-weight: 600; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
-@media (prefers-reduced-transparency: reduce) {
-  .connection-dialog [role='radio'][aria-checked='true'] { background: var(--selection-glass-bg-solid); background-clip: padding-box; -webkit-backdrop-filter: none; backdrop-filter: none; }
-}
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .connection-dialog [role='radio'][aria-checked='true'] { background: var(--selection-glass-bg-solid); background-clip: padding-box; }
-}
-@media (forced-colors: active) {
-  .connection-dialog [role='radio'][aria-checked='true'] { outline: 1px solid Highlight; outline-offset: -1px; }
-}
+.connection-dialog [role='radio'][aria-checked='true'] { background: var(--mint-soft); color: var(--mint); border: 1px solid var(--nav-selected-border, var(--connection-selected-border)); font-weight: 600; }
 .connection-dialog button:disabled:not([role='radio']) { opacity: .4; }
 .backend-connection-form [role='radio']:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .connection-dialog [role='radiogroup']:has(button:disabled) { opacity: .6; }

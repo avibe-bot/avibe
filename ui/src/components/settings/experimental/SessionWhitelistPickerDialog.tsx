@@ -82,7 +82,7 @@ const PickerSessionRow: React.FC<{
         unsupported
           ? 'cursor-not-allowed border-transparent bg-surface-wash/40 opacity-65'
           : checked
-            ? 'border-transparent selected-glass'
+            ? 'border-mint/40 bg-mint-soft'
             : 'border-transparent hover:bg-surface-wash',
       )}
     >

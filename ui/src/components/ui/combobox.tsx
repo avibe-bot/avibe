@@ -212,7 +212,7 @@ export function Combobox({
                       key={option.value}
                       value={option.value}
                       onSelect={() => commitCreate(option.value)}
-                      className={cn(active && withFolderIcon && "selected-glass font-medium text-foreground")}
+                      className={cn(active && withFolderIcon && "bg-mint-soft text-mint-ink data-[selected=true]:bg-mint-soft")}
                     >
                       {withFolderIcon ? (
                         <>

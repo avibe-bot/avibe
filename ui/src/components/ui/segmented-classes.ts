@@ -4,7 +4,7 @@ import clsx from 'clsx';
 export type SegmentedTone = 'mint' | 'gold' | 'cyan' | 'muted';
 
 const ACTIVE_TONES: Record<SegmentedTone, string> = {
-  mint: 'border border-transparent selected-glass font-bold text-foreground',
+  mint: 'border border-mint/30 bg-mint-soft font-bold text-mint-ink',
   gold: 'border border-gold/40 bg-gold/10 font-bold text-gold-ink',
   cyan: 'border border-cyan/40 bg-cyan-soft font-bold text-cyan-ink',
   muted: 'border border-edge bg-foreground/[0.06] font-bold text-foreground shadow-elevation-0',

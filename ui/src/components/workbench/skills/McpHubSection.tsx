@@ -596,7 +596,7 @@ function McpRow({ server, inherited, selected, loginLink, onSelect, onActivateLo
       className={clsx(
         'group flex w-full items-center gap-3 rounded-lg border px-[14px] py-3 text-left transition',
         selected
-          ? 'border-transparent selected-glass'
+          ? 'border-mint/40 bg-mint-soft'
           : 'border-edge bg-surface hover:bg-surface-wash shadow-elevation-0',
         inherited && 'opacity-[0.66]',
       )}
