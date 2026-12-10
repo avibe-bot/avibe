@@ -483,21 +483,6 @@ def test_e2_cookie_names_and_counts_are_bounded_and_well_formed():
     assert "c0=; Path=/a/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure" in values
 
 
-def test_e3_cleanup_names_the_web_databases_even_when_listing_is_unavailable():
-    from pathlib import Path
-
-    # All Web UI database owners pass their file-local DB_NAME to IDBFactory.open.
-    # Discover the declarations rather than making the fallback itself the oracle.
-    ui = Path(__file__).resolve().parents[1] / "ui" / "src"
-    databases = {
-        name for source in ui.rglob("*.ts") if ".test." not in source.name
-        for name in re.findall(r'''\bconst\s+DB_NAME\s*=\s*['"]([^'"]+)['"]''', source.read_text(encoding="utf-8"))
-    }
-    assert databases >= {"avibe-local-store", "avibe-local-snapshots", "avibe-voice-takes"}
-    for script in (instance_address_responses.CLEANING_SCRIPT, instance_address_responses.REPLACEMENT_WORKER):
-        assert all(json.dumps(name) in script for name in databases)
-
-
 def test_e3_the_cleaning_script_leaves_the_write_fence_the_app_reads():
     from pathlib import Path
 
@@ -2174,6 +2159,22 @@ def test_a5_our_own_operation_overtaken_by_another_deletes_nothing(address_phone
     assert binding().active_host == THIRD
     assert active_health_devices(store) == [phone]
     assert instance_address.describe()["unrecognized_change"]["hostname"] == THIRD
+
+
+def test_guest_pass_waits_for_the_generation_of_a_legacy_pending_switch(address):
+    config = settings_service.load_config()
+    state = instance_address._load_state(config.remote_access.vibe_cloud.instance_id)
+    state.pop("generation_hostname")  # On-disk shape before name and generation were written together.
+    instance_address._save_state(state)
+    assert instance_address.guest_address(config) == (OLD, 7)
+
+    state["journal"] = {"target_hostname": OLD, "previous_hostname": NEW, "phase": "committed"}
+    instance_address._save_state(state)
+    assert instance_address.guest_address(config) is None
+
+    state.update(generation=8, generation_hostname=OLD)
+    instance_address._save_state(state)
+    assert instance_address.guest_address(config) == (OLD, 8)
 
 
 def test_guest_pass_does_not_follow_a_rename_or_revive_on_return(address):

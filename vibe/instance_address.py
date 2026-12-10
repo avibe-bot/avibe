@@ -277,7 +277,13 @@ def _guest_generation_from_file(path: Path, instance_id: str, active_host: str, 
         raise ValueError("unreadable address binding")
     if state["instance_id"] != instance_id:
         return 0  # A different instance's history is not this pairing's.
-    if state.get("generation_hostname") not in (None, active_host):
+    recorded_host = state.get("generation_hostname")
+    journal = state.get("journal")
+    # Before the hostname was recorded with the counter, an upgrade could
+    # find the config already flipped but the old generation still on disk.
+    if recorded_host not in (None, active_host) or (
+        recorded_host is None and isinstance(journal, dict) and journal.get("target_hostname") == active_host
+    ):
         raise ValueError("address switch not settled")
     generation = state["generation"]
     if generation is None and state.get("state_read_at") is None:
