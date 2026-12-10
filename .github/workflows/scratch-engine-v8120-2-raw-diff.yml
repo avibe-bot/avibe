@@ -1,0 +1,222 @@
+name: Scratch raw diff v8.1.20-2 on released v3.2.8 (not qualification)
+
+on:
+  push:
+    branches: [scratch/engine-v8.1.20-2-raw-diff]
+    paths: [.github/workflows/scratch-engine-v8120-2-raw-diff.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  ASSET_RELEASE_TAG: model-hub-engine-v8.1.20-2
+
+jobs:
+  raw-diff-v328:
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Resolve and download released v3.2.8 wheel
+        id: released
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/released"
+          mkdir -p "$work/record"
+          python3 scripts/model_hub_engine_qualification.py released-avibe \
+            --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
+            --role minimum --output "$work/record/minimum.json"
+          python3 - "$work" <<'EOF'
+          import hashlib, json, os, pathlib, sys
+          from scripts.release_asset_download import download_to_path
+
+          work = pathlib.Path(sys.argv[1])
+          released = json.loads((work / "record" / "minimum.json").read_text(encoding="utf-8"))
+          wheel = work / released["wheel_name"]
+          download_to_path(released["wheel_url"], wheel, max_bytes=released["wheel_size"])
+          if hashlib.sha256(wheel.read_bytes()).hexdigest() != released["wheel_sha256"]:
+              raise SystemExit(f"{wheel.name} is not the wheel GitHub published")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"tag={released['tag']}\nwheel={wheel}\n")
+          EOF
+
+      - name: Check out v3.2.8 tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.released.outputs.tag }}
+          path: released-src
+          persist-credentials: false
+
+      - name: Download and verify candidate v8.1.20-2 assets and published -2 baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/released"
+          mkdir -p "$RUNNER_TEMP/candidate-assets"
+          gh run download 48635072666 --repo avibe-bot/avibe \
+            --name model-hub-engine-untrusted-assets \
+            --dir "$RUNNER_TEMP/candidate-assets"
+          python3 scripts/model_hub_engine_qualification.py evidence-build \
+            --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
+            --asset-dir "$RUNNER_TEMP/candidate-assets" \
+            --output "$work/verified-candidate.json"
+          python3 scripts/model_hub_engine_qualification.py local-manifest \
+            --manifest "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG/model-hub-engine-manifest.json" \
+            --asset-dir "$RUNNER_TEMP/candidate-assets" \
+            --output "$work/local-candidate.json"
+          pin=vibe/model_hub_runtime/cliproxyapi_manifest.json
+          python3 scripts/model_hub_engine_release_guard.py --manifest "$pin" fetch --output-dir "$work/pinned-assets"
+          python3 scripts/model_hub_engine_qualification.py local-manifest --manifest "$pin" \
+            --asset-dir "$work/pinned-assets" --output "$work/local-baseline.json"
+
+      - name: Prepare released v3.2.8 wheel environment and two isolated harnesses
+        shell: bash
+        env:
+          WHEEL: ${{ steps.released.outputs.wheel }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          for side in baseline candidate; do
+            work="$RUNNER_TEMP/run/$side"
+            python3 scripts/model_hub_engine_qualification.py prepare-harness \
+              --source "$GITHUB_WORKSPACE/released-src" --wheel "$WHEEL" --output "$work/harness"
+            uv venv "$work/venv" --python 3.12
+            uv pip install --python "$work/venv/bin/python" "$WHEEL"
+            uv pip install --python "$work/venv/bin/python" --group "$GITHUB_WORKSPACE/released-src/pyproject.toml:dev"
+          done
+
+      - name: Run the 10 failing v3.2.8 cases on baseline (-2) and candidate (v8.1.20-2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CASES=(
+            "tests/e2e/test_model_hub_engine_contract.py::test_antigravity_grant_routes_at_once_and_narrows_when_the_probe_answers[delayed_success]"
+            "tests/e2e/test_model_hub_engine_contract.py::test_antigravity_grant_routes_at_once_and_narrows_when_the_probe_answers[failure]"
+            "tests/e2e/test_model_hub_engine_contract.py::test_antigravity_source_refresh_right_after_engine_start"
+            "tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage[MAX_TOKENS-length-length-True]"
+            "tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage[SAFETY-content_filter-content_filter-True]"
+            "tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage[STOP-stop-stop-True]"
+            "tests/e2e/test_model_hub_google_chat.py::test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[False-False]"
+            "tests/e2e/test_model_hub_google_chat.py::test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[False-True]"
+            "tests/e2e/test_model_hub_google_chat.py::test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[True-False]"
+            "tests/e2e/test_model_hub_google_chat.py::test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[True-True]"
+          )
+          for side in baseline candidate; do
+            work="$RUNNER_TEMP/run/$side"
+            manifest="$RUNNER_TEMP/released/local-$side.json"
+            mkdir -p "$work/junit"
+            echo "================ RUNNING $side ($manifest) ================"
+            set +e
+            (
+              cd "$work/harness"
+              VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$manifest" \
+                bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" "$work/venv/bin/python" -m pytest \
+                "${CASES[@]}" --tb=long -vv -o verbosity_assertions=2 --show-capture=all \
+                -p no:cacheprovider -ra --basetemp="$work/e2e-tmp" \
+                --junitxml="$work/junit/junit.xml"
+            ) 2>&1 | tee "$work/pytest.log"
+            echo "${PIPESTATUS[0]}" > "$work/exit_code"
+            set -e
+          done
+
+      - name: Extract raw side-by-side diffs and signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/raw-diff-out"
+          mkdir -p "$out"
+          cp "$RUNNER_TEMP/run/baseline/junit/junit.xml" "$out/baseline-junit.xml"
+          cp "$RUNNER_TEMP/run/candidate/junit/junit.xml" "$out/candidate-junit.xml"
+          cp "$RUNNER_TEMP/run/baseline/pytest.log" "$out/baseline-pytest.log"
+          cp "$RUNNER_TEMP/run/candidate/pytest.log" "$out/candidate-pytest.log"
+          python3 - "$out" <<'EOF'
+          import difflib, json, pathlib, sys
+          from xml.etree import ElementTree
+          sys.path.insert(0, ".")
+          from scripts.model_hub_failure_signature import digest, failure_components, failure_signature
+
+          out = pathlib.Path(sys.argv[1])
+
+          def parse(xml_path):
+              root = ElementTree.parse(xml_path).getroot()
+              rows = {}
+              for tc in root.iter("testcase"):
+                  cls, name = tc.get("classname"), tc.get("name")
+                  key = f"{cls}::{name}"
+                  fail = tc.find("failure")
+                  err = tc.find("error")
+                  node = fail if fail is not None else err
+                  if node is None:
+                      rows[key] = {"outcome": "pass"}
+                  else:
+                      body = node.text or ""
+                      sig = list(failure_signature(node))
+                      comp = failure_components(node, cls)
+                      rows[key] = {
+                          "outcome": node.tag,
+                          "key_digest": digest(key),
+                          "type": node.get("type"),
+                          "message": node.get("message") or "",
+                          "body": body,
+                          "signature": sig,
+                          "components": comp,
+                          "stdout": (tc.findtext("system-out") or ""),
+                          "stderr": (tc.findtext("system-err") or ""),
+                      }
+              return rows
+
+          base = parse(out / "baseline-junit.xml")
+          cand = parse(out / "candidate-junit.xml")
+          report = []
+          for key in sorted(base.keys() | cand.keys()):
+              b, c = base.get(key, {}), cand.get(key, {})
+              b_lines = (b.get("body") or "").splitlines()
+              c_lines = (c.get("body") or "").splitlines()
+              first_diff = None
+              for idx in range(max(len(b_lines), len(c_lines))):
+                  bl = b_lines[idx] if idx < len(b_lines) else "<EOF>"
+                  cl = c_lines[idx] if idx < len(c_lines) else "<EOF>"
+                  if bl != cl:
+                      first_diff = {"line_index_1based": idx + 1, "baseline": bl, "candidate": cl}
+                      break
+              udiff = "\n".join(difflib.unified_diff(b_lines, c_lines, fromfile="baseline(-2)", tofile="candidate(v8.1.20-2)", lineterm=""))
+              report.append({
+                  "case": key,
+                  "key_digest": b.get("key_digest") or c.get("key_digest"),
+                  "signature_equal": b.get("signature") == c.get("signature"),
+                  "message_equal": b.get("message") == c.get("message"),
+                  "body_equal": b.get("body") == c.get("body"),
+                  "first_diff": first_diff,
+                  "unified_diff": udiff,
+                  "baseline": b,
+                  "candidate": c,
+              })
+          (out / "raw-diff.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          for row in report:
+              print("=" * 80)
+              print(f"CASE: {row['case']} (sig_eq={row['signature_equal']} msg_eq={row['message_equal']})")
+              print(f"FIRST DIFF: {row['first_diff']}")
+              print(row["unified_diff"])
+          EOF
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: v8120-2-v328-raw-diff
+          path: ${{ runner.temp }}/raw-diff-out
+          if-no-files-found: error
+          retention-days: 7
