@@ -483,6 +483,21 @@ def test_e2_cookie_names_and_counts_are_bounded_and_well_formed():
     assert "c0=; Path=/a/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure" in values
 
 
+def test_e3_cleanup_names_the_web_databases_even_when_listing_is_unavailable():
+    from pathlib import Path
+
+    # All Web UI database owners pass their file-local DB_NAME to IDBFactory.open.
+    # Discover the declarations rather than making the fallback itself the oracle.
+    ui = Path(__file__).resolve().parents[1] / "ui" / "src"
+    databases = {
+        name for source in ui.rglob("*.ts") if ".test." not in source.name
+        for name in re.findall(r'''\bconst\s+DB_NAME\s*=\s*['"]([^'"]+)['"]''', source.read_text(encoding="utf-8"))
+    }
+    assert databases >= {"avibe-local-store", "avibe-local-snapshots", "avibe-voice-takes"}
+    for script in (instance_address_responses.CLEANING_SCRIPT, instance_address_responses.REPLACEMENT_WORKER):
+        assert all(json.dumps(name) in script for name in databases)
+
+
 def test_e3_the_cleaning_script_leaves_the_write_fence_the_app_reads():
     from pathlib import Path
 
@@ -2159,6 +2174,34 @@ def test_a5_our_own_operation_overtaken_by_another_deletes_nothing(address_phone
     assert binding().active_host == THIRD
     assert active_health_devices(store) == [phone]
     assert instance_address.describe()["unrecognized_change"]["hostname"] == THIRD
+
+
+def test_guest_pass_does_not_follow_a_rename_or_revive_on_return(address):
+    from vibe import show_identity
+
+    def mint(host):
+        return show_identity.make_show_guest_lease(settings_service.load_config(), request_host=host,
+            page_id="page", share_id="shared-page", normalized_email="guest@example.com")
+
+    def read(token, host):
+        return show_identity.read_show_guest_lease(settings_service.load_config(), token, request_host=host,
+            expected_share_id="shared-page")
+
+    first = mint(OLD)
+    assert read(first, OLD.upper() + ".:443").page_id == "page"
+    rename_to("new")
+    run()
+    with pytest.raises(show_identity.ShowIdentityError):
+        read(first, NEW)
+    second = mint(NEW)
+    assert read(second, NEW).page_id == "page"
+    with pytest.raises(show_identity.ShowIdentityError):
+        read(second, OLD)
+    rename_to("old")
+    run()
+    with pytest.raises(show_identity.ShowIdentityError):
+        read(first, OLD)
+    assert read(mint(OLD), OLD).page_id == "page"
 
 
 def test_b3_b4_taking_a_name_back_quiets_it_first_and_serves_it_only_after_the_commit(address):

@@ -238,6 +238,7 @@ def test_show_guest_lease_is_page_and_share_bound_without_live_membership_state(
     config = _identity_config(monkeypatch, tmp_path)
     token = show_identity.make_show_guest_lease(
         config,
+        request_host="alex.avibe.bot",
         page_id="page-1",
         share_id="shared-page",
         normalized_email="viewer@example.com",
@@ -250,6 +251,7 @@ def test_show_guest_lease_is_page_and_share_bound_without_live_membership_state(
     lease = show_identity.read_show_guest_lease(
         config,
         token,
+        request_host="alex.avibe.bot",
         expected_share_id="shared-page",
     )
     assert lease.page_id == "page-1"
@@ -259,8 +261,40 @@ def test_show_guest_lease_is_page_and_share_bound_without_live_membership_state(
         show_identity.read_show_guest_lease(
             config,
             token,
+            request_host="alex.avibe.bot",
             expected_share_id="other-page",
         )
+
+
+@pytest.mark.parametrize("generation", [None, True, False, 0.0, "0", -1])
+def test_guest_pass_rejects_malformed_signed_generation(monkeypatch, tmp_path, generation):
+    config = _identity_config(monkeypatch, tmp_path)
+    payload = {"v": 2, "instance_id": "inst_123", "generation": generation,
+               "active_hostname": "alex.avibe.bot", "hostname": "alex.avibe.bot", "page_id": "page",
+               "share_id": "shared-page", "normalized_email": "viewer@example.com", "lease_id": "fixture"}
+    token = show_identity._encode_signed_payload("session-secret", "vsl2", payload)
+    with pytest.raises(show_identity.ShowIdentityError, match="invalid_lease"):
+        show_identity.read_show_guest_lease(config, token, request_host="alex.avibe.bot", expected_share_id="shared-page")
+
+
+def test_guest_pass_on_a_legacy_home_binds_both_names_even_at_generation_zero(monkeypatch, tmp_path):
+    config = _identity_config(monkeypatch, tmp_path)
+    shared_host = "pages.example.com"
+    token = show_identity.make_show_guest_lease(config, request_host=shared_host,
+        page_id="page", share_id="shared-page", normalized_email="guest@example.com")
+
+    def read(host):
+        return show_identity.read_show_guest_lease(config, token, request_host=host, expected_share_id="shared-page")
+
+    assert read(shared_host).page_id == "page"
+    with pytest.raises(show_identity.ShowIdentityError):
+        read("alex.avibe.bot")
+    # A copied configuration using another name has no address history and
+    # still serves the same custom domain. Neither the counter nor Host differs.
+    config.remote_access.vibe_cloud.public_url = "https://new-app.avibe.bot"
+    config.save()
+    with pytest.raises(show_identity.ShowIdentityError):
+        read(shared_host)
 
 
 def _base_assertion_claims(*, issued_at: int, extra: dict | None = None) -> dict:
@@ -315,6 +349,7 @@ def test_show_identity_assertion_accepts_complete_organization_block(monkeypatch
     grant = ShowAccessEntry(kind="group", value="group-7", organization_id="org-1")
     token = show_identity.make_show_guest_lease(
         config,
+        request_host="alex.avibe.bot",
         page_id="page-1",
         share_id="shared-page",
         normalized_email=identity.normalized_email,
@@ -323,6 +358,7 @@ def test_show_identity_assertion_accepts_complete_organization_block(monkeypatch
     lease = show_identity.read_show_guest_lease(
         config,
         token,
+        request_host="alex.avibe.bot",
         expected_share_id="shared-page",
     )
     assert lease.grant == grant
@@ -353,6 +389,7 @@ def test_every_mintable_guest_lease_stays_readable(monkeypatch, tmp_path):
     for grant in grants:
         token = show_identity.make_show_guest_lease(
             config,
+            request_host="alex.avibe.bot",
             page_id="s" * 128,
             share_id="shared-page",
             normalized_email=longest_email,
@@ -362,6 +399,7 @@ def test_every_mintable_guest_lease_stays_readable(monkeypatch, tmp_path):
         lease = show_identity.read_show_guest_lease(
             config,
             token,
+            request_host="alex.avibe.bot",
             expected_share_id="shared-page",
         )
         assert lease.grant == (grant or ShowAccessEntry(kind="email", value=longest_email))

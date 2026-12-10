@@ -804,6 +804,7 @@ def test_limited_show_page_uses_editor_route_and_redirects_guest_to_identity(
         show_identity.show_guest_cookie_name(share_id),
         show_identity.make_show_guest_lease(
             config,
+            request_host="alex.avibe.bot",
             page_id="ses123",
             share_id=share_id,
             normalized_email="owner@example.com",
@@ -1300,6 +1301,7 @@ def test_public_show_ignores_an_existing_limited_guest_lease(monkeypatch, tmp_pa
     share_id = _create_show_page("ses123", "limited")
     lease = show_identity.make_show_guest_lease(
         config,
+        request_host="alex.avibe.bot",
         page_id="ses123",
         share_id=share_id,
         normalized_email="viewer@example.com",
@@ -1342,6 +1344,7 @@ def test_rotated_public_share_rejects_an_old_guest_lease(monkeypatch, tmp_path):
     old_share_id = _create_show_page("ses123", "limited")
     lease = show_identity.make_show_guest_lease(
         config,
+        request_host="alex.avibe.bot",
         page_id="ses123",
         share_id=old_share_id,
         normalized_email="viewer@example.com",
@@ -1388,6 +1391,24 @@ def test_rotated_public_share_rejects_an_old_guest_lease(monkeypatch, tmp_path):
     assert new_response.status_code == 200
 
 
+def test_pre_update_guest_returns_to_existing_show_sign_in(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config(tmp_path)
+    _configure_show_identity(config)
+    share_id = _create_show_page("ses123", "limited")
+    legacy = show_identity._encode_signed_payload("session-secret", "vsl1", {
+        "v": 1, "page_id": "ses123", "share_id": share_id, "normalized_email": "viewer@example.com",
+        "lease_id": "fixture", "grant_kind": "email", "grant_value": "viewer@example.com",
+    })
+    client = app.test_client()
+    client.set_cookie(show_identity.show_guest_cookie_name(share_id), legacy, domain="alex.avibe.bot",
+                      path=show_identity.show_guest_cookie_path(share_id))
+    response = client.get(f"/p/{share_id}/", base_url="https://alex.avibe.bot", environ_base=_remote_peer(),
+                          headers={"Accept": "text/html"}, follow_redirects=False)
+    assert response.status_code == 302
+    assert urllib.parse.urlsplit(response.headers["Location"]).path == "/api/v1/instances/inst_123/show-identity/authorize"
+
+
 def test_limited_guest_lease_is_rejected_after_rotation(
     monkeypatch,
     tmp_path,
@@ -1398,6 +1419,7 @@ def test_limited_guest_lease_is_rejected_after_rotation(
     old_share_id = _create_show_page("ses123", "limited")
     lease = show_identity.make_show_guest_lease(
         config,
+        request_host="alex.avibe.bot",
         page_id="ses123",
         share_id=old_share_id,
         normalized_email="viewer@example.com",
@@ -2781,6 +2803,7 @@ def test_limited_guest_show_page_markdown_reuses_existing_admission(monkeypatch,
         show_identity.show_guest_cookie_name(share_id),
         show_identity.make_show_guest_lease(
             config,
+            request_host="alex.avibe.bot",
             page_id="ses123",
             share_id=share_id,
             normalized_email="viewer@example.com",

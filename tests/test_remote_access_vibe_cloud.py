@@ -1809,6 +1809,7 @@ def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path, installed
             "https://backend.test/api/v1/instances/inst_123/runtime-status",
             {
                 "instance_secret": "instance-secret",
+                "guest_pass_generation_bound": True,
                 "event": "stop",
                 "local_version": reported,
                 "ui_healthy": True,
@@ -1822,6 +1823,31 @@ def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path, installed
             5.0,
         )
     ]
+
+
+def test_strict_runtime_status_backend_keeps_reporting_without_guest_capability(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _config()
+    cloud = config.remote_access.vibe_cloud
+    cloud.backend_url = "https://strict.invalid"
+    cloud.instance_secret = "device-secret"
+    config.save()
+    monkeypatch.setattr(remote_access, "_legacy_guest_pass_status_url", None)
+    monkeypatch.setattr(remote_access, "runtime_status_payload", lambda *a, **kw: {"event": "heartbeat"})
+    attempts = []
+
+    def strict_backend(url, payload, timeout):
+        attempts.append(dict(payload))
+        if "guest_pass_generation_bound" in payload:
+            raise remote_access.BackendRequestError(422, {"error": "invalid_request"})
+        return {"ok": True}
+
+    monkeypatch.setattr(remote_access, "_json_request", strict_backend)
+    assert remote_access.report_runtime_status(config)["ok"]
+    assert remote_access.report_runtime_status(config)["ok"]
+    baseline = {"event": "heartbeat", "instance_secret": "device-secret"}
+    assert attempts == [{**baseline, "guest_pass_generation_bound": True}, baseline, baseline]
+    assert V2Config.load().remote_access.vibe_cloud.instance_secret == "device-secret"
 
 
 def test_report_runtime_status_replaces_normalized_active_hostnames(monkeypatch, tmp_path) -> None:

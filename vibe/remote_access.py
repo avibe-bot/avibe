@@ -1891,6 +1891,25 @@ def runtime_status_payload(config: V2Config | None = None, event: str = "heartbe
     return payload
 
 
+_legacy_guest_pass_status_url: str | None = None
+
+
+def _post_runtime_status(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    global _legacy_guest_pass_status_url
+    if url != _legacy_guest_pass_status_url:
+        try:
+            return _json_request(url, {**payload, "guest_pass_generation_bound": True}, timeout=5.0)
+        except BackendRequestError as exc:
+            if exc.status != 422 or exc.payload.get("error") != "invalid_request":
+                raise
+        # Only a schema refusal can fall back. Do not retry transport or
+        # credential failures, or keep probing a strict backend each heartbeat.
+        result = _json_request(url, payload, timeout=5.0)
+        _legacy_guest_pass_status_url = url
+        return result
+    return _json_request(url, payload, timeout=5.0)
+
+
 def report_runtime_status(config: V2Config | None = None, event: str = "heartbeat", last_error: str | None = None) -> dict[str, Any]:
     try:
         config = config or V2Config.load()
@@ -1925,10 +1944,9 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
             direct_lifecycle = None
             runtime_status_ticket = None
         try:
-            result = _json_request(
+            result = _post_runtime_status(
                 f"{cloud.backend_url.rstrip('/')}/api/v1/instances/{request_instance_id}/runtime-status",
                 payload,
-                timeout=5.0,
             )
         except BackendRequestError as exc:
             # Only the credential verifier's exact status/code pairs are decisions.
