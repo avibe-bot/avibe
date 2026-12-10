@@ -854,6 +854,7 @@ def test_sigterm_to_the_supervisor_kills_the_node_process(tmp_path: Path) -> Non
     supervisor.write_text(
         "\n".join(
             [
+                "import os",
                 "from pathlib import Path",
                 "import subprocess",
                 "from vibe.computer_script_runner import _run_node_process",
@@ -867,10 +868,12 @@ def test_sigterm_to_the_supervisor_kills_the_node_process(tmp_path: Path) -> Non
                 "",
                 "    def wait(self, timeout=None):",
                 "        status = self._process.poll()",
-                "        wait_started.write_text(",
+                "        pending = wait_started.with_suffix('.tmp')",
+                "        pending.write_text(",
                 "            f'{self.pid} running' if status is None else f'{self.pid} exited:{status}',",
                 "            encoding='utf-8',",
                 "        )",
+                "        os.replace(pending, wait_started)",
                 "        return self._process.wait(timeout=timeout)",
                 "",
                 "    def poll(self):",
