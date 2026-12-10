@@ -977,12 +977,14 @@ async def test_hostile_card_fields_never_escape_or_break_windows(malformed, capl
     assert parsed["windows"] and "private-marker" not in json.dumps(parsed) + caplog.text
 
 
-async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would():
+async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would(monkeypatch):
     """MH-QUOTA-039: Antigravity is asked per project with the engine's own client identity, falling back to prod only when daily does not answer; Grok's billing read carries the engine's Grok CLI identity; nothing of the grant or project comes back."""
 
     def answer(body, status=200):
         return {"status_code": status, "header": {}, "body": json.dumps(body)}
 
+    monkeypatch.setattr(runtime_adapter_module.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(runtime_adapter_module.platform, "machine", lambda: "arm64")
     adapter, client = _adapter(answer(GROK_BILLING), _METADATA, {_GEMINI_DAILY: answer(GEMINI_SUMMARY)})
     parsed = await adapter.subscription_quota("src_gemini", "gemini", "cred_c")
     assert set(parsed) == {"plan", "windows"} and parsed["windows"]
@@ -991,9 +993,6 @@ async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would():
     assert len(reads) == 1
     method, path, payload = reads[0]
     assert (method, path) == ("POST", "/api-call")
-    antigravity_ua = runtime_adapter_module._antigravity_cli_user_agent()
-    assert antigravity_ua.startswith("antigravity/cli/1.5.25 (aidev_client; os_type=")
-    assert "cl=1036773067" in antigravity_ua and "auth_method=consumer" in antigravity_ua
     assert payload == {
         "auth_index": "9",
         "method": "POST",
@@ -1001,7 +1000,7 @@ async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would():
         "header": {
             "Content-Type": "application/json",
             "Authorization": "Bearer $TOKEN$",
-            "User-Agent": runtime_adapter_module._antigravity_cli_user_agent(),
+            "User-Agent": "antigravity/cli/1.5.25 (aidev_client; os_type=darwin; arch=arm64; cl=1036773067; auth_method=consumer)",
         },
         "data": json.dumps({"project": _PROJECT_ID}, separators=(",", ":")),
     }
@@ -1219,3 +1218,25 @@ async def test_adapter_quota_read_never_starts_the_engine():
     with pytest.raises(SubscriptionQuotaError) as caught:
         await adapter.subscription_quota("src_kimi", "kimi", "cred_a")
     assert caught.value.reason == "unsupported"
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "expected_platform"),
+    [
+        ("Darwin", "arm64", "os_type=darwin; arch=arm64"),
+        ("Linux", "x86_64", "os_type=linux; arch=amd64"),
+        ("Linux", "aarch64", "os_type=linux; arch=arm64"),
+        ("Windows", "AMD64", "os_type=windows; arch=amd64"),
+        ("Other", "mips", "os_type=darwin; arch=arm64"),
+    ],
+)
+def test_antigravity_quota_user_agent_uses_the_host_platform(
+    monkeypatch, system, machine, expected_platform,
+):
+    """The quota read names the same host the CLI profile would; unknown hosts take the safe default."""
+    monkeypatch.setattr(runtime_adapter_module.platform, "system", lambda: system)
+    monkeypatch.setattr(runtime_adapter_module.platform, "machine", lambda: machine)
+    assert runtime_adapter_module._antigravity_cli_user_agent() == (
+        f"antigravity/cli/1.5.25 (aidev_client; {expected_platform}; "
+        "cl=1036773067; auth_method=consumer)"
+    )
