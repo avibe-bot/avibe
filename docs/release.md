@@ -233,14 +233,18 @@ remain mandatory.
     otherwise from a temporary branch created at the candidate);
   - a `tag` that is not a `gh-v` candidate tag;
   - a tag name that already exists as a git ref or a published release;
-  - a commit that is not on `master` or lacks the full master backstop proof
-    (and does not accept an unverified-job override).
+  - a commit that is not on `master`, or lacks the full master backstop proof,
+    or lacks the iOS release-candidate proof for that commit (an `ios-gate` run
+    named `ios-gate rc <sha>` with a passing `ios-gate-verdict` job); no
+    unverified-job override is accepted.
 
-  A green dry run means the build and verification jobs (`release-backstop`,
-  Show Runtime resolution/build, and `build-assets`) pass, the `release` job
-  shows as skipped, the run summary's first line is
-  `DRY RUN: nothing published.`, and the `Reconcile the release mirror` job in
-  `release-mirror.yml` that follows the run is skipped.
+  The dry run can only start after `ios-gate` for that commit is green, so run
+  it after the iOS gate, not beside it. A green dry run means the build and
+  verification jobs (`release-backstop`, Show Runtime resolution/build, and
+  `build-assets`) pass, the `release` job shows as skipped, the run summary's
+  first line is `DRY RUN: nothing published.`, and the
+  `Reconcile the release mirror` job in `release-mirror.yml` that follows the
+  run is skipped.
 
   Limits: a draft release of that name is not visible to the check; a stable
   `v*` tag has no dry run here (it is cut from a commit a candidate already
