@@ -1724,6 +1724,7 @@ final class DeviceRequestsTests: XCTestCase {
             ("http://127.0.0.1:80", "http://127.0.0.1", true, "default http port"),
             ("https://example.com:8443", "https://example.com", false, "non-default port"),
             ("https://example.com:0", "https://example.com", false, "zero port rejected"),
+            ("https://example.com:65536", "https://example.com:65536", false, "port > 65535 rejected"),
             ("https://example.com/", "https://example.com", true, "trailing slash"),
             ("https://example.com/path", "https://example.com", false, "non-root path rejected"),
             ("https://user@example.com", "https://example.com", false, "user rejected"),
@@ -1781,12 +1782,12 @@ final class DeviceRequestsTests: XCTestCase {
                 XCTAssertTrue(requestsToOne.contains { $0.path == .manifest }, mode.rawValue)
                 XCTAssertEqual(consentOutcome, .granted(grantID: Self.displayID), mode.rawValue)
                 XCTAssertNotNil(healthResponse, mode.rawValue)
-                XCTAssertFalse(loop.isAddressChanged("instance-1"), mode.rawValue)
+                XCTAssertFalse(loop.isStopped("instance-1"), mode.rawValue)
             } else {
                 XCTAssertTrue(requestsToOne.isEmpty, "\(mode.rawValue): no credential may leave the phone")
                 XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "\(mode.rawValue): must not back off")
                 XCTAssertFalse(loop.isPolling, "\(mode.rawValue): must not poll")
-                XCTAssertEqual(loop.isAddressChanged("instance-1"), expectAddressChanged, mode.rawValue)
+                XCTAssertEqual(loop.isStopped("instance-1"), expectAddressChanged, mode.rawValue)
                 XCTAssertNil(healthResponse, mode.rawValue)
                 XCTAssertEqual(consentOutcome, expectAddressChanged ? .notSent : .notSentYet, mode.rawValue)
             }
@@ -1820,16 +1821,16 @@ final class DeviceRequestsTests: XCTestCase {
 
         // 3. Address-changed link stays unused until the confirmed list agrees again.
         listedOrigins = ["account-1": ["instance-1": "https://moved-elsewhere.example", "instance-2": two]]
-        let beforeMismatch = channel.requests.count
+        let beforeMismatch = channel.requests.filter { $0.origin == one }.count
         await loop.activated()
-        XCTAssertTrue(loop.isAddressChanged("instance-1"))
-        XCTAssertEqual(channel.requests.count, beforeMismatch)
+        XCTAssertTrue(loop.isStopped("instance-1"))
+        XCTAssertEqual(channel.requests.filter { $0.origin == one }.count, beforeMismatch)
         XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
 
         listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
         await loop.listConfirmed()
-        XCTAssertFalse(loop.isAddressChanged("instance-1"))
-        XCTAssertGreaterThan(channel.requests.count, beforeMismatch)
+        XCTAssertFalse(loop.isStopped("instance-1"))
+        XCTAssertGreaterThan(channel.requests.filter { $0.origin == one }.count, beforeMismatch)
     }
 
     func testUntypedRefusalOrAnswerFromUnlistedAddressEndsResendingWithoutBackoff() async throws {
@@ -1863,29 +1864,77 @@ final class DeviceRequestsTests: XCTestCase {
             // List changes while the request is in flight.
             listedOrigins = flippedList
             await held.deliver()
-            try await eventually { loop.isAddressChanged("instance-1") && !loop.isPolling }
+            try await eventually { loop.isStopped("instance-1") && !loop.isPolling }
             clock = clock.addingTimeInterval(120)
             try await Task.sleep(for: .milliseconds(50))
             XCTAssertEqual(channel.requests.count, 1, "\(kind.rawValue): no retry to unlisted address")
             XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, "\(kind.rawValue): no backOff loop")
-            XCTAssertEqual(loop.stopReason(for: "instance-1"), .addressChanged, kind.rawValue)
         }
 
-        // Control: for the STILL-LISTED address, 426 update-required and typed 401
-        // retire semantics are preserved unchanged.
+        // Control: for the STILL-LISTED address, 426 update-required is preserved
+        // even across a temporary address mismatch and subsequent re-confirmation.
         channel = FakeDeviceChannel()
         channel.latency = .milliseconds(5)
         listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
         let loop426 = makeLoop()
         channel.respond = { _ in DeviceChannelResponse(status: 426, body: nil, retryAfter: nil) }
         loop426.refresh()
-        try await eventually { loop426.stopReason(for: "instance-1") == .updateRequired }
-        // Confirming the list again never clears `.updateRequired`.
+        try await eventually { loop426.isStopped("instance-1") && !loop426.isPolling }
+        // Temporary address change must not downgrade `.updateRequired` to `.addressChanged`.
+        listedOrigins = ["account-1": ["instance-1": "https://temporarily-moved.example", "instance-2": two]]
+        await loop426.activated()
+        XCTAssertTrue(loop426.isStopped("instance-1"))
+        // Even once the confirmed list agrees again, the 426 credential stays stopped.
+        channel.respond = { request in Self.ordinary(request) }
+        listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
         await loop426.listConfirmed()
-        XCTAssertEqual(loop426.stopReason(for: "instance-1"), .updateRequired)
+        XCTAssertTrue(loop426.isStopped("instance-1"))
+        XCTAssertFalse(loop426.isPolling)
+        XCTAssertNil(await loop426.healthDays(link: try use("instance-1"), body: ["grant_id": Self.displayID]))
 
+        // Late unlisted-origin reply/error for a superseded link must never stop its replacement.
+        for replyThrows in [false, true] {
+            store.records = [record("instance-1", one, bearerOne), record("instance-2", two, bearerTwo)]
+            confirmLinks()
+            channel = FakeDeviceChannel()
+            channel.latency = .milliseconds(5)
+            listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
+            open = nil
+            let loop = makeLoop()
+            let oldLink = try use("instance-1")
+            let held = channel.pause { $0.path == .healthDays && $0.origin == self.one }
+            channel.respond = { request in
+                if request.origin == self.one, request.path == .healthDays {
+                    if replyThrows { throw URLError(.networkConnectionLost) }
+                    return DeviceChannelResponse(status: 410, body: nil, retryAfter: nil)
+                }
+                return Self.ordinary(request)
+            }
+            async let oldUpload = loop.healthDays(link: oldLink, body: ["grant_id": Self.displayID])
+            try await eventually { self.channel.requests.contains { $0.origin == self.one } }
+            // Instance moves and links anew with a replacement bearer at the new listed origin.
+            let movedOrigin = "https://moved-one.example"
+            let newBearer = "renewed-bearer-AAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            listedOrigins = ["account-1": ["instance-1": movedOrigin, "instance-2": two]]
+            store.records = [record("instance-1", movedOrigin, newBearer), record("instance-2", two, bearerTwo)]
+            confirmLinks()
+            await loop.linked(instanceID: "instance-1")
+            // Now the old-origin request finishes with 410 / network error.
+            await held.deliver()
+            _ = await oldUpload
+            XCTAssertFalse(loop.isStopped("instance-1"), "superseded link must not stop replacement")
+            let replacement = try use("instance-1")
+            XCTAssertEqual(replacement.origin, movedOrigin)
+            XCTAssertNotNil(await loop.healthDays(link: replacement, body: ["grant_id": Self.displayID]))
+        }
+        open = "instance-1"
+        store.records = [record("instance-1", one, bearerOne), record("instance-2", two, bearerTwo)]
+        confirmLinks()
+
+        // Control: typed 401 on the STILL-LISTED address still retires the link.
         channel = FakeDeviceChannel()
         channel.latency = .milliseconds(5)
+        listedOrigins = ["account-1": ["instance-1": one, "instance-2": two]]
         let loop401 = makeLoop()
         channel.respond = { _ in
             DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil)
@@ -1900,7 +1949,7 @@ final class DeviceRequestsTests: XCTestCase {
             ("absent", ["account-1": ["instance-2": two]], true),
             ("unconfirmed", nil, false),
         ]
-        for (label, nextList, expectAddressChanged) in flips {
+        for (label, nextList, expectStopped) in flips {
             channel = FakeDeviceChannel()
             channel.latency = .milliseconds(5)
             channel.respond = { request in Self.ordinary(request) }
@@ -1916,13 +1965,14 @@ final class DeviceRequestsTests: XCTestCase {
             XCTAssertNil(response, label)
             XCTAssertTrue(channel.requests.isEmpty, "\(label): final synchronous check must stop send")
             XCTAssertEqual(loop.failureCount(of: "instance-1"), 0, label)
-            XCTAssertEqual(loop.isAddressChanged("instance-1"), expectAddressChanged, label)
+            XCTAssertEqual(loop.isStopped("instance-1"), expectStopped, label)
         }
         onRoute = nil
     }
 
     func testListedOriginGuardLogsClosedAlphabetWithNoTokenOrOrigin() async throws {
         loggedLines = []
+        open = nil
         let loop = makeLoop()
         let link = try use("instance-1")
 

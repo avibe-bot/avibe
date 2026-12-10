@@ -7333,15 +7333,23 @@ final class MobileOnboardingTests: XCTestCase {
         let refreshTransport = FakeMobileAuthTransport()
         refreshTransport.session = snapshot(accountID: "account-1")
         var observedDuringAuthEvent: DeviceListedOrigin?
+        var observedDuringConfirmedLogout: DeviceListedOrigin?
         var relaunchedRef: MobileSessionCoordinator?
         let relaunched = makeCoordinator(
             defaults: defaults,
             transports: [refreshTransport, FakeMobileAuthTransport()],
             onHealthAccountEvent: { event in
-                if case .authenticated = event {
+                switch event {
+                case .authenticated:
                     observedDuringAuthEvent = relaunchedRef?.confirmedListedOrigin(
                         accountID: "account-1", instanceID: "instance-1"
                     )
+                case .signedOut(explicit: true):
+                    observedDuringConfirmedLogout = relaunchedRef?.confirmedListedOrigin(
+                        accountID: "account-1", instanceID: "instance-1"
+                    )
+                default:
+                    break
                 }
             }
         )
@@ -7371,10 +7379,44 @@ final class MobileOnboardingTests: XCTestCase {
             .confirmedAbsent
         )
 
-        // After explicit logout, no list is confirmed.
+        // Explicit logout after an in-process confirmed session keeps the
+        // confirmed origin available during teardown (for DELETE withdrawal),
+        // then returns `.unconfirmed` once logout finishes.
         _ = try await relaunched.logout()
+        XCTAssertEqual(observedDuringConfirmedLogout, .confirmed(expectedOrigin))
         XCTAssertEqual(
             relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .unconfirmed
+        )
+
+        // Explicit logout of an UNCONFIRMED cold-restored snapshot stays `.unconfirmed` throughout.
+        let defaults2 = makeDefaults()
+        let seedTransport = FakeMobileAuthTransport()
+        seedTransport.session = snapshot(accountID: "account-1")
+        let seeded = makeCoordinator(defaults: defaults2, transports: [seedTransport])
+        seeded.activateAccountSurface()
+        _ = try await seeded.bootstrap()
+        _ = try seeded.openInstance(id: "instance-1")
+
+        var observedDuringUnconfirmedLogout: DeviceListedOrigin?
+        var unconfirmedRef: MobileSessionCoordinator?
+        let unconfirmed = makeCoordinator(
+            defaults: defaults2,
+            transports: [FakeMobileAuthTransport(), FakeMobileAuthTransport()],
+            onHealthAccountEvent: { event in
+                if case .signedOut(explicit: true) = event {
+                    observedDuringUnconfirmedLogout = unconfirmedRef?.confirmedListedOrigin(
+                        accountID: "account-1", instanceID: "instance-1"
+                    )
+                }
+            }
+        )
+        unconfirmedRef = unconfirmed
+        XCTAssertNotNil(unconfirmed.restoreLastGoodSession())
+        _ = try await unconfirmed.logout()
+        XCTAssertEqual(observedDuringUnconfirmedLogout, .unconfirmed)
+        XCTAssertEqual(
+            unconfirmed.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
             .unconfirmed
         )
     }

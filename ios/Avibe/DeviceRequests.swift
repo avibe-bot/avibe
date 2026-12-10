@@ -581,8 +581,6 @@ final class DeviceRequestLoop {
     var polledInstanceID: String? { poll?.link.instanceID }
 
     func isStopped(_ instanceID: String) -> Bool { stopped[instanceID] != nil }
-    func stopReason(for instanceID: String) -> DeviceRequestStop? { stopped[instanceID]?.reason }
-    func isAddressChanged(_ instanceID: String) -> Bool { stopped[instanceID]?.reason == .addressChanged }
 
     private enum ListedOriginCheck {
         case matches
@@ -602,10 +600,22 @@ final class DeviceRequestLoop {
     }
 
     private func markAddressChanged(_ link: DeviceLinkUse, absent: Bool, fromReply: Bool = false) {
+        // Never let a superseded/retired link install a stop over a replacement.
+        guard links.isCurrentForConfirmation(link) else { return }
+        if poll?.link == link { fencePoll() }
+        // Preserve a 426 update-required stop for the same bearer so a later
+        // list confirmation cannot clear it.
+        if stopped[link.instanceID]?.bearer == link.bearer
+            && stopped[link.instanceID]?.reason == .updateRequired
+        {
+            log(fromReply
+                ? DeviceOriginGuardEvent.unlistedReplyStopped.logLine
+                : (absent ? DeviceOriginGuardEvent.instanceAbsent : DeviceOriginGuardEvent.originMismatch).logLine)
+            return
+        }
         let alreadyMarked = stopped[link.instanceID]?.bearer == link.bearer
             && stopped[link.instanceID]?.reason == .addressChanged
         stopped[link.instanceID] = (link.bearer, .addressChanged)
-        if poll?.link == link { fencePoll() }
         if fromReply {
             log(DeviceOriginGuardEvent.unlistedReplyStopped.logLine)
         } else if !alreadyMarked {
@@ -1525,6 +1535,8 @@ final class DeviceRequestLoop {
             )
             // Any answer (including untyped 401/410 or 200) after the address
             // stopped matching the confirmed list ends resending without backoff.
+            // Ignore late origin failures for links superseded while in flight.
+            guard links.isCurrentForConfirmation(link) else { return (nil, true, false) }
             switch verifyListedOrigin(for: link) {
             case .matches:
                 break
@@ -1542,6 +1554,7 @@ final class DeviceRequestLoop {
             }
             return (response, true, false)
         } catch {
+            guard links.isCurrentForConfirmation(link) else { return (nil, true, false) }
             switch verifyListedOrigin(for: link) {
             case .matches:
                 if !Task.isCancelled { backOff(link) }

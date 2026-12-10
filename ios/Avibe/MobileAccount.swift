@@ -758,6 +758,11 @@ final class MobileSessionCoordinator {
     private let onAuthenticatedAccount: @MainActor (String) -> Bool
     private let onHealthAccountEvent: @MainActor (HealthAccountEvent) -> Void
     private var healthAuthorizationAvailable = false
+    /// In-process confirmed origins captured at the start of an explicit
+    /// `logout()` only while the session was already confirmed by avibe.bot
+    /// (never from a disk-restored unconfirmed snapshot). Cleared as soon as
+    /// `logout()` finishes so post-logout state is strictly `.unconfirmed`.
+    private var logoutConfirmedOrigins: (accountID: String, origins: [String: String])?
 
     var healthAccountID: String? {
         guard healthAuthorizationAvailable, authoritativeTransition == nil else { return nil }
@@ -771,6 +776,10 @@ final class MobileSessionCoordinator {
     /// authoritative transition; returns `.confirmedAbsent` when another account
     /// is confirmed or this instance is not listed.
     func confirmedListedOrigin(accountID: String, instanceID: String) -> DeviceListedOrigin {
+        if case .resetting = phase, let confirmed = logoutConfirmedOrigins {
+            guard confirmed.accountID == accountID else { return .confirmedAbsent }
+            return confirmed.origins[instanceID].map(DeviceListedOrigin.confirmed) ?? .confirmedAbsent
+        }
         guard
             healthAuthorizationAvailable,
             authoritativeTransition == nil,
@@ -1801,10 +1810,29 @@ final class MobileSessionCoordinator {
         } else {
             borrowsCleanup = false
         }
+        // Capture in-process confirmed origins before resetting so explicit
+        // sign-out can withdraw device links from their confirmed listed
+        // origins without ever sending a credential for an unconfirmed snapshot.
+        let confirmedBeforeLogout: (accountID: String, origins: [String: String])? = {
+            guard healthAuthorizationAvailable, authoritativeTransition == nil, !snapshotIsUnconfirmed, let snapshot else {
+                return nil
+            }
+            var origins: [String: String] = [:]
+            for instance in snapshot.instances {
+                if let origin = WebOrigin(url: instance.url, requiresHTTPS: false) {
+                    origins[instance.id] = origin.serialized
+                }
+            }
+            return (snapshot.account.id, origins)
+        }()
         let resetToken = try beginReset()
+        logoutConfirmedOrigins = confirmedBeforeLogout
         healthAuthorizationAvailable = false
         onHealthAccountEvent(.signedOut(explicit: true))
-        defer { finishReset(resetToken) }
+        defer {
+            logoutConfirmedOrigins = nil
+            finishReset(resetToken)
+        }
         // Notify before the first await so the schedule slot loses authority
         // immediately. Its store retains pending durable revocation; a local
         // write failure must not keep the account snapshot authorized.

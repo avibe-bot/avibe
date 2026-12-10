@@ -450,7 +450,7 @@ enum DeviceChannelOrigin {
                 return nil
             }
             let port = url.port ?? (scheme == "https" ? 443 : 80)
-            guard port > 0 else { return nil }
+            guard (1...65535).contains(port) else { return nil }
             return (scheme, host, port)
         }
         guard let left = parts(a), let right = parts(b) else { return false }
@@ -849,6 +849,17 @@ final class DeviceLinkCoordinator {
         return DeviceChannelOrigin.sameOrigin(origin, listed)
     }
 
+    private func originRefusalEvent(accountID: String, instanceID: String, origin: String) -> DeviceOriginGuardEvent? {
+        switch listedOrigin(accountID, instanceID) {
+        case .confirmed(let listed):
+            return DeviceChannelOrigin.sameOrigin(origin, listed) ? nil : .originMismatch
+        case .confirmedAbsent:
+            return .instanceAbsent
+        case .unconfirmed:
+            return .listUnconfirmed
+        }
+    }
+
     func isMarkedV1(accountID: String, instanceID: String) -> Bool {
         marks.contains(accountID: accountID, instanceID: instanceID)
     }
@@ -1162,14 +1173,18 @@ final class DeviceLinkCoordinator {
         let route = route(origin)
         guard route != .unavailable else { return false }
         // Final synchronous @MainActor check immediately before `client.send`.
-        guard isOriginListed(accountID: accountID, instanceID: instanceID, origin: origin) else {
-            log(DeviceOriginGuardEvent.deleteRetiredLocally.logLine)
+        if let refusal = originRefusalEvent(accountID: accountID, instanceID: instanceID, origin: origin) {
+            log(refusal.logLine)
             return false
         }
         let response = try? await client.send(
             origin: origin, route: route, bearer: bearer, method: "DELETE", path: .link,
             body: ["code": code], timeout: Self.manifestSeconds
         )
+        guard isOriginListed(accountID: accountID, instanceID: instanceID, origin: origin) else {
+            log(DeviceOriginGuardEvent.unlistedReplyStopped.logLine)
+            return false
+        }
         return response?.closesAdmission ?? false
     }
 
