@@ -6,8 +6,10 @@ import { useApi } from './ApiContext';
 import { useToast } from './ToastContext';
 import type { ProjectDefaultAgent, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from './ApiContext';
 import {
+  WorkbenchProjectsActionsContext,
   WorkbenchProjectsContext,
   type ProjectSessionsState,
+  type WorkbenchProjectsActions,
   type WorkbenchProjectsTree,
 } from './WorkbenchProjectsContext';
 import { createdReconcileMinCount } from '../lib/sessionVisibilityEvents';
@@ -198,6 +200,11 @@ const REORDER_ACTIVITY_EVENTS = new Set([
   'show_event',
   'agent_activity',
 ]);
+// Coalesce bursty background `agent_activity` events per project before issuing
+// a listSessions reconcile, avoiding fenced retry storms when multiple agents
+// produce output concurrently while still bounding worst-case staleness.
+const AGENT_ACTIVITY_RECONCILE_DEBOUNCE_MS = 450;
+const AGENT_ACTIVITY_RECONCILE_MAX_WAIT_MS = 1_500;
 
 // Single source of truth for the workbench projects/sessions tree. The desktop
 // WorkbenchSidebar (always mounted) and the mobile ProjectsPage (route) both
@@ -222,6 +229,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [isReorderingProjects, setIsReorderingProjects] = useState(false);
   const pendingProjectOrderRef = useRef<string[] | null>(null);
+  const agentActivityReconcileTimersRef = useRef<
+    Map<string, { timer: ReturnType<typeof setTimeout>; firstAt: number }>
+  >(new Map());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [sessions, setSessions] = useState<Record<string, ProjectSessionsState>>({});
   const [creating, setCreating] = useState<Set<string>>(new Set());
@@ -667,7 +677,26 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   // revoked rows on the way back. Dropping it returns this provider to exactly
   // its pre-mount state — which is what every document that never read the tree
   // already has — so the next activation bootstraps as a fresh load.
+  const clearAgentActivityReconcileTimer = useCallback((projectId?: string) => {
+    const timers = agentActivityReconcileTimersRef.current;
+    if (projectId !== undefined) {
+      const entry = timers.get(projectId);
+      if (entry) {
+        clearTimeout(entry.timer);
+        timers.delete(projectId);
+      }
+      return;
+    }
+    for (const entry of timers.values()) {
+      clearTimeout(entry.timer);
+    }
+    timers.clear();
+  }, []);
+
+  useEffect(() => () => clearAgentActivityReconcileTimer(), [clearAgentActivityReconcileTimer]);
+
   const discardAuthorizedTree = useCallback(() => {
+    clearAgentActivityReconcileTimer();
     // Fence the reads already in flight first: a response that left the server
     // before the change must not repopulate the cache we are dropping.
     const cachedProjectIds = new Set([
@@ -875,6 +904,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       // mid-read accepts its mutation first (``acceptSessionMutation`` fences
       // ``project:<id>``), so the read in flight is already stale and its own tail
       // re-enters. A second record of that decision would be a second owner.
+      clearAgentActivityReconcileTimer(projectId);
       if (inFlightRef.current.has(projectId)) {
         queueReconcile(projectId, opts?.minCount ?? 0);
         return;
@@ -897,10 +927,14 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
             // Both loops pass through here: the next page of this window, and the
             // fresh read the outer retry starts after a mutation refused this one.
             if (!canIssueRead('revalidation', projectId)) return;
+            const pageLimit = Math.min(
+              RECONNECT_SESSIONS_PAGE_SIZE,
+              Math.max(SESSIONS_PAGE_SIZE, targetCount - acc.length),
+            );
             const res = await api.listSessions({
               projectId,
               status: 'active',
-              limit: SESSIONS_PAGE_SIZE,
+              limit: pageLimit,
               beforeId: before,
               cache: false,
             });
@@ -946,10 +980,29 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         queueReconcile(projectId, targetCount);
       }
     },
-    [acceptProjectRows, api, canIssueRead, projectIsInTree, queueReconcile, settlePendingReconcile, windowTarget],
+    [acceptProjectRows, api, canIssueRead, clearAgentActivityReconcileTimer, projectIsInTree, queueReconcile, settlePendingReconcile, windowTarget],
+  );
+
+  const scheduleAgentActivityReconcile = useCallback(
+    (projectId: string) => {
+      const timers = agentActivityReconcileTimersRef.current;
+      const now = Date.now();
+      const existing = timers.get(projectId);
+      const firstAt = existing?.firstAt ?? now;
+      if (existing) clearTimeout(existing.timer);
+      const remainingMax = Math.max(0, AGENT_ACTIVITY_RECONCILE_MAX_WAIT_MS - (now - firstAt));
+      const delay = Math.min(AGENT_ACTIVITY_RECONCILE_DEBOUNCE_MS, remainingMax);
+      const timer = setTimeout(() => {
+        timers.delete(projectId);
+        void reconcileSessions(projectId, { minCount: 0 });
+      }, delay);
+      timers.set(projectId, { timer, firstAt });
+    },
+    [reconcileSessions],
   );
 
   const reconcileProjectTree = useCallback(async function reconcileProjectTree() {
+    clearAgentActivityReconcileTimer();
     // Revalidation: dropped while nothing reads the tree (see ``reconcileSessions``).
     // Also a loop — one bootstrap per window-size group — so the question is asked
     // before each of them rather than once on the way in.
@@ -1450,6 +1503,10 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         // session, never marked) keeps the original minCount 1 — otherwise repeated
         // local create/fork, which already prepend the row before this event fires,
         // would inflate the window by one each time (Codex r3). See createdReconcileMinCount.
+        if (data.event === 'agent_activity') {
+          scheduleAgentActivityReconcile(projectId);
+          return;
+        }
         const loaded = sessionsRef.current[projectId]?.sessions?.length ?? 0;
         const minCount =
           data.event === 'created' ? createdReconcileMinCount(!!data.restored, loaded) : 0;
@@ -1484,6 +1541,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     reconcileProjectTree,
     reconcileSessions,
     refreshCachedSessionRow,
+    scheduleAgentActivityReconcile,
   ]);
 
   const toggleExpanded = useCallback(
@@ -1515,6 +1573,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   // rather than to the empty state, which is the live answer's to show.
   const dropProject = useCallback(
     (projectId: string) => {
+      clearAgentActivityReconcileTimer(projectId);
       acceptProjectsMutation();
       acceptSessionMutation(projectId);
       forgetProjectSessions(projectId);
@@ -1533,7 +1592,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         return next;
       });
     },
-    [acceptProjectsMutation, acceptSessionMutation, commitProjects],
+    [acceptProjectsMutation, acceptSessionMutation, clearAgentActivityReconcileTimer, commitProjects],
   );
 
   const createSessionForProject = useCallback(
@@ -1958,20 +2017,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   // treats the list as loaded waits for a live one.
   const projectsLoaded = projects !== null && !snapshotOnScreen;
 
-  const value = useMemo<WorkbenchProjectsTree>(
+  const actionsValue = useMemo<WorkbenchProjectsActions>(
     () => ({
-      projects,
-      projectsLoaded,
-      projectsError,
-      refreshProjects: fetchProjects,
-      activate,
-      sessionsOf,
-      expanded,
-      isExpanded,
-      toggleExpanded,
-      loadMore,
-      reloadSessions,
-      creatingSession,
       createSessionForProject,
       forkSession,
       renameProject,
@@ -1987,18 +2034,6 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       createProject,
     }),
     [
-      projects,
-      projectsLoaded,
-      projectsError,
-      fetchProjects,
-      activate,
-      sessionsOf,
-      expanded,
-      isExpanded,
-      toggleExpanded,
-      loadMore,
-      reloadSessions,
-      creatingSession,
       createSessionForProject,
       forkSession,
       renameProject,
@@ -2015,5 +2050,42 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     ],
   );
 
-  return <WorkbenchProjectsContext.Provider value={value}>{children}</WorkbenchProjectsContext.Provider>;
+  const value = useMemo<WorkbenchProjectsTree>(
+    () => ({
+      projects,
+      projectsLoaded,
+      projectsError,
+      refreshProjects: fetchProjects,
+      activate,
+      sessionsOf,
+      expanded,
+      isExpanded,
+      toggleExpanded,
+      loadMore,
+      reloadSessions,
+      creatingSession,
+      ...actionsValue,
+    }),
+    [
+      projects,
+      projectsLoaded,
+      projectsError,
+      fetchProjects,
+      activate,
+      sessionsOf,
+      expanded,
+      isExpanded,
+      toggleExpanded,
+      loadMore,
+      reloadSessions,
+      creatingSession,
+      actionsValue,
+    ],
+  );
+
+  return (
+    <WorkbenchProjectsActionsContext.Provider value={actionsValue}>
+      <WorkbenchProjectsContext.Provider value={value}>{children}</WorkbenchProjectsContext.Provider>
+    </WorkbenchProjectsActionsContext.Provider>
+  );
 };

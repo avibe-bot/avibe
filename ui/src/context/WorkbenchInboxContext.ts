@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect } from 'react';
+import { createContext, use, useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react';
 
 import type { InboxSession } from './ApiContext';
 import type { UnreadByCategory } from '../lib/notificationPreferences';
@@ -61,7 +61,242 @@ export interface InboxState {
  *  (the Unread tab, which shows nothing else). */
 export type InboxLoadMoreGoal = 'any' | 'unread';
 
+/** Write / lifecycle callbacks for the Inbox — stable references that do not
+ *  change on unread or feed updates. */
+export interface WorkbenchInboxActions {
+  refresh: () => Promise<void>;
+  loadMore: (goal?: InboxLoadMoreGoal) => Promise<void>;
+  markRead: (sessionId: string, untilMessageId?: string) => Promise<boolean>;
+  activateFeed: () => () => void;
+}
+
+/** Aggregate badge counts + stable actions (excludes `inboxSessions`,
+ *  `unreadBySession`, pagination cursors, and loading flags). */
+export interface WorkbenchInboxBadge extends WorkbenchInboxActions {
+  unreadLoaded?: boolean;
+  totalUnread: number;
+  unreadSessions: number;
+  unreadByCategory: UnreadByCategory;
+  badgeTotal: number;
+}
+
 export const WorkbenchInboxContext = createContext<InboxState | undefined>(undefined);
+export const WorkbenchInboxFeedContext = createContext<InboxState | undefined>(undefined);
+export const WorkbenchInboxActionsContext = createContext<WorkbenchInboxActions | undefined>(undefined);
+export const WorkbenchInboxBadgeContext = createContext<WorkbenchInboxBadge | undefined>(undefined);
+
+export interface WorkbenchInboxTrackedStore {
+  getSnapshot: () => InboxState;
+  subscribe: (listener: () => void) => () => void;
+  getSessionUnread: (sessionId: string) => number;
+  subscribeSessionUnread: (sessionId: string, listener: () => void) => () => void;
+  update: (next: InboxState) => void;
+}
+
+const INITIAL_INBOX_STATE: InboxState = {
+  inboxSessions: [],
+  unreadBySession: {},
+  unreadLoaded: false,
+  totalUnread: 0,
+  unreadSessions: 0,
+  unreadByCategory: { bot: 0, session: 0 },
+  badgeTotal: 0,
+  nextCursor: null,
+  feedStatus: 'pending',
+  loading: false,
+  loadingMore: false,
+  refresh: async () => undefined,
+  loadMore: async () => undefined,
+  markRead: async () => false,
+  activateFeed: () => () => undefined,
+};
+
+export function createWorkbenchInboxTrackedStore(
+  initial: InboxState = INITIAL_INBOX_STATE,
+): WorkbenchInboxTrackedStore {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  const sessionUnreadListeners = new Map<string, Set<() => void>>();
+
+  return {
+    getSnapshot: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSessionUnread: (sessionId) => current.unreadBySession[sessionId] ?? 0,
+    subscribeSessionUnread: (sessionId, listener) => {
+      let set = sessionUnreadListeners.get(sessionId);
+      if (!set) {
+        set = new Set();
+        sessionUnreadListeners.set(sessionId, set);
+      }
+      set.add(listener);
+      return () => {
+        const currentSet = sessionUnreadListeners.get(sessionId);
+        if (!currentSet) return;
+        currentSet.delete(listener);
+        if (currentSet.size === 0) sessionUnreadListeners.delete(sessionId);
+      };
+    },
+    update: (next) => {
+      const prev = current;
+      if (Object.is(prev, next)) return;
+      current = next;
+      for (const listener of Array.from(listeners)) {
+        listener();
+      }
+      if (prev.unreadBySession !== next.unreadBySession && sessionUnreadListeners.size > 0) {
+        for (const [sessionId, set] of Array.from(sessionUnreadListeners.entries())) {
+          const prevCount = prev.unreadBySession[sessionId] ?? 0;
+          const nextCount = next.unreadBySession[sessionId] ?? 0;
+          if (prevCount !== nextCount) {
+            for (const listener of Array.from(set)) {
+              listener();
+            }
+          }
+        }
+      }
+    },
+  };
+}
+
+export const WorkbenchInboxStoreContext = createContext<WorkbenchInboxTrackedStore | null>(null);
+
+interface TrackedInboxReader {
+  store: WorkbenchInboxTrackedStore;
+  subscribe: (onStoreChange: () => void) => () => void;
+  getVersion: () => number;
+  proxyForVersion: (version: number) => InboxState;
+}
+
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ZERO_VERSION = () => 0;
+
+function createTrackedInboxReader(store: WorkbenchInboxTrackedStore): TrackedInboxReader {
+  const accessed = new Map<PropertyKey, unknown>();
+  let lastChecked = store.getSnapshot();
+  let version = 0;
+  let cachedVersion = -1;
+  let cachedProxy: InboxState | null = null;
+
+  const getVersion = (): number => {
+    const latest = store.getSnapshot();
+    if (!Object.is(lastChecked, latest)) {
+      lastChecked = latest;
+      for (const [key, prevVal] of accessed) {
+        if (!Object.is(prevVal, Reflect.get(latest, key))) {
+          version += 1;
+          break;
+        }
+      }
+    }
+    return version;
+  };
+
+  const subscribe = (onStoreChange: () => void): (() => void) =>
+    store.subscribe(() => {
+      const before = version;
+      if (getVersion() !== before) {
+        onStoreChange();
+      }
+    });
+
+  const proxyForVersion = (targetVersion: number): InboxState => {
+    if (cachedProxy !== null && cachedVersion === targetVersion) {
+      return cachedProxy;
+    }
+    cachedVersion = targetVersion;
+    cachedProxy = new Proxy(store.getSnapshot(), {
+      get(_target, prop, receiver) {
+        const live = store.getSnapshot();
+        const val = Reflect.get(live, prop, receiver);
+        accessed.set(prop, val);
+        return val;
+      },
+      has(_target, prop) {
+        return Reflect.has(store.getSnapshot(), prop);
+      },
+      ownKeys() {
+        return Reflect.ownKeys(store.getSnapshot());
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        return Reflect.getOwnPropertyDescriptor(store.getSnapshot(), prop);
+      },
+    });
+    return cachedProxy;
+  };
+
+  return { store, subscribe, getVersion, proxyForVersion };
+}
+
+function useTrackedInboxStore(store: WorkbenchInboxTrackedStore | null): InboxState | null {
+  const [reader, setReader] = useState<TrackedInboxReader | null>(() =>
+    store ? createTrackedInboxReader(store) : null,
+  );
+  const activeReader =
+    store === null
+      ? null
+      : reader && reader.store === store
+        ? reader
+        : createTrackedInboxReader(store);
+  if (activeReader !== reader) {
+    setReader(activeReader);
+  }
+  const version = useSyncExternalStore(
+    activeReader ? activeReader.subscribe : NOOP_SUBSCRIBE,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+  );
+  return activeReader ? activeReader.proxyForVersion(version) : null;
+}
+
+/** Read only the stable Inbox actions without subscribing to unread or feed updates. */
+export const useWorkbenchInboxActions = (): WorkbenchInboxActions => {
+  const actions = useContext(WorkbenchInboxActionsContext);
+  if (actions) return actions;
+  const fallback = use(WorkbenchInboxContext);
+  if (fallback === undefined) {
+    throw new Error('useWorkbenchInboxActions must be used inside <WorkbenchInboxProvider>');
+  }
+  return fallback;
+};
+
+/** Read only aggregate Inbox badge counts and stable actions without subscribing
+ *  to `inboxSessions`, `unreadBySession`, pagination cursors, or loading flags. */
+export const useWorkbenchInboxBadge = (): WorkbenchInboxBadge => {
+  const badge = useContext(WorkbenchInboxBadgeContext);
+  if (badge) return badge;
+  const fallback = use(WorkbenchInboxContext);
+  if (fallback === undefined) {
+    throw new Error('useWorkbenchInboxBadge must be used inside <WorkbenchInboxProvider>');
+  }
+  return fallback;
+};
+
+/** Subscribe to a single session's unread count without re-rendering on other
+ *  sessions' unread or feed updates. */
+export const useSessionUnreadCount = (sessionId: string | null | undefined): number => {
+  const store = useContext(WorkbenchInboxStoreContext);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!store || !sessionId) return () => undefined;
+      return store.subscribeSessionUnread(sessionId, onStoreChange);
+    },
+    [store, sessionId],
+  );
+  const getSnapshot = useCallback(
+    () => (store && sessionId ? store.getSessionUnread(sessionId) : 0),
+    [store, sessionId],
+  );
+  const count = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  if (store) return count;
+  const fallback = use(WorkbenchInboxContext);
+  if (!fallback || !sessionId) return 0;
+  return fallback.unreadBySession[sessionId] ?? 0;
+};
 
 /** Read the shared Inbox state.
  *
@@ -69,17 +304,25 @@ export const WorkbenchInboxContext = createContext<InboxState | undefined>(undef
  *  a session's own dot) and never renders ``inboxSessions``. That is what keeps
  *  the 30-row page off routes that show no feed; declaring what you read, rather
  *  than which route you are on, is what keeps the rule true for a route added
- *  later. */
+ *  later.
+ *
+ *  Inside `<WorkbenchInboxProvider>`, property reads are tracked so consumers
+ *  such as `AppShell` (`{ totalUnread }`) do not re-render on unrelated
+ *  `inboxSessions` or per-session unread churn. */
 export const useWorkbenchInbox = (options?: { feed?: boolean }): InboxState => {
-  const ctx = useContext(WorkbenchInboxContext);
+  const store = useContext(WorkbenchInboxStoreContext);
+  const actions = useContext(WorkbenchInboxActionsContext);
+  const tracked = useTrackedInboxStore(store);
+  const fallback = tracked ? undefined : use(WorkbenchInboxContext);
   const feed = options?.feed ?? true;
-  const activateFeed = ctx?.activateFeed;
+  const activateFeed = actions?.activateFeed ?? fallback?.activateFeed;
   useEffect(() => {
     if (!feed || !activateFeed) return;
     return activateFeed();
   }, [activateFeed, feed]);
-  if (ctx === undefined) {
+  if (tracked) return tracked;
+  if (fallback === undefined) {
     throw new Error('useWorkbenchInbox must be used inside <WorkbenchInboxProvider>');
   }
-  return ctx;
+  return fallback;
 };

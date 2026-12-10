@@ -3541,9 +3541,16 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     invalidateInFlightGets((path) => predicate(path));
   };
 
-  const clearSessionReadCache = (sessionId: string) => {
+  const clearSessionReadCache = (sessionId: string, scope: 'session' | 'all' = 'all') => {
     const encoded = encodeURIComponent(sessionId);
     const sessionPrefix = `/api/sessions/${encoded}`;
+    if (scope === 'session') {
+      clearReadCacheMatching((path) =>
+        path === sessionPrefix ||
+        path.startsWith(`${sessionPrefix}/`),
+      );
+      return;
+    }
     clearReadCacheMatching((path) =>
       path === sessionPrefix ||
       path.startsWith(`${sessionPrefix}/`) ||
@@ -4339,7 +4346,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     source.addEventListener('message.updated', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<WorkbenchMessage>(e.data);
       if (!envelope?.data.session_id) return;
-      clearSessionReadCache(envelope.data.session_id);
+      clearSessionReadCache(envelope.data.session_id, 'session');
       void recordLocalStoreStreamRow(envelope.data);
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
@@ -4392,7 +4399,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     source.addEventListener('turn.start', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<{ session_id: string }>(e.data);
       if (!envelope) return;
-      clearSessionReadCache(envelope.data.session_id);
+      clearSessionReadCache(envelope.data.session_id, 'session');
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onTurnStart?.(envelope.data);
@@ -4401,7 +4408,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     source.addEventListener('turn.end', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<{ session_id: string }>(e.data);
       if (!envelope) return;
-      clearSessionReadCache(envelope.data.session_id);
+      clearSessionReadCache(envelope.data.session_id, 'session');
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onTurnEnd?.(envelope.data);
@@ -4413,7 +4420,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         agent_status: 'idle' | 'running' | 'failed';
       }>(e.data);
       if (!envelope) return;
-      clearSessionReadCache(envelope.data.session_id);
+      clearSessionReadCache(envelope.data.session_id, 'session');
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onSessionStatus?.(envelope.data);
@@ -4422,7 +4429,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     source.addEventListener('queue.updated', (e: MessageEvent) => {
       const envelope = parseWorkbenchEnvelope<{ session_id: string }>(e.data);
       if (!envelope) return;
-      clearSessionReadCache(envelope.data.session_id);
+      clearSessionReadCache(envelope.data.session_id, 'session');
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onQueueUpdated?.(envelope.data);
@@ -6477,13 +6484,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           handlers.onConnectionState?.(eventConnectionStateRef.current);
         }
       });
-      if (workbenchEventHandshake()) {
-        queueMicrotask(() => {
-          if (eventHandlersRef.current.has(handlers) && workbenchEventHandshake()) {
-            handlers.onConnected?.();
-          }
-        });
-      }
+      // Do NOT synthesize an immediate `onConnected` replay when attaching to an
+      // already-live stream: `onConnected` signals a stream gap / reconnect, and
+      // every subscriber already runs its own initial HTTP read after mounting
+      // while the stream is already subscribed (zero pre-subscription gap).
       if (eventControllerLegRef.current === 'connected') {
         queueMicrotask(() => {
           if (eventHandlersRef.current.has(handlers)) {

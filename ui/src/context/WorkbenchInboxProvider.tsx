@@ -4,10 +4,17 @@ import type { ReactNode } from 'react';
 import { INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
 import type { InboxSession } from './ApiContext';
 import {
+  WorkbenchInboxActionsContext,
+  WorkbenchInboxBadgeContext,
   WorkbenchInboxContext,
+  WorkbenchInboxFeedContext,
+  WorkbenchInboxStoreContext,
+  createWorkbenchInboxTrackedStore,
   type InboxFeedStatus,
   type InboxLoadMoreGoal,
   type InboxState,
+  type WorkbenchInboxActions,
+  type WorkbenchInboxBadge,
 } from './WorkbenchInboxContext';
 import { useNotificationPreferences } from './NotificationPreferencesContext';
 import { useBotRoster } from './BotRosterContext';
@@ -40,6 +47,17 @@ const INBOX_SNAPSHOT_SCHEMA = 1;
 const INBOX_SNAPSHOT_WRITE_DELAY_MS = 1000;
 
 type InboxSnapshot = { sessions: InboxSession[]; unread: Record<string, number> };
+
+function sameUnreadMap(a: Record<string, number>, b: Record<string, number>): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key] || !Object.prototype.hasOwnProperty.call(b, key)) return false;
+  }
+  return true;
+}
 
 const parseInboxSnapshot = (value: unknown): InboxSnapshot | null => {
   if (!value || typeof value !== 'object') return null;
@@ -112,6 +130,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     useConsumerActivation();
   const [inboxSessions, setInboxSessions] = useState<InboxSession[]>([]);
   const [unreadBySession, setUnreadBySession] = useState<Record<string, number>>({});
+  // Bumped on every authoritative whole-account unread map so the PWA/native badge
+  // effect still reasserts the icon badge even when the counts are unchanged.
+  const [unreadReassertEpoch, setUnreadReassertEpoch] = useState(0);
   // What ``markRead`` clears, read where it is called. A layout effect, so the
   // count a child's passive effect or a click sees is already the rendered one.
   const unreadBySessionRef = useRef(unreadBySession);
@@ -434,7 +455,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     wholeUnreadAppliedRef.current = true;
     // Rows go down only with counts the server reported, never with a clear a write still owes.
     lowerRowCounts((sessionId) => map[sessionId] ?? 0);
-    setUnreadBySession(withPendingReads(map));
+    const nextMap = withPendingReads(map);
+    setUnreadBySession((prev) => (sameUnreadMap(prev, nextMap) ? prev : nextMap));
+    setUnreadReassertEpoch((epoch) => epoch + 1);
     setUnreadLoaded(true);
     wholeUnreadOwedRef.current = false;
   }, [lowerRowCounts, withPendingReads]);
@@ -1310,9 +1333,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // the better number.
   const { preferences, loaded: preferencesLoaded } = useNotificationPreferences();
   const { roster } = useBotRoster();
+  const unreadSplit = splitUnread(unreadBySession, roster.sessionIds);
   const unreadByCategory = useMemo(
-    () => splitUnread(unreadBySession, roster.sessionIds),
-    [unreadBySession, roster.sessionIds],
+    () => ({ bot: unreadSplit.bot, session: unreadSplit.session }),
+    [unreadSplit.bot, unreadSplit.session],
   );
   const badgeTotal = useMemo(() => loudUnread(unreadByCategory, preferences), [unreadByCategory, preferences]);
   const badgeKnown = unreadLoaded && preferencesLoaded && roster.known;
@@ -1354,7 +1378,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     } catch {
       // The direct badge write above still works without a controlling worker.
     }
-  }, [unreadBySession, badgeTotal, badgeKnown]);
+  }, [unreadReassertEpoch, unreadBySession, badgeTotal, badgeKnown]);
 
   // A worker can finish a background badge write after this page's last
   // unread update. Revalidate on its completion signal and whenever the page
@@ -1388,6 +1412,28 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     syncFaviconBadge(badgeTotal);
   }, [badgeTotal, badgeKnown]);
 
+  const actionsValue = useMemo<WorkbenchInboxActions>(
+    () => ({
+      refresh,
+      loadMore,
+      markRead,
+      activateFeed,
+    }),
+    [activateFeed, loadMore, markRead, refresh],
+  );
+
+  const badgeValue = useMemo<WorkbenchInboxBadge>(
+    () => ({
+      unreadLoaded,
+      totalUnread,
+      unreadSessions,
+      unreadByCategory,
+      badgeTotal,
+      ...actionsValue,
+    }),
+    [actionsValue, badgeTotal, totalUnread, unreadByCategory, unreadLoaded, unreadSessions],
+  );
+
   const value = useMemo<InboxState>(
     () => ({
       inboxSessions,
@@ -1401,13 +1447,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       feedStatus,
       loading,
       loadingMore,
-      refresh,
-      loadMore,
-      markRead,
-      activateFeed,
+      ...actionsValue,
     }),
     [
-      activateFeed,
+      actionsValue,
       inboxSessions,
       unreadBySession,
       unreadLoaded,
@@ -1419,11 +1462,23 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       feedStatus,
       loading,
       loadingMore,
-      refresh,
-      loadMore,
-      markRead,
     ],
   );
 
-  return <WorkbenchInboxContext.Provider value={value}>{children}</WorkbenchInboxContext.Provider>;
+  const [store] = useState(() => createWorkbenchInboxTrackedStore());
+  useLayoutEffect(() => {
+    store.update(value);
+  }, [store, value]);
+
+  return (
+    <WorkbenchInboxStoreContext.Provider value={store}>
+      <WorkbenchInboxActionsContext.Provider value={actionsValue}>
+        <WorkbenchInboxBadgeContext.Provider value={badgeValue}>
+          <WorkbenchInboxFeedContext.Provider value={value}>
+            <WorkbenchInboxContext.Provider value={value}>{children}</WorkbenchInboxContext.Provider>
+          </WorkbenchInboxFeedContext.Provider>
+        </WorkbenchInboxBadgeContext.Provider>
+      </WorkbenchInboxActionsContext.Provider>
+    </WorkbenchInboxStoreContext.Provider>
+  );
 };

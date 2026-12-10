@@ -1,13 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { ApiError, useApi } from './ApiContext';
-import { BotsContext, type BotProfileRequest, type BotRuntimeStatus, type BotsState } from './BotsContext';
+import {
+  BotsContext,
+  BotsStoreContext,
+  BotStatusContext,
+  createBotsTrackedStore,
+  type BotProfileRequest,
+  type BotRuntimeStatus,
+  type BotsState,
+} from './BotsContext';
 import { UNKNOWN_BOT_ROSTER, useBotRoster } from './BotRosterContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
 import { botDisplayName, botLimitReached, keepBotOrder, type Bot, type BotLimit } from '../lib/bots';
 import { setVoiceVocabulary } from '../lib/voiceVocabulary';
+
+const EMPTY_STATUS_BY_SESSION: Record<string, BotRuntimeStatus> = {};
 
 /** Owns the readable Bot roster (`GET /api/bots`) and each Bot Session's running state
  *  for everyone who can read the instance, plus owner-only management state (limit,
@@ -262,9 +272,8 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
   // The Owner sees Bots from first paint; a non-owner waits for GET /api/bots to confirm
   // the backend serves non-owner Bots (so a 403 on an older server degrades cleanly).
   const enabled = canManage || (canRead && roster.listed && !roster.denied);
-  const value = useMemo<BotsState>(() => {
+  const rosterValue = useMemo<Omit<BotsState, 'statusBySession'>>(() => {
     const bots = !enabled ? [] : roster.heldOrder ? keepBotOrder(roster.rawBots, roster.heldOrder) : roster.rawBots;
-    const statusBySession = enabled ? roster.statuses : {};
     const limit = canManage ? roster.ownerLimit : null;
     const bySession = new Map(bots.map((bot) => [bot.session_id, bot]));
     const byAgent = new Map(
@@ -282,7 +291,6 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       mainBot: bots.find((bot) => bot.builtin) ?? null,
       limit,
       atLimit: canManage ? botLimitReached(limit) : false,
-      statusBySession,
       botForSession: (sessionId) => (sessionId ? bySession.get(sessionId) : undefined),
       botForAgent: (agentName) => (agentName ? byAgent.get(agentName) : undefined),
       botForHandle: (handle) => (handle ? byHandle.get(handle) : undefined),
@@ -303,7 +311,6 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     roster.ownerLimit,
     roster.loaded,
     roster.listed,
-    roster.statuses,
     roster.holdOrder,
     mainDefault,
     management.afterWrite,
@@ -313,6 +320,24 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     management.closeProfile,
   ]);
 
+  const statusBySession = useMemo(
+    () => (enabled ? roster.statuses : EMPTY_STATUS_BY_SESSION),
+    [enabled, roster.statuses],
+  );
+
+  const value = useMemo<BotsState>(
+    () => ({
+      ...rosterValue,
+      statusBySession,
+    }),
+    [rosterValue, statusBySession],
+  );
+
+  const [store] = useState(() => createBotsTrackedStore(value));
+  useLayoutEffect(() => {
+    store.update(value);
+  }, [store, value]);
+
   // The Inbox above the router splits its counts by this list (BotRosterContext).
   // A reader who cannot read the instance, or whose non-owner roster request was
   // refused (403 on an older server), has no Bots to wait for; otherwise the roster
@@ -320,8 +345,8 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
   const { publish } = useBotRoster();
   const rosterKnown = !canRead || roster.listed || (!canManage && roster.denied);
   useEffect(() => {
-    publish({ known: rosterKnown, sessionIds: new Set(value.bots.map((bot) => bot.session_id)) });
-  }, [publish, rosterKnown, value.bots]);
+    publish({ known: rosterKnown, sessionIds: new Set(rosterValue.bots.map((bot) => bot.session_id)) });
+  }, [publish, rosterKnown, rosterValue.bots]);
   // Signing out unmounts this provider; the next reader's list is not known yet.
   useEffect(() => () => publish(UNKNOWN_BOT_ROSTER), [publish]);
 
@@ -332,10 +357,16 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       setVoiceVocabulary([]);
       return;
     }
-    const names = [...value.bots].sort((a, b) => Number(b.builtin) - Number(a.builtin)).map(value.displayName);
+    const names = [...rosterValue.bots].sort((a, b) => Number(b.builtin) - Number(a.builtin)).map(rosterValue.displayName);
     setVoiceVocabulary(names);
-  }, [canChat, value]);
+  }, [canChat, rosterValue.bots, rosterValue.displayName]);
   useEffect(() => () => setVoiceVocabulary([]), []);
 
-  return <BotsContext.Provider value={value}>{children}</BotsContext.Provider>;
+  return (
+    <BotsStoreContext.Provider value={store}>
+      <BotStatusContext.Provider value={statusBySession}>
+        <BotsContext.Provider value={value}>{children}</BotsContext.Provider>
+      </BotStatusContext.Provider>
+    </BotsStoreContext.Provider>
+  );
 };

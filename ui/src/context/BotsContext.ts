@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect } from 'react';
+import { createContext, use, useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react';
 
 import type { Bot, BotLimit } from '../lib/bots';
 
@@ -86,10 +86,194 @@ const EMPTY: BotsState = {
 
 export const BotsContext = createContext<BotsState>(EMPTY);
 
+export const BotStatusContext = createContext<Record<string, BotRuntimeStatus> | null>(null);
+
+export interface BotsTrackedStore {
+  getSnapshot: () => BotsState;
+  subscribe: (listener: () => void) => () => void;
+  getSessionStatus: (sessionId: string) => BotRuntimeStatus | undefined;
+  subscribeSessionStatus: (sessionId: string, listener: () => void) => () => void;
+  update: (next: BotsState) => void;
+}
+
+export function createBotsTrackedStore(initial: BotsState): BotsTrackedStore {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  const sessionListeners = new Map<string, Set<() => void>>();
+
+  return {
+    getSnapshot: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSessionStatus: (sessionId) => current.statusBySession[sessionId],
+    subscribeSessionStatus: (sessionId, listener) => {
+      let set = sessionListeners.get(sessionId);
+      if (!set) {
+        set = new Set();
+        sessionListeners.set(sessionId, set);
+      }
+      set.add(listener);
+      return () => {
+        const currentSet = sessionListeners.get(sessionId);
+        if (!currentSet) return;
+        currentSet.delete(listener);
+        if (currentSet.size === 0) sessionListeners.delete(sessionId);
+      };
+    },
+    update: (next) => {
+      const prev = current;
+      if (Object.is(prev, next)) return;
+      current = next;
+      for (const listener of Array.from(listeners)) {
+        listener();
+      }
+      if (prev.statusBySession !== next.statusBySession && sessionListeners.size > 0) {
+        for (const [sessionId, set] of Array.from(sessionListeners.entries())) {
+          if (prev.statusBySession[sessionId] !== next.statusBySession[sessionId]) {
+            for (const listener of Array.from(set)) {
+              listener();
+            }
+          }
+        }
+      }
+    },
+  };
+}
+
+export const BotsStoreContext = createContext<BotsTrackedStore | null>(null);
+
+interface TrackedBotsReader {
+  store: BotsTrackedStore;
+  subscribe: (onStoreChange: () => void) => () => void;
+  getVersion: () => number;
+  proxyForVersion: (version: number) => BotsState;
+}
+
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ZERO_VERSION = () => 0;
+
+function createTrackedBotsReader(store: BotsTrackedStore): TrackedBotsReader {
+  const accessed = new Map<PropertyKey, unknown>();
+  let lastChecked = store.getSnapshot();
+  let version = 0;
+  let cachedVersion = -1;
+  let cachedProxy: BotsState | null = null;
+
+  const getVersion = (): number => {
+    const latest = store.getSnapshot();
+    if (!Object.is(lastChecked, latest)) {
+      lastChecked = latest;
+      for (const [key, prevVal] of accessed) {
+        if (!Object.is(prevVal, Reflect.get(latest, key))) {
+          version += 1;
+          break;
+        }
+      }
+    }
+    return version;
+  };
+
+  const subscribe = (onStoreChange: () => void): (() => void) =>
+    store.subscribe(() => {
+      const before = version;
+      if (getVersion() !== before) {
+        onStoreChange();
+      }
+    });
+
+  const proxyForVersion = (targetVersion: number): BotsState => {
+    if (cachedProxy !== null && cachedVersion === targetVersion) {
+      return cachedProxy;
+    }
+    cachedVersion = targetVersion;
+    cachedProxy = new Proxy(store.getSnapshot(), {
+      get(_target, prop, receiver) {
+        const live = store.getSnapshot();
+        const val = Reflect.get(live, prop, receiver);
+        accessed.set(prop, val);
+        return val;
+      },
+      has(_target, prop) {
+        return Reflect.has(store.getSnapshot(), prop);
+      },
+      ownKeys() {
+        return Reflect.ownKeys(store.getSnapshot());
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        return Reflect.getOwnPropertyDescriptor(store.getSnapshot(), prop);
+      },
+    });
+    return cachedProxy;
+  };
+
+  return { store, subscribe, getVersion, proxyForVersion };
+}
+
+function useTrackedBotsStore(store: BotsTrackedStore | null): BotsState | null {
+  const [reader, setReader] = useState<TrackedBotsReader | null>(() =>
+    store ? createTrackedBotsReader(store) : null,
+  );
+  const activeReader =
+    store === null
+      ? null
+      : reader && reader.store === store
+        ? reader
+        : createTrackedBotsReader(store);
+  if (activeReader !== reader) {
+    setReader(activeReader);
+  }
+  const version = useSyncExternalStore(
+    activeReader ? activeReader.subscribe : NOOP_SUBSCRIBE,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+  );
+  return activeReader ? activeReader.proxyForVersion(version) : null;
+}
+
 /** The instance's visible Bots. Outside a `BotsProvider` (a Show Page, a test harness) this is
  *  the empty state, so a surface that merely decorates with Bot identity — a
- *  mention chip, an Inbox row — degrades to its plain rendering. */
-export const useBots = (): BotsState => useContext(BotsContext);
+ *  mention chip, an Inbox row — degrades to its plain rendering.
+ *
+ *  Inside `BotsProvider`, property reads are tracked so consumers that only read
+ *  roster/metadata (`bots`, `botForSession`, `displayName`, etc.) do not re-render
+ *  when volatile `statusBySession` entries flip between idle and running. */
+export const useBots = (): BotsState => {
+  const store = useContext(BotsStoreContext);
+  const tracked = useTrackedBotsStore(store);
+  if (tracked) return tracked;
+  return use(BotsContext);
+};
+
+/** Volatile Bot runtime statuses keyed by session id (`statusBySession`). */
+export const useBotStatus = (): Record<string, BotRuntimeStatus> => {
+  const statusMap = useContext(BotStatusContext);
+  if (statusMap) return statusMap;
+  return use(BotsContext).statusBySession;
+};
+
+/** Fine-grained subscription to a single Bot Session's runtime status. */
+export const useBotSessionStatus = (sessionId: string | null | undefined): BotRuntimeStatus | undefined => {
+  const store = useContext(BotsStoreContext);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!store || !sessionId) return () => undefined;
+      return store.subscribeSessionStatus(sessionId, onStoreChange);
+    },
+    [store, sessionId],
+  );
+  const getSnapshot = useCallback(
+    () => (store && sessionId ? store.getSessionStatus(sessionId) : undefined),
+    [store, sessionId],
+  );
+  const status = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  if (store) return status;
+  const fallback = use(BotsContext);
+  return sessionId ? fallback.statusBySession[sessionId] : undefined;
+};
 
 /** Keep the Bots' order while `active` is true (`BotsState.holdOrder`). */
 export function useBotOrderHold(active: boolean): void {
