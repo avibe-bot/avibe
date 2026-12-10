@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 import errno
 import hashlib
 import importlib.metadata
@@ -989,7 +989,7 @@ def _requires_held_refusal(pending: list[str]) -> bool:
 
 
 def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict, *, strict: bool, seed: dict) -> int | None:
-    from scripts.sqlite_proof_capacity import check_window, constrain
+    from scripts.sqlite_proof_capacity import allocation_changes, check_window, constrain, file_allocations
 
     volume = _capacity_volume()
     profile, run_id = (seed[key] for key in ('profile', 'run_id'))
@@ -1023,6 +1023,7 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
     with constrain(volume, home, env, floor=floor) as baseline:
         print(json.dumps({'cut_release_run': run_id, 'exercise_capacity': baseline}), flush=True)
         before_used = baseline['used_bytes_before']
+        before_files = file_allocations(volume)
         # No verifier opens either held DB before these two physical samples.
         allowed_growth = _ordinary_command(candidate, home, required=refusal_required,
                                            has_pending=bool(path['pending_application']),
@@ -1037,6 +1038,15 @@ def _verify_cut_release(python: Path, candidate: Path, home: Path, reader: dict,
                           'ordinary_used_bytes': [before_used, after_used],
                           'ordinary_allowed_allocation_growth_bytes': allowed_growth}), flush=True)
         if after_used - before_used > allowed_growth:
+            try:
+                changes = allocation_changes(before_files, file_allocations(volume))
+                print(json.dumps({'ordinary_allocation_changes': changes}), flush=True)
+            except OSError as error:
+                path = Path(os.fsdecode(error.filename)) if error.filename is not None else None
+                with suppress(OSError):  # Even an unavailable output stream must not mask the growth failure.
+                    print(json.dumps({'ordinary_allocation_changes': 'could not be taken', 'error': type(error).__name__,
+                                      'path': str(path.relative_to(volume)) if path and path.is_relative_to(volume) else None}),
+                          file=sys.stderr, flush=True)
             raise RuntimeError('Ordinary command grew the bounded volume beyond SQLite side-file and permitted PID stamp allocation')
         _require_same_inodes(home, {'inodes': inodes})
         _require_position(db, profile['parent'], 3)
@@ -1589,6 +1599,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
 
     volume = _capacity_volume()
     db = work / 'state-proof/state/vibe.sqlite'
+    os.sync()  # The launcher sizes the transplant from the seeded allocation.
     allocated = allocated_main(db, volume.stat().st_dev)
     print(json.dumps({'bootstrap_capacity': volume_numbers(volume, seed['floor'], allocated)}), flush=True)
     with db.open('rb') as file:
@@ -1666,6 +1677,7 @@ def _no_shm_observation(work: Path, volume: Path) -> dict:
         return fs.f_bavail * fs.f_frsize
 
     with ballast.open('xb') as file:
+        os.sync()  # This independent diagnostic window does not use constrain().
         # Leave two filesystem blocks for incidental metadata. Large extent
         # allocation may itself use blocks; back off on ENOSPC and resample.
         unit = os.statvfs(volume).f_frsize

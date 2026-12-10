@@ -21,16 +21,18 @@ def create_command(receipt, ctx, operation, args, device, until):
         # initialize the private file on a selector refusal or a refresh without a source.
         observation = devices._live_observation()
         with devices._observed_transaction(observation) as (reg, owner, now, _):
+            devices.require_health_instance()
             health._check_scope(expected, (owner.instance, owner.binding, owner.pairing_epoch))
             health._session(reg,ctx)
             if connect:
                 selected, _ = schedule._select_args(reg,owner,now,device,'health',{},ctx.authority)
             else:
                 selected = health.sources.current(reg,owner,now).link
-                if selected is None:
+                if selected is None or selected['subject'] != schedule.acting_subject(ctx.authority, owner):
                     raise MobileError('not_connected', 409)
             health._prepare(reg,owner,create=True,source=health.retire.paired(reg,ctx.open_source))
-        with tx.live_writer(receipt=receipt, observation=observation, open_source=ctx.open_source) as w:
+        with tx.live_writer(receipt=receipt, observation=observation, open_source=ctx.open_source,
+                            new_health_work=True) as w:
             health._session(w.reg,ctx)
             if connect:
                 row, _ = schedule._select_args(w.reg,w.owner,w.now,device,'health',{},ctx.authority)
@@ -61,15 +63,25 @@ def request_hint(ctx,rid, *, open_source=None):
         schedule._caller(ctx)
         admission = nullcontext()
     except MobileError:
-        admission = health.admitted(ctx)
+        admission = health.admitted(ctx, existing_work=True)
     with admission, config_file_lock(), devices._preflight_read() as reg:
         scope = schedule._command_scope()
         if (schedule.links.device_registry.binding_retired(reg, scope[1])
                 or (ctx.authority.is_remote and ctx.authority.instance_id != scope[0])):
             raise MobileError('instance_access_forbidden',403)
         health._session(reg,ctx)
-        if not schedule._local_links(reg, *scope, int(schedule.time.time())):
-            raise MobileError('device_unavailable',409)
+        if ctx.authority.is_remote:
+            subject = ctx.authority.subject
+        else:
+            owner = health.retire.observed_owner(reg, scope)
+            if owner is None:
+                return None
+            subject = owner.subject
+        if not schedule._local_links(reg, *scope, int(schedule.time.time()),
+                                     subject=subject if ctx.authority.is_remote else None):
+            if ctx.authority.is_remote:
+                raise MobileError('request_not_found', 404)
+            raise MobileError('device_unavailable', 409)
         marker = schedule._incarnation(reg)
         if marker is None:
             return None
@@ -77,8 +89,8 @@ def request_hint(ctx,rid, *, open_source=None):
         open_source = serving_resolver(open_source)
         with (serving_errors() if open_source is not None else nullcontext()), queue.snapshot(
                 marker, source=open_source(reg) if open_source is not None else None) as private:
-            row = private.execute('SELECT operation FROM channel_requests WHERE id=? AND instance_id=?',
-                                  (rid,scope[0])).fetchone()
+            row = private.execute('SELECT operation FROM channel_requests WHERE id=? AND instance_id=? AND subject=?',
+                                  (rid, scope[0], subject)).fetchone()
             return row[0] if row else None
 
 
@@ -103,13 +115,18 @@ def alert_release(ctx, rid, prepared):
 def stored(ctx, rid, *, receipt=None, show=False):
     hinted = request_hint(ctx,rid,open_source=ctx.open_source)
     if hinted not in wire.HEALTH:
-        with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt,allow_empty=True) as (reg,private,owner,now,_):
-            row, req = schedule._stored_schedule(private,reg,owner,now,rid,show=show)
-            yield reg, private, owner, now, row, req
+        try:
+            with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt,allow_empty=True) as (reg,private,owner,now,_):
+                row, req = schedule._stored_schedule(private, reg, owner, now, rid, show=show,
+                                                     subject=schedule.acting_subject(ctx.authority, owner))
+                yield reg, private, owner, now, row, req
+        except schedule._NoAccountLink:
+            raise MobileError('request_not_found', 404) from None
         return
-    with health.admitted(ctx), tx.live_writer(receipt=receipt, open_source=ctx.open_source) as w:
+    with health.admitted(ctx, existing_work=True), tx.live_writer(receipt=receipt, open_source=ctx.open_source) as w:
         health._session(w.reg,ctx)
-        req = queue.find_request(w.private,rid,instance=w.owner.instance)
+        req = queue.find_request(w.private, rid, instance=w.owner.instance,
+                                 subject=schedule.acting_subject(ctx.authority, w.owner))
         if req is None or req['operation'] != hinted:
             raise MobileError('request_not_found',404)
         row = schedule._matching_link(w.reg,w.owner,w.now,req)

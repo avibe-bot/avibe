@@ -1,5 +1,6 @@
 """Exercise the receiving boundary, not a second Agent producer or dispatcher."""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 import secrets
 import threading
@@ -69,6 +70,13 @@ def bearer(phone):
 
 def result(claim, receipt):
     return {**{k: claim[k] for k in ('id', 'operation', 'lease_token', 'generation', 'item_id')}, 'receipt': receipt}
+
+
+def schedule_caller(phone, session=None):
+    # The fixture projects viewer read access on the phone. The request's
+    # invocation has the scheduling floor, for that same signed subject.
+    return schedule.Invocation(session, replace(phone.ctx, instance_role='member',
+                                                instance_access_source='email', email='member@example.invalid'))
 
 
 @pytest.mark.parametrize('phones', ['paired'], indirect=True)
@@ -252,7 +260,7 @@ def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypat
 def test_mixed_poll_reselects_cancellation_after_failed_live_get(delivery, monkeypatch):
     store, p, _ = delivery
     health = p.enqueue()
-    ctx = schedule.Invocation(None, schedule.instance_owner_context())
+    ctx = schedule_caller(p)
     devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
     from tests.test_device_instance_pool import args
     item = devices.create_request(ctx, 'alarm.create', args('Existing'))['request']['id']
@@ -285,7 +293,7 @@ def test_contrary_live_answer_never_uses_surviving_schedule_proof(delivery, monk
     store, p, _ = delivery
     devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
     p.enqueue()
-    ctx = schedule.Invocation(None, schedule.instance_owner_context())
+    ctx = schedule_caller(p)
     alarm = devices.create_request(ctx, 'alarm.create', args('Waiting'))['request']['id']
     def refused(_):
         raise denial
@@ -301,7 +309,7 @@ def test_only_the_owning_family_expires_work_and_ready_health_is_not_skipped(del
     from tests.test_device_instance_pool import args
     store, p, _ = delivery
     devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
-    ctx = schedule.Invocation(None, schedule.instance_owner_context())
+    ctx = schedule_caller(p)
     old = devices.create_request(ctx, 'alarm.create', args('Earlier'))['request']['id']
     rid = p.enqueue()
     tail = devices.create_request(ctx, 'alarm.create', args('Later'))['request']['id']
@@ -460,7 +468,7 @@ def test_failed_live_dispatch_defers_remaining_health_callbacks(delivery, monkey
     from tests.test_device_instance_pool import args
     store, p, _ = delivery
     devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
-    ctx = schedule.Invocation('origin', schedule.instance_owner_context())
+    ctx = schedule_caller(p, 'origin')
     alarm = devices.create_request(ctx, 'alarm.create', args('Due'))['request']['id']
     first, _, gid = p.setup(['steps'])
     rid = p.enqueue('health.refresh',['steps'],session='origin')
@@ -496,7 +504,7 @@ def test_live_scan_reselects_after_concurrent_cancellation(delivery, monkeypatch
     from tests.test_device_instance_pool import args
     store, p, _ = delivery
     rid = p.enqueue()
-    ctx = schedule.Invocation(None, schedule.instance_owner_context())
+    ctx = schedule_caller(p)
     devices.report_manifest(p.token, {**MANIFEST, 'capabilities':{'alarm':'authorized','health':'available'}})
     item = devices.create_request(ctx, 'alarm.create', args('Original'))['request']['id']
     held, = schedule.claim_once(p.token, {**POLL,'request_id':item})['requests']

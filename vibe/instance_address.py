@@ -24,6 +24,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, IO, Mapping
 from urllib.parse import urlsplit
@@ -225,6 +226,7 @@ def _empty_state(instance_id: str) -> dict[str, Any]:
         "schema_version": _STATE_SCHEMA_VERSION,
         "instance_id": instance_id,
         "generation": None,
+        "generation_hostname": None,
         "cleanup": [],
         "release_delay_seconds": None,
         "active_release_at_if_renamed_now": None,
@@ -262,6 +264,55 @@ def _load_state(instance_id: str) -> dict[str, Any]:
     if not isinstance(state["quiet"], list):
         state["quiet"] = []
     return state
+
+
+@lru_cache(maxsize=1)
+def _guest_generation_from_file(path: Path, instance_id: str, active_host: str, signature: tuple[int, ...]) -> int:
+    # Address writers replace this file atomically. Cache only the projection,
+    # not the journal or a time-based permission that can survive a rename.
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or state.get("schema_version") != _STATE_SCHEMA_VERSION:
+        raise ValueError("unreadable address state")
+    if not isinstance(state.get("instance_id"), str):
+        raise ValueError("unreadable address binding")
+    if state["instance_id"] != instance_id:
+        return 0  # A different instance's history is not this pairing's.
+    recorded_host = state.get("generation_hostname")
+    journal = state.get("journal")
+    # Before the hostname was recorded with the counter, an upgrade could
+    # find the config already flipped but the old generation still on disk.
+    if recorded_host not in (None, active_host) or (
+        recorded_host is None and isinstance(journal, dict) and journal.get("target_hostname") == active_host
+    ):
+        raise ValueError("address switch not settled")
+    generation = state["generation"]
+    if generation is None and state.get("state_read_at") is None:
+        return 0  # No hostname-state read yet (including a pre-address install).
+    if type(generation) is not int or generation < 0:
+        raise ValueError("invalid address generation")
+    return generation
+
+
+def guest_address(config: Any) -> tuple[str, int] | None:
+    """Local address of the pairing that signs the pass; no control-plane IO."""
+    binding = current_binding()
+    if not binding or not binding.active_host or not binding.instance_id:
+        return None
+    signing_binding = _binding_from_config(config)
+    if signing_binding.active_host != binding.active_host or signing_binding.registry_binding != binding.registry_binding:
+        return None
+    path = _state_path()
+    try:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            generation = 0
+        else:
+            generation = _guest_generation_from_file(path, binding.instance_id, binding.active_host,
+                                                     (stat.st_ino, stat.st_mtime_ns, stat.st_size))
+    except (OSError, ValueError, KeyError):
+        return None
+    return (binding.active_host, generation) if current_binding() == binding else None
 
 
 def _save_state(state: Mapping[str, Any]) -> None:
@@ -912,6 +963,7 @@ def _apply_admitted_state(read: _StateRead) -> bool:
 
         def record(target: dict[str, Any]) -> None:
             target["generation"] = state["generation"]
+            target["generation_hostname"] = state["active_hostname"]
             target["cleanup"] = state["cleanup"]
             target["release_delay_seconds"] = state["release_delay_seconds"]
             target["active_release_at_if_renamed_now"] = state["active_release_at_if_renamed_now"]
@@ -1939,6 +1991,7 @@ def _flip(binding: Binding, journal: dict[str, Any], read: _StateRead, target: s
 
             def record(target_state: dict[str, Any]) -> None:
                 target_state["generation"] = state["generation"]
+                target_state["generation_hostname"] = target
                 target_state["cleanup"] = [entry for entry in state["cleanup"] if entry["hostname"] != target]
                 target_state["returning"] = None
                 target_state["release_delay_seconds"] = state["release_delay_seconds"]

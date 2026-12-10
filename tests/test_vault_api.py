@@ -3450,7 +3450,13 @@ def test_agent_grant_rejects_pubkey_mismatch(monkeypatch):
 def test_agent_grant_uses_deliver_custody_purpose(monkeypatch):
     agent_client = Mock()
     agent_client.grant.return_value = {"granted": 1}
+
+    class FakeManager:
+        def serves_current_binary(self):
+            return True
+
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
     monkeypatch.setattr(api, "_avault_agent_client", lambda: agent_client)
     monkeypatch.setattr(api, "avault_agent_pubkey", lambda: {"public_key": "current-pk", "fingerprint": "current-fp"})
 
@@ -3467,6 +3473,557 @@ def test_agent_grant_uses_deliver_custody_purpose(monkeypatch):
         ],
     ) == {"granted": 1}
     assert agent_client.grant.call_args.kwargs["purpose"] == "deliver"
+
+
+def test_agent_pubkey_rotates_mismatched_agent_before_returning_key(monkeypatch):
+    events: list[str] = []
+
+    class FakeClient:
+        def pubkey(self):
+            events.append("pubkey")
+            return {"public_key": "fresh-pk", "fingerprint": "fresh-fp"}
+
+    class FakeManager:
+        def ensure_current_binary(self, *, on_mismatch):
+            events.append("ensure_current_binary")
+            on_mismatch()
+
+        def client(self, *, timeout=None):
+            return FakeClient()
+
+    monkeypatch.setattr(api, "_require_avault_p2_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
+    monkeypatch.setattr(api, "_fail_closed_resident_agent_after_release_failure", lambda: events.append("fail_closed"))
+
+    assert api.avault_agent_pubkey() == {"public_key": "fresh-pk", "fingerprint": "fresh-fp"}
+    assert events == ["ensure_current_binary", "fail_closed", "pubkey"]
+
+
+def test_agent_grant_rejects_mismatched_resident_agent_before_relay(monkeypatch):
+    fail_closed = []
+    agent_client = Mock()
+
+    class StaleManager:
+        def serves_current_binary(self):
+            return False
+
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: StaleManager())
+    monkeypatch.setattr(api, "_avault_agent_client", lambda: agent_client)
+    monkeypatch.setattr(api, "_fail_closed_resident_agent_after_release_failure", lambda: fail_closed.append(True))
+
+    with pytest.raises(api.AvaultPreHandoffError, match="grant is missing or expired"):
+        api.avault_agent_grant(
+            grant_id="vgr_grant",
+            purpose="fetch",
+            ttl_secs=300,
+            deks=[
+                {
+                    "name": "GRANT_KEY",
+                    "dek_blindbox": {"scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "enc", "ct": "ct"},
+                    "approval": {"nonce": "bm9uY2UtMTIzNDU2", "expires_at_unix": 4102444800},
+                }
+            ],
+        )
+
+    assert fail_closed == [True]
+    agent_client.grant.assert_not_called()
+
+
+def test_agent_deliver_fetch_marks_missing_grant_as_pre_handoff(monkeypatch):
+    from vibe.avault_agent import AvaultAgentError
+
+    class FakeManager:
+        def __init__(self, message: str) -> None:
+            self._message = message
+
+        def serves_current_binary(self):
+            return True
+
+        def client(self, *, timeout=None):
+            msg = self._message
+
+            class FakeClient:
+                def deliver_fetch(self, **kwargs):
+                    raise AvaultAgentError(msg)
+
+                def deliver_run(self, **kwargs):
+                    raise AvaultAgentError(msg)
+
+            return FakeClient()
+
+    monkeypatch.setattr(api, "_require_avault_fetch_surface", lambda _feature, floor=None: None)
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+
+    for wire_frame in ("grant is missing or expired", "open failed: grant does not cover secret"):
+        monkeypatch.setattr(api, "_avault_agent_manager", lambda m=wire_frame: FakeManager(m))
+        with pytest.raises(api.AvaultPreHandoffError):
+            api.avault_agent_deliver_fetch(
+                grant_id="vgr_missing",
+                name="GRANT_KEY",
+                sealed=_sealed(),
+                request=dict(_FETCH_REQUEST),
+            )
+
+    # Named open coverage rejection on deliver.run is pre-handoff.
+    monkeypatch.setattr(
+        api, "_avault_agent_manager", lambda: FakeManager("open failed for API_KEY: grant does not cover secret")
+    )
+    with pytest.raises(api.AvaultPreHandoffError):
+        api.avault_agent_deliver_run(
+            grant_id="vgr_missing",
+            secrets=[{"name": "API_KEY", "env": "API_KEY", "envelope": _sealed()}],
+            command=["true"],
+        )
+
+    # Post-egress / wrapped upstream errors MUST NOT be misclassified as pre-handoff.
+    for uncertain in (
+        "fetch request failed: grant is missing or expired",
+        "upstream returned: grant does not cover secret",
+        "resident avault agent predates the installed avault binary",
+    ):
+        monkeypatch.setattr(api, "_avault_agent_manager", lambda m=uncertain: FakeManager(m))
+        with pytest.raises(api.AvaultError) as exc:
+            api.avault_agent_deliver_fetch(
+                grant_id="vgr_live",
+                name="GRANT_KEY",
+                sealed=_sealed(),
+                request=dict(_FETCH_REQUEST),
+            )
+        assert not isinstance(exc.value, api.AvaultPreHandoffError)
+
+
+def test_resident_agent_reset_preserves_standard_tier_approvals_and_expires_protected(tmp_path, monkeypatch):
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="STD_ASK_KEY",
+            protection="standard",
+            sealed=_sealed("std"),
+            policy={"always_ask": True, "allowed_hosts": ["api.example.com"]},
+        )
+        vault_service.create_secret(
+            conn,
+            name="PROT_KEY",
+            protection="protected",
+            sealed=_sealed("prot"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+        std_req = vault_service.create_access_request(
+            conn, "STD_ASK_KEY", purpose="fetch", requester={"session_id": "ses_mix"}, delivery={"session_id": "ses_mix", "mode": "fetch"}
+        )
+        prot_req = vault_service.create_access_request(
+            conn, "PROT_KEY", purpose="fetch", requester={"session_id": "ses_mix"}, delivery={"session_id": "ses_mix", "mode": "fetch"}
+        )
+        std_grant = vault_service.create_grant(
+            conn,
+            member_names=["STD_ASK_KEY"],
+            source_selector={"env": ["STD_ASK_KEY"]},
+            purpose="fetch",
+            session_id="ses_mix",
+            request_id=std_req["id"],
+            grant_duration="one-time",
+        )
+        prot_grant = vault_service.create_grant(
+            conn,
+            member_names=["PROT_KEY"],
+            source_selector={"env": ["PROT_KEY"]},
+            purpose="fetch",
+            session_id="ses_mix",
+            request_id=prot_req["id"],
+        )
+
+    class FakeManager:
+        def __init__(self) -> None:
+            self.socket_path = tmp_path / "missing.sock"
+            self.reset = Mock()
+
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
+    api._fail_closed_resident_agent_after_release_failure()
+
+    with api._vault_engine().connect() as conn:
+        std_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == std_grant["id"])
+        ).scalar_one()
+        prot_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == prot_grant["id"])
+        ).scalar_one()
+    assert std_status == "active"
+    assert prot_status == "expired"
+
+
+def test_delayed_release_failure_does_not_wipe_rotated_agent_generation(tmp_path, monkeypatch):
+    reset_mock = Mock()
+    socket_path = tmp_path / "avault.sock"
+
+    class RotatedManager:
+        def __init__(self) -> None:
+            self.socket_path = socket_path
+            self.reset = reset_mock
+
+        def recorded_identity(self):
+            return {"binary": "/bin/avault", "fingerprint": "fp-new-gen"}
+
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: RotatedManager())
+    # Case 1: old generation had a recorded identity, now replaced by fp-new-gen.
+    api._fail_closed_resident_agent_after_release_failure(
+        expected_identity={"binary": "/bin/avault", "fingerprint": "fp-old-gen"}
+    )
+    # Case 2: old inherited agent had NO recorded sidecar (observed None), now replaced by fp-new-gen.
+    api._fail_closed_resident_agent_after_release_failure(expected_identity=None)
+
+    reset_mock.assert_not_called()
+
+
+def test_install_reset_leaves_already_rotated_current_agent_intact(tmp_path, monkeypatch):
+    """If another process rotates the resident agent to the newly installed binary before
+    install_avault reaches _reset_avault_agent_after_binary_change, keep the fresh agent and grant."""
+    import tempfile
+    from vibe.avault_agent import AvaultAgentManager, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16-installed", encoding="utf-8")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-inst-", dir="/tmp")) / "avault.sock"
+    other_mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    # Another manager already rotated onto the newly installed binary and recorded its identity + fingerprint.
+    ident = _binary_identity(str(binary))
+    assert ident is not None
+    ident["store_args"] = []
+    ident["fingerprint"] = "fp-already-current"
+    other_mgr.binary_identity_path.write_text(json.dumps(ident), encoding="utf-8")
+
+    # Seed an active protected grant belonging to that fresh generation.
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="FRESH_GEN_KEY",
+            protection="protected",
+            sealed=_sealed("fresh"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+        req = vault_service.create_access_request(
+            conn, "FRESH_GEN_KEY", purpose="fetch", requester={"session_id": "ses_inst"}, delivery={"session_id": "ses_inst", "mode": "fetch"}
+        )
+        fresh_grant = vault_service.create_grant(
+            conn,
+            member_names=["FRESH_GEN_KEY"],
+            source_selector={"env": ["FRESH_GEN_KEY"]},
+            purpose="fetch",
+            session_id="ses_inst",
+            request_id=req["id"],
+        )
+
+    reset_calls: list[bool] = []
+    monkeypatch.setattr(other_mgr, "reset", lambda: reset_calls.append(True))
+    monkeypatch.setattr(other_mgr, "_socket_fingerprint", lambda *, expected_pid=None: "fp-already-current")
+    monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", other_mgr)
+
+    api._reset_avault_agent_after_binary_change(reason="install_avault")
+
+    assert reset_calls == []
+    assert other_mgr.binary_identity_path.exists()
+    with api._vault_engine().connect() as conn:
+        status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == fresh_grant["id"])
+        ).scalar_one()
+    assert status == "active"
+
+
+def test_reset_holds_lifecycle_lock_until_old_grants_expire_so_new_generation_survives(tmp_path, monkeypatch):
+    """A concurrent manager attempting to rotate and hydrate a new grant must wait until
+    the old generation's grant expiration commits, so the new grant is never wiped."""
+    import tempfile
+    import threading
+    from vibe.avault_agent import AvaultAgentManager, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16", encoding="utf-8")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-bar-", dir="/tmp")) / "avault.sock"
+    mgr1 = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+    mgr2 = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="BARRIER_KEY",
+            protection="protected",
+            sealed=_sealed("bar"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+        req1 = vault_service.create_access_request(
+            conn, "BARRIER_KEY", purpose="fetch", requester={"session_id": "ses_bar"}, delivery={"session_id": "ses_bar", "mode": "fetch"}
+        )
+        old_grant = vault_service.create_grant(
+            conn,
+            member_names=["BARRIER_KEY"],
+            source_selector={"env": ["BARRIER_KEY"]},
+            purpose="fetch",
+            session_id="ses_bar",
+            request_id=req1["id"],
+        )
+
+    entered_expire = threading.Event()
+    release_expire = threading.Event()
+    real_expire = vault_service.expire_active_grants
+
+    def slow_expire(conn, **kwargs):
+        entered_expire.set()
+        assert release_expire.wait(2.0)
+        return real_expire(conn, **kwargs)
+
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: mgr1)
+    monkeypatch.setattr(vault_service, "expire_active_grants", slow_expire)
+
+    t_reset = threading.Thread(target=api._fail_closed_resident_agent_after_release_failure)
+    t_reset.start()
+    assert entered_expire.wait(2.0)
+
+    # Manager 2 (representing another process) tries to acquire the cross-process lock to
+    # rotate & hydrate a new grant while mgr1 is right before committing old grant expiry.
+    new_grant_id: list[str] = []
+    mgr2_acquired = threading.Event()
+
+    def hydrate_new_generation():
+        with mgr2.lifecycle_lock(create_parent=True):
+            mgr2_acquired.set()
+            ident = _binary_identity(str(binary))
+            assert ident is not None
+            ident["store_args"] = []
+            ident["fingerprint"] = "fp-new"
+            mgr2.binary_identity_path.write_text(json.dumps(ident), encoding="utf-8")
+            with api._vault_engine().begin() as conn:
+                req2 = vault_service.create_access_request(
+                    conn, "BARRIER_KEY", purpose="fetch", requester={"session_id": "ses_bar"}, delivery={"session_id": "ses_bar", "mode": "fetch"}
+                )
+                g2 = vault_service.create_grant(
+                    conn,
+                    member_names=["BARRIER_KEY"],
+                    source_selector={"env": ["BARRIER_KEY"]},
+                    purpose="fetch",
+                    session_id="ses_bar",
+                    request_id=req2["id"],
+                )
+                new_grant_id.append(g2["id"])
+
+    t_new = threading.Thread(target=hydrate_new_generation)
+    t_new.start()
+    # mgr2 MUST stay blocked on the cross-process lock until mgr1 finishes expiring old grants.
+    assert not mgr2_acquired.wait(0.1)
+    release_expire.set()
+    t_reset.join(2.0)
+    t_new.join(2.0)
+
+    assert not t_reset.is_alive() and not t_new.is_alive()
+    assert len(new_grant_id) == 1
+    with api._vault_engine().connect() as conn:
+        old_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == old_grant["id"])
+        ).scalar_one()
+        new_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == new_grant_id[0])
+        ).scalar_one()
+    assert old_status == "expired"
+    assert new_status == "active"
+
+
+def test_install_reset_with_no_local_manager_does_not_deadlock_and_preserves_current_agent(tmp_path, monkeypatch):
+    """Regression for installer self-deadlock when _AVAULT_AGENT_MANAGER is None:
+    acquiring one manager's re-entrant lifecycle_lock must not deadlock on a live inherited
+    current agent, and must preserve that agent and its active grant."""
+    import shutil
+    import socket
+    import tempfile
+    import threading
+    from vibe import avault_agent as avault_agent_mod
+    from vibe.avault_agent import _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16-installed", encoding="utf-8")
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-inst-none-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(8)
+            listener.settimeout(0.05)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    header = conn.recv(4)
+                    if len(header) < 4:
+                        continue
+                    length = int.from_bytes(header, "big")
+                    _ = conn.recv(length)
+                    body = json.dumps({"ok": True, "result": {"public_key": "pk-new", "fingerprint": "fp-new"}}).encode("utf-8")
+                    conn.sendall(len(body).to_bytes(4, "big") + body)
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    try:
+        ident = _binary_identity(str(binary))
+        assert ident is not None
+        ident["store_args"] = []
+        ident["fingerprint"] = "fp-new"
+        identity_path = socket_path.with_name(f"{socket_path.name}.binary.json")
+        identity_path.write_text(json.dumps(ident), encoding="utf-8")
+
+        with api._vault_engine().begin() as conn:
+            vault_service.create_secret(
+                conn,
+                name="INSTALL_NONE_KEY",
+                protection="protected",
+                sealed=_sealed("inst_none"),
+                policy={"allowed_hosts": ["api.example.com"]},
+            )
+            req = vault_service.create_access_request(
+                conn,
+                "INSTALL_NONE_KEY",
+                purpose="fetch",
+                requester={"session_id": "ses_in"},
+                delivery={"session_id": "ses_in", "mode": "fetch"},
+            )
+            grant = vault_service.create_grant(
+                conn,
+                member_names=["INSTALL_NONE_KEY"],
+                source_selector={"env": ["INSTALL_NONE_KEY"]},
+                purpose="fetch",
+                session_id="ses_in",
+                request_id=req["id"],
+            )
+
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+        monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
+        monkeypatch.setattr(api, "_require_avault_path", lambda: str(binary))
+        monkeypatch.setattr(api, "_avault_store_args", lambda: [])
+
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def _run_reset() -> None:
+            try:
+                api._reset_avault_agent_after_binary_change(reason="install_avault")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_run_reset, daemon=True)
+        worker.start()
+        assert done.wait(2.0), "_reset_avault_agent_after_binary_change deadlocked when _AVAULT_AGENT_MANAGER is None"
+        assert errors == []
+        assert socket_path.exists()
+        assert identity_path.exists()
+        with api._vault_engine().connect() as conn:
+            status = conn.execute(
+                select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == grant["id"])
+            ).scalar_one()
+        assert status == "active"
+    finally:
+        stop.set()
+        srv.join(2.0)
+        shutil.rmtree(socket_dir, ignore_errors=True)
+
+
+def test_install_reset_defers_when_current_sidecar_listener_is_busy(tmp_path, monkeypatch):
+    """If the sidecar already matches the installed binary and the socket is live/connectable
+    but a pubkey probe times out / is busy, installer cleanup must not destroy that fresh agent."""
+    import shutil
+    import socket
+    import tempfile
+    import threading
+    from vibe.avault_agent import AvaultAgentManager, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16-busy", encoding="utf-8")
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-inst-busy-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+    mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve_busy() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(8)
+            listener.settimeout(0.05)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    header = conn.recv(4)
+                    if len(header) < 4:
+                        continue
+                    length = int.from_bytes(header, "big")
+                    _ = conn.recv(length)
+                    body = json.dumps({"ok": False, "error": "agent busy at capacity"}).encode("utf-8")
+                    conn.sendall(len(body).to_bytes(4, "big") + body)
+
+    srv = threading.Thread(target=_serve_busy, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    try:
+        ident = _binary_identity(str(binary))
+        assert ident is not None
+        ident["store_args"] = []
+        ident["fingerprint"] = "fp-busy-current"
+        mgr.binary_identity_path.write_text(json.dumps(ident), encoding="utf-8")
+
+        with api._vault_engine().begin() as conn:
+            vault_service.create_secret(
+                conn,
+                name="BUSY_CURRENT_KEY",
+                protection="protected",
+                sealed=_sealed("busy"),
+                policy={"allowed_hosts": ["api.example.com"]},
+            )
+            req = vault_service.create_access_request(
+                conn,
+                "BUSY_CURRENT_KEY",
+                purpose="fetch",
+                requester={"session_id": "ses_busy"},
+                delivery={"session_id": "ses_busy", "mode": "fetch"},
+            )
+            grant = vault_service.create_grant(
+                conn,
+                member_names=["BUSY_CURRENT_KEY"],
+                source_selector={"env": ["BUSY_CURRENT_KEY"]},
+                purpose="fetch",
+                session_id="ses_busy",
+                request_id=req["id"],
+            )
+
+        reset_calls: list[bool] = []
+        monkeypatch.setattr(mgr, "reset", lambda: reset_calls.append(True))
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", mgr)
+
+        api._reset_avault_agent_after_binary_change(reason="install_avault")
+
+        assert reset_calls == []
+        assert socket_path.exists()
+        assert mgr.binary_identity_path.exists()
+        with api._vault_engine().connect() as conn:
+            status = conn.execute(
+                select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == grant["id"])
+            ).scalar_one()
+        assert status == "active"
+    finally:
+        stop.set()
+        srv.join(2.0)
+        shutil.rmtree(socket_dir, ignore_errors=True)
 
 
 def test_agent_deliver_run_reuses_resident_agent_socket(monkeypatch):

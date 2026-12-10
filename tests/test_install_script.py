@@ -19,6 +19,23 @@ PUBLIC_INSTALL_COMMAND = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _check_tmp_tree_is_removable(tmp_path, request):
+    yield
+    pending = [tmp_path]
+    required = stat.S_IWUSR | stat.S_IXUSR
+    while pending:
+        path = pending.pop()
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            if mode & required != required:
+                pytest.fail(
+                    f"{request.node.name}: {path.relative_to(tmp_path)} ({stat.S_IMODE(mode):04o}) "
+                    "lacks owner write/search permission"
+                )
+            pending.extend(path.iterdir())
+
+
 def test_public_installer_urls_are_short_and_user_facing():
     powershell = INSTALL_POWERSHELL.read_text(encoding="utf-8")
     assert "# Usage: irm https://avibe.bot/install.ps1 | iex" in powershell
@@ -822,7 +839,6 @@ def test_install_script_pairs_and_starts_with_verified_vibe_path(tmp_path):
     uv_log = tmp_path / "uv-tool-bin-dir.txt"
 
     _write_fake_uv(uv_bin / "uv", uv_log)
-    uv_bin.chmod(0o555)
 
     env = os.environ.copy()
     env["HOME"] = str(home_dir)
@@ -831,7 +847,12 @@ def test_install_script_pairs_and_starts_with_verified_vibe_path(tmp_path):
     env["VIBE_TEST_CALL_LOG"] = str(call_log)
     env["AVIBE_PAIRING_KEY"] = "vrp_test"
 
-    install_result = _install(env)
+    original_mode = stat.S_IMODE(uv_bin.stat().st_mode)
+    uv_bin.chmod(0o555)
+    try:
+        install_result = _install(env)
+    finally:
+        uv_bin.chmod(original_mode)
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert "Pairing this Avibe with avibe.bot" in install_result.stdout
@@ -860,7 +881,6 @@ def test_pipe_to_shell_launch_uses_verified_vibe_path(tmp_path):
         cat "$VIBE_TEST_INSTALL_SCRIPT"
         """,
     )
-    uv_bin.chmod(0o555)
 
     env = os.environ.copy()
     env["HOME"] = str(home_dir)
@@ -873,9 +893,13 @@ def test_pipe_to_shell_launch_uses_verified_vibe_path(tmp_path):
     for readme in (REPO_ROOT / "README.md", REPO_ROOT / "README_ZH.md"):
         assert PUBLIC_INSTALL_COMMAND in readme.read_text(encoding="utf-8")
 
-    install_result = _run(PUBLIC_INSTALL_COMMAND, cwd=tmp_path, env=env)
-    version_result = _vibe_version(env, cwd=tmp_path)
-    uv_bin.chmod(0o755)
+    original_mode = stat.S_IMODE(uv_bin.stat().st_mode)
+    uv_bin.chmod(0o555)
+    try:
+        install_result = _run(PUBLIC_INSTALL_COMMAND, cwd=tmp_path, env=env)
+        version_result = _vibe_version(env, cwd=tmp_path)
+    finally:
+        uv_bin.chmod(original_mode)
 
     expected_vibe = home_dir / ".local" / "bin" / "vibe"
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
@@ -1261,11 +1285,6 @@ def test_install_script_existing_entrypoint_preference_keeps_directory_guards(tm
     original_bytes = None if excluded == "broken-link" else excluded_launcher.read_bytes()
     if excluded == "not-executable":
         excluded_launcher.chmod(0o644)
-    if excluded == "read-only":
-        excluded_bin.chmod(0o555)
-        if os.access(excluded_bin, os.W_OK):
-            excluded_bin.chmod(0o755)
-            pytest.skip("Privileged test process can write mode-0555 directories")
     path_entry = "relative-bin" if excluded == "relative" else str(excluded_bin)
     env = {
         **os.environ,
@@ -1273,10 +1292,16 @@ def test_install_script_existing_entrypoint_preference_keeps_directory_guards(tm
         "AVIBE_HOME": str(home_dir / ".avibe"),
         "PATH": os.pathsep.join([str(first_bin), path_entry, "/usr/bin", "/bin"]),
     }
+    original_mode = stat.S_IMODE(excluded_bin.stat().st_mode)
     try:
+        if excluded == "read-only":
+            excluded_bin.chmod(0o555)
+            if os.access(excluded_bin, os.W_OK):
+                pytest.skip("Privileged test process can write mode-0555 directories")
         result = _install(env, cwd=tmp_path)
     finally:
-        excluded_bin.chmod(0o755)
+        if excluded == "read-only":
+            excluded_bin.chmod(original_mode)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (first_bin / "vibe").is_symlink()
     if excluded == "broken-link":
@@ -1537,15 +1562,18 @@ def test_install_script_requires_path_export_when_install_dir_not_on_original_pa
     uv_log = tmp_path / "uv-tool-bin-dir.txt"
 
     _write_fake_uv(uv_dir / "uv", uv_log)
-    uv_dir.chmod(0o555)
 
     env = os.environ.copy()
     env["HOME"] = str(home_dir)
     env["PATH"] = os.pathsep.join([str(uv_dir), "/usr/bin", "/bin"])
 
-    install_result = _install(env, cwd=tmp_path)
-    version_result = _vibe_version(env, cwd=tmp_path)
-    uv_dir.chmod(0o755)
+    original_mode = stat.S_IMODE(uv_dir.stat().st_mode)
+    uv_dir.chmod(0o555)
+    try:
+        install_result = _install(env, cwd=tmp_path)
+        version_result = _vibe_version(env, cwd=tmp_path)
+    finally:
+        uv_dir.chmod(original_mode)
 
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert 'export PATH="' in install_result.stdout

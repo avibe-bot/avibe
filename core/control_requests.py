@@ -158,6 +158,9 @@ def validate_vault_result(value: object, operation: str) -> dict[str, Any]:
             and ("provision_request_id" not in approval or (
                 isinstance(approval["provision_request_id"], str) and bool(approval["provision_request_id"])
             ))
+            and ("supports_prior_approval_request_id" not in approval or (
+                type(approval["supports_prior_approval_request_id"]) is bool
+            ))
             and type(approval.get("timeout")) in {int, float}
             and math.isfinite(approval["timeout"]) and approval["timeout"] > 0
         )

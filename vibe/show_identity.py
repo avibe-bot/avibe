@@ -15,6 +15,7 @@ import jwt
 from jwt import PyJWKClient
 from jwt.exceptions import PyJWKClientConnectionError
 
+from vibe import instance_address
 from config.v2_config import V2Config
 from core.show_pages import (
     ACCESS_ENTRY_KIND_EMAIL,
@@ -38,7 +39,7 @@ MAX_ASSERTION_BYTES = 16 * 1024
 MAX_CALLBACK_BODY_BYTES = 24 * 1024
 MAX_CONSUMED_ASSERTIONS = 4096
 _STATE_PREFIX = "vsi1"
-_LEASE_PREFIX = "vsl1"
+_LEASE_PREFIX = "vsl2"
 _STATE_PROCESS_SECRET = secrets.token_bytes(32)
 _CONSUMED_ASSERTIONS_LOCK = threading.Lock()
 _CONSUMED_ASSERTIONS: dict[str, int] = {}
@@ -512,18 +513,33 @@ def show_guest_cookie_path(share_id: str) -> str:
     return f"/p/{quote(validate_share_id(share_id), safe='')}"
 
 
+def _guest_address_claims(config: V2Config, request_host: str) -> dict[str, Any]:
+    address = instance_address.guest_address(config)
+    host = instance_address.normalize_host(request_host)
+    if address is None or not host:
+        raise ShowIdentityError("invalid_lease")
+    active_host, generation = address
+    return {
+        "instance_id": config.remote_access.vibe_cloud.instance_id,
+        "generation": generation,
+        "active_hostname": active_host,
+        "hostname": host,
+    }
+
+
 def make_show_guest_lease(
     config: V2Config,
     *,
+    request_host: str,
     page_id: str,
     share_id: str,
     normalized_email: str,
     grant: ShowAccessEntry | None = None,
 ) -> str:
-    # Deliberately a browser-session lease: access changes govern new
-    # admissions without interrupting a page the user already opened.
+    # Browser-session lifetime; every request still checks the current grant.
     payload: dict[str, Any] = {
-        "v": 1,
+        "v": 2,
+        **_guest_address_claims(config, request_host),
         "page_id": page_id,
         "share_id": validate_share_id(share_id),
         "normalized_email": normalize_show_access_email(normalized_email),
@@ -549,6 +565,7 @@ def read_show_guest_lease(
     config: V2Config,
     token: str | None,
     *,
+    request_host: str,
     expected_share_id: str,
 ) -> ShowGuestLease:
     payload = _decode_signed_payload(
@@ -557,7 +574,9 @@ def read_show_guest_lease(
         token,
         max_bytes=MAX_STATE_BYTES,
     )
+    address = _guest_address_claims(config, request_host)
     required = {
+        *address,
         "v",
         "page_id",
         "share_id",
@@ -569,7 +588,9 @@ def read_show_guest_lease(
         raise ShowIdentityError("invalid_lease")
     if not required.issubset(payload):
         raise ShowIdentityError("invalid_lease")
-    if payload.get("v") != 1:
+    if (type(payload["v"]) is not int or payload["v"] != 2
+            or type(payload["generation"]) is not int
+            or any(payload[key] != value for key, value in address.items())):
         raise ShowIdentityError("invalid_lease")
     page_id = payload.get("page_id")
     share_id = payload.get("share_id")

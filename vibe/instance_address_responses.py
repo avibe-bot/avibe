@@ -26,7 +26,7 @@ CLEAR_SITE_DATA = '"cache", "storage"'
 # again would take the write fence it just left.
 CLEAR_HTTP_CACHE = '"cache"'
 
-_LOCAL_DATABASES = ("avibe-local-store", "avibe-local-snapshots")
+_LOCAL_DATABASES = ("avibe-local-store", "avibe-local-snapshots", "avibe-voice-takes")
 # Every counter by which a tab of the old app knows that what it captured is
 # void (``ui/src/lib/signOutGeneration.ts``, the local store's epoch, the boot
 # session's generation). Clearing resets them; a tab still open would then

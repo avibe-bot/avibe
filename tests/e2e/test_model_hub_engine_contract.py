@@ -117,8 +117,21 @@ def _write_evidence(tmp_path, payload) -> None:
 
 def _without_secret(text: str) -> tuple[dict, str]:
     document = yaml.safe_load(text)
-    secret = document["remote-management"].pop("secret-key")
+    section = document.get("management") or document["remote-management"]
+    secret = section.pop("secret-key")
     return document, secret
+
+
+_PROVIDER_KEY_FAMILIES = {
+    "gemini-api-key": "gemini",
+    "interactions-api-key": "interactions",
+    "vertex-api-key": "vertex",
+    "codex-api-key": "codex",
+    "claude-api-key": "claude",
+    "xai-api-key": "xai",
+    "meta-api-key": "meta",
+    "openai-compatibility": "openai-compatibility",
+}
 
 
 def _secret_masked_sha(data: bytes) -> str:
@@ -127,12 +140,117 @@ def _secret_masked_sha(data: bytes) -> str:
     return _sha(masked)
 
 
-def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path, monkeypatch) -> None:
-    """The engine applies Avibe's config.yaml as written, at start and on PUT reload.
+def _pick(document: dict, *paths: str):
+    for path in paths:
+        node = document
+        for part in path.split("."):
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        if node is not None:
+            return node
+    raise AssertionError(f"none of {paths!r} present")
 
-    CPA may re-encode YAML, hash the management key and persist its own server
-    identity. The identity must survive reload, all Avibe settings must survive
-    both loads, and the key held by Avibe must still authenticate.
+
+def _assert_source_entry(expected: dict, actual: dict) -> None:
+    """v8 wraps a family's single api-key into keys[] and may add a name; the rest is identity."""
+    for key in ("prefix", "base-url", "models"):
+        assert actual.get(key) == expected.get(key), key
+    if "api-key" in expected:
+        loaded_key = (
+            actual["keys"][0].get("api-key")
+            if isinstance(actual.get("keys"), list) and actual["keys"]
+            else actual.get("api-key")
+        )
+        assert loaded_key == expected["api-key"]
+    if "api-key-entries" in expected:
+        loaded_entries = actual.get("api-key-entries")
+        if loaded_entries is None and isinstance(actual.get("keys"), list):
+            loaded_entries = [{"api-key": item.get("api-key")} for item in actual["keys"]]
+        assert loaded_entries == expected["api-key-entries"]
+
+
+def _assert_migrated_survival(rendered: dict, loaded: dict) -> bool:
+    """Every Avibe setting and source key survives start or CPA's v7->v8 migration.
+
+    Start may be Avibe's v7 render (or a partial move of auth-dir); hot reload
+    saves through CPA and may migrate the whole file to config-version 8. Read
+    either shape. Return whether this phase is the migrated v8 shape.
+    """
+    migrated = loaded.get("config-version") == 8
+    assert loaded.get("config-version") in (None, 8)
+
+    loaded_access = loaded.get("access", {}).get("api-keys")
+    if loaded_access is None:
+        loaded_access = loaded["api-keys"]
+    assert loaded_access == rendered["api-keys"]
+
+    families = loaded.get("api-keys") if isinstance(loaded.get("api-keys"), dict) else {}
+    for old, new in _PROVIDER_KEY_FAMILIES.items():
+        if old not in rendered:
+            continue
+        value = families.get(new) if new in families else loaded.get(old)
+        assert isinstance(value, list) and len(value) == len(rendered[old]), old
+        for expected, actual in zip(rendered[old], value):
+            _assert_source_entry(expected, actual)
+
+    management = loaded.get("management") or loaded.get("remote-management")
+    for key, value in rendered["remote-management"].items():
+        assert management.get(key) == value, key
+
+    auth_dir = loaded.get("oauth", {}).get("auth-dir") or loaded.get("auth-dir")
+    assert auth_dir == rendered["auth-dir"]
+    server = loaded["server"]
+    assert server["server-id"] == rendered["server"]["server-id"]
+    assert _pick(loaded, "server.commercial-mode", "commercial-mode") == rendered["commercial-mode"]
+    assert _pick(loaded, "server.tls", "tls") == rendered["tls"]
+
+    for key, value in rendered["oauth"]["providers"]["antigravity"].items():
+        assert loaded["oauth"]["providers"]["antigravity"].get(key) == value, key
+    assert _pick(loaded, "oauth.providers.aistudio.ws-auth", "ws-auth") == rendered["ws-auth"]
+
+    checks = (
+        ("routing.force-model-prefix", "force-model-prefix"),
+        ("routing.retry.request-retry", "request-retry"),
+        ("routing.retry.max-retry-credentials", "max-retry-credentials"),
+        ("routing.retry.max-retry-interval", "max-retry-interval"),
+        ("routing.cooldown.disable-cooling", "disable-cooling"),
+        ("routing.cooldown.save-cooldown-status", "save-cooldown-status"),
+        ("routing.cooldown.transient-error-cooldown-seconds", "transient-error-cooldown-seconds"),
+        ("routing.strategy", "routing.strategy"),
+        ("requests.proxy-url", "proxy-url"),
+        ("requests.passthrough-headers", "passthrough-headers"),
+        ("observability.logs.debug", "debug"),
+        ("observability.logs.logging-to-file", "logging-to-file"),
+        ("observability.logs.logs-max-total-size-mb", "logs-max-total-size-mb"),
+        ("observability.logs.request-log", "request-log"),
+        ("observability.usage.usage-statistics-enabled", "usage-statistics-enabled"),
+        ("observability.usage.redis-usage-queue-retention-seconds", "redis-usage-queue-retention-seconds"),
+        ("observability.pprof", "pprof"),
+        ("multimedia.disable-image-generation", "disable-image-generation"),
+        ("upstream.claude.disable-claude-cloak-mode", "disable-claude-cloak-mode"),
+    )
+    for v8_path, v7_path in checks:
+        assert _pick(loaded, v8_path, v7_path) == _pick(rendered, v7_path), v7_path
+
+    assert _pick(loaded, "quota-exceeded.switch-project") == rendered["quota-exceeded"]["switch-project"]
+    assert _pick(loaded, "quota-exceeded.switch-preview-model") == rendered["quota-exceeded"]["switch-preview-model"]
+    assert _pick(
+        loaded,
+        "oauth.providers.antigravity.antigravity-credits",
+        "quota-exceeded.antigravity-credits",
+    ) == rendered["quota-exceeded"]["antigravity-credits"]
+    return migrated
+
+def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path, monkeypatch) -> None:
+    """The engine applies Avibe's settings, allowing CPA's documented v7->v8 save migration.
+
+    CPA may re-encode YAML, migrate v7 sections to the v8 layout, hash the
+    management key and persist its own server identity. The identity must
+    survive reload, every Avibe setting and source key must survive both loads,
+    and the key held by Avibe must still authenticate. A future v8-native
+    renderer can tighten this back to byte equality.
     """
     written: dict[str, str] = {}
     original_write = engine_config.write_atomic
@@ -164,14 +282,13 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
             lambda: all(client.list_model_names(timeout=1.0).get(model) == name for model, name in expected.items()),
             what="start projection listed",
         )
-        settings = client.management_request("GET", "/config")
         after_start = config_path.read_bytes()
 
         previous = store.list_sources()
         store.set_models("src_contract000", ("chat-model", "chat-text-only", "chat-added"))
         adapter.supervisor.reload_config_if_running(previous)
         [reload_text] = sent
-        client.management_request("GET", "/config")
+        settings = client.management_request("GET", "/config")
         after_reload = config_path.read_bytes()
 
     evidence = {}
@@ -188,6 +305,7 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
         else:
             assert "server" not in rendered and "server" not in loaded
         server_ids.append(server_id)
+        migrated = _assert_migrated_survival(rendered, loaded)
         evidence[phase] = {
             "avibe_sha": _sha(avibe_text.encode()),
             "file_sha": _sha(on_disk),
@@ -195,22 +313,22 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
             "file_secret_masked_sha": _secret_masked_sha(on_disk),
             "stored_secret_kind": "bcrypt" if stored.startswith(("$2a$", "$2b$", "$2y$")) else (
                 "plaintext" if stored == plaintext else "other"),
-            "content_equal_without_secret": loaded == rendered,
-            "added_keys": sorted(set(loaded) - set(rendered)),
-            "dropped_keys": sorted(set(rendered) - set(loaded)),
+            "migrated_to_v8": migrated,
+            "settings_survived": True,
         }
     evidence["stable_server_id"] = server_ids[0] == server_ids[1]
     evidence["get_config_shape"] = _shape(settings)
     _write_evidence(tmp_path, evidence)
     assert evidence["stable_server_id"], "hot reload changed the engine server identity"
+    assert not evidence["start"]["migrated_to_v8"], evidence["start"]
+    assert evidence["reload"]["migrated_to_v8"], evidence["reload"]
     for phase in ("start", "reload"):
-        assert evidence[phase]["content_equal_without_secret"], evidence[phase]
         assert evidence[phase]["stored_secret_kind"] in {"bcrypt", "plaintext"}, evidence[phase]
     # The settings Avibe relies on were read, not dropped as unknown keys.
-    assert settings.get("request-retry") == 0
-    assert settings.get("disable-cooling") is True
-    assert settings.get("force-model-prefix") is True
-    assert settings.get("routing", {}).get("strategy") == "fill-first"
+    assert _pick(settings, "routing.retry.request-retry", "request-retry") == 0
+    assert _pick(settings, "routing.cooldown.disable-cooling", "disable-cooling") is True
+    assert _pick(settings, "routing.force-model-prefix", "force-model-prefix") is True
+    assert _pick(settings, "routing.strategy") == "fill-first"
 
 
 def _jwt(claims: dict) -> str:

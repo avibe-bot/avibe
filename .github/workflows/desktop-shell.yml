@@ -164,7 +164,8 @@ jobs:
         shell: bash
         env:
           DOWNLOAD_DIR: ${{ runner.temp }}/desktop-debug-artifact
-          OUTPUT_ARCHIVE: ${{ runner.temp }}/desktop-debug-deps.tar.gz
+          OUTPUT_ARCHIVE: ${{ runner.temp }}/desktop-debug-deps.tar.xz
+          STAGE_DIR: ${{ runner.temp }}/desktop-debug-staged
           EXPECTED_DIGEST: ${{ steps.trusted-artifact.outputs.digest }}
           EXPECTED_SIZE: ${{ steps.trusted-artifact.outputs.size_in_bytes }}
         run: python -I ../scripts/ci_desktop_debug_artifact.py unpack
@@ -202,7 +203,7 @@ jobs:
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: ${{ runner.temp }}/desktop-debug-deps.tar.gz
+          path: ${{ runner.temp }}/desktop-debug-deps.tar.xz
           key: ${{ steps.trusted.outputs.key }}
 
       - name: Stage cached dependencies before use
@@ -213,14 +214,35 @@ jobs:
         env:
           RESTORE_SOURCE: ${{ steps.artifact-unpack.outputs.ready == 'true' && 'artifact' || 'cache' }}
         run: |
-          import os, pathlib, tarfile, tempfile
-          archive = pathlib.Path(os.environ['RUNNER_TEMP'], 'desktop-debug-deps.tar.gz')
+          import errno, os, pathlib, shutil, tarfile, tempfile
+          temp_root = pathlib.Path(os.environ['RUNNER_TEMP'])
           source = os.environ.get('RESTORE_SOURCE', 'cache')
-          with tempfile.TemporaryDirectory(dir='.') as staging, tarfile.open(archive, 'r:gz') as tar:
-              tar.extractall(staging, filter='data')
+          staged_root = temp_root / 'desktop-debug-staged'
+          staged_debug = staged_root / 'debug'
+          if source == 'artifact' and staged_debug.is_dir():
+              target_debug = pathlib.Path('target/debug')
+              if target_debug.exists():
+                  raise FileExistsError('target/debug already exists')
               pathlib.Path('target').mkdir(exist_ok=True)
-              # Preserve the producer's profile-relative layout under desktop/target.
-              pathlib.Path(staging, 'debug').rename('target/debug')
+              try:
+                  staged_debug.rename(target_debug)
+              except OSError as exc:
+                  if exc.errno != errno.EXDEV:
+                      raise
+                  with tempfile.TemporaryDirectory(dir='target') as staging:
+                      copied = pathlib.Path(staging, 'debug')
+                      shutil.copytree(staged_debug, copied, symlinks=False)
+                      copied.rename(target_debug)
+              shutil.rmtree(staged_root, ignore_errors=True)
+          else:
+              xz_archive = temp_root / 'desktop-debug-deps.tar.xz'
+              gz_archive = temp_root / 'desktop-debug-deps.tar.gz'
+              archive, mode = (xz_archive, 'r:xz') if xz_archive.exists() else (gz_archive, 'r:gz')
+              with tempfile.TemporaryDirectory(dir='.') as staging, tarfile.open(archive, mode) as tar:
+                  tar.extractall(staging, filter='data')
+                  pathlib.Path('target').mkdir(exist_ok=True)
+                  # Preserve the producer's profile-relative layout under desktop/target.
+                  pathlib.Path(staging, 'debug').rename('target/debug')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               print(f'Desktop Cargo: installed exact debug-profile dependency cache (source={source}).', file=summary)
 
@@ -551,7 +573,7 @@ jobs:
           CHECK_ACTIONS_CACHE: ${{ matrix.os != 'xcode-27' && steps.trusted.outputs.fresh != 'true' && inputs.cache-maintained }}
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/desktop-debug-deps.tar.gz"
+          archive="$RUNNER_TEMP/desktop-debug-deps.tar.xz"
           rm -f "$archive"
           if [[ "${ARTIFACT_NEEDED:-true}" != true && "${CHECK_ACTIONS_CACHE:-true}" != true ]]; then
             exit 0
@@ -576,9 +598,11 @@ jobs:
               if package['source'] is None:
                   subprocess.run(['cargo', 'clean', '-p', package['id']], check=True)
           PY
-          python ../scripts/desktop_debug_cache.py "$archive"
-          bytes=$(wc -c < "$archive" | tr -d ' ')
           artifact_limit=199000000
+          python ../scripts/desktop_debug_cache.py "$archive" \
+            --max-bytes "$artifact_limit" \
+            --max-uncompressed-bytes 2000000000
+          bytes=$(wc -c < "$archive" | tr -d ' ')
           if [[ "${ARTIFACT_NEEDED:-true}" == true ]]; then
             if (( bytes > 0 && bytes <= artifact_limit )); then
               artifact_budget=fits
@@ -603,7 +627,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ${{ steps.cargo-key.outputs.key }}
-          path: ${{ runner.temp }}/desktop-debug-deps.tar.gz
+          path: ${{ runner.temp }}/desktop-debug-deps.tar.xz
           retention-days: 2
           compression-level: 0
           if-no-files-found: error
@@ -614,5 +638,5 @@ jobs:
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: ${{ runner.temp }}/desktop-debug-deps.tar.gz
+          path: ${{ runner.temp }}/desktop-debug-deps.tar.xz
           key: ${{ steps.cargo-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -6,6 +6,8 @@ export interface VaultFetchOptions {
   headers?: Record<string, string> | string[];
   /** Inline UTF-8 body. File paths and output files belong to the caller. */
   body?: string;
+  /** Short plain-language reason shown on the approval card. */
+  reason?: string;
   approvalWaitSeconds?: number;
   noApprovalWait?: boolean;
 }

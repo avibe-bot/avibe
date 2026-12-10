@@ -21,7 +21,7 @@ const REPORT_TIMEOUT_MS = 2_000;
 /** How long a response that says "retired" waits for the stream's own final
  *  frame, which alone names the new address. */
 const FRAME_WAIT_MS = 3_000;
-const LOCAL_DATABASES = ['avibe-local-store', 'avibe-local-snapshots'];
+const LOCAL_DATABASES = ['avibe-local-store', 'avibe-local-snapshots', 'avibe-voice-takes'];
 /** Every counter by which another tab of this origin knows that what it
  *  captured is void: ``signOutGeneration.ts``, the local store's epoch, the
  *  boot session's generation. Clearing localStorage resets them all. */

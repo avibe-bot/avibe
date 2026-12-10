@@ -533,11 +533,12 @@ def _evaluate_release_ai_if(
     ancestors_succeeded: bool = True,
     backstop_result: str = "success",
     cancelled: bool = False,
+    fields: dict | None = None,
 ) -> bool:
     """Evaluate the small GitHub expression subset used by release_ai jobs."""
     input_tag = tag if event == "workflow_dispatch" else ""
     ref = ref or ("master" if event == "workflow_dispatch" else tag)
-    if "inputs.tag" in expression:
+    if "inputs.tag" in expression.replace("github.event.inputs.tag", ""):
         input_tag = tag
     expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
     # GitHub adds success() to a job condition with no status function.
@@ -560,12 +561,13 @@ def _evaluate_release_ai_if(
         "github.event.inputs.tag": "input_tag",
         "inputs.tag": "input_tag",
         "github.ref_name": "ref",
+        "inputs.dry_run_sha": "dry_run_sha",
     }
     for source, target in replacements.items():
         expression = expression.replace(source, target)
-    expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and ").replace("||", " or "))
-    expression = " ".join(expression.split())
-    return bool(eval(expression, {"__builtins__": {}}, {
+    return bool(_workflow_value(expression, fields or {}, {
+        "always": lambda: True,
+        "dry_run_sha": "",
         "backstop_result": backstop_result,
         "build_result": build_result,
         "desktop_result": desktop_result,
@@ -584,6 +586,15 @@ def _evaluate_release_ai_if(
         "cancelled": lambda: cancelled,
         "startsWith": lambda value, prefix: value.startswith(prefix),
     }))
+
+
+def _workflow_value(expression, fields, names=None):
+    """Evaluate the boolean/string subset used here, not the hosted scheduler."""
+    expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
+    for field, value in fields.items():
+        expression = expression.replace(field, repr(value))
+    expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and ").replace("||", " or "))
+    return eval(" ".join(expression.split()), {"__builtins__": {}}, names or {})
 
 
 def test_official_finalization_serializes_cross_version_decision_and_publication():
@@ -1149,20 +1160,108 @@ def test_outer_signer_admits_only_installer_verified_by_nsis_readback(tmp_path, 
     assert output.read_text().splitlines() == ([] if substituted else [f"CERTUM_INSTALLER={installer}"])
 
 
+@pytest.mark.parametrize(("sha", "tag", "error"), [
+    ("A" * 40, "gh-v4.2.0rc1", None), ("a" * 39, "gh-v4.2.0rc1", "40-hex"),
+    ("g" * 40, "gh-v4.2.0rc1", "40-hex"), ("b" * 40, "gh-v4.2.0rc1", "tip is the candidate"),
+    ("a" * 40, "v4.2.0", "would prove nothing"), ("a" * 40, "not-a-tag", "invalid release tag"),
+])
+def test_release_build_dry_run_admission(tmp_path, sha, tag, error):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())
+    assert workflow[True]["workflow_dispatch"]["inputs"]["dry_run_sha"]["default"] == ""
+    steps = workflow["jobs"]["release-backstop"]["steps"]
+    assert steps[0]["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
+    output, summary = tmp_path / "output", tmp_path / "summary"
+    env = {"EVENT_NAME": "workflow_dispatch", "INPUT_TAG": tag, "DRY_RUN_SHA": sha, "GITHUB_SHA": "a" * 40,
+           "OPENAI_MODEL": "", "MAX_COMMITS": "", "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+    result = subprocess.run(["bash", "-ec", steps[0]["run"]], env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert summary.read_text().splitlines()[0] == "DRY RUN: nothing published."
+    if error:
+        assert result.returncode and error in result.stderr and not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text().splitlines() == [f"tag={tag}"]
+
+
+@pytest.mark.parametrize(("event", "sha"), [("push", ""), ("workflow_dispatch", ""), ("workflow_dispatch", "a" * 40)])
+@pytest.mark.parametrize("reused", [False, True])
+def test_release_build_jobs_and_write_boundaries(event, sha, reused):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())
+    jobs = workflow["jobs"]
+    dry = bool(sha)
+    inputs = {"inputs.dry_run_sha": sha, "github.event_name": event}
+    fields = {"dry_run_sha": sha, "needs.resolve-show-runtime-ref.result": "success",
+              "needs.resolve-show-runtime-canonical.result": "success",
+              "needs.resolve-show-runtime-canonical.outputs.reused": str(reused).lower(),
+              "needs.show-runtime-bundles.result": "skipped" if reused else "success"}
+    enabled = {name for name, job in jobs.items() if _evaluate_release_ai_if(
+        job.get("if", "True"), tag="gh-v4.2.0rc1", event=event, fields=fields,
+        ancestors_succeeded=not (reused and name == "build-assets"),
+    )}
+    expected = {"release-backstop", "resolve-show-runtime-ref", "resolve-show-runtime-canonical", "build-assets"}
+    if not reused:
+        expected.add("show-runtime-bundles")
+    if not dry:
+        expected.add("release")
+    assert enabled == expected
+    privileged = {name for name, job in jobs.items() if "secrets." in str(job)
+                  or set(job.get("permissions", workflow["permissions"]).values()) - {"read", "none"}}
+    assert privileged == {"release"} and (not dry or privileged.isdisjoint(enabled))
+    # Real artifact names remain compatible with Stage 2 and reuse across runs;
+    # rehearsals may consume real sets but must never become their producers.
+    prefix = _workflow_value(workflow["env"]["ARTIFACT_PREFIX"], inputs)
+    assert prefix == ("dry-run-" if dry else "")
+    steps = [s for name in jobs if name != "release" for s in jobs[name]["steps"]]
+    uploads = [s["with"]["name"] for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert set(uploads) == {"${{ env.ARTIFACT_PREFIX }}" + name for name in (
+        "show-runtime-reused-${{ github.run_attempt }}", "show-runtime-${{ matrix.artifact }}-${{ github.run_attempt }}",
+        "canonical-show-runtime-${{ needs.resolve-show-runtime-ref.outputs.ref }}-${{ matrix.artifact }}",
+        "release-dist-${{ github.run_attempt }}")}
+    assert _step(jobs["build-assets"], "Download Show Runtime bundles")["with"]["pattern"] == (
+        "${{ env.ARTIFACT_PREFIX }}show-runtime-*-${{ github.run_attempt }}")
+    for step in steps:
+        uses = step.get("uses", "")
+        assert not uses.startswith("actions/cache")
+        if uses.startswith("actions/setup-node@"):
+            assert _workflow_value(step["with"]["cache"], inputs) == ("" if dry else "npm")
+            assert _workflow_value(step["with"]["package-manager-cache"], inputs) == (not dry)
+        if uses.startswith("actions/setup-python@"):
+            assert "cache" not in step["with"]
+    gate = jobs["release-backstop"]["steps"]
+    assert _workflow_value(gate[1]["with"]["ref"], {**inputs, "github.sha": "a" * 40, "github.ref": "master"}) == (
+        "a" * 40 if dry else "master")
+    assert gate[-1]["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
+    args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + gate[-1]["run"]],
+                                   env={"DRY_RUN_SHA": sha, "GITHUB_REPOSITORY": "o/r", "RELEASE_TAG": "gh-v4.2.0rc1"}, text=True)
+    assert args.splitlines()[3:] == (["--source-sha", sha, "--unpublished-tag"] if dry else ["--tag"]) + ["gh-v4.2.0rc1"]
+
+
+@pytest.mark.parametrize(("event", "sha", "conclusion", "signal"), [
+    ("push", "", "success", True), ("push", "", "failure", True), ("push", "", "cancelled", True),
+    ("workflow_dispatch", "", "success", True), ("workflow_dispatch", "", "failure", True),
+    ("workflow_dispatch", "a" * 40, "success", True), ("workflow_dispatch", "a" * 40, "failure", True),
+    ("workflow_dispatch", "a" * 40, "cancelled", True), ("workflow_dispatch", "a" * 40, "success", False),
+])
+def test_mirror_recognises_only_dispatches_with_the_release_dry_run_title(event, sha, conclusion, signal):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())
+    title = _workflow_value(workflow["run-name"], {"inputs.dry_run_sha": sha, "github.event_name": event})
+    if not sha:
+        assert not title.strip()  # GitHub supplies the original event-specific title.
+    fields = {"github.repository": "avibe-bot/avibe", "github.event_name": "workflow_run",
+              "github.event.workflow.path": ".github/workflows/release_ai.yml", "github.event.workflow_run.event": event,
+              "github.event.workflow_run.conclusion": conclusion, "github.event.workflow_run.display_title": title if signal else ""}
+    mirror = yaml.safe_load((ROOT / ".github/workflows/release-mirror.yml").read_text())
+    job = mirror["jobs"]["mirror"]
+    assert "concurrency" not in mirror and job["concurrency"] == {"group": "release-mirror", "cancel-in-progress": False}
+    condition = job["if"]
+    assert _workflow_value(condition, fields) == (not sha or not signal)
+    # A push commit title can be arbitrary, including the reserved dispatch title.
+    assert _workflow_value(condition, {**fields, "github.event.workflow_run.event": "push"})
+    assert _workflow_value(condition, {**fields, "github.event.workflow.path": ""})
+
+
 def test_release_condition_rejects_failed_backstop():
     jobs = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())["jobs"]
-    expression = jobs["release"]["if"].strip().removeprefix("${{").removesuffix("}}").strip()
-    expression = expression.replace("needs.release-backstop.result", "backstop_result")
-    expression = expression.replace("needs.build-assets.result", "build_result")
-    expression = expression.replace("github.event.inputs.tag", "input_tag").replace("github.ref_name", "ref")
-    expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and ").replace("||", " or "))
-    expression = " ".join(expression.split())
-    result = eval(expression, {"__builtins__": {}}, {
-        "backstop_result": "failure", "build_result": "success", "input_tag": "",
-        "ref": "v4.2.0", "cancelled": lambda: False,
-        "startsWith": lambda value, prefix: value.startswith(prefix),
-    })
-    assert result is False
+    assert not _evaluate_release_ai_if(jobs["release"]["if"], tag="v4.2.0", backstop_result="failure")
 
 
 def test_stable_regressions_take_only_test_files_from_the_workflow_commit():
@@ -1244,6 +1343,9 @@ def test_every_rc_runs_the_stable_release_regressions_on_its_package():
     rc_step_name = "Verify built distribution contracts and release regressions"
     rc_step = _step(rc_job, rc_step_name)
     rc = rc_step["run"]
+    cleanup = rc.split("cleanup_verify_lanes() {\n", 1)[1].split("\n}", 1)[0]
+    assert cleanup.index('chmod -R u+rwX -- "$lanes"') < cleanup.index('rm -rf -- "$lanes"')
+    assert rc.rstrip().endswith("\ncleanup_verify_lanes\ntrap - EXIT")
     assert pytest_files(rc) == pytest_files(stable) == [
         "tests/test_upgrade_flow.py", "tests/test_install_script.py", "tests/e2e/test_install_command.py",
     ]

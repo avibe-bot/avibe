@@ -50,12 +50,12 @@ def _assert_cpa_bearer_consumption(app, upstream, key: str, source_id: str) -> N
     listening = status["listening"]
     [config_path] = list((app.avibe_home / "runtime/model-hub/state/instances").glob("*/config.yaml"))
     engine_config = yaml.safe_load(config_path.read_text())
-    [credential] = engine_config["claude-api-key"]
+    [credential] = engine_config["api-keys"]["claude"]
     upstream.reset_requests()
     result, _, body = _json_request(
         f"http://{listening['host']}:{listening['port']}", "/v1/messages",
         method="POST",
-        headers={"X-Api-Key": engine_config["api-keys"][0]},
+        headers={"X-Api-Key": engine_config["access"]["api-keys"][0]},
         body={
             "model": f"{credential['prefix']}/mock-model",
             "max_tokens": 16,

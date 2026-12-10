@@ -324,6 +324,8 @@ class MockProcess:
 
 
 def _spawn_recording_manager(binary: Path, monkeypatch) -> AvaultAgentManager:
+    from vibe.avault_agent import _binary_identity
+
     socket_path = Path(tempfile.mkdtemp(prefix="avault-ident-", dir="/tmp")) / "s"
     manager = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary))
     monkeypatch.setattr(manager, "_socket_responds", lambda: False)
@@ -331,6 +333,8 @@ def _spawn_recording_manager(binary: Path, monkeypatch) -> AvaultAgentManager:
     def _spawn() -> None:
         manager.binary_identity_path.unlink(missing_ok=True)
         manager._spawned_binary = manager._binary_resolver()
+        manager._spawned_identity = _binary_identity(manager._spawned_binary)
+        manager._spawned_fingerprint = "fp-recorded"
         manager._process = MockProcess()
 
     monkeypatch.setattr(manager, "_spawn_locked", _spawn)
@@ -368,3 +372,343 @@ def test_agent_manager_distrusts_an_agent_it_did_not_record(tmp_path):
     manager = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary))
 
     assert manager.serves_current_binary() is False
+
+
+def test_agent_manager_reset_clears_binary_identity(tmp_path, monkeypatch):
+    binary = tmp_path / "avault"
+    binary.write_text("v1")
+    manager = _spawn_recording_manager(binary, monkeypatch)
+    manager.ensure_running()
+    assert manager.binary_identity_path.exists()
+
+    manager.reset()
+
+    assert not manager.binary_identity_path.exists()
+    assert manager.serves_current_binary() is False
+
+
+def test_agent_manager_ensure_current_binary_rotates_legacy_store_args_and_skips_mismatch_on_cold_start(
+    tmp_path, monkeypatch
+):
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-rot-", dir="/tmp")) / "s"
+    spawns: list[list[str]] = []
+    mismatches: list[str] = []
+
+    manager = AvaultAgentManager(
+        socket_path=socket_path,
+        binary_resolver=lambda: str(binary),
+        store_args=lambda: [],
+    )
+    socket_alive = {"value": False}
+
+    class MockProcess:
+        def poll(self):
+            return None
+
+    def _spawn() -> None:
+        from vibe.avault_agent import _binary_identity
+
+        manager.binary_identity_path.unlink(missing_ok=True)
+        manager._spawned_binary = manager._binary_resolver()
+        manager._spawned_identity = _binary_identity(manager._spawned_binary)
+        manager._spawned_store_args = manager._store_args()
+        manager._spawned_fingerprint = f"fp-rot-{len(spawns)}"
+        spawns.append(list(manager._spawned_store_args))
+        manager._process = MockProcess()
+        socket_alive["value"] = True
+
+    monkeypatch.setattr(manager, "_socket_responds", lambda: socket_alive["value"])
+    monkeypatch.setattr(
+        manager,
+        "_socket_fingerprint",
+        lambda *, expected_pid=None: manager._spawned_fingerprint if socket_alive["value"] else None,
+    )
+    monkeypatch.setattr(manager, "_spawn_locked", _spawn)
+    monkeypatch.setattr(manager, "_wait_for_socket_locked", lambda: None)
+
+    # Cold start: no existing socket or binary identity, so on_mismatch is not triggered.
+    manager.ensure_current_binary(on_mismatch=lambda: mismatches.append("cold"))
+    assert mismatches == []
+    assert spawns == [[]]
+    assert manager.serves_current_binary() is True
+
+    # Simulate an inherited pre-rc11 resident agent (legacy binary.json without store_args).
+    recorded = json.loads(manager.binary_identity_path.read_text(encoding="utf-8"))
+    recorded.pop("store_args", None)
+    manager.binary_identity_path.write_text(json.dumps(recorded), encoding="utf-8")
+    manager._process = None
+    assert manager.serves_current_binary() is False
+
+    def _on_mismatch() -> None:
+        mismatches.append("rotated")
+        manager.reset()
+        socket_alive["value"] = False
+
+    manager.ensure_current_binary(on_mismatch=_on_mismatch)
+    assert mismatches == ["rotated"]
+    assert spawns == [[], []]
+    assert manager.serves_current_binary() is True
+
+
+def test_agent_manager_rejects_binary_swap_during_startup_and_rotates(tmp_path, monkeypatch):
+    from vibe.avault_agent import AvaultAgentBinaryMismatchError, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-swap-", dir="/tmp")) / "s"
+    manager = AvaultAgentManager(
+        socket_path=socket_path,
+        binary_resolver=lambda: str(binary),
+        store_args=lambda: [],
+    )
+    terminated: list[str] = []
+    spawn_generations: list[str] = []
+
+    class MockProcess:
+        def __init__(self, gen: str) -> None:
+            self.gen = gen
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+    def _spawn() -> None:
+        manager.binary_identity_path.unlink(missing_ok=True)
+        manager._spawned_binary = manager._binary_resolver()
+        manager._spawned_identity = _binary_identity(manager._spawned_binary)
+        manager._spawned_store_args = manager._store_args()
+        gen = binary.read_text()
+        spawn_generations.append(gen)
+        manager._process = MockProcess(gen)
+
+    def _wait() -> None:
+        # Simulate atomic binary replacement between exec and socket readiness on the first spawn.
+        if len(spawn_generations) == 1:
+            binary.write_text("avault-0.1.16-replaced-mid-spawn")
+        manager._spawned_fingerprint = f"fp-{len(spawn_generations)}"
+
+    def _term() -> None:
+        proc = manager._process
+        manager._process = None
+        if proc is not None:
+            proc.alive = False
+            terminated.append(proc.gen)
+
+    monkeypatch.setattr(manager, "_spawn_locked", _spawn)
+    monkeypatch.setattr(manager, "_wait_for_socket_locked", _wait)
+    monkeypatch.setattr(manager, "_terminate_process_locked", _term)
+    monkeypatch.setattr(
+        manager,
+        "_socket_fingerprint",
+        lambda *, expected_pid=None: manager._spawned_fingerprint if manager._process else None,
+    )
+
+    # Direct ensure_running() must refuse to record the new binary's identity for the old child.
+    with pytest.raises(AvaultAgentBinaryMismatchError):
+        manager.ensure_running()
+    assert terminated == ["avault-0.1.15"]
+    assert not manager.binary_identity_path.exists()
+    assert manager.serves_current_binary() is False
+
+    # ensure_current_binary() cleanly starts the new binary and records its matching identity.
+    mismatches: list[bool] = []
+    manager.ensure_current_binary(on_mismatch=lambda: mismatches.append(True))
+    assert spawn_generations == ["avault-0.1.15", "avault-0.1.16-replaced-mid-spawn"]
+    assert manager.serves_current_binary(fingerprint="fp-2") is True
+
+
+def test_two_independent_managers_serialize_rotation_across_shared_socket(tmp_path, monkeypatch):
+    from vibe.avault_agent import _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15")
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-xproc-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+
+    # Two independent managers (modeling Web UI process + Controller process sharing one socket).
+    web_mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+    ctrl_mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    # Seed legacy pre-rc11 sidecar without store_args.
+    legacy = _binary_identity(str(binary))
+    assert legacy is not None
+    web_mgr.binary_identity_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    live_fp = {"value": "fp-stale"}
+    web_started = threading.Event()
+    allow_web_finish = threading.Event()
+    spawns: list[str] = []
+    mismatches: list[str] = []
+
+    class MockProcess:
+        def poll(self):
+            return None
+
+    def _wire(mgr: AvaultAgentManager, label: str, *, pause_in_spawn: bool = False) -> None:
+        def _spawn() -> None:
+            mgr.binary_identity_path.unlink(missing_ok=True)
+            mgr._spawned_binary = mgr._binary_resolver()
+            mgr._spawned_identity = _binary_identity(mgr._spawned_binary)
+            mgr._spawned_store_args = mgr._store_args()
+            if pause_in_spawn:
+                web_started.set()
+                assert allow_web_finish.wait(2.0)
+            live_fp["value"] = f"fp-fresh-{label}"
+            mgr._spawned_fingerprint = live_fp["value"]
+            spawns.append(label)
+            mgr._process = MockProcess()
+
+        monkeypatch.setattr(mgr, "_spawn_locked", _spawn)
+        monkeypatch.setattr(mgr, "_wait_for_socket_locked", lambda: None)
+        monkeypatch.setattr(mgr, "_socket_fingerprint", lambda *, expected_pid=None: live_fp["value"])
+
+    _wire(web_mgr, "web", pause_in_spawn=True)
+    _wire(ctrl_mgr, "ctrl")
+
+    def run_web() -> None:
+        def _web_mismatch() -> None:
+            mismatches.append("web")
+            web_mgr.reset()
+            live_fp["value"] = None
+
+        web_mgr.ensure_current_binary(on_mismatch=_web_mismatch)
+
+    t_web = threading.Thread(target=run_web)
+    t_web.start()
+    assert web_started.wait(2.0)
+
+    ctrl_done = threading.Event()
+    ctrl_result: dict[str, bool] = {}
+
+    def run_ctrl() -> None:
+        # Controller waits on the shared cross-process lock, then sees web's fresh generation!
+        with ctrl_mgr.lifecycle_lock(create_parent=False):
+            ctrl_result["serves_current"] = ctrl_mgr.serves_current_binary(fingerprint=live_fp["value"])
+        ctrl_done.set()
+
+    t_ctrl = threading.Thread(target=run_ctrl)
+    t_ctrl.start()
+    time.sleep(0.05)
+    assert not ctrl_done.is_set(), "controller must block on the cross-process socket lock while web rotates"
+    allow_web_finish.set()
+    t_web.join(2.0)
+    t_ctrl.join(2.0)
+
+    assert not t_web.is_alive() and not t_ctrl.is_alive()
+    assert spawns == ["web"]
+    assert mismatches == ["web"]
+    assert ctrl_result == {"serves_current": True}
+    assert ctrl_mgr.serves_current_binary(fingerprint="fp-fresh-web") is True
+
+
+def test_ensure_running_refuses_to_spawn_over_busy_inherited_listener(tmp_path, monkeypatch):
+    """A busy inherited listener that rejects pubkey probes at capacity must never be
+    attributed to a newly spawned child or stamped with the new binary's identity."""
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16-new")
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-busy-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+    spawned: list[bool] = []
+    ready = threading.Event()
+    stop = threading.Event()
+    pubkey_replies = [
+        {"ok": False, "error": "agent busy at capacity"},
+        {"ok": False, "error": "agent busy at capacity"},
+        {"ok": True, "result": {"public_key": "old-pk", "fingerprint": "old-fp"}},
+    ]
+
+    def _serve_busy() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(8)
+            listener.settimeout(0.05)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    header = conn.recv(4)
+                    if len(header) < 4:
+                        continue
+                    length = int.from_bytes(header, "big")
+                    _ = conn.recv(length)
+                    reply = pubkey_replies.pop(0) if pubkey_replies else {"ok": True, "result": {"public_key": "old-pk", "fingerprint": "old-fp"}}
+                    _write_frame(conn, reply)
+
+    thread = threading.Thread(target=_serve_busy, daemon=True)
+    thread.start()
+    assert ready.wait(2.0)
+    try:
+        manager = AvaultAgentManager(
+            socket_path=socket_path,
+            binary_resolver=lambda: str(binary),
+            store_args=lambda: [],
+        )
+        monkeypatch.setattr(manager, "_spawn_locked", lambda: spawned.append(True))
+
+        with pytest.raises(AvaultAgentError, match="busy|live listener"):
+            manager.ensure_running()
+
+        assert spawned == []
+        assert not manager.binary_identity_path.exists()
+        assert manager.serves_current_binary() is False
+        # Listener returns to service after transient capacity error: still the old agent.
+        assert AvaultAgentClient(socket_path).pubkey()["fingerprint"] == "old-fp"
+    finally:
+        stop.set()
+        thread.join(2.0)
+
+
+def test_socket_fingerprint_fails_closed_on_mismatched_or_unavailable_peer_pid(tmp_path, monkeypatch):
+    """When verifying a newly launched child by expected_pid, only an exact peer PID match
+    is accepted; both a different PID and an unavailable (None) kernel attestation fail closed."""
+    from vibe import avault_agent as avault_agent_mod
+
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-pid-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(8)
+            listener.settimeout(0.05)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    header = conn.recv(4)
+                    if len(header) < 4:
+                        continue
+                    length = int.from_bytes(header, "big")
+                    _ = conn.recv(length)
+                    _write_frame(conn, {"ok": True, "result": {"public_key": "pk", "fingerprint": "fp-child"}})
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    try:
+        manager = AvaultAgentManager(socket_path=socket_path)
+
+        # Matching peer PID -> accepted.
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 4242)
+        assert manager._socket_fingerprint(expected_pid=4242) == "fp-child"
+
+        # Different peer PID -> rejected without reading/accepting.
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 9999)
+        assert manager._socket_fingerprint(expected_pid=4242) is None
+
+        # Unavailable kernel attestation (None) -> rejected (fail closed).
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
+        assert manager._socket_fingerprint(expected_pid=4242) is None
+    finally:
+        stop.set()
+        srv.join(2.0)

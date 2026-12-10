@@ -69,15 +69,21 @@ def _session(db, sid, authority, *, edit=False):
         raise MobileError('session_not_found', 404) from None
 
 
-def _local_links(db, instance, binding, pairing, now):
+def acting_subject(caller, owner):
+    return caller.subject if caller.is_remote else owner.subject
+
+
+def _local_links(db, instance, binding, pairing, now, *, subject=None):
     c = links.links.c
-    return [r for r in links.read_links(db, (c.instance_id == instance) & (c.binding == binding) &
-            (c.pairing_epoch == pairing) & c.credential_hash.is_not(None), now)
-            if r['link_state'] in ('usable', 'indeterminate')]
+    scope = ((c.instance_id == instance) & (c.binding == binding) & (c.pairing_epoch == pairing)
+             & c.credential_hash.is_not(None))
+    if subject is not None:
+        scope &= c.subject == subject
+    return [r for r in links.read_links(db, scope, now) if r['link_state'] in ('usable', 'indeterminate')]
 
 
-def _rows(db, owner, now):
-    return _local_links(db, owner.instance, owner.binding, owner.pairing_epoch, now)
+def _rows(db, owner, now, *, subject):
+    return _local_links(db, owner.instance, owner.binding, owner.pairing_epoch, now, subject=subject)
 
 
 def _usable(row, now):
@@ -102,6 +108,11 @@ def _command_scope():
     return _scope(V2Config.load())
 
 
+class _NoAccountLink(MobileError):
+    def __init__(self):
+        super().__init__('device_unavailable', 409)
+
+
 @contextmanager
 def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None, admission=None, receipt=None, open_source=None, first_work=None, allow_empty=False):
     from core.handlers.devices import _enabled, _scope
@@ -122,13 +133,14 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             if (links.device_registry.binding_retired(db, binding) or
                     (auth.is_remote and auth.instance_id != instance)):
                 raise MobileError('instance_access_forbidden', 403)
-            local = _local_links(db, instance, binding, pairing, int(time.time()))
-            if selected and any(r['device_id'] == selected and r['link_state'] == 'indeterminate' for r in local):
-                raise MobileError('instance_eligibility_unavailable', 503)
+            local = _local_links(db, instance, binding, pairing, int(time.time()),
+                                 subject=auth.subject if auth.is_remote else None)
             if not local:
                 if selected and auth.is_remote and auth.is_instance_owner:
                     from core.handlers.device_discovery import refuse_unlinked
                     refuse_unlinked(db, binding, auth.subject, selected)
+                if auth.is_remote:
+                    raise _NoAccountLink()
                 raise MobileError('device_unavailable', 409)
         initialize = (not registry_only and not existing_queue and _incarnation(db) is None and
                       (open_source is None or first_work is not None))
@@ -138,14 +150,15 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         with _release(ctx=ctx, token=token, registry_only=True, registry_write=True,
                       open_source=open_source) as (registry, _, owner, stamp, _):
             if _incarnation(registry) is None:
-                if open_source is None:
-                    store = MobileStore()
-                else:
-                    # Only an admitted create may materialize a sealed queue; reads,
-                    # linking, a bad target and an invalid request are not work.
+                # Only an admitted create may materialize a queue. In particular,
+                # an unknown or foreign target must not create private state.
+                if first_work is not None:
                     cap, args = first_work
                     _, canonical = _select_args(registry, owner, stamp, selected, cap, args, auth)
                     queue.new_deadline(cap + '.create', canonical, time.time())
+                if open_source is None:
+                    store = MobileStore()
+                else:
                     source = open_source(registry)
                     legacy.require_empty_queue(registry, source, initializing=True)
                     store = source.mobile_store(create=True)
@@ -431,7 +444,8 @@ def _after_enqueue(ctx, request, *, observation=None):
         nonlocal live
         if not health:
             with _release(ctx=ctx, existing_queue=True, prepared=handoff is not None, admission=handoff) as (db, private, owner, now, _):
-                row, req = _stored_schedule(private,db,owner,now,request['id'])
+                row, req = _stored_schedule(private,db,owner,now,request['id'],
+                                            subject=acting_subject(ctx.authority, owner))
                 yield db, private, owner, now, row, req
             return
         from core.handlers.device_health_commands import alert_release
@@ -536,7 +550,7 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
 def _select_args(db, owner, now, device, capability, args, caller):
     eligible = []
     matched = False
-    for row in _rows(db, owner, now):
+    for row in _rows(db, owner, now, subject=acting_subject(caller, owner)):
         if device is not None and device != row['device_id']:
             continue
         matched = True
@@ -567,38 +581,42 @@ def _select_args(db, owner, now, device, capability, args, caller):
 def list_items(ctx, capability, *, device=None):
     if capability not in {'alarm','reminder'}:
         raise MobileError('invalid_operation')
-    with _release(ctx=ctx, allow_empty=True) as (db, private, owner, now, _):
-        items = []
-        for row in _rows(db, owner, now):
-            if device is None and not _usable(row, now):
-                continue
-            if device is None or row['device_id'] == device:
-                row = _used(row)
-                if private is not None:
-                    legacy.publish(db, private, owner, row, now)
-                    items.extend(queue.items(private, _target(row), capability, now))
-        return {'items':items}
+    items = []
+    try:
+        with _release(ctx=ctx, allow_empty=True) as (db, private, owner, now, _):
+            for row in _rows(db, owner, now, subject=acting_subject(ctx.authority, owner)):
+                if device is None and not _usable(row, now):
+                    continue
+                if device is None or row['device_id'] == device:
+                    row = _used(row)
+                    if private is not None:
+                        legacy.publish(db, private, owner, row, now)
+                        items.extend(queue.items(private, _target(row), capability, now))
+    except _NoAccountLink:
+        pass
+    return {'items': items}
 
 
-def _stored_schedule(private, db, owner, now, request_id, *, show=False):
+def _stored_schedule(private, db, owner, now, request_id, *, subject, show=False):
     text(request_id)
     if private is None:
         raise MobileError('request_not_found', 404)
-    if show and queue.find_request(private, request_id, instance=owner.instance) is None:
-        target = legacy.staged_target(db, private, owner, request_id)
+    if show and queue.find_request(private, request_id, instance=owner.instance, subject=subject) is None:
+        target = legacy.staged_target(db, private, owner, request_id, subject=subject)
         if target:
             device, kind = target
-            for candidate in _rows(db, owner, now):
+            for candidate in _rows(db, owner, now, subject=subject):
                 if candidate['device_id'] == device:
                     legacy.publish(db, private, owner, _used(candidate), now)
-            row = checked(lambda: _item_target(private, db, owner, now, device, kind, request_id))
+            row = checked(lambda: _item_target(private, db, owner, now, device, kind, request_id, subject=subject))
             t = _target(row)
             item = queue.find_item(private, request_id, **queue._scope(t))
             if item is not None and item['legacy_identifier'] is not None:
                 return row, queue.retained_create(item, t)
-    row = checked(lambda: _stored_target(private, db, owner, now, request_id))
+    row = checked(lambda: _stored_target(private, db, owner, now, request_id, subject=subject))
     queue.expire(private, _target(row), now, schedule_only=True)
-    req = queue.lookup(private, row['epoch'], request_id)
+    req = queue.lookup(private, row['epoch'], request_id, instance=owner.instance,
+                       subject=subject, device_id=row['device_id'])
     if show and req['operation'].endswith('.create'):
         req = queue.with_item_state(req, queue._related_item(private, req))
     return row, req
@@ -616,8 +634,8 @@ def _matching_link(db, owner, now, record):
     return None
 
 
-def _stored_target(private, db, owner, now, request_id):
-    request = queue.find_request(private, request_id, instance=owner.instance)
+def _stored_target(private, db, owner, now, request_id, *, subject):
+    request = queue.find_request(private, request_id, instance=owner.instance, subject=subject)
     if request is not None and request['operation'] in wire.SCHEDULE:
         row = _matching_link(db, owner, now, request)
         if row is not None:
@@ -664,7 +682,10 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
 
 def _cancel_command(receipt, ctx, capability, item_id, device, until):
     with ExitStack() as stack:
-        req, waiter, reused = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
+        try:
+            req, waiter, reused = _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt)
+        except _NoAccountLink:
+            raise MobileError('item_not_found', 404) from None
         return {'request': AcceptedReceipt.facts(receipt.observed(_follow_up(ctx, req, waiter, until, status_only=True))['request']),
                 **({'reused': True} if reused else {})}
 
@@ -674,13 +695,14 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     with _release(ctx=ctx, existing_queue=True, receipt=receipt, allow_empty=True) as (db, private, owner, now, _):
         if private is None:
             raise MobileError('item_not_found', 404)
-        staged = None if device else legacy.staged_target(db, private, owner, item_id)
-        target = device or (staged[0] if staged and staged[1] == capability else None)
+        subject = acting_subject(ctx.authority, owner)
+        staged = legacy.staged_target(db, private, owner, item_id, subject=subject)
+        target = staged[0] if staged and staged[1] == capability and device in (None, staged[0]) else None
         if target is not None:
-            for candidate in _rows(db, owner, now):
+            for candidate in _rows(db, owner, now, subject=subject):
                 if candidate['device_id'] == target:
                     legacy.publish(db, private, owner, _used(candidate), now)
-        row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
+        row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id, subject=subject))
         req, fresh = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = AcceptedReceipt.facts(queue.public(req))
         # An existing pending removal may belong to another Session: say so, so its callback is not promised here.
@@ -689,8 +711,8 @@ def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
         return public, _reserve_wait(stack, private, row, req, ctx, until), reused
 
 
-def _item_target(private, db, owner, now, device, capability, item_id):
-    item = queue.find_item(private, item_id, instance=owner.instance, device_id=device)
+def _item_target(private, db, owner, now, device, capability, item_id, *, subject):
+    item = queue.find_item(private, item_id, instance=owner.instance, subject=subject, device_id=device)
     if item is not None and item['capability'] == capability:
         row = _matching_link(db, owner, now, item)
         if row is not None:
@@ -880,10 +902,12 @@ def _target_can_read(db, row, session_id):
 
     instance = row['instance_id']
     try:
-        ready = instance_binding_generation(instance_id=instance, instance_kind='personal', conn=db) is not None
+        config = V2Config.load()
+        kind = config.remote_access.vibe_cloud.instance_kind
+        ready = instance_binding_generation(instance_id=instance, instance_kind=kind, conn=db) is not None
         record = load_scoped_in_transaction(db, instance_id=instance, subject=row['subject'],
                                             scope_kind='instance', scope_ref=instance)
-        phone = accepted_link_account_context(V2Config.load(), record, binding_gate=ready)
+        phone = accepted_link_account_context(config, record, binding_gate=ready)
     except SQLAlchemyError:
         raise MobileError('instance_eligibility_unavailable', 503) from None
     except Exception:

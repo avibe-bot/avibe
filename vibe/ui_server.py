@@ -23072,6 +23072,7 @@ def _show_guest_lease(config: V2Config | None, share_id: str):
         return show_identity.read_show_guest_lease(
             config,
             request.cookies.get(show_identity.show_guest_cookie_name(share_id)),
+            request_host=_effective_request_host(),
             expected_share_id=share_id,
         )
     except (ShowPageError, show_identity.ShowIdentityError):
@@ -23171,21 +23172,21 @@ async def complete_show_identity_login():
 
         try:
             show_identity.consume_verified_show_identity(identity)
+            lease = show_identity.make_show_guest_lease(
+                config,
+                request_host=_effective_request_host(),
+                page_id=page.session_id,
+                share_id=state.share_id,
+                normalized_email=identity.normalized_email,
+                grant=grant,
+            )
         except show_identity.ShowIdentityError as exc:
+            if exc.reason == "invalid_lease":
+                return _show_identity_error_response("identity_unavailable", 503)
             return _show_identity_error_response(
                 exc.reason,
                 _show_identity_error_status(exc.reason),
             )
-
-        # This browser-session lease intentionally has no live revision check:
-        # membership changes affect new admissions, not a page already opened.
-        lease = show_identity.make_show_guest_lease(
-            config,
-            page_id=page.session_id,
-            share_id=state.share_id,
-            normalized_email=identity.normalized_email,
-            grant=grant,
-        )
         response = redirect(state.return_target, code=303)
         response.set_cookie(
             show_identity.show_guest_cookie_name(state.share_id),

@@ -416,6 +416,7 @@ def test_rehearsal_contract_runs_in_dedicated_parallel_job_and_gates_pr_and_mast
     # Failing, cancelling, or unexpectedly skipping rehearsal-contract fails fast-gate.
     dispatch = dict.fromkeys(LINUX, "run")
     fast_needs = {name: {"result": "success"} for name in LINUX}
+    fast_needs["ui-browser-targeted"] = {"result": "skipped"}
     fast_needs["changes"] = {
         "result": "success",
         "outputs": {
@@ -427,6 +428,8 @@ def test_rehearsal_contract_runs_in_dedicated_parallel_job_and_gates_pr_and_mast
             "ui_test_mode": "full",
             "ui_test_shards": json.dumps(ui_test_shards(True, mode="PR")),
             "ui_test_selected_files": "[]",
+            "ui_browser_targeted_mode": "skip",
+            "ui_browser_targeted_specs": "[]",
         },
     }
     verify("fast-gate", fast_needs)
@@ -453,6 +456,7 @@ def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_ga
         "sensitive-proof",
         "desktop-cache-maintenance",
         "publish-python-tia-map",
+        "ui-browser-targeted",
     } | FAST | PR_TESTS | HEAVY | GATES.keys()
     assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
@@ -1120,6 +1124,8 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
     jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub', 'windows-agent'}
     dispatch = dict.fromkeys(jobs, 'run')
     needs = {name: {'result': 'success'} for name in jobs}
+    if gate == 'fast-gate':
+        needs['ui-browser-targeted'] = {'result': 'skipped'}
     if gate == 'sensitive-proof':
         needs.update({name: {'result': 'skipped'} for name in GATES})
     needs['changes'] = {
@@ -1133,6 +1139,8 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
             'ui_test_mode': 'full',
             'ui_test_shards': json.dumps(ui_test_shards(True, mode='PR')),
             'ui_test_selected_files': '[]',
+            'ui_browser_targeted_mode': 'skip',
+            'ui_browser_targeted_specs': '[]',
             'macos_native_checks': json.dumps({'lifecycle': 'skip', 'web_fetch': 'skip', 'installer': 'run'}),
             'macos_native_targets': json.dumps(['macos-15']),
         },
@@ -1514,6 +1522,7 @@ def test_w3_pr_4513_docs_only_preserves_skip_under_portfolio_and_real_required_g
 
     # Real fast-gate accepts a verified docs-only skip and rejects any failure, forged skip, or non-PR mode.
     fast_needs = {job: {"result": "skipped"} for job in LINUX}
+    fast_needs["ui-browser-targeted"] = {"result": "skipped"}
     fast_needs["changes"] = {"result": "success", "outputs": outputs}
     verify("fast-gate", fast_needs)
 
@@ -2837,12 +2846,32 @@ def test_domain_isolated_pr_routing_and_artifact_dependency_completeness():
     # 10. fast-gate accepts valid domain-isolated skips, but rejects forged all-skip non-docs PRs.
     ui_dispatch = {job: ("run" if job in {"ui-checks", "ui-tests", "build-linux-artifacts"} else "skip") for job in FAST | PR_TESTS | HEAVY}
     ui_needs = {job: {"result": "success" if ui_dispatch[job] == "run" else "skipped"} for job in LINUX}
-    ui_needs["changes"] = {"result": "success", "outputs": {"portfolio": "true", "docs_only": "false", "dispatch_jobs": json.dumps(ui_dispatch)}}
+    ui_needs["ui-browser-targeted"] = {"result": "skipped"}
+    ui_needs["changes"] = {
+        "result": "success",
+        "outputs": {
+            "portfolio": "true",
+            "docs_only": "false",
+            "dispatch_jobs": json.dumps(ui_dispatch),
+            "ui_browser_targeted_mode": "skip",
+            "ui_browser_targeted_specs": "[]",
+        },
+    }
     verify("fast-gate", ui_needs)
 
     all_skip = dict.fromkeys(FAST | PR_TESTS | HEAVY, "skip")
     forged_needs = {job: {"result": "skipped"} for job in LINUX}
-    forged_needs["changes"] = {"result": "success", "outputs": {"portfolio": "true", "docs_only": "false", "dispatch_jobs": json.dumps(all_skip)}}
+    forged_needs["ui-browser-targeted"] = {"result": "skipped"}
+    forged_needs["changes"] = {
+        "result": "success",
+        "outputs": {
+            "portfolio": "true",
+            "docs_only": "false",
+            "dispatch_jobs": json.dumps(all_skip),
+            "ui_browser_targeted_mode": "skip",
+            "ui_browser_targeted_specs": "[]",
+        },
+    }
     with pytest.raises(ValueError, match="at least one producer"):
         verify("fast-gate", forged_needs)
 
@@ -2934,6 +2963,7 @@ def test_cross_domain_file_reads_have_no_routing_drift():
         "tests/test_ci_manifest_guard.py",
         "tests/test_ci_python_tia.py",
         "tests/test_ci_ui_vitest_tia.py",
+        "tests/test_ci_ui_browser_tia.py",
         "tests/test_incus_regression.py",
     }
     missing_py_contracts: dict[str, set[str]] = {}

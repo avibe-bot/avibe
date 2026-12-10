@@ -211,11 +211,12 @@ def require_empty_queue(reg, source, *, initializing=False):
                     raise MobileError('private_storage_unavailable', 503) from exc
 
 
-def staged_target(reg, db, owner, item):
+def staged_target(reg, db, owner, item, *, subject):
     cut = _get(reg, ROOT + 'cut')
     if cut is not None:
         candidate = next(evidence.raw_rows(db, "SELECT device,kind FROM channel_legacy_items WHERE id=? AND cut=? AND instance=? AND binding=? "
-                              "AND outcome='staged' AND publication IS NULL", (item, cut, owner.instance, owner.binding)), None)
+                              "AND subject=? AND outcome='staged' AND publication IS NULL",
+                              (item, cut, owner.instance, owner.binding, subject)), None)
         if candidate:
             try:
                 return tuple(evidence.decode(v) for v in candidate)

@@ -245,14 +245,31 @@ def test_unusable_activity_preserves_native_work(flow, bad_seen):
         assert not db.execute('SELECT id FROM channel_items').fetchone()
 
 
-def test_schedule_cli_member_floor_not_device_owner(local_flow):
+def _enroll_member_phone():
+    stamp = int(time.time())
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(registry.sessions.insert().values(
+            binding='binding', subject='member', session_id='member-phone-sid', email='member@example.invalid',
+            login_role='member', device_id='member-phone', kind='iphone_app', identity_source='installation',
+            signed_in_at=stamp, last_active_at=stamp, cookie_exp=stamp+900, expires_at=stamp+900))
+    token, challenge = candidate()
+    admission = devices.issue_link(('binding', 'member', False, 'member-phone-sid'), 'instance', {'challenge': challenge})
+    devices.redeem_link({'code': admission['code'], 'credential': token}, None)
+    devices.report_manifest(token, {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC',
+                                    'capabilities': {'alarm': 'authorized'}})
+
+
+def test_schedule_cli_member_floor_requires_own_link(local_flow):
     _, _, _, _ = local_flow
     def caller(role, subject, instance):
         return service.Invocation(None, AuthorizationContext(instance_role=role, subject=subject,
                                   instance_id=instance, is_remote=True))
-    member = caller('member', 'another-person', 'instance')
+    member = caller('member', 'member', 'instance')
+    with pytest.raises(MobileError, match='device_unavailable'):
+        create(member)
+    _enroll_member_phone()
     req = create(member)
-    assert req['device_id'] == 'phone'
+    assert req['device_id'] == 'member-phone'
     assert devices.list_items(member, 'alarm')['items'][0]['id'] == req['id']
     for bad in (caller('viewer', 'another-person', 'instance'), caller('member', None, 'instance'),
                 caller('member', 'another-person', 'elsewhere')):
@@ -262,7 +279,7 @@ def test_schedule_cli_member_floor_not_device_owner(local_flow):
 
 
 @pytest.mark.parametrize('deny_callback', [False, True])
-def test_instance_items_do_not_upgrade_callback_authority(local_flow, deny_callback):
+def test_account_items_do_not_upgrade_callback_authority(local_flow, deny_callback):
     from core import scheduled_tasks
     from storage import resource_access_service as access
     from storage.models import agents
@@ -281,9 +298,13 @@ def test_instance_items_do_not_upgrade_callback_authority(local_flow, deny_callb
         with pytest.raises(MobileError, match='session_not_found'):
             service._session(db, bot_origin.session_id, member.authority, edit=True)
     foreign = create(bot_origin)
-    assert devices.list_items(member, 'alarm')['items'][0]['id'] == foreign['id']
-    assert devices.show_request(member, foreign['id'])['request']['title'] == 'Wake up'
-    assert devices.cancel_item(member, 'alarm', foreign['id'])['request']['state'] == 'canceled'
+    assert devices.list_items(member, 'alarm') == {'items': []}
+    with pytest.raises(MobileError, match='request_not_found'):
+        devices.show_request(member, foreign['id'])
+    with pytest.raises(MobileError, match='item_not_found'):
+        devices.cancel_item(member, 'alarm', foreign['id'])
+    assert devices.cancel_item(origin, 'alarm', foreign['id'])['request']['state'] == 'canceled'
+    _enroll_member_phone()
     own_request = create(member)
     with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (own_request['id'],))

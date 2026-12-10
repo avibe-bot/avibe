@@ -1222,3 +1222,288 @@ describe('VaultApprovalCard narrow-width footer layout', () => {
     expect(badge.parentElement?.className).toContain('flex-wrap');
   });
 });
+
+describe('VaultApprovalCard human-review order, reason, and silence visibility', () => {
+  const baseSession = {
+    id: 'sessyzd633d4e',
+    title: 'Supabase dev key rotation',
+    label: null,
+    platform: 'web',
+    scope_kind: 'channel',
+    is_workbench: false,
+  };
+
+  it('orders details as Session -> Reason -> Command/Egress -> Secret and shows reason with command', async () => {
+    await i18n.changeLanguage('en');
+    const req: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_reason_cmd',
+      secret_name: 'DEPLOY_TOKEN',
+      session: baseSession,
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['DEPLOY_TOKEN'],
+        protected_secret_names: [],
+        reason: 'Sync nightly embeddings index',
+        command: 'python scripts/sync.py --since 2026-12-01',
+        egress: 'POST api.openai.com/v1/embeddings',
+        grant_options: [{ grant_id: 'grt_1', unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const sessionEl = screen.getByText('Supabase dev key rotation');
+    const reasonEl = screen.getByText('Sync nightly embeddings index');
+    const commandEl = screen.getByText('python scripts/sync.py --since 2026-12-01');
+    const egressEl = screen.getByText('POST api.openai.com/v1/embeddings');
+    const secretEl = screen.getByText('DEPLOY_TOKEN');
+
+    expect(Boolean(sessionEl.compareDocumentPosition(reasonEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(reasonEl.compareDocumentPosition(commandEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(commandEl.compareDocumentPosition(egressEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(egressEl.compareDocumentPosition(secretEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+  });
+
+  it('omits the silence line when a command is present without a reason', async () => {
+    await i18n.changeLanguage('en');
+    const req: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_cmd_only',
+      secret_name: 'DEPLOY_TOKEN',
+      session: baseSession,
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['DEPLOY_TOKEN'],
+        protected_secret_names: [],
+        command: 'bash deploy.sh --env staging',
+        grant_options: [{ grant_id: 'grt_2', unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText('bash deploy.sh --env staging')).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+  });
+
+  it.each(['en', 'zh'] as const)('makes silence visible when neither reason nor command/egress was given (%s)', async (language) => {
+    await i18n.changeLanguage(language);
+    const copy = language === 'zh' ? zh : en;
+    const req: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_silent',
+      secret_name: 'LEGACY_TOKEN',
+      session: baseSession,
+      delivery: {},
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['LEGACY_TOKEN'],
+        protected_secret_names: [],
+        grant_options: [{ grant_id: 'grt_3', unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    const sessionEl = screen.getByText('Supabase dev key rotation');
+    const silentEl = screen.getByText(copy.vaults.approval.noReason);
+    const secretEl = screen.getByText('LEGACY_TOKEN');
+    expect(Boolean(sessionEl.compareDocumentPosition(silentEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(silentEl.compareDocumentPosition(secretEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  });
+
+  it('derives fetch egress fallback for pre-upgrade pending fetch requests with null card.egress', async () => {
+    await i18n.changeLanguage('zh');
+    const legacyFetchReq: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_8801fb4f955c',
+      secret_name: 'SUPABASE_OPS_WRITE_TOKEN',
+      session: baseSession,
+      delivery: { mode: 'fetch', host: 'api.supabase.com', method: 'POST' },
+      card: {
+        ...protectedAccess.card,
+        secret_names: ['SUPABASE_OPS_WRITE_TOKEN'],
+        protected_secret_names: ['SUPABASE_OPS_WRITE_TOKEN'],
+        command: null,
+        egress: null,
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={legacyFetchReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText('POST api.supabase.com')).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.approval.noReason)).toBeNull();
+  });
+
+  it('shows reason alone without the silence notice when command and egress are absent', async () => {
+    await i18n.changeLanguage('en');
+    const req: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_reason_only',
+      session: baseSession,
+      delivery: {},
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['API_TOKEN'],
+        protected_secret_names: [],
+        reason: 'Verify staging deployment health',
+        grant_options: [{ grant_id: 'grt_ro', unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={req} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('Verify staging deployment health')).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+  });
+
+  it('never shows the silence notice on sign or delete cards and uses deleteReason label on delete cards', async () => {
+    await i18n.changeLanguage('zh');
+    const signReq: VaultRequest = {
+      id: 'vrq_sign_no_reason',
+      request_type: 'sign',
+      secret_name: 'WALLET_KEY',
+      status: 'pending',
+      session: baseSession,
+      delivery: { scheme: 'ecdsa-secp256k1-recoverable', digest: '0x' + 'ab'.repeat(32) },
+      card: {
+        request_type: 'sign',
+        kind: 'keypair',
+        protection: 'standard',
+        secret_name: 'WALLET_KEY',
+      },
+    };
+    const { unmount } = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={signReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByText(zh.vaults.approval.noReason)).toBeNull();
+    unmount();
+
+    const delWithoutReason: VaultRequest = {
+      id: 'vrq_del_no_reason',
+      request_type: 'delete',
+      secret_name: 'OLD_KEY',
+      status: 'pending',
+      session: baseSession,
+      delivery: {},
+      card: {
+        request_type: 'delete',
+        protection: 'standard',
+        secret_name: 'OLD_KEY',
+      },
+    };
+    const { unmount: unmountDel1 } = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={delWithoutReason} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByText(zh.vaults.approval.noReason)).toBeNull();
+    unmountDel1();
+
+    const delWithReason: VaultRequest = {
+      ...delWithoutReason,
+      id: 'vrq_del_with_reason',
+      card: { ...delWithoutReason.card, reason: '旧测试密钥已轮换废弃' },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={delWithReason} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(zh.vaults.approval.deleteReason)).toBeTruthy();
+    expect(screen.getByText('旧测试密钥已轮换废弃')).toBeTruthy();
+  });
+
+  it('handles array commands, inject fallback, and TOTP without reason cleanly', async () => {
+    await i18n.changeLanguage('en');
+    const arrayCmdReq: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_array_cmd',
+      session: baseSession,
+      delivery: { mode: 'run' },
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['API_TOKEN'],
+        protected_secret_names: [],
+        command: ['python', 'sync.py', '--dry-run'] as unknown as string,
+        grant_options: [{ grant_id: 'grt_arr', unlock_material: [] }],
+      },
+    };
+    const { unmount: unmountArr } = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={arrayCmdReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('python sync.py --dry-run')).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+    unmountArr();
+
+    const injectFallbackReq: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_inject_fb',
+      session: baseSession,
+      delivery: { mode: 'inject', format: 'dotenv', path: '/tmp/app.env' },
+      card: {
+        request_type: 'access',
+        protection: 'standard',
+        secret_names: ['API_TOKEN'],
+        protected_secret_names: [],
+        grant_options: [{ grant_id: 'grt_inj', unlock_material: [] }],
+      },
+    };
+    const { unmount: unmountInj } = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={injectFallbackReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('inject (dotenv) -> /tmp/app.env')).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+    unmountInj();
+
+    const totpNoReasonReq: VaultRequest = {
+      ...protectedAccess,
+      id: 'vrq_totp_no_reason',
+      session: baseSession,
+      delivery: { mode: 'totp', field: 'totp' },
+      card: {
+        request_type: 'access',
+        purpose: 'totp',
+        protection: 'standard',
+        secret_names: ['GITHUB_LOGIN'],
+        protected_secret_names: [],
+        command: 'vibe vault totp GITHUB_LOGIN.totp',
+        grant_options: [{ grant_id: 'grt_totp', one_shot: true, unlock_material: [] }],
+      },
+    };
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultApprovalCard request={totpNoReasonReq} onResolved={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText('vibe vault totp GITHUB_LOGIN.totp')).toBeTruthy();
+    expect(screen.queryByText(en.vaults.approval.noReason)).toBeNull();
+  });
+});

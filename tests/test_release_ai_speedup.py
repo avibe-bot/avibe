@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,42 @@ def _fixture_git(directory: Path, *arguments: str) -> str:
         ],
         check=True, capture_output=True, text=True, timeout=15,
     ).stdout.strip()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires Bash and POSIX directory modes")
+@pytest.mark.parametrize(("verify_status", "rm_status"), [(0, 0), (0, 74), (23, 74)])
+def test_verify_lane_cleanup_preserves_the_primary_status(tmp_path: Path, verify_status: int, rm_status: int) -> None:
+    command = _step("release_ai.yml", "build-assets", "Verify built distribution contracts and release regressions")["run"]
+    cleanup = re.search(r"^cleanup_verify_lanes\(\) \{.*?^\}\ntrap [^\n]+ EXIT$", command, re.M | re.S)
+    assert cleanup is not None
+    lanes = tmp_path / "lanes"
+    readonly = lanes / "unit/pytest/uv-bin"
+    readonly.mkdir(parents=True)
+    (readonly / "uv").touch()
+    readonly.chmod(0o555)
+    # The full-step test below checks the real checkout. Here force a distinct
+    # removal error to tell it apart from the original verification failure.
+    script = "set -euo pipefail\ngit() { :; }\n" + cleanup[0] + "\n"
+    if rm_status:
+        script += f"rm() {{ echo 'removal failed' >&2; return {rm_status}; }}\n"
+    if verify_status:
+        script += f"echo 'unit lane failed'; exit {verify_status}"
+    else:
+        script += command[command.rindex("\ncleanup_verify_lanes\n"):]
+    try:
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=tmp_path, env={"PATH": os.environ["PATH"], "lanes": str(lanes)},
+            capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == (verify_status or rm_status), result.stderr
+        assert lanes.exists() == bool(rm_status)
+        if rm_status:
+            assert "removal failed" in result.stderr
+        if verify_status:
+            assert "unit lane failed" in result.stdout
+    finally:
+        if readonly.exists():
+            readonly.chmod(0o755)
 
 
 @pytest.mark.parametrize("case", ["all-pass", "dist-fail", "unit-fail", "docker-fail", "dist-mutated"])
