@@ -94,7 +94,7 @@ const designFrames = frames([
     { address: address({ healthConnected: false }), rename: { step: 'form', name: 'maxwell' } }),
   frame('form-take-back', '更改域名 · 等待期内自己的旧名字：带真实日期，可以直接拿回', WIDE,
     { address: address({ retired: [studio] }), rename: { step: 'form', name: 'studio' } }),
-  frame('form-taken', '更改域名 · 名字拿不到：只说已被占用，下面收起', MID, { rename: { step: 'form', name: 'max', refusal: { code: 'taken' } } }),
+  frame('form-taken', '更改域名 · 名字拿不到：只说不可用，下面收起', MID, { rename: { step: 'form', name: 'max', refusal: { code: 'taken' } } }),
   frame('form-limit', '更改域名 · 账号持有的名字到上限：数字和日期来自 avibe.bot，下面收起', MID,
     { address: address({ retired: [studio] }), rename: { step: 'form', name: 'maxim', refusal: { code: 'name_holding_limit_reached', held: 6, earliestReleaseAt: '2026-12-21T00:00:00.000Z' } } }),
   frame('form-limit-phone', '到上限的拒绝 · 375 宽', PHONE,
