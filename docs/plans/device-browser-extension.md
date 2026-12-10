@@ -43,7 +43,7 @@ Or, with "Let Agents use this browser directly" turned on for that browser (off 
 
 ## Design frames
 
-The frames are code in `ui/design/frames/browser-extension/` (status `proposed`), drawn with Avibe's tokens and primitives; the pieces that do not exist yet are in `ui/design/kit/browser-extension.tsx`, with the sample requests in `kit/browser-extension-data.tsx`. Every request a view shows is one record (instance, chat, Agent, valid-until time), so no view can show one request's identity for another. Data is made up (example.test sites, sample instances). Render them with `npm run design:shot -- browser-extension` (add `--lang en` for English); every frame has a light and a dark theme. The second review's open product items (B) were decided by the owner on 2026-12-10 at 15:18 as the review recommended (see "Decided on 2026-12-10 at 15:18").
+The frames are code in `ui/design/frames/browser-extension/` (status `proposed`), drawn with Avibe's tokens and primitives; the pieces that do not exist yet are in `ui/design/kit/browser-extension.tsx`, with the sample requests in `kit/browser-extension-data.tsx`. Every request a view shows is one record (instance, chat, Agent, valid-until time), so no view can show one request's identity for another. Data is made up (example.test sites, sample instances). Render them with `npm run design:shot -- browser-extension` (add `--lang en` for English); every frame has a light and a dark theme. English light-theme exports of key frames are in `docs/images/device-browser-extension/r2-*.png` for reading without a checkout; the frames stay the source. The second review's open product items (B) were decided by the owner on 2026-12-10 at 15:18 as the review recommended (see "Decided on 2026-12-10 at 15:18").
 
 ### The extension's popup (380 px wide, Chrome's popup width)
 
@@ -159,7 +159,7 @@ For cyh and security (question 5): with a standing switch in place of each click
 
 ## Connection security
 
-Decided by the owner on 2026-12-10, after the tunnel review (`tunnel.md`): the extension dials each instance's own HTTPS origin and keeps one WSS per linked instance (architecture §3.3), and what travels over it is **encrypted end to end at the application layer**, because the tunnel's edge terminates TLS.
+Decided by the owner on 2026-12-10, after the tunnel review: the extension dials each instance's own HTTPS origin and keeps one WSS per linked instance (architecture §3.3), and what travels over it is **encrypted end to end at the application layer**, because the tunnel's edge terminates TLS.
 
 - Each instance's public key reaches the extension in a list the account service signs (account, instance ID, instance public key). The extension checks it against a root built into the extension and pins the key per instance. It never trusts a key taken from the same public connection it is protecting.
 - The inner channel is **mutually authenticated**: the extension proves the instance holds the pinned key, and the instance proves the extension holds its link. The link credential, every lease token and all business data (requests, actions, snapshots, screenshots, records) travel only inside it. The outer connection carries no business credential, including no Web session cookie: the instance's Web SID is `Path=/`, so a different URL path does not isolate it, and the extension's outer upgrade must be shown to send none (**待 cyh**, question 1).
@@ -241,7 +241,7 @@ Not decided here. The review's four question groups, the C parts of gaps 11 and 
 
 ## Feature completeness checklist
 
-From the round-1 review (`review.md` of PM's matter), rescored by the second review (`review-r2.md`: 22 C, 22 P, 2 M), then this round's self-score. **C** covered by a frame or a rule here, **P** partial, **M** missing.
+From the round-1 review, rescored by the second independent review (22 C, 22 P, 2 M), then this round's self-score. **C** covered by a frame or a rule here, **P** partial, **M** missing.
 
 | # | Stage | Scenario | Review r2 | Now | Where / who |
 |---|---|---|---|---|---|
@@ -257,7 +257,7 @@ From the round-1 review (`review.md` of PM's matter), rescored by the second rev
 | 10 | Ask | Agent asks; waiting | C | C | chat/ask, chat/request-card |
 | 11 | Ask | No browser; offline; several browsers | P | C | card `no-browser`, `offline`; several browsers: the Agent asks (rule, §5) |
 | 12 | Ask | Expires, cancelled, declined | P | C | card `expiring`, `cancelled`, `expired`, `declined`; popup/request-gone |
-| 13 | Ask | Two chats waiting; nothing waiting | P | C | popup/two-requests, popup/active-waiting, popup/ended, card `busy`; prototype ⑤ |
+| 13 | Ask | Two chats waiting; nothing waiting | P | C | popup/two-requests, popup/active-waiting, popup/ended, card `busy`; click-through prototype |
 | 14 | Ask | Popup names the chat and Agent | P | C | popup/request; disclosure rule; fallback 待 cyh (2) |
 | 15 | Hand-over | Click → group → attach → bar | C | C | popup/request, sketches 06, 06b |
 | 16 | Hand-over | Attach fails | P | P | popup/cannot-hand-over; PDF viewer 待 cyh (4) |
