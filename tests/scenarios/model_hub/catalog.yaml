@@ -2966,7 +2966,7 @@ scenarios:
     owning_layer: manual live-vendor regression
     evidence: docs/plans/model-hub-e2e-test-plan.md#c-oauth-lifecycle-c30c40-partial-by-1
   - id: D1
-    name: A later subscription is placed ahead of an API-key source
+    name: A new eligible source joins the end of each backend's default routing order
     status: assert
     kind: placement
     # A hermetic E2E cannot add a subscription: a native takeover validates its grant with the provider.

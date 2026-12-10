@@ -66,7 +66,7 @@ Out of scope (documented, not dropped silently):
 ### D. Per-turn routing, fallback, capability behavior (C41–C50, C74–C81)
 | ID | Steps | Expect | Status |
 |---|---|---|---|
-| D1 | add api_key source first, subscription-class source second | the subscription is placed ahead of the key (decision D-1, #2156); a contract test owns it, since adding a subscription hermetically is impossible (a takeover validates its grant with the provider) | contract |
+| D1 | add api_key source first, subscription-class source second | the subscription joins after the key; a contract test owns it, since adding a subscription hermetically is impossible (a takeover validates its grant with the provider) | contract |
 | D2 | turn with hop0 healthy | served; provenance records hop; usage metered | assert |
 | D3 | hop0 → 429 before first output | same-turn failover to hop1; `switch` event; hop0 cools for the later of its initial local backoff (60–72s) and a valid Retry-After that survives the managed engine (D-4); chat copy unchanged (silent) | assert |
 | D4 | hop0 → quota (`insufficient_quota`) | fallback, cooldown 300s | assert |
@@ -160,7 +160,7 @@ Unit/contract suites already cover: config validation, guard structure, classifi
 
 ## 5. Owner decision ledger
 
-- **D-1 subscription-first placement (decided, #2156).** A subscription is placed before API keys at placement time. Affects D1.
+- **D-1 add-time placement.** Append each new eligible source after the backend's existing providers. Existing defaults and model-specific overrides keep their order. Affects D1.
 - **D-2 `count_tokens` 404.** Serve it (proxy to upstream tokenizers or estimate) or document Claude Code context-estimation degradation in hub mode? Affects D11.
 - **D-3 missing `modelHub.*` browser i18n keys + absent Python-bundle codes.** Fix now (makes B11 pass) or baseline as expected-fail for this round?
 - **D-4 Retry-After honoring (approved 2026-09-09).** Use the later of

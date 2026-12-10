@@ -10185,6 +10185,38 @@ def test_completed_hub_oauth_persists_only_a_response_proven_protocol(tmp_path):
     assert adapter.revoked == []
 
 
+@pytest.mark.asyncio
+async def test_settings_and_onboarding_creates_append_even_after_removal(tmp_path):
+    """Both UIs use the same create-key and OAuth completion endpoints."""
+    service, store, adapter = _service(tmp_path)
+
+    async def sign_in():
+        flow = (await service.oauth_start({"vendor": "anthropic", "channel": "hub"}))["flow"]["flow_id"]
+        adapter.flows[flow] = replace(adapter.flows[flow], state="success", credential_ref=f"cred_{flow}")
+        return (await service.oauth_status(flow))["source"]["id"]
+
+    first = await sign_in()
+    key = (await service.create_source({
+        "kind": "api_key", "vendor": "anthropic", "key": "fixture-key",
+    }))["source"]["id"]
+    for backend in ("claude", "opencode", "vibey"):
+        assert store.config.effective_source_order(backend) == [first, key]
+
+    with pytest.raises(ModelHubError) as guard:
+        await service.delete_source(first)
+    await service.delete_source(
+        first, force=True, confirmed_remove_hops=guard.value.data["would_remove_hops"],
+        confirmed_interruptions=guard.value.data["would_interrupt"],
+    )
+    again = await sign_in()
+    assert again != first
+    for backend in ("claude", "opencode", "vibey"):
+        assert service.get_agent_sources(backend)["sources"]["order"] == [key, again]
+    chain = service.agent_chain("claude", "claude-opus-4-6")
+    assert chain["route_origin"] == "automatic"
+    assert [hop["source_id"] for hop in chain["chain"]] == [key, again]
+
+
 @pytest.mark.parametrize("observed", [False, True])
 def test_completed_hub_oauth_saves_fixed_protocol_as_unverified(tmp_path, observed):
     service, store, adapter = _service(tmp_path)

@@ -34,6 +34,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from typing import TYPE_CHECKING
 
@@ -509,8 +510,26 @@ FIXTURE_GROUPS: tuple[FixtureGroup, ...] = (
     FixtureGroup(
         name="voice-shortcut",
         suite="voice-shortcut",
-        roots=("e2e/voice-shortcut/fixture.tsx",),
-        specs=(("voice-shortcut", "hold.spec.ts"), ("voice-shortcut", "glass.spec.ts")),
+        roots=(
+            "src/components/voice/ComposerHold.tsx",
+            "src/components/voice/MainBotVoice.tsx",
+            "src/components/voice/VoiceArcOverlay.tsx",
+            "src/components/voice/VoiceCard.tsx",
+            "src/components/voice/useHoldToTalk.ts",
+            "src/components/voice/voiceArc.ts",
+        ),
+        # Auto-select only currently-green Chromium specs for Layer 3 / config / fixture
+        # edits. `hold.spec.ts` is stale after PR #5024 replaced desktop `MouseHint`
+        # (`voice.composer.releaseToSend` / `mouseArmed`) with `VoiceArcOverlay`, and
+        # `glass.spec.ts` hangs Linux WPE WebKit (`WPEWebProcess didn't exit`). Direct
+        # edits to `ui/e2e/voice-shortcut/*.spec.ts` still run via Layer 1a.
+        specs=(("voice-shortcut", "card-header.spec.ts"),),
+        local_stop_prefixes=(
+            "src/components/workbench/",
+            "src/lib/localSnapshots",
+            "src/lib/localStore",
+            "src/lib/motion",
+        ),
         fixture_files=("ui/e2e/voice-shortcut/fixture.tsx", "ui/e2e/voice-shortcut/fixture.html"),
     ),
     FixtureGroup(
@@ -1161,6 +1180,36 @@ def select_ui_browser_tests(
     )
 
 
+# Temporary: the selectable suites have no green WebKit baseline. Remove this
+# exclusion after a green WebKit run of those suites on the default branch in
+# the nightly browser workflow.
+TARGETED_EXCLUDED_BROWSERS = frozenset({"webkit"})
+
+# Playwright's JSON reporter omits project.use. Ask a list-mode reporter for
+# just the resolved options we need, without mixing config/test logs into JSON.
+_PROJECT_REPORTER = """\
+module.exports = class {
+  onBegin(config, suite) {
+    const matched = new Set(suite.suites.filter(s => s.allTests().length).map(s => s.project()));
+    const projects = config.projects.map(p => ({
+      name: p.name, browserName: p.use.browserName, defaultBrowserType: p.use.defaultBrowserType,
+      matched: matched.has(p),
+    }));
+    require('node:fs').writeFileSync(__filename + '.json', JSON.stringify(projects));
+  }
+  onError(error) { console.error(error.stack || error.message); }
+};
+"""
+
+
+def _list_projects(cmd: list[str], ui_root: Path) -> list[dict]:
+    with TemporaryDirectory() as directory:
+        reporter = Path(directory) / "projects.cjs"
+        reporter.write_text(_PROJECT_REPORTER, encoding="utf-8")
+        subprocess.run([*cmd, "--list", f"--reporter={reporter}"], cwd=str(ui_root), check=True)
+        return json.loads(Path(f"{reporter}.json").read_text(encoding="utf-8"))
+
+
 def run_selected_specs(
     raw_selection: str,
     *,
@@ -1207,6 +1256,29 @@ def run_selected_specs(
         if dry_run:
             print("DRY_RUN:", " ".join(cmd), flush=True)
             continue
+        if TARGETED_EXCLUDED_BROWSERS:
+            try:
+                projects = _list_projects(cmd, ui_root)
+            except subprocess.CalledProcessError as exc:
+                return exc.returncode
+            included, excluded = [], []
+            for project in projects:
+                # An explicit browserName overrides a device's defaultBrowserType.
+                browser = project.get("browserName", project.get("defaultBrowserType", "chromium"))
+                (excluded if browser in TARGETED_EXCLUDED_BROWSERS else included).append(project)
+            print(
+                f"{suite}: excluded projects: {', '.join(p['name'] for p in excluded) or 'none'} "
+                "(until the selectable suites pass WebKit on the default branch in the nightly browser workflow)",
+                flush=True,
+            )
+            if excluded and any(p["matched"] for p in excluded) and not any(p["matched"] for p in included):
+                print(f"{suite}: not run here (WebKit only)", flush=True)
+                continue
+            if excluded:
+                if not included:
+                    print(f"::error::No matching tests in {suite}", file=sys.stderr)
+                    return 1
+                cmd.extend(f"--project={p['name']}" for p in included)
         started = time.monotonic()
         res = subprocess.run(cmd, cwd=str(ui_root), check=False)
         elapsed = int(round(time.monotonic() - started))

@@ -2715,9 +2715,12 @@ def test_direct_mode_refuses_chain_and_probe(tmp_path):
 
 
 def test_new_subscription_joins_only_the_agents_its_catalog_serves(tmp_path):
-    """D1: a later subscription is placed ahead of API keys, where its fixed catalog serves the menu (D-1, #2156)."""
+    """D1: eligible subscriptions join the end of each backend's saved default, never its overrides."""
     key = _source("src_placekey01", ("claude-opus-4-6",))
-    config = _config([key])
+    other_key = _source("src_placekey02")
+    config = _config([key, other_key])
+    config.agents["claude"].sources.order = [other_key.id, key.id]
+    override = config.agents["claude"].routes["claude-opus-4-6"].to_payload()
     service, _, _ = _service(tmp_path, config)
     chatgpt = _source("src_placegpt01", ("gpt-5.5",), kind="subscription", vendor="openai")
     claude = _source("src_placeclaude", ("claude-opus-4-6",), kind="subscription")
@@ -2727,11 +2730,10 @@ def test_new_subscription_joins_only_the_agents_its_catalog_serves(tmp_path):
         config.sources.append(source)
         service._apply_source_placement(config, source)
     order = {backend: config.agents[backend].sources.order for backend in ("claude", "codex", "opencode")}
-    # Subscriptions go ahead of keys, only where their fixed catalog serves the
-    # menu; OpenCode reaches every vendor. Keys stay everywhere.
-    assert order["claude"] == [claude.id, bundle.id, key.id]
-    assert order["codex"] == [chatgpt.id, bundle.id, key.id]
-    assert order["opencode"] == [chatgpt.id, claude.id, gemini.id, bundle.id, key.id]
+    assert order["claude"] == [other_key.id, key.id, claude.id, bundle.id]
+    assert order["codex"] == [key.id, other_key.id, chatgpt.id, bundle.id]
+    assert order["opencode"] == [key.id, other_key.id, chatgpt.id, claude.id, gemini.id, bundle.id]
+    assert config.agents["claude"].routes["claude-opus-4-6"].to_payload() == override
 
 
 def test_new_subscription_without_a_catalog_joins_its_vendor_agent(tmp_path):
