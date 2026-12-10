@@ -33,6 +33,7 @@ SIGNIN_PREFIX = (
 # non-text value, unread placeholder and comparisons, and a known text-field match.
 SEND_LINE_BUDGET = 598
 CONVERSATION_LINE_BUDGET = 672
+ACCOUNT_LINE_BUDGET = 940
 
 
 def verify(executable: Path) -> tuple[int, int]:
@@ -45,6 +46,9 @@ def verify(executable: Path) -> tuple[int, int]:
     longest_conversation = 0
     longest_send_row = b""
     longest_send_prefix = b""
+    longest_account_row = b""
+    longest_account_prefix = b""
+    account_origins = set()
     count = longest = 0
     longest_row = b""
     continued_prefixes = {}
@@ -81,6 +85,11 @@ def verify(executable: Path) -> tuple[int, int]:
                     known_issue_metadata.add(step == "open_instance")
                 if (step, result, detail) == ("send_message", "failed", "no_bubble") and len(raw) > len(longest_send_row):
                     longest_send_row, longest_send_prefix = raw, prefix
+                if (step, result) == ("account_and_data", "failed"):
+                    fields = dict(token.split("=", 1) for token in suffix.split())
+                    account_origins.update(fields["account_unknowns"].split(","))
+                    if len(raw) > len(longest_account_row):
+                        longest_account_row, longest_account_prefix = raw, prefix
                 if (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable"):
                     fields = dict(token.split("=", 1) for token in suffix.split())
                     conversation_paths.add(fields["lookup_path"])
@@ -101,14 +110,18 @@ def verify(executable: Path) -> tuple[int, int]:
     if not {"invalid_window", "web_frame_invalid", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "sheet_not_opened"} <= geometry_cases:
         raise ValueError("Swift fixtures must distinguish reference, selection, and coordinate sheet failures")
     print(f"Conversation diagnostics: longest fixture {longest_conversation} bytes (budget {CONVERSATION_LINE_BUDGET})")
-    if longest != reader["STEP_LINE_LIMIT"]:
-        raise ValueError(f"The longest Swift record ({longest} bytes) must exercise the exact physical line limit")
-    rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + b" \n"))
+    if not 850 < len(longest_account_row) <= ACCOUNT_LINE_BUDGET == reader["STEP_LINE_LIMIT"]:
+        raise ValueError("The widest Swift Account row must exercise the expanded physical line limit")
+    padding = b" " * (reader["STEP_LINE_LIMIT"] - len(longest_row) + 1)
+    rows, withheld = read_steps(io.BytesIO(longest_row[:-1] + padding + b"\n"))
     if rows or withheld != {"length": 1}:
-        raise ValueError("A Swift row grown one byte beyond the bound must be rejected before parsing")
+        raise ValueError("A Swift row padded one byte beyond the bound must be rejected before parsing")
+    if account_origins != {"known", "budget_exhausted", "query_error", "late_issue", "not_attempted"}:
+        raise ValueError("Swift Account rows do not cover all provenance tokens")
     if known_issue_metadata != {True, False}:
         raise ValueError("Known severity and failure flag must round-trip in both issue field groups")
-    verify_publication(reader, SIGNIN_PREFIX, longest_row, "issue_severity=unknown issue_is_failure=unknown")
+    verify_publication(reader, longest_account_prefix, longest_account_row, "budget_exhausted")
+    print(f"Account diagnostics: longest fixture {len(longest_account_row)} bytes (budget {ACCOUNT_LINE_BUDGET})")
     if len(longest_send_row) != SEND_LINE_BUDGET:
         raise ValueError(f"The widest Swift Send diagnostic must exercise {SEND_LINE_BUDGET} bytes, got {len(longest_send_row)}")
     verify_publication(reader, longest_send_prefix, longest_send_row, "matches_known_chat_placeholder=unknown")

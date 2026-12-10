@@ -2425,6 +2425,55 @@ enum RehearsalAccountEntryFirstUnmet: String, CaseIterable, Equatable {
     case unknown
 }
 
+/// Closed per-field unknown attribution for `account_and_data` failure diagnostics.
+/// `known` corresponds exclusively to non-unknown field values; the remaining four tokens
+/// correspond exclusively to `unknown` field values.
+enum RehearsalAccountFieldReason: String, CaseIterable, Equatable {
+    case known
+    case budgetExhausted = "budget_exhausted"
+    case lateIssue = "late_issue"
+    case queryError = "query_error"
+    case notAttempted = "not_attempted"
+}
+
+/// Ordered 15-field attribution tuple matching the exact 15 `account_and_data` diagnostic fields
+/// (`switch_instance_exists` through `first_unmet`).
+struct RehearsalAccountUnknownReasons: Equatable {
+    let switchInstanceExists: RehearsalAccountFieldReason
+    let switchInstanceHittable: RehearsalAccountFieldReason
+    let avatarExists: RehearsalAccountFieldReason
+    let avatarHittable: RehearsalAccountFieldReason
+    let accountSheetOpen: RehearsalAccountFieldReason
+    let entryExists: RehearsalAccountFieldReason
+    let entryHittable: RehearsalAccountFieldReason
+    let entryEnabled: RehearsalAccountFieldReason
+    let entryInWindow: RehearsalAccountFieldReason
+    let windowCount: RehearsalAccountFieldReason
+    let windowValidCount: RehearsalAccountFieldReason
+    let sheetPresent: RehearsalAccountFieldReason
+    let keyboardUp: RehearsalAccountFieldReason
+    let orientation: RehearsalAccountFieldReason
+    let firstUnmet: RehearsalAccountFieldReason
+
+    static let allNotAttempted = RehearsalAccountUnknownReasons(
+        switchInstanceExists: .notAttempted,
+        switchInstanceHittable: .notAttempted,
+        avatarExists: .notAttempted,
+        avatarHittable: .notAttempted,
+        accountSheetOpen: .notAttempted,
+        entryExists: .notAttempted,
+        entryHittable: .notAttempted,
+        entryEnabled: .notAttempted,
+        entryInWindow: .notAttempted,
+        windowCount: .notAttempted,
+        windowValidCount: .notAttempted,
+        sheetPresent: .notAttempted,
+        keyboardUp: .notAttempted,
+        orientation: .notAttempted,
+        firstUnmet: .notAttempted
+    )
+}
+
 /// Closed diagnostic group emitted ONLY on `step=account_and_data result=failed`
 /// (`not_hittable`, `not_found`, and `test_issue`, immediately after `detail=...` or
 /// `stepIssue` and before any optional `issues_before=...`). Never prints coordinates or raw text.
@@ -2444,6 +2493,69 @@ struct RehearsalAccountAndDataDiagnostic: Equatable {
     let keyboardUp: RehearsalTriState
     let orientation: RehearsalScreenOrientation
     let firstUnmet: RehearsalAccountEntryFirstUnmet
+    let unknownReasons: RehearsalAccountUnknownReasons
+    let actionTimeStrictIssue: Bool
+
+    init(
+        switchInstanceExists: RehearsalTriState,
+        switchInstanceHittable: RehearsalTriState,
+        avatarExists: RehearsalTriState,
+        avatarHittable: RehearsalTriState,
+        accountSheetOpen: RehearsalTriState,
+        entryExists: RehearsalTriState,
+        entryHittable: RehearsalTriState,
+        entryEnabled: RehearsalTriState,
+        entryInWindow: RehearsalTriState,
+        windowCount: Int?,
+        windowValidCount: Int?,
+        sheetPresent: RehearsalTriState,
+        keyboardUp: RehearsalTriState,
+        orientation: RehearsalScreenOrientation,
+        firstUnmet: RehearsalAccountEntryFirstUnmet,
+        unknownReasons: RehearsalAccountUnknownReasons? = nil,
+        actionTimeStrictIssue: Bool = false
+    ) {
+        self.switchInstanceExists = switchInstanceExists
+        self.switchInstanceHittable = switchInstanceHittable
+        self.avatarExists = avatarExists
+        self.avatarHittable = avatarHittable
+        self.accountSheetOpen = accountSheetOpen
+        self.entryExists = entryExists
+        self.entryHittable = entryHittable
+        self.entryEnabled = entryEnabled
+        self.entryInWindow = entryInWindow
+        self.windowCount = windowCount
+        self.windowValidCount = windowValidCount
+        self.sheetPresent = sheetPresent
+        self.keyboardUp = keyboardUp
+        self.orientation = orientation
+        self.firstUnmet = firstUnmet
+        self.actionTimeStrictIssue = actionTimeStrictIssue
+        if let unknownReasons {
+            self.unknownReasons = unknownReasons
+        } else {
+            func defaultReason(isKnown: Bool) -> RehearsalAccountFieldReason {
+                isKnown ? .known : .notAttempted
+            }
+            self.unknownReasons = RehearsalAccountUnknownReasons(
+                switchInstanceExists: defaultReason(isKnown: switchInstanceExists != .unknown),
+                switchInstanceHittable: defaultReason(isKnown: switchInstanceHittable != .unknown),
+                avatarExists: defaultReason(isKnown: avatarExists != .unknown),
+                avatarHittable: defaultReason(isKnown: avatarHittable != .unknown),
+                accountSheetOpen: defaultReason(isKnown: accountSheetOpen != .unknown),
+                entryExists: defaultReason(isKnown: entryExists != .unknown),
+                entryHittable: defaultReason(isKnown: entryHittable != .unknown),
+                entryEnabled: defaultReason(isKnown: entryEnabled != .unknown),
+                entryInWindow: defaultReason(isKnown: entryInWindow != .unknown),
+                windowCount: defaultReason(isKnown: windowCount.map { $0 >= 0 } ?? false),
+                windowValidCount: defaultReason(isKnown: windowValidCount.map { $0 >= 0 } ?? false),
+                sheetPresent: defaultReason(isKnown: sheetPresent != .unknown),
+                keyboardUp: defaultReason(isKnown: keyboardUp != .unknown),
+                orientation: defaultReason(isKnown: orientation != .unknown),
+                firstUnmet: defaultReason(isKnown: firstUnmet != .unknown)
+            )
+        }
+    }
 
     static let allUnknown = RehearsalAccountAndDataDiagnostic(
         switchInstanceExists: .unknown,
@@ -2460,12 +2572,115 @@ struct RehearsalAccountAndDataDiagnostic: Equatable {
         sheetPresent: .unknown,
         keyboardUp: .unknown,
         orientation: .unknown,
-        firstUnmet: .unknown
+        firstUnmet: .unknown,
+        unknownReasons: .allNotAttempted
+    )
+
+    /// Fallback when `step(.accountAndData)` never entered its body due to a between-steps strict
+    /// issue (all 14 probes `not_attempted`; `first_unmet` forced to `unknown` / `late_issue`).
+    static let allUnknownBetweenSteps = RehearsalAccountAndDataDiagnostic(
+        switchInstanceExists: .unknown,
+        switchInstanceHittable: .unknown,
+        avatarExists: .unknown,
+        avatarHittable: .unknown,
+        accountSheetOpen: .unknown,
+        entryExists: .unknown,
+        entryHittable: .unknown,
+        entryEnabled: .unknown,
+        entryInWindow: .unknown,
+        windowCount: nil,
+        windowValidCount: nil,
+        sheetPresent: .unknown,
+        keyboardUp: .unknown,
+        orientation: .unknown,
+        firstUnmet: .unknown,
+        unknownReasons: RehearsalAccountUnknownReasons(
+            switchInstanceExists: .notAttempted,
+            switchInstanceHittable: .notAttempted,
+            avatarExists: .notAttempted,
+            avatarHittable: .notAttempted,
+            accountSheetOpen: .notAttempted,
+            entryExists: .notAttempted,
+            entryHittable: .notAttempted,
+            entryEnabled: .notAttempted,
+            entryInWindow: .notAttempted,
+            windowCount: .notAttempted,
+            windowValidCount: .notAttempted,
+            sheetPresent: .notAttempted,
+            keyboardUp: .notAttempted,
+            orientation: .notAttempted,
+            firstUnmet: .lateIssue
+        )
     )
 
     static func formatCount(_ count: Int?) -> String {
         guard let count, count >= 0 else { return "unknown" }
         return "\(min(9, count))"
+    }
+
+    /// Pure classifier for pre-probe short-circuiting (`late_issue` before `budget_exhausted`).
+    static func classifyPreProbeSkip(
+        outerIssueCount: Int,
+        snapshotEntryIssues: Int,
+        now: Double,
+        deadline: Double
+    ) -> RehearsalAccountFieldReason? {
+        if outerIssueCount != snapshotEntryIssues {
+            return .lateIssue
+        }
+        if !now.isFinite || !deadline.isFinite || now >= deadline {
+            return .budgetExhausted
+        }
+        return nil
+    }
+
+    /// Pure classifier for an executed isolated `runDiagnosticObservation` probe:
+    /// 1) `hadDiagnosticIssue` -> `.queryError` (takes priority over timeout on THAT probe),
+    /// 2) `outerIssueCount != snapshotEntryIssues` -> `.lateIssue`,
+    /// 3) `timedOut` (`now >= deadline` or compound mid-probe expiry) -> `.budgetExhausted`,
+    /// 4) otherwise `.known`.
+    static func classifyPostProbeOutcome(
+        hadDiagnosticIssue: Bool,
+        outerIssueCount: Int,
+        snapshotEntryIssues: Int,
+        timedOut: Bool
+    ) -> RehearsalAccountFieldReason {
+        if hadDiagnosticIssue {
+            return .queryError
+        }
+        if outerIssueCount != snapshotEntryIssues {
+            return .lateIssue
+        }
+        if timedOut {
+            return .budgetExhausted
+        }
+        return .known
+    }
+
+    /// Derives `entry_in_window` reason when element or reference geometry is missing/invalid
+    /// (empty/non-finite geometry returned cleanly from AX is explicitly classified `.queryError`).
+    static func deriveEntryInWindowReason(
+        value: RehearsalTriState,
+        elementFrameReason: RehearsalAccountFieldReason,
+        referenceFrameReason: RehearsalAccountFieldReason
+    ) -> RehearsalAccountFieldReason {
+        guard value == .unknown else { return .known }
+        if elementFrameReason != .known { return elementFrameReason }
+        if referenceFrameReason != .known { return referenceFrameReason }
+        return .queryError
+    }
+
+    /// Derives `orientation` reason: valid non-square frame -> `.known`, valid square frame
+    /// (premise valid but neither portrait nor landscape) -> `.notAttempted`, missing/invalid
+    /// reference frame -> `referenceFrameReason`.
+    static func deriveOrientationReason(
+        value: RehearsalScreenOrientation,
+        referenceFrameValid: Bool,
+        referenceFrameReason: RehearsalAccountFieldReason
+    ) -> RehearsalAccountFieldReason {
+        guard value == .unknown else { return .known }
+        if referenceFrameValid { return .notAttempted }
+        return referenceFrameReason == .known ? .queryError : referenceFrameReason
     }
 
     /// Pure boolean intersection of valid finite non-empty element and reference window frames.
@@ -2523,12 +2738,73 @@ struct RehearsalAccountAndDataDiagnostic: Equatable {
         }
     }
 
-    /// Formats the 15-field diagnostic suffix. When a late out-of-band XCTest issue promotes the
-    /// final `account_and_data` failure detail to `test_issue`, `forcingUnknownFirstUnmet` resets
-    /// ONLY `first_unmet` to `unknown` while preserving all 14 independently observed fields.
+    static func resolveFirstUnmetReason(
+        stage: RehearsalAccountFailureStage,
+        accountSheetOpen: RehearsalTriState,
+        accountSheetOpenReason: RehearsalAccountFieldReason,
+        sawLateOuterIssue: Bool = false
+    ) -> RehearsalAccountFieldReason {
+        switch stage {
+        case .switchInstance, .avatar, .privacyConfirm:
+            return .known
+        case .accountSheetRow:
+            if accountSheetOpen == .unknown {
+                return accountSheetOpenReason == .known ? .notAttempted : accountSheetOpenReason
+            }
+            return .known
+        case .strictIssue:
+            // An original strict issue during the action happened before the snapshot and is not
+            // late to it (`not_attempted` unless a subsequent outer issue arrived mid-snapshot).
+            return sawLateOuterIssue ? .lateIssue : .notAttempted
+        case .unknown:
+            return .notAttempted
+        }
+    }
+
+    /// Formats the 15-field diagnostic suffix plus `account_unknowns=<15 comma-separated reasons>`.
+    /// Enforces `known` <-> non-unknown and non-`known` <-> unknown structurally. When `detail` is
+    /// `test_issue` (`forcingUnknownFirstUnmet == true`):
+    /// - Preserves `first_unmet=unknown` + `not_attempted` when the locked stage was already
+    ///   action-time `strictIssue` with no late invalidation;
+    /// - Otherwise resets ONLY `first_unmet` to `unknown` + `late_issue` (covering both between-
+    ///   steps strict issues and late outer promotions of a known-stage snapshot) while preserving
+    ///   all 14 other observed values and their original unknown reasons.
     func suffix(forcingUnknownFirstUnmet: Bool) -> String {
         let effectiveFirstUnmet: RehearsalAccountEntryFirstUnmet =
             forcingUnknownFirstUnmet ? .unknown : firstUnmet
+        func align(_ isKnown: Bool, _ raw: RehearsalAccountFieldReason) -> String {
+            if isKnown {
+                return RehearsalAccountFieldReason.known.rawValue
+            }
+            return (raw == .known ? RehearsalAccountFieldReason.notAttempted : raw).rawValue
+        }
+        let firstUnmetReason: String
+        if forcingUnknownFirstUnmet {
+            if actionTimeStrictIssue && unknownReasons.firstUnmet == .notAttempted {
+                firstUnmetReason = RehearsalAccountFieldReason.notAttempted.rawValue
+            } else {
+                firstUnmetReason = RehearsalAccountFieldReason.lateIssue.rawValue
+            }
+        } else {
+            firstUnmetReason = align(effectiveFirstUnmet != .unknown, unknownReasons.firstUnmet)
+        }
+        let reasonsList = [
+            align(switchInstanceExists != .unknown, unknownReasons.switchInstanceExists),
+            align(switchInstanceHittable != .unknown, unknownReasons.switchInstanceHittable),
+            align(avatarExists != .unknown, unknownReasons.avatarExists),
+            align(avatarHittable != .unknown, unknownReasons.avatarHittable),
+            align(accountSheetOpen != .unknown, unknownReasons.accountSheetOpen),
+            align(entryExists != .unknown, unknownReasons.entryExists),
+            align(entryHittable != .unknown, unknownReasons.entryHittable),
+            align(entryEnabled != .unknown, unknownReasons.entryEnabled),
+            align(entryInWindow != .unknown, unknownReasons.entryInWindow),
+            align(windowCount.map { $0 >= 0 } ?? false, unknownReasons.windowCount),
+            align(windowValidCount.map { $0 >= 0 } ?? false, unknownReasons.windowValidCount),
+            align(sheetPresent != .unknown, unknownReasons.sheetPresent),
+            align(keyboardUp != .unknown, unknownReasons.keyboardUp),
+            align(orientation != .unknown, unknownReasons.orientation),
+            firstUnmetReason,
+        ].joined(separator: ",")
         return " switch_instance_exists=\(switchInstanceExists.rawValue)"
             + " switch_instance_hittable=\(switchInstanceHittable.rawValue)"
             + " avatar_exists=\(avatarExists.rawValue)"
@@ -2544,6 +2820,7 @@ struct RehearsalAccountAndDataDiagnostic: Equatable {
             + " keyboard_up=\(keyboardUp.rawValue)"
             + " orientation=\(orientation.rawValue)"
             + " first_unmet=\(effectiveFirstUnmet.rawValue)"
+            + " account_unknowns=\(reasonsList)"
     }
 
     var suffix: String {
@@ -2622,7 +2899,7 @@ enum RehearsalRecordFormatter {
             suffix = sendMessageDiagnostic.suffix
         } else if step == .accountAndData, result == .failed {
             let issueSuffix = (detail == .testIssue ? stepIssue?.suffix : nil) ?? ""
-            let effectiveAccountDiag = accountAndDataDiagnostic ?? .allUnknown
+            let effectiveAccountDiag = accountAndDataDiagnostic ?? .allUnknownBetweenSteps
             suffix = issueSuffix + effectiveAccountDiag.suffix(forcingUnknownFirstUnmet: detail == .testIssue)
         } else if step != .openInstance, result == .failed, detail == .testIssue {
             let issueSuffix = stepIssue?.suffix ?? ""
@@ -2781,17 +3058,17 @@ struct RehearsalPortraitWindow: Equatable {
     }
 }
 
-/// Pure-Foundation secure-field gate, 2 MiB PNG validation, mutually exclusive `screens.status`
-/// sidecar state machine, and atomic runner-private publisher for `testReviewerPath()` failure
-/// screenshots (`previous_step.png` staged in memory after `agent_reply` passes,
-/// `account_step_failed.png` captured immediately after `account_and_data` fails). Never emits
-/// stdout lines or `XCTAttachment`s.
+/// Pure-Foundation secure-field gate, 8 MiB PNG validation, mutually exclusive
+/// `<state> <bucket>\n` `screens.status` sidecar state machine, and atomic runner-private
+/// publisher for `testReviewerPath()` failure screenshots (`previous_step.png` staged in memory
+/// after `agent_reply` passes, `account_step_failed.png` captured immediately after
+/// `account_and_data` fails). Never emits stdout lines or `XCTAttachment`s.
 enum RehearsalFailureScreenshots {
     static let previousStepFilename = "previous_step.png"
     static let accountStepFailedFilename = "account_step_failed.png"
     static let statusFilename = "screens.status"
     static let strictIssueMarkerLine = "[rehearsal-screenshot-issue] strict=true"
-    static let maxImageBytes = 2 * 1024 * 1024
+    static let maxImageBytes = 8 * 1024 * 1024
     static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
     enum SecureFieldCheck: Equatable {
@@ -2799,26 +3076,45 @@ enum RehearsalFailureScreenshots {
         case unreadable
     }
 
-    enum ShotResult: Equatable {
-        case captured(Data)
-        case secureFieldPresent
-        case secureFieldUnreadable
-        case captureUnavailable
+    enum SizeBucket: String, CaseIterable, Equatable {
+        case lt256k
+        case k256To1m = "256k-1m"
+        case m1To2m = "1m-2m"
+        case m2To8m = "2m-8m"
+        case gt8m
+        case unknown
     }
 
     enum Status: String, CaseIterable, Equatable {
         case ready
         case secureFieldPresent = "secure_field_present"
         case secureFieldUnreadable = "secure_field_unreadable"
-        case captureUnavailable = "capture_unavailable"
+        case captureNil = "capture_nil"
+        case pngSignature = "png_signature"
+        case pngTooLarge = "png_too_large"
+        case pngEmpty = "png_empty"
+        case publicationUnverified = "publication_unverified"
+    }
 
-        var fileLine: String { "\(rawValue)\n" }
+    struct StatusReceipt: Equatable {
+        let status: Status
+        let bucket: SizeBucket
+
+        var fileLine: String { "\(status.rawValue) \(bucket.rawValue)\n" }
+    }
+
+    enum ShotResult: Equatable {
+        case captured(Data)
+        case failed(StatusReceipt)
     }
 
     struct PublishPlan: Equatable {
-        let status: Status
+        let receipt: StatusReceipt
         let previousStepPNG: Data?
         let accountStepFailedPNG: Data?
+
+        var status: Status { receipt.status }
+        var bucket: SizeBucket { receipt.bucket }
     }
 
     /// Reads `REHEARSAL_SCREENS_DIR` (unprefixed by XCTest from
@@ -2833,78 +3129,126 @@ enum RehearsalFailureScreenshots {
         return nil
     }
 
+    /// KiB/MiB size buckets: `[0, 256 KiB)`, `[256 KiB, 1 MiB)`, `[1, 2 MiB)`, `[2, 8 MiB]`, `> 8 MiB`.
+    static func bucket(forByteCount count: Int) -> SizeBucket {
+        guard count >= 0 else { return .unknown }
+        if count < 256 * 1024 { return .lt256k }
+        if count < 1 * 1024 * 1024 { return .k256To1m }
+        if count < 2 * 1024 * 1024 { return .m1To2m }
+        if count <= maxImageBytes { return .m2To8m }
+        return .gt8m
+    }
+
+    /// Valid PNG must start with the 8-byte PNG signature, contain at least 1 byte of body
+    /// (`count > 8`), and not exceed 8 MiB (`8_388_608` bytes).
     static func isValidPNG(_ data: Data) -> Bool {
-        data.count >= pngSignature.count
+        data.count > pngSignature.count
             && data.count <= maxImageBytes
             && data.starts(with: pngSignature)
     }
 
     /// Gates a single screenshot at its own point in time strictly on
-    /// `app.secureTextFields.count == 0` before calling `readPNG`, and enforces PNG signature plus
-    /// `<= 2 MiB`. Any unreadable/negative count fails closed as `.secureFieldUnreadable` and any
-    /// positive count fails closed as `.secureFieldPresent` without calling `readPNG`.
+    /// `app.secureTextFields.count == 0` before calling `readPNG`:
+    /// - unreadable / negative count -> `secure_field_unreadable unknown` (no PNG read)
+    /// - positive count -> `secure_field_present unknown` (no PNG read)
+    /// - `nil` -> `capture_nil unknown`
+    /// - `data.count == 0` -> `png_empty lt256k`
+    /// - `data.count > 8 MiB` (checked before signature) -> `png_too_large gt8m`
+    /// - missing/incomplete signature OR signature-only with no body -> `png_signature <bucket>`
     static func evaluateShot(
         secureFieldCheck: SecureFieldCheck,
         readPNG: () -> Data?
     ) -> ShotResult {
         switch secureFieldCheck {
         case .unreadable:
-            return .secureFieldUnreadable
+            return .failed(StatusReceipt(status: .secureFieldUnreadable, bucket: .unknown))
         case .count(let n):
-            guard n >= 0 else { return .secureFieldUnreadable }
-            if n > 0 { return .secureFieldPresent }
+            guard n >= 0 else {
+                return .failed(StatusReceipt(status: .secureFieldUnreadable, bucket: .unknown))
+            }
+            if n > 0 {
+                return .failed(StatusReceipt(status: .secureFieldPresent, bucket: .unknown))
+            }
         }
-        guard let data = readPNG(), isValidPNG(data) else {
-            return .captureUnavailable
+        guard let data = readPNG() else {
+            return .failed(StatusReceipt(status: .captureNil, bucket: .unknown))
+        }
+        if data.isEmpty {
+            return .failed(StatusReceipt(status: .pngEmpty, bucket: .lt256k))
+        }
+        if data.count > maxImageBytes {
+            return .failed(StatusReceipt(status: .pngTooLarge, bucket: .gt8m))
+        }
+        if !data.starts(with: pngSignature) || data.count <= pngSignature.count {
+            return .failed(StatusReceipt(status: .pngSignature, bucket: bucket(forByteCount: data.count)))
         }
         return .captured(data)
     }
 
-    /// Combines the staged `previous_step` shot (if any) and `account_step_failed` shot into a
-    /// mutually exclusive `screens.status` + PNG publish plan. Each shot is gated at its own time;
-    /// if both PNGs are publishable, status is `.ready` with the pair.
-    /// Otherwise no PNGs are published and status prioritizes
-    /// `.secureFieldPresent` > `.secureFieldUnreadable` > `.captureUnavailable`.
+    /// Combines the staged `previous_step` shot (nil treated as `capture_nil unknown`) and
+    /// `account_step_failed` shot into a mutually exclusive `screens.status` + PNG publish plan:
+    /// - Both valid PNGs -> `ready <max bucket>` with the pair.
+    /// - Otherwise zero PNGs, prioritizing `secure_field_present unknown` >
+    ///   `secure_field_unreadable unknown` > `account_step_failed` failure receipt >
+    ///   `previous_step` failure receipt.
     static func makePublishPlan(
         previous: ShotResult?,
         accountFailed: ShotResult
     ) -> PublishPlan {
-        let prevData: Data? = {
-            if case .captured(let d) = previous, isValidPNG(d) { return d }
-            return nil
-        }()
-        let failedData: Data? = {
-            if case .captured(let d) = accountFailed, isValidPNG(d) { return d }
-            return nil
-        }()
-        if let prevData, let failedData {
+        let effectivePrevious: ShotResult = previous
+            ?? .failed(StatusReceipt(status: .captureNil, bucket: .unknown))
+
+        func normalizeShot(_ shot: ShotResult) -> ShotResult {
+            switch shot {
+            case .captured(let d):
+                return evaluateShot(secureFieldCheck: .count(0), readPNG: { d })
+            case .failed:
+                return shot
+            }
+        }
+
+        let normPrev = normalizeShot(effectivePrevious)
+        let normFailed = normalizeShot(accountFailed)
+
+        if case .captured(let prevData) = normPrev,
+           case .captured(let failedData) = normFailed
+        {
+            let maxBucket = bucket(forByteCount: max(prevData.count, failedData.count))
             return PublishPlan(
-                status: .ready,
+                receipt: StatusReceipt(status: .ready, bucket: maxBucket),
                 previousStepPNG: prevData,
                 accountStepFailedPNG: failedData
             )
         }
-        let nonCaptured = [previous, accountFailed].compactMap { $0 }
-        let status: Status
-        if nonCaptured.contains(.secureFieldPresent) {
-            status = .secureFieldPresent
-        } else if nonCaptured.contains(.secureFieldUnreadable) {
-            status = .secureFieldUnreadable
-        } else {
-            status = .captureUnavailable
+
+        let receipts: [StatusReceipt] = [normPrev, normFailed].compactMap {
+            if case .failed(let r) = $0 { return r }
+            return nil
         }
-        return PublishPlan(status: status, previousStepPNG: nil, accountStepFailedPNG: nil)
+        let chosen: StatusReceipt
+        if receipts.contains(where: { $0.status == .secureFieldPresent }) {
+            chosen = StatusReceipt(status: .secureFieldPresent, bucket: .unknown)
+        } else if receipts.contains(where: { $0.status == .secureFieldUnreadable }) {
+            chosen = StatusReceipt(status: .secureFieldUnreadable, bucket: .unknown)
+        } else if case .failed(let failedReceipt) = normFailed {
+            chosen = failedReceipt
+        } else if case .failed(let prevReceipt) = normPrev {
+            chosen = prevReceipt
+        } else {
+            chosen = StatusReceipt(status: .captureNil, bucket: .unknown)
+        }
+        return PublishPlan(receipt: chosen, previousStepPNG: nil, accountStepFailedPNG: nil)
     }
 
-    /// Atomically publishes valid PNG(s) and `screens.status` into `directoryPath`. Removes any
-    /// stale PNGs of those two fixed names first; if either write fails, leaves zero PNGs
-    /// and writes the non-`ready` status; on any I/O error removes PNGs and returns silently with
-    /// zero stdout output.
+    /// Atomically publishes valid PNG pair and `<state> <bucket>\n` `screens.status` into
+    /// `directoryPath`. Removes any stale PNGs of those two fixed names first; if either PNG write
+    /// fails, removes all PNGs and emits `publication_unverified unknown\n` (never `capture_nil`).
+    /// On directory/status I/O failure removes all PNGs and returns `nil` with zero stdout output.
     @discardableResult
     static func publish(
         plan: PublishPlan,
         toDirectory directoryPath: String
-    ) -> Status? {
+    ) -> StatusReceipt? {
         guard !directoryPath.isEmpty else { return nil }
         let fm = FileManager.default
         let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
@@ -2927,39 +3271,41 @@ enum RehearsalFailureScreenshots {
 
         var wrotePrev = false
         var wroteFailed = false
-        if let prevData = plan.previousStepPNG, isValidPNG(prevData) {
-            do {
-                try prevData.write(to: prevURL, options: .atomic)
-                wrotePrev = true
-            } catch {
-                try? fm.removeItem(at: prevURL)
+        if plan.status == .ready {
+            if let prevData = plan.previousStepPNG, isValidPNG(prevData) {
+                do {
+                    try prevData.write(to: prevURL, options: .atomic)
+                    wrotePrev = true
+                } catch {
+                    try? fm.removeItem(at: prevURL)
+                }
             }
-        }
-        if let failedData = plan.accountStepFailedPNG, isValidPNG(failedData) {
-            do {
-                try failedData.write(to: failedURL, options: .atomic)
-                wroteFailed = true
-            } catch {
-                try? fm.removeItem(at: failedURL)
+            if let failedData = plan.accountStepFailedPNG, isValidPNG(failedData) {
+                do {
+                    try failedData.write(to: failedURL, options: .atomic)
+                    wroteFailed = true
+                } catch {
+                    try? fm.removeItem(at: failedURL)
+                }
             }
         }
 
-        let effectiveStatus: Status
+        let effectiveReceipt: StatusReceipt
         if plan.status == .ready {
             if wrotePrev && wroteFailed {
-                effectiveStatus = .ready
+                effectiveReceipt = plan.receipt
             } else {
                 removeAllPNGs()
-                effectiveStatus = .captureUnavailable
+                effectiveReceipt = StatusReceipt(status: .publicationUnverified, bucket: .unknown)
             }
         } else {
             removeAllPNGs()
-            effectiveStatus = plan.status
+            effectiveReceipt = plan.receipt
         }
 
         do {
-            try Data(effectiveStatus.fileLine.utf8).write(to: statusURL, options: .atomic)
-            return effectiveStatus
+            try Data(effectiveReceipt.fileLine.utf8).write(to: statusURL, options: .atomic)
+            return effectiveReceipt
         } catch {
             removeAllPNGs()
             try? fm.removeItem(at: statusURL)
@@ -4107,7 +4453,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             .accountAndData,
             accountAndDataDiagnostic: { outcome in
                 guard outcome.0 == .failed else { return nil }
-                return accountAndDataDiag ?? .allUnknown
+                return accountAndDataDiag ?? .allUnknownBetweenSteps
             },
             onFinalize: { outcome in
                 if outcome.0 == .failed {
@@ -5013,10 +5359,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     }
 
     /// Runs bounded, post-failure-only isolated AX reads for a failed `account_and_data` step.
-    /// Every probe runs in its own `runDiagnosticObservation` under a shared 5s monotonic budget
-    /// after the step outcome is already locked, so diagnostic issues never alter `issueCount`,
-    /// `outcome`, or earlier strict issue attribution. Never taps, scrolls, or re-reads
-    /// `exists`/`isHittable` when the blocking target is already `switchInstance` or `avatar`.
+    /// Every probe runs in its own `runDiagnosticObservation` under the existing 5s monotonic
+    /// budget after the step outcome is already locked, attributing each `unknown` field strictly
+    /// to `budget_exhausted`, `late_issue` (relative to `snapshotEntryIssues`), `query_error`
+    /// (priority over timeout on the same probe; also empty/non-finite geometry), or
+    /// `not_attempted`. Does not add AX calls, alter global `runDiagnosticObservation`, or erase
+    /// already-confirmed reads when a later outer strict issue arrives.
     private func observeFailedAccountAndData(
         stage: RehearsalAccountFailureStage,
         targetKind: AccountDiagTarget,
@@ -5024,129 +5372,195 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         accountContext: XCUIElement,
         in app: XCUIApplication
     ) -> RehearsalAccountAndDataDiagnostic {
+        let snapshotEntryIssues = issueCount
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        func guardedTriState(reason: String, _ read: () -> Bool) -> RehearsalTriState {
-            guard ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
-            let result = runDiagnosticObservation(reason: reason, fallback: RehearsalTriState.unknown) { flag in
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
-                let value = read()
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return .unknown }
-                return value ? .true : .false
+
+        func probeValue<T>(
+            reason: String,
+            _ read: (IssueFlag, () -> Bool) -> T?
+        ) -> (value: T?, reason: RehearsalAccountFieldReason) {
+            let startNow = ProcessInfo.processInfo.systemUptime
+            if let skipReason = RehearsalAccountAndDataDiagnostic.classifyPreProbeSkip(
+                outerIssueCount: issueCount,
+                snapshotEntryIssues: snapshotEntryIssues,
+                now: startNow,
+                deadline: deadline
+            ) {
+                return (nil, skipReason)
             }
-            return result.hadIssue ? .unknown : result.value
+            var sawBudgetExpiry = false
+            let obs = runDiagnosticObservation(reason: reason, fallback: Optional<T>.none) { flag in
+                func canContinue() -> Bool {
+                    if flag.raised { return false }
+                    if issueCount != snapshotEntryIssues { return false }
+                    if ProcessInfo.processInfo.systemUptime >= deadline {
+                        sawBudgetExpiry = true
+                        return false
+                    }
+                    return true
+                }
+                guard canContinue() else { return nil }
+                let value = read(flag, canContinue)
+                guard canContinue() else { return nil }
+                return value
+            }
+            let endNow = ProcessInfo.processInfo.systemUptime
+            let timedOut = sawBudgetExpiry || endNow >= deadline
+            let outcomeReason = RehearsalAccountAndDataDiagnostic.classifyPostProbeOutcome(
+                hadDiagnosticIssue: obs.hadIssue,
+                outerIssueCount: issueCount,
+                snapshotEntryIssues: snapshotEntryIssues,
+                timedOut: timedOut
+            )
+            if outcomeReason != .known {
+                return (nil, outcomeReason)
+            }
+            guard let confirmed = obs.value else {
+                return (nil, .queryError)
+            }
+            return (confirmed, .known)
         }
 
-        let switchInstanceExists = guardedTriState(reason: "account_and_data failure switch_instance exists probe") {
-            accountContext.exists
-        }
-        let switchInstanceHittable = guardedTriState(reason: "account_and_data failure switch_instance hittable probe") {
-            accountContext.isHittable
-        }
-        let avatarExists = guardedTriState(reason: "account_and_data failure avatar exists probe") {
-            avatar.exists
-        }
-        let avatarHittable = guardedTriState(reason: "account_and_data failure avatar hittable probe") {
-            avatar.isHittable
-        }
-        // Independent bundled Account sheet surface evidence (never equates to `"Account and data"`
-        // button existence or `"Privacy policy"` existence).
-        let accountSheetOpen = guardedTriState(reason: "account_and_data failure account sheet open probe") {
-            if text("Signed in as", in: app).exists && app.buttons["Sign out on this device"].firstMatch.exists {
-                return true
+        func guardedTriState(
+            reason: String,
+            _ read: (IssueFlag, () -> Bool) -> Bool?
+        ) -> (value: RehearsalTriState, reason: RehearsalAccountFieldReason) {
+            let probe = probeValue(reason: reason, read)
+            guard let boolVal = probe.value else {
+                return (.unknown, probe.reason)
             }
-            return app.webViews.count > 1
-                && app.staticTexts["Account and data"].firstMatch.exists
-                && app.buttons["Account"].firstMatch.exists
+            return (boolVal ? .true : .false, .known)
+        }
+
+        func isValidRect(_ rect: CGRect) -> Bool {
+            Double(rect.origin.x).isFinite && Double(rect.origin.y).isFinite
+                && Double(rect.size.width).isFinite && Double(rect.size.height).isFinite
+                && rect.size.width > 0 && rect.size.height > 0
+        }
+
+        let switchInstanceExistsProbe = guardedTriState(
+            reason: "account_and_data failure switch_instance exists probe"
+        ) { _, _ in accountContext.exists }
+        let switchInstanceHittableProbe = guardedTriState(
+            reason: "account_and_data failure switch_instance hittable probe"
+        ) { _, _ in accountContext.isHittable }
+        let avatarExistsProbe = guardedTriState(
+            reason: "account_and_data failure avatar exists probe"
+        ) { _, _ in avatar.exists }
+        let avatarHittableProbe = guardedTriState(
+            reason: "account_and_data failure avatar hittable probe"
+        ) { _, _ in avatar.isHittable }
+
+        // Independent bundled Account sheet surface evidence (never equates to `"Account and data"`
+        // button existence or `"Privacy policy"` existence). Checks deadline/flag/issue between
+        // every AX call so an expired compound read is never treated as confirmed.
+        let accountSheetOpenProbe = guardedTriState(
+            reason: "account_and_data failure account sheet open probe"
+        ) { _, canContinue in
+            let signedInText = text("Signed in as", in: app).exists
+            guard canContinue() else { return nil }
+            if signedInText {
+                let signOutBtn = app.buttons["Sign out on this device"].firstMatch.exists
+                guard canContinue() else { return nil }
+                if signOutBtn { return true }
+            }
+            let multipleWebViews = app.webViews.count > 1
+            guard canContinue() else { return nil }
+            if !multipleWebViews { return false }
+            let accountDataTitle = app.staticTexts["Account and data"].firstMatch.exists
+            guard canContinue() else { return nil }
+            if !accountDataTitle { return false }
+            let accountBackBtn = app.buttons["Account"].firstMatch.exists
+            guard canContinue() else { return nil }
+            return accountBackBtn
         }
 
         let targetElement: XCUIElement
-        let entryExists: RehearsalTriState
-        let entryHittable: RehearsalTriState
+        let entryExistsProbe: (value: RehearsalTriState, reason: RehearsalAccountFieldReason)
+        let entryHittableProbe: (value: RehearsalTriState, reason: RehearsalAccountFieldReason)
         switch targetKind {
         case .switchInstance:
             targetElement = accountContext
-            entryExists = switchInstanceExists
-            entryHittable = switchInstanceHittable
+            entryExistsProbe = switchInstanceExistsProbe
+            entryHittableProbe = switchInstanceHittableProbe
         case .avatar:
             targetElement = avatar
-            entryExists = avatarExists
-            entryHittable = avatarHittable
+            entryExistsProbe = avatarExistsProbe
+            entryHittableProbe = avatarHittableProbe
         case .element(let element):
             targetElement = element
-            entryExists = guardedTriState(reason: "account_and_data failure target exists probe") {
-                element.exists
-            }
-            entryHittable = guardedTriState(reason: "account_and_data failure target hittable probe") {
-                element.isHittable
-            }
+            entryExistsProbe = guardedTriState(
+                reason: "account_and_data failure target exists probe"
+            ) { _, _ in element.exists }
+            entryHittableProbe = guardedTriState(
+                reason: "account_and_data failure target hittable probe"
+            ) { _, _ in element.isHittable }
         }
-        let entryEnabled = guardedTriState(reason: "account_and_data failure target enabled probe") {
-            targetElement.isEnabled
+        let entryEnabledProbe = guardedTriState(
+            reason: "account_and_data failure target enabled probe"
+        ) { _, _ in targetElement.isEnabled }
+
+        let rawElementFrameProbe = probeValue(
+            reason: "account_and_data failure target frame probe"
+        ) { _, _ -> CGRect? in
+            targetElement.frame
+        }
+        let elementFrame: CGRect?
+        let elementFrameReason: RehearsalAccountFieldReason
+        if let rect = rawElementFrameProbe.value {
+            if isValidRect(rect) {
+                elementFrame = rect
+                elementFrameReason = .known
+            } else {
+                elementFrame = nil
+                elementFrameReason = .queryError
+            }
+        } else {
+            elementFrame = nil
+            elementFrameReason = rawElementFrameProbe.reason
         }
 
-        let elementFrame: CGRect? = {
-            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-            let read = runDiagnosticObservation(
-                reason: "account_and_data failure target frame probe",
-                fallback: Optional<CGRect>.none
-            ) { flag in
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                let rect = targetElement.frame
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                return rect
-            }
-            return read.hadIssue ? nil : read.value
-        }()
-
-        var windowCount: Int?
-        var windowValidCount: Int?
-        var referenceFrame: CGRect?
-        if ProcessInfo.processInfo.systemUptime < deadline {
-            let winRead = runDiagnosticObservation(
-                reason: "account_and_data failure window enumeration probe",
-                fallback: Optional<(count: Int, validCount: Int, firstValid: CGRect?)>.none
-            ) { flag in
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                let windows = app.windows.allElementsBoundByIndex
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                var validCount = 0
-                var firstValid: CGRect?
-                for win in windows.prefix(9) {
-                    guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                    let rect = win.frame
-                    guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                    if Double(rect.origin.x).isFinite, Double(rect.origin.y).isFinite,
-                       Double(rect.size.width).isFinite, Double(rect.size.height).isFinite,
-                       rect.size.width > 0, rect.size.height > 0 {
-                        validCount += 1
-                        if firstValid == nil {
-                            firstValid = rect
-                        }
+        let winProbe = probeValue(
+            reason: "account_and_data failure window enumeration probe"
+        ) { _, canContinue -> (count: Int, validCount: Int, firstValid: CGRect?)? in
+            let windows = app.windows.allElementsBoundByIndex
+            guard canContinue() else { return nil }
+            var validCount = 0
+            var firstValid: CGRect?
+            for win in windows.prefix(9) {
+                guard canContinue() else { return nil }
+                let rect = win.frame
+                guard canContinue() else { return nil }
+                if isValidRect(rect) {
+                    validCount += 1
+                    if firstValid == nil {
+                        firstValid = rect
                     }
                 }
-                return (windows.count, validCount, firstValid)
             }
-            if !winRead.hadIssue, let parsed = winRead.value {
-                windowCount = parsed.count
-                windowValidCount = parsed.validCount
-                referenceFrame = parsed.firstValid
-            }
+            return (windows.count, validCount, firstValid)
         }
-        if referenceFrame == nil, ProcessInfo.processInfo.systemUptime < deadline {
-            let appFrameRead = runDiagnosticObservation(
-                reason: "account_and_data failure app frame fallback probe",
-                fallback: Optional<CGRect>.none
-            ) { flag in
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                let rect = app.frame
-                guard !flag.raised, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                return rect
+        let windowCount: Int? = winProbe.value?.count
+        let windowValidCount: Int? = winProbe.value?.validCount
+        let windowCountReason: RehearsalAccountFieldReason = winProbe.reason
+
+        var referenceFrame: CGRect? = winProbe.value?.firstValid
+        var referenceFrameReason: RehearsalAccountFieldReason = referenceFrame != nil ? .known : winProbe.reason
+        if referenceFrame == nil {
+            let appFrameProbe = probeValue(
+                reason: "account_and_data failure app frame fallback probe"
+            ) { _, _ -> CGRect? in
+                app.frame
             }
-            if !appFrameRead.hadIssue, let rect = appFrameRead.value,
-               Double(rect.origin.x).isFinite, Double(rect.origin.y).isFinite,
-               Double(rect.size.width).isFinite, Double(rect.size.height).isFinite,
-               rect.size.width > 0, rect.size.height > 0 {
-                referenceFrame = rect
+            if let rect = appFrameProbe.value {
+                if isValidRect(rect) {
+                    referenceFrame = rect
+                    referenceFrameReason = .known
+                } else {
+                    referenceFrameReason = .queryError
+                }
+            } else {
+                referenceFrameReason = appFrameProbe.reason
             }
         }
 
@@ -5165,38 +5579,80 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         } else {
             entryInWindow = .unknown
         }
+        let entryInWindowReason = RehearsalAccountAndDataDiagnostic.deriveEntryInWindowReason(
+            value: entryInWindow,
+            elementFrameReason: elementFrameReason,
+            referenceFrameReason: referenceFrameReason
+        )
 
         let orientation: RehearsalScreenOrientation = referenceFrame.map {
             RehearsalScreenOrientation.fromFrame(width: Double($0.size.width), height: Double($0.size.height))
         } ?? .unknown
+        let orientationReason = RehearsalAccountAndDataDiagnostic.deriveOrientationReason(
+            value: orientation,
+            referenceFrameValid: referenceFrame != nil,
+            referenceFrameReason: referenceFrameReason
+        )
 
-        let sheetPresent = guardedTriState(reason: "account_and_data failure sheet presence probe") {
-            app.sheets.firstMatch.exists || app.webViews.count > 1
+        let sheetPresentProbe = guardedTriState(
+            reason: "account_and_data failure sheet presence probe"
+        ) { _, canContinue in
+            let nativeSheet = app.sheets.firstMatch.exists
+            guard canContinue() else { return nil }
+            if nativeSheet { return true }
+            let multiWeb = app.webViews.count > 1
+            guard canContinue() else { return nil }
+            return multiWeb
         }
-        let keyboardUp = guardedTriState(reason: "account_and_data failure keyboard presence probe") {
-            app.keyboards.firstMatch.exists
-        }
+        let keyboardUpProbe = guardedTriState(
+            reason: "account_and_data failure keyboard presence probe"
+        ) { _, _ in app.keyboards.firstMatch.exists }
+
         let firstUnmet = RehearsalAccountAndDataDiagnostic.resolveFirstUnmet(
             stage: stage,
-            accountSheetOpen: accountSheetOpen
+            accountSheetOpen: accountSheetOpenProbe.value
+        )
+        let firstUnmetReason = RehearsalAccountAndDataDiagnostic.resolveFirstUnmetReason(
+            stage: stage,
+            accountSheetOpen: accountSheetOpenProbe.value,
+            accountSheetOpenReason: accountSheetOpenProbe.reason,
+            sawLateOuterIssue: issueCount != snapshotEntryIssues
         )
 
         return RehearsalAccountAndDataDiagnostic(
-            switchInstanceExists: switchInstanceExists,
-            switchInstanceHittable: switchInstanceHittable,
-            avatarExists: avatarExists,
-            avatarHittable: avatarHittable,
-            accountSheetOpen: accountSheetOpen,
-            entryExists: entryExists,
-            entryHittable: entryHittable,
-            entryEnabled: entryEnabled,
+            switchInstanceExists: switchInstanceExistsProbe.value,
+            switchInstanceHittable: switchInstanceHittableProbe.value,
+            avatarExists: avatarExistsProbe.value,
+            avatarHittable: avatarHittableProbe.value,
+            accountSheetOpen: accountSheetOpenProbe.value,
+            entryExists: entryExistsProbe.value,
+            entryHittable: entryHittableProbe.value,
+            entryEnabled: entryEnabledProbe.value,
             entryInWindow: entryInWindow,
             windowCount: windowCount,
             windowValidCount: windowValidCount,
-            sheetPresent: sheetPresent,
-            keyboardUp: keyboardUp,
+            sheetPresent: sheetPresentProbe.value,
+            keyboardUp: keyboardUpProbe.value,
             orientation: orientation,
-            firstUnmet: firstUnmet
+            firstUnmet: firstUnmet,
+            unknownReasons: RehearsalAccountUnknownReasons(
+                switchInstanceExists: switchInstanceExistsProbe.reason,
+                switchInstanceHittable: switchInstanceHittableProbe.reason,
+                avatarExists: avatarExistsProbe.reason,
+                avatarHittable: avatarHittableProbe.reason,
+                accountSheetOpen: accountSheetOpenProbe.reason,
+                entryExists: entryExistsProbe.reason,
+                entryHittable: entryHittableProbe.reason,
+                entryEnabled: entryEnabledProbe.reason,
+                entryInWindow: entryInWindowReason,
+                windowCount: windowCountReason,
+                windowValidCount: windowCountReason,
+                sheetPresent: sheetPresentProbe.reason,
+                keyboardUp: keyboardUpProbe.reason,
+                orientation: orientationReason,
+                firstUnmet: firstUnmetReason
+            ),
+            actionTimeStrictIssue: stage == .strictIssue
         )
     }
 

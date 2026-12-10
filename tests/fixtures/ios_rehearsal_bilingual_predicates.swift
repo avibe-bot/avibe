@@ -1572,8 +1572,11 @@ struct RehearsalBilingualPredicatesFixture {
             step: .accountAndData, result: .failed, ms: 16_800, detail: .notHittable,
             accountAndDataDiagnostic: acctFailDiag, issuesBefore: 1
         )
+        let allKnown15 = Array(repeating: "known", count: 15).joined(separator: ",")
+        let allKnown14Late = (Array(repeating: "known", count: 14) + ["late_issue"]).joined(separator: ",")
+        let allNotAttempted14Late = (Array(repeating: "not_attempted", count: 14) + ["late_issue"]).joined(separator: ",")
         precondition(
-            acctFailLine == "[rehearsal] step=account_and_data result=failed ms=16800 detail=not_hittable switch_instance_exists=true switch_instance_hittable=false avatar_exists=true avatar_hittable=true account_sheet_open=false entry_exists=true entry_hittable=false entry_enabled=true entry_in_window=false window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=switch_instance issues_before=1",
+            acctFailLine == "[rehearsal] step=account_and_data result=failed ms=16800 detail=not_hittable switch_instance_exists=true switch_instance_hittable=false avatar_exists=true avatar_hittable=true account_sheet_open=false entry_exists=true entry_hittable=false entry_enabled=true entry_in_window=false window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=switch_instance account_unknowns=\(allKnown15) issues_before=1",
             acctFailLine
         )
         let acctPromotedTestIssue = RehearsalRecordFormatter.formatRecord(
@@ -1581,7 +1584,7 @@ struct RehearsalBilingualPredicatesFixture {
             accountAndDataDiagnostic: acctFailDiag, stepIssue: defaultStepDiag, issuesBefore: 1
         )
         precondition(
-            acctPromotedTestIssue.contains(" issue_first_phase=step_body switch_instance_exists=true switch_instance_hittable=false avatar_exists=true avatar_hittable=true account_sheet_open=false entry_exists=true entry_hittable=false entry_enabled=true entry_in_window=false window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=unknown issues_before=1"),
+            acctPromotedTestIssue.contains(" issue_first_phase=step_body switch_instance_exists=true switch_instance_hittable=false avatar_exists=true avatar_hittable=true account_sheet_open=false entry_exists=true entry_hittable=false entry_enabled=true entry_in_window=false window_count=1 window_valid_count=1 sheet_present=false keyboard_up=false orientation=portrait first_unmet=unknown account_unknowns=\(allKnown14Late) issues_before=1"),
             acctPromotedTestIssue
         )
         let acctFallbackTestIssue = RehearsalRecordFormatter.formatRecord(
@@ -1589,7 +1592,7 @@ struct RehearsalBilingualPredicatesFixture {
             accountAndDataDiagnostic: nil, stepIssue: defaultStepDiag, issuesBefore: 1
         )
         precondition(
-            acctFallbackTestIssue.contains(" issue_first_phase=step_body switch_instance_exists=unknown switch_instance_hittable=unknown avatar_exists=unknown avatar_hittable=unknown account_sheet_open=unknown entry_exists=unknown entry_hittable=unknown entry_enabled=unknown entry_in_window=unknown window_count=unknown window_valid_count=unknown sheet_present=unknown keyboard_up=unknown orientation=unknown first_unmet=unknown issues_before=1"),
+            acctFallbackTestIssue.contains(" issue_first_phase=step_body switch_instance_exists=unknown switch_instance_hittable=unknown avatar_exists=unknown avatar_hittable=unknown account_sheet_open=unknown entry_exists=unknown entry_hittable=unknown entry_enabled=unknown entry_in_window=unknown window_count=unknown window_valid_count=unknown sheet_present=unknown keyboard_up=unknown orientation=unknown first_unmet=unknown account_unknowns=\(allNotAttempted14Late) issues_before=1"),
             acctFallbackTestIssue
         )
         for (res, det) in [(RehearsalResult.passed, RehearsalDetail.ok), (.skipped, .afterFailure)] {
@@ -1597,8 +1600,89 @@ struct RehearsalBilingualPredicatesFixture {
                 step: .accountAndData, result: res, ms: 10, detail: det,
                 accountAndDataDiagnostic: acctFailDiag, issuesBefore: 1
             )
-            precondition(!cleanLine.contains("switch_instance_exists=") && !cleanLine.contains("entry_exists=") && !cleanLine.contains("first_unmet="), cleanLine)
+            precondition(!cleanLine.contains("switch_instance_exists=") && !cleanLine.contains("entry_exists=") && !cleanLine.contains("first_unmet=") && !cleanLine.contains("account_unknowns="), cleanLine)
         }
+
+        // 17j2. Pure Account unknown attribution classifiers: pre-probe skip, post-probe priority
+        //       (`query_error` > `late_issue` > `budget_exhausted` > `known`), derived geometry &
+        //       orientation reasons, and `resolveFirstUnmetReason`.
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPreProbeSkip(outerIssueCount: 1, snapshotEntryIssues: 1, now: 10.0, deadline: 15.0) == nil)
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPreProbeSkip(outerIssueCount: 1, snapshotEntryIssues: 1, now: 15.0, deadline: 15.0) == .budgetExhausted)
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPreProbeSkip(outerIssueCount: 2, snapshotEntryIssues: 1, now: 10.0, deadline: 15.0) == .lateIssue)
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPreProbeSkip(outerIssueCount: 2, snapshotEntryIssues: 1, now: 16.0, deadline: 15.0) == .lateIssue)
+
+        // Same probe with both diagnostic AX issue and timeout prefers `query_error`.
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPostProbeOutcome(hadDiagnosticIssue: true, outerIssueCount: 1, snapshotEntryIssues: 1, timedOut: true) == .queryError)
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPostProbeOutcome(hadDiagnosticIssue: true, outerIssueCount: 2, snapshotEntryIssues: 1, timedOut: true) == .queryError)
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPostProbeOutcome(hadDiagnosticIssue: false, outerIssueCount: 2, snapshotEntryIssues: 1, timedOut: false) == .lateIssue)
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPostProbeOutcome(hadDiagnosticIssue: false, outerIssueCount: 1, snapshotEntryIssues: 1, timedOut: true) == .budgetExhausted)
+        precondition(RehearsalAccountAndDataDiagnostic.classifyPostProbeOutcome(hadDiagnosticIssue: false, outerIssueCount: 1, snapshotEntryIssues: 1, timedOut: false) == .known)
+
+        precondition(RehearsalAccountAndDataDiagnostic.deriveEntryInWindowReason(value: .true, elementFrameReason: .queryError, referenceFrameReason: .budgetExhausted) == .known)
+        precondition(RehearsalAccountAndDataDiagnostic.deriveEntryInWindowReason(value: .unknown, elementFrameReason: .queryError, referenceFrameReason: .known) == .queryError)
+        precondition(RehearsalAccountAndDataDiagnostic.deriveEntryInWindowReason(value: .unknown, elementFrameReason: .known, referenceFrameReason: .budgetExhausted) == .budgetExhausted)
+        precondition(RehearsalAccountAndDataDiagnostic.deriveOrientationReason(value: .portrait, referenceFrameValid: true, referenceFrameReason: .known) == .known)
+        precondition(RehearsalAccountAndDataDiagnostic.deriveOrientationReason(value: .unknown, referenceFrameValid: true, referenceFrameReason: .known) == .notAttempted)
+        precondition(RehearsalAccountAndDataDiagnostic.deriveOrientationReason(value: .unknown, referenceFrameValid: false, referenceFrameReason: .queryError) == .queryError)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmetReason(stage: .accountSheetRow, accountSheetOpen: .unknown, accountSheetOpenReason: .budgetExhausted) == .budgetExhausted)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmetReason(stage: .strictIssue, accountSheetOpen: .true, accountSheetOpenReason: .known, sawLateOuterIssue: false) == .notAttempted)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmetReason(stage: .strictIssue, accountSheetOpen: .true, accountSheetOpenReason: .known, sawLateOuterIssue: true) == .lateIssue)
+        precondition(RehearsalAccountAndDataDiagnostic.resolveFirstUnmetReason(stage: .unknown, accountSheetOpen: .false, accountSheetOpenReason: .known) == .notAttempted)
+
+        // Action-time `strictIssue` snapshot (`first_unmet=unknown`, reason `not_attempted`) keeps
+        // `not_attempted` under `detail=test_issue` instead of mislabeling it `late_issue`.
+        let actionTimeStrictDiag = RehearsalAccountAndDataDiagnostic(
+            switchInstanceExists: .true, switchInstanceHittable: .false,
+            avatarExists: .true, avatarHittable: .true,
+            accountSheetOpen: .false, entryExists: .true, entryHittable: .false,
+            entryEnabled: .true, entryInWindow: .false,
+            windowCount: 1, windowValidCount: 1,
+            sheetPresent: .false, keyboardUp: .false, orientation: .portrait,
+            firstUnmet: .unknown, actionTimeStrictIssue: true
+        )
+        let actionTimeStrictLine = RehearsalRecordFormatter.formatRecord(
+            step: .accountAndData, result: .failed, ms: 16_860, detail: .testIssue,
+            accountAndDataDiagnostic: actionTimeStrictDiag, stepIssue: defaultStepDiag, issuesBefore: 1
+        )
+        let allKnown14NotAttempted = (Array(repeating: "known", count: 14) + ["not_attempted"]).joined(separator: ",")
+        precondition(
+            actionTimeStrictLine.contains(" first_unmet=unknown account_unknowns=\(allKnown14NotAttempted) issues_before=1"),
+            actionTimeStrictLine
+        )
+        // A stage that was indeterminate before promotion is not an action-time strict issue.
+        precondition(
+            RehearsalAccountAndDataDiagnostic.allUnknown.suffix(forcingUnknownFirstUnmet: true)
+                .hasSuffix(" first_unmet=unknown account_unknowns=\(allNotAttempted14Late)")
+        )
+
+        // Late promotion on a mixed-reason snapshot preserves fields 1..14 reasons and sets ONLY
+        // field 15 (`first_unmet`) to `unknown` / `late_issue`.
+        let mixedDiag = RehearsalAccountAndDataDiagnostic(
+            switchInstanceExists: .true, switchInstanceHittable: .false,
+            avatarExists: .unknown, avatarHittable: .unknown,
+            accountSheetOpen: .false, entryExists: .true, entryHittable: .false,
+            entryEnabled: .unknown, entryInWindow: .unknown,
+            windowCount: nil, windowValidCount: nil,
+            sheetPresent: .unknown, keyboardUp: .false, orientation: .unknown,
+            firstUnmet: .switchInstance,
+            unknownReasons: RehearsalAccountUnknownReasons(
+                switchInstanceExists: .known, switchInstanceHittable: .known,
+                avatarExists: .queryError, avatarHittable: .budgetExhausted,
+                accountSheetOpen: .known, entryExists: .known, entryHittable: .known,
+                entryEnabled: .lateIssue, entryInWindow: .queryError,
+                windowCount: .budgetExhausted, windowValidCount: .budgetExhausted,
+                sheetPresent: .notAttempted, keyboardUp: .known, orientation: .budgetExhausted,
+                firstUnmet: .known
+            )
+        )
+        let mixedPromoted = RehearsalRecordFormatter.formatRecord(
+            step: .accountAndData, result: .failed, ms: 16_900, detail: .testIssue,
+            accountAndDataDiagnostic: mixedDiag, stepIssue: defaultStepDiag, issuesBefore: 1
+        )
+        precondition(
+            mixedPromoted.contains(" first_unmet=unknown account_unknowns=known,known,query_error,budget_exhausted,known,known,known,late_issue,query_error,budget_exhausted,budget_exhausted,not_attempted,known,budget_exhausted,late_issue issues_before=1"),
+            mixedPromoted
+        )
 
         // 17k. Private `[rehearsal-completion]` strict-issue saturation receipt (in formatter slice;
         //      uses saturated `max(ordinaryCount, observedDidRecordCount)` without double-counting).
@@ -1619,11 +1703,12 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(RehearsalCompletionStrictIssues(ordinaryCount: 1, observedDidRecordCount: 2).logLine == "[rehearsal-completion] strict_issues=multiple")
 
         // 18. Runner-private failure screenshots (`RehearsalFailureScreenshots`): env resolution,
-        //     per-shot `secureTextFields.count == 0` gate, PNG header + 2 MiB size cap, mutually
-        //     exclusive `screens.status` state machine, stale-PNG cleanup, and atomic write /
-        //     error fail-closed behavior with zero stdout output.
+        //     per-shot `secureTextFields.count == 0` gate, 8 MiB PNG cap + KiB/MiB bucket bounds,
+        //     `<state> <bucket>\n` `screens.status` state machine, stale-PNG cleanup, and atomic
+        //     write / `publication_unverified unknown` fail-closed behavior with zero stdout output.
         precondition(RehearsalFailureScreenshots.resolveDirectoryPath(environment: [:]) == nil)
         precondition(RehearsalFailureScreenshots.strictIssueMarkerLine == "[rehearsal-screenshot-issue] strict=true")
+        precondition(RehearsalFailureScreenshots.maxImageBytes == 8 * 1024 * 1024)
         precondition(RehearsalFailureScreenshots.resolveDirectoryPath(environment: ["REHEARSAL_SCREENS_DIR": ""]) == nil)
         precondition(RehearsalFailureScreenshots.resolveDirectoryPath(environment: ["TEST_RUNNER_REHEARSAL_SCREENS_DIR": "/tmp/prefixed"]) == "/tmp/prefixed")
         precondition(RehearsalFailureScreenshots.resolveDirectoryPath(environment: [
@@ -1631,58 +1716,109 @@ struct RehearsalBilingualPredicatesFixture {
             "TEST_RUNNER_REHEARSAL_SCREENS_DIR": "/tmp/prefixed",
         ]) == "/tmp/direct")
 
+        // Exact KiB/MiB bucket boundaries: [0,256KiB), [256KiB,1MiB), [1,2MiB), [2,8MiB], >8MiB.
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: -1) == .unknown)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 0) == .lt256k)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 256 * 1024 - 1) == .lt256k)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 256 * 1024) == .k256To1m)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 1 * 1024 * 1024 - 1) == .k256To1m)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 1 * 1024 * 1024) == .m1To2m)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 2 * 1024 * 1024 - 1) == .m1To2m)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 2 * 1024 * 1024) == .m2To8m)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 8 * 1024 * 1024) == .m2To8m)
+        precondition(RehearsalFailureScreenshots.bucket(forByteCount: 8 * 1024 * 1024 + 1) == .gt8m)
+
         let validPNG = Data(RehearsalFailureScreenshots.pngSignature + [0x00, 0x00, 0x00, 0x0D])
+        let midPNG = Data(RehearsalFailureScreenshots.pngSignature) + Data(repeating: 0x01, count: 300 * 1024)
         let exactLimitPNG = Data(RehearsalFailureScreenshots.pngSignature) + Data(repeating: 0x00, count: RehearsalFailureScreenshots.maxImageBytes - RehearsalFailureScreenshots.pngSignature.count)
         let oversizePNG = exactLimitPNG + Data([0x01])
-        let nonPNG = Data("not-a-png".utf8)
+        let oversizeNonPNG = Data(repeating: 0x41, count: RehearsalFailureScreenshots.maxImageBytes + 1)
+        let signatureOnlyPNG = Data(RehearsalFailureScreenshots.pngSignature)
+        let partialSigPNG = Data([0x89, 0x50, 0x4E, 0x47])
+        let nonPNG300k = Data(repeating: 0x42, count: 300 * 1024)
 
         var screenshotReadCalls = 0
-        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(1), readPNG: { screenshotReadCalls += 1; return validPNG }) == .secureFieldPresent)
-        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .unreadable, readPNG: { screenshotReadCalls += 1; return validPNG }) == .secureFieldUnreadable)
-        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(-1), readPNG: { screenshotReadCalls += 1; return validPNG }) == .secureFieldUnreadable)
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(1), readPNG: { screenshotReadCalls += 1; return validPNG }) == .failed(.init(status: .secureFieldPresent, bucket: .unknown)))
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .unreadable, readPNG: { screenshotReadCalls += 1; return validPNG }) == .failed(.init(status: .secureFieldUnreadable, bucket: .unknown)))
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(-1), readPNG: { screenshotReadCalls += 1; return validPNG }) == .failed(.init(status: .secureFieldUnreadable, bucket: .unknown)))
         precondition(screenshotReadCalls == 0, "PNG read must never run when secureFieldCheck fails or is positive")
 
         precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { screenshotReadCalls += 1; return validPNG }) == .captured(validPNG))
         precondition(screenshotReadCalls == 1)
         precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { exactLimitPNG }) == .captured(exactLimitPNG))
-        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { oversizePNG }) == .captureUnavailable)
-        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { nonPNG }) == .captureUnavailable)
-        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { Data() }) == .captureUnavailable)
-        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { nil }) == .captureUnavailable)
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { nil }) == .failed(.init(status: .captureNil, bucket: .unknown)))
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { Data() }) == .failed(.init(status: .pngEmpty, bucket: .lt256k)))
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { oversizePNG }) == .failed(.init(status: .pngTooLarge, bucket: .gt8m)))
+        // Oversize checked BEFORE signature -> `png_too_large gt8m`.
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { oversizeNonPNG }) == .failed(.init(status: .pngTooLarge, bucket: .gt8m)))
+        // Incomplete signature prefix and signature-only (no body) -> `png_signature <bucket>`.
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { partialSigPNG }) == .failed(.init(status: .pngSignature, bucket: .lt256k)))
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { signatureOnlyPNG }) == .failed(.init(status: .pngSignature, bucket: .lt256k)))
+        precondition(RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: .count(0), readPNG: { nonPNG300k }) == .failed(.init(status: .pngSignature, bucket: .k256To1m)))
 
-        // Mutually exclusive `makePublishPlan` combinations and status priority.
-        let bothReady = RehearsalFailureScreenshots.makePublishPlan(previous: .captured(validPNG), accountFailed: .captured(validPNG))
-        precondition(bothReady == .init(status: .ready, previousStepPNG: validPNG, accountStepFailedPNG: validPNG))
-        let onlyPrevReady = RehearsalFailureScreenshots.makePublishPlan(previous: .captured(validPNG), accountFailed: .secureFieldPresent)
-        precondition(onlyPrevReady == .init(status: .secureFieldPresent, previousStepPNG: nil, accountStepFailedPNG: nil))
-        let onlyFailedReady = RehearsalFailureScreenshots.makePublishPlan(previous: .captureUnavailable, accountFailed: .captured(validPNG))
-        precondition(onlyFailedReady == .init(status: .captureUnavailable, previousStepPNG: nil, accountStepFailedPNG: nil))
-        let nonePresent = RehearsalFailureScreenshots.makePublishPlan(previous: .secureFieldUnreadable, accountFailed: .secureFieldPresent)
-        precondition(nonePresent == .init(status: .secureFieldPresent, previousStepPNG: nil, accountStepFailedPNG: nil))
-        let noneUnreadable = RehearsalFailureScreenshots.makePublishPlan(previous: .captureUnavailable, accountFailed: .secureFieldUnreadable)
-        precondition(noneUnreadable == .init(status: .secureFieldUnreadable, previousStepPNG: nil, accountStepFailedPNG: nil))
-        let noneUnavailable = RehearsalFailureScreenshots.makePublishPlan(previous: nil, accountFailed: .captureUnavailable)
-        precondition(noneUnavailable == .init(status: .captureUnavailable, previousStepPNG: nil, accountStepFailedPNG: nil))
+        // Mutually exclusive `makePublishPlan`: ready takes max bucket; failures prioritize
+        // `secure_field_present` > `secure_field_unreadable` > `account_step_failed` > `previous_step`.
+        let bothReadyMax = RehearsalFailureScreenshots.makePublishPlan(previous: .captured(validPNG), accountFailed: .captured(exactLimitPNG))
+        precondition(bothReadyMax == .init(receipt: .init(status: .ready, bucket: .m2To8m), previousStepPNG: validPNG, accountStepFailedPNG: exactLimitPNG))
+        let bothReadyPrevLarger = RehearsalFailureScreenshots.makePublishPlan(previous: .captured(midPNG), accountFailed: .captured(validPNG))
+        precondition(bothReadyPrevLarger.receipt == .init(status: .ready, bucket: .k256To1m))
+        let secPresentWins = RehearsalFailureScreenshots.makePublishPlan(
+            previous: .failed(.init(status: .secureFieldUnreadable, bucket: .unknown)),
+            accountFailed: .failed(.init(status: .secureFieldPresent, bucket: .unknown))
+        )
+        precondition(secPresentWins == .init(receipt: .init(status: .secureFieldPresent, bucket: .unknown), previousStepPNG: nil, accountStepFailedPNG: nil))
+        let secUnreadableBeatsTooLarge = RehearsalFailureScreenshots.makePublishPlan(
+            previous: .failed(.init(status: .secureFieldUnreadable, bucket: .unknown)),
+            accountFailed: .failed(.init(status: .pngTooLarge, bucket: .gt8m))
+        )
+        precondition(secUnreadableBeatsTooLarge == .init(receipt: .init(status: .secureFieldUnreadable, bucket: .unknown), previousStepPNG: nil, accountStepFailedPNG: nil))
+        let failedShotBeatsPrev = RehearsalFailureScreenshots.makePublishPlan(
+            previous: .failed(.init(status: .pngEmpty, bucket: .lt256k)),
+            accountFailed: .failed(.init(status: .pngTooLarge, bucket: .gt8m))
+        )
+        precondition(failedShotBeatsPrev == .init(receipt: .init(status: .pngTooLarge, bucket: .gt8m), previousStepPNG: nil, accountStepFailedPNG: nil))
+        let prevFailureWhenCurrentOK = RehearsalFailureScreenshots.makePublishPlan(
+            previous: .failed(.init(status: .pngSignature, bucket: .k256To1m)),
+            accountFailed: .captured(validPNG)
+        )
+        precondition(prevFailureWhenCurrentOK == .init(receipt: .init(status: .pngSignature, bucket: .k256To1m), previousStepPNG: nil, accountStepFailedPNG: nil))
+        let missingPrevIsCaptureNil = RehearsalFailureScreenshots.makePublishPlan(
+            previous: nil,
+            accountFailed: .captured(validPNG)
+        )
+        precondition(missingPrevIsCaptureNil == .init(receipt: .init(status: .captureNil, bucket: .unknown), previousStepPNG: nil, accountStepFailedPNG: nil))
 
-        // Atomic disk publishing + stale PNG cleanup when non-ready + failure on invalid target path.
+        // Atomic disk publishing + stale PNG cleanup + `publication_unverified unknown` on incomplete write.
         let fm = FileManager.default
         let screensTmpDir = fm.temporaryDirectory.appendingPathComponent("rehearsal-screens-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: screensTmpDir) }
-        precondition(RehearsalFailureScreenshots.publish(plan: bothReady, toDirectory: screensTmpDir.path) == .ready)
-        precondition((try? String(contentsOf: screensTmpDir.appendingPathComponent("screens.status"), encoding: .utf8)) == "ready\n")
+        let bothReadySmall = RehearsalFailureScreenshots.makePublishPlan(previous: .captured(validPNG), accountFailed: .captured(midPNG))
+        precondition(RehearsalFailureScreenshots.publish(plan: bothReadySmall, toDirectory: screensTmpDir.path) == .init(status: .ready, bucket: .k256To1m))
+        precondition((try? String(contentsOf: screensTmpDir.appendingPathComponent("screens.status"), encoding: .utf8)) == "ready 256k-1m\n")
         precondition((try? Data(contentsOf: screensTmpDir.appendingPathComponent("previous_step.png"))) == validPNG)
-        precondition((try? Data(contentsOf: screensTmpDir.appendingPathComponent("account_step_failed.png"))) == validPNG)
+        precondition((try? Data(contentsOf: screensTmpDir.appendingPathComponent("account_step_failed.png"))) == midPNG)
 
         // Publishing a non-ready plan into the same dir must remove stale PNGs and leave ONLY `screens.status`.
-        precondition(RehearsalFailureScreenshots.publish(plan: nonePresent, toDirectory: screensTmpDir.path) == .secureFieldPresent)
-        precondition((try? String(contentsOf: screensTmpDir.appendingPathComponent("screens.status"), encoding: .utf8)) == "secure_field_present\n")
+        precondition(RehearsalFailureScreenshots.publish(plan: failedShotBeatsPrev, toDirectory: screensTmpDir.path) == .init(status: .pngTooLarge, bucket: .gt8m))
+        precondition((try? String(contentsOf: screensTmpDir.appendingPathComponent("screens.status"), encoding: .utf8)) == "png_too_large gt8m\n")
         precondition(!fm.fileExists(atPath: screensTmpDir.appendingPathComponent("previous_step.png").path))
         precondition(!fm.fileExists(atPath: screensTmpDir.appendingPathComponent("account_step_failed.png").path))
 
-        // Publishing into a regular file path (not a directory) fails cleanly without throwing/printing.
+        // Unverified PNG write must leave zero PNGs and emit `publication_unverified unknown\n` (never `capture_nil`).
+        let incompleteReadyPlan = RehearsalFailureScreenshots.PublishPlan(
+            receipt: .init(status: .ready, bucket: .lt256k),
+            previousStepPNG: nil,
+            accountStepFailedPNG: validPNG
+        )
+        precondition(RehearsalFailureScreenshots.publish(plan: incompleteReadyPlan, toDirectory: screensTmpDir.path) == .init(status: .publicationUnverified, bucket: .unknown))
+        precondition((try? String(contentsOf: screensTmpDir.appendingPathComponent("screens.status"), encoding: .utf8)) == "publication_unverified unknown\n")
+        precondition(!fm.fileExists(atPath: screensTmpDir.appendingPathComponent("previous_step.png").path))
+        precondition(!fm.fileExists(atPath: screensTmpDir.appendingPathComponent("account_step_failed.png").path))
+
+        // Publishing into a regular file path (not a directory) fails cleanly without status/PNGs/stdout.
         let blockingFile = screensTmpDir.appendingPathComponent("not-a-dir")
         try? Data("x".utf8).write(to: blockingFile)
-        precondition(RehearsalFailureScreenshots.publish(plan: bothReady, toDirectory: blockingFile.path) == nil)
+        precondition(RehearsalFailureScreenshots.publish(plan: bothReadySmall, toDirectory: blockingFile.path) == nil)
 
         print("bilingual-predicates=ok")
     }
