@@ -190,16 +190,73 @@ enum RehearsalInstancePredicates {
         composer(exact: RehearsalInstanceCopy.newSessionPlaceholder, templates: [])
     }
 
-    static var chatComposer: NSPredicate {
-        composer(
-            exact: RehearsalInstanceCopy.composePlaceholder
+    static var chatComposerExactStrings: [String] {
+        unique(
+            RehearsalInstanceCopy.composePlaceholder
                 + RehearsalInstanceCopy.composePlaceholderBusy
-                + RehearsalInstanceCopy.voiceComposerPlaceholder,
-            templates: RehearsalInstanceCopy.homeBotPlaceholder
+                + RehearsalInstanceCopy.voiceComposerPlaceholder
+        )
+    }
+
+    static var chatComposerTemplateStrings: [String] {
+        unique(
+            RehearsalInstanceCopy.homeBotPlaceholder
                 + RehearsalInstanceCopy.botConversationPlaceholder
                 + RehearsalInstanceCopy.voiceBotPlaceholder
                 + RehearsalInstanceCopy.botConversationWorking
         )
+    }
+
+    static var chatComposer: NSPredicate {
+        composer(
+            exact: chatComposerExactStrings,
+            templates: chatComposerTemplateStrings
+        )
+    }
+
+    /// Pure in-memory check whether an already-read composer value `String` matches one of
+    /// `chatComposer`'s known exact placeholders or anchored dynamic templates (using the exact
+    /// same `anchoredTemplatePattern` as `chatComposer`, without reading element label/placeholder).
+    static func matchesKnownChatComposerPlaceholder(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if chatComposerExactStrings.contains(where: { text.utf8.elementsEqual($0.utf8) }) {
+            return true
+        }
+        for template in chatComposerTemplateStrings {
+            let pattern = anchoredTemplatePattern(template)
+            if NSPredicate(format: "SELF MATCHES %@", pattern).evaluate(with: text) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Pure in-memory case-insensitive containment matching `markerCount`'s `CONTAINS[c]` semantics.
+    static func stringContainsCaseInsensitive(_ text: String, needle: String) -> Bool {
+        guard !needle.isEmpty else { return false }
+        return NSPredicate(format: "SELF CONTAINS[c] %@", needle).evaluate(with: text)
+    }
+
+    /// Narrow explicit zero-width scalar set treated as visually empty alongside
+    /// `CharacterSet.whitespacesAndNewlines`. Intentionally excludes arbitrary Unicode format and
+    /// control characters (e.g., U+0007, U+00AD, U+202E).
+    private static let explicitZeroWidthScalars: Set<UInt32> = [
+        0x200B, // ZERO WIDTH SPACE
+        0x200C, // ZERO WIDTH NON-JOINER
+        0x200D, // ZERO WIDTH JOINER
+        0x2060, // WORD JOINER
+        0xFEFF, // ZERO WIDTH NO-BREAK SPACE / BOM
+    ]
+
+    /// Pure in-memory check whether every Unicode scalar in `text` is either in
+    /// `CharacterSet.whitespacesAndNewlines` or in the narrow explicit zero-width set
+    /// (`U+200B`, `U+200C`, `U+200D`, `U+2060`, `U+FEFF`). Empty string returns `true`
+    /// (contains no non-whitespace scalar); any visible or non-whitelisted scalar returns `false`.
+    static func isWhitespaceOrZeroWidthOnly(_ text: String) -> Bool {
+        let ws = CharacterSet.whitespacesAndNewlines
+        return text.unicodeScalars.allSatisfy { scalar in
+            ws.contains(scalar) || explicitZeroWidthScalars.contains(scalar.value)
+        }
     }
 
     static var homeComposer: NSPredicate {
@@ -1763,9 +1820,235 @@ enum RehearsalSendTraceGate: String, CaseIterable, Equatable {
     case unknown
 }
 
+enum RehearsalComposerValueState: String, CaseIterable, Equatable {
+    case nilValue = "nil"
+    case empty
+    case text
+    case nonText = "non_text"
+    case unknown
+}
+
+enum RehearsalComposerPlaceholderState: String, CaseIterable, Equatable {
+    case absent
+    case present
+    case unknown
+}
+
+enum RehearsalComposerLenBucket: String, CaseIterable, Equatable {
+    case zero = "0"
+    case small = "1-9"
+    case medium = "10-39"
+    case large = "40+"
+    case unknown
+
+    static func bucket(utf8ByteCount: Int) -> RehearsalComposerLenBucket {
+        if utf8ByteCount <= 0 { return .zero }
+        if utf8ByteCount <= 9 { return .small }
+        if utf8ByteCount <= 39 { return .medium }
+        return .large
+    }
+}
+
+enum RehearsalComposerLenExact: String, CaseIterable, Equatable {
+    case zero = "0"
+    case one = "1"
+    case two = "2"
+    case three = "3"
+    case fourPlus = "4+"
+    case unknown
+
+    static func exact(utf8ByteCount: Int) -> RehearsalComposerLenExact {
+        if utf8ByteCount <= 0 { return .zero }
+        if utf8ByteCount == 1 { return .one }
+        if utf8ByteCount == 2 { return .two }
+        if utf8ByteCount == 3 { return .three }
+        return .fourPlus
+    }
+}
+
+enum RehearsalComposerMatchKind: String, CaseIterable, Equatable {
+    case textView = "text_view"
+    case textField = "text_field"
+    case noMatch = "none"
+    case ambiguous
+}
+
+/// Closed diagnostic group appended to `send_message failed/no_bubble` ONLY when
+/// `source == .probe && firstUnmet == .composerCleared`, immediately after `send_trace=...`
+/// and before any optional `issues_before=...`. Never prints, interpolates, or stores raw AX text.
+struct RehearsalSendComposerDiagnostic: Equatable {
+    let valueState: RehearsalComposerValueState
+    let placeholderState: RehearsalComposerPlaceholderState
+    let equalsAXPlaceholder: RehearsalTriState
+    let matchesKnownChatPlaceholder: RehearsalTriState
+    let equalsDraft: RehearsalTriState
+    let valueContainsMarker: RehearsalTriState
+    let composerLen: RehearsalComposerLenBucket
+    let valueWhitespaceOnly: RehearsalTriState
+    let valueLenExact: RehearsalComposerLenExact
+    let matchKind: RehearsalComposerMatchKind?
+
+    static let allUnknown = RehearsalSendComposerDiagnostic(
+        valueState: .unknown,
+        placeholderState: .unknown,
+        equalsAXPlaceholder: .unknown,
+        matchesKnownChatPlaceholder: .unknown,
+        equalsDraft: .unknown,
+        valueContainsMarker: .unknown,
+        composerLen: .unknown,
+        valueWhitespaceOnly: .unknown,
+        valueLenExact: .unknown,
+        matchKind: nil
+    )
+
+    /// Pure in-memory evaluator deriving all closed fields from a single guarded read of
+    /// `box.value` and a single guarded read of `box.placeholderValue`.
+    /// - `nil` / `non_text` / `unknown` value => all value comparisons, `composer_len`,
+    ///   `value_whitespace_only`, and `value_len_exact` are `.unknown`.
+    /// - `empty` value => `composer_len=0`, `value_whitespace_only=true`, `value_len_exact=0`,
+    ///   `matches_known_chat_placeholder=false`, `equals_draft=false`, `value_contains_marker=false`;
+    ///   `equals_ax_placeholder` is `.false` iff non-empty placeholder was positively read, else `.unknown`.
+    /// - `equals_ax_placeholder` is `.true`/`.false` ONLY when value is a `String` AND a non-empty
+    ///   AX placeholder was positively read (`absent`/`unknown` placeholder => `.unknown`).
+    static func evaluate(
+        valueReadSucceeded: Bool,
+        stringValue: String?,
+        hasNonTextValue: Bool,
+        placeholderReadSucceeded: Bool,
+        axPlaceholder: String?,
+        draft: String,
+        marker: String,
+        matchesKnownChatPlaceholderText: (String) -> Bool,
+        containsCaseInsensitive: (String, String) -> Bool,
+        isWhitespaceOrZeroWidthOnly: (String) -> Bool,
+        matchKind: RehearsalComposerMatchKind?
+    ) -> RehearsalSendComposerDiagnostic {
+        let placeholderState: RehearsalComposerPlaceholderState
+        let nonEmptyPlaceholder: String?
+        if !placeholderReadSucceeded {
+            placeholderState = .unknown
+            nonEmptyPlaceholder = nil
+        } else if let axPlaceholder, !axPlaceholder.isEmpty {
+            placeholderState = .present
+            nonEmptyPlaceholder = axPlaceholder
+        } else {
+            placeholderState = .absent
+            nonEmptyPlaceholder = nil
+        }
+
+        guard valueReadSucceeded else {
+            return RehearsalSendComposerDiagnostic(
+                valueState: .unknown,
+                placeholderState: placeholderState,
+                equalsAXPlaceholder: .unknown,
+                matchesKnownChatPlaceholder: .unknown,
+                equalsDraft: .unknown,
+                valueContainsMarker: .unknown,
+                composerLen: .unknown,
+                valueWhitespaceOnly: .unknown,
+                valueLenExact: .unknown,
+                matchKind: matchKind
+            )
+        }
+
+        if let stringValue {
+            if stringValue.isEmpty {
+                let equalsAX: RehearsalTriState = nonEmptyPlaceholder != nil ? .false : .unknown
+                return RehearsalSendComposerDiagnostic(
+                    valueState: .empty,
+                    placeholderState: placeholderState,
+                    equalsAXPlaceholder: equalsAX,
+                    matchesKnownChatPlaceholder: .false,
+                    equalsDraft: .false,
+                    valueContainsMarker: .false,
+                    composerLen: .zero,
+                    valueWhitespaceOnly: .true,
+                    valueLenExact: .zero,
+                    matchKind: matchKind
+                )
+            }
+            let utf8Bytes = stringValue.utf8.count
+            let equalsAX: RehearsalTriState = nonEmptyPlaceholder.map {
+                stringValue.utf8.elementsEqual($0.utf8) ? .true : .false
+            } ?? .unknown
+            let matchesKnown: RehearsalTriState = matchesKnownChatPlaceholderText(stringValue) ? .true : .false
+            let eqDraft: RehearsalTriState = stringValue.utf8.elementsEqual(draft.utf8) ? .true : .false
+            let hasMarker: RehearsalTriState = (!marker.isEmpty && containsCaseInsensitive(stringValue, marker)) ? .true : .false
+            let wsOnly: RehearsalTriState = isWhitespaceOrZeroWidthOnly(stringValue) ? .true : .false
+            return RehearsalSendComposerDiagnostic(
+                valueState: .text,
+                placeholderState: placeholderState,
+                equalsAXPlaceholder: equalsAX,
+                matchesKnownChatPlaceholder: matchesKnown,
+                equalsDraft: eqDraft,
+                valueContainsMarker: hasMarker,
+                composerLen: RehearsalComposerLenBucket.bucket(utf8ByteCount: utf8Bytes),
+                valueWhitespaceOnly: wsOnly,
+                valueLenExact: RehearsalComposerLenExact.exact(utf8ByteCount: utf8Bytes),
+                matchKind: matchKind
+            )
+        }
+
+        return RehearsalSendComposerDiagnostic(
+            valueState: hasNonTextValue ? .nonText : .nilValue,
+            placeholderState: placeholderState,
+            equalsAXPlaceholder: .unknown,
+            matchesKnownChatPlaceholder: .unknown,
+            equalsDraft: .unknown,
+            valueContainsMarker: .unknown,
+            composerLen: .unknown,
+            valueWhitespaceOnly: .unknown,
+            valueLenExact: .unknown,
+            matchKind: matchKind
+        )
+    }
+
+    /// Classifies `composer_match_kind` from the two `chatComposer` counts (`textViewCount`,
+    /// `textFieldCount`). Returns `nil` (omitted on wire) on invalid counts or dynamic kind
+    /// conflict with the already-located element's kind (`locatedKind`).
+    static func classifyMatchKind(
+        textViewCount: Int,
+        textFieldCount: Int,
+        locatedKind: RehearsalComposerMatchKind? = nil
+    ) -> RehearsalComposerMatchKind? {
+        guard textViewCount >= 0, textFieldCount >= 0 else { return nil }
+        let total = textViewCount + textFieldCount
+        if total == 0 {
+            return .noMatch
+        }
+        if total > 1 {
+            return .ambiguous
+        }
+        let observed: RehearsalComposerMatchKind = textViewCount == 1 ? .textView : .textField
+        if let locatedKind,
+           (locatedKind == .textView || locatedKind == .textField),
+           locatedKind != observed
+        {
+            return nil
+        }
+        return observed
+    }
+
+    var suffix: String {
+        var out = " value_state=\(valueState.rawValue)"
+            + " placeholder_state=\(placeholderState.rawValue)"
+            + " equals_ax_placeholder=\(equalsAXPlaceholder.rawValue)"
+            + " matches_known_chat_placeholder=\(matchesKnownChatPlaceholder.rawValue)"
+            + " equals_draft=\(equalsDraft.rawValue)"
+            + " value_contains_marker=\(valueContainsMarker.rawValue)"
+            + " composer_len=\(composerLen.rawValue)"
+            + " value_whitespace_only=\(valueWhitespaceOnly.rawValue)"
+            + " value_len_exact=\(valueLenExact.rawValue)"
+        if let matchKind {
+            out += " composer_match_kind=\(matchKind.rawValue)"
+        }
+        return out
+    }
+}
+
 /// Closed diagnostic group emitted inline ONLY on `step=send_message result=failed detail=no_bubble`,
 /// immediately after `detail=no_bubble` and before any optional `issues_before=...`.
-/// Never contains raw text; `marker_count` is AX `staticTexts` count saturated at 9 (not proof of
+/// Never contains raw text; `marker_static` is AX `staticTexts` count saturated at 9 (not proof of
 /// a chat bubble or server delivery); unlocated composer is always `.unknown` (never `.false`).
 struct RehearsalSendMessageDiagnostic: Equatable {
     let source: RehearsalSendDiagSource
@@ -1777,6 +2060,31 @@ struct RehearsalSendMessageDiagnostic: Equatable {
     let trace5: RehearsalSendTraceGate
     let trace15: RehearsalSendTraceGate
     let trace30: RehearsalSendTraceGate
+    let composerDiagnostic: RehearsalSendComposerDiagnostic?
+
+    init(
+        source: RehearsalSendDiagSource,
+        sheetVisible: RehearsalTriState,
+        chatBack: RehearsalTriState,
+        composerEmpty: RehearsalTriState,
+        markerCount: Int?,
+        createFailed: RehearsalTriState,
+        trace5: RehearsalSendTraceGate,
+        trace15: RehearsalSendTraceGate,
+        trace30: RehearsalSendTraceGate,
+        composerDiagnostic: RehearsalSendComposerDiagnostic? = nil
+    ) {
+        self.source = source
+        self.sheetVisible = sheetVisible
+        self.chatBack = chatBack
+        self.composerEmpty = composerEmpty
+        self.markerCount = markerCount
+        self.createFailed = createFailed
+        self.trace5 = trace5
+        self.trace15 = trace15
+        self.trace30 = trace30
+        self.composerDiagnostic = composerDiagnostic
+    }
 
     /// Evaluates the closed trace gate for one independent read-only sample following the decisive
     /// wait's exact gate priority: `create_failed > sheet_open > chat_back > composer_cleared > marker > ready`.
@@ -1872,7 +2180,9 @@ struct RehearsalSendMessageDiagnostic: Equatable {
     }
 
     /// Factory for a normal 30s timeout (`source=probe`): derives BOTH `30:<gate>` and final
-    /// `first_unmet` from the exact same final boundary snapshot evaluation.
+    /// `first_unmet` from the exact same final boundary snapshot evaluation. Attaches the
+    /// `composerDiagnostic` group ONLY when `trace30 == .composerCleared` (defaulting to
+    /// `.allUnknown` if omitted so all mandatory fields stay present).
     static func fromTimeoutProbe(
         sheetVisible: RehearsalTriState,
         chatBack: RehearsalTriState,
@@ -1880,7 +2190,8 @@ struct RehearsalSendMessageDiagnostic: Equatable {
         markerCount: Int?,
         createFailed: RehearsalTriState,
         trace5: RehearsalSendTraceGate,
-        trace15: RehearsalSendTraceGate
+        trace15: RehearsalSendTraceGate,
+        composerDiagnostic: RehearsalSendComposerDiagnostic? = nil
     ) -> RehearsalSendMessageDiagnostic {
         let clampedCount = markerCount.map(RehearsalRecordFormatter.clampSendMarkerCount)
         let trace30 = classifyTraceGate(
@@ -1890,6 +2201,8 @@ struct RehearsalSendMessageDiagnostic: Equatable {
             composerEmpty: composerEmpty,
             markerCount: clampedCount
         )
+        let resolvedComposerDiag: RehearsalSendComposerDiagnostic? =
+            trace30 == .composerCleared ? (composerDiagnostic ?? .allUnknown) : nil
         return RehearsalSendMessageDiagnostic(
             source: .probe,
             sheetVisible: sheetVisible,
@@ -1899,7 +2212,8 @@ struct RehearsalSendMessageDiagnostic: Equatable {
             createFailed: createFailed,
             trace5: trace5,
             trace15: trace15,
-            trace30: trace30
+            trace30: trace30,
+            composerDiagnostic: resolvedComposerDiag
         )
     }
 
@@ -1915,14 +2229,18 @@ struct RehearsalSendMessageDiagnostic: Equatable {
 
     var suffix: String {
         let countToken = markerCount.map { "\(RehearsalRecordFormatter.clampSendMarkerCount($0))" } ?? "unknown"
+        let composerSuffix = (source == .probe && firstUnmet == .composerCleared)
+            ? (composerDiagnostic ?? .allUnknown).suffix
+            : ""
         return " source=\(source.rawValue)"
             + " sheet_visible=\(sheetVisible.rawValue)"
             + " chat_back=\(chatBack.rawValue)"
             + " composer_empty=\(composerEmpty.rawValue)"
-            + " marker_count=\(countToken)"
+            + " marker_static=\(countToken)"
             + " create_failed=\(createFailed.rawValue)"
             + " first_unmet=\(firstUnmet.rawValue)"
             + " send_trace=5:\(trace5.rawValue),15:\(trace15.rawValue),30:\(trace30.rawValue)"
+            + composerSuffix
     }
 }
 
@@ -2917,7 +3235,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             // snapshot (`30:unknown`) instead of mislabeling an arbitrarily late read as `+30`.
             let timeoutElapsed = ProcessInfo.processInfo.systemUptime - sendReturnedAt
             if trace.canStartTimeoutBoundaryProbe(elapsed: timeoutElapsed) {
-                let finalSample = probeSendMessageSnapshot(in: web, marker: marker, budgetSeconds: 4)
+                let finalSample = probeSendMessageSnapshot(
+                    in: web,
+                    draft: draft,
+                    marker: marker,
+                    budgetSeconds: 4
+                )
                 sendMessageDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
                     sheetVisible: finalSample.sheetVisible,
                     chatBack: finalSample.chatBack,
@@ -2925,7 +3248,8 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     markerCount: finalSample.markerCount,
                     createFailed: finalSample.createFailed,
                     trace5: trace.gate5,
-                    trace15: trace.gate15
+                    trace15: trace.gate15,
+                    composerDiagnostic: finalSample.composerDiagnostic
                 )
             } else {
                 sendMessageDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
@@ -5181,26 +5505,20 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let composerEmpty: RehearsalTriState
         let markerCount: Int?
         let createFailed: RehearsalTriState
-
-        var traceGate: RehearsalSendTraceGate {
-            RehearsalSendMessageDiagnostic.classifyTraceGate(
-                createFailed: createFailed,
-                sheetVisible: sheetVisible,
-                chatBack: chatBack,
-                composerEmpty: composerEmpty,
-                markerCount: markerCount
-            )
-        }
+        let composerDiagnostic: RehearsalSendComposerDiagnostic?
     }
 
     /// Failure-only read-only diagnostic snapshot for `send_message` at the `+30` timeout boundary
-    /// (invoked ONLY after the strict 30s wait has irrevocably timed out). Runs each field in its
-    /// own isolated `runDiagnosticObservation` with a shared monotonic budget checked before and
-    /// after every synchronous AX query (cannot preempt an in-flight AX call, only stops starting
-    /// later calls). Never alters `issueCount`, never reads or prints raw text, and always reports
-    /// an unlocated composer as `.unknown` (never `.false`).
+    /// (invoked ONLY after the strict 30s wait has irrevocably timed out). Preserves the exact
+    /// original 5-field sampling order and isolated `runDiagnosticObservation` guards; ONLY when
+    /// those 5 reads resolve to `first_unmet=composer_cleared` does it perform deferred, isolated
+    /// reads of `.value`, `.placeholderValue`, and `chatComposer` match counts on the SAME already-
+    /// located element within the same shared 4s deadline (never altering earlier fields, never
+    /// interacting, and never logging/storing raw AX strings). Note: sequential AX queries are not
+    /// an atomic snapshot.
     private func probeSendMessageSnapshot(
         in web: XCUIElement,
+        draft: String,
         marker: String,
         budgetSeconds: TimeInterval
     ) -> SendMessageProbeSnapshot {
@@ -5229,11 +5547,28 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let chatBack = probeTriState { _ in
             web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch.exists ? .true : .false
         }
+
+        var locatedComposer: (element: XCUIElement, kind: RehearsalComposerMatchKind)?
         let composerEmpty = probeTriState { active in
-            guard let box = chatComposer(in: web, shouldContinue: active), active() else {
-                return .unknown
+            let predicate = RehearsalInstancePredicates.chatComposer
+            let candidates: [(element: XCUIElement, kind: RehearsalComposerMatchKind)] = [
+                (web.textViews.matching(predicate).firstMatch, .textView),
+                (web.textFields.matching(predicate).firstMatch, .textField),
+            ]
+            var matched: (element: XCUIElement, kind: RehearsalComposerMatchKind)?
+            for candidate in candidates {
+                guard active() else { return .unknown }
+                if candidate.element.exists {
+                    guard active() else { return .unknown }
+                    matched = candidate
+                    break
+                }
             }
-            return isEmpty(box) ? .true : .false
+            guard let matched, active() else { return .unknown }
+            let empty = isEmpty(matched.element)
+            guard active() else { return .unknown }
+            locatedComposer = matched
+            return empty ? .true : .false
         }
 
         let markerRead: Int?
@@ -5252,12 +5587,155 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             markerRead = nil
         }
 
+        let traceGate = RehearsalSendMessageDiagnostic.classifyTraceGate(
+            createFailed: createFailed,
+            sheetVisible: sheetVisible,
+            chatBack: chatBack,
+            composerEmpty: composerEmpty,
+            markerCount: markerRead
+        )
+
+        let composerDiag: RehearsalSendComposerDiagnostic?
+        if traceGate == .composerCleared {
+            if let located = locatedComposer {
+                composerDiag = probeLocatedComposerDetail(
+                    located.element,
+                    locatedKind: located.kind,
+                    in: web,
+                    draft: draft,
+                    marker: marker,
+                    deadline: deadline,
+                    reason: reason
+                )
+            } else {
+                composerDiag = .allUnknown
+            }
+        } else {
+            composerDiag = nil
+        }
+
         return SendMessageProbeSnapshot(
             sheetVisible: sheetVisible,
             chatBack: chatBack,
             composerEmpty: composerEmpty,
             markerCount: markerRead,
-            createFailed: createFailed
+            createFailed: createFailed,
+            composerDiagnostic: composerDiag
+        )
+    }
+
+    /// Deferred isolated reads of `.value`, `.placeholderValue`, and `chatComposer` match counts
+    /// for the already-located composer element on `first_unmet=composer_cleared`. Each read runs
+    /// in its own `runDiagnosticObservation` under the shared 4s `deadline`; failures degrade only
+    /// that read to `unknown` (or omit `composer_match_kind`) without touching earlier fields.
+    private func probeLocatedComposerDetail(
+        _ box: XCUIElement,
+        locatedKind: RehearsalComposerMatchKind,
+        in web: XCUIElement,
+        draft: String,
+        marker: String,
+        deadline: TimeInterval,
+        reason: String
+    ) -> RehearsalSendComposerDiagnostic {
+        struct ValueProbe {
+            let succeeded: Bool
+            let stringValue: String?
+            let hasNonTextValue: Bool
+        }
+        let valueProbe: ValueProbe
+        if ProcessInfo.processInfo.systemUptime < deadline {
+            let read = runDiagnosticObservation(
+                reason: reason,
+                fallback: ValueProbe(succeeded: false, stringValue: nil, hasNonTextValue: false)
+            ) { flag in
+                let active: () -> Bool = {
+                    !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
+                }
+                guard active() else {
+                    return ValueProbe(succeeded: false, stringValue: nil, hasNonTextValue: false)
+                }
+                let raw = box.value
+                guard active() else {
+                    return ValueProbe(succeeded: false, stringValue: nil, hasNonTextValue: false)
+                }
+                if raw == nil {
+                    return ValueProbe(succeeded: true, stringValue: nil, hasNonTextValue: false)
+                }
+                if let str = raw as? String {
+                    return ValueProbe(succeeded: true, stringValue: str, hasNonTextValue: false)
+                }
+                return ValueProbe(succeeded: true, stringValue: nil, hasNonTextValue: true)
+            }
+            valueProbe = read.hadIssue
+                ? ValueProbe(succeeded: false, stringValue: nil, hasNonTextValue: false)
+                : read.value
+        } else {
+            valueProbe = ValueProbe(succeeded: false, stringValue: nil, hasNonTextValue: false)
+        }
+
+        struct PlaceholderProbe {
+            let succeeded: Bool
+            let value: String?
+        }
+        let placeholderProbe: PlaceholderProbe
+        if ProcessInfo.processInfo.systemUptime < deadline {
+            let read = runDiagnosticObservation(
+                reason: reason,
+                fallback: PlaceholderProbe(succeeded: false, value: nil)
+            ) { flag in
+                let active: () -> Bool = {
+                    !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
+                }
+                guard active() else { return PlaceholderProbe(succeeded: false, value: nil) }
+                let ph = box.placeholderValue
+                guard active() else { return PlaceholderProbe(succeeded: false, value: nil) }
+                return PlaceholderProbe(succeeded: true, value: ph)
+            }
+            placeholderProbe = read.hadIssue
+                ? PlaceholderProbe(succeeded: false, value: nil)
+                : read.value
+        } else {
+            placeholderProbe = PlaceholderProbe(succeeded: false, value: nil)
+        }
+
+        let matchKind: RehearsalComposerMatchKind?
+        if ProcessInfo.processInfo.systemUptime < deadline {
+            let read = runDiagnosticObservation(
+                reason: reason,
+                fallback: Optional<RehearsalComposerMatchKind>.none
+            ) { flag in
+                let active: () -> Bool = {
+                    !flag.raised && ProcessInfo.processInfo.systemUptime < deadline
+                }
+                guard active(), web.exists, active() else { return nil }
+                let predicate = RehearsalInstancePredicates.chatComposer
+                let tvCount = web.textViews.matching(predicate).count
+                guard active() else { return nil }
+                let tfCount = web.textFields.matching(predicate).count
+                guard active() else { return nil }
+                return RehearsalSendComposerDiagnostic.classifyMatchKind(
+                    textViewCount: tvCount,
+                    textFieldCount: tfCount,
+                    locatedKind: locatedKind
+                )
+            }
+            matchKind = read.hadIssue ? nil : read.value
+        } else {
+            matchKind = nil
+        }
+
+        return RehearsalSendComposerDiagnostic.evaluate(
+            valueReadSucceeded: valueProbe.succeeded,
+            stringValue: valueProbe.stringValue,
+            hasNonTextValue: valueProbe.hasNonTextValue,
+            placeholderReadSucceeded: placeholderProbe.succeeded,
+            axPlaceholder: placeholderProbe.value,
+            draft: draft,
+            marker: marker,
+            matchesKnownChatPlaceholderText: RehearsalInstancePredicates.matchesKnownChatComposerPlaceholder,
+            containsCaseInsensitive: RehearsalInstancePredicates.stringContainsCaseInsensitive,
+            isWhitespaceOrZeroWidthOnly: RehearsalInstancePredicates.isWhitespaceOrZeroWidthOnly,
+            matchKind: matchKind
         )
     }
 

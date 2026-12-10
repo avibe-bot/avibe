@@ -54,14 +54,27 @@ STEP_NAME = b"|".join(step.encode("ascii") for step in STEPS)
 FIRST_ISSUE = (rb" issue_first_step=(" + STEP_NAME + rb"|between_steps|unknown)"
                rb" issue_first_phase=(row_lookup|tap|landing_probe|step_finalize|step_body|between_steps|unknown)")
 POST_TAP = rb" row_tap_returned=(true|false) post_tap_nav=(left_list|still_list|unknown)"
-SEND_FIELDS = ("source", "sheet_visible", "chat_back", "composer_empty", "marker_count", "create_failed", "first_unmet", "send_trace")
+SEND_FIELDS = (
+    "source", "sheet_visible", "chat_back", "composer_empty", "marker_static", "create_failed", "first_unmet", "send_trace",
+)
+COMPOSER_FIELDS = (
+    "value_state", "placeholder_state", "equals_ax_placeholder", "matches_known_chat_placeholder",
+    "equals_draft", "value_contains_marker", "composer_len", "value_whitespace_only", "value_len_exact", "composer_match_kind",
+)
 SEND_GATE = rb"sheet_open|create_failed|chat_back|composer_cleared|marker|unknown"
 SEND_TRACE_GATE = rb"(?:" + SEND_GATE + rb"|ready)"
+SEND_TRI = rb"(true|false|unknown)"
 SEND_DIAGNOSTICS = (
     rb" source=(wait|probe) sheet_visible=(true|false|unknown) chat_back=(true|false|unknown)"
-    rb" composer_empty=(true|false|unknown) marker_count=([0-9]|unknown) create_failed=(true|false|unknown)"
+    rb" composer_empty=(true|false|unknown) marker_static=([0-9]|unknown) create_failed=(true|false|unknown)"
     rb" first_unmet=(" + SEND_GATE + rb") send_trace=(5:" + SEND_TRACE_GATE
     + rb",15:" + SEND_TRACE_GATE + rb",30:" + SEND_TRACE_GATE + rb")"
+    rb"(?: value_state=(nil|empty|text|non_text|unknown) placeholder_state=(absent|present|unknown)"
+    rb" equals_ax_placeholder=" + SEND_TRI + rb" matches_known_chat_placeholder=" + SEND_TRI
+    + rb" equals_draft=" + SEND_TRI + rb" value_contains_marker=" + SEND_TRI
+    + rb" composer_len=(0|1-9|10-39|40\+|unknown)"
+    + rb" value_whitespace_only=" + SEND_TRI + rb" value_len_exact=(0|1|2|3|4\+|unknown)"
+    rb"(?: composer_match_kind=(text_view|text_field|none|ambiguous))?)?"
 )
 CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
 CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
@@ -336,6 +349,26 @@ def valid_send_fields(fields: list[str]) -> bool:
     return final_trace == expected and first_unmet == ("unknown" if expected == "ready" else expected)
 
 
+def valid_composer_fields(fields: list[str]) -> bool:
+    state, placeholder, ax_equal, known, draft, marker, length, whitespace, exact_len, _kind = fields
+    if state not in {"empty", "text"}:
+        return (ax_equal, known, draft, marker, length, whitespace, exact_len) == ("unknown",) * 7
+    if placeholder == "present":
+        if ax_equal not in {"true", "false"} or (state == "empty" and ax_equal == "true"):
+            return False
+    elif ax_equal != "unknown":
+        return False
+    if state == "empty":
+        return (known, draft, marker, length, whitespace, exact_len) == ("false", "false", "false", "0", "true", "0")
+    if whitespace == "unknown" or "unknown" in (known, draft, marker):
+        return False
+    if whitespace == "true" and (known, draft, marker) != ("false", "false", "false"):
+        return False
+    return (length == "1-9" and exact_len in {"1", "2", "3", "4+"}) or (
+        length in {"10-39", "40+"} and exact_len == "4+"
+    )
+
+
 def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
@@ -363,7 +396,10 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         page = tail[:len(PAGE_FIELDS)]
         agent_bubble, *diagnostics, issues_before = tail[len(PAGE_FIELDS):]
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
-        send = diagnostics[len(CONVERSATION_FIELDS):]
+        send_start = len(CONVERSATION_FIELDS)
+        composer_start = send_start + len(SEND_FIELDS)
+        send = diagnostics[send_start:composer_start]
+        composer = diagnostics[composer_start:]
         index = STEPS.index(step)
         if index <= last_index:
             note_withheld(withheld, "consistency")
@@ -416,6 +452,10 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         valid = valid and bool(send[0]) == needs_send
         if needs_send:
             valid = valid and valid_send_fields(send)
+            needs_composer = send[0] == "probe" and send[6] == "composer_cleared"
+            valid = valid and bool(composer[0]) == needs_composer
+            if needs_composer:
+                valid = valid and valid_composer_fields(composer)
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -446,7 +486,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
-                *zip(SEND_FIELDS, send), ("issues_before", issues_before),
+                *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)

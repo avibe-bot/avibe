@@ -1076,7 +1076,7 @@ struct RehearsalBilingualPredicatesFixture {
             step: .sendMessage, result: .failed, ms: 8_400, detail: .noBubble,
             sendMessageDiagnostic: earlyWaitDiag, issuesBefore: 1
         )
-        precondition(earlyWaitLine == "[rehearsal] step=send_message result=failed ms=8400 detail=no_bubble source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_count=unknown create_failed=true first_unmet=create_failed send_trace=5:sheet_open,15:unknown,30:unknown issues_before=1", earlyWaitLine)
+        precondition(earlyWaitLine == "[rehearsal] step=send_message result=failed ms=8400 detail=no_bubble source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_static=unknown create_failed=true first_unmet=create_failed send_trace=5:sheet_open,15:unknown,30:unknown issues_before=1", earlyWaitLine)
 
         let timeoutProbeDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
             sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 15,
@@ -1086,7 +1086,222 @@ struct RehearsalBilingualPredicatesFixture {
             step: .sendMessage, result: .failed, ms: 30_100, detail: .noBubble,
             sendMessageDiagnostic: timeoutProbeDiag, issuesBefore: nil
         )
-        precondition(timeoutProbeLine == "[rehearsal] step=send_message result=failed ms=30100 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=true marker_count=9 create_failed=false first_unmet=unknown send_trace=5:sheet_open,15:marker,30:ready", timeoutProbeLine)
+        precondition(timeoutProbeLine == "[rehearsal] step=send_message result=failed ms=30100 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=true marker_static=9 create_failed=false first_unmet=unknown send_trace=5:sheet_open,15:marker,30:ready", timeoutProbeLine)
+
+        // 14. Deferred composer detail on `source=probe` + `first_unmet=composer_cleared`:
+        //     UTF-8 byte length buckets, pure in-memory known chat placeholder matching,
+        //     `equals_ax_placeholder` gating, `nil`/`non_text`/`unknown`/`empty` semantics,
+        //     optional `composer_match_kind` omission on conflict, and strict presence guard.
+        precondition(RehearsalComposerLenBucket.bucket(utf8ByteCount: 0) == .zero)
+        precondition(RehearsalComposerLenBucket.bucket(utf8ByteCount: 1) == .small)
+        precondition(RehearsalComposerLenBucket.bucket(utf8ByteCount: 9) == .small)
+        precondition(RehearsalComposerLenBucket.bucket(utf8ByteCount: 10) == .medium)
+        precondition(RehearsalComposerLenBucket.bucket(utf8ByteCount: 39) == .medium)
+        precondition(RehearsalComposerLenBucket.bucket(utf8ByteCount: 40) == .large)
+        // UTF-8 byte count (not Character count): "输入消息…" is 5 Characters but 15 UTF-8 bytes -> "10-39".
+        precondition("输入消息…".utf8.count == 15)
+        precondition(RehearsalComposerLenBucket.bucket(utf8ByteCount: "输入消息…".utf8.count) == .medium)
+
+        precondition(P.matchesKnownChatComposerPlaceholder("Type a message…"))
+        precondition(P.matchesKnownChatComposerPlaceholder("输入消息…"))
+        precondition(P.matchesKnownChatComposerPlaceholder("Type to queue while the agent works…"))
+        precondition(P.matchesKnownChatComposerPlaceholder("Agent 处理中，输入将排队…"))
+        precondition(P.matchesKnownChatComposerPlaceholder("Message, or hold to talk"))
+        precondition(P.matchesKnownChatComposerPlaceholder("输入消息，或按住说话"))
+        precondition(P.matchesKnownChatComposerPlaceholder("Message Vibey…"))
+        precondition(P.matchesKnownChatComposerPlaceholder("给奶酪包发消息…"))
+        precondition(P.matchesKnownChatComposerPlaceholder("Vibey is on it — you can keep talking…"))
+        precondition(P.matchesKnownChatComposerPlaceholder("奶酪包正在忙，有话可以接着说…"))
+        precondition(!P.matchesKnownChatComposerPlaceholder(""))
+        precondition(!P.matchesKnownChatComposerPlaceholder("Hello! Please reply with the code rehearsal-a1b2c3d4."))
+        precondition(!P.matchesKnownChatComposerPlaceholder("Message \nVibey…"))
+
+        precondition(RehearsalComposerLenExact.exact(utf8ByteCount: 0) == .zero)
+        precondition(RehearsalComposerLenExact.exact(utf8ByteCount: 1) == .one)
+        precondition(RehearsalComposerLenExact.exact(utf8ByteCount: 2) == .two)
+        precondition(RehearsalComposerLenExact.exact(utf8ByteCount: 3) == .three)
+        precondition(RehearsalComposerLenExact.exact(utf8ByteCount: 4) == .fourPlus)
+        precondition(RehearsalComposerLenExact.exact(utf8ByteCount: 50) == .fourPlus)
+
+        // Shared whitespace / explicit zero-width check (`whitespacesAndNewlines` + U+200B/200C/200D/2060/FEFF).
+        precondition(P.isWhitespaceOrZeroWidthOnly(""))
+        precondition(P.isWhitespaceOrZeroWidthOnly("\n"))
+        precondition(P.isWhitespaceOrZeroWidthOnly(" \t\r\n\u{00A0}\u{3000}"))
+        precondition(P.isWhitespaceOrZeroWidthOnly("\u{200B}"))
+        precondition(P.isWhitespaceOrZeroWidthOnly("\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\n "))
+        precondition(!P.isWhitespaceOrZeroWidthOnly("x"))
+        precondition(!P.isWhitespaceOrZeroWidthOnly("\n x "))
+        precondition(!P.isWhitespaceOrZeroWidthOnly("\u{200B}中"))
+        precondition(!P.isWhitespaceOrZeroWidthOnly("\u{0007}"))
+        precondition(!P.isWhitespaceOrZeroWidthOnly("\u{00AD}"))
+        precondition(!P.isWhitespaceOrZeroWidthOnly("\u{202E}"))
+
+        let composerDraft = "Hello! Please reply with the code rehearsal-a1b2c3d4."
+        let composerMarker = "rehearsal-a1b2c3d4"
+        // Text equal to known Chinese busy placeholder, AX placeholder absent -> `equals_ax_placeholder=unknown`.
+        let evalKnownNoPh = RehearsalSendComposerDiagnostic.evaluate(
+            valueReadSucceeded: true,
+            stringValue: "Agent 处理中，输入将排队…",
+            hasNonTextValue: false,
+            placeholderReadSucceeded: true,
+            axPlaceholder: "",
+            draft: composerDraft,
+            marker: composerMarker,
+            matchesKnownChatPlaceholderText: P.matchesKnownChatComposerPlaceholder,
+            containsCaseInsensitive: P.stringContainsCaseInsensitive,
+            isWhitespaceOrZeroWidthOnly: P.isWhitespaceOrZeroWidthOnly,
+            matchKind: .textView
+        )
+        precondition(evalKnownNoPh == RehearsalSendComposerDiagnostic(
+            valueState: .text, placeholderState: .absent, equalsAXPlaceholder: .unknown,
+            matchesKnownChatPlaceholder: .true, equalsDraft: .false, valueContainsMarker: .false,
+            composerLen: .medium, valueWhitespaceOnly: .false, valueLenExact: .fourPlus, matchKind: .textView
+        ), "\(evalKnownNoPh)")
+
+        // Single newline (`"\n"`, 1 UTF-8 byte) & zero-width space (`"\u{200B}"`, 3 UTF-8 bytes).
+        let evalNewline = RehearsalSendComposerDiagnostic.evaluate(
+            valueReadSucceeded: true, stringValue: "\n", hasNonTextValue: false,
+            placeholderReadSucceeded: true, axPlaceholder: nil,
+            draft: composerDraft, marker: composerMarker,
+            matchesKnownChatPlaceholderText: P.matchesKnownChatComposerPlaceholder,
+            containsCaseInsensitive: P.stringContainsCaseInsensitive,
+            isWhitespaceOrZeroWidthOnly: P.isWhitespaceOrZeroWidthOnly,
+            matchKind: .textView
+        )
+        precondition(evalNewline.valueState == .text)
+        precondition(evalNewline.valueWhitespaceOnly == .true)
+        precondition(evalNewline.valueLenExact == .one)
+        precondition(evalNewline.composerLen == .small)
+
+        let evalZWSP = RehearsalSendComposerDiagnostic.evaluate(
+            valueReadSucceeded: true, stringValue: "\u{200B}", hasNonTextValue: false,
+            placeholderReadSucceeded: true, axPlaceholder: nil,
+            draft: composerDraft, marker: composerMarker,
+            matchesKnownChatPlaceholderText: P.matchesKnownChatComposerPlaceholder,
+            containsCaseInsensitive: P.stringContainsCaseInsensitive,
+            isWhitespaceOrZeroWidthOnly: P.isWhitespaceOrZeroWidthOnly,
+            matchKind: .textView
+        )
+        precondition(evalZWSP.valueState == .text)
+        precondition(evalZWSP.valueWhitespaceOnly == .true)
+        precondition(evalZWSP.valueLenExact == .three)
+        precondition(evalZWSP.composerLen == .small)
+
+        // Text equal to draft + uppercase marker, non-empty AX placeholder present -> `equals_ax_placeholder=false`.
+        let evalDraft = RehearsalSendComposerDiagnostic.evaluate(
+            valueReadSucceeded: true,
+            stringValue: composerDraft,
+            hasNonTextValue: false,
+            placeholderReadSucceeded: true,
+            axPlaceholder: "Type a message…",
+            draft: composerDraft,
+            marker: composerMarker.uppercased(),
+            matchesKnownChatPlaceholderText: P.matchesKnownChatComposerPlaceholder,
+            containsCaseInsensitive: P.stringContainsCaseInsensitive,
+            isWhitespaceOrZeroWidthOnly: P.isWhitespaceOrZeroWidthOnly,
+            matchKind: .textView
+        )
+        precondition(evalDraft == RehearsalSendComposerDiagnostic(
+            valueState: .text, placeholderState: .present, equalsAXPlaceholder: .false,
+            matchesKnownChatPlaceholder: .false, equalsDraft: .true, valueContainsMarker: .true,
+            composerLen: .large, valueWhitespaceOnly: .false, valueLenExact: .fourPlus, matchKind: .textView
+        ), "\(evalDraft)")
+
+        // Empty string: `len=0`, `value_whitespace_only=true`, `value_len_exact=0`, `known/draft/contains=false`.
+        let evalEmptyWithPh = RehearsalSendComposerDiagnostic.evaluate(
+            valueReadSucceeded: true, stringValue: "", hasNonTextValue: false,
+            placeholderReadSucceeded: true, axPlaceholder: "Type a message…",
+            draft: composerDraft, marker: composerMarker,
+            matchesKnownChatPlaceholderText: P.matchesKnownChatComposerPlaceholder,
+            containsCaseInsensitive: P.stringContainsCaseInsensitive,
+            isWhitespaceOrZeroWidthOnly: P.isWhitespaceOrZeroWidthOnly,
+            matchKind: .noMatch
+        )
+        precondition(evalEmptyWithPh.valueState == .empty)
+        precondition(evalEmptyWithPh.composerLen == .zero)
+        precondition(evalEmptyWithPh.valueWhitespaceOnly == .true)
+        precondition(evalEmptyWithPh.valueLenExact == .zero)
+        precondition(evalEmptyWithPh.equalsAXPlaceholder == .false)
+        precondition(evalEmptyWithPh.matchesKnownChatPlaceholder == .false)
+        precondition(evalEmptyWithPh.equalsDraft == .false)
+        precondition(evalEmptyWithPh.valueContainsMarker == .false)
+        precondition(evalEmptyWithPh.matchKind == .noMatch)
+
+        let evalEmptyNoPh = RehearsalSendComposerDiagnostic.evaluate(
+            valueReadSucceeded: true, stringValue: "", hasNonTextValue: false,
+            placeholderReadSucceeded: true, axPlaceholder: nil,
+            draft: composerDraft, marker: composerMarker,
+            matchesKnownChatPlaceholderText: P.matchesKnownChatComposerPlaceholder,
+            containsCaseInsensitive: P.stringContainsCaseInsensitive,
+            isWhitespaceOrZeroWidthOnly: P.isWhitespaceOrZeroWidthOnly,
+            matchKind: nil
+        )
+        precondition(evalEmptyNoPh.placeholderState == .absent)
+        precondition(evalEmptyNoPh.equalsAXPlaceholder == .unknown)
+        precondition(evalEmptyNoPh.composerLen == .zero)
+        precondition(evalEmptyNoPh.valueWhitespaceOnly == .true)
+        precondition(evalEmptyNoPh.valueLenExact == .zero)
+        precondition(evalEmptyNoPh.matchKind == nil)
+
+        // `nil`, `non_text`, and `unknown` value => ALL value comparisons, `composer_len`,
+        // `value_whitespace_only`, and `value_len_exact` are `unknown`.
+        for (ok, nonText, expectedState) in [
+            (true, false, RehearsalComposerValueState.nilValue),
+            (true, true, RehearsalComposerValueState.nonText),
+            (false, false, RehearsalComposerValueState.unknown),
+        ] {
+            let ev = RehearsalSendComposerDiagnostic.evaluate(
+                valueReadSucceeded: ok, stringValue: nil, hasNonTextValue: nonText,
+                placeholderReadSucceeded: true, axPlaceholder: "Type a message…",
+                draft: composerDraft, marker: composerMarker,
+                matchesKnownChatPlaceholderText: P.matchesKnownChatComposerPlaceholder,
+                containsCaseInsensitive: P.stringContainsCaseInsensitive,
+                isWhitespaceOrZeroWidthOnly: P.isWhitespaceOrZeroWidthOnly,
+                matchKind: .textField
+            )
+            precondition(ev.valueState == expectedState)
+            precondition(ev.placeholderState == .present)
+            precondition(ev.equalsAXPlaceholder == .unknown)
+            precondition(ev.matchesKnownChatPlaceholder == .unknown)
+            precondition(ev.equalsDraft == .unknown)
+            precondition(ev.valueContainsMarker == .unknown)
+            precondition(ev.composerLen == .unknown)
+            precondition(ev.valueWhitespaceOnly == .unknown)
+            precondition(ev.valueLenExact == .unknown)
+        }
+
+        // `classifyMatchKind`: valid counts, ambiguous (>1), none (0), dynamic conflict -> omitted (`nil`).
+        precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: 1, textFieldCount: 0, locatedKind: .textView) == .textView)
+        precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: 0, textFieldCount: 1, locatedKind: .textField) == .textField)
+        precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: 1, textFieldCount: 0, locatedKind: .textField) == nil)
+        precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: 2, textFieldCount: 0, locatedKind: .textView) == .ambiguous)
+        precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: 1, textFieldCount: 1, locatedKind: .textView) == .ambiguous)
+        precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: 0, textFieldCount: 0, locatedKind: .textView) == .noMatch)
+        precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: -1, textFieldCount: 0, locatedKind: .textView) == nil)
+
+        // Wire order & omission of optional `composer_match_kind` + presence guard on non-`composer_cleared`.
+        let composerClearedLine = RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage, result: .failed, ms: 30_050, detail: .noBubble,
+            sendMessageDiagnostic: .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .false, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
+                composerDiagnostic: evalEmptyNoPh
+            ),
+            issuesBefore: 1
+        )
+        precondition(composerClearedLine == "[rehearsal] step=send_message result=failed ms=30050 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=false marker_static=0 create_failed=false first_unmet=composer_cleared send_trace=5:sheet_open,15:composer_cleared,30:composer_cleared value_state=empty placeholder_state=absent equals_ax_placeholder=unknown matches_known_chat_placeholder=false equals_draft=false value_contains_marker=false composer_len=0 value_whitespace_only=true value_len_exact=0 issues_before=1", composerClearedLine)
+        precondition(!composerClearedLine.contains("composer_match_kind="))
+
+        let markerUnmetWithPassedComposer = RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage, result: .failed, ms: 30_050, detail: .noBubble,
+            sendMessageDiagnostic: .fromTimeoutProbe(
+                sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 0,
+                createFailed: .false, trace5: .sheetOpen, trace15: .marker,
+                composerDiagnostic: evalKnownNoPh
+            ),
+            issuesBefore: nil
+        )
+        precondition(!markerUnmetWithPassedComposer.contains("value_state=") && !markerUnmetWithPassedComposer.contains("composer_len="), markerUnmetWithPassedComposer)
 
         for (res, det) in [
             (RehearsalResult.passed, RehearsalDetail.ok),
@@ -1098,7 +1313,7 @@ struct RehearsalBilingualPredicatesFixture {
                 step: .sendMessage, result: res, ms: 10, detail: det,
                 sendMessageDiagnostic: timeoutProbeDiag, issuesBefore: 1
             )
-            precondition(!line.contains("source=") && !line.contains("send_trace="), line)
+            precondition(!line.contains("source=") && !line.contains("send_trace=") && !line.contains("value_state="), line)
         }
 
         print("bilingual-predicates=ok")

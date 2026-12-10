@@ -28,6 +28,9 @@ SIGNIN_PREFIX = (
 )
 # Conservative grammar bound including both window counts and unread lookup counts.
 # Even before excluding impossible combinations, the global physical bound suffices.
+# The widest Swift Send row includes a continued issue, longest trace, a
+# non-text value, unread placeholder and comparisons, and a known text-field match.
+SEND_LINE_BUDGET = 570
 CONVERSATION_LINE_BUDGET = 672
 
 
@@ -100,9 +103,9 @@ def verify(executable: Path) -> tuple[int, int]:
     if rows or withheld != {"length": 1}:
         raise ValueError("A Swift row grown one byte beyond the bound must be rejected before parsing")
     verify_publication(reader, SIGNIN_PREFIX, longest_row, "post_tap_nav=still_list")
-    if len(longest_send_row) != 296:
-        raise ValueError(f"The widest admitted Swift Send diagnostic must exercise 296 physical bytes, got {len(longest_send_row)}")
-    verify_publication(reader, longest_send_prefix, longest_send_row, "send_trace=5:composer_cleared")
+    if len(longest_send_row) != SEND_LINE_BUDGET:
+        raise ValueError(f"The widest Swift Send diagnostic must exercise {SEND_LINE_BUDGET} bytes, got {len(longest_send_row)}")
+    verify_publication(reader, longest_send_prefix, longest_send_row, "matches_known_chat_placeholder=unknown")
     print(f"Send diagnostics: longest fixture {len(longest_send_row)} bytes (global budget {reader['STEP_LINE_LIMIT']})")
     return count, longest
 
